@@ -739,9 +739,14 @@ function forkSettingsRoutesFromDisk(root: string): Set<string> {
   return routes;
 }
 
-export function runGit(cwd: string, args: ReadonlyArray<string>) {
+export function runGit(
+  cwd: string,
+  args: ReadonlyArray<string>,
+  { input }: { readonly input?: string } = {},
+) {
   const result = NodeChildProcess.spawnSync("git", args, {
     cwd,
+    input,
     env: { ...process.env, ...REAL_HISTORY_ENV },
     maxBuffer: GIT_OUTPUT_MAX_BYTES,
   });

@@ -20,6 +20,7 @@ import {
   runGit,
   type UpstreamScenarioDrift,
 } from "./scenario-labels.ts";
+import { parseMergeTrees, UPSTREAM_URL } from "./upstream-sync-probe.ts";
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -33,7 +34,6 @@ const LEASE_HEARTBEAT_MS = 10 * 60 * 1000;
 const STATE_FILE = "upstream-sync.json";
 const LOCKFILE = "pnpm-lock.yaml";
 const MAIN_MERGE_MESSAGE = "chore: merge main into upstream sync";
-const UPSTREAM_URL = "https://github.com/pingdotgg/t3code.git";
 
 interface MergeAttempt {
   /** `upstream`: the sync's own merge. `main`: origin/main merged in to land. */
@@ -761,48 +761,13 @@ export function lockfileCheck(
   };
 }
 
-/**
- * `git merge-tree --write-tree --name-only -z` output: the tree, each conflicted path, an empty
- * field, then each message as `<count>`, that many paths, its type and its text. Conflicts are the
- * listed paths and every path a CONFLICT message names.
- */
-function parseMergeTree(output: Buffer) {
-  const fields = gitPaths(output);
-  const field = (index: number) => fields[index] ?? "";
-  const conflicts = new Set<string>();
-  let index = 1;
-  for (; field(index) !== ""; index += 1) conflicts.add(field(index));
-  for (index += 1; field(index) !== "";) {
-    const count = Number(field(index));
-    // A conflict without stages, such as a directory rename split, shows only in its CONFLICT message.
-    if (field(index + 1 + count).startsWith("CONFLICT")) {
-      for (const path of fields.slice(index + 1, index + 1 + count)) conflicts.add(path);
-    }
-    index += count + 3;
-  }
-  return { tree: field(0), conflicts: [...conflicts] };
-}
-
 /** What merging `theirs` into `ours` would make, away from the checkout: the tree and the conflicts. */
 function mergeTree(worktree: string, ours: string, theirs: string) {
-  const merged = runGit(worktree, [
-    "merge-tree",
-    "--write-tree",
-    "--name-only",
-    "-z",
-    ours,
-    theirs,
-  ]);
-  if (merged.status !== 0 && merged.status !== 1) {
-    throw new Error(`git merge-tree failed: ${merged.stderr}`);
-  }
-  const parsed = parseMergeTree(merged.stdout);
-  if (parsed.conflicts.length > 0 !== (merged.status === 1)) {
-    throw new Error(
-      `git merge-tree exited ${merged.status} with ${parsed.conflicts.length} conflicts.`,
-    );
-  }
-  return parsed;
+  const merged = runGit(worktree, ["merge-tree", "--stdin", "--messages", "--name-only"], {
+    input: `${ours} ${theirs}\n`,
+  });
+  if (!merged.ok) throw new Error(`git merge-tree failed: ${merged.stderr}`);
+  return parseMergeTrees(merged.stdout, 1)[0]!;
 }
 
 /**

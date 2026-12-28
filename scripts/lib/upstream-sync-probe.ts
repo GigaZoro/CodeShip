@@ -1,0 +1,537 @@
+/**
+ * Measures an upstream merge before anyone starts it: `git merge-tree` in memory, with no worktree. Git runs in a
+ * repository of its own that only borrows this one's objects, so nothing it does can reach the refs, index, files,
+ * settings or objects here.
+ */
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+import { GIT_CALL_TIMEOUT_MS, REAL_HISTORY_ENV } from "../../.github/scripts/git-history.cjs";
+import { gitPaths } from "./cached-tests.ts";
+
+export const UPSTREAM_URL = "https://github.com/pingdotgg/t3code.git";
+const [, UPSTREAM_OWNER = "", UPSTREAM_NAME = ""] =
+  /github\.com\/([^/]+)\/([^/]+)\.git$/.exec(UPSTREAM_URL) ?? [];
+const UPSTREAM_REPOSITORY = `${UPSTREAM_OWNER}/${UPSTREAM_NAME}`;
+
+/** Upstream reverts a bad change within hours, so a commit this old that nobody reverted has settled. */
+const SETTLE_MS = 6 * 60 * 60 * 1000;
+/** A commit that moves this many files breaks the rename detection of a merge that spans it. */
+const MASS_MOVE_FILES = 10;
+const SPLIT_PARTS = 3;
+const CODE_FILE = /\.[cm]?[jt]sx?$/;
+/** GitHub refuses a larger GraphQL query over commits with checks. */
+const CHECKS_PER_QUERY = 50;
+/** How many commits the search for an anchor asks GitHub about at a time: about a day of upstream's. */
+const ANCHOR_PAGE = 300;
+/** A partial clone fails instead of fetching what it lacks into the repository. Git before 2.45 knows only the second. */
+const NO_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
+
+export class UpstreamProbeError extends Schema.TaggedError<UpstreamProbeError>()(
+  "UpstreamProbeError",
+  { step: Schema.String, exitCode: Schema.NullOr(Schema.Int), cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `${this.step} failed${this.exitCode === null ? "" : ` with exit code ${this.exitCode}`}`;
+  }
+}
+
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+export interface MergeProbe {
+  readonly tree: string;
+  readonly conflicts: ReadonlyArray<string>;
+}
+
+/**
+ * The output of `git merge-tree --stdin --messages --name-only` for `count` merges. Its exit status is 0 whatever they
+ * do. Every field ends with a NUL: each merge's own status, where 1 is clean and 0 has conflicts (the reverse of an exit
+ * status), its tree, its conflicted files and an empty field, then its messages and an empty field. A message is the
+ * number of paths it names, those paths, its type and its text.
+ */
+export function parseMergeTrees(output: Uint8Array, count: number): ReadonlyArray<MergeProbe> {
+  const fields = gitPaths(output);
+  const merges: Array<MergeProbe> = [];
+  let index = 0;
+  const refuse = (problem: string): never => {
+    throw new Error(`merge ${merges.length + 1} of ${count} ${problem}`);
+  };
+  // The last field is what follows the last NUL, so it is never a whole one.
+  const next = () => (index < fields.length - 1 ? fields[index++]! : refuse("is cut off"));
+  const filled = () => next() || refuse("has a message with an empty field");
+  while (merges.length < count) {
+    const status = next();
+    if (status !== "0" && status !== "1") refuse(`has status "${status}", not 0 or 1`);
+    const tree = next();
+    if (!OBJECT_ID.test(tree)) refuse("has no tree");
+    const conflicts = new Set<string>();
+    for (let file = next(); file !== ""; file = next()) conflicts.add(file);
+    for (let size = next(); size !== ""; size = next()) {
+      if (!/^[1-9]\d{0,5}$/.test(size)) refuse("has a message without a number of paths");
+      const paths = Array.from({ length: Number(size) }, filled);
+      const type = filled();
+      filled();
+      // Git lists a conflicted file above. A conflict without one, such as a renamed folder whose files went to several
+      // places, shows only in its message. The other paths in a message only took part, such as a file's old name.
+      if (type.startsWith("CONFLICT") && !paths.some((path) => conflicts.has(path))) {
+        for (const path of paths) conflicts.add(path);
+      }
+    }
+    if (conflicts.size > 0 !== (status === "0")) {
+      refuse(`has status ${status} with ${conflicts.size} conflicts`);
+    }
+    merges.push({ tree, conflicts: [...conflicts] });
+  }
+  if (index !== fields.length - 1 || fields[index] !== "") {
+    throw new Error(`more output follows the ${count} merges`);
+  }
+  return merges;
+}
+
+interface GitFolder {
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}
+
+/**
+ * A repository's objects opened for probing. The probe knows commits by their hash alone, so a ref that moves during a
+ * run changes nothing. `checks` keeps GitHub's answer on each commit, so one run never holds two.
+ */
+export interface UpstreamProbe extends GitFolder {
+  readonly checks: Map<string, UpstreamCommit["checks"]>;
+}
+
+const collectBytes = <E>(stream: Stream.Stream<Uint8Array, E>) =>
+  Stream.runCollect(stream).pipe(Effect.map((chunks) => Buffer.concat(chunks)));
+
+const run = Effect.fn("upstreamProbe.run")(function* (
+  { cwd, env }: GitFolder,
+  command: "git" | "gh",
+  args: ReadonlyArray<string>,
+  stdin = "",
+) {
+  // The first argument that is neither an option nor an option's `key=value`.
+  const step = `${command} ${args.find((arg) => !/^-|=/.test(arg)) ?? ""}`;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const { stdout, stderr, exitCode } = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const handle = yield* spawner.spawn(
+        ChildProcess.make(command, args, {
+          cwd,
+          env: { ...env, ...REAL_HISTORY_ENV, ...NO_FETCH_ENV },
+          extendEnv: true,
+          stdin: Stream.succeed(Buffer.from(stdin)),
+          forceKillAfter: "5 seconds",
+        }),
+      );
+      return yield* Effect.all(
+        {
+          stdout: collectBytes(handle.stdout),
+          stderr: collectBytes(handle.stderr),
+          exitCode: handle.exitCode,
+        },
+        { concurrency: "unbounded" },
+      );
+    }),
+  ).pipe(
+    Effect.timeout(GIT_CALL_TIMEOUT_MS),
+    Effect.mapError((cause) => new UpstreamProbeError({ step, exitCode: null, cause })),
+  );
+  if (exitCode !== 0) {
+    const cause = new Error(stderr.toString().trim());
+    return yield* new UpstreamProbeError({ step, exitCode, cause });
+  }
+  return stdout;
+});
+
+export const probeGit = (probe: GitFolder, args: ReadonlyArray<string>, stdin?: string) =>
+  run(probe, "git", args, stdin);
+
+export const probeGitLines = (probe: GitFolder, args: ReadonlyArray<string>) =>
+  probeGit(probe, args).pipe(Effect.map((output) => output.toString().split("\n").filter(Boolean)));
+
+/** The commits that `names`, such as `origin/main`, stand for in `repository`. */
+export const resolveCommits = (repository: string, names: ReadonlyArray<string>) =>
+  probeGitLines({ cwd: repository, env: {} }, [
+    "rev-parse",
+    ...names.map((name) => `${name}^{commit}`),
+  ]);
+
+export const openUpstreamProbe = Effect.fn("upstreamProbe.open")(function* (repository: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const [objects = "", objectFormat = ""] = yield* probeGitLines({ cwd: repository, env: {} }, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "objects",
+    "--show-object-format",
+  ]);
+  const gitVariables = Object.keys(yield* HostProcess.Environment).filter((name) =>
+    /^GIT_/i.test(name),
+  );
+  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-upstream-probe-" });
+  const gitDirectory = path.join(cwd, "probe.git");
+  const env = {
+    // Those of a Git hook, for one, lead to the repository it runs for.
+    ...Object.fromEntries(gitVariables.map((name) => [name, undefined])),
+    // Settings such as `merge.renames` would change what is measured.
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_DIR: gitDirectory,
+  };
+  yield* probeGit({ cwd, env }, [
+    "init",
+    "--quiet",
+    "--bare",
+    "--template=",
+    `--object-format=${objectFormat}`,
+    gitDirectory,
+  ]);
+  const write = Effect.fn(function* (folder: string, file: string, line: string) {
+    yield* fs.makeDirectory(path.join(gitDirectory, folder), { recursive: true });
+    yield* fs.writeFileString(path.join(gitDirectory, folder, file), `${line}\n`);
+  });
+  yield* write("objects/info", "alternates", objects);
+  // These outrank every other attribute, such as the user's own. `merge` is Git's own driver: one that a repository
+  // names could run anything. `!diff` counts the lines of every text file.
+  yield* write("info", "attributes", "* merge !diff");
+  return { cwd, env, checks: new Map() } satisfies UpstreamProbe;
+});
+
+/** What merging each `theirs` into its `ours` would make. */
+export const probeMerges = Effect.fn("upstreamProbe.probeMerges")(function* (
+  probe: UpstreamProbe,
+  pairs: ReadonlyArray<{ readonly ours: string; readonly theirs: string }>,
+) {
+  const output = yield* probeGit(
+    probe,
+    ["merge-tree", "--stdin", "--messages", "--name-only"],
+    pairs.map(({ ours, theirs }) => `${ours} ${theirs}\n`).join(""),
+  );
+  return yield* Effect.try({
+    try: () => parseMergeTrees(output, pairs.length),
+    catch: (cause) => new UpstreamProbeError({ step: "git merge-tree", exitCode: null, cause }),
+  });
+});
+
+/** The files that conflict when `upstreamCommit` is merged into `base`. */
+export const conflictFilesAt = (probe: UpstreamProbe, upstreamCommit: string, base: string) =>
+  probeMerges(probe, [{ ours: base, theirs: upstreamCommit }]).pipe(
+    Effect.map(([merge]) => merge?.conflicts ?? []),
+  );
+
+/** Upstream's first-parent commits that `base` lacks, oldest first: the order tranches take them in. */
+export const pendingUpstreamCommits = (probe: UpstreamProbe, base: string, upstream: string) =>
+  probeGitLines(probe, ["rev-list", "--first-parent", "--reverse", `${base}..${upstream}`]);
+
+/**
+ * How many of `count` commits to take for at most `budget` conflicts, or 0 when the first one alone passes it. A later
+ * commit can undo a conflict, so counts are not monotonic: the answer is under budget, not always the furthest that is.
+ */
+export const bisectUnderBudget = Effect.fn("upstreamProbe.bisectUnderBudget")(function* <E, R>(
+  count: number,
+  budget: number,
+  conflictsAfter: (commits: number) => Effect.Effect<number, E, R>,
+) {
+  if (count === 0 || (yield* conflictsAfter(count)) <= budget) return count;
+  let under = 0;
+  let over = count;
+  while (over - under > 1) {
+    const middle = Math.floor((under + over) / 2);
+    if ((yield* conflictsAfter(middle)) <= budget) under = middle;
+    else over = middle;
+  }
+  return under;
+});
+
+/** A pending upstream commit that merges into `base` with at most `budgetFiles` conflicted files; null when none was found. */
+export const furthestPointUnderBudget = Effect.fn("upstreamProbe.furthestPointUnderBudget")(
+  function* (probe: UpstreamProbe, base: string, upstream: string, budgetFiles: number) {
+    const pending = yield* pendingUpstreamCommits(probe, base, upstream);
+    const conflicts = new Map<number, ReadonlyArray<string>>();
+    const commits = yield* bisectUnderBudget(pending.length, budgetFiles, (index) =>
+      conflictFilesAt(probe, pending[index - 1]!, base).pipe(
+        Effect.tap((files) => Effect.sync(() => conflicts.set(index, files))),
+        Effect.map((files) => files.length),
+      ),
+    );
+    if (commits === 0) return null;
+    return { commit: pending[commits - 1]!, commits, conflicts: conflicts.get(commits)! };
+  },
+);
+
+export interface StructuralCommit {
+  readonly sha: string;
+  readonly subject: string;
+  readonly renamed: number;
+  readonly added: number;
+  readonly deleted: number;
+  /** Files whose code moved to at least SPLIT_PARTS new files named after them. */
+  readonly split: ReadonlyArray<string>;
+}
+
+/** `ChatView.tsx` split into `ChatView/Header.tsx`, `ChatView.logic.ts` or `ChatViewHeader.tsx`. */
+function splitFiles(changed: ReadonlyArray<string>, added: ReadonlyArray<string>) {
+  const parts = new Map<string, number>();
+  const code = (files: ReadonlyArray<string>) => files.filter((file) => CODE_FILE.test(file));
+  const stems = new Map(code(changed).map((file) => [file.replace(/\.[^/]*$/, ""), file]));
+  for (const file of code(added)) {
+    for (let end = file.length - 1; end > 0; end -= 1) {
+      if (!/[/.\-_A-Z]/.test(file[end]!)) continue;
+      const source = stems.get(file.slice(0, end));
+      if (source === undefined) continue;
+      parts.set(source, (parts.get(source) ?? 0) + 1);
+      break;
+    }
+  }
+  return [...parts].filter(([, count]) => count >= SPLIT_PARTS).map(([file]) => file);
+}
+
+/** `git log -z -M --name-status --format=%x01%H%x1f%s`, kept to the commits that move or split files in bulk. */
+export function parseStructuralCommits(output: Uint8Array): ReadonlyArray<StructuralCommit> {
+  const found: Array<StructuralCommit> = [];
+  for (const record of output.toString().split("\x01").slice(1)) {
+    const [header = "", ...fields] = record.split("\0");
+    const [sha = "", subject = ""] = header.split("\x1f");
+    const paths: Record<string, Array<string>> = { A: [], D: [], M: [], from: [], to: [] };
+    for (let index = 0; index < fields.length;) {
+      const status = fields[index]!.trim().charAt(0);
+      if (status === "") break;
+      if (status === "R") {
+        paths.from!.push(fields[index + 1]!);
+        paths.to!.push(fields[index + 2]!);
+        index += 3;
+      } else {
+        paths[status]?.push(fields[index + 1]!);
+        index += 2;
+      }
+    }
+    const { A: added = [], D: deleted = [], M: modified = [], from = [], to = [] } = paths;
+    // Git can show one part of a split file as that file renamed.
+    const split = splitFiles([...deleted, ...modified, ...from], [...added, ...to]);
+    // A file rewritten as it moves shows as deleted and added, not as renamed.
+    const moved = to.length + Math.min(added.length, deleted.length);
+    if (moved < MASS_MOVE_FILES && split.length === 0) continue;
+    found.push({
+      sha,
+      subject,
+      renamed: to.length,
+      added: added.length,
+      deleted: deleted.length,
+      split,
+    });
+  }
+  return found;
+}
+
+/** The commits in `range` that rename, move or split files in bulk: each needs a tranche of its own. */
+export const structuralCommits = (probe: UpstreamProbe, range: string) =>
+  probeGit(probe, [
+    "log",
+    "--first-parent",
+    "--diff-merges=first-parent",
+    "-z",
+    "-M",
+    "--diff-filter=ADMR",
+    "--name-status",
+    "--format=%x01%H%x1f%s",
+    range,
+  ]).pipe(Effect.map(parseStructuralCommits));
+
+export interface UpstreamCommit {
+  readonly sha: string;
+  readonly committedAt: number;
+  readonly message: string;
+  readonly checks: "green" | "failed" | "pending" | "none";
+}
+
+const CHECKS_BY_STATE = {
+  SUCCESS: "green",
+  FAILURE: "failed",
+  ERROR: "failed",
+  PENDING: "pending",
+  EXPECTED: "pending",
+} as const;
+
+const decodeChecks = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      data: Schema.Struct({
+        repository: Schema.Record(
+          Schema.String,
+          Schema.Struct({
+            oid: Schema.String,
+            statusCheckRollup: Schema.NullOr(
+              Schema.Struct({
+                state: Schema.Literals(["SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"]),
+              }),
+            ),
+          }),
+        ),
+      }),
+    }),
+  ),
+);
+
+const checksOf = Effect.fn("upstreamProbe.checksOf")(function* (
+  probe: UpstreamProbe,
+  shas: ReadonlyArray<string>,
+) {
+  const commits = shas
+    .map(
+      (sha, i) =>
+        `c${i}: object(oid: "${sha}") { ... on Commit { oid statusCheckRollup { state } } }`,
+    )
+    .join("\n");
+  const output = yield* run(probe, "gh", [
+    "api",
+    "graphql",
+    "-f",
+    `query={ repository(owner: "${UPSTREAM_OWNER}", name: "${UPSTREAM_NAME}") {\n${commits}\n} }`,
+  ]);
+  const unreadable = (cause: unknown) =>
+    new UpstreamProbeError({ step: "gh api", exitCode: null, cause });
+  const { data } = yield* decodeChecks(output.toString()).pipe(Effect.mapError(unreadable));
+  const answers = Object.values(data.repository);
+  // Only GitHub's own null says that a commit has no checks.
+  if (answers.length !== shas.length || answers.some(({ oid }, i) => oid !== shas[i])) {
+    return yield* unreadable(new Error(`no answer for each of the ${shas.length} commits`));
+  }
+  return answers.map(({ oid, statusCheckRollup }) => {
+    const checks: UpstreamCommit["checks"] =
+      statusCheckRollup === null ? "none" : CHECKS_BY_STATE[statusCheckRollup.state];
+    return [oid, checks] as const;
+  });
+});
+
+/** The newest first-parent commits in `range`, newest first, with GitHub's verdict on each. */
+export const upstreamCommits = Effect.fn("upstreamProbe.upstreamCommits")(function* (
+  probe: UpstreamProbe,
+  range: string,
+  { limit, skip = 0 }: { readonly limit: number; readonly skip?: number },
+) {
+  const log = yield* probeGit(probe, [
+    "log",
+    "--first-parent",
+    "-z",
+    `--skip=${skip}`,
+    `--max-count=${limit}`,
+    "--format=%H%x1f%ct%x1f%B",
+    range,
+  ]);
+  const commits = log
+    .toString()
+    .split("\0")
+    .filter(Boolean)
+    .map((record) => {
+      const [sha = "", seconds = "", message = ""] = record.split("\x1f");
+      return { sha, committedAt: Number(seconds) * 1000, message };
+    });
+  const unknown = commits.flatMap(({ sha }) => (probe.checks.has(sha) ? [] : [sha]));
+  const queries: Array<ReadonlyArray<string>> = [];
+  for (let start = 0; start < unknown.length; start += CHECKS_PER_QUERY) {
+    queries.push(unknown.slice(start, start + CHECKS_PER_QUERY));
+  }
+  const answers = yield* Effect.forEach(queries, (shas) => checksOf(probe, shas), {
+    concurrency: 3,
+  });
+  for (const [sha, checks] of answers.flat()) probe.checks.set(sha, checks);
+  return commits.map((commit): UpstreamCommit => ({
+    ...commit,
+    checks: probe.checks.get(commit.sha)!,
+  }));
+});
+
+const subjectOf = ({ message }: UpstreamCommit) => message.split("\n", 1)[0]!.trim();
+/** A subject without the pull request number that GitHub adds to it. */
+const titleOf = (subject: string) => subject.replace(/\s*\(#\d+\)$/, "");
+
+/** How the subject of each upstream pull request that `text` names ends. */
+const pullRequestSuffixes = (text: string) =>
+  Array.from(text.matchAll(/([\w.-]+\/[\w.-]+)?#(\d+)/g)).flatMap(
+    ([, repository = UPSTREAM_REPOSITORY, number]) =>
+      repository.toLowerCase() === UPSTREAM_REPOSITORY ? [`(#${number})`] : [],
+  );
+
+/**
+ * The commits a later commit in `commits` (newest first) says it reverts. One that came back stays among them: which one
+ * a revert of a revert brings back is not always clear, and the search has other commits to pick. Some of upstream's
+ * reverts only describe what they undo, so the commits those revert are missing here.
+ */
+function revertedCommits(commits: ReadonlyArray<UpstreamCommit>): ReadonlySet<string> {
+  const reverted = commits.flatMap((commit, position) => {
+    const { message } = commit;
+    const subject = titleOf(subjectOf(commit));
+    const shas = Array.from(
+      message.matchAll(/This reverts commit ([0-9a-f]{7,40})/g),
+      ([, sha = ""]) => sha,
+    );
+    const references = message.match(/^Reverts (?:[\w.-]+\/[\w.-]+)?#\d.*$/gm) ?? [];
+    // Titles repeat, and one without a number does not say which commit it means: then none of them has settled. A
+    // revert whose text names its commit means that one alone, also when it is older than `commits`.
+    const isNamed = shas.length > 0 || references.length > 0;
+    const title = isNamed ? undefined : /^Revert "(.*)"$/.exec(subject)?.[1];
+    const suffixes = pullRequestSuffixes(
+      [/^revert\b/i.test(subject) ? subject : "", ...references].join("\n"),
+    );
+    if (shas.length === 0 && suffixes.length === 0 && title === undefined) return [];
+    return commits.slice(position + 1).filter((candidate) => {
+      const candidateSubject = subjectOf(candidate);
+      return (
+        shas.some((sha) => candidate.sha.startsWith(sha)) ||
+        suffixes.some((suffix) => candidateSubject.endsWith(suffix)) ||
+        titleOf(candidateSubject) === title
+      );
+    });
+  });
+  return new Set(reverted.map(({ sha }) => sha));
+}
+
+/**
+ * The newest of `commits` (newest first) that is at least 6 hours old, not reverted since, and green. When GitHub has
+ * no checks for any commit there is, age and no revert decide; `isAll` says whether `commits` is every one.
+ */
+export function anchorAmong(
+  commits: ReadonlyArray<UpstreamCommit>,
+  now: number,
+  isAll: boolean,
+): UpstreamCommit | null {
+  const reverted = revertedCommits(commits);
+  const settled = commits.filter(
+    ({ sha, committedAt }) => now - committedAt >= SETTLE_MS && !reverted.has(sha),
+  );
+  const green = settled.find(({ checks }) => checks === "green");
+  if (green !== undefined) return green;
+  const isUnchecked = isAll && commits.every(({ checks }) => checks === "none");
+  return (isUnchecked ? settled[0] : undefined) ?? null;
+}
+
+/**
+ * The upstream commit a sync of `base` may merge up to, as `anchorAmong` picks it. `searched` is every commit it looked
+ * at, newest first: without an anchor, that is all `base` lacks.
+ */
+export const settledGreenAnchor = Effect.fn("upstreamProbe.settledGreenAnchor")(function* (
+  probe: UpstreamProbe,
+  base: string,
+  upstream: string,
+) {
+  const now = yield* Clock.currentTimeMillis;
+  const searched: Array<UpstreamCommit> = [];
+  for (;;) {
+    const page = yield* upstreamCommits(probe, `${base}..${upstream}`, {
+      limit: ANCHOR_PAGE,
+      skip: searched.length,
+    });
+    searched.push(...page);
+    const isAll = page.length < ANCHOR_PAGE;
+    const anchor = anchorAmong(searched, now, isAll);
+    if (anchor !== null || isAll) return { anchor, searched };
+  }
+});
