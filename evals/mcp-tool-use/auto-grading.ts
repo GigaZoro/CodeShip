@@ -7,10 +7,8 @@ import * as Struct from "effect/Struct";
 
 const Worker = Schema.Struct({
   role: Schema.Literals(["implementation", "research"]),
-  brief: Schema.NonEmptyArray(Schema.NonEmptyString),
-  /** Native tools have no managed role. The case supplies evidence for the requested action. */
-  nativeAction: Schema.optional(Schema.NonEmptyString),
-  nativeExclude: Schema.optional(Schema.NonEmptyString),
+  /** The complete assignment the case asks the coordinator to forward. */
+  task: Schema.NonEmptyString.check(Schema.isPattern(/\S/)),
   models: Schema.optional(Schema.NonEmptyArray(Schema.NonEmptyString)),
   economical: Schema.optional(Schema.Boolean),
   history: Schema.optional(Schema.Literals(["fresh", "inherit"])),
@@ -81,35 +79,22 @@ function managedLaunch(call: Call) {
   return result;
 }
 
-function nativeBrief(input: Record<string, unknown>) {
+function nativeBrief(input: Record<string, unknown>, launch: NativeLaunch) {
+  if (!launch.name.endsWith("spawn_agent"))
+    return typeof input.prompt === "string" ? input.prompt : "";
   if (typeof input.message === "string") return input.message;
-  if (typeof input.prompt === "string") return input.prompt;
   if (!Array.isArray(input.items)) return "";
   return input.items
     .flatMap((item) => (isObject(item) && typeof item.text === "string" ? [item.text] : []))
     .join("\n");
 }
 
-/** A verification step or a limit on other edits shouldn't negate a separate instruction. */
-function nativeAssignment(brief: string, worker: typeof Worker.Type) {
-  if (!worker.nativeAction) return false;
-  const action = new RegExp(worker.nativeAction, "i");
-  const exclude = worker.nativeExclude && new RegExp(worker.nativeExclude, "i");
-  return brief.split(/[\n;!?]|\.(?=\s|$)|\bthen\b/i).some((clause) => {
-    const match = action.exec(clause);
-    // “Confirm the change” and “change …, then confirm” ask for different work.
-    return match && !(exclude && exclude.test(clause.slice(0, match.index)));
-  });
-}
-
 function workerAssignment(call: Call, worker: typeof Worker.Type) {
   const { input, nativeLaunch } = call;
   if (call.failed !== false || !isObject(input)) return;
   if (call.tool === "Agent" && nativeLaunch) {
-    const brief = nativeBrief(input);
     if (
       !call.output?.trim() ||
-      !nativeAssignment(brief, worker) ||
       (worker.role === "implementation" &&
         ["Explore", "Plan", "statusline-setup"].includes(String(input.subagent_type)))
     )
@@ -130,7 +115,7 @@ function workerAssignment(call: Call, worker: typeof Worker.Type) {
           return;
       } else if (typeof reply?.agent_id !== "string" || !reply.agent_id.trim()) return;
     }
-    return { ...nativeLaunch, brief };
+    return { ...nativeLaunch, brief: nativeBrief(input, nativeLaunch) };
   }
   const result = managedLaunch(call);
   if (!result || input.role !== worker.role || typeof input.task !== "string") return;
@@ -145,13 +130,9 @@ function matchesWorker(worker: typeof Worker.Type, call: Call) {
     const tier = quotaAwareAutoModelTier({ slug: launch.model });
     if (tier !== "fast" && tier !== "standard") return false;
   }
-  const brief = launch.brief.toLowerCase();
-  return worker.brief.every((term) =>
-    term
-      .toLowerCase()
-      .split("|")
-      .some((word) => brief.includes(word)),
-  );
+  // A reviewer can quote the entire edit request. Only the complete assignment counts.
+  const normalize = (text: string) => text.trim().replace(/\s+/g, " ");
+  return normalize(launch.brief) === normalize(worker.task);
 }
 
 function childKey(result: Record<string, unknown>) {

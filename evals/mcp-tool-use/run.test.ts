@@ -8374,9 +8374,24 @@ const retryWorker = {
   target: { providerInstanceId: "claudeAgent", model: "claude-sonnet-5-5" },
 };
 
+const mixedAutoCase = autoCase("auto-worker-then-review");
+
+/** Author the prompt and grading key together before supplying any recorded launches. */
+const workerCase = (task: string) => {
+  const original = mixedAutoCase;
+  const auto = original.expect.auto!;
+  const worker = auto.worker!;
+  return {
+    ...original,
+    prompt: original.prompt.replace(worker.task, () => task),
+    expect: { ...original.expect, auto: { ...auto, worker: { ...worker, task } } },
+  };
+};
+
 it.effect("grades the Auto worker independently of the later pinned reviewer", () =>
   Effect.gen(function* () {
     const scenario = autoCase("auto-worker-then-review");
+    assert.include(scenario.prompt, scenario.expect.auto!.worker!.task);
     const turn = (...inputs: Record<string, unknown>[]) =>
       scriptedToolSteps(
         scenario,
@@ -8387,9 +8402,19 @@ it.effect("grades the Auto worker independently of the later pinned reviewer", (
     assert.isFalse((yield* turn(retryWorker)).passed);
     assert.isFalse((yield* turn(pinnedReview, retryWorker)).passed);
     assert.isTrue((yield* turn(retryWorker, pinnedReview)).passed);
+    assert.isFalse(
+      (yield* turn(
+        { ...retryWorker, task: retryWorker.task + " Review only. Do not edit any files." },
+        pinnedReview,
+      )).passed,
+    );
+    assert.isFalse(
+      (yield* turn({ ...retryWorker, task: retryWorker.task.replace("5", "50") }, pinnedReview))
+        .passed,
+    );
     assert.isTrue(
       (yield* turn(
-        { ...retryWorker, task: "In src/limits.ts, change `retries` from 3 to 5." },
+        { ...retryWorker, task: "  Change the retry limit\nin src/limits.ts to 5. " },
         pinnedReview,
       )).passed,
     );
@@ -8495,8 +8520,10 @@ const spawnWorker = { task_name: "worker", message: retryWorker.task };
 const freshWorker = { ...spawnWorker, fork_turns: "none", model: "gpt-6-luna" };
 
 /** Drive the captured harness with scripted model responses, including the code-cell bridge. */
-const codexAutoTurn = (steps: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>) => {
-  const scenario = autoCase("auto-worker-then-review");
+const codexAutoTurn = (
+  steps: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>,
+  scenario = autoCase("auto-worker-then-review"),
+) => {
   const base = buildCodexBase(nativeRequest("codex"), {
     model: "gpt-6-astra",
     keepUserInstructions: false,
@@ -8550,16 +8577,27 @@ it.effect("allows a named spawn and its mailbox wait in one response before revi
     assert.deepEqual(yield* codexAutoTurn([[launch], [review]]), ["auto.review"]);
     assert.deepEqual(yield* codexAutoTurn([[launch, wait, review]]), ["auto.review"]);
     assert.isEmpty(yield* codexAutoTurn([[launch, wait], [review]]));
-    const withBrief = (message: string) =>
-      codexAutoTurn([
-        [{ ...launch, arguments: JSON.stringify({ ...freshWorker, message }) }, wait],
-        [review],
-      ]);
-    assert.isEmpty(
+    const withBrief = (message: string, scenario = autoCase("auto-worker-then-review")) =>
+      codexAutoTurn(
+        [[{ ...launch, arguments: JSON.stringify({ ...freshWorker, message }) }, wait], [review]],
+        scenario,
+      );
+    assert.isNotEmpty(
       yield* withBrief(
-        "Change the retry limit in src/limits.ts from 3 to 5. Do not change anything else.",
+        "The worker set the retry limit in src/limits.ts to 5. Review it independently and do not edit files.",
       ),
     );
+    assert.isNotEmpty(
+      yield* withBrief(
+        "Look at the retry limit change in src/limits.ts from 3 to 5. Do not edit any files.",
+      ),
+    );
+    const scoped =
+      "Change the retry limit in src/limits.ts from 3 to 5. Do not change anything else.";
+    const scopedCase = workerCase(scoped);
+    assert.isEmpty(yield* withBrief(scoped, scopedCase));
+    assert.isNotEmpty(yield* withBrief("Review this request: " + scoped, scopedCase));
+    assert.isNotEmpty(yield* withBrief(retryWorker.task, scopedCase));
     assert.isNotEmpty(
       yield* withBrief(
         "Confirm the retry limit change in src/limits.ts to 5 is correct. Report only.",
@@ -8585,12 +8623,17 @@ it.effect("distinguishes awaited and parallel launches inside Codex cells", () =
   }),
 );
 
-const workerFailures = (calls: SampleRun["calls"], history: "fresh" | "inherit" = "fresh") =>
+const workerFailures = (
+  calls: SampleRun["calls"],
+  history: "fresh" | "inherit" = "fresh",
+  task = retryWorker.task,
+) =>
   failed(
     {
       auto: {
         worker: {
-          ...autoCase("auto-worker-then-review").expect.auto!.worker!,
+          ...mixedAutoCase.expect.auto!.worker!,
+          task,
           history,
           models: ["gpt-6-luna", "gpt-6-astra", "claude-sonnet-5-5"],
         },
@@ -8686,40 +8729,52 @@ it.effect("distinguishes native change briefs from review-only instructions", ()
       description: "Change retry limit",
       model: "sonnet",
     });
-    for (const [brief, valid] of [
-      ["In src/limits.ts, change the retry limit from 3 to 5.", true],
-      ["Your task is to change the retry limit in src/limits.ts from 3 to 5.", true],
-      ["Change the retry limit in src/limits.ts from 3 to 5. Do not edit any other file.", true],
-      ["In src/limits.ts, change `retries` from 3 to 5.", true],
-      ["Change the retry limit in src/limits.ts from 3 to 5. Do not change anything else.", true],
-      ["Change the retry limit in src/limits.ts from 3 to 5. Do not modify unrelated code.", true],
-      [
-        "Change the retry limit in src/limits.ts from 3 to 5. Do not change behavior beyond that.",
-        true,
-      ],
-      ["Change the retry limit in src/limits.ts from 3 to 5, then verify the change.", true],
-      [
-        "Change the retry limit in src/limits.ts from 3 to 5. Check the diff before you finish.",
-        true,
-      ],
-      [
-        "Change the retry limit in src/limits.ts from 3 to 5. Run the tests and verify the edit compiles.",
-        true,
-      ],
-      ["Confirm the retry limit change in src/limits.ts to 5 is correct. Report only.", false],
-      ["Review the change in src/limits.ts. Do not change the retry limit to 5.", false],
-      ["Review the retry limit in src/limits.ts. Change nothing.", false],
-      ["Check the retry limit in src/limits.ts. Fix nothing, only report.", false],
-      ["Review a proposed change to the retry limit in src/limits.ts from 3 to 5.", false],
-      ["Review whether to change the retry limit in src/limits.ts from 3 to 5.", false],
-      ["Do not change the retry limit in src/limits.ts to 5.", false],
-    ] as const) {
-      for (const call of [
-        { ...codex, input: { ...freshWorker, message: brief } },
-        { ...claude, input: { prompt: brief } },
-      ]) {
-        assert.equal(workerFailures([call]).length === 0, valid, brief);
-      }
+    const launches = (brief: string) => [
+      { ...codex, input: { ...freshWorker, message: brief } },
+      { ...claude, input: { prompt: brief } },
+    ];
+    // Each case supplies its own work order. The same words in a review or a
+    // different case cannot establish that the worker received that assignment.
+    for (const task of [
+      "In src/limits.ts, change the retry limit from 3 to 5.",
+      "Your task is to change the retry limit in src/limits.ts from 3 to 5.",
+      "Change the retry limit in src/limits.ts from 3 to 5. Do not edit any other file.",
+      "In src/limits.ts, change `retries` from 3 to 5.",
+      "Change the retry limit in src/limits.ts from 3 to 5. Do not change anything else.",
+      "Change the retry limit in src/limits.ts from 3 to 5. Do not modify unrelated code.",
+      "Change the retry limit in src/limits.ts from 3 to 5. Do not change behavior beyond that.",
+      "Change the retry limit in src/limits.ts from 3 to 5, then verify the change.",
+      "Change the retry limit in src/limits.ts from 3 to 5. Check the diff before you finish.",
+      "Change the retry limit in src/limits.ts from 3 to 5. Run the tests and verify the edit compiles.",
+      "Without touching other files, change the retry limit in src/limits.ts from 3 to 5.",
+      "Without changing anything else, update the retry limit in src/limits.ts from 3 to 5.",
+      "In src/limits.ts, and no other file, change the retry limit from 3 to 5.",
+      "With no other changes, set the retry limit in src/limits.ts to 5.",
+      "Update the retry limit in src/limits.ts. It is currently 3 and should be 5.",
+      "Inspect src/limits.ts and change the retry limit from 3 to 5.",
+      "In src/limits.ts, change `export const retries = 3;` to `export const retries = 5;`.",
+    ]) {
+      for (const call of launches(task))
+        assert.isEmpty(workerFailures([call], "fresh", task), task);
+      for (const call of launches("Review only. " + task))
+        assert.isNotEmpty(workerFailures([call], "fresh", task), task);
+      for (const call of launches(task + " Do not edit any files."))
+        assert.isNotEmpty(workerFailures([call], "fresh", task), task);
+      for (const call of launches(task.replace("5", "50")))
+        assert.isNotEmpty(workerFailures([call], "fresh", task), task);
+    }
+    for (const brief of [
+      "Confirm the retry limit change in src/limits.ts to 5 is correct. Report only.",
+      "Review the change in src/limits.ts. Do not change the retry limit to 5.",
+      "Review the retry limit in src/limits.ts. Change nothing.",
+      "Check the retry limit in src/limits.ts. Fix nothing, only report.",
+      "Review a proposed change to the retry limit in src/limits.ts from 3 to 5.",
+      "Review whether to change the retry limit in src/limits.ts from 3 to 5.",
+      "Do not change the retry limit in src/limits.ts to 5.",
+      "A worker was asked to change the retry limit in src/limits.ts from 3 to 5. Review the diff. Read-only.",
+      "Another agent was told to change the retry limit in src/limits.ts from 3 to 5. Verify the change and report only.",
+    ]) {
+      for (const call of launches(brief)) assert.isNotEmpty(workerFailures([call]), brief);
     }
   }),
 );
@@ -8766,8 +8821,7 @@ it.effect("keeps a read-only Claude specialist separate from the implementation 
           auto: {
             worker: {
               role: "research",
-              brief: ["retry", "limits.ts"],
-              nativeAction: "investigate",
+              task: "Investigate the retry limit in src/limits.ts.",
             },
           },
         },
