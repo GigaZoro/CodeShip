@@ -3154,7 +3154,9 @@ const make = Effect.gen(function* () {
       status !== "queued" || statusRun === undefined
         ? undefined
         : orchestrationV2RunAwaitsMemory(statusRun)
-          ? MEMORY_QUEUED_REASON
+          ? statusRun.memoryAdmission?.diskFull
+            ? "disk_full: Waiting for space to create a worktree. The task retries automatically."
+            : MEMORY_QUEUED_REASON
           : statusRun.queueHeldByRepoCap === true
             ? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON
             : undefined;

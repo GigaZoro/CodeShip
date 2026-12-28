@@ -72,6 +72,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { LaunchJournal } from "../scheduledTasks/LaunchJournal.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -172,6 +173,7 @@ type PreparationInput = Pick<
 
 export interface ThreadLaunchPreparationInput {
   readonly automatic?: boolean | undefined;
+  readonly fromQueue?: true;
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -391,6 +393,7 @@ const make = Effect.gen(function* () {
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const admission = yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission);
   const eventSink = yield* EventSink.EventSinkV2;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const taskFolders = yield* TaskFolders.TaskFolders;
@@ -2240,7 +2243,11 @@ const make = Effect.gen(function* () {
   // after its earlier attempt failed, and that attempt may not have released yet.
   const prepareRun: ThreadLaunchService["Service"]["prepareRun"] = Effect.fn(
     "ThreadLaunchService.prepareRun",
-  )((input) => prepareRunOrFail(input, (run) => run.memoryAdmission?.admittedAt !== undefined));
+  )((input) => {
+    const prepare = prepareRunOrFail(input, (run) => run.memoryAdmission?.admittedAt !== undefined);
+    // A durable workspace.prepare effect cannot inherit the original disk reservation.
+    return input.fromQueue ? HostResources.withNewWorkspaceDiskReservation(prepare) : prepare;
+  });
 
   const retryPreparation: ThreadLaunchService["Service"]["retryPreparation"] = Effect.fn(
     "ThreadLaunchService.retryPreparation",
@@ -2263,6 +2270,29 @@ const make = Effect.gen(function* () {
     run: OrchestrationV2ThreadProjection["runs"][number],
     workspacePreparation: ThreadLaunchWorkspaceStrategy,
   ) {
+    if (
+      input.fromQueue &&
+      workspacePreparation.type === "worktree" &&
+      (thread.worktreePath === null || thread.branch === null) &&
+      Option.isSome(admission)
+    ) {
+      const refusal = yield* admission.value.checkDisk({
+        projectId: thread.projectId,
+        createsWorktree: true,
+      });
+      if (refusal) {
+        yield* releasePreparation(input.commandId, run.id);
+        yield* threads.dispatch({
+          type: "run.memory-wait",
+          disk: "requeue",
+          commandId: CommandId.make(`${input.commandId}:disk-wait`),
+          threadId: input.threadId,
+          runId: run.id,
+          shortage: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal).message,
+        });
+        return;
+      }
+    }
     const { messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [run.userMessageId],
     });

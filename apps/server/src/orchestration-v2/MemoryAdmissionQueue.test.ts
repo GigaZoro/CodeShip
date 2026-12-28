@@ -27,6 +27,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { refuseNewWorktree } from "../peer/RepoConcurrencyAdmission.testkit.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -606,6 +608,55 @@ it.effect.each([
       assert.deepEqual(whileShort, []);
       assert.equal(notices, 1);
       assert.deepEqual(yield* started([child], effectType), [child.name]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a disk-blocked worktree lets another chat resume, reports its wait once and retries",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      let full = true;
+      const memory = yield* Ref.make<MemoryShortage | null>(null);
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const queue = yield* queueReading(memory).pipe(
+        Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+          ...projections,
+          getMemoryAdmissionQueue: (offset) => projections.getMemoryAdmissionQueue(offset, 1),
+        }),
+        Effect.provide(
+          RepoConcurrencyAdmission.layerTest({
+            checkDisk: (input) => (full ? refuseNewWorktree(input) : Effect.undefined),
+          }),
+        ),
+      );
+      const parent = yield* startThread("disk-parent");
+      const first = yield* delegateWhileShort(parent, "Needs checkout", {
+        type: "worktree",
+        baseRef: "main",
+      });
+      yield* TestClock.adjust("1 second");
+      const next = yield* delegateWhileShort(parent, "Existing checkout");
+      const page = yield* projections.getMemoryAdmissionQueue(1, 1);
+      assert.deepEqual(
+        page.waiting.map((run) => run.id),
+        [next.runId],
+      );
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([next]), [next.name]);
+      assert.deepEqual(yield* started([first], "workspace.prepare"), []);
+      yield* reachProvider(next.threadId, next.runId);
+      yield* queue.queueChanged;
+      const blocked = yield* orchestrator.getThreadProjection(first.threadId);
+      assert.equal(
+        blocked.turnItems.filter((item) => item.title === "Waiting for disk space").length,
+        1,
+      );
+      assert.equal(blocked.runs[0]?.memoryAdmission?.admittedAt, undefined);
+      full = false;
+      yield* TestClock.adjust("1 minute");
+      yield* queue.sweep;
+      assert.deepEqual(yield* started([first], "workspace.prepare"), [first.name]);
     }).pipe(Effect.provide(layerTest)),
 );
 

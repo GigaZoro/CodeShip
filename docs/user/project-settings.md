@@ -462,8 +462,10 @@ the chat that stopped first first, and none resumes while memory is short. A
 task an agent delegates while memory is short waits in the same line from when
 it was asked for, and `task_status` reports it as queued with the reason. A
 waiting chat says **Waiting for memory** and keeps its place through another
-restart. A message you send in a waiting chat starts it at once; one an agent
-sends waits behind it. **Stop**, or `task_cancel` for a delegated task, takes a
+restart. If it needs a new worktree and space is low, it says **Waiting for
+disk space**. Other chats that have enough space can start in the meantime.
+A message you send skips the memory wait. A message an agent sends waits
+behind it. **Stop**, or `task_cancel` for a delegated task, takes a
 waiting chat out of the line. A task another machine delegates here is refused
 instead, so that machine can run it elsewhere.
 

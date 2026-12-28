@@ -67,6 +67,8 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { refuseNewWorktree } from "../peer/RepoConcurrencyAdmission.testkit.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import { LaunchJournal, type LaunchMilestone } from "../scheduledTasks/LaunchJournal.ts";
@@ -3099,6 +3101,80 @@ it.effect("an admitted automatic retry prepares while its failed attempt still h
       assert.equal(fetches, 2);
     }).pipe(Effect.provide(harness.layer));
   }),
+);
+
+it.effect(
+  "a queued setup losing disk space after admission returns its memory turn before retry",
+  () =>
+    Effect.gen(function* () {
+      let full = true;
+      let fetches = 0;
+      const harness = makeHarness({
+        fetchWorktreeBaseCommit: () =>
+          fetches++ === 0
+            ? Effect.fail(
+                new GitCommandError({
+                  operation: "GitVcsDriver.fetchRemote",
+                  command: "git",
+                  cwd: project.workspaceRoot,
+                  detail: "Git could not reach the remote.",
+                  exitCode: 128,
+                }),
+              )
+            : Effect.succeed({ commitSha: "remote-main-sha", remoteRefName: "origin/main" }),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const { threadId, projection } = yield* launches.launch(
+          launchInput({
+            command: "command:disk-lost",
+            thread: "thread:disk-lost",
+            message: "Start from origin",
+            workspace: { type: "worktree", baseRef: "main", startFromOrigin: true },
+          }),
+        );
+        const runId = projection.runs[0]!.id;
+        yield* preparationSettled(threadId);
+        yield* launches.retryPreparation({
+          commandId: CommandId.make("command:disk-retry"),
+          threadId,
+          runId,
+          automatic: true,
+        });
+        const admit = (id: string) =>
+          Effect.gen(function* () {
+            const commandId = CommandId.make(id);
+            yield* threads.dispatch({ type: "run.memory-admit", commandId, threadId, runId });
+            yield* launches.prepareRun({ commandId, threadId, runId, fromQueue: true });
+          });
+        yield* admit("command:disk-before");
+        const waiting = yield* threads.getThreadProjection(threadId);
+        assert.isUndefined(waiting.runs[0]?.memoryAdmission?.admittedAt);
+        assert.equal(
+          waiting.turnItems.filter((item) => item.title === "Waiting for disk space").length,
+          1,
+        );
+        assert.equal(fetches, 1);
+        full = false;
+        yield* admit("command:disk-after");
+        yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+          Stream.filter((stored) => stored.commandId === "command:disk-after:release"),
+          Stream.runHead,
+        );
+        assert.equal(fetches, 2);
+      }).pipe(
+        Effect.provide(
+          harness.layer.pipe(
+            Layer.provide(
+              RepoConcurrencyAdmission.layerTest({
+                checkDisk: (input) => (full ? refuseNewWorktree(input) : Effect.undefined),
+              }),
+            ),
+          ),
+        ),
+      );
+    }),
 );
 
 it.effect("a launch sent again after an automatic retry leaves the run to its admission", () =>

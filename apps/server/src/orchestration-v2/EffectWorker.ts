@@ -34,8 +34,6 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as HostResources from "../resourceTelemetry/HostResources.ts";
-import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import {
   continueRestartedRun,
   RestartResumeRequest,
@@ -49,7 +47,6 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
   {
     effectId: Schema.String,
     effectType: Schema.String,
-    deferred: Schema.optional(Schema.Literal("disk_full")),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
@@ -132,9 +129,6 @@ export const layerExecutor: Layer.Layer<
     const settings = yield* ServerSettings.ServerSettingsService;
     const restartResumeRequest = yield* RestartResumeRequest;
     const restartRunPreparation = yield* RestartRunPreparation;
-    const admission = yield* Effect.serviceOption(
-      RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-    );
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
@@ -800,49 +794,12 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
-          case "workspace.prepare": {
-            const { commandId, threadId } = effect;
-            const { runId } = effect.request;
-            // A disk claim cannot cross the durable queue. Reclaim space here and
-            // hand it directly to the preparation fiber.
-            return HostResources.withNewWorkspaceDiskReservation(
-              Effect.gen(function* () {
-                if (Option.isSome(admission)) {
-                  const { thread, runs } = yield* threads
-                    .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
-                    .pipe(
-                      Effect.mapError(
-                        (cause) =>
-                          new OrchestrationEffectExecutionError({
-                            effectId: effect.id,
-                            effectType: effect.request.type,
-                            cause,
-                          }),
-                      ),
-                    );
-                  const run = runs.find((candidate) => candidate.id === runId);
-                  if (
-                    run?.status === "preparing" &&
-                    run.workspacePreparation?.type === "worktree" &&
-                    (thread.worktreePath === null || thread.branch === null)
-                  ) {
-                    const refusal = yield* admission.value.checkDisk({
-                      projectId: thread.projectId,
-                      createsWorktree: true,
-                    });
-                    if (refusal)
-                      return yield* new OrchestrationEffectExecutionError({
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                        deferred: "disk_full",
-                        cause: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal),
-                      });
-                  }
-                }
-                return yield* restartRunPreparation({ commandId, threadId, runId });
-              }),
-            );
-          }
+          case "workspace.prepare":
+            return restartRunPreparation({
+              commandId: effect.commandId,
+              threadId: effect.threadId,
+              runId: effect.request.runId,
+            });
           case "delegated-tasks.stop":
             return threads
               .stopDelegatedTasks({
@@ -1107,25 +1064,20 @@ export const layerWithOptions = (
             }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
           }
 
-          const deferred = Cause.findErrorOption(exit.cause).pipe(
-            Option.exists((failure) => failure.deferred === "disk_full"),
-          );
-          const error = deferred ? "disk_full" : Cause.pretty(exit.cause);
+          const error = Cause.pretty(exit.cause);
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
-          if (!deferred)
-            yield* Effect.logWarning("Orchestration effect execution failed", {
-              effectId: effect.id,
-              effectType: effect.request.type,
-              attemptCount: effect.attemptCount,
-              nonRetryable,
-              error,
-            });
+          yield* Effect.logWarning("Orchestration effect execution failed", {
+            effectId: effect.id,
+            effectType: effect.request.type,
+            attemptCount: effect.attemptCount,
+            nonRetryable,
+            error,
+          });
           const updated = nonRetryable
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : !deferred &&
-                effect.attemptCount >= maxAttempts &&
+            : effect.attemptCount >= maxAttempts &&
                 (!ownsStartingRun(effect.request.type) || cannotSettleRun(exit.cause))
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
@@ -1135,9 +1087,7 @@ export const layerWithOptions = (
                     effectId: effect.id,
                     workerId,
                     error,
-                    delayMs: deferred
-                      ? 30_000
-                      : Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
+                    delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {

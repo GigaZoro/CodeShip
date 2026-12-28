@@ -1,6 +1,7 @@
-import { CommandId, type RunId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, type ProjectId, type RunId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
   OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -13,6 +14,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import * as UpdateDrain from "../cloud/updateDrain.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -41,6 +43,7 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const memory = yield* MemoryAdmission.MemoryAdmission;
+  const admission = yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission);
   const due = DueHint.make();
   const permit = yield* Semaphore.make(1);
   // Runs this server already told they wait for memory; a run that stops waiting is told again.
@@ -59,19 +62,53 @@ export const make = Effect.gen(function* () {
         }).pipe(Effect.as(false)),
       ),
     );
+  const diskWait = Effect.fn("MemoryAdmissionQueue.diskWait")(function* (
+    run: OrchestrationV2Run,
+    blocked: Map<ProjectId, string>,
+  ) {
+    if (
+      run.status !== "preparing" ||
+      run.workspacePreparation?.type !== "worktree" ||
+      Option.isNone(admission)
+    )
+      return;
+    // Preparation re-reads this thread and settles a failed read. A missing thread
+    // here must not prevent a sweep of every other chat on the server.
+    const thread = yield* projections.getThread(run.threadId).pipe(
+      NodeSqliteClient.inBackground,
+      Effect.catch((cause) =>
+        Effect.logWarning("orchestration-v2.memory-admission.thread-read-failed", {
+          threadId: run.threadId,
+          runId: run.id,
+          cause,
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+    if (!thread || (thread.worktreePath !== null && thread.branch !== null)) return;
+    const reason = blocked.get(thread.projectId);
+    if (reason) return reason;
+    const refusal = yield* admission.value.checkDisk({
+      projectId: thread.projectId,
+      createsWorktree: true,
+    });
+    if (!refusal) return;
+    const { message } = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal);
+    blocked.set(thread.projectId, message);
+    return message;
+  });
+  const readPage = (offset = 0) =>
+    projections.getMemoryAdmissionQueue(offset).pipe(NodeSqliteClient.inBackground);
   const sweepDue = Effect.fn("MemoryAdmissionQueue.sweep")(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
-    const { waiting, admittedStarting } = yield* projections
-      .getMemoryAdmissionQueue()
-      .pipe(NodeSqliteClient.inBackground);
+    const first = yield* readPage();
+    const { waiting, admittedStarting } = first;
     const waitingIds = new Set(waiting.map((run) => run.id));
     for (const runId of told) if (!waitingIds.has(runId)) told.delete(runId);
-    const [next] = waiting;
     // A start holds the queue until an update of its own ends it. Setup scripts and resumes can
     // outlast any fixed limit; the provider's start limits, Stop or a restart end one that hangs.
-    if (next === undefined || admittedStarting) {
+    if (waiting.length === 0 || admittedStarting) {
       yield* due.record(readVersion, Infinity, nowMs);
       return;
     }
@@ -81,16 +118,39 @@ export const make = Effect.gen(function* () {
     }
     const shortage = yield* currentShortage(nowMs);
     if (shortage === null) {
-      yield* dispatch({
-        type: "run.memory-admit",
-        commandId: CommandId.make(`command:memory-admit:${next.id}:${nowMs}`),
-        threadId: next.threadId,
-        runId: next.id,
-      });
+      const blocked = new Map<ProjectId, string>();
+      let page = first;
+      while (true) {
+        for (const next of page.waiting) {
+          const reason = yield* diskWait(next, blocked);
+          if (!reason) {
+            yield* dispatch({
+              type: "run.memory-admit",
+              commandId: CommandId.make(`command:memory-admit:${next.id}:${nowMs}`),
+              threadId: next.threadId,
+              runId: next.id,
+            });
+            return;
+          }
+          if (next.memoryAdmission?.diskFull) continue;
+          yield* dispatch({
+            type: "run.memory-wait",
+            disk: "wait",
+            commandId: CommandId.make(`command:disk-wait:${next.id}:${nowMs}`),
+            threadId: next.threadId,
+            runId: next.id,
+            shortage: reason,
+          });
+        }
+        if (page.nextOffset === undefined) break;
+        page = yield* readPage(page.nextOffset);
+        if (page.admittedStarting) return;
+      }
+      yield* due.record(readVersion, nowMs + MemoryAdmission.SHORTAGE_RECHECK_MS, nowMs);
       return;
     }
     for (const run of waiting) {
-      if (told.has(run.id)) continue;
+      if (told.has(run.id) || run.memoryAdmission?.diskFull) continue;
       const committed = yield* dispatch({
         type: "run.memory-wait",
         commandId: CommandId.make(`command:memory-wait:${run.id}:${nowMs}`),

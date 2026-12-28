@@ -221,7 +221,7 @@ Copy the journal and its numbered rotations to compare the decisions. Keep rotat
 
 The machine gate counts occupied implementation seats. Its default limit is the smaller of one seat per available CPU core and one seat per 2 GiB of total RAM after reserving 6 GiB. Both counts round down to whole seats. Set `T3CODE_MACHINE_IMPLEMENTATION_SLOTS` to a nonnegative integer on the server to override it, including zero to stop autonomous starts. Restart the server to apply the setting. MemoryAdmission continues checking live pressure.
 
-Seats count implementation threads only. Plan, review, research, design and brainstorm threads hold none and live memory is their gate, so a parent waiting on its own reviewer keeps its one seat and the reviewer runs beside it. Starts exempt as `broken_main`, `incident` or a person's request are never refused, because the seat holders may be waiting on that fix; they hold their seats while starting, so ordinary starts cannot take them.
+Seats count implementation threads only. Plan, review, research, design and brainstorm threads hold none, so a parent waiting on its own reviewer keeps its one seat and the reviewer runs beside it when memory permits. Starts exempt as `broken_main`, `incident` or a person's request bypass the seat limit because seat holders may be waiting on that fix. They hold their seats while starting so ordinary starts cannot take them. Every new worktree still needs enough space on the machine that will create it.
 
 Idle chats with unlanded work, a usage hold or a watched pull request keep their repository slots without occupying machine seats.
 Active turns and chats waiting for a command or delegate still count. A result can resume its parent without asking for a seat.

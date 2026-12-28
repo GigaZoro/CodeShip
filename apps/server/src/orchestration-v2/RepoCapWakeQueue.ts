@@ -375,10 +375,11 @@ export const make = Effect.gen(function* () {
         if (rework !== undefined) result = yield* reserve(rework);
       }
       if (!result.admitted) {
-        // Memory is checked for a drain alone: its refusal says nothing about the sends behind it.
+        // A drain's memory or a new checkout's disk shortage says nothing about later sends.
         if (
           result.decision.gateFailure === undefined &&
           result.decision.memoryShortage === undefined &&
+          result.decision.diskShortage === undefined &&
           requiredSlots.get(repository) !== "running"
         ) {
           requiredSlots.set(repository, result.decision.takesNewSlot === true ? "held" : "running");

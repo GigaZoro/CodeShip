@@ -5898,6 +5898,7 @@ describe("OrchestratorMcpService provider resolution", () => {
 
   it.effect.each([
     { memory: "short", waitForMemory: true, status: "queued", reason: "Memory is short" },
+    { memory: "recovered", waitForMemory: undefined, status: "queued", reason: "disk_full" },
     { memory: "free", waitForMemory: undefined, status: "running", reason: undefined },
   ] as const)(
     "a delegation asked for while memory is $memory is sent with waitForMemory $waitForMemory",
@@ -5910,7 +5911,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           id: RunId.make("run:mcp-memory-child"),
           threadId: childThreadId,
           ordinal: 1,
-          status: memory === "short" ? "starting" : "running",
+          status:
+            memory === "short" ? "starting" : memory === "recovered" ? "preparing" : "running",
+          ...(memory === "recovered"
+            ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0), diskFull: true } }
+            : {}),
           ...(memory === "short"
             ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } }
             : {}),

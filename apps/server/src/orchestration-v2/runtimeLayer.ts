@@ -480,7 +480,10 @@ export const layer = Layer.mergeAll(
 // A run a restart cut while preparing its workspace prepares it again when it starts over.
 const layerRestartRunPreparation = Layer.effect(
   RestartContinuation.RestartRunPreparation,
-  Effect.map(ThreadLaunchService.ThreadLaunchService, (launches) => launches.prepareRun),
+  Effect.map(
+    ThreadLaunchService.ThreadLaunchService,
+    (launches) => (input) => launches.prepareRun({ ...input, fromQueue: true }),
+  ),
 ).pipe(Layer.provide(layerThreadLaunchProvided));
 
 export const layerProduction = Layer.mergeAll(

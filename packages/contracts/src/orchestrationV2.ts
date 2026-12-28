@@ -1135,6 +1135,8 @@ export type OrchestrationV2ThreadLaunchWorkspaceStrategy =
 export const OrchestrationV2RunMemoryAdmission = Schema.Struct({
   waitingSince: Schema.DateTimeUtc,
   admittedAt: Schema.optional(Schema.DateTimeUtc),
+  /** This waiter needs a new worktree. Let other runs start while it waits for disk space. */
+  diskFull: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RunMemoryAdmission = typeof OrchestrationV2RunMemoryAdmission.Type;
 
@@ -5452,13 +5454,14 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
   }),
-  /** Tells the thread its automatic start waits for memory, once per wait. */
+  /** A late disk refusal returns the start to the queue and releases its admission. */
   Schema.Struct({
     type: Schema.Literal("run.memory-wait"),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
     shortage: Schema.String,
+    disk: Schema.optional(Schema.Literals(["wait", "requeue"])),
   }),
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;

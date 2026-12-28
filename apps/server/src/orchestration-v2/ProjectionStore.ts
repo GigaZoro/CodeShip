@@ -1489,10 +1489,14 @@ export interface ProjectionStoreV2Shape {
    * order they began to wait (the earlier request first when several began at once), and whether
    * an admitted one is still on its way to its provider.
    */
-  readonly getMemoryAdmissionQueue: () => Effect.Effect<
+  readonly getMemoryAdmissionQueue: (
+    offset?: number,
+    limit?: number,
+  ) => Effect.Effect<
     {
       readonly waiting: ReadonlyArray<OrchestrationV2Run>;
       readonly admittedStarting: boolean;
+      readonly nextOffset?: number | undefined;
     },
     ProjectionStoreV2Error
   >;
@@ -2451,7 +2455,7 @@ function booleanInt(value: boolean): 0 | 1 {
   return value ? 1 : 0;
 }
 
-// A machine has a few dozen chats; the queue is read a page at a time and only its head starts.
+// Most machines have a few dozen chats. A page may be entirely blocked on disk space.
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
 export const EDITED_FILES_LIMIT = 500;
 export const SCRATCH_ACTIVITY_ITEMS_LIMIT = 500;
@@ -9309,7 +9313,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     );
 
     const getMemoryAdmissionQueue = Effect.fn("ProjectionStore.getMemoryAdmissionQueue")(
-      function* () {
+      function* (offset = 0, limit = MEMORY_ADMISSION_QUEUE_LIMIT) {
         // The first status term is the recovery index's own condition, which lets SQLite read
         // only unfinished runs through that index instead of scanning every run.
         const waitingRows = yield* sql<PayloadRow>`
@@ -9319,7 +9323,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND json_extract(payload_json, '$.memoryAdmission.waitingSince') IS NOT NULL
             AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NULL
           ORDER BY json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
-          LIMIT ${MEMORY_ADMISSION_QUEUE_LIMIT}
+          LIMIT ${limit} OFFSET ${offset}
         `;
         const admittedRows = yield* sql<{ readonly admitted: number }>`
           SELECT 1 AS admitted FROM orchestration_v2_projection_runs
@@ -9331,6 +9335,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         return {
           waiting: yield* Effect.forEach(waitingRows, (row) => decodeRunPayload(row.payload_json)),
           admittedStarting: admittedRows.length > 0,
+          nextOffset: waitingRows.length === limit ? offset + limit : undefined,
         };
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),

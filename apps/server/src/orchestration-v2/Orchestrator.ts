@@ -19220,8 +19220,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       turnItemTypes: ["system_notice"],
     });
     const run = projection.runs.find((candidate) => candidate.id === command.runId);
-    if (run === undefined || run.rootNodeId === null || !orchestrationV2RunAwaitsMemory(run))
-      return;
+    if (run === undefined || run.rootNodeId === null) return;
+    if (command.disk !== "requeue" && !orchestrationV2RunAwaitsMemory(run)) return;
+    const now = yield* DateTime.now;
+    const diskNotice = TurnItemId.make(`disk-wait:${run.id}`);
+    if (command.disk !== undefined) {
+      if (
+        run.status !== "preparing" ||
+        run.workspacePreparation?.type !== "worktree" ||
+        run.memoryAdmission?.diskFull
+      )
+        return;
+      // Releasing admittedAt lets the next eligible run take its turn. The original
+      // waiting time still puts this checkout first once its volume has space.
+      yield* emit(
+        events,
+        command,
+      )<RunUpdatedEvent>({
+        type: "run.updated",
+        threadId: command.threadId,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...run,
+          memoryAdmission: {
+            waitingSince: run.memoryAdmission?.waitingSince ?? now,
+            diskFull: true,
+          },
+        },
+      });
+      if (projection.turnItems.some((item) => item.id === diskNotice)) return;
+    }
     // One notice per wait: the run's latest notice already says it.
     const latestNotice = projection.turnItems
       .filter((item) => item.runId === run.id)
@@ -19229,8 +19259,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (latest, item) => (latest === undefined || item.ordinal > latest.ordinal ? item : latest),
         undefined,
       );
-    if (latestNotice !== undefined && isMemoryWaitNoticeId(latestNotice.id)) return;
-    const now = yield* DateTime.now;
+    if (
+      command.disk === undefined &&
+      latestNotice !== undefined &&
+      isMemoryWaitNoticeId(latestNotice.id)
+    )
+      return;
     yield* emit(
       events,
       command,
@@ -19242,7 +19276,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
       payload: {
-        id: memoryWaitNoticeId(run.id, now),
+        id: command.disk === undefined ? memoryWaitNoticeId(run.id, now) : diskNotice,
         type: "system_notice",
         threadId: command.threadId,
         runId: run.id,
@@ -19253,8 +19287,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentItemId: null,
         ordinal: yield* nextTurnItemOrdinal(projection),
         status: "completed",
-        title: "Waiting for memory",
-        message: `This automatic start is waiting for free memory: ${command.shortage}. It starts by itself once there is room, one chat at a time. Send a message to start it now.`,
+        title: command.disk === undefined ? "Waiting for memory" : "Waiting for disk space",
+        message:
+          command.disk === undefined
+            ? `This automatic start is waiting for free memory: ${command.shortage}. It starts by itself once there is room, one chat at a time. Send a message to start it now.`
+            : `${command.shortage} This chat will retry automatically when there is space for its worktree.`,
         startedAt: now,
         completedAt: now,
         updatedAt: now,

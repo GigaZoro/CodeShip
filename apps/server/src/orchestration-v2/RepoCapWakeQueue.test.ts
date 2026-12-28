@@ -361,6 +361,38 @@ const layerWorktreeVolume = (volume: { full: boolean }, reservedWorktrees: Array
       }),
   });
 
+it.effect("a worktree disk refusal imposes no slot requirement on the next send", () => {
+  const requirements: Array<string | undefined> = [];
+  const admission = RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        requirements.push(input.requiresSlot);
+        const decision = {
+          allowed: !input.createsWorktree,
+          activeCount: 0,
+          requestedCount: 1,
+          limit: 4,
+          repoKey: "repo",
+          breakdown: [],
+          ...(input.createsWorktree
+            ? { diskShortage: { volume: "worktree" as const, freeBytes: 0 } }
+            : {}),
+        };
+        if (!decision.allowed) return { admitted: false as const, decision };
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+  return Effect.gen(function* () {
+    yield* delegateHeld("volume-full", { memory: true, workspace: worktreeSetup });
+    yield* TestClock.adjust("1 second");
+    const other = yield* createIdleThread("no-checkout");
+    yield* agentSend(other, "no-checkout", true);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    assert.deepEqual(requirements, [undefined, undefined]);
+  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+});
+
 it.effect("an agent's send to an idle thread at the cap waits held instead of starting", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
