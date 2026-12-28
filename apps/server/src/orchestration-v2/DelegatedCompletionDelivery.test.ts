@@ -3056,6 +3056,142 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
     }),
   );
 
+  it.effect("wakes for an unread result once another open wake ends", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:unread-behind-open-wake");
+      const runId = RunId.make("run:unread-behind-open-wake");
+      const unreadTaskId = NodeId.make("node:unread-behind-open-wake");
+      const openTaskId = NodeId.make("node:open-wake");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make("project:unread-behind-open-wake"),
+        runId,
+        rootNodeId: NodeId.make("node:root:unread-behind-open-wake"),
+        taskId: unreadTaskId,
+        deliveryState: "delivered",
+        siblingTasks: [{ id: openTaskId, deliveryState: "claimed" }],
+        deliveryTaskIds: [openTaskId],
+        parentRunStatus: "completed",
+        completionWake: "always",
+        now,
+      });
+      const steered = runEvent({
+        threadId,
+        runId: RunId.make("run:unread-steered"),
+        ordinal: 2,
+        status: "completed",
+        now,
+      });
+      const messageId = MessageId.make("message:unread-wake");
+      yield* sink.write({
+        events: [
+          { ...steered, type: "run.created" },
+          {
+            id: EventId.make("event:unread-wake"),
+            type: "message.updated",
+            threadId,
+            runId: steered.runId,
+            occurredAt: now,
+            payload: {
+              id: messageId,
+              threadId,
+              runId: steered.runId,
+              nodeId: null,
+              role: "user",
+              text: "Background task finished",
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              createdAt: now,
+              updatedAt: now,
+              delegatedCompletion: { parentRunId: runId, generation: 1, taskIds: [unreadTaskId] },
+            },
+          },
+          {
+            id: EventId.make("event:unread-wake-item"),
+            type: "turn-item.updated",
+            threadId,
+            runId: steered.runId,
+            occurredAt: now,
+            payload: {
+              id: IdAllocator.derive.userTurnItem({ messageId }),
+              type: "notification",
+              threadId,
+              runId: steered.runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 200,
+              status: "pending",
+              title: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              source: { kind: "delegated_task", taskIds: [unreadTaskId] },
+              outcome: "completed",
+              summary: "Background task finished",
+            },
+          },
+        ],
+      });
+      const awaitDelivery = (afterSequence: number, state: string, taskId: NodeId) =>
+        sink.stream({ afterSequence, threadId, eventType: "subagent.updated" }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === taskId &&
+              event.payload.completionDelivery?.state === state,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+      const beforeRecovery = yield* sink.latestSequence();
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* awaitDelivery(beforeRecovery, "pending", unreadTaskId);
+      const openWake = MessageId.make(`message:delegated-delivery:${threadId}`);
+      yield* sink
+        .stream({ afterSequence: beforeRecovery, threadId, eventType: "run.created" })
+        .pipe(
+          Stream.filter(
+            ({ event }) => event.type === "run.created" && event.payload.userMessageId === openWake,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+      const waiting = yield* orchestrator.getThreadProjection(threadId);
+      const wakeRun = waiting.runs.find((run) => run.userMessageId === openWake)!;
+
+      yield* sink.write({
+        events: [
+          {
+            ...runEvent({
+              threadId,
+              runId: wakeRun.id,
+              ordinal: wakeRun.ordinal,
+              status: "completed",
+              now,
+            }),
+            payload: { ...wakeRun, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* awaitDelivery(beforeRecovery, "claimed", unreadTaskId);
+
+      const cohortOf = (projection: typeof waiting) =>
+        projection.runs.find((run) => run.id === runId)?.delegatedCompletion?.delivery?.taskIds;
+      assert.deepEqual(
+        [cohortOf(waiting), cohortOf(yield* orchestrator.getThreadProjection(threadId))],
+        [[openTaskId], [unreadTaskId]],
+      );
+    }),
+  );
+
   it.effect("cancelling a queued completion wake keeps its other siblings", () =>
     Effect.gen(function* () {
       const {

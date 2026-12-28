@@ -1147,24 +1147,29 @@ describe("RepoConcurrencyAdmission.check", () => {
       }).pipe(Effect.provide(layer));
     });
 
-    it.effect("a seat that frees while the line is read goes to the oldest result in it", () => {
-      const layer = makeAdmissionLayer({ threads: chats("later") }).pipe(
-        Layer.provide(gateSettings("enforce", 2)),
-      );
-      return Effect.gen(function* () {
-        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-        const outcomes = yield* Effect.forEach([1, 2], (olderWaiting) =>
-          admission.check(resultOf("later", olderWaiting)),
-        );
-        assert.deepEqual(
-          outcomes.map(({ allowed, resultsAhead }) => [allowed, resultsAhead]),
-          [
-            [true, undefined],
-            [false, 2],
-          ],
-        );
-      }).pipe(Effect.provide(layer));
-    });
+    it.effect.each([
+      { chat: "writer", olderWaiting: 0, outcome: [true, undefined, undefined] },
+      { chat: "writer", olderWaiting: 1, outcome: [false, "machine_full", 1] },
+      { chat: "reviewer", olderWaiting: 1, outcome: [true, undefined, undefined] },
+    ])(
+      "with free seats, a $chat's result behind $olderWaiting waiting for one gets $outcome",
+      ({ chat, olderWaiting, outcome }) => {
+        const layer = makeAdmissionLayer({
+          threads: new Map([
+            [named("writer"), gateThread],
+            [named("reviewer"), { ...gateThread, tags: ["review"] }],
+          ]),
+        }).pipe(Layer.provide(gateSettings("enforce", 3)));
+        return Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const decision = yield* admission.check(resultOf(chat, olderWaiting));
+          assert.deepEqual<unknown>(
+            [decision.allowed, decision.gateFailure, decision.resultsAhead],
+            outcome,
+          );
+        }).pipe(Effect.provide(layer));
+      },
+    );
 
     it.effect("no seat is left for a result that something else keeps from starting", () => {
       const layer = makeAdmissionLayer({
@@ -1253,6 +1258,44 @@ describe("RepoConcurrencyAdmission.check", () => {
             });
           }
         }),
+    );
+
+    it.effect(
+      "a start whose seats cannot be read is refused, and journaled without a count",
+      () => {
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({
+          // A row the count cannot use fails the whole read, not only the query behind it.
+          activeWorkspaces: [null as unknown as ActiveTurnWorkspace],
+        }).pipe(
+          Layer.provide(gateSettings("enforce", 2)),
+          Layer.provide(recordingJournal(records)),
+        );
+        return Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.deepEqual(
+            records.map(
+              ({ gateFailure, capacityUnread, occupied, occupiedByReason, pendingSeats }) => ({
+                gateFailure,
+                capacityUnread,
+                occupied,
+                occupiedByReason,
+                pendingSeats,
+              }),
+            ),
+            [
+              {
+                gateFailure: "machine_full",
+                capacityUnread: true,
+                occupied: undefined,
+                occupiedByReason: undefined,
+                pendingSeats: undefined,
+              },
+            ],
+          );
+        }).pipe(Effect.provide(layer));
+      },
     );
   });
 

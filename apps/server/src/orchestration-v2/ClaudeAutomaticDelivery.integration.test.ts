@@ -1068,63 +1068,87 @@ it.effect("offers a continuation for a later wake after a queued continuation is
   ),
 );
 
+// A Claude whose offers the test reads and whose frames the test writes.
+const recordedClaude = Effect.fn("recordedClaude")(function* (cwd: string) {
+  const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+  const offers: SDKUserMessage[] = [];
+  const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+    modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
+    instanceId: modelSelection.instanceId,
+    settings,
+    environment: {},
+    attachmentsDir: cwd,
+    fileSystem: yield* FileSystem.FileSystem,
+    path: yield* Path.Path,
+    random: yield* SecureRandom.SecureRandom,
+    idAllocator: yield* IdAllocator.IdAllocatorV2,
+    queryRunner: {
+      allocateSessionId: Effect.succeed(sessionId),
+      open: () =>
+        Effect.succeed({
+          messages: Stream.fromQueue(sdkMessages),
+          offer: (message) => Effect.sync(() => void offers.push(message)),
+          setModel: () => Effect.void,
+          applyFlagSettings: () => Effect.void,
+          setPermissionMode: () => Effect.void,
+          renameSession: () => Effect.void,
+          backgroundTasks: () => Effect.succeed(false),
+          mcpServerStatus: Effect.succeed([]),
+          readMcpResource: () => Effect.die("unexpected MCP resource read"),
+          callMcpTool: () => Effect.die("unexpected MCP tool call"),
+          mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
+          mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
+          reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
+          listPermissionRules: Effect.die("unexpected permission rules read"),
+          stopTask: () => Effect.void,
+          interrupt: Queue.shutdown(sdkMessages),
+          close: Effect.void,
+        }),
+      forkSession: () => Effect.die("unused"),
+      subagentLaunchToolUseId: () => Effect.succeed(null),
+      subagentModel: () => Effect.succeed(null),
+      assertComplete: Effect.void,
+    },
+  });
+  return { sdkMessages, offers, adapter };
+});
+
+const answered = (offer: SDKUserMessage) =>
+  frame({
+    ...(result(`result-${offer.uuid}`, false) as object),
+    user_message_uuid: offer.uuid,
+  });
+
+const cancelled = (offer: SDKUserMessage) =>
+  frame({
+    type: "command_lifecycle",
+    command_uuid: offer.uuid,
+    state: "cancelled",
+    uuid: `cancelled-${offer.uuid}`,
+    session_id: sessionId,
+  });
+
 // A steer Claude never read runs as the next turn, between the messages sent before and after
 // it, even when they share a millisecond and the later one picks another model.
 it.effect.each([
   "Claude cancels it twice",
   "Claude cancels it and it delivers a result",
+  "Claude cancels it and it asks for a delegated task",
   "the Claude process exits",
   "the server restarts",
   "Claude cancels it and the user stops",
 ] as const)("handles an unread steer when %s", (outcome) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("claude-unread-steer");
-    const sdkMessages = yield* Queue.unbounded<SDKMessage>();
-    const offers: SDKUserMessage[] = [];
-    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
-      instanceId: modelSelection.instanceId,
-      settings,
-      environment: {},
-      attachmentsDir: cwd,
-      fileSystem: yield* FileSystem.FileSystem,
-      path: yield* Path.Path,
-      random: yield* SecureRandom.SecureRandom,
-      idAllocator: yield* IdAllocator.IdAllocatorV2,
-      queryRunner: {
-        allocateSessionId: Effect.succeed(sessionId),
-        open: () =>
-          Effect.succeed({
-            messages: Stream.fromQueue(sdkMessages),
-            offer: (message) => Effect.sync(() => void offers.push(message)),
-            setModel: () => Effect.void,
-            applyFlagSettings: () => Effect.void,
-            setPermissionMode: () => Effect.void,
-            renameSession: () => Effect.void,
-            backgroundTasks: () => Effect.succeed(false),
-            mcpServerStatus: Effect.succeed([]),
-            readMcpResource: () => Effect.die("unexpected MCP resource read"),
-            callMcpTool: () => Effect.die("unexpected MCP tool call"),
-            mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
-            mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
-            reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
-            listPermissionRules: Effect.die("unexpected permission rules read"),
-            stopTask: () => Effect.void,
-            interrupt: Queue.shutdown(sdkMessages),
-            close: Effect.void,
-          }),
-        forkSession: () => Effect.die("unused"),
-        subagentLaunchToolUseId: () => Effect.succeed(null),
-        subagentModel: () => Effect.succeed(null),
-        assertComplete: Effect.void,
-      },
-    });
+    const { sdkMessages, offers, adapter } = yield* recordedClaude(cwd);
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const threadId = ThreadId.make("thread:unread-steer");
       const steerId = MessageId.make("steer");
-      const deliversResult = outcome === "Claude cancels it and it delivers a result";
+      const asksForTask = outcome === "Claude cancels it and it asks for a delegated task";
+      const deliversResult =
+        asksForTask || outcome === "Claude cancels it and it delivers a result";
       const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
         orchestrator.streamDomainEvents.pipe(
           Stream.filter(predicate),
@@ -1143,29 +1167,11 @@ it.effect.each([
         watch(
           (event) =>
             event.type === "turn-item.updated" &&
-            event.payload.type === "user_message" &&
-            event.payload.messageId === steerId &&
+            event.payload.type === (asksForTask ? "notification" : "user_message") &&
             event.payload.status === "pending",
         );
-      const answer = (offer: SDKUserMessage) =>
-        Queue.offer(
-          sdkMessages,
-          frame({
-            ...(result(`result-${offer.uuid}`, false) as object),
-            user_message_uuid: offer.uuid,
-          }),
-        );
-      const cancel = (offer: SDKUserMessage) =>
-        Queue.offer(
-          sdkMessages,
-          frame({
-            type: "command_lifecycle",
-            command_uuid: offer.uuid,
-            state: "cancelled",
-            uuid: `cancelled-${offer.uuid}`,
-            session_id: sessionId,
-          }),
-        );
+      const answer = (offer: SDKUserMessage) => Queue.offer(sdkMessages, answered(offer));
+      const cancel = (offer: SDKUserMessage) => Queue.offer(sdkMessages, cancelled(offer));
       const offeredText = (offer: SDKUserMessage | undefined) =>
         JSON.stringify(offer?.message.content ?? null);
       const queued = Effect.map(orchestrator.getThreadProjection(threadId), (projection) =>
@@ -1218,6 +1224,17 @@ it.effect.each([
                 demandSourceRunId: dispatchMode.targetRunId,
                 createdBy: "agent",
                 creationSource: "server",
+                ...(asksForTask
+                  ? {
+                      // The orchestrator steers a queued notification into its own request's turn.
+                      dispatchMode: { type: "queue_after_active" },
+                      notification: {
+                        source: { kind: "delegated_task", taskIds: [NodeId.make("node:asking")] },
+                        outcome: "updated",
+                        summary: "Build check has a question",
+                      },
+                    }
+                  : {}),
               }
             : { createdBy: "user", creationSource: "web" }),
         });
@@ -1312,8 +1329,14 @@ it.effect.each([
         yield* Fiber.join(ended);
         yield* worker.drain();
         yield* Fiber.join(requeued);
-        const requeuedSteer = (yield* queued).find((run) => run.userMessageId === steerId);
-        assert.include(requeuedSteer, { deliversResult: true, queueHeldByRepoCap: true });
+        // Another pass finds it queued already.
+        yield* orchestrator.recoverDelegatedTasks;
+        assert.deepEqual(
+          (yield* queued).flatMap((run) =>
+            run.userMessageId === steerId ? [[run.deliversResult, run.queueHeldByRepoCap]] : [],
+          ),
+          [[true, true]],
+        );
         return;
       }
 
@@ -1417,6 +1440,208 @@ it.effect.each([
       ),
     ),
   ),
+);
+
+// Claude holds a steered result before it reads it, and the server has recorded it delivered by then.
+it.effect.each([
+  { outcome: "Claude cancels it", state: "claimed", wakes: 1 },
+  { outcome: "the server restarts", state: "claimed", wakes: 1 },
+  { outcome: "the user stops", state: "disposed", wakes: 0 },
+] as const)(
+  "wakes $wakes more time for a delegated result nobody read when $outcome",
+  ({ outcome, state, wakes }) =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("claude-unread-result");
+      const { sdkMessages, offers, adapter } = yield* recordedClaude(cwd);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("thread:unread-result");
+        const taskId = NodeId.make("node:unread-result");
+        const steeredWakeId = MessageId.make("message:unread-result");
+        const nextEvent = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          projectId: ProjectId.make("project:unread-result"),
+          title: "Unread result",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const running = yield* nextEvent(
+          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("first"),
+          threadId,
+          messageId: MessageId.make("first"),
+          text: "Delegate, then keep working",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(running);
+        const parent = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("unread-result-task"),
+              type: "subagent.updated",
+              threadId,
+              runId: parent.id,
+              nodeId: taskId,
+              occurredAt: now,
+              payload: {
+                id: taskId,
+                threadId,
+                runId: parent.id,
+                parentNodeId: parent.rootNodeId!,
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId: null,
+                nativeTaskRef: null,
+                prompt: "Check the build",
+                title: "Build check",
+                model: null,
+                demandId: parent.demandId ?? null,
+                completionWake: "always",
+                completionDelivery: { state: "claimed", observedByRunId: null },
+                status: "completed",
+                result: "The build passed",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+            delegatedCompletionUpdated({
+              id: "unread-result-cohort",
+              threadId,
+              runId: parent.id,
+              occurredAt: now,
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: { generation: 1, messageId: steeredWakeId, taskIds: [taskId] },
+              },
+            }),
+          ],
+        });
+        const sent = yield* nextEvent(
+          (event) => event.type === "message.updated" && event.payload.id === steeredWakeId,
+        );
+        const held = yield* nextEvent(
+          (event) =>
+            event.type === "turn-item.updated" &&
+            event.payload.type === "notification" &&
+            event.payload.status === "pending",
+        );
+        yield* orchestrator.recoverDelegatedTasks;
+        yield* Fiber.join(sent);
+        yield* worker.drain();
+        yield* Fiber.join(held);
+
+        const decided = yield* nextEvent(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.payload.id === taskId &&
+            event.payload.completionDelivery?.state === state,
+        );
+        const secondWake = yield* nextEvent(
+          (event) =>
+            event.type === "message.updated" &&
+            event.payload.id !== steeredWakeId &&
+            event.payload.delegatedCompletion !== undefined,
+        );
+        if (outcome === "Claude cancels it") {
+          const ended = yield* nextEvent(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === parent.id &&
+              event.payload.status === "completed",
+          );
+          yield* Queue.offer(sdkMessages, answered(offers[0]!));
+          yield* Queue.offer(sdkMessages, cancelled(offers[1]!));
+          yield* Fiber.join(ended);
+        } else if (outcome === "the user stops") {
+          yield* orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make("stop"),
+            threadId,
+            runId: parent.id,
+          });
+        } else {
+          yield* sink.write({
+            commandId: CommandId.make("command:runtime-reconcile:startup:unread-result"),
+            events: [
+              {
+                id: EventId.make("recovered-run"),
+                type: "run.updated",
+                threadId,
+                runId: parent.id,
+                occurredAt: now,
+                payload: { ...parent, status: "cancelled", completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.recoverDelegatedTasks;
+        }
+        yield* worker.drain();
+        yield* Fiber.join(decided);
+        if (wakes > 0) yield* Fiber.join(secondWake);
+        // A second pass finds the result already waiting, so it adds no wake.
+        yield* orchestrator.recoverDelegatedTasks;
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          {
+            state: after.subagents.find((task) => task.id === taskId)?.completionDelivery?.state,
+            wakes: after.messages.filter(
+              (message) =>
+                message.id !== steeredWakeId &&
+                message.delegatedCompletion?.taskIds.includes(taskId) === true &&
+                message.text.includes("The build passed"),
+            ).length,
+          },
+          { state, wakes },
+        );
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "claude-unread-result" },
+            ProviderAdapterRegistry.layerSingle(adapter),
+            { runEffectWorker: false, runContinuationWorker: true },
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
 );
 
 // SIGKILL ends the stream without a frame. SIGTERM makes the CLI stop its tasks first; the

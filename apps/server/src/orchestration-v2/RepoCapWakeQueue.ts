@@ -330,12 +330,15 @@ export const make = Effect.gen(function* () {
       }
       return { thread, runs, messages, held: ordered.filter(isHeldByRepoCap) };
     });
-    // The older results this sweep found no seat for: one that frees meanwhile is theirs.
+    // The older results this sweep found no seat for. A seat that frees meanwhile wakes the queue
+    // again, which gives it to the oldest of them.
     let olderWaiting = 0;
-    const startResult = Effect.fn("RepoCapWakeQueue.startResult")(function* (
-      { projectId }: OrchestrationV2AppThread,
+    const considerResult = Effect.fn("RepoCapWakeQueue.considerResult")(function* (
       result: OrchestrationV2Run,
     ) {
+      const opened = yield* openThread(result);
+      if (opened === undefined) return "blocked" as const;
+      const { projectId } = opened.thread;
       if (isBackingOff(result)) {
         stillWaiting = true;
         return "blocked" as const;
@@ -355,14 +358,6 @@ export const make = Effect.gen(function* () {
       if (!outcome.value.lifted || outcome.value.threadStillHasHeld) stillWaiting = true;
       return outcome.value.lifted ? ("started" as const) : ("blocked" as const);
     });
-    const considerResult = Effect.fn("RepoCapWakeQueue.considerResult")(function* (
-      result: OrchestrationV2Run,
-    ) {
-      const opened = yield* openThread(result);
-      return opened === undefined
-        ? ("blocked" as const)
-        : yield* startResult(opened.thread, result);
-    });
     // Answers whether the chat started a send, so a landing chain can try the next one down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
       run: OrchestrationV2Run,
@@ -371,9 +366,12 @@ export const make = Effect.gen(function* () {
       const opened = yield* openThread(run);
       if (opened === undefined) return false;
       const { thread, runs, messages, held } = opened;
-      // One that arrived after this sweep read the results; it starts as they do.
-      const heldResult = held.find((candidate) => candidate.deliversResult === true);
-      if (heldResult !== undefined) return (yield* startResult(thread, heldResult)) === "started";
+      // One that arrived after this sweep read the results. Its arrival woke the queue again, which
+      // starts it behind the results that came before it.
+      if (held.some((candidate) => candidate.deliversResult === true)) {
+        stillWaiting = true;
+        return false;
+      }
       const { projectId } = thread;
       const repository = Option.isNone(admission)
         ? projectId

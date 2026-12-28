@@ -1006,7 +1006,7 @@ it.effect.each([
   },
 );
 it.effect(
-  "recovery closes a secret card but leaves link and feedback cards and an unread steer open",
+  "recovery closes a secret card but leaves link and feedback cards and unread steers open",
   () => {
     const threadId = ThreadId.make("thread_secret_recovery");
     const runId = RunId.make("run_secret_recovery");
@@ -1074,6 +1074,14 @@ it.effect(
           inputIntent: "steer",
           messageId: "message:steer:recovery",
         },
+        {
+          id: "turn-item:notification:recovery",
+          threadId,
+          runId,
+          nodeId: null,
+          type: "notification",
+          status: "pending",
+        },
       ],
     } as unknown as OrchestrationV2ThreadProjection;
     const layer = ProviderRuntimeRecovery.layer.pipe(
@@ -1112,12 +1120,13 @@ it.effect(
       assert.equal(secret?.status, "cancelled");
       assert.equal(secret?.type === "secret_request" ? secret.secretStatus : null, "cancelled");
       // Nothing in memory waits on a link or feedback card; the user can still answer it.
-      // Claude never reported reading the steer, so the orchestrator queues it.
+      // Claude never reported reading the steers, so the orchestrator queues them.
       assert.deepEqual(
         cards.filter(
           (card) =>
             card.type === "link_request" ||
             card.type === "feedback_request" ||
+            card.type === "notification" ||
             card.type === "user_message",
         ),
         [],

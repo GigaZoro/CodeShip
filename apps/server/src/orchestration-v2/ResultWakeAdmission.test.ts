@@ -81,6 +81,10 @@ interface Machine {
   diskIsFull?: boolean;
   /** How often anything on it has read the results in line. */
   resultReads?: number;
+  /** Runs once, right after the first such read. */
+  afterResultsRead?: Effect.Effect<void>;
+  /** Runs once, right before this chat is judged. */
+  beforeJudging?: { readonly threadId: ThreadId; readonly run: Effect.Effect<void> };
 }
 
 /** The store, the result worker, the wake queue and the seat count of one machine, all real. */
@@ -92,7 +96,15 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
       ...store,
       getHeldResultRuns: (options) => {
         machine.resultReads = (machine.resultReads ?? 0) + 1;
-        return store.getHeldResultRuns(options);
+        const { afterResultsRead = Effect.void } = machine;
+        delete machine.afterResultsRead;
+        return store.getHeldResultRuns(options).pipe(Effect.tap(() => afterResultsRead));
+      },
+      getThread: (threadId) => {
+        const { beforeJudging } = machine;
+        if (beforeJudging?.threadId !== threadId) return store.getThread(threadId);
+        delete machine.beforeJudging;
+        return beforeJudging.run.pipe(Effect.andThen(store.getThread(threadId)));
       },
     })),
   ).pipe(Layer.provide(ProjectionStore.layer), Layer.provide(layerDatabase));
@@ -325,6 +337,23 @@ const running = Effect.fn("test.resultWake.running")(function* (threads: Readonl
   );
 });
 
+/** The chats whose turns started after this event, in the order they started. */
+const startedSince = Effect.fn("test.resultWake.startedSince")(function* (afterSequence: number) {
+  const sink = yield* EventSink.EventSinkV2;
+  const latest = yield* sink.latestSequence();
+  if (latest === afterSequence) return [];
+  const events = yield* sink.stream({ afterSequence }).pipe(
+    Stream.takeUntil(({ sequence }) => sequence >= latest),
+    Stream.runCollect,
+  );
+  const startedRuns = events.flatMap(({ event }) =>
+    (event.type === "run.created" || event.type === "run.updated") && isActiveRun(event.payload)
+      ? [event.payload]
+      : [],
+  );
+  return [...new Map(startedRuns.map((run) => [run.id, run.threadId])).values()];
+});
+
 it.effect(
   "nine chats that only wait for a command leave nine seats, and their results start in arrival order within the limit",
   () =>
@@ -347,6 +376,7 @@ it.effect(
       yield* Effect.forEach(arrival, endCommand);
       const everyChat = [...others, ...arrival];
       assert.deepEqual(yield* running(everyChat), others);
+      const beforeStarts = yield* (yield* EventSink.EventSinkV2).latestSequence();
 
       const queue = yield* RepoCapWakeQueue.make;
       yield* queue.queueChanged;
@@ -365,9 +395,65 @@ it.effect(
         started.map((chats) => chats.length),
         Array.from({ length: 6 }, () => 9),
       );
+      const startOrder = (yield* startedSince(beforeStarts)).filter((chat) =>
+        arrival.includes(chat),
+      );
+      assert.deepEqual(startOrder, arrival);
       assert.isFalse(yield* queue.isWaiting);
     }).pipe(Effect.provide(layerMachine(9)), withIsolatedMachineChecks),
 );
+
+it.effect(
+  "a result that arrives while the sends are judged waits behind the ones before it",
+  () => {
+    const machine: Machine = {};
+    return Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const context = yield* Effect.context<Orchestrator.OrchestratorV2 | EventSink.EventSinkV2>();
+      const first = yield* chatWaitingForCommand("first");
+      const second = yield* chatWaitingForCommand("second");
+      yield* send(second, "second-send", "agent at a full machine");
+      const beforeStarts = yield* sink.latestSequence();
+      machine.afterResultsRead = Effect.forEach([first, second], endCommand, {
+        discard: true,
+      }).pipe(Effect.provideContext(context), Effect.orDie);
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* running([first, second]), [first]);
+      yield* endTurn(first);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* startedSince(beforeStarts), [first, second]);
+    }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
+  },
+);
+
+it.effect("a later result takes no seat that freed after an older one was refused", () => {
+  const machine: Machine = {};
+  return Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const context = yield* Effect.context<Orchestrator.OrchestratorV2 | EventSink.EventSinkV2>();
+    const older = yield* chatWaitingForCommand("older");
+    const later = yield* chatWaitingForCommand("later");
+    const busy = [yield* runningChat("busy-1"), yield* runningChat("busy-2")];
+    yield* endCommand(older);
+    yield* endCommand(later);
+    const beforeStarts = yield* sink.latestSequence();
+    machine.beforeJudging = {
+      threadId: later,
+      run: Effect.forEach(busy, (chat) => endTurn(chat), { discard: true }).pipe(
+        Effect.provideContext(context),
+        Effect.orDie,
+      ),
+    };
+
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    yield* queue.queueChanged;
+    assert.deepEqual(yield* startedSince(beforeStarts), [older, later]);
+  }).pipe(Effect.provide(layerMachine(2, machine)), withIsolatedMachineChecks);
+});
 
 it.effect("a result takes the next seat ahead of an older held send and of new work", () =>
   Effect.gen(function* () {
