@@ -1,7 +1,8 @@
 /**
  * Judges whether the commands that Git recorded (`GIT_TRACE2_EVENT`) only read. The caller refuses a
  * chat that changes what no record shows: how Git records, settings files edited without Git, and
- * what other programs read, above all PATH, which tool hosts change for every command.
+ * what the system, libraries and other programs read, such as LD_PRELOAD, SSLKEYLOGFILE and above
+ * all PATH, which tool hosts change for every command.
  */
 
 const GIT_TRACE2_ENV_VARS_ENV = "GIT_TRACE2_ENV_VARS";
@@ -27,10 +28,12 @@ const LAUNCH_VALUE_ONLY: Readonly<Record<string, RegExp | null>> = {
   // Where Git finds its settings, which can name programs.
   HOME: null,
   XDG_CONFIG_HOME: null,
+  APPDATA: null,
   GIT_CONFIG_GLOBAL: NO_SETTINGS_FILE,
   GIT_CONFIG_SYSTEM: NO_SETTINGS_FILE,
   GIT_CONFIG: null,
-  // Programs.
+  // Programs. Where nothing sets GIT_EXEC_PATH, Git reports its own folder under that name, so the
+  // commands of another Git than the one at the launch are refused.
   GIT_EXEC_PATH: null,
   GIT_SSH: null,
   GIT_SSH_COMMAND: null,
@@ -52,6 +55,9 @@ const LAUNCH_VALUE_ONLY: Readonly<Record<string, RegExp | null>> = {
   GIT_REFERENCE_BACKEND: null,
   // Hides the branches of a remote on this machine, so that `fetch --prune` deletes them here.
   GIT_NAMESPACE: null,
+  // Another format for the index, which `git status` then rewrites.
+  GIT_TEST_SPARSE_INDEX: null,
+  GIT_TEST_SPLIT_INDEX: null,
   // Files Git writes for whoever debugs it.
   GIT_TRACE: TRACE_SWITCH,
   GIT_TRACE_BARE: TRACE_SWITCH,
@@ -95,7 +101,7 @@ export const COMMAND_REPORT = COMMAND_REPORT_NAMES.join(",");
 export const TRACE2_CANARY_CONFIG_KEY = "advice.t3tracecanary";
 const TRACE2_CANARY_RUN_KEY_RE = /^[0-9a-f]{64}$/u;
 
-/** The variables Git reported with one command; it leaves out those that are unset or empty. */
+/** The variables Git reported with one command; it leaves out unset and empty ones, but GIT_EXEC_PATH. */
 export type ReportedEnvironment = Readonly<Record<string, string>>;
 
 const UNCONDITIONAL_READ_ONLY_GIT_COMMANDS = new Set([
@@ -159,6 +165,7 @@ const FETCH_INTERNAL_GIT_COMMANDS = new Set([
   "remote-http",
   "remote-https",
   "repack",
+  "rev-list",
   "unpack-objects",
   "upload-pack",
 ]);
@@ -241,6 +248,7 @@ const SAFE_GIT_CONFIG_KEYS_BY_SECTION: Readonly<Record<string, ReadonlySet<strin
   log: new Set(["abbrevcommit", "date", "decorate", "follow", "showsignature"]),
   maintenance: new Set(["auto"]),
   protocol: new Set(["version"]),
+  safe: new Set(["barerepository"]),
   status: new Set([
     "aheadbehind",
     "branch",
@@ -433,16 +441,11 @@ export function parseGitGlobalArgv(argv: ReadonlyArray<string>): ParsedGitGlobal
 }
 
 const FETCH_OPTIONS_WITH_VALUE = new Set([
-  "--deepen",
-  "--depth",
   "-j",
   "--jobs",
   "--negotiation-tip",
   "-o",
-  "--recurse-submodules-default",
   "--server-option",
-  "--shallow-exclude",
-  "--shallow-since",
 ]);
 
 const FETCH_SAFE_FLAGS = new Set([
@@ -459,7 +462,6 @@ const FETCH_SAFE_FLAGS = new Set([
   "--ipv6",
   "-k",
   "--keep",
-  "--multiple",
   "-n",
   "--no-auto-gc",
   "--no-auto-maintenance",
@@ -476,10 +478,7 @@ const FETCH_SAFE_FLAGS = new Set([
   "--prune",
   "-q",
   "--quiet",
-  "--recurse-submodules",
   "--show-forced-updates",
-  "--unshallow",
-  "--update-shallow",
   "-v",
   "--verbose",
 ]);
@@ -492,7 +491,6 @@ interface ReadOnlyFetchInspection {
 function inspectReadOnlyFetchArgs(args: ReadonlyArray<string>): ReadOnlyFetchInspection {
   const positionals: Array<string> = [];
   let hasAll = false;
-  let hasMultiple = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     if (arg === "--") {
@@ -505,15 +503,9 @@ function inspectReadOnlyFetchArgs(args: ReadonlyArray<string>): ReadOnlyFetchIns
       continue;
     }
     if (
-      arg.startsWith("--deepen=") ||
-      arg.startsWith("--depth=") ||
       arg.startsWith("--jobs=") ||
       arg.startsWith("--negotiation-tip=") ||
-      arg.startsWith("--recurse-submodules=") ||
-      arg.startsWith("--recurse-submodules-default=") ||
       arg.startsWith("--server-option=") ||
-      arg.startsWith("--shallow-exclude=") ||
-      arg.startsWith("--shallow-since=") ||
       /^-j\d+$/.test(arg)
     ) {
       continue;
@@ -521,19 +513,12 @@ function inspectReadOnlyFetchArgs(args: ReadonlyArray<string>): ReadOnlyFetchIns
     if (arg.startsWith("-")) {
       if (!FETCH_SAFE_FLAGS.has(arg)) return { ok: false, explicitDestinationRemote: null };
       if (arg === "--all") hasAll = true;
-      if (arg === "--multiple") hasMultiple = true;
       continue;
     }
     positionals.push(arg);
   }
   if (hasAll) {
     return { ok: positionals.length === 0, explicitDestinationRemote: null };
-  }
-  if (hasMultiple) {
-    return {
-      ok: positionals.every((entry) => !entry.includes(":") && entry !== "tag"),
-      explicitDestinationRemote: null,
-    };
   }
   const source = positionals[0];
   let explicitDestinationRemote: string | null = null;
@@ -649,7 +634,11 @@ function inspectReadOnlyConfigArgs(args: ReadonlyArray<string>): {
       continue;
     }
     seenPositional = true;
-    if (!hasRead) return { ok: false, repoFree: false };
+    if (hasRead) continue;
+    // `git config <key>` alone reads the setting; a word after the key would write it. Every key has a
+    // dot, unlike commands such as `git config edit`.
+    if (!arg.includes(".") || i < args.length - 1) return { ok: false, repoFree: false };
+    hasRead = true;
   }
   return {
     ok: hasRead,
@@ -981,9 +970,7 @@ function inspectReadOnlyGitCommand(
         idx += 1;
       }
       const sub = subArgs[idx];
-      return sub === undefined || sub === "get-url" || sub === "show"
-        ? READS_REPOSITORY
-        : READ_ONLY_COMMAND_DENIED;
+      return sub === undefined || sub === "get-url" ? READS_REPOSITORY : READ_ONLY_COMMAND_DENIED;
     }
     case "worktree":
       return subArgs[0] === "list" ? READS_REPOSITORY : READ_ONLY_COMMAND_DENIED;
@@ -995,14 +982,6 @@ function inspectReadOnlyGitCommand(
       return subArgs[0] === "list" || subArgs[0] === "show"
         ? READS_REPOSITORY
         : READ_ONLY_COMMAND_DENIED;
-    case "submodule": {
-      let idx = 0;
-      while (idx < subArgs.length && (subArgs[idx] === "-q" || subArgs[idx] === "--quiet")) {
-        idx += 1;
-      }
-      const sub = subArgs[idx];
-      return sub === undefined || sub === "status" ? READS_REPOSITORY : READ_ONLY_COMMAND_DENIED;
-    }
     default:
       return READ_ONLY_COMMAND_DENIED;
   }
@@ -1016,8 +995,6 @@ interface Trace2SidSummary {
   hasAbsoluteTargetPath: boolean;
   readonly environment: Record<string, string>;
   canaryRunKey: string | null;
-  hasAlias: boolean;
-  hasExit: boolean;
   exitCode: number | null;
 }
 
@@ -1090,8 +1067,6 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
         hasAbsoluteTargetPath: false,
         environment: {},
         canaryRunKey: null,
-        hasAlias: false,
-        hasExit: false,
         exitCode: null,
       };
       bySid.set(record.sid, summary);
@@ -1138,11 +1113,10 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
         summary.environment[record.param] = record.value;
         break;
       case "alias":
-        summary.hasAlias = true;
-        break;
+        // It can hold any options and commands, and the arguments in the record do not show them.
+        return denied;
       case "exit":
       case "atexit":
-        summary.hasExit = true;
         if (typeof record.code === "number") summary.exitCode = record.code;
         break;
       default:
@@ -1153,11 +1127,9 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
   if (bySid.size === 0) return denied;
   for (const summary of bySid.values()) {
     if (!endsWithNewline && !isDetachedFetchMaintenance(summary.commands)) return denied;
-    if (summary.commands.length === 0) {
-      if (summary.defRepoPaths.length > 0 || summary.hasAlias || !summary.hasExit) return denied;
-      continue;
-    }
     const gitDir = recordedGitDir(summary);
+    // Git reports its variables with the name of the command. One that ended before that, such as
+    // `git status` outside a repository, can have started a pager or written a trace file already.
     const toConfirm = launchValuesToConfirm(summary.environment);
     if (gitDir === undefined || toConfirm === null) return denied;
     launchValues.push(...toConfirm);
@@ -1181,6 +1153,7 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
     }
     if (
       requiresRepoReference &&
+      gitDir === null &&
       summary.defRepoPaths.length === 0 &&
       !summary.hasAbsoluteTargetPath
     ) {
@@ -1188,7 +1161,6 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
     }
     if (
       summary.canaryRunKey !== null &&
-      summary.hasExit &&
       summary.exitCode === 0 &&
       summary.commands.length === 1 &&
       summary.commands[0]?.name === "version" &&

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// @effect-diagnostics nodeBuiltinImport:off -- the tests run real Git and read its program and records.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -464,19 +464,19 @@ describe("judgeTrace2Files", () => {
       false,
     ],
     [
-      "fetch --depth=1 into remote-tracking ref",
+      "fetch --depth=1, which cuts off the history in the repository",
       traceLines([
         { event: "start", argv: ["git", "-C", "/repo", "fetch", "--depth=1", "origin", "main"] },
         { event: "def_repo", worktree: "/repo" },
         { event: "cmd_name", name: "fetch", hierarchy: "fetch" },
         { event: "exit", code: 0 },
       ]),
-      true,
+      false,
     ],
     [
       "invalid attached -C/repo global flag rejected",
       traceLines([
-        { event: "start", argv: ["git", "-C/repo", "fetch", "--depth=1", "origin", "main"] },
+        { event: "start", argv: ["git", "-C/repo", "fetch", "origin", "main"] },
         { event: "def_repo", worktree: "/repo" },
         { event: "cmd_name", name: "fetch", hierarchy: "fetch" },
         { event: "exit", code: 0 },
@@ -488,7 +488,7 @@ describe("judgeTrace2Files", () => {
       traceLines([
         {
           event: "start",
-          argv: ["git", "-cprobe.key=attached", "fetch", "--depth=1", "origin", "main"],
+          argv: ["git", "-cprobe.key=attached", "fetch", "origin", "main"],
         },
         { event: "def_repo", worktree: "/repo" },
         { event: "cmd_name", name: "fetch", hierarchy: "fetch" },
@@ -545,12 +545,14 @@ describe("judgeTrace2Files", () => {
       false,
     ],
     [
-      "pre-dispatch failure without repo or alias",
-      traceLines([
+      "command that ended before Git reported its variables",
+      [
         { event: "start", argv: ["git", "-C", "/missing", "status"] },
         { event: "exit", code: 128 },
-      ]),
-      true,
+      ]
+        .map((entry) => `${JSON.stringify({ sid: "sid-1", ...entry })}\n`)
+        .join(""),
+      false,
     ],
     [
       "shell alias without cmd_name",
@@ -560,6 +562,57 @@ describe("judgeTrace2Files", () => {
         { event: "exit", code: 0 },
       ]),
       false,
+    ],
+    [
+      "alias whose options the arguments do not show",
+      traceLines([
+        { event: "start", argv: ["git", "d"] },
+        { event: "def_repo", worktree: "/repo" },
+        { event: "alias", alias: "d", argv: ["diff", "--output=/repo/out"] },
+        { event: "cmd_name", name: "diff", hierarchy: "diff" },
+        { event: "exit", code: 0 },
+      ]),
+      false,
+    ],
+    [
+      "config <key> reads the setting",
+      traceLines([
+        { event: "start", argv: ["git", "config", "core.hooksPath"] },
+        { event: "def_repo", worktree: "/repo" },
+        { event: "cmd_name", name: "config", hierarchy: "config" },
+        { event: "exit", code: 0 },
+      ]),
+      true,
+    ],
+    [
+      "config <key> <value>",
+      traceLines([
+        { event: "start", argv: ["git", "config", "core.hooksPath", "/hooks"] },
+        { event: "def_repo", worktree: "/repo" },
+        { event: "cmd_name", name: "config", hierarchy: "config" },
+        { event: "exit", code: 0 },
+      ]),
+      false,
+    ],
+    [
+      "config edit",
+      traceLines([
+        { event: "start", argv: ["git", "config", "edit"] },
+        { event: "def_repo", worktree: "/repo" },
+        { event: "cmd_name", name: "config", hierarchy: "config" },
+        { event: "exit", code: 0 },
+      ]),
+      false,
+    ],
+    [
+      "setting that Codex starts Git with",
+      traceLines([
+        { event: "start", argv: ["git", "-c", "safe.bareRepository=explicit", "status"] },
+        { event: "def_repo", worktree: "/repo" },
+        { event: "cmd_name", name: "status", hierarchy: "status" },
+        { event: "exit", code: 0 },
+      ]),
+      true,
     ],
     [
       "config --get with def_repo",
@@ -885,6 +938,13 @@ const HARMLESS_GIT_VARIABLES: Readonly<Record<string, ReadonlyArray<string>>> = 
     "GIT_REF_STORAGE_FORMAT",
     "GIT_SEQUENCE_EDITOR",
     "GIT_TEMPLATE_DIR",
+    "GIT_TEST_ADD_I_USE_BUILTIN",
+    "GIT_TEST_CHECKOUT_WORKERS",
+    "GIT_TEST_DEFAULT_HASH_ALGO",
+    "GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME",
+    "GIT_TEST_MAINT_SCHEDULER",
+    "GIT_TEST_MERGE_ALGORITHM",
+    "GIT_TEST_STASH_USE_BUILTIN",
   ],
   "Changes what Git prints, or a word in the log of a ref that a fetch moves.": [
     "GIT_ADVICE",
@@ -969,6 +1029,52 @@ const HARMLESS_GIT_VARIABLES: Readonly<Record<string, ReadonlyArray<string>>> = 
     "GIT_TRANSPORT_HELPER_DEBUG",
     "GIT_USER_AGENT",
   ],
+  "Git's own test suite checks with it how Git reads, or how it packs what a fetch brought.": [
+    "GIT_TEST_ASSUME_DIFFERENT_OWNER",
+    "GIT_TEST_BLOOM_SETTINGS_BITS_PER_ENTRY",
+    "GIT_TEST_BLOOM_SETTINGS_MAX_CHANGED_PATHS",
+    "GIT_TEST_BLOOM_SETTINGS_NUM_HASHES",
+    "GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT",
+    "GIT_TEST_CHECK_CACHE_TREE",
+    "GIT_TEST_COMMIT_GRAPH",
+    "GIT_TEST_COMMIT_GRAPH_CHANGED_PATHS",
+    "GIT_TEST_COMMIT_GRAPH_DIE_ON_PARSE",
+    "GIT_TEST_DATE_NOW",
+    "GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS",
+    "GIT_TEST_FATAL_REGISTER_SUBMODULE_ODB",
+    "GIT_TEST_FSCACHE",
+    "GIT_TEST_FSMONITOR_TOKEN",
+    "GIT_TEST_FSYNC",
+    "GIT_TEST_FULL_IN_PACK_ARRAY",
+    "GIT_TEST_INDEX_THREADS",
+    "GIT_TEST_LEGACY_DELETE",
+    "GIT_TEST_MAINT_AUTO_DETACH",
+    "GIT_TEST_MIDX_READ_BTMP",
+    "GIT_TEST_MIDX_READ_RIDX",
+    "GIT_TEST_MIDX_WRITE_REV",
+    "GIT_TEST_MULTI_PACK_INDEX",
+    "GIT_TEST_MULTI_PACK_INDEX_WRITE_BITMAP",
+    "GIT_TEST_MULTI_PACK_INDEX_WRITE_INCREMENTAL",
+    "GIT_TEST_NAME_HASH_VERSION",
+    "GIT_TEST_NO_WRITE_REV_INDEX",
+    "GIT_TEST_OE_DELTA_SIZE",
+    "GIT_TEST_OE_SIZE",
+    "GIT_TEST_PACK_PATH_WALK",
+    "GIT_TEST_PACK_SPARSE",
+    "GIT_TEST_PACK_USE_BITMAP_BOUNDARY_TRAVERSAL",
+    "GIT_TEST_PRELOAD_INDEX",
+    "GIT_TEST_PROTOCOL_VERSION",
+    "GIT_TEST_READ_COMMIT_TABLE",
+    "GIT_TEST_REFTABLE_AUTOCOMPACTION",
+    "GIT_TEST_REV_INDEX_DIE_IN_MEMORY",
+    "GIT_TEST_REV_INDEX_DIE_ON_DISK",
+    "GIT_TEST_SIDEBAND_ALL",
+    "GIT_TEST_UF_DELAY_WARNING",
+    "GIT_TEST_UPGRADE_BLOOM_FILTERS",
+    "GIT_TEST_USE_PSEUDO_MERGES",
+    "GIT_TEST_VALIDATE_INDEX_CACHE_ENTRIES",
+    "GIT_TEST_WRITE_REV_INDEX",
+  ],
   "Chooses among viewers that Git knows or that the settings name.": ["GIT_MAN_VIEWER"],
   "Names a file that Git only reads.": ["GIT_REDIRECT_STDIN"],
   "The value of a setting, whose name decides.": ["GIT_CONFIG_VALUE_"],
@@ -990,8 +1096,6 @@ const HARMLESS_GIT_VARIABLES: Readonly<Record<string, ReadonlyArray<string>>> = 
     "GIT_TRACE2_REDACT",
   ],
 };
-/** Git's own test suite sets these, and nearly every release has new ones. */
-const GIT_TEST_SUITE_PREFIX = "GIT_TEST_";
 
 const testGitEnvironment = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
   ...process.env,
@@ -1046,10 +1150,12 @@ it("knows every variable that the installed Git reads", () => {
   ]);
   // Does a new one start a program, write a file, or lead Git to other settings or data? Then it goes
   // into LAUNCH_VALUE_ONLY, else into HARMLESS_GIT_VARIABLES with the reason.
-  expect(
-    [...names].filter((name) => !judged.has(name) && !name.startsWith(GIT_TEST_SUITE_PREFIX)),
-  ).toEqual([]);
+  expect([...names].filter((name) => !judged.has(name))).toEqual([]);
 });
+
+/** What a command did beside reading, and how to see it. */
+type Trace = "wrote the mark" | "deleted the branch of the remote" | "split the index";
+type ChangedCommand = readonly [Readonly<Record<string, string>>, ReadonlyArray<string>, Trace];
 
 it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
   /** A clone with a tag of its own, and what Git records in it. */
@@ -1063,12 +1169,15 @@ it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
     const home = NodePath.join(folder, "home");
     yield* fs.makeDirectory(origin);
     yield* fs.makeDirectory(home);
+    const commit = (content: string) =>
+      Effect.gen(function* () {
+        yield* fs.writeFileString(NodePath.join(origin, "file"), content);
+        mustRunGit(origin, ["add", "file"]);
+        mustRunGit(origin, ["commit", "-qm", "change"]);
+      });
     mustRunGit(origin, ["init", "-q", "-b", "main"]);
-    yield* fs.writeFileString(NodePath.join(origin, "file"), "one\n");
-    mustRunGit(origin, ["add", "file"]);
-    mustRunGit(origin, ["commit", "-qm", "one"]);
+    yield* commit("one\n");
     mustRunGit(folder, ["clone", "-q", origin, clone]);
-    yield* fs.writeFileString(NodePath.join(clone, "file"), "two\n");
 
     let recordings = 0;
     /** Launches a run with `launch`, runs one command with `variables` too, and judges both. */
@@ -1097,59 +1206,117 @@ it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
       expect(records.length).toBeGreaterThan(1);
       return judge(records, [RUN_KEY]);
     };
-    return { fs, folder, origin, clone, record };
+    return { fs, folder, origin, clone, commit, record };
   });
 
-  it.effect(
-    "refuses a variable that made a reading command do more, unless it was launched so",
-    () =>
-      Effect.gen(function* () {
-        const { fs, folder, clone, record } = yield* makeClone;
-        const slashes = (path: string) => path.replaceAll("\\", "/");
-        const mark = slashes(NodePath.join(folder, "mark"));
-        const program = slashes(NodePath.join(folder, "program"));
-        yield* fs.writeFileString(program, `#!/bin/sh\necho ran >> '${mark}'\nexit 1\n`);
-        yield* fs.chmod(program, 0o755);
-        const otherHome = NodePath.join(folder, "other-home");
-        const settings = NodePath.join(otherHome, "git", "config");
-        yield* fs.makeDirectory(NodePath.dirname(settings), { recursive: true });
-        for (const file of [settings, NodePath.join(otherHome, ".gitconfig")]) {
-          yield* fs.writeFileString(file, `[core]\n\tfsmonitor = ${program}\n`);
-        }
-        const trackingRef = ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"];
-        const markExists = () => NodeFS.existsSync(mark);
-        const refIsGone = () => runGit(clone, trackingRef).status !== 0;
+  /** A program that leaves a mark, and settings that name it, under every name Git looks for. */
+  const makeRisks = Effect.gen(function* () {
+    const made = yield* makeClone;
+    const { fs, folder } = made;
+    const slashes = (path: string) => path.replaceAll("\\", "/");
+    const mark = slashes(NodePath.join(folder, "mark"));
+    const program = slashes(NodePath.join(folder, "program"));
+    yield* fs.writeFileString(program, `#!/bin/sh\necho ran >> '${mark}'\nexit 1\n`);
+    yield* fs.chmod(program, 0o755);
+    const otherHome = NodePath.join(folder, "other-home");
+    const settings = NodePath.join(otherHome, "git", "config");
+    yield* fs.makeDirectory(NodePath.dirname(settings), { recursive: true });
+    for (const file of [settings, NodePath.join(otherHome, ".gitconfig")]) {
+      yield* fs.writeFileString(file, `[core]\n\tfsmonitor = ${program}\n`);
+    }
+    return { ...made, mark, program, otherHome, settings };
+  });
+  type Risks = Effect.Success<typeof makeRisks>;
 
-        for (const [variables, args, didMore] of [
-          [{ GIT_CONFIG_GLOBAL: settings }, ["status"], markExists],
-          [{ GIT_CONFIG_SYSTEM: settings, GIT_CONFIG_NOSYSTEM: "0" }, ["status"], markExists],
-          [{ HOME: otherHome }, ["status"], markExists],
-          [{ XDG_CONFIG_HOME: otherHome }, ["status"], markExists],
-          [{ GIT_TEST_FSMONITOR: program }, ["status"], markExists],
-          [{ GIT_EXTERNAL_DIFF: program }, ["diff"], markExists],
-          [{ GIT_SSH: program }, ["ls-remote", "ssh://example.invalid/x"], markExists],
-          [
-            { GIT_SSH_COMMAND: `'${program}'` },
-            ["ls-remote", "ssh://example.invalid/x"],
-            markExists,
-          ],
-          [{ GIT_PROXY_COMMAND: program }, ["ls-remote", "git://example.invalid/x"], markExists],
-          [{ GIT_TRACE: mark }, ["status"], markExists],
-          [{ GIT_TRACE_SETUP: mark }, ["status"], markExists],
-          [{ GIT_TRACE: "1", GIT_TRACE_BARE: mark }, ["status"], markExists],
-          [{ GIT_TRACE2_PERF: mark }, ["status"], markExists],
-          [{ GIT_NAMESPACE: "other" }, ["fetch", "--prune", "origin"], refIsGone],
-        ] satisfies ReadonlyArray<
-          readonly [Readonly<Record<string, string>>, ReadonlyArray<string>, () => boolean]
-        >) {
-          const label = `${JSON.stringify(variables)} git ${args.join(" ")}`;
-          yield* fs.remove(mark, { force: true });
-          const changed = record(clone, args, variables);
-          expect(didMore(), `did more: ${label}`).toBe(true);
-          expect(changed, `changed by the command: ${label}`).toBeNull();
-          expect(record(clone, args, {}, variables), `launched so: ${label}`).not.toBeNull();
-        }
-      }),
+  const expectRefusedUnlessLaunchedSo = (
+    commands: (risks: Risks) => ReadonlyArray<ChangedCommand>,
+  ) =>
+    Effect.gen(function* () {
+      const risks = yield* makeRisks;
+      const { fs, clone, mark, record } = risks;
+      const did: Record<Trace, () => boolean> = {
+        "wrote the mark": () => NodeFS.existsSync(mark),
+        "deleted the branch of the remote": () =>
+          runGit(clone, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"]).status !== 0,
+        "split the index": () =>
+          NodeFS.readdirSync(NodePath.join(clone, ".git")).some((name) =>
+            name.startsWith("sharedindex."),
+          ),
+      };
+      yield* fs.writeFileString(NodePath.join(clone, "file"), "two\n");
+      for (const [variables, args, trace] of commands(risks)) {
+        const label = `${JSON.stringify(variables)} git ${args.join(" ")}`;
+        yield* fs.remove(mark, { force: true });
+        expect(did[trace](), `${trace} before: ${label}`).toBe(false);
+        const changed = record(clone, args, variables);
+        expect(did[trace](), `${trace}: ${label}`).toBe(true);
+        expect(changed, `changed by the command: ${label}`).toBeNull();
+        expect(record(clone, args, {}, variables), `launched so: ${label}`).not.toBeNull();
+      }
+    });
+
+  it.effect("refuses other settings files, unless the chat was launched with them", () =>
+    expectRefusedUnlessLaunchedSo(({ settings, otherHome }) => [
+      [{ GIT_CONFIG_GLOBAL: settings }, ["status"], "wrote the mark"],
+      [{ GIT_CONFIG_SYSTEM: settings, GIT_CONFIG_NOSYSTEM: "0" }, ["status"], "wrote the mark"],
+      [{ HOME: otherHome }, ["status"], "wrote the mark"],
+      [{ XDG_CONFIG_HOME: otherHome }, ["status"], "wrote the mark"],
+    ]),
+  );
+
+  it.effect.runIf(isWindowsHost)("refuses another folder of application settings on Windows", () =>
+    expectRefusedUnlessLaunchedSo(({ otherHome }) => [
+      [{ APPDATA: otherHome }, ["status"], "wrote the mark"],
+    ]),
+  );
+
+  it.effect("refuses programs in variables, unless the chat was launched with them", () =>
+    expectRefusedUnlessLaunchedSo(({ program }) => {
+      const overSsh = ["ls-remote", "ssh://example.invalid/x"];
+      return [
+        [{ GIT_TEST_FSMONITOR: program }, ["status"], "wrote the mark"],
+        [{ GIT_EXTERNAL_DIFF: program }, ["diff"], "wrote the mark"],
+        [{ GIT_SSH: program }, overSsh, "wrote the mark"],
+        [{ GIT_SSH_COMMAND: `'${program}'` }, overSsh, "wrote the mark"],
+        [
+          { GIT_PROXY_COMMAND: program },
+          ["ls-remote", "git://example.invalid/x"],
+          "wrote the mark",
+        ],
+      ];
+    }),
+  );
+
+  it.effect("refuses files for debugging, unless the chat was launched with them", () =>
+    expectRefusedUnlessLaunchedSo(({ mark }) => [
+      [{ GIT_TRACE: mark }, ["status"], "wrote the mark"],
+      [{ GIT_TRACE_SETUP: mark }, ["status"], "wrote the mark"],
+      [{ GIT_TRACE: "1", GIT_TRACE_BARE: mark }, ["status"], "wrote the mark"],
+      [{ GIT_TRACE2_PERF: mark }, ["status"], "wrote the mark"],
+    ]),
+  );
+
+  it.effect("refuses other names and formats of data, unless the chat was launched with them", () =>
+    expectRefusedUnlessLaunchedSo(() => [
+      [{ GIT_TEST_SPLIT_INDEX: "1" }, ["status"], "split the index"],
+      [
+        { GIT_NAMESPACE: "other" },
+        ["fetch", "--prune", "origin"],
+        "deleted the branch of the remote",
+      ],
+    ]),
+  );
+
+  it.effect("refuses a command that ended before Git reported its variables", () =>
+    Effect.gen(function* () {
+      const { fs, folder, mark, record } = yield* makeRisks;
+      for (const name of ["GIT_TRACE2", "GIT_TRACE2_PERF", "GIT_TRACE_PERFORMANCE"]) {
+        yield* fs.remove(mark, { force: true });
+        const judged = record(folder, ["status"], { [name]: mark });
+        expect(NodeFS.existsSync(mark), `${name} wrote the mark`).toBe(true);
+        expect(judged, name).toBeNull();
+      }
+    }),
   );
 
   it.effect(
@@ -1175,13 +1342,13 @@ it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
       }),
   );
 
-  it.effect("accepts reading commands in every kind of repository", () =>
+  const refspec = "+refs/heads/main:refs/remotes/origin/main";
+
+  it.effect("accepts reading commands and fetches of new commits in work trees", () =>
     Effect.gen(function* () {
-      const { folder, origin, clone, record } = yield* makeClone;
-      const bare = NodePath.join(folder, "bare.git");
+      const { folder, origin, clone, commit, record } = yield* makeClone;
       const linked = NodePath.join(folder, "linked");
       const separated = NodePath.join(folder, "separated");
-      mustRunGit(folder, ["clone", "-q", "--bare", origin, bare]);
       mustRunGit(clone, ["worktree", "add", "-q", "--detach", linked]);
       mustRunGit(folder, [
         "clone",
@@ -1191,18 +1358,42 @@ it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
         origin,
         separated,
       ]);
-      const refspec = "+refs/heads/main:refs/remotes/origin/main";
       for (const [cwd, args] of [
         [clone, ["status"]],
         [clone, ["--no-pager", "log", "-1"]],
         [clone, ["fetch", "--prune", "origin", refspec]],
         [folder, ["-C", clone, "ls-remote", "origin"]],
-        [folder, ["-C", NodePath.join(clone, ".git"), "branch", "--list"]],
-        [folder, ["-C", bare, "branch", "--list"]],
         [linked, ["fetch", "origin", refspec]],
         [separated, ["fetch", "origin", refspec]],
       ] satisfies ReadonlyArray<readonly [string, ReadonlyArray<string>]>) {
+        if (args.includes("fetch")) yield* commit(`${cwd}\n`);
         expect(record(cwd, args), `${cwd}: git ${args.join(" ")}`).not.toBeNull();
+      }
+    }),
+  );
+
+  it.effect("accepts reading commands and fetches of new commits in Git folders", () =>
+    Effect.gen(function* () {
+      const { folder, origin, clone, commit, record } = yield* makeClone;
+      const bare = NodePath.join(folder, "bare.git");
+      mustRunGit(folder, ["clone", "-q", "--bare", origin, bare]);
+      const gitFolder = NodePath.join(clone, ".git");
+      const list = ["branch", "--list"];
+      for (const [repository, cwd, args, variables] of [
+        [gitFolder, folder, ["-C", gitFolder, ...list], {}],
+        [bare, folder, ["-C", bare, ...list], {}],
+        [bare, folder, list, { GIT_DIR: bare }],
+        [bare, bare, ["--bare", ...list], {}],
+        [bare, folder, ["-C", bare, "fetch", "origin", refspec], {}],
+        [bare, folder, ["-C", bare, "fetch", "--all"], {}],
+      ] satisfies ReadonlyArray<
+        readonly [string, string, ReadonlyArray<string>, Readonly<Record<string, string>>]
+      >) {
+        if (args.includes("fetch")) yield* commit(`${args.join(" ")}\n`);
+        expect(
+          record(cwd, args, variables)?.referencedPaths.map((path) => NodePath.normalize(path)),
+          `${JSON.stringify(variables)} git ${args.join(" ")}`,
+        ).toContain(repository);
       }
     }),
   );
