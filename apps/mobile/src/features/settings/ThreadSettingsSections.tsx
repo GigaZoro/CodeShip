@@ -715,7 +715,7 @@ function FastWorktreeCheckoutSettingsSection() {
       capability="fastWorktreeCheckout"
       setting="fastWorktreeCheckout"
       description={msg(
-        "On a Mac, clone new worktrees from a checkout cached in the T3 home folder instead of writing every file. Uses Git’s normal checkout when it can’t. Turning it off deletes the cache.",
+        "On a Mac, when several worktrees of a project are created at once, clone them from one temporary checkout instead of writing every file each time. Uses Git’s normal checkout when it can’t.",
       )}
     />
   );
