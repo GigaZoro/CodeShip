@@ -267,6 +267,78 @@ const makeShellStartupFixture = Effect.fnUntraced(function* () {
   };
 });
 
+/** A chat's folder, and a repository with a clone, for commands that a real Git records. */
+const makeRealGitFixture = Effect.fnUntraced(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const tmp = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-live-" }),
+  );
+  const baseDir = NodePath.join(tmp, "home");
+  const stateDir = NodePath.join(baseDir, "state");
+  const scratchChild = NodePath.join(baseDir, "scratch", "doctor-run");
+  const originRepo = NodePath.join(tmp, "origin");
+  const externalRepo = NodePath.join(tmp, "checkout");
+  const gitDir = NodePath.join(externalRepo, ".git");
+  yield* fs.makeDirectory(scratchChild, { recursive: true });
+  yield* fs.makeDirectory(originRepo, { recursive: true });
+
+  runGit(["init", "-b", "main"], originRepo);
+  yield* fs.writeFileString(NodePath.join(originRepo, "README.md"), "hello\n");
+  runGit(["add", "README.md"], originRepo);
+  runGit(["commit", "-m", "init"], originRepo);
+  runGit(["clone", originRepo, externalRepo], tmp);
+
+  /** Runs each command in a chat of its own, and expects that this chat may not be settled. */
+  const expectRefused = Effect.fnUntraced(function* (
+    commands: ReadonlyArray<
+      readonly [
+        name: string,
+        args: ReadonlyArray<string>,
+        cwd: string,
+        variables?: Readonly<Record<string, string>>,
+      ]
+    >,
+  ) {
+    for (const [name, args, cwd, variables] of commands) {
+      const run = { stateDir, threadId: `thread:project:no-project:${name}` };
+      const eventsDir = yield* prepareThreadGitTrace({ ...run, baseDir, cwd: scratchChild });
+      const environment = withThreadGitTraceEnvironment(
+        withTestGitIdentity(process.env),
+        eventsDir,
+      );
+      expect(
+        yield* recordAttributedThreadGitTraceRun({
+          ...run,
+          runId: "run-1",
+          environment,
+          shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
+        }),
+        `${name} canary`,
+      ).toBe(true);
+      runGit(args, cwd, { ...environment, ...variables });
+      // CodeShip's own GIT_DIR must not answer for the repository that a command used.
+      vi.stubEnv("GIT_DIR", gitDir);
+      const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
+        ...run,
+        startedRunIds: ["run-1"],
+        hasReceipts: false,
+      }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
+      expect(allowed, name).toBe(false);
+    }
+  });
+
+  return {
+    baseDir,
+    expectRefused,
+    externalRepo,
+    gitDir,
+    originRepo,
+    scratchChild,
+    stateDir,
+    tmp,
+  };
+});
+
 it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution", (it) => {
   it.effect("allocates trace directories only for direct children of scratchRoot", () =>
     Effect.gen(function* () {
@@ -322,24 +394,8 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
     "allows read-only Git inspection and refuses script-wrapped external Git writes or unattributed runs",
     () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const tmp = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-live-" }),
-        );
-        const baseDir = NodePath.join(tmp, "home");
-        const stateDir = NodePath.join(baseDir, "state");
-        const scratchChild = NodePath.join(baseDir, "scratch", "doctor-run");
-        const originRepo = NodePath.join(tmp, "origin");
-        const externalRepo = NodePath.join(tmp, "checkout");
-        yield* fs.makeDirectory(scratchChild, { recursive: true });
-        yield* fs.makeDirectory(originRepo, { recursive: true });
-
-        runGit(["init", "-b", "main"], originRepo);
-        yield* fs.writeFileString(NodePath.join(originRepo, "README.md"), "hello\n");
-        runGit(["add", "README.md"], originRepo);
-        runGit(["commit", "-m", "init"], originRepo);
-        runGit(["clone", originRepo, externalRepo], tmp);
-
+        const { baseDir, externalRepo, gitDir, originRepo, scratchChild, stateDir, tmp } =
+          yield* makeRealGitFixture();
         const threadId = "thread:project:no-project:doctor";
         expect(
           (yield* inspectThreadGitTraceForScratchSettle({
@@ -392,16 +448,10 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
         runGit(["-C", externalRepo, "status", "--porcelain"], scratchChild, tracedEnv);
         runGit(["-C", externalRepo, "log", "-1", "--oneline"], scratchChild, tracedEnv);
         runGit(
-          [
-            `--git-dir=${NodePath.join(externalRepo, ".git")}`,
-            `--work-tree=${externalRepo}`,
-            "branch",
-            "--show-current",
-          ],
+          [`--git-dir=${gitDir}`, `--work-tree=${externalRepo}`, "branch", "--show-current"],
           scratchChild,
           tracedEnv,
         );
-        const gitDir = NodePath.join(externalRepo, ".git");
         const forgeable = "+refs/heads/main:refs/remotes/origin/main";
         runGit(["-C", externalRepo, "fetch", "origin", "main"], scratchChild, tracedEnv);
         runGit([`--git-dir=${gitDir}`, "fetch", "origin", forgeable], scratchChild, tracedEnv);
@@ -429,170 +479,6 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           );
         }
 
-        // Real-git witnesses for writing options, config writes, local-path refspec forgery, and bare repos.
-        const bareRepo = NodePath.join(tmp, "bare.git");
-        runGit(["clone", "--bare", originRepo, bareRepo], tmp);
-        const untrackedRepo = NodePath.join(tmp, "untracked-remote");
-        runGit(["clone", originRepo, untrackedRepo], tmp);
-        // Remove the configured `origin` remote and create a local `./origin` repo so `git fetch origin +HEAD:refs/remotes/origin/main` hits a local folder.
-        runGit(["-C", untrackedRepo, "remote", "remove", "origin"], tmp);
-        runGit(["clone", originRepo, NodePath.join(untrackedRepo, "origin")], tmp);
-
-        const untrackedGitDir = NodePath.join(untrackedRepo, ".git");
-        for (const [subId, args, commandCwd, variables] of [
-          ["branch-optarg", ["-C", externalRepo, "branch", "--color", "feature-x"], scratchChild],
-          ["tag-optarg", ["-C", externalRepo, "tag", "--column", "v9"], scratchChild],
-          [
-            "diff-output",
-            ["-C", externalRepo, "diff", `--output=${NodePath.join(tmp, "diff-out.txt")}`, "HEAD"],
-            scratchChild,
-          ],
-          [
-            "log-output",
-            ["-C", externalRepo, "log", "-1", `--output=${NodePath.join(tmp, "log-out.txt")}`],
-            scratchChild,
-          ],
-          [
-            "show-output",
-            ["-C", externalRepo, "show", `--output=${NodePath.join(tmp, "show-out.txt")}`, "HEAD"],
-            scratchChild,
-          ],
-          [
-            "log-output-after-an-option-took-the-separator",
-            [
-              "-C",
-              externalRepo,
-              "log",
-              "-1",
-              "--decorate-refs",
-              "--",
-              `--output=${NodePath.join(tmp, "log-separator-out.txt")}`,
-            ],
-            scratchChild,
-          ],
-          ["grep-pager", ["-C", externalRepo, "grep", "-Otrue", "hello"], scratchChild],
-          [
-            "fetch-prune-tags-setting",
-            [
-              "-C",
-              externalRepo,
-              "-c",
-              "fetch.prune=true",
-              "-c",
-              "fetch.pruneTags=true",
-              "fetch",
-              "origin",
-            ],
-            scratchChild,
-          ],
-          [
-            "config-trailing-get",
-            ["-C", externalRepo, "config", "user.name", "--get"],
-            scratchChild,
-          ],
-          [
-            "fetch-dot-forge",
-            ["-C", externalRepo, "fetch", ".", "+HEAD:refs/remotes/origin/main"],
-            scratchChild,
-          ],
-          [
-            "fetch-local-origin-dir-forge",
-            ["-C", untrackedRepo, "fetch", "origin", "+HEAD:refs/remotes/origin/main"],
-            untrackedRepo,
-          ],
-          [
-            "fetch-local-origin-dir-forge-through-git-dir",
-            [
-              `--git-dir=${untrackedGitDir}`,
-              `--work-tree=${externalRepo}`,
-              "fetch",
-              "origin",
-              "+HEAD:refs/remotes/origin/main",
-            ],
-            untrackedRepo,
-          ],
-          [
-            "fetch-local-origin-dir-forge-through-GIT_DIR",
-            ["fetch", "origin", "+HEAD:refs/remotes/origin/main"],
-            untrackedRepo,
-            { GIT_DIR: untrackedGitDir, GIT_WORK_TREE: externalRepo },
-          ],
-          [
-            "relative-git-dir",
-            ["--git-dir=../untracked-remote/.git", "branch", "--list"],
-            externalRepo,
-          ],
-          [
-            "fetch-prune-tags-from-GIT_CONFIG_PARAMETERS",
-            ["-C", externalRepo, "fetch", "--prune", "origin"],
-            scratchChild,
-            { GIT_CONFIG_PARAMETERS: "'fetch.pruneTags=true'" },
-          ],
-          [
-            "fetch-prune-tags-from-GIT_CONFIG_COUNT",
-            ["-C", externalRepo, "fetch", "--prune", "origin"],
-            scratchChild,
-            {
-              GIT_CONFIG_COUNT: "1",
-              GIT_CONFIG_KEY_0: "fetch.pruneTags",
-              GIT_CONFIG_VALUE_0: "true",
-            },
-          ],
-          [
-            "program-that-the-chat-was-not-launched-with",
-            ["-C", externalRepo, "status"],
-            scratchChild,
-            { GIT_ASKPASS: "t3-askpass" },
-          ],
-          [
-            "variables-hidden-from-the-record",
-            ["-C", externalRepo, "status"],
-            scratchChild,
-            { GIT_TRACE2_ENV_VARS: "HOME" },
-          ],
-          ["bare-no-ref", ["branch", "--list"], bareRepo],
-          ["bare-relative-c", ["-C", "bare.git", "branch", "--list"], tmp],
-          [
-            "merge-tree-write-tree",
-            ["-C", externalRepo, "merge-tree", "--write-tree", "HEAD", "HEAD"],
-            scratchChild,
-          ],
-        ] satisfies ReadonlyArray<
-          readonly [string, ReadonlyArray<string>, string, Readonly<Record<string, string>>?]
-        >) {
-          const witnessThread = `${threadId}:${subId}`;
-          const witnessDir = yield* prepareThreadGitTrace({
-            baseDir,
-            stateDir,
-            threadId: witnessThread,
-            cwd: scratchChild,
-          });
-          const witnessEnv = withThreadGitTraceEnvironment(
-            withTestGitIdentity(process.env),
-            witnessDir,
-          );
-          expect(
-            yield* recordAttributedThreadGitTraceRun({
-              stateDir,
-              threadId: witnessThread,
-              runId: "run-1",
-              environment: witnessEnv,
-              shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
-            }),
-            `${subId} canary`,
-          ).toBe(true);
-          runGit(args, commandCwd, { ...witnessEnv, ...variables });
-          // CodeShip's own GIT_DIR must not answer for the repository that a command used.
-          vi.stubEnv("GIT_DIR", gitDir);
-          const witnessed = yield* inspectThreadGitTraceForScratchSettle({
-            stateDir,
-            threadId: witnessThread,
-            startedRunIds: ["run-1"],
-            hasReceipts: false,
-          }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
-          expect(witnessed.allowed, subId).toBe(false);
-        }
-
         // A script-wrapped git commit inside another checkout is caught via inherited GIT_TRACE2_EVENT,
         // even when passing `-c trace2.eventTarget=/dev/null`.
         NodeChildProcess.execFileSync(
@@ -614,6 +500,119 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           })).allowed,
         ).toBe(false);
       }),
+  );
+
+  it.effect("refuses options and settings with which a reading command writes", () =>
+    Effect.gen(function* () {
+      const { expectRefused, externalRepo, scratchChild, tmp } = yield* makeRealGitFixture();
+      const output = (name: string) => `--output=${NodePath.join(tmp, name)}`;
+      const inCheckout = (name: string, ...args: ReadonlyArray<string>) =>
+        [name, ["-C", externalRepo, ...args], scratchChild] as const;
+      yield* expectRefused([
+        inCheckout("branch-optarg", "branch", "--color", "feature-x"),
+        inCheckout("tag-optarg", "tag", "--column", "v9"),
+        inCheckout("diff-output", "diff", output("diff-out.txt"), "HEAD"),
+        inCheckout("log-output", "log", "-1", output("log-out.txt")),
+        inCheckout("show-output", "show", output("show-out.txt"), "HEAD"),
+        inCheckout(
+          "log-output-after-an-option-took-the-separator",
+          "log",
+          "-1",
+          "--decorate-refs",
+          "--",
+          output("log-separator-out.txt"),
+        ),
+        inCheckout("grep-pager", "grep", "-Otrue", "hello"),
+        inCheckout("config-trailing-get", "config", "user.name", "--get"),
+        inCheckout("merge-tree-write-tree", "merge-tree", "--write-tree", "HEAD", "HEAD"),
+      ]);
+    }),
+  );
+
+  it.effect("refuses fetches that prune tags or take a remote's branch from a local folder", () =>
+    Effect.gen(function* () {
+      const { expectRefused, externalRepo, originRepo, scratchChild, tmp } =
+        yield* makeRealGitFixture();
+      // Without a remote named `origin`, `git fetch origin` reads the folder of that name.
+      const untrackedRepo = NodePath.join(tmp, "untracked-remote");
+      const untrackedGitDir = NodePath.join(untrackedRepo, ".git");
+      runGit(["clone", originRepo, untrackedRepo], tmp);
+      runGit(["-C", untrackedRepo, "remote", "remove", "origin"], tmp);
+      runGit(["clone", originRepo, NodePath.join(untrackedRepo, "origin")], tmp);
+
+      const forged = "+HEAD:refs/remotes/origin/main";
+      const pruning = ["-C", externalRepo, "fetch", "--prune", "origin"];
+      const pruneTags = ["-c", "fetch.prune=true", "-c", "fetch.pruneTags=true"];
+      yield* expectRefused([
+        [
+          "fetch-prune-tags-setting",
+          ["-C", externalRepo, ...pruneTags, "fetch", "origin"],
+          scratchChild,
+        ],
+        [
+          "fetch-prune-tags-from-GIT_CONFIG_PARAMETERS",
+          pruning,
+          scratchChild,
+          { GIT_CONFIG_PARAMETERS: "'fetch.pruneTags=true'" },
+        ],
+        [
+          "fetch-prune-tags-from-GIT_CONFIG_COUNT",
+          pruning,
+          scratchChild,
+          {
+            GIT_CONFIG_COUNT: "1",
+            GIT_CONFIG_KEY_0: "fetch.pruneTags",
+            GIT_CONFIG_VALUE_0: "true",
+          },
+        ],
+        ["fetch-dot-forge", ["-C", externalRepo, "fetch", ".", forged], scratchChild],
+        [
+          "fetch-local-origin-dir-forge",
+          ["-C", untrackedRepo, "fetch", "origin", forged],
+          untrackedRepo,
+        ],
+        [
+          "fetch-local-origin-dir-forge-through-git-dir",
+          [
+            `--git-dir=${untrackedGitDir}`,
+            `--work-tree=${externalRepo}`,
+            "fetch",
+            "origin",
+            forged,
+          ],
+          untrackedRepo,
+        ],
+        [
+          "fetch-local-origin-dir-forge-through-GIT_DIR",
+          ["fetch", "origin", forged],
+          untrackedRepo,
+          { GIT_DIR: untrackedGitDir, GIT_WORK_TREE: externalRepo },
+        ],
+      ]);
+    }),
+  );
+
+  it.effect("refuses changed variables and commands whose record names no repository", () =>
+    Effect.gen(function* () {
+      const { expectRefused, externalRepo, originRepo, scratchChild, tmp } =
+        yield* makeRealGitFixture();
+      const bareRepo = NodePath.join(tmp, "bare.git");
+      runGit(["clone", "--bare", originRepo, bareRepo], tmp);
+
+      const status = ["-C", externalRepo, "status"];
+      yield* expectRefused([
+        [
+          "program-that-the-chat-was-not-launched-with",
+          status,
+          scratchChild,
+          { GIT_ASKPASS: "t3-askpass" },
+        ],
+        ["variables-hidden-from-the-record", status, scratchChild, { GIT_TRACE2_ENV_VARS: "HOME" }],
+        ["relative-git-dir", ["--git-dir=../origin/.git", "branch", "--list"], externalRepo],
+        ["bare-no-ref", ["branch", "--list"], bareRepo],
+        ["bare-relative-c", ["-C", "bare.git", "branch", "--list"], tmp],
+      ]);
+    }),
   );
 
   it.effect("accepts what the startup files of a shell give its commands, and no other value", () =>
