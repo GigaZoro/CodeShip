@@ -98,8 +98,8 @@ Set `CHECK_CHANGED_SLOT_PRIORITY=1` (as a leased upstream-sync check does) to wa
 Those variables, `CHECK_CHANGED_SLOT_BUDGET`, and `CHECK_CHANGED_FAIL_FAST` are stripped from spawned step and test environments.
 A run under the landing turn stops every remaining step at its first failure instead, since it can no longer pass: the first step to end
 `FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
-once that cache reaches 1 GiB, runs start a new one, and a cache is removed after three days
-without a run.
+once that cache reaches 1 GiB, runs start a new one. A replaced cache is removed 13 hours after its last run started,
+and the newest cache of an install after three days without a run.
 While the tests run, the step publishes the groups that passed every 15 seconds whenever HEAD and runtime inputs match,
 and again when it ends, even after a timeout or interruption.
 A mid-run difference (such as a short-lived test scratch executable) holds back only that publish, and later clean checks resume publishing;

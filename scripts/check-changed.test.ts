@@ -1183,6 +1183,41 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("removes a replaced test cache once no run can still use it", () =>
+    Effect.gen(function* () {
+      const partitions = NodePath.join(yield* slotDirectory, "tests");
+      const hour = 60 * 60 * 1000;
+      const now = Date.UTC(2026, 0, 10);
+      yield* TestClock.setTime(now);
+      for (const [entry, age] of [
+        ["install.8", 14 * hour],
+        ["install.9", 12 * hour],
+        ["install.10", 14 * hour],
+        ["other.1", 14 * hour],
+        ["other.2", 48 * hour],
+      ] as const) {
+        const version = NodePath.join(partitions, entry, "v18");
+        NodeFS.mkdirSync(version, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(version, "cache.db"), "x".repeat(16));
+        const used = (now - age) / 1000;
+        NodeFS.utimesSync(NodePath.join(partitions, entry), used, used);
+      }
+      yield* testCachePartition(partitions, "install", 32);
+      const kept = NodeFS.readdirSync(partitions).toSorted();
+      const used = (now - 14 * hour) / 1000;
+      NodeFS.utimesSync(NodePath.join(partitions, "install.10"), used, used);
+      yield* testCachePartition(partitions, "install", 16);
+      const keptAfterRollover = NodeFS.readdirSync(partitions).toSorted();
+      assert.deepStrictEqual(
+        [kept, keptAfterRollover],
+        [
+          ["install.10", "install.9", "other.2"],
+          ["install.11", "install.9", "other.2"],
+        ],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("starts the install's next test cache once its newest reaches the size limit", () =>
     Effect.gen(function* () {
       const partitions = NodePath.join(yield* slotDirectory, "tests");

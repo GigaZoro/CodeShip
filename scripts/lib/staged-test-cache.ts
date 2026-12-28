@@ -399,8 +399,13 @@ const seedCache = Effect.fn("checkChanged.seedTestCache")(
     effect.pipe(Effect.catch((error) => Console.warn(`Could not seed test cache: ${error}`))),
 );
 
-// Longer than any run lasts, so no running test step loses the partition it seeded from.
-const unusedPartitionLimit = 3 * 24 * 60 * 60 * 1000;
+const hour = 60 * 60 * 1000;
+// A branch with another install may come back, so its newest generation outlives a weekend.
+const unusedPartitionLimit = 3 * 24 * hour;
+// No new run opens a replaced generation. A run marks its partition when it starts and CodeShip
+// stops a command after 12 hours, so no running test step loses the partition it publishes to.
+const replacedPartitionLimit = 13 * hour;
+const generationName = /^(.+)\.(0|[1-9][0-9]*)$/;
 // A run holds the lock for milliseconds, so one that finds it taken gets it soon. One held longer
 // than the wait belongs to a stalled run, and this run keeps its own cache rather than wait on it.
 const partitionLockRetry = "100 millis";
@@ -465,22 +470,32 @@ export const testCachePartition = Effect.fn("checkChanged.testCachePartition")(
     const { name, partition, previous, full, others } = yield* Effect.try({
       try: () => {
         const entries = NodeFS.readdirSync(partitions);
-        const generations = entries.flatMap((entry) => {
-          const generation = entry.startsWith(`${install}.`) ? entry.slice(install.length + 1) : "";
-          return /^(?:0|[1-9][0-9]*)$/.test(generation) ? [Number(generation)] : [];
+        const newestByInstall = new Map<string, number>();
+        const generations = entries.map((entry) => {
+          const match = generationName.exec(entry);
+          if (!match) return { entry };
+          const owner = match[1]!;
+          const generation = Number(match[2]);
+          newestByInstall.set(owner, Math.max(generation, newestByInstall.get(owner) ?? 0));
+          return { entry, owner, generation };
         });
-        const newest = Math.max(0, ...generations);
+        const newest = newestByInstall.get(install) ?? 0;
         const previous = NodePath.join(partitions, `${install}.${newest}`);
         const full = cacheBytes(previous) >= limit;
         const name = `${install}.${full ? newest + 1 : newest}`;
         const partition = NodePath.join(partitions, name);
         if (!full) NodeFS.mkdirSync(partition, { recursive: true });
+        newestByInstall.set(install, full ? newest + 1 : newest);
         return {
           name,
           partition,
           previous,
           full,
-          others: entries.filter((entry) => entry !== name),
+          others: generations.flatMap(({ entry, owner, generation }) => {
+            if (entry === name) return [];
+            const replaced = owner !== undefined && generation < newestByInstall.get(owner)!;
+            return [{ entry, limit: replaced ? replacedPartitionLimit : unusedPartitionLimit }];
+          }),
         };
       },
       catch: String,
@@ -559,12 +574,12 @@ export const testCachePartition = Effect.fn("checkChanged.testCachePartition")(
       },
       catch: String,
     });
-    for (const entry of others) {
+    for (const { entry, limit: unusedLimit } of others) {
       const other = NodePath.join(partitions, entry);
       yield* Effect.try({
         try: () => {
           const used = NodeFS.statSync(other, { throwIfNoEntry: false })?.mtimeMs ?? now;
-          if (now - used > unusedPartitionLimit) {
+          if (now - used > unusedLimit) {
             NodeFS.rmSync(other, { recursive: true, force: true });
           }
         },
