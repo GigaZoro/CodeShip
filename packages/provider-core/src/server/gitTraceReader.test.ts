@@ -24,7 +24,7 @@ const RUN_KEY = "a".repeat(64);
 
 /** Judges records of a chat; a run that is named must have reported how it was launched. */
 const judge = (records: ReadonlyArray<string>, runKeys: ReadonlyArray<string> = []) =>
-  judgeTrace2Files(records.map(inspectTrace2File), new Set(runKeys));
+  judgeTrace2Files(records.map(inspectTrace2File), new Set(runKeys), []);
 
 /** The variables that Git reports with a command, its own list first. */
 const reported = (environment: Readonly<Record<string, string>>) =>

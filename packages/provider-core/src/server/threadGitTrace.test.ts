@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnExecutableWithNode } from "@t3tools/shared/shell";
+import { gitForWindowsBash, resolveSpawnExecutableWithNode } from "@t3tools/shared/shell";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { attachWindowsJob, type WindowsJob } from "@t3tools/shared/windowsJob";
 import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
@@ -44,6 +44,10 @@ const powerShell = await resolveSpawnExecutableWithNode(
   HostProcess.Platform.defaultValue(),
   process.env,
 );
+
+const bash = isWindowsHost
+  ? gitForWindowsBash((await resolveSpawnExecutableWithNode("git", "win32", process.env)) ?? "")
+  : "/bin/bash";
 
 /** A busy test machine can use up the few seconds production gives the probes. */
 const recordAttributedThreadGitTraceRun = (input: Parameters<typeof recordRun>[0]) =>
@@ -612,6 +616,68 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
       }),
   );
 
+  it.effect("accepts what the startup files of a shell give its commands, and no other value", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmp = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-login-" }),
+      );
+      const baseDir = NodePath.join(tmp, "home");
+      const stateDir = NodePath.join(baseDir, "state");
+      const scratchChild = NodePath.join(baseDir, "scratch", "login-run");
+      const userHome = NodePath.join(tmp, "user-home");
+      const repo = NodePath.join(tmp, "repo");
+      for (const dir of [scratchChild, userHome, repo]) {
+        yield* fs.makeDirectory(dir, { recursive: true });
+      }
+      runGit(["init", "-b", "main"], repo);
+      // Git Bash also hands Git such a path in Windows form, and its own profile sets SSH_ASKPASS.
+      yield* fs.writeFileString(
+        NodePath.join(userHome, ".bash_profile"),
+        'export XDG_CONFIG_HOME="$HOME/.config" GIT_PAGER="/usr/bin/less -R"\n',
+      );
+      const threadId = "thread:login-shell";
+      const run = { stateDir, threadId, runId: "run-login" };
+      const eventsDir = yield* prepareThreadGitTrace({
+        baseDir,
+        stateDir,
+        threadId,
+        cwd: scratchChild,
+      });
+      const environment = withThreadGitTraceEnvironment(
+        { ...withTestGitIdentity(process.env), HOME: userHome },
+        eventsDir,
+      );
+      expect(
+        yield* recordAttributedThreadGitTraceRun({
+          ...run,
+          environment,
+          shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
+        }),
+      ).toBe(true);
+      const allowedAfter = Effect.fnUntraced(function* (flag: string, command: string) {
+        NodeChildProcess.execFileSync(bash!, [flag, command], {
+          cwd: scratchChild,
+          env: environment,
+          ...GIT_CALL_LIMITS,
+          windowsHide: true,
+          stdio: "pipe",
+        });
+        const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
+          stateDir,
+          threadId,
+          startedRunIds: [run.runId],
+          hasReceipts: true,
+        });
+        return allowed;
+      });
+      const status = `git -C '${repo}' status --short`;
+      expect(yield* allowedAfter("-c", status)).toBe(true);
+      expect(yield* allowedAfter("-lc", status)).toBe(true);
+      expect(yield* allowedAfter("-lc", `GIT_PAGER=less ${status}`)).toBe(false);
+    }),
+  );
+
   it.effect("refuses runs whose provider hook folder held, gained or lost anything", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -799,7 +865,10 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           const paths = threadGitTracePaths(stateDir, threadId);
           yield* fs.makeDirectory(paths.runsDir, { recursive: true });
           const { threadGitTraceKey } = yield* Effect.promise(() => import("./threadGitTrace.ts"));
-          yield* fs.writeFileString(NodePath.join(paths.runsDir, threadGitTraceKey("run-ro")), "");
+          yield* fs.writeFileString(
+            NodePath.join(paths.runsDir, threadGitTraceKey("run-ro")),
+            JSON.stringify({ hookEnvironmentDir: null, shellValues: [] }),
+          );
           expect(
             (yield* inspectThreadGitTraceForScratchSettle({
               stateDir,

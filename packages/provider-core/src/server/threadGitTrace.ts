@@ -25,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
@@ -38,6 +39,7 @@ import {
   type Trace2FileInspection,
   inspectTrace2File,
   judgeTrace2Files,
+  launchValuesOf,
 } from "./gitTraceReader.ts";
 import { SCRATCH_FOLDER_NAME } from "./ProviderHost.ts";
 
@@ -1111,6 +1113,10 @@ const shellStartupKey = ({ path, kind }: StartableShell, environment: ReportedEn
     ),
   );
 
+/**
+ * What Git got from the shells of a run, or null when one of them could keep a command off the
+ * record. Startup files set variables, and Git Bash gives POSIX paths to Git as Windows paths.
+ */
 const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
   readonly fileSystem: FileSystem.FileSystem;
   readonly rootDir: string;
@@ -1142,7 +1148,7 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
       "skipped attributed thread git trace run because a setting changes the programs commands run in",
       { ...logContext, setting: unprobedSetting },
     );
-    return false;
+    return null;
   }
 
   let probes: ReadonlyArray<ShellProbeSpec> | undefined;
@@ -1169,7 +1175,7 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
       "skipped attributed thread git trace run because provider shell could not be verified",
       logContext,
     );
-    return false;
+    return null;
   }
 
   // Untrimmed, as shells pass it on.
@@ -1256,8 +1262,10 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
 
   const reported: Array<ReportedEnvironment> = [];
   const probedStartups = new Set<string>();
+  const shellValues = new Set<string>();
   for (const result of results) {
-    if (result === undefined) return false;
+    if (result === undefined) return null;
+    for (const value of result.canaries.flatMap(launchValuesOf)) shellValues.add(value);
     if (!result.spec.startsShells) continue;
     reported.push(...result.canaries);
     for (const shell of shellsStartableFrom(
@@ -1281,11 +1289,21 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
         "shell startup lets a command start shells in a way no probe has covered",
         { ...logContext, shell: shell.path },
       );
-      return false;
+      return null;
     }
   }
-  return true;
+  return [...shellValues];
 });
+
+/** Written once a run is proven to be recorded: what its inspection has to know about its launch. */
+const RunMarker = Schema.fromJsonString(
+  Schema.Struct({
+    hookEnvironmentDir: Schema.NullOr(Schema.String),
+    shellValues: Schema.Array(Schema.String),
+  }),
+);
+const encodeRunMarker = Schema.encodeEffect(RunMarker);
+const decodeRunMarker = Schema.decodeUnknownEffect(RunMarker);
 
 /** Whether `dir` is there and holds nothing. */
 const isEmptyDirectory = (fileSystem: FileSystem.FileSystem, dir: string) =>
@@ -1411,7 +1429,7 @@ export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recor
       );
       return false;
     }
-    const shellVerified = yield* verifyShellGitTraceProbes({
+    const shellValues = yield* verifyShellGitTraceProbes({
       fileSystem,
       rootDir,
       threadId: input.threadId,
@@ -1423,13 +1441,14 @@ export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recor
       probeTimeoutMs,
       remainingBudgetMs,
     });
-    if (!shellVerified) {
-      return false;
-    }
+    if (shellValues === null) return false;
     yield* makePrivateDirectory(fileSystem, runsDir);
     yield* fileSystem.writeFileString(
       NodePath.join(runsDir, runKey),
-      input.hookEnvironmentDir ?? "",
+      yield* encodeRunMarker({
+        hookEnvironmentDir: input.hookEnvironmentDir ?? null,
+        shellValues,
+      }),
     );
     return true;
   },
@@ -1493,14 +1512,20 @@ export const inspectThreadGitTraceForScratchSettle = Effect.fn(
     const fileSystem = yield* FileSystem.FileSystem;
     const { eventsDir, runsDir } = threadGitTracePaths(input.stateDir, input.threadId);
     const expectedRunKeys = new Set(input.startedRunIds.map(threadGitTraceKey));
+    const shellValues: Array<string> = [];
     for (const runKey of expectedRunKeys) {
-      const hookEnvironmentDir = yield* fileSystem
+      const contents = yield* fileSystem
         .readFileString(NodePath.join(runsDir, runKey))
         .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
-      if (hookEnvironmentDir === null) return denied;
-      if (hookEnvironmentDir !== "" && !(yield* isEmptyDirectory(fileSystem, hookEnvironmentDir))) {
+      if (contents === null) return denied;
+      const marker = yield* decodeRunMarker(contents);
+      if (
+        marker.hookEnvironmentDir !== null &&
+        !(yield* isEmptyDirectory(fileSystem, marker.hookEnvironmentDir))
+      ) {
         return denied;
       }
+      shellValues.push(...marker.shellValues);
     }
     const eventsStat = yield* fileSystem
       .stat(eventsDir)
@@ -1526,7 +1551,7 @@ export const inspectThreadGitTraceForScratchSettle = Effect.fn(
       if (!inspected.readOnly) return denied;
       files.push(inspected);
     }
-    const judged = judgeTrace2Files(files, expectedRunKeys);
+    const judged = judgeTrace2Files(files, expectedRunKeys, shellValues);
     if (judged === null) return denied;
     for (const { repositories, remote } of judged.explicitFetchRemotes) {
       if (repositories.length === 0) return denied;

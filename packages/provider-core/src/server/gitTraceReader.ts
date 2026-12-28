@@ -21,8 +21,8 @@ const TRACE_SWITCH = /^(?:\d|true|false)$/iu;
 
 /**
  * Variables that make a command that only reads start a program, write a file, or use other settings
- * or other data. Each may have the value the chat was launched with, because the user chose that
- * one, or a value that matches the pattern here.
+ * or other data. Each may have the value that the chat was launched with or that the startup files of
+ * its shells set, because the user chose that one, or a value that matches the pattern here.
  */
 const LAUNCH_VALUE_ONLY: Readonly<Record<string, RegExp | null>> = {
   // Where Git finds its settings, which can name programs.
@@ -315,17 +315,19 @@ function recordedGitDir(summary: Trace2SidSummary): string | null | undefined {
   return gitDir === "." && summary.defRepoPaths.length === 0 ? null : undefined;
 }
 
-/** The variables whose value must be the one the chat was launched with, or null when one is refused. */
-function launchValuesToConfirm(
-  environment: ReportedEnvironment,
-): ReadonlyArray<readonly [name: string, value: string]> | null {
+/** Each variable of `LAUNCH_VALUE_ONLY` whose value is not harmless by itself, as `NAME=value`. */
+export const launchValuesOf = (environment: ReportedEnvironment): ReadonlyArray<string> =>
+  Object.entries(LAUNCH_VALUE_ONLY).flatMap(([name, harmless]) => {
+    const value = environment[name];
+    return value === undefined || harmless?.test(value) ? [] : [`${name}=${value}`];
+  });
+
+/** The values that a command may only have from its launch, or null when it is refused anyway. */
+function launchValuesToConfirm(environment: ReportedEnvironment): ReadonlyArray<string> | null {
   const report = environment[GIT_TRACE2_ENV_VARS_ENV];
   if (report !== COMMAND_REPORT && !report?.startsWith(`${COMMAND_REPORT},`)) return null;
   if (!configKeysInEnvironment(environment)?.every(isSafeGitConfigOverrideKey)) return null;
-  return Object.entries(LAUNCH_VALUE_ONLY).flatMap(([name, harmless]) => {
-    const value = environment[name];
-    return value === undefined || harmless?.test(value) ? [] : [[name, value] as const];
-  });
+  return launchValuesOf(environment);
 }
 
 export interface ParsedGitGlobalArgv {
@@ -1016,8 +1018,8 @@ export interface Trace2FileInspection {
     readonly environment: ReportedEnvironment;
   }>;
   readonly explicitFetchRemotes: ReadonlyArray<ExplicitFetchRemoteCheck>;
-  /** Variables that make `readOnly` hold only where the chat was launched with these values. */
-  readonly launchValues: ReadonlyArray<readonly [name: string, value: string]>;
+  /** `readOnly` holds only where the chat or one of its shells was started with these. */
+  readonly launchValues: ReadonlyArray<string>;
 }
 
 export function inspectTrace2File(contents: string): Trace2FileInspection {
@@ -1038,7 +1040,7 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
   const referencedPaths = new Set<string>();
   const canaries: Array<{ runKey: string; environment: ReportedEnvironment }> = [];
   const explicitFetchRemotes: Array<ExplicitFetchRemoteCheck> = [];
-  const launchValues: Array<readonly [name: string, value: string]> = [];
+  const launchValues: Array<string> = [];
   for (const line of completeLines) {
     if (line === "") continue;
     let parsed: unknown;
@@ -1173,26 +1175,27 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
 
 /**
  * What the commands of a chat read, or null unless each of them only read. `runKeys` names the runs
- * that have to have reported how they were launched. A caller still has to check that every name in
- * `explicitFetchRemotes` is a remote of its repository.
+ * that have to have reported how they were launched, and `shellValues` holds what their shells gave
+ * to Git. A caller still has to check that every name in `explicitFetchRemotes` is a remote of its
+ * repository.
  */
 export function judgeTrace2Files(
   files: ReadonlyArray<Trace2FileInspection>,
   runKeys: ReadonlySet<string>,
+  shellValues: ReadonlyArray<string>,
 ): Pick<Trace2FileInspection, "referencedPaths" | "explicitFetchRemotes"> | null {
   const launches = files
     .flatMap(({ canaries }) => canaries)
     .filter(({ runKey }) => runKeys.has(runKey));
   const reportedRuns = new Set(launches.map(({ runKey }) => runKey));
   if (reportedRuns.size !== runKeys.size) return null;
-  const launchedWith = new Set(
-    launches.flatMap(({ environment }) =>
-      Object.entries(environment).map(([name, value]) => `${name}=${value}`),
-    ),
-  );
+  const launchedWith = new Set([
+    ...launches.flatMap(({ environment }) => launchValuesOf(environment)),
+    ...shellValues,
+  ]);
   const onlyRead = files.every(
     ({ readOnly, launchValues }) =>
-      readOnly && launchValues.every(([name, value]) => launchedWith.has(`${name}=${value}`)),
+      readOnly && launchValues.every((value) => launchedWith.has(value)),
   );
   if (!onlyRead) return null;
   return {
