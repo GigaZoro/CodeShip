@@ -10,6 +10,7 @@ import {
 import * as Effect from "effect/Effect";
 
 import {
+  CLAUDE_CODE_DEFAULT_EFFORT,
   getClaudeCatalogModelCapabilities,
   normalizeClaudeCatalogEffort,
   resolveClaudeCatalogApiModelId,
@@ -41,7 +42,7 @@ export function verifyClaudeModelSelection(
   catalog: ClaudeModelCatalog,
 ): Effect.Effect<CompiledClaudeModelSelection, ProviderOptionSelectionError> {
   const rawEffort = getModelSelectionStringOptionValue(selection, "effort")?.trim();
-  if (rawEffort && rawEffort.length > 0) {
+  if (rawEffort && rawEffort !== CLAUDE_CODE_DEFAULT_EFFORT) {
     const catalogModel = resolveClaudeCatalogModel(catalog, selection.model);
     const capabilities = getClaudeCatalogModelCapabilities(catalog, selection.model);
     const descriptors = getProviderOptionDescriptors({ caps: capabilities });

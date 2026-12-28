@@ -341,7 +341,6 @@ describe("Claude model catalog", () => {
     const base = BUNDLED_CLAUDE_MODEL_CATALOG;
     const report = { value: "opus", resolvedModel: "claude-opus-9-10" };
     assert.strictEqual(withClaudeCodeModelRoutes(base, [report], ["opus"]), base);
-    assert.strictEqual(withClaudeCodeModelRoutes(base, [report], [report.resolvedModel]), base);
     assert.strictEqual(
       withClaudeCodeModelRoutes(base, [
         { ...report, resolvedModel: "claude-sonnet-9-10" },
@@ -349,6 +348,125 @@ describe("Claude model catalog", () => {
         { ...report, value: "opus[invalid]" },
       ]),
       base,
+    );
+  });
+
+  it.each([
+    "us.anthropic.claude-opus-9-10-v1",
+    "us.anthropic.claude-opus-9-10-20260101-v1:0",
+    "claude-opus-9-10@20260101",
+  ])("offers Auto a release reported only under a backend id (%s)", (value) => {
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const reports = [value, `${value}[1m]`].map((id) => ({
+      value: id,
+      resolvedModel: id,
+      displayName: "Opus",
+      description: "",
+      supportsEffort: true,
+      supportedEffortLevels: ["xhigh" as const],
+    }));
+    const catalog = withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, reports);
+    const models = resolveClaudeModelsForVersion(catalog, "9.9.9");
+    assert.strictEqual(
+      resolveQuotaAwareAutoProfile({ driver: CLAUDE, instanceId, models })?.model,
+      "claude-opus-9-10",
+    );
+    assert.deepStrictEqual(
+      models.filter(({ slug }) => slug.includes("opus-9")).map(({ slug, name }) => [slug, name]),
+      [["claude-opus-9-10", "Claude Opus 9.10"]],
+    );
+    assert.strictEqual(
+      resolveClaudeCatalogApiModelId(catalog, { instanceId, model: "claude-opus-9-10" }),
+      value,
+    );
+    assert.strictEqual(resolveClaudeModelSlug(catalog, value), "claude-opus-9-10");
+    assert.strictEqual(
+      resolveClaudeModelSlug(catalog, "opus"),
+      resolveClaudeModelSlug(BUNDLED_CLAUDE_MODEL_CATALOG, "opus"),
+    );
+    assert.deepStrictEqual(claudeReportedModels(catalog, [], reports), []);
+  });
+
+  it("lists a release once when an alias and a backend id both report it", () => {
+    const backendId = "us.anthropic.claude-opus-9-10-v1";
+    const alias = { value: "opus", resolvedModel: backendId };
+    const direct = { value: backendId, resolvedModel: backendId };
+    for (const reports of [
+      [alias, direct],
+      [direct, alias],
+    ]) {
+      const catalog = withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, reports);
+      assert.lengthOf(
+        catalog.models.filter(({ model }) => model.slug === "claude-opus-9-10"),
+        1,
+      );
+      assert.strictEqual(resolveClaudeModelSlug(catalog, "opus"), "claude-opus-9-10");
+      assert.strictEqual(resolveClaudeModelSlug(catalog, backendId), "claude-opus-9-10");
+    }
+  });
+
+  it("lists a release the user added by hand as built in, with the options they gave it", () => {
+    const report = { value: "opus", resolvedModel: "claude-opus-9-10" };
+    const release = (custom: Parameters<typeof withClaudeCodeModelRoutes>[2]) =>
+      withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, [report], custom).models.find(
+        ({ model }) => model.slug === "claude-opus-9-10",
+      )?.model;
+    assert.isFalse(release(["claude-opus-9-10"])?.isCustom);
+    const effort = {
+      id: "effort",
+      label: "Mine",
+      type: "select" as const,
+      options: [{ id: "high", label: "High" }],
+    };
+    const tuned = release([
+      { slug: "claude-opus-9-10", name: "Mine", capabilities: { optionDescriptors: [effort] } },
+    ]);
+    assert.isFalse(tuned?.isCustom);
+    assert.deepStrictEqual(
+      tuned?.capabilities?.optionDescriptors?.find(({ id }) => id === "effort"),
+      effort,
+    );
+  });
+
+  it("keeps the backend route of a built-in model the user also added as a custom model", () => {
+    const apiModel = (
+      customModels: Parameters<typeof scopeClaudeModelCatalog>[1],
+      report: { value: string; resolvedModel: string },
+      model: string,
+    ) =>
+      resolveClaudeCatalogApiModelId(
+        withClaudeCodeModelRoutes(
+          scopeClaudeModelCatalog(BUNDLED_CLAUDE_MODEL_CATALOG, customModels),
+          [report],
+          customModels,
+        ),
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model,
+          options: [{ id: "contextWindow", value: "200k" }],
+        },
+      );
+    const opus46 = "us.anthropic.claude-opus-4-6-v1";
+    assert.strictEqual(
+      apiModel([opus46], { value: opus46, resolvedModel: opus46 }, "claude-opus-4-6"),
+      opus46,
+    );
+    assert.strictEqual(
+      apiModel(
+        ["opus"],
+        { value: "opus", resolvedModel: "global.anthropic.claude-opus-5-5" },
+        "claude-opus-5-5",
+      ),
+      "opus",
+    );
+    const custom = "us.anthropic.claude-opus-3-9-v1";
+    assert.strictEqual(
+      apiModel(
+        [{ slug: "claude-opus-3-9", name: "Old", capabilities: { optionDescriptors: [] } }],
+        { value: custom, resolvedModel: custom },
+        "claude-opus-3-9",
+      ),
+      custom,
     );
   });
 

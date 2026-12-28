@@ -173,6 +173,9 @@ function stripClaudeContextWindowSuffix(value: string): string {
   return value.replace(/\[[^\]]*\]$/, "").trim();
 }
 
+/** The effort choice of a model only Claude Code reports: it sends none and Claude Code picks. */
+export const CLAUDE_CODE_DEFAULT_EFFORT = "default";
+
 type ReportedModel = Pick<ClaudeModelInfo, "value"> & Partial<ClaudeModelInfo>;
 
 function reportedModel(slug: string, info: ReportedModel): ServerProviderModel {
@@ -188,9 +191,8 @@ function reportedModel(slug: string, info: ReportedModel): ServerProviderModel {
               id: "effort",
               label: "Reasoning",
               type: "select",
-              // `default` is not an effort, so choosing it sends none and Claude Code picks.
               options: [
-                { id: "default", label: "Default", isDefault: true },
+                { id: CLAUDE_CODE_DEFAULT_EFFORT, label: "Default", isDefault: true },
                 ...efforts.map((id) => ({ id, label: CLAUDE_EFFORT_LABELS[id] ?? id })),
               ],
             },
@@ -254,11 +256,14 @@ function stripClaudeBackendDecoration(wireModel: string): string {
 }
 
 function claudeRelease(firstPartyModel: string) {
-  const slug = firstPartyModel.replace(/-\d{8}$/, "");
-  const family = /^claude-([a-z]+)-\d+(?:[.-]\d+)*$/.exec(slug)?.[1];
-  return family && CLAUDE_CODE_FAMILY_ALIASES.has(family)
-    ? { family, slug: slug.replaceAll(".", "-") }
-    : undefined;
+  const match = /^claude-([a-z]+)-(\d+(?:[.-]\d+)*)$/.exec(firstPartyModel.replace(/-\d{8}$/, ""));
+  const [, family, version] = match ?? [];
+  if (!family || !version || !CLAUDE_CODE_FAMILY_ALIASES.has(family)) return undefined;
+  return {
+    family,
+    slug: `claude-${family}-${version.replaceAll(".", "-")}`,
+    name: `Claude ${family[0]!.toUpperCase()}${family.slice(1)} ${version.replaceAll("-", ".")}`,
+  };
 }
 
 /**
@@ -273,17 +278,18 @@ export function withClaudeCodeModelRoutes(
   customModels: ReadonlyArray<CustomModelSetting> = [],
 ): ClaudeModelCatalog {
   if (!reportedModels.length) return catalog;
-  const custom = new Set(
-    readCustomModelEntries(customModels).map(({ slug }) =>
-      stripClaudeContextWindowSuffix(slug).toLowerCase(),
-    ),
+  const custom = new Map(
+    readCustomModelEntries(customModels).map((entry) => [
+      stripClaudeContextWindowSuffix(entry.slug).toLowerCase(),
+      entry,
+    ]),
   );
   const apiModels = new Map<string, string>();
-  const releases = new Map<string, ClaudeCatalogModel>();
+  const releases = new Map<string, ClaudeCatalogModel & { readonly apiModel: string }>();
   for (const reported of reportedModels) {
     const raw = reported.value.trim();
     const value = stripClaudeContextWindowSuffix(raw);
-    if (!value || value === "default" || custom.has(value.toLowerCase())) continue;
+    if (!value || value === "default") continue;
     const wireModel = stripClaudeContextWindowSuffix(reported.resolvedModel ?? reported.value);
     const firstPartyModel = stripClaudeBackendDecoration(wireModel);
     const release = claudeRelease(firstPartyModel);
@@ -291,32 +297,49 @@ export function withClaudeCodeModelRoutes(
       resolveClaudeCatalogModel(catalog, firstPartyModel) ??
       (release && resolveClaudeCatalogModel(catalog, release.slug));
     if (entry) {
-      if (
-        firstPartyModel !== wireModel &&
-        !entry.model.isCustom &&
-        !apiModels.has(entry.model.slug)
-      ) {
+      if (firstPartyModel !== wireModel && !apiModels.has(entry.model.slug)) {
         apiModels.set(entry.model.slug, value);
       }
       continue;
     }
 
-    // The CLI can advance a family alias before the manifest catches up. Keep versioned
-    // pins on their own entries and advertise only the capabilities the CLI actually reports.
-    if (release?.family !== value || custom.has(release.slug)) continue;
-    if (raw !== value && (raw !== `${value}[1m]` || releases.has(value))) continue;
-    releases.set(value, {
-      model: { ...reportedModel(release.slug, reported), aliases: [value] },
+    // The CLI can serve a release before the manifest lists it, under its family alias or a
+    // backend id. Advertise only what the CLI reports, and leave ids the user defined to them.
+    if (!release || custom.has(value.toLowerCase())) continue;
+    const isBackendId =
+      value !== release.slug &&
+      claudeRelease(stripClaudeBackendDecoration(value))?.slug === release.slug;
+    if (value !== release.family && !isBackendId) continue;
+    if (raw !== value && raw !== `${value}${CLAUDE_1M_SUFFIX}`) continue;
+    const previous = releases.get(release.slug);
+    const aliases = [...new Set([...(previous?.model.aliases ?? []), value])];
+    // The plain id wins over its `[1m]` variant, whichever Claude Code lists first.
+    if (previous && (raw !== value || !previous.apiModel.endsWith(CLAUDE_1M_SUFFIX))) {
+      releases.set(release.slug, { ...previous, model: { ...previous.model, aliases } });
+      continue;
+    }
+    const customCapabilities = custom.get(release.slug)?.capabilities;
+    releases.set(release.slug, {
+      model: {
+        ...reportedModel(release.slug, reported),
+        name: release.name,
+        aliases,
+        // A turn verifies its options against the user's own entry, so offer those options.
+        ...(customCapabilities ? { capabilities: withUltracodeToggle(customCapabilities) } : {}),
+      },
       apiModel: raw,
-      runtime: { effortMap: { default: null } },
+      runtime: { effortMap: { [CLAUDE_CODE_DEFAULT_EFFORT]: null } },
       compatibility: {},
     });
   }
   if (apiModels.size === 0 && releases.size === 0) return catalog;
+  const releasedAliases = new Set(
+    [...releases.values()].flatMap(({ model }) => model.aliases ?? []),
+  );
   const models = catalog.models.map((entry) => {
     const { model } = entry;
     const apiModel = apiModels.get(model.slug);
-    const aliases = model.aliases?.filter((alias) => !releases.has(alias));
+    const aliases = model.aliases?.filter((alias) => !releasedAliases.has(alias));
     if (!apiModel && aliases?.length === model.aliases?.length) return entry;
     return {
       ...entry,

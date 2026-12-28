@@ -2,11 +2,13 @@ import { describe, expect, it } from "@effect/vitest";
 
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Effect from "effect/Effect";
 
-import { compileClaudeModelSelection } from "./claudeModelOptions.ts";
+import { compileClaudeModelSelection, verifyClaudeModelSelection } from "./claudeModelOptions.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   scopeClaudeModelCatalog,
+  withClaudeCodeModelRoutes,
 } from "./provider/ClaudeModelCatalog.ts";
 
 const selection = (
@@ -153,5 +155,32 @@ describe("compileClaudeModelSelection", () => {
       expect(unconfigured.effort).toBeUndefined();
       expect(unconfigured.settings).toEqual({});
     },
+  );
+});
+
+describe("verifyClaudeModelSelection", () => {
+  // Turns verify against the catalog without Claude Code's reported models, then launch with them.
+  it.effect(
+    "accepts Default reasoning on a model only Claude Code reports, sending no effort",
+    () =>
+      Effect.gen(function* () {
+        const byDefault = selection("claude-opus-9-10", [{ id: "effort", value: "default" }]);
+        const verified = yield* verifyClaudeModelSelection(byDefault, BUNDLED_CLAUDE_MODEL_CATALOG);
+        expect(verified.effort).toBeUndefined();
+        const routed = withClaudeCodeModelRoutes(BUNDLED_CLAUDE_MODEL_CATALOG, [
+          {
+            value: "opus",
+            resolvedModel: "claude-opus-9-10",
+            supportsEffort: true,
+            supportedEffortLevels: ["high", "xhigh"],
+          },
+        ]);
+        const launched = compileClaudeModelSelection(byDefault, routed);
+        expect(launched).toMatchObject({ apiModelId: "opus", effort: undefined });
+        const relay = selection("gateway/claude-relay", [{ id: "effort", value: "default" }]);
+        expect(
+          (yield* verifyClaudeModelSelection(relay, BUNDLED_CLAUDE_MODEL_CATALOG)).effort,
+        ).toBeUndefined();
+      }),
   );
 });
