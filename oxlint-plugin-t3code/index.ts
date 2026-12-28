@@ -54,6 +54,7 @@ import noNodeModulesJunction from "./rules/no-node-modules-junction.ts";
 import noNodeFlagsForExecPath from "./rules/no-node-flags-for-exec-path.ts";
 import noCheckoutTempDirInTests from "./rules/no-checkout-temp-dir-in-tests.ts";
 import noDynamicCmd from "./rules/no-dynamic-cmd.ts";
+import noUnlockedSpawnWorker from "./rules/no-unlocked-spawn-worker.ts";
 import preferCatchTags from "./rules/prefer-catch-tags.ts";
 import preferEffectFn from "./rules/prefer-effect-fn.ts";
 import requireCenteredScrollGutter from "./rules/require-centered-scroll-gutter.ts";
@@ -125,6 +126,7 @@ export default definePlugin({
     "no-node-flags-for-exec-path": noNodeFlagsForExecPath,
     "no-checkout-temp-dir-in-tests": noCheckoutTempDirInTests,
     "no-dynamic-cmd": noDynamicCmd,
+    "no-unlocked-spawn-worker": noUnlockedSpawnWorker,
     "prefer-catch-tags": preferCatchTags,
     "prefer-effect-fn": preferEffectFn,
     "require-centered-scroll-gutter": requireCenteredScrollGutter,

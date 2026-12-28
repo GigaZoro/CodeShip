@@ -34,6 +34,8 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { freeWindowsSpawnLock, joinWindowsSpawnLock, lockedSource } from "./windowsSpawnLock.ts";
+
 const STOP_TREE_TIMEOUT_MS = 30_000;
 
 // Spawning blocks the calling thread until the child exists, for seconds when CreateProcessW is slow
@@ -43,6 +45,7 @@ const workerSource = `
 const { parentPort } = require("node:worker_threads");
 const { spawn, execFile } = require("node:child_process");
 const { performance } = require("node:perf_hooks");
+${lockedSource}
 const GRACE_MS = 1000;
 const POLL_MS = 10;
 const HIGH_WATER_BYTES = 1 << 20;
@@ -88,9 +91,9 @@ const isAlive = (entry) => {
 const stopTree = ({ job }, done) => {
   if (!job || !job.child) return done(new Error("Windows process ownership is missing"));
   try {
-    execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
+    locked(() => execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
       done(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
-    });
+    }));
   } catch (error) { done(error); }
 };
 const signalGroup = (entry, signal, done) => {
@@ -188,7 +191,6 @@ const relayOutput = (entry, fd) => {
 };
 
 const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stallMs, jobHost }) => {
-  if (stallMs > 0) Atomics.wait(nap, 0, 0, stallMs);
   let child;
   const job = jobHost ? { host: jobHost, name: "Global\\\\CodeShip.Job." + require("node:crypto").randomUUID() } : undefined;
   const ownershipFd = options.stdio.length;
@@ -200,9 +202,12 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
     else targetArgs = ["-c", content];
   }
   try {
-    child = job
-      ? spawn(job.host, [raw ? "owned-raw" : "owned", job.name, String(ownershipFd), target, ...targetArgs], { ...options, shell: false, stdio: [...options.stdio, "pipe", "pipe"] })
-      : spawn(command, args, options);
+    child = locked(() => {
+      if (stallMs > 0) Atomics.wait(nap, 0, 0, stallMs);
+      return job
+        ? spawn(job.host, [raw ? "owned-raw" : "owned", job.name, String(ownershipFd), target, ...targetArgs], { ...options, shell: false, stdio: [...options.stdio, "pipe", "pipe"] })
+        : spawn(command, args, options);
+    });
   } catch (error) {
     post({ type: "spawnFailed", id, error: describe(job ? hostSpawnError(job.host, error) : error) });
     return;
@@ -787,7 +792,10 @@ const connect = (): Connection => {
   const worker = new NodeWorkerThreads.Worker(workerSource, {
     eval: true,
     env: NodeWorkerThreads.SHARE_ENV,
+    workerData: { lock: joinWindowsSpawnLock() },
   });
+  // Node sets worker.threadId to -1 after exit, but the lock still holds its original id.
+  const { threadId } = worker;
   worker.unref();
   const connection: Connection = {
     worker,
@@ -799,9 +807,10 @@ const connect = (): Connection => {
   };
   worker.on("message", (event: WorkerEvent) => receive(connection, event));
   worker.on("error", (cause) => stop(connection, cause));
-  worker.on("exit", (code) =>
-    stop(connection, new Error(`The process spawner worker exited with code ${code}`)),
-  );
+  worker.on("exit", (code) => {
+    freeWindowsSpawnLock(threadId);
+    stop(connection, new Error(`The process spawner worker exited with code ${code}`));
+  });
   current = connection;
   return connection;
 };

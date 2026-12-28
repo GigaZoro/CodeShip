@@ -430,7 +430,10 @@ export default defineConfig({
       },
       {
         files: ["apps/server/src/**"],
-        rules: { "t3code/no-raw-powershell-script-write": "error" },
+        rules: {
+          "t3code/no-raw-powershell-script-write": "error",
+          "t3code/no-unlocked-spawn-worker": "error",
+        },
       },
       {
         // This code ships in the installed single executable, where process.execPath is `t3`.
