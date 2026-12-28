@@ -2,11 +2,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import type * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 
 import { leaderLeavingChild, processPipe } from "./testing/leftoverChild.ts";
 import { isWindowsHost } from "./testing/hostPlatform.ts";
@@ -127,6 +129,40 @@ describe("endingWindowsTrees stops a Windows tree", () => {
       );
       assert.equal(error.reason._tag, "BadResource");
     }),
+  );
+
+  it.effect.each([
+    { helper: "waited to start and then ended", exits: true, stops: true },
+    { helper: "waited to start and then hung", exits: false, stops: false },
+  ])("limits a stop helper from its start: it $helper", ({ exits, stops }) =>
+    Effect.gen(function* () {
+      const job = {
+        host: "job-host.exe",
+        name: "Global\\CodeShip.Job.waits",
+        child: { pid: 1, created: "134395200001234567" },
+      };
+      const { spawner } = fakeWindowsSpawner({ running: false, output: "ends", job });
+      const waits = ChildProcessSpawner.make((command) =>
+        spawner.spawn(command).pipe(
+          Effect.delay("1 minute"),
+          Effect.map((handle) =>
+            exits ? handle : ChildProcessSpawner.makeHandle({ ...handle, exitCode: Effect.never }),
+          ),
+        ),
+      );
+      const stop = yield* stopWindowsProcessTree({ pid: 1, job }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, waits),
+        Effect.result,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+
+      yield* TestClock.adjust("1 minute");
+      if (!exits) assert.isUndefined(stop.pollUnsafe());
+      yield* TestClock.adjust("30 seconds");
+
+      const result = yield* Fiber.join(stop);
+      assert.equal(result._tag, stops ? "Success" : "Failure");
+    }).pipe(Effect.scoped),
   );
 
   it.effect("retains the owned job through wrappers and stops its members without a PID walk", () =>

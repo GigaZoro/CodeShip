@@ -59,55 +59,53 @@ export const withoutWindowsTreeEnding = (spawner: Spawner): Spawner =>
   beneath.get(spawner) ?? spawner;
 
 /** Runs on the spawner beneath `endingWindowsTrees`, so a stop never stops a tree of its own. */
-export const stopWindowsProcessTree = Effect.fn("WindowsProcessTree.stop")(
-  function* (root: WindowsProcessTreeRoot) {
-    const spawner = withoutWindowsTreeEnding(yield* ChildProcessSpawner.ChildProcessSpawner);
-    // Without a published child, host exit closes its last job handle and ends any suspended child.
-    if (root.job?.hostExited && root.job.child === undefined) return;
-    if (root.job?.child === undefined)
-      return yield* stopFailed(
-        root,
-        "BadResource",
-        "No published child identity proves Windows job ownership",
-      );
-    const handle = yield* spawner.spawn(
-      ChildProcess.make(
-        root.job.host,
-        ["stop", root.job.name, String(root.job.child.pid), String(root.job.child.created)],
-        {
-          stdin: "ignore",
-          stdout: "ignore",
-          forceKillAfter: "1 second",
-        },
-      ),
+export const stopWindowsProcessTree = Effect.fn("WindowsProcessTree.stop")(function* (
+  root: WindowsProcessTreeRoot,
+) {
+  const spawner = withoutWindowsTreeEnding(yield* ChildProcessSpawner.ChildProcessSpawner);
+  // Without a published child, host exit closes its last job handle and ends any suspended child.
+  if (root.job?.hostExited && root.job.child === undefined) return;
+  if (root.job?.child === undefined)
+    return yield* stopFailed(
+      root,
+      "BadResource",
+      "No published child identity proves Windows job ownership",
     );
-    const [stderr, exitCode] = yield* Effect.all(
-      [
-        handle.stderr.pipe(
-          Stream.decodeText(),
-          Stream.runFold(
-            () => "",
-            (tail, chunk: string) => (tail + chunk).slice(-STDERR_TAIL_CHARS),
-          ),
-        ),
-        handle.exitCode,
-      ],
-      { concurrency: "unbounded" },
-    );
-    if (exitCode !== 0) {
-      return yield* stopFailed(root, "Unknown", `Stop helper exited ${exitCode}: ${stderr.trim()}`);
-    }
-  },
-  (effect, root) =>
-    effect.pipe(
-      Effect.scoped,
-      Effect.timeoutOrElse({
-        duration: STOP_TIMEOUT,
-        orElse: () =>
-          Effect.fail(stopFailed(root, "TimedOut", "The stop helper did not finish within 30 s")),
-      }),
+  // Not limited: it can wait for another thread's start, which is no fault of the stop helper.
+  const handle = yield* spawner.spawn(
+    ChildProcess.make(
+      root.job.host,
+      ["stop", root.job.name, String(root.job.child.pid), String(root.job.child.created)],
+      {
+        stdin: "ignore",
+        stdout: "ignore",
+        forceKillAfter: "1 second",
+      },
     ),
-);
+  );
+  const [stderr, exitCode] = yield* Effect.all(
+    [
+      handle.stderr.pipe(
+        Stream.decodeText(),
+        Stream.runFold(
+          () => "",
+          (tail, chunk: string) => (tail + chunk).slice(-STDERR_TAIL_CHARS),
+        ),
+      ),
+      handle.exitCode,
+    ],
+    { concurrency: "unbounded" },
+  ).pipe(
+    Effect.timeoutOrElse({
+      duration: STOP_TIMEOUT,
+      orElse: () =>
+        Effect.fail(stopFailed(root, "TimedOut", "The stop helper did not finish within 30 s")),
+    }),
+  );
+  if (exitCode !== 0) {
+    return yield* stopFailed(root, "Unknown", `Stop helper exited ${exitCode}: ${stderr.trim()}`);
+  }
+}, Effect.scoped);
 
 /**
  * A function that starts a stop of a tree at once, for a Node callback such as a child's `exit`, and

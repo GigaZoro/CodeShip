@@ -80,6 +80,25 @@ describe("groupProcesses", () => {
   });
 });
 
+describe("groupProcesses with a process launcher", () => {
+  it("counts what the launcher started like what the server started", () => {
+    const processes = [
+      process(10, 1, "node", "server"),
+      process(15, 10, "node", "server-child", "node /srv/process-launcher.mjs"),
+      process(20, 10, "claude"),
+      process(30, 15, "codex"),
+      process(31, 30, "bash"),
+      process(40, 15, "zsh"),
+    ];
+    const pidsOf = (group: string) => groupProcesses(processes, 15).get(group)?.residentBytes;
+
+    assert.equal(pidsOf("claude"), 20_000);
+    assert.equal(pidsOf("codex"), 61_000);
+    assert.equal(pidsOf("terminal"), 40_000);
+    assert.equal(pidsOf("other"), 15_000);
+  });
+});
+
 describe("ProcessGroupMetrics.layer", () => {
   const notRunning = new ResourceTelemetry.ResourceTelemetryRefreshFailed({
     operation: "refresh",
