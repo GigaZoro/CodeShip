@@ -584,7 +584,7 @@ const REPO_CAP_QUEUED_ADVICE =
 /** Why a send to an idle implementation thread was queued instead of started. */
 export function formatRepoCapQueuedReason(decision: RepoConcurrencyDecision): string {
   if (decision.diskShortage) {
-    return `This message is queued until disk space is available. ${HostResources.describeDiskShortage(decision.diskShortage)}`;
+    return HostResources.describeDiskShortage(decision.diskShortage, "automatic");
   }
   return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_QUEUED_ADVICE}`;
 }

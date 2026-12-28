@@ -2288,7 +2288,7 @@ const make = Effect.gen(function* () {
           commandId: CommandId.make(`${input.commandId}:disk-wait`),
           threadId: input.threadId,
           runId: run.id,
-          shortage: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal).message,
+          shortage: RepoConcurrencyAdmission.formatRepoCapQueuedReason(refusal),
         });
         return;
       }

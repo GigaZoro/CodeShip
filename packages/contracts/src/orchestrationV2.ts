@@ -3715,7 +3715,8 @@ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => (
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   workStartedAt: Schema.optional(Schema.DateTimeUtcFromString),
   memoryAdmission: Schema.optional(
-    OrchestrationV2RunMemoryAdmission.mapFields(() => ({
+    OrchestrationV2RunMemoryAdmission.mapFields((admission) => ({
+      ...admission,
       waitingSince: Schema.DateTimeUtcFromString,
       admittedAt: Schema.optional(Schema.DateTimeUtcFromString),
     })),

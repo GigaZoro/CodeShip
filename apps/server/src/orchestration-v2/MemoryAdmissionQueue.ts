@@ -92,7 +92,7 @@ export const make = Effect.gen(function* () {
       createsWorktree: true,
     });
     if (!refusal) return;
-    const { message } = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal);
+    const message = RepoConcurrencyAdmission.formatRepoCapQueuedReason(refusal);
     blocked.set(thread.projectId, message);
     return message;
   });

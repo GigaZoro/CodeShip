@@ -22,6 +22,7 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isLiveSubagentShell,
+  OrchestrationV2RunJson,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ServerCommand,
@@ -138,6 +139,8 @@ import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const encodeCapabilities = Schema.encodeEffect(OrchestratorMcpCapabilitiesResult);
+const encodeStoredRun = Schema.encodeEffect(OrchestrationV2RunJson);
+const decodeStoredRun = Schema.decodeEffect(OrchestrationV2RunJson);
 // main before usageLimited: the same fields, with only an optional string reset.
 const { usageLimited: _usageLimited, ...shippedFields } = OrchestratorMcpProviderCapability.fields;
 const shippedResult = Schema.Struct({
@@ -5910,11 +5913,16 @@ describe("OrchestratorMcpService provider resolution", () => {
         const childRun = {
           id: RunId.make("run:mcp-memory-child"),
           threadId: childThreadId,
+          requestedAt: DateTime.makeUnsafe(0),
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:mcp-memory-child"),
+          checkpointId: null,
+          contextHandoffId: null,
           ordinal: 1,
           status:
             memory === "short" ? "starting" : memory === "recovered" ? "preparing" : "running",
           ...(memory === "recovered"
-            ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0), diskFull: true } }
+            ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0), diskFull: true as const } }
             : {}),
           ...(memory === "short"
             ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } }
@@ -5925,7 +5933,9 @@ describe("OrchestratorMcpService provider resolution", () => {
           activeAttemptId: null,
           startedAt: null,
           completedAt: null,
-        };
+        } as const;
+        const stored = yield* encodeStoredRun(childRun);
+        const reloaded = yield* decodeStoredRun(stored);
 
         const result = yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -5940,7 +5950,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             layerOrchestratorServiceWithGit(
               {},
               MemoryAdmission.layerTest(memory === "short" ? memoryShortage : null),
-            ).pipe(Layer.provide(spawnDependencies({ tasks, dispatched, childRuns: [childRun] }))),
+            ).pipe(Layer.provide(spawnDependencies({ tasks, dispatched, childRuns: [reloaded] }))),
           ),
         );
 

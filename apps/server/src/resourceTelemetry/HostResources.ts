@@ -313,13 +313,14 @@ export interface DiskShortage {
   readonly reservedBytes?: number;
 }
 
-export function describeDiskShortage({
-  volume,
-  freeBytes,
-  floorBytes = GIB,
-  reservedBytes = 0,
-}: DiskShortage) {
+export function describeDiskShortage(
+  { volume, freeBytes, floorBytes = GIB, reservedBytes = 0 }: DiskShortage,
+  retry: "manual" | "automatic" = "manual",
+) {
   const gib = (bytes: number) => Math.ceil((bytes / GIB) * 100) / 100;
+  if (retry === "automatic") {
+    return `This request will retry automatically when the ${volume} volume has at least ${gib(floorBytes + reservedBytes)} GiB free.`;
+  }
   const installs = reservedBytes ? ` plus ${gib(reservedBytes)} GiB for workspace setup` : "";
   return `The ${volume} volume has ${freeBytes} bytes free. Free up space until at least ${gib(floorBytes)} GiB${installs} is available and retry.`;
 }

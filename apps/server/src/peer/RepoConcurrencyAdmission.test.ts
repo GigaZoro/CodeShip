@@ -484,6 +484,21 @@ describe("repoCapQueuedReason", () => {
     );
   });
 
+  it("explains automatic disk retries only for a queued request", () => {
+    const full = {
+      ...decision,
+      diskShortage: { volume: "worktree" as const, freeBytes: 1234, floorBytes: 2 * 1024 ** 3 },
+    };
+    const reason = RepoConcurrencyAdmission.formatRepoCapQueuedReason(full);
+    assert.include(reason, "retry automatically");
+    assert.include(reason, "worktree volume");
+    assert.include(reason, "2 GiB");
+    assert.notInclude(reason, "1234 bytes");
+    const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(full);
+    assert.equal(failure.freeBytes, 1234);
+    assert.notInclude(failure.message, "automatically");
+  });
+
   it("explains a send that joined the line, or was retried, from its run alone", () => {
     const reason = RepoConcurrencyAdmission.repoCapQueuedReason(held, { queued: false, value: 1 });
     assert.include(reason, "do not resend or resume it");

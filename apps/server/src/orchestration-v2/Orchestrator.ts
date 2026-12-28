@@ -1818,6 +1818,7 @@ const WORKTREE_NEEDS_PERSON =
 const skippedRecoveryItemId = (runId: RunId) => TurnItemId.make(`scheduled-recovery-skip:${runId}`);
 
 const MEMORY_WAIT_NOTICE_PREFIX = "memory-wait:";
+const diskWaitNoticeId = (runId: RunId) => TurnItemId.make(`disk-wait:${runId}`);
 // Chat Doctor matches this text to stop retrying a recovery the run has moved past.
 const RUN_NOT_RESUMABLE = "This thread can no longer be resumed from that run.";
 const memoryWaitNoticeId = (runId: RunId, at: DateTime.Utc) =>
@@ -19223,7 +19224,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (run === undefined || run.rootNodeId === null) return;
     if (command.disk !== "requeue" && !orchestrationV2RunAwaitsMemory(run)) return;
     const now = yield* DateTime.now;
-    const diskNotice = TurnItemId.make(`disk-wait:${run.id}`);
+    const diskNotice = diskWaitNoticeId(run.id);
     if (command.disk !== undefined) {
       if (
         run.status !== "preparing" ||
@@ -19291,7 +19292,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         message:
           command.disk === undefined
             ? `This automatic start is waiting for free memory: ${command.shortage}. It starts by itself once there is room, one chat at a time. Send a message to start it now.`
-            : `${command.shortage} This chat will retry automatically when there is space for its worktree.`,
+            : command.shortage,
         startedAt: now,
         completedAt: now,
         updatedAt: now,

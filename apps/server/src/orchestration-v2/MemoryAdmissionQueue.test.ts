@@ -642,15 +642,29 @@ it.effect(
         page.waiting.map((run) => run.id),
         [next.runId],
       );
+      const store = yield* EventStore.EventStoreV2;
+      const afterSequence = yield* store.latestSequence();
       yield* queue.queueChanged;
       assert.deepEqual(yield* started([next]), [next.name]);
       assert.deepEqual(yield* started([first], "workspace.prepare"), []);
       yield* reachProvider(next.threadId, next.runId);
+      yield* TestClock.adjust("1 second");
       yield* queue.queueChanged;
+      yield* TestClock.adjust("1 minute");
+      yield* queue.sweep;
+      const updates = yield* store
+        .read({ afterSequence, threadId: first.threadId, eventType: "run.updated" })
+        .pipe(Stream.runCollect);
+      assert.equal(updates.length, 1);
+      const update = updates[0]!.event;
+      assert.isTrue(update.type === "run.updated" && update.payload.memoryAdmission?.diskFull);
       const blocked = yield* orchestrator.getThreadProjection(first.threadId);
-      assert.equal(
-        blocked.turnItems.filter((item) => item.title === "Waiting for disk space").length,
-        1,
+      assert.isTrue(blocked.runs[0]?.memoryAdmission?.diskFull);
+      const notices = blocked.turnItems.filter((item) => item.title === "Waiting for disk space");
+      assert.equal(notices.length, 1);
+      const notice = notices[0]!;
+      assert.isTrue(
+        notice.type === "system_notice" && notice.message.includes("retry automatically"),
       );
       assert.equal(blocked.runs[0]?.memoryAdmission?.admittedAt, undefined);
       full = false;

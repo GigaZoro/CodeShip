@@ -92,6 +92,23 @@ it("preserves catalog evidence across a failure round trip and leaves older refu
   }
 });
 
+it("keeps disk waits and admission times through stored run JSON", () => {
+  const storage = Schema.fromJsonString(
+    Schema.Struct({ memoryAdmission: OrchestrationV2RunJson.fields.memoryAdmission }),
+  );
+  const waitingSince = DateTime.makeUnsafe(0);
+  const admittedAt = DateTime.makeUnsafe(1000);
+  for (const memoryAdmission of [
+    { waitingSince },
+    { waitingSince, diskFull: true },
+    { waitingSince, admittedAt },
+    { waitingSince, admittedAt, diskFull: true },
+  ] as const) {
+    const json = Schema.encodeSync(storage)({ memoryAdmission });
+    expect(Schema.decodeSync(storage)(json)).toEqual({ memoryAdmission });
+  }
+});
+
 describe("Auto receipts on mixed-version connections", () => {
   // Pin the last client before the extra routing diagnostics, including its closed literals.
   const AutoDecisionAt57cf2e767f = Schema.Struct({
