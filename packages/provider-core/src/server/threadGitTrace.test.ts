@@ -373,7 +373,7 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
         ).toBe(false);
 
         const tracedEnv = withThreadGitTraceEnvironment(
-          withTestGitIdentity(process.env),
+          { ...withTestGitIdentity(process.env), GIT_ASKPASS: "t3-askpass" },
           eventsDir,
         );
         expect(
@@ -533,6 +533,12 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
               GIT_CONFIG_KEY_0: "fetch.pruneTags",
               GIT_CONFIG_VALUE_0: "true",
             },
+          ],
+          [
+            "program-that-the-chat-was-not-launched-with",
+            ["-C", externalRepo, "status"],
+            scratchChild,
+            { GIT_ASKPASS: "t3-askpass" },
           ],
           [
             "variables-hidden-from-the-record",
