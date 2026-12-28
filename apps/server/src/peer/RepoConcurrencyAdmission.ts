@@ -2,6 +2,7 @@ import * as NodePath from "@effect/platform-node/NodePath";
 import {
   type EnvironmentId,
   type ProjectId,
+  type RunId,
   type ScheduledTaskId,
   ForwardCompatibleOptional,
   NonNegativeInt,
@@ -246,11 +247,11 @@ export type RepoConcurrencyCheckInput = {
    */
   readonly requiresSlot?: "held" | "running" | undefined;
   /**
-   * The wake delivers a command's or delegate's result to the chat that waits for it. It continues
-   * work admitted before, so it needs only a machine seat, beside the ones the older results still
-   * waiting for a full machine get first.
+   * The held run this wake starts, which delivers a command's or delegate's result to the chat that
+   * waits for it. It continues work admitted before, so it needs only a machine seat, and takes none
+   * while an older result waits for one.
    */
-  readonly resumesResult?: { readonly olderWaiting: number };
+  readonly resumesResult?: RunId;
   /** The start waits for memory in a queue of its own, so a shortage does not refuse it here. */
   readonly waitsForMemory?: boolean;
   /** The woken thread is leaving a passive intent, so it takes the slot an implementation would. */
@@ -1689,13 +1690,21 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     };
   });
 
-  /** The seats new work leaves for held results, counted under the machine lock. */
-  const readResultsAhead = Effect.fnUntraced(function* (wakeThreadId: ThreadId | undefined) {
+  /**
+   * The held results a start leaves seats for: all of them, or for a result those that came before
+   * it. Counted under the machine lock, so one that can start only since the queue read its line
+   * still goes first.
+   */
+  const readResultsAhead = Effect.fnUntraced(function* (
+    wakeThreadId: ThreadId | undefined,
+    result: RunId | undefined,
+  ) {
     if (Option.isNone(projections)) return 0;
     return yield* fallbackOnNonInterrupt(
       projections.value
         .countThreadsWithHeldResults({
           excluding: [...blockedResults, ...(wakeThreadId === undefined ? [] : [wakeThreadId])],
+          before: result,
           limit: budget.limit,
         })
         .pipe(
@@ -1884,6 +1893,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             (capacity.occupiedImplementationSeats ?? 0) + pendingSeats + machineUnitOverflow,
           occupiedByReason: capacity.occupiedSeatsByReason,
           pendingSeats: pendingSeats + machineUnitOverflow,
+          capacityUnread: false,
           finished: read.targetFinished,
           submittedReleased: read.submittedReleased,
           unitHasRoom,
@@ -1923,6 +1933,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           occupied: budget.limit,
           occupiedByReason: undefined,
           pendingSeats: undefined,
+          capacityUnread: true,
           finished: 0,
           submittedReleased: 0,
           unitHasRoom: false,
@@ -2027,9 +2038,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         repoKey: targetKeys[0],
         wakeThreadId: wake?.threadId,
         purpose: scheduledPurpose,
-        occupied: local.occupied,
-        occupiedByReason: local.occupiedByReason,
-        pendingSeats: local.pendingSeats,
+        // A full machine is what admission assumes then, not what it counted.
+        ...(local.capacityUnread
+          ? { capacityUnread: true }
+          : {
+              occupied: local.occupied,
+              occupiedByReason: local.occupiedByReason,
+              pendingSeats: local.pendingSeats,
+            }),
         budget,
         availableMemoryBytes: local.availableMemoryBytes,
         memoryShort: local.memoryShort,
@@ -2124,15 +2140,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             mainHealthOf,
           );
     const placeSeats = local.needed.seats > 0 ? (placesAhead?.seats ?? 0) : 0;
-    // A full machine refuses new work whatever waits, so only a free seat is worth the read.
+    // A full machine refuses the start whatever waits, so only a free seat is worth the read.
     const resultSeats =
-      !isImplementation || local.needed.seats === 0
-        ? 0
-        : input.resumesResult !== undefined
-          ? input.resumesResult.olderWaiting
-          : local.occupied + placeSeats < budget.limit
-            ? yield* readResultsAhead(wake?.threadId)
-            : 0;
+      isImplementation && local.needed.seats > 0 && local.occupied + placeSeats < budget.limit
+        ? yield* readResultsAhead(wake?.threadId, input.resumesResult)
+        : 0;
     const heldSeats = placeSeats + resultSeats;
     const reserveForDrain =
       scheduledPurpose !== "drain" &&
@@ -2157,7 +2169,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     });
     const { seats: seatsNeeded, slots: slotsNeeded } = local.needed;
-    const seatFailure = onlyCheckMainRed ? "machine_full" : yield* gateFailureOf("unknown");
+    // Were a later result to take a seat that freed since, it would start before the older one.
+    const waitsBehindResult = resumesResult && resultSeats > 0;
+    const seatFailure =
+      onlyCheckMainRed || waitsBehindResult ? "machine_full" : yield* gateFailureOf("unknown");
     // Freed seats do not clear enforced red checks on main, so a full machine still reports them.
     // Shadow mode only journals them, and red main never refuses a drain or a reviewer waking an
     // in-flight change, so check drains() before probing main under the machine lock.

@@ -19175,6 +19175,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const repoCapHeld = projection.runs.filter(
       (candidate) => candidate.status === "queued" && candidate.queueHeldByRepoCap === true,
     );
+    // A result that arrived since this send was judged takes the chat's next turn. It needs a seat
+    // in its own place in line, not the one this send was given.
+    if (run.deliversResult !== true && repoCapHeld.some(({ deliversResult }) => deliversResult)) {
+      return "busy";
+    }
     const followRestartedRun = Effect.gen(function* () {
       const now = yield* DateTime.now;
       for (const heldRun of remainingQueuedRuns(repoCapHeld, yield* Ref.get(events))) {

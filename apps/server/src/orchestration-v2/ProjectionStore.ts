@@ -1486,12 +1486,16 @@ export interface ProjectionStoreV2Shape {
    * page starts after the last run of this one.
    */
   readonly getHeldResultRuns: (options?: {
-    readonly after?: RunId;
+    readonly after?: RunId | undefined;
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
-  /** How many other threads getHeldResultRuns would name, counting no further than `limit`. */
+  /**
+   * How many other threads getHeldResultRuns would name, for results that arrived before `before`
+   * when it is given, counting no further than `limit`.
+   */
   readonly countThreadsWithHeldResults: (options: {
     readonly excluding: ReadonlyArray<ThreadId>;
+    readonly before?: RunId | undefined;
     readonly limit: number;
   }) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** The turns running or waiting on the user on these accounts, in chats not deleted. */
@@ -9318,18 +9322,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND active.status IN ('preparing', 'starting', 'running', 'waiting')
         )`;
 
+    // Results that arrive together share a request time. A row keeps the rowid of its insert, so
+    // only that says which was first.
+    const arrivalOf = (runId: RunId) =>
+      sql`(SELECT rowid FROM orchestration_v2_projection_runs WHERE run_id = ${runId})`;
+
     const getHeldResultRuns = Effect.fn("ProjectionStore.getHeldResultRuns")(
-      function* (options?: { readonly after?: RunId; readonly limit?: number }) {
+      function* (options?: { readonly after?: RunId | undefined; readonly limit?: number }) {
         const after = options?.after;
-        // Results that arrive together share a request time. A row keeps the rowid of its insert, so
-        // only that says which was first.
         const rows = yield* sql<PayloadRow>`
           SELECT run.payload_json ${heldResults}
-            AND run.rowid > ${
-              after === undefined
-                ? sql`0`
-                : sql`(SELECT rowid FROM orchestration_v2_projection_runs WHERE run_id = ${after})`
-            }
+            AND run.rowid > ${after === undefined ? sql`0` : arrivalOf(after)}
           ORDER BY run.rowid
           LIMIT ${options?.limit ?? REPO_CAP_HELD_RUNS_LIMIT}
         `;
@@ -9339,11 +9342,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     );
 
     const countThreadsWithHeldResults = Effect.fn("ProjectionStore.countThreadsWithHeldResults")(
-      function* (options: { readonly excluding: ReadonlyArray<ThreadId>; readonly limit: number }) {
+      function* (options: {
+        readonly excluding: ReadonlyArray<ThreadId>;
+        readonly before?: RunId | undefined;
+        readonly limit: number;
+      }) {
+        const { before } = options;
         const rows = yield* sql<{ readonly threads: number }>`
           SELECT COUNT(*) AS threads FROM (
             SELECT DISTINCT run.thread_id ${heldResults}
               AND run.thread_id NOT IN (SELECT value FROM json_each(${encodeIdList(options.excluding)}))
+              ${before === undefined ? sql`` : sql`AND run.rowid < ${arrivalOf(before)}`}
             LIMIT ${options.limit}
           )
         `;

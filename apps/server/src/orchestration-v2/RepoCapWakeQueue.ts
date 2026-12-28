@@ -96,6 +96,14 @@ export const make = Effect.gen(function* () {
   let waiting = false;
   let attempts = 0;
   const blockedUntilMs = new Map<RunId, number>();
+  // The chats whose held result something other than a full machine keeps from starting, which
+  // leaves the free seats to others.
+  let blockedResults: ReadonlySet<ThreadId> = new Set();
+  const setBlockedResults = Effect.fnUntraced(function* (threadIds: ReadonlySet<ThreadId>) {
+    blockedResults = threadIds;
+    if (Option.isSome(admission))
+      yield* admission.value.setBlockedResults?.(threadIds) ?? Effect.void;
+  });
 
   const threadRuns = (threadId: ThreadId) =>
     projections.getThreadRecords(threadId, ["runs"]).pipe(
@@ -254,10 +262,6 @@ export const make = Effect.gen(function* () {
     let page = yield* projections
       .getRepoCapHeldRuns({ limit: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT })
       .pipe(NodeSqliteClient.inBackground);
-    const setBlockedResults = (threadIds: ReadonlySet<ThreadId>) =>
-      Option.isSome(admission)
-        ? (admission.value.setBlockedResults?.(threadIds) ?? Effect.void)
-        : Effect.void;
     if (page.length === 0) {
       yield* setBlockedResults(new Set());
       blockedUntilMs.clear();
@@ -289,7 +293,7 @@ export const make = Effect.gen(function* () {
     const landingChatStarted = new Map<ThreadId, boolean>();
     const isBackingOff = (candidate: OrchestrationV2Run) =>
       (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
-    /** The held run's idle chat, judged once a sweep; nothing when it can start nothing now. */
+    /** The held run's chat, judged once a sweep: `busy`, or nothing when it can start nothing now. */
     const openThread = Effect.fn("RepoCapWakeQueue.openThread")(function* (
       run: OrchestrationV2Run,
     ) {
@@ -312,7 +316,7 @@ export const make = Effect.gen(function* () {
       // A thread that is busy again takes nothing new; its run ending wakes the queue.
       if (runs.some(isActiveRun)) {
         stillWaiting = true;
-        return undefined;
+        return "busy" as const;
       }
       const messages = yield* projections
         .getMessagesById(
@@ -330,38 +334,31 @@ export const make = Effect.gen(function* () {
       }
       return { thread, runs, messages, held: ordered.filter(isHeldByRepoCap) };
     });
-    // The older results this sweep found no seat for: one that frees meanwhile is theirs.
-    let olderWaiting = 0;
-    const startResult = Effect.fn("RepoCapWakeQueue.startResult")(function* (
-      { projectId }: OrchestrationV2AppThread,
-      result: OrchestrationV2Run,
-    ) {
-      if (isBackingOff(result)) {
-        stillWaiting = true;
-        return "blocked" as const;
-      }
-      const outcome = Option.isNone(admission)
-        ? { admitted: true as const, value: yield* admit(result, nowMs) }
-        : yield* admission.value.withReservation(
-            { projectId, wakeThreadId: result.threadId, resumesResult: { olderWaiting } },
-            () => admit(result, nowMs),
-          );
-      if (!outcome.admitted) {
-        stillWaiting = true;
-        if (outcome.decision.gateFailure !== "machine_full") return "blocked" as const;
-        olderWaiting += 1;
-        return "waits_for_seat" as const;
-      }
-      if (!outcome.value.lifted || outcome.value.threadStillHasHeld) stillWaiting = true;
-      return outcome.value.lifted ? ("started" as const) : ("blocked" as const);
-    });
+    // Answers whether the result is blocked. One that waits for a seat is not, nor is one whose chat
+    // works, which counts again as soon as that turn ends.
     const considerResult = Effect.fn("RepoCapWakeQueue.considerResult")(function* (
       result: OrchestrationV2Run,
     ) {
       const opened = yield* openThread(result);
-      return opened === undefined
-        ? ("blocked" as const)
-        : yield* startResult(opened.thread, result);
+      if (opened === "busy") return false;
+      if (opened === undefined) return true;
+      const { projectId } = opened.thread;
+      if (isBackingOff(result)) {
+        stillWaiting = true;
+        return true;
+      }
+      const outcome = Option.isNone(admission)
+        ? { admitted: true as const, value: yield* admit(result, nowMs) }
+        : yield* admission.value.withReservation(
+            { projectId, wakeThreadId: result.threadId, resumesResult: result.id },
+            () => admit(result, nowMs),
+          );
+      if (!outcome.admitted) {
+        stillWaiting = true;
+        return outcome.decision.gateFailure !== "machine_full";
+      }
+      if (!outcome.value.lifted || outcome.value.threadStillHasHeld) stillWaiting = true;
+      return !outcome.value.lifted;
     });
     // Answers whether the chat started a send, so a landing chain can try the next one down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
@@ -369,11 +366,14 @@ export const make = Effect.gen(function* () {
       landsReadyChange = false,
     ) {
       const opened = yield* openThread(run);
-      if (opened === undefined) return false;
+      if (opened === undefined || opened === "busy") return false;
       const { thread, runs, messages, held } = opened;
-      // One that arrived after this sweep read the results; it starts as they do.
-      const heldResult = held.find((candidate) => candidate.deliversResult === true);
-      if (heldResult !== undefined) return (yield* startResult(thread, heldResult)) === "started";
+      // One that arrived after this sweep read the results. Its arrival woke the queue again, which
+      // starts it behind the results that came before it.
+      if (held.some((candidate) => candidate.deliversResult === true)) {
+        stillWaiting = true;
+        return false;
+      }
       const { projectId } = thread;
       const repository = Option.isNone(admission)
         ? projectId
@@ -456,30 +456,33 @@ export const make = Effect.gen(function* () {
           ),
           Effect.orElseSucceed(() => undefined),
         );
-    // Results come before every send: each continues work this machine started, oldest first. One
-    // that something other than the full machine keeps from starting leaves the free seats to others.
-    const blockedResults = new Set<ThreadId>();
-    let lastResult: RunId | undefined;
+    // Results come before every send: each continues work this machine started, oldest first.
+    const results: Array<OrchestrationV2Run> = [];
+    let resultPage: ReadonlyArray<OrchestrationV2Run>;
     do {
-      const results: ReadonlyArray<OrchestrationV2Run> = yield* projections
+      resultPage = yield* projections
         .getHeldResultRuns({
           limit: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT,
-          ...(lastResult === undefined ? {} : { after: lastResult }),
+          after: results.at(-1)?.id,
         })
         .pipe(NodeSqliteClient.inBackground);
-      for (const result of results) {
-        if (drainedMidSweep) break;
-        if (seenThreads.has(result.threadId)) continue;
-        const outcome = yield* considerResult(result).pipe(skipUnreadable(result.threadId));
-        if (outcome === undefined) stillWaiting = true;
-        if (outcome === "started" || outcome === "waits_for_seat") continue;
-        blockedResults.add(result.threadId);
-        yield* setBlockedResults(new Set(blockedResults));
-      }
-      lastResult =
-        results.length < ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT ? undefined : results.at(-1)?.id;
-    } while (!drainedMidSweep && lastResult !== undefined);
-    yield* setBlockedResults(blockedResults);
+      results.push(...resultPage);
+    } while (resultPage.length === ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT);
+    // What blocked a listed chat before holds until it is judged again, so new work elsewhere does
+    // not leave it a seat meanwhile. One that is not listed can start by the time its chat is idle.
+    const listed = new Set(results.map(({ threadId }) => threadId));
+    const blocked = new Set([...blockedResults].filter((threadId) => listed.has(threadId)));
+    yield* setBlockedResults(new Set(blocked));
+    for (const result of results) {
+      if (drainedMidSweep) break;
+      const { threadId } = result;
+      if (seenThreads.has(threadId)) continue;
+      const isBlocked = yield* considerResult(result).pipe(skipUnreadable(threadId));
+      if (isBlocked === undefined) stillWaiting = true;
+      if (isBlocked === false) blocked.delete(threadId);
+      else blocked.add(threadId);
+      yield* setBlockedResults(new Set(blocked));
+    }
     // Then a change ready to land, longest ready first: its send lands it, freeing its seat.
     const awaitingLanding = yield* projections.getThreadsAwaitingLanding.pipe(
       Effect.tapError((cause) =>
