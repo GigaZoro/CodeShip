@@ -2,7 +2,7 @@
 // The weekly upstream sync's bounds; automations/upstream-sync.md says when to run each command.
 // Run inside the sync worktree: begin | notes | status | land | lockfile | release print one JSON
 // line; check runs check:changed and records its pass for the commit `land` pushes. begin takes
-// the sync lease over main; status, check and land renew it; land and release give it back.
+// the sync lease over main; status, check, suites and land renew it; land and release give it back.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeUtil from "node:util";
 
@@ -22,6 +22,21 @@ import {
   status,
   writeReleaseNote,
 } from "./lib/upstream-sync.ts";
+
+/** Runs `vp` under the sync lease. Not spawnSync, which would hold back the lease's heartbeat until it ends. */
+const runVitePlus = (vpArgs: ReadonlyArray<string>, env: NodeJS.ProcessEnv) => {
+  const [bin, binArgs] = vitePlusCommand(vpArgs);
+  return keepingLease(
+    process.cwd(),
+    () =>
+      new Promise<number | null>((resolve, reject) => {
+        const child = NodeChildProcess.spawn(bin, binArgs, { stdio: "inherit", env });
+        child.once("error", reject);
+        child.once("close", resolve);
+      }),
+    (line) => console.error(line),
+  );
+};
 
 const [command = "", ...args] = process.argv.slice(2);
 if (command === "lockfile") {
@@ -60,20 +75,7 @@ if (command === "lockfile") {
         `upstream-sync suites: running ${plan.toRun.join(", ")} (timeout ${plan.env.CHECK_CHANGED_TIMEOUT}s)` +
           (plan.invalidReason ? `: ${plan.invalidReason}` : ""),
       );
-      const [vpBin, vpArgs] = vitePlusCommand(plan.args);
-      const exitStatus = await keepingLease(
-        process.cwd(),
-        () =>
-          new Promise<number | null>((resolve, reject) => {
-            const child = NodeChildProcess.spawn(vpBin, vpArgs, {
-              stdio: "inherit",
-              env: plan.env,
-            });
-            child.once("error", reject);
-            child.once("close", resolve);
-          }),
-        (text) => console.error(text),
-      );
+      const exitStatus = await runVitePlus(plan.args, plan.env);
       console.log(JSON.stringify({ ...summary, ran: plan.toRun, exitCode: exitStatus ?? 1 }));
       process.exitCode = exitStatus ?? 1;
     }
@@ -95,18 +97,7 @@ if (command === "lockfile") {
       console.error(drift.output);
       process.exitCode = 1;
     } else {
-      const [vpBin, vpArgs] = vitePlusCommand(checkArgs);
-      // Not spawnSync, which would hold back the lease's heartbeat until the check ends.
-      const exitStatus = await keepingLease(
-        process.cwd(),
-        () =>
-          new Promise<number | null>((resolve, reject) => {
-            const child = NodeChildProcess.spawn(vpBin, vpArgs, { stdio: "inherit", env });
-            child.once("error", reject);
-            child.once("close", resolve);
-          }),
-        (text) => console.error(text),
-      );
+      const exitStatus = await runVitePlus(checkArgs, env);
       if (exitStatus === 0) recordCheck(process.cwd(), covers);
       process.exitCode = exitStatus ?? 1;
     }

@@ -1890,6 +1890,73 @@ describe("upstream sync suites (AB#18874)", () => {
     },
   );
 
+  describe("when a package's test config writes to the environment", () => {
+    const changesEnv = [
+      'process.env.SYNC_SUITES_ADDED = "1";',
+      'process.env.SYNC_SUITES_CHANGED = "after";',
+      "delete process.env.SYNC_SUITES_DELETED;",
+      'process.env.CHECK_CHANGED_TIMEOUT = "17";',
+    ];
+    const envFixture = (changingConfigEnd: string) => {
+      const manifest = JSON.stringify({ scripts: { test: "vp test run" } });
+      const repo = fixture({
+        seed: {
+          "apps/changes-env/package.json": manifest,
+          "apps/changes-env/vite.config.ts": [...changesEnv, changingConfigEnd, ""].join("\n"),
+          "apps/changes-env/src/own.test.ts": "export {};\n",
+          "apps/reads-env/package.json": manifest,
+          "apps/reads-env/vite.config.ts": [
+            "const { SYNC_SUITES_ADDED, SYNC_SUITES_CHANGED, SYNC_SUITES_DELETED } = process.env;",
+            'const asGiven = !SYNC_SUITES_ADDED && SYNC_SUITES_CHANGED === "before" && SYNC_SUITES_DELETED;',
+            'export default { test: { include: [asGiven ? "src/usual.test.ts" : "src/other.test.ts"] } };',
+            "",
+          ].join("\n"),
+          "apps/reads-env/src/usual.test.ts": "export {};\n",
+          "apps/reads-env/src/other.test.ts": "export {};\n",
+        },
+      });
+      expect(begin(repo.sync, START).status).toBe("merged");
+      vi.stubEnv("SYNC_SUITES_ADDED", undefined);
+      vi.stubEnv("SYNC_SUITES_CHANGED", "before");
+      vi.stubEnv("SYNC_SUITES_DELETED", "given");
+      vi.stubEnv("CHECK_CHANGED_TIMEOUT", undefined);
+      return repo;
+    };
+
+    // Names only: a failure prints them, and an environment can hold credentials.
+    const changedNames = (before: NodeJS.ProcessEnv, after: NodeJS.ProcessEnv) =>
+      [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
+        (name) => before[name] !== after[name],
+      );
+
+    it("plans the next package, and the run's environment, as it does without that package", async () => {
+      const repo = envFixture('export default { test: { include: ["src/**/*.test.ts"] } };');
+      const alone = await planSuites(repo.sync, ["apps/reads-env"], process.env);
+
+      const after = await planSuites(
+        repo.sync,
+        ["apps/changes-env", "apps/reads-env"],
+        process.env,
+      );
+
+      expect({
+        package: after.packages[1],
+        changedEnv: changedNames(alone.env, after.env),
+      }).toEqual({ package: alone.packages[0], changedEnv: [] });
+    });
+
+    it("leaves the environment as it was when that config fails to load", async () => {
+      const repo = envFixture('throw new Error("no such setting");');
+      const before = { ...process.env };
+
+      await expect(planSuites(repo.sync, ["apps/changes-env"], process.env)).rejects.toThrow(
+        "no such setting",
+      );
+
+      expect(changedNames(before, process.env)).toEqual([]);
+    });
+  });
+
   it("rejects invalid package directories and unsupported test scripts", async () => {
     const repo = fixture({
       seed: {
