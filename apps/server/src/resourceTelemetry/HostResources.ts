@@ -351,23 +351,34 @@ const currentReservation = Context.Reference<DiskReservation | undefined>(
   { defaultValue: () => undefined },
 );
 
+const acquireReservation = Effect.map(currentReservation, (current) => {
+  const reservation: DiskReservation =
+    current && current.holders > 0 ? current : { holders: 0, claims: new Map() };
+  reservation.holders++;
+  return reservation;
+});
+
+const releaseReservation = (reservation: DiskReservation) =>
+  Effect.sync(() => {
+    if (--reservation.holders > 0) return;
+    for (const [budget, claim] of reservation.claims) budget.reserved -= claim.bytes;
+    reservation.claims.clear();
+  });
+
 // A launch hands off to background preparation and then to a terminal. Keep one charge
 // through those transitions, including when the launching fiber has already returned.
 export function withWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A, E, R>) {
   return Effect.acquireUseRelease(
-    Effect.map(currentReservation, (current) => {
-      const reservation: DiskReservation =
-        current && current.holders > 0 ? current : { holders: 0, claims: new Map() };
-      reservation.holders++;
-      return reservation;
-    }),
+    acquireReservation,
     (reservation) => Effect.provideService(effect, currentReservation, reservation),
-    (reservation) =>
-      Effect.sync(() => {
-        if (--reservation.holders > 0) return;
-        for (const [budget, claim] of reservation.claims) budget.reserved -= claim.bytes;
-        reservation.claims.clear();
-      }),
+    releaseReservation,
+  );
+}
+
+/** Retain the claim until the caller's scope closes, even if its repository seat ends first. */
+export function retainWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A, E, R>) {
+  return Effect.map(Effect.acquireRelease(acquireReservation, releaseReservation), (reservation) =>
+    Effect.provideService(effect, currentReservation, reservation),
   );
 }
 

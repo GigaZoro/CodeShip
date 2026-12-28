@@ -120,30 +120,30 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
       ...(input.caller === undefined ? {} : { requesterThreadId: input.caller.id }),
       ...priorityFields,
     };
-    // A seat exemption cannot make room for a checkout. Keep its disk claim through dispatch.
-    if (input.needsRepoSlot === false || bypass !== undefined) {
-      const launch = Effect.gen(function* () {
-        if (input.createsWorktree) {
+    if (input.needsRepoSlot === false) {
+      if (!input.createsWorktree) return yield* input.use(undefined);
+      return yield* HostResources.withNewWorkspaceDiskReservation(
+        Effect.gen(function* () {
           const refusal = yield* admission.checkDisk({
             projectId: input.projectId,
             createsWorktree: true,
           });
           if (refusal) return yield* RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal);
-        }
-        return yield* input.use(bypass);
-      });
-      if (bypass === undefined)
-        return yield* input.createsWorktree
-          ? HostResources.withNewWorkspaceDiskReservation(launch)
-          : launch;
-      return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+          return yield* input.use(undefined);
+        }),
+      );
+    }
+    const withExemption = (reason: RepoCapBypass) =>
+      RepoConcurrencyAdmission.withRepoConcurrencySlot({
         admission: input.admission,
         projectId: input.projectId,
+        ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+        ...(input.createsWorktree ? { createsWorktree: true } : {}),
         exempt: true,
         ...requester,
-        use: () => launch,
+        use: () => input.use(reason),
       });
-    }
+    if (bypass !== undefined) return yield* withExemption(bypass);
     // Check user-requested status before a blocker refusal can persist a phantom reservation.
     const precheckedUserRequested =
       input.priority === "blocker" && input.caller !== undefined
@@ -174,16 +174,7 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
       precheckedUserRequested ??
       (input.caller !== undefined &&
         (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId)));
-    if (requested) {
-      return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-        admission: input.admission,
-        projectId: input.projectId,
-        ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
-        exempt: true,
-        ...requester,
-        use: () => input.use("user_requested"),
-      });
-    }
+    if (requested) return yield* withExemption("user_requested");
     // A blocker has its own reservation and wake. Enqueuing a second start would compete with it.
     if (
       input.hold === undefined ||

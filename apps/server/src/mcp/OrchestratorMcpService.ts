@@ -5996,11 +5996,13 @@ const make = Effect.gen(function* () {
               childRunEvent.event.payload.queueHeldByRepoCap !== true &&
               childRunEvent.event.payload.workspacePreparation !== undefined &&
               childRunEvent.event.payload.memoryAdmission === undefined
-                ? threadLaunch.prepareRun({
-                    commandId,
-                    threadId: childThreadId,
-                    runId: childRunEvent.event.payload.id,
-                  })
+                ? yield* HostResources.retainWorkspaceDiskReservation(
+                    threadLaunch.prepareRun({
+                      commandId,
+                      threadId: childThreadId,
+                      runId: childRunEvent.event.payload.id,
+                    }),
+                  )
                 : undefined;
             return { taskId, prepareChildRun };
           },
@@ -6123,7 +6125,7 @@ const make = Effect.gen(function* () {
                 });
           if (prepareChildRun !== undefined) yield* prepareChildRun;
           return { scope, parentRun, taskId, existingForScopeKey: false };
-        });
+        }).pipe(Effect.scoped);
       },
     ),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {

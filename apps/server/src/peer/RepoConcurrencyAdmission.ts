@@ -263,8 +263,8 @@ export type RepoConcurrencyCheckInput = {
    */
   readonly linkedSenderDrains?: boolean;
   /**
-   * An exempt start (broken main, incident, a person's request): never refused, since the seat
-   * holders may be waiting on it, but it holds its seats while it starts so a drain counts them.
+   * An exempt start skips seat limits because the seat holders may be waiting on it.
+   * It still needs space for a new checkout and holds its seats so a drain counts them.
    */
   readonly exempt?: boolean;
   /** Only a blocker retry from this chat in this project can claim its place. */
@@ -2372,9 +2372,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }
   });
 
-  // Starts that skip the capacity evaluation still leave a record, so the journal covers every start.
-  const journalStart = (input: RepoConcurrencyCheckInput, requestedCount: number) =>
-    journal.record({
+  const checkExempt = Effect.fnUntraced(function* (
+    input: RepoConcurrencyCheckInput,
+    requestedCount: number,
+  ) {
+    if (input.createsWorktree) {
+      const { refusal } = yield* checkDisks(input, requestedCount);
+      if (refusal) return refusal;
+    }
+    yield* journal.record({
       mode: enforce ? "enforce" : "shadow",
       projectId: input.projectId,
       wakeThreadId: input.wakeThreadId,
@@ -2383,6 +2389,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       wouldAdmit: true,
       admittedWithout: "exempt",
     });
+    return undefined;
+  });
 
   /** Computes whether this launch (plus its running requester) can fit on an empty machine and repository. */
   const checkFeasibility = Effect.fnUntraced(function* (
@@ -2449,8 +2457,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const input = yield* keepingExemption(request);
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
-      yield* journalStart(input, requestedCount);
-      return exemptDecision(requestedCount);
+      return (yield* checkExempt(input, requestedCount)) ?? exemptDecision(requestedCount);
     }
     const { start, refusal } = yield* checkDisks(input, requestedCount);
     if (refusal) return refusal;
@@ -2605,7 +2612,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const input = yield* keepingExemption(request);
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
-      yield* journalStart(input, requestedCount);
+      const refusal = yield* checkExempt(input, requestedCount);
+      if (refusal) return { admitted: false, decision: refusal };
       return yield* Effect.uninterruptibleMask((restore) => {
         let taken: RepoSlotReservations.SlotReservation | undefined;
         return Effect.gen(function* () {
@@ -2793,19 +2801,25 @@ export const layerTest = (
     | Partial<RepoConcurrencyAdmission["Service"]>
     | ((input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>),
 ): Layer.Layer<RepoConcurrencyAdmission> => {
-  // Every fake keeps the service's promise that an exempt start is never refused.
+  const checkDisk =
+    (typeof impl === "object" ? impl.checkDisk : undefined) ??
+    Effect.fn("RepoConcurrencyAdmission.checkDisk")(() => Effect.undefined);
   const honorExempt =
     (checkFn: RepoConcurrencyAdmission["Service"]["check"]) =>
     (input: RepoConcurrencyCheckInput): Effect.Effect<RepoConcurrencyDecision> =>
       input.exempt === true
-        ? Effect.succeed({
-            allowed: true,
-            activeCount: 0,
-            requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
-            limit: RepoCapTuning.REPO_CAP_INITIAL,
-            repoKey: null,
-            breakdown: [],
-          })
+        ? Effect.map(
+            input.createsWorktree ? checkDisk(input) : Effect.undefined,
+            (refusal) =>
+              refusal ?? {
+                allowed: true,
+                activeCount: 0,
+                requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
+                limit: RepoCapTuning.REPO_CAP_INITIAL,
+                repoKey: null,
+                breakdown: [],
+              },
+          )
         : checkFn(input);
   const defaultWithReservation = (
     checkFn: RepoConcurrencyAdmission["Service"]["check"],
@@ -2828,7 +2842,6 @@ export const layerTest = (
 
   const repositoryOf: RepoConcurrencyAdmission["Service"]["repositoryOf"] = (input) =>
     Effect.succeed(projectRepositoryKey(input.projectId));
-  const checkDisk = Effect.fn("RepoConcurrencyAdmission.checkDisk")(() => Effect.undefined);
   if (typeof impl === "function") {
     return Layer.succeed(RepoConcurrencyAdmission, {
       check: honorExempt(impl),
@@ -2851,7 +2864,7 @@ export const layerTest = (
   );
   return Layer.succeed(RepoConcurrencyAdmission, {
     check,
-    checkDisk: impl?.checkDisk ?? checkDisk,
+    checkDisk,
     repositoryOf: impl?.repositoryOf ?? repositoryOf,
     withReservation: impl?.withReservation ?? defaultWithReservation(check),
     ...(impl?.seatShares === undefined ? {} : { seatShares: impl.seatShares }),

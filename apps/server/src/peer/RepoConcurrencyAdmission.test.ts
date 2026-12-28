@@ -2155,6 +2155,34 @@ describe("RepoConcurrencyAdmission.check", () => {
       ),
   );
 
+  it.effect("records only a disk refusal for an exempt worktree without space", () => {
+    const records: Array<Record<string, unknown>> = [];
+    const layer = makeAdmissionLayer({
+      options: { worktreesDirectory: Effect.succeed("/checkout") },
+      statfs: async () => ({
+        blocks: 100,
+        bsize: GIB,
+        bavail: 10,
+        volumeId: "disk",
+        floorBytes: 10 * GIB,
+        reservationBytes: GIB,
+      }),
+    }).pipe(Layer.provide(recordingJournal(records)));
+    return Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const request = { projectId: NONGIT_PROJECT_ID, createsWorktree: true, exempt: true };
+      const decision = yield* admission.check(request);
+      const reserved = yield* admission.withReservation(request, () => Effect.void);
+      assert.deepEqual(
+        records.map((record) => record.admittedWithout ?? record.gateFailure),
+        ["disk_full", "disk_full"],
+      );
+      assert.isFalse(decision.allowed);
+      assert.isFalse(reserved.admitted);
+      assert.isTrue((yield* admission.check({ ...request, createsWorktree: false })).allowed);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect(
     "reserves one install on a shared disk until the start finishes or is interrupted",
     () =>

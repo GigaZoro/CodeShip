@@ -5618,6 +5618,20 @@ describe("OrchestratorMcpService provider resolution", () => {
     Effect.gen(function* () {
       const childRunId = RunId.make("run:mcp-delegate-held-child");
       const prepared = yield* Ref.make<ReadonlyArray<string>>([]);
+      const disk = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+        Effect.provideService(HostResources.WorkspaceStatFs, async () => ({
+          blocks: 100,
+          bsize: 1024 ** 3,
+          bavail: 11,
+          volumeId: "disk",
+          floorBytes: 10 * 1024 ** 3,
+          reservationBytes: 1024 ** 3,
+        })),
+        Effect.provide(NodeServices.layer),
+      );
+      const preparing = yield* Deferred.make<void>();
+      const proceed = yield* Deferred.make<void>();
+      let dispatches = 0;
       const task = {
         id: taskId,
         threadId: parentThreadId,
@@ -5641,6 +5655,15 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
+        RepoConcurrencyAdmission.layerTest({
+          checkDisk: (input) =>
+            Effect.gen(function* () {
+              const diskShortage = yield* disk("/repo", "/worktrees");
+              return input.createsWorktree && diskShortage
+                ? { ...RepoConcurrencyAdmissionTestkit.repoAtCap, diskShortage }
+                : undefined;
+            }),
+        }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           getThreadEventSequence: () => Effect.succeed(0),
           hasReceipt: () => Effect.succeed(false),
@@ -5652,34 +5675,37 @@ describe("OrchestratorMcpService provider resolution", () => {
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           assertProviderInstanceEnabled: () => Effect.void,
           dispatch: () =>
-            Effect.succeed({
-              sequence: 2,
-              storedEvents: [
-                {
-                  sequence: 1,
-                  commandId: null,
-                  event: { type: "subagent.updated", payload: task },
-                },
-                {
-                  sequence: 2,
-                  commandId: null,
-                  event: {
-                    type: "run.created",
-                    threadId: childThreadId,
-                    payload: {
-                      id: childRunId,
-                      workspacePreparation: { type: "root" },
-                      ...(hold === "memory"
-                        ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } }
-                        : {}),
-                      ...(hold === "repo cap"
-                        ? { status: "queued", queueHeld: true, queueHeldByRepoCap: true }
-                        : {}),
+            Effect.sync(() => {
+              dispatches++;
+              return {
+                sequence: 2,
+                storedEvents: [
+                  {
+                    sequence: 1,
+                    commandId: null,
+                    event: { type: "subagent.updated", payload: task },
+                  },
+                  {
+                    sequence: 2,
+                    commandId: null,
+                    event: {
+                      type: "run.created",
+                      threadId: childThreadId,
+                      payload: {
+                        id: childRunId,
+                        workspacePreparation: { type: "worktree", baseRef: "HEAD" },
+                        ...(hold === "memory"
+                          ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } }
+                          : {}),
+                        ...(hold === "repo cap"
+                          ? { status: "queued", queueHeld: true, queueHeldByRepoCap: true }
+                          : {}),
+                      },
                     },
                   },
-                },
-              ],
-            } as never),
+                ],
+              } as never;
+            }),
         }),
         providerRegistryLayer([
           providerSnapshot({
@@ -5689,7 +5715,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           }),
         ]),
         adapterRegistryLayer([codexInstanceId]),
-        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (id) =>
+            Effect.succeedSome({ id, title: "Repo", workspaceRoot: "/repo" } as never),
+        }),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
@@ -5699,20 +5728,50 @@ describe("OrchestratorMcpService provider resolution", () => {
         Layer.provide(Layer.mock(CommandRunner.CommandRunner)({})),
         Layer.provide(
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-            prepareRun: (input) => Ref.update(prepared, (runs) => [...runs, input.runId]),
+            isNonGitProject: () => Effect.succeed(false),
+            prepareRun: (input) =>
+              Effect.gen(function* () {
+                yield* Ref.update(prepared, (runs) => [...runs, input.runId]);
+                if (hold === "none" && dispatches === 1) {
+                  yield* Deferred.succeed(preparing, undefined);
+                  yield* Deferred.await(proceed);
+                  assert.isNull(yield* disk("/repo", "/worktrees"));
+                }
+              }),
           }),
         ),
-        Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+        Layer.provide(
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
+          }),
+        ),
       );
 
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        yield* service.delegateTask(scope, {
-          task: "Summarize the diff.",
-          target: { driverKind: ProviderDriverKind.make("codex") },
-          mode: "async",
-          clientRequestId: `delegate-held-${hold}`,
-        });
+        const delegate = (key: string) =>
+          service.delegateTask(scope, {
+            task: "Summarize the diff.",
+            target: { driverKind: ProviderDriverKind.make("codex") },
+            mode: "async",
+            isolation: "worktree",
+            role: "research",
+            clientRequestId: key,
+          });
+        const first = yield* delegate(`delegate-held-${hold}`).pipe(Effect.forkChild);
+        if (hold === "none") {
+          yield* Effect.raceFirst(Deferred.await(preparing), Fiber.join(first));
+          // There is room for one checkout. Setup still owns it after admission returns.
+          const second = yield* delegate("delegate-competing").pipe(
+            Effect.result,
+            Effect.ensuring(Deferred.succeed(proceed, undefined)),
+          );
+          assert.equal(dispatches, 1);
+          assert.equal(second._tag, "Failure");
+          if (second._tag === "Failure") assert.equal(second.failure.code, "disk_full");
+        }
+        yield* Fiber.join(first);
+        assert.isNull(yield* disk("/repo", "/worktrees"));
       }).pipe(Effect.provide(layerService.pipe(Layer.provide(layerDependencies))));
 
       assert.deepEqual(yield* Ref.get(prepared), hold === "none" ? [childRunId] : []);
@@ -15915,6 +15974,11 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   Effect.gen(function* () {
                     seenReservations.push(reservation);
                     checkedCheckouts.push(reservation.checkoutPath);
+                    if (reservation.exempt && input.diskFull) {
+                      const refusal =
+                        yield* RepoConcurrencyAdmissionTestkit.refuseNewWorktree(reservation);
+                      if (refusal) return { admitted: false as const, decision: refusal };
+                    }
                     const req = reservation.requestedCount ?? 1;
                     const decision = {
                       allowed: reservation.exempt === true || input.activeCount + req <= 4,
@@ -16126,6 +16190,15 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(mainRed.localDispatches, 0);
 
         // At 4/4 active: a person's own turn passes and records why; an agent's message waits.
+        const noRoom = yield* runDelegate({
+          activeCount: 4,
+          turnStartedBy: "person",
+          diskFull: true,
+        });
+        assert.equal(noRoom.localDispatches, 0);
+        assert.equal(noRoom.outcome._tag, "Failure");
+        if (noRoom.outcome._tag === "Failure")
+          assert.equal(noRoom.outcome.failure.code, "disk_full");
         const personRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "person" });
         assert.deepEqual(personRequested.dispatchedBypasses, ["user_requested"]);
         assert.deepEqual(personRequested.dispatchedHolds, [{}]);

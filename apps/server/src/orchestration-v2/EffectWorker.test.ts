@@ -35,6 +35,9 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { refuseNewWorktree } from "../peer/RepoConcurrencyAdmission.testkit.ts";
+import { RestartRunPreparation } from "./RestartContinuation.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
@@ -386,6 +389,82 @@ it.effect("does not report an answer whose last delivery attempt is interrupted"
     assert.isTrue(Exit.hasInterrupts(exit));
     assert.equal(yield* Ref.get(reported), 0);
   }),
+);
+
+it.effect(
+  "defers a held worktree at preparation while disk is full, even past the retry limit",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const workerId = "worker-held-worktree";
+      const claimed: EffectOutbox.OrchestrationEffectV2 = {
+        id: "effect:held-worktree",
+        commandId: CommandId.make("command:held-worktree"),
+        threadId,
+        request: { type: "workspace.prepare", runId },
+        status: "running",
+        attemptCount: 6,
+        availableAt: now,
+        leaseOwner: workerId,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+        lastError: null,
+      };
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      let full = true;
+      const record = (event: string) =>
+        Ref.update(events, (all) => [...all, event]).pipe(Effect.as(true));
+      const outbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        claimNext: () => Effect.succeedSome(claimed),
+        get: () => Effect.succeedSome(claimed),
+        awaitCancellation: () => Effect.never,
+        clearCancellation: () => Effect.void,
+        retry: ({ error, delayMs }) =>
+          record(error.includes("disk_full") && delayMs > 0 ? "deferred" : "other"),
+        succeed: () => record("done"),
+        fail: () => record("failed"),
+      });
+      const executor = layerExecutorFor({
+        events,
+        threads: {
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: { projectId: ProjectId.make("project:held"), worktreePath: null },
+              runs: [
+                {
+                  id: runId,
+                  status: "preparing",
+                  workspacePreparation: { type: "worktree", baseRef: "main" },
+                },
+              ],
+            } as never),
+        },
+      }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(RestartRunPreparation, () => record("prepared").pipe(Effect.asVoid)),
+            RepoConcurrencyAdmission.layerTest({
+              checkDisk: (input) => (full ? refuseNewWorktree(input) : Effect.undefined),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* worker.runOnce();
+        assert.deepEqual(yield* Ref.get(events), ["deferred"]);
+        full = false;
+        yield* worker.runOnce();
+        assert.deepEqual(yield* Ref.get(events), ["deferred", "prepared", "done"]);
+      }).pipe(
+        Effect.provide(
+          EffectWorker.layerWithOptions({ workerId }).pipe(
+            Layer.provide(Layer.merge(outbox, executor)),
+          ),
+        ),
+      );
+    }),
 );
 
 it.effect("requeues a claim when a pre-execution worker check fails", () =>

@@ -393,6 +393,12 @@ from a file** and give the file's path from the repository's root, such as
 - Agents set it with `schedule_task` (`promptFile`, or `null` to type the prompt
   again) and read it, with the last read, from `list_scheduled_tasks`.
 
+## Disk space for new worktrees
+
+The machine that runs the task checks for enough space to create and set up
+a new worktree. If space is low, scheduled starts wait. After freeing space,
+you can retry **Run now** or resend a webhook that was refused for low disk space.
+
 ## Skip runs while accounts are out of usage
 
 A scheduled run does not start when every account it could use is out of usage:
@@ -416,7 +422,7 @@ count and last run do not change. A **Once** task moves to that time instead.
   **Needs you** says so under **System items**, with the process that holds the
   most memory, until a scheduled run starts there. Agents see it in
   `list_scheduled_tasks`.
-- **Run now** and webhook runs always start.
+- **Run now** and webhook runs skip this account usage check.
 - Agents set it with `schedule_task` (`delegateProviders`).
 
 ## Idle interval tasks
@@ -448,7 +454,7 @@ runs with `t3_command_run` is never refused: it waits its turn and starts once
 memory frees up, in the order the commands were asked for, and `task_status`
 reports it as queued with the reason. Its time limit counts from when it
 starts, and it keeps its place through a restart. Chats you start, **Run now**
-and webhook runs always start.
+and webhook runs skip this memory check.
 
 Chats that continue by themselves after a restart, a network outage or a usage
 limit resume one at a time, each once the one before it has reached its agent,
@@ -525,7 +531,7 @@ and it counts.
   run has waited as long as a stalled one.
 - While a machine waits to update itself, scheduled starts wait too, but a
   stalled chat is still stopped, so it cannot hold the update back.
-- **Once** tasks, **Run now** and webhook runs always start.
+- The live run limit does not apply to **Once** tasks, **Run now** or webhook runs.
 - Agents set it with `schedule_task` (`maxLiveRuns`), and `list_scheduled_tasks`
   shows how many runs are working.
 

@@ -4470,7 +4470,7 @@ export const layer = Layer.effect(
       const exemption = yield* capExemptionOf(task.id).pipe(Effect.orElseSucceed(() => null));
       if (exemption === "broken_main" || exemption === "incident") {
         return {
-          projectId: task.projectId,
+          ...workspaceOf(task),
           exempt: true,
         } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
       }
