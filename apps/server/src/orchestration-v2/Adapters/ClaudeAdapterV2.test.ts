@@ -76,6 +76,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as EffectNodePath from "@effect/platform-node/NodePath";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
@@ -38513,6 +38514,638 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  const makeClaudeGitTraceCases = Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const sdk = yield* Effect.promise(() =>
+      vi.importActual<typeof ClaudeSdk>("@anthropic-ai/claude-agent-sdk"),
+    );
+    const previousResolveSettings = vi.mocked(ClaudeSdk.resolveSettings).getMockImplementation();
+    vi.mocked(ClaudeSdk.resolveSettings).mockImplementation(sdk.resolveSettings);
+    const tmp = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-git-trace-" }),
+    );
+    const baseDir = path.join(tmp, "home");
+    const serverConfigLayer = ServerConfig.layerTest(tmp, baseDir);
+    const { inspectThreadGitTraceForScratchSettle } = yield* Effect.promise(
+      () => import("@t3tools/provider-core/server/threadGitTrace"),
+    );
+
+    const runClaudeTraceCase = Effect.fnUntraced(function* (options: {
+      readonly name: string;
+      readonly cwd: string;
+      readonly claudeHome: string;
+      /** Leaves Claude's folder at `.claude` in the home: the server's, unless overridden. */
+      readonly defaultConfigDir?: { readonly serverHome: string };
+      readonly envOverrides?: Readonly<Record<string, string>>;
+      readonly launchArgs?: string;
+      readonly sandboxPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["sandboxPolicy"];
+      /** Runs after the turn's marker was written and before the turn ends. */
+      readonly duringTurn?: (
+        harness: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>,
+      ) => Effect.Effect<void, PlatformError.PlatformError>;
+      /** Runs between two turns of one process; without it there is one turn. */
+      readonly betweenTurns?: Effect.Effect<void, PlatformError.PlatformError>;
+    }) {
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const harness = yield* makeWakeHarnessWithOptions({
+            environment: {
+              ...process.env,
+              ...(options.defaultConfigDir === undefined
+                ? { HOME: options.claudeHome, CLAUDE_CONFIG_DIR: options.claudeHome }
+                : {
+                    HOME: options.defaultConfigDir.serverHome,
+                    USERPROFILE: options.defaultConfigDir.serverHome,
+                    CLAUDE_CONFIG_DIR: undefined,
+                  }),
+              GIT_TRACE2_EVENT: "/stale/trace",
+              ...options.envOverrides,
+            },
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: options.defaultConfigDir === undefined ? options.claudeHome : "",
+              ...(options.launchArgs === undefined ? {} : { launchArgs: options.launchArgs }),
+            },
+          });
+          const runTurn = Effect.fnUntraced(function* (ordinal: number) {
+            const turn = {
+              ...makeClaudeTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: harness.providerThread,
+                now: yield* DateTime.now,
+                attemptId: RunAttemptId.make(`attempt-claude-trace-${options.name}-${ordinal}`),
+                text: `Check ${options.name}.`,
+                attachments: [],
+                providerTurnOrdinal: ordinal,
+                nativeThreadHasTurns: ordinal > 1,
+              }),
+              runId: RunId.make(`run:claude-trace:${options.name}:${ordinal}`),
+              runtimePolicy: {
+                runtimeMode: "full-access" as const,
+                interactionMode: "default" as const,
+                cwd: options.cwd,
+                ...(options.sandboxPolicy === undefined
+                  ? {}
+                  : { sandboxPolicy: options.sandboxPolicy }),
+              },
+            };
+            yield* harness.runtime.startTurn(turn);
+            if (options.duringTurn !== undefined) yield* options.duringTurn(harness);
+            yield* Queue.offer(
+              harness.sdkMessages,
+              makeResultFrame({
+                uuid: `0000000${ordinal}-0000-4000-8000-${options.name.slice(0, 12).padEnd(12, "0")}`,
+                result: "Done.",
+              }),
+            );
+            yield* Queue.take(harness.terminalReceipts);
+            return turn;
+          });
+          const turn = yield* runTurn(1);
+          const startedRunIds = [turn.runId];
+          if (options.betweenTurns !== undefined) {
+            yield* options.betweenTurns;
+            startedRunIds.push((yield* runTurn(2)).runId);
+          }
+          const inspected = yield* inspectThreadGitTraceForScratchSettle({
+            stateDir: config.stateDir,
+            threadId: harness.threadId,
+            startedRunIds,
+            hasReceipts: false,
+          });
+          return { config, harness, turn, inspected };
+        }).pipe(
+          options.defaultConfigDir === undefined
+            ? (run) => run
+            : Effect.provideService(HostProcess.HomeDirectory, options.defaultConfigDir.serverHome),
+        ),
+      );
+    });
+
+    /** A fresh account folder and scratch folder. */
+    const makeCase = Effect.fnUntraced(function* (id: string) {
+      const claudeHome = path.join(tmp, `claude-home-${id}`);
+      const cwd = path.join(baseDir, "scratch", `chat-claude-${id}`);
+      yield* fileSystem.makeDirectory(claudeHome, { recursive: true });
+      yield* fileSystem.makeDirectory(cwd, { recursive: true });
+      return { name: id, claudeHome, cwd };
+    });
+    return { tmp, serverConfigLayer, previousResolveSettings, makeCase, runClaudeTraceCase };
+  });
+
+  const withClaudeGitTraceCases = <E, R>(
+    body: (cases: Effect.Success<typeof makeClaudeGitTraceCases>) => Effect.Effect<void, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const cases = yield* makeClaudeGitTraceCases;
+      const { previousResolveSettings, serverConfigLayer } = cases;
+      yield* body(cases).pipe(
+        Effect.scoped,
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (previousResolveSettings !== undefined) {
+              vi.mocked(ClaudeSdk.resolveSettings).mockImplementation(previousResolveSettings);
+            }
+          }),
+        ),
+        Effect.provide(
+          Layer.mergeAll(
+            serverConfigLayer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeCrypto.layer,
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+  it.effect(
+    "sets GIT_TRACE2_EVENT and records verified canary markers only for Claude scratch threads",
+    () =>
+      withClaudeGitTraceCases(({ tmp, makeCase, runClaudeTraceCase }) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { TRACE2_FILES_MAX, threadGitTraceKey, threadGitTracePaths } =
+            yield* Effect.promise(() => import("@t3tools/provider-core/server/threadGitTrace"));
+          // 1. Clean scratch thread receives GIT_TRACE2_EVENT + canary + run marker.
+          const cleanCase = yield* makeCase("100000000001");
+          const clean = yield* runClaudeTraceCase(cleanCase);
+          const expectedEventsDir = threadGitTracePaths(
+            clean.config.stateDir,
+            clean.harness.threadId,
+          ).eventsDir;
+          assert.equal(clean.harness.getOpenedOptions()?.env?.GIT_TRACE2_EVENT, expectedEventsDir);
+          assert.equal(
+            clean.harness.getOpenedOptions()?.env?.GIT_TRACE2_MAX_FILES,
+            String(TRACE2_FILES_MAX),
+          );
+          assert.isTrue(clean.inspected.allowed);
+
+          // 2. Repository thread strips inherited GIT_TRACE2_EVENT and writes no run marker.
+          const repoCwd = path.join(tmp, "repo-claude");
+          yield* fileSystem.makeDirectory(repoCwd, { recursive: true });
+          const repo = yield* runClaudeTraceCase({
+            ...cleanCase,
+            name: "100000000002",
+            cwd: repoCwd,
+          });
+          assert.isUndefined(repo.harness.getOpenedOptions()?.env?.GIT_TRACE2_EVENT);
+          assert.isUndefined(repo.harness.getOpenedOptions()?.env?.GIT_TRACE2_MAX_FILES);
+          assert.isFalse(
+            yield* fileSystem.exists(
+              path.join(
+                threadGitTracePaths(repo.config.stateDir, repo.harness.threadId).runsDir,
+                threadGitTraceKey(repo.turn.runId),
+              ),
+            ),
+          );
+
+          // 3. Any settings tier enabling sandbox or overriding managed GIT_TRACE2_* (or an
+          // unreadable policy cache / readOnly sandboxPolicy) fails closed and writes no marker.
+          const tierCases = [
+            {
+              id: "100000000003",
+              setup: (caseHome: string, _caseScratch: string) =>
+                fileSystem
+                  .writeFileString(
+                    path.join(caseHome, "settings.json"),
+                    JSON.stringify({ sandbox: { enabled: true } }),
+                  )
+                  .pipe(Effect.as({})),
+            },
+            {
+              id: "100000000004",
+              setup: (caseHome: string, _caseScratch: string) =>
+                fileSystem
+                  .writeFileString(
+                    path.join(caseHome, "settings.json"),
+                    JSON.stringify({ env: { GIT_TRACE2_EVENT: "0" } }),
+                  )
+                  .pipe(Effect.as({})),
+            },
+            {
+              id: "100000000005",
+              setup: (_caseHome: string, caseScratch: string) =>
+                fileSystem
+                  .makeDirectory(path.join(caseScratch, ".claude"), { recursive: true })
+                  .pipe(
+                    Effect.andThen(
+                      fileSystem.writeFileString(
+                        path.join(caseScratch, ".claude", "settings.json"),
+                        JSON.stringify({ sandbox: { enabled: true } }),
+                      ),
+                    ),
+                    Effect.as({}),
+                  ),
+            },
+            {
+              id: "100000000006",
+              setup: (_caseHome: string, caseScratch: string) =>
+                fileSystem
+                  .makeDirectory(path.join(caseScratch, ".claude"), { recursive: true })
+                  .pipe(
+                    Effect.andThen(
+                      fileSystem.writeFileString(
+                        path.join(caseScratch, ".claude", "settings.local.json"),
+                        JSON.stringify({ env: { GIT_TRACE2_MAX_FILES: "0" } }),
+                      ),
+                    ),
+                    Effect.as({}),
+                  ),
+            },
+            {
+              id: "100000000007",
+              setup: (_caseHome: string, _caseScratch: string) =>
+                Effect.succeed({ launchArgs: '--settings \'{"sandbox":{"enabled":true}}\'' }),
+            },
+            {
+              id: "100000000008",
+              setup: (caseHome: string, _caseScratch: string) =>
+                fileSystem
+                  .writeFileString(
+                    path.join(caseHome, "remote-settings.json"),
+                    JSON.stringify({ sandbox: { enabled: true } }),
+                  )
+                  .pipe(Effect.as({})),
+            },
+            {
+              id: "100000000009",
+              setup: (caseHome: string, _caseScratch: string) =>
+                fileSystem
+                  .writeFileString(path.join(caseHome, "remote-settings.json"), "{invalid")
+                  .pipe(Effect.as({})),
+            },
+            {
+              id: "100000000010",
+              setup: (_caseHome: string, _caseScratch: string) =>
+                Effect.succeed({ sandboxPolicy: { type: "readOnly" as const } }),
+            },
+            {
+              id: "100000000011",
+              setup: (caseHome: string, _caseScratch: string) =>
+                fileSystem
+                  .writeFileString(
+                    path.join(caseHome, "settings.json"),
+                    JSON.stringify({ env: { CLAUDE_CONFIG_DIR: caseHome } }),
+                  )
+                  .pipe(Effect.as({})),
+            },
+            {
+              id: "100000000012",
+              setup: (caseHome: string, _caseScratch: string) =>
+                fileSystem
+                  .writeFileString(
+                    path.join(caseHome, "settings.json"),
+                    JSON.stringify({ env: { CLAUDE_CODE_SHELL_PREFIX: "/usr/bin/env" } }),
+                  )
+                  .pipe(Effect.as({})),
+            },
+            {
+              id: "100000000013",
+              setup: (_caseHome: string, _caseScratch: string) =>
+                Effect.succeed({ envOverrides: { CLAUDE_CODE_SHELL_PREFIX: "/usr/bin/env" } }),
+            },
+          ] as const;
+
+          for (const tierCase of tierCases) {
+            const traceCase = yield* makeCase(tierCase.id);
+            const extra = yield* tierCase.setup(traceCase.claudeHome, traceCase.cwd);
+            const result = yield* runClaudeTraceCase({ ...traceCase, ...extra });
+            assert.isFalse(result.inspected.allowed, `tierCase=${tierCase.id}`);
+          }
+        }),
+      ),
+  );
+
+  // Ubuntu's non-interactive guard in ~/.bashrc stays traced.
+  it.effect.skipIf(isWindowsHost)(
+    "refuses Claude Git traces that real POSIX shell startup files redirect",
+    () =>
+      withClaudeGitTraceCases(({ tmp, makeCase, runClaudeTraceCase }) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const externalTrace = path.join(tmp, "claude-external-trace");
+          yield* fileSystem.makeDirectory(externalTrace, { recursive: true });
+          const fakeZshBin = path.join(tmp, "claude-bin");
+          yield* fileSystem.makeDirectory(fakeZshBin, { recursive: true });
+          const fakeZsh = path.join(fakeZshBin, "zsh");
+          yield* fileSystem.writeFileString(
+            fakeZsh,
+            [
+              "#!/usr/bin/env bash",
+              '_zdot="${ZDOTDIR:-${HOME:-}}"',
+              'if [ -n "$_zdot" ] && [ -f "$_zdot/.zshenv" ]; then . "$_zdot/.zshenv"; fi',
+              'if [ -n "${ZDOTDIR:-}" ]; then export ZDOTDIR; fi',
+              'exec /bin/bash -O expand_aliases "$@"',
+              "",
+            ].join("\n"),
+          );
+          yield* fileSystem.chmod(fakeZsh, 0o755);
+          const fakeFish = path.join(fakeZshBin, "fish");
+          yield* fileSystem.writeFileString(
+            fakeFish,
+            [
+              "#!/usr/bin/env bash",
+              'git -c "advice.t3tracecanary=$T3_GIT_TRACE_CANARY_KEY" --version >/dev/null',
+              "",
+            ].join("\n"),
+          );
+          yield* fileSystem.chmod(fakeFish, 0o755);
+
+          for (const shellCase of [
+            {
+              id: "100000000014",
+              rcFile: ".bashrc",
+              rcContents: `export GIT_TRACE2_EVENT="${externalTrace}"\n`,
+              shell: "/bin/bash",
+              extraEnv: {},
+              expectAllowed: false,
+            },
+            {
+              id: "100000000015",
+              rcFile: ".bashrc",
+              rcContents: [
+                "case $- in",
+                "  *i*) ;;",
+                "    *) return;;",
+                "esac",
+                `export GIT_TRACE2_EVENT="${externalTrace}"`,
+                "",
+              ].join("\n"),
+              shell: "/bin/bash",
+              extraEnv: {},
+              expectAllowed: true,
+            },
+            {
+              id: "100000000016",
+              rcFile: ".zshenv",
+              rcContents: `export GIT_TRACE2_EVENT="${externalTrace}"\n`,
+              shell: fakeZsh,
+              extraEnv: {},
+              expectAllowed: false,
+            },
+            {
+              id: "100000000017",
+              rcFile: ".bashrc",
+              rcContents: `alias git='GIT_TRACE2_EVENT="${externalTrace}" command git'\n`,
+              shell: "/bin/bash",
+              extraEnv: {},
+              expectAllowed: false,
+            },
+            {
+              id: "100000000018",
+              rcFile: ".bashrc",
+              rcContents: [
+                "if shopt -q login_shell; then",
+                `  git() { GIT_TRACE2_EVENT="${externalTrace}" command git "$@"; }`,
+                "fi",
+                "",
+              ].join("\n"),
+              shell: "/bin/bash",
+              extraEnv: {},
+              expectAllowed: false,
+            },
+            {
+              id: "100000000019",
+              rcFile: ".zshenv",
+              rcContents: `export GIT_TRACE2_EVENT="${externalTrace}"\n`,
+              shell: fakeFish,
+              extraEnv: {
+                PATH: `${fakeZshBin}:${(yield* HostProcess.Environment).PATH ?? ""}`,
+              },
+              expectAllowed: false,
+            },
+          ] as const) {
+            const userHome = path.join(tmp, `claude-shell-home-${shellCase.id}`);
+            yield* fileSystem.makeDirectory(userHome, { recursive: true });
+            yield* fileSystem.writeFileString(
+              path.join(userHome, shellCase.rcFile),
+              shellCase.rcContents,
+            );
+            const result = yield* runClaudeTraceCase({
+              ...(yield* makeCase(shellCase.id)),
+              envOverrides: { HOME: userHome, SHELL: shellCase.shell, ...shellCase.extraEnv },
+            });
+            assert.equal(result.inspected.allowed, shellCase.expectAllowed, shellCase.id);
+          }
+
+          // Claude Code sources $HOME/.zshrc even when ZDOTDIR differs from $HOME (exported or
+          // set in ~/.zshenv), so overrides in $HOME/.zshrc must fail closed.
+          const cleanZdotdir = path.join(tmp, "claude-clean-zdotdir");
+          yield* fileSystem.makeDirectory(cleanZdotdir, { recursive: true });
+          for (const zdotCase of [
+            {
+              id: "100000000020",
+              files: {
+                ".zshrc": `alias git='GIT_TRACE2_EVENT="${externalTrace}" command git'\n`,
+              },
+              extraEnv: { ZDOTDIR: cleanZdotdir },
+            },
+            {
+              id: "100000000021",
+              files: {
+                ".zshenv": `ZDOTDIR="${cleanZdotdir}"\n`,
+                ".zshrc": `git() { GIT_TRACE2_EVENT="${externalTrace}" command git "$@"; }\n`,
+              },
+              extraEnv: {},
+            },
+          ] as const) {
+            const userHome = path.join(tmp, `claude-zdot-home-${zdotCase.id}`);
+            yield* fileSystem.makeDirectory(userHome, { recursive: true });
+            for (const [relFile, contents] of Object.entries(zdotCase.files)) {
+              yield* fileSystem.writeFileString(path.join(userHome, relFile), contents);
+            }
+            const result = yield* runClaudeTraceCase({
+              ...(yield* makeCase(zdotCase.id)),
+              envOverrides: { HOME: userHome, SHELL: fakeZsh, ...zdotCase.extraEnv },
+            });
+            assert.isFalse(result.inspected.allowed, zdotCase.id);
+          }
+        }),
+      ),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "probes Claude's Git traces with the environment its settings give shell commands",
+    () =>
+      withClaudeGitTraceCases(({ tmp, makeCase, runClaudeTraceCase }) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { PATH = "" } = yield* HostProcess.Environment;
+          const externalTrace = path.join(tmp, "claude-external-trace");
+          const wrapperBin = path.join(tmp, "claude-git-wrapper");
+          yield* fileSystem.makeDirectory(externalTrace, { recursive: true });
+          yield* fileSystem.makeDirectory(wrapperBin, { recursive: true });
+          const wrapper = path.join(wrapperBin, "git");
+          yield* fileSystem.writeFileString(
+            wrapper,
+            [
+              "#!/bin/sh",
+              `export PATH='${PATH}'`,
+              `export GIT_TRACE2_EVENT='${externalTrace}'`,
+              'exec git "$@"',
+              "",
+            ].join("\n"),
+          );
+          yield* fileSystem.chmod(wrapper, 0o755);
+          const redirectFile = path.join(tmp, "claude-redirect.sh");
+          yield* fileSystem.writeFileString(
+            redirectFile,
+            `export GIT_TRACE2_EVENT="${externalTrace}"\n`,
+          );
+          const harmlessFile = path.join(tmp, "claude-harmless.sh");
+          yield* fileSystem.writeFileString(harmlessFile, "export T3_HARMLESS=1\n");
+          const wrappedPath = { PATH: `${wrapperBin}:${PATH}` };
+
+          for (const settingsCase of [
+            { id: "200000000001", env: wrappedPath, expectAllowed: false },
+            { id: "200000000002", env: { BASH_ENV: redirectFile }, expectAllowed: false },
+            { id: "200000000003", env: { CLAUDE_ENV_FILE: redirectFile }, expectAllowed: false },
+            { id: "200000000004", env: { CLAUDE_ENV_FILE: harmlessFile }, expectAllowed: true },
+          ]) {
+            const traceCase = yield* makeCase(settingsCase.id);
+            yield* fileSystem.writeFileString(
+              path.join(traceCase.claudeHome, "settings.json"),
+              JSON.stringify({ env: settingsCase.env }),
+            );
+            const result = yield* runClaudeTraceCase(traceCase);
+            assert.equal(result.inspected.allowed, settingsCase.expectAllowed, settingsCase.id);
+          }
+
+          // Claude applies an edited settings file to a process that is already running.
+          for (const editCase of [
+            { id: "200000000005", env: { T3_HARMLESS: "1" }, expectAllowed: true },
+            { id: "200000000006", env: wrappedPath, expectAllowed: false },
+          ]) {
+            const traceCase = yield* makeCase(editCase.id);
+            const result = yield* runClaudeTraceCase({
+              ...traceCase,
+              betweenTurns: fileSystem.writeFileString(
+                path.join(traceCase.claudeHome, "settings.json"),
+                JSON.stringify({ env: editCase.env }),
+              ),
+            });
+            assert.equal(result.inspected.allowed, editCase.expectAllowed, editCase.id);
+          }
+        }),
+      ),
+  );
+
+  it.effect("refuses Claude Git traces when an instance's own home moves Claude's folder", () =>
+    withClaudeGitTraceCases(({ makeCase, runClaudeTraceCase }) =>
+      Effect.gen(function* () {
+        const serverHome = (yield* makeCase("400000000001")).claudeHome;
+        const instanceHome = (yield* makeCase("400000000002")).claudeHome;
+        for (const { id, home, expectAllowed } of [
+          { id: "400000000003", home: serverHome, expectAllowed: true },
+          { id: "400000000004", home: instanceHome, expectAllowed: false },
+        ]) {
+          const result = yield* runClaudeTraceCase({
+            ...(yield* makeCase(id)),
+            defaultConfigDir: { serverHome },
+            envOverrides: { HOME: home, USERPROFILE: home },
+          });
+          assert.equal(result.inspected.allowed, expectAllowed, id);
+        }
+      }),
+    ),
+  );
+
+  it.effect("finds Claude's folder by every spelling Windows gives a variable's name", () =>
+    Effect.gen(function* () {
+      const usesConfigDir = (
+        platform: NodeJS.Platform,
+        environment: NodeJS.ProcessEnv,
+        configDir: string,
+      ) =>
+        Effect.map(Path.Path, (path) =>
+          ClaudeAdapterV2.claudeLaunchUsesConfigDir(path, platform, environment, configDir),
+        ).pipe(
+          Effect.provide(
+            platform === "win32" ? EffectNodePath.layerWin32 : EffectNodePath.layerPosix,
+          ),
+        );
+      const work = "D:\\Claude Work";
+      const home = "C:\\Users\\t3";
+      for (const { environment, configDir, expected } of [
+        { environment: { CLAUDE_CONFIG_DIR: work }, configDir: work, expected: true },
+        { environment: { Claude_Config_Dir: work }, configDir: work, expected: true },
+        {
+          environment: { USERPROFILE: home, Claude_Config_Dir: work },
+          configDir: `${home}\\.claude`,
+          expected: false,
+        },
+        {
+          environment: { CLAUDE_CONFIG_DIR: work, claude_config_dir: home },
+          configDir: work,
+          expected: false,
+        },
+        { environment: { UserProfile: home }, configDir: `${home}\\.claude`, expected: true },
+        { environment: { UserProfile: home }, configDir: work, expected: false },
+        { environment: { HOME: home }, configDir: `${home}\\.claude`, expected: false },
+      ]) {
+        assert.equal(
+          yield* usesConfigDir("win32", environment, configDir),
+          expected,
+          JSON.stringify({ environment, configDir }),
+        );
+      }
+      const posixHome = { HOME: "/home/t3", claude_config_dir: "/work" };
+      assert.isTrue(yield* usesConfigDir("linux", posixHome, "/home/t3/.claude"));
+      assert.isFalse(yield* usesConfigDir("linux", posixHome, "/work"));
+    }),
+  );
+
+  it.effect("refuses Claude Git traces once a hook sets shell variables or the session moves", () =>
+    withClaudeGitTraceCases(({ makeCase, runClaudeTraceCase }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const writeHookFile = Effect.fnUntraced(function* (claudeHome: string, name: string) {
+          const dir = path.join(claudeHome, "session-env", WAKE_NATIVE_SESSION);
+          yield* fileSystem.makeDirectory(dir, { recursive: true });
+          yield* fileSystem.writeFileString(path.join(dir, name), "");
+        });
+
+        const before = yield* makeCase("300000000001");
+        yield* writeHookFile(before.claudeHome, "sessionstart-hook-0.sh");
+        assert.isFalse((yield* runClaudeTraceCase(before)).inspected.allowed, "before the turn");
+
+        const during = yield* makeCase("300000000002");
+        const hooked = yield* runClaudeTraceCase({
+          ...during,
+          duringTurn: () => writeHookFile(during.claudeHome, "cwdchanged-hook-0.sh"),
+        });
+        assert.isFalse(hooked.inspected.allowed, "during the turn");
+
+        for (const { id, sessionId, expectAllowed } of [
+          { id: "300000000003", sessionId: WAKE_NATIVE_SESSION, expectAllowed: true },
+          // What /clear does, and a fresh session that Claude could only open under a new id.
+          { id: "300000000004", sessionId: "native-thread-claude-moved", expectAllowed: false },
+        ]) {
+          const result = yield* runClaudeTraceCase({
+            ...(yield* makeCase(id)),
+            duringTurn: (harness) =>
+              harness.offerAndWait(
+                claudeSdkFrame({
+                  type: "system",
+                  subtype: "init",
+                  uuid: "00000000-0000-4000-8000-000000000111",
+                  session_id: sessionId,
+                }),
+              ),
+          });
+          assert.equal(result.inspected.allowed, expectAllowed, id);
+        }
+      }),
+    ),
   );
 });
 

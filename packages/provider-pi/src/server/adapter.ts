@@ -46,6 +46,12 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  PI_GIT_TRACE_SHELL_LAUNCH,
+  prepareThreadGitTrace,
+  recordAttributedThreadGitTraceRun,
+  withThreadGitTraceEnvironment,
+} from "@t3tools/provider-core/server/threadGitTrace";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -547,10 +553,20 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
+          const gitTraceDir = yield* prepareThreadGitTrace({
+            baseDir: host.paths.baseDir,
+            stateDir: host.paths.stateDir,
+            threadId: input.threadId,
+            cwd,
+            scratchRoot: host.paths.scratchDir,
+          }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
-            environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },
+            environment: withThreadGitTraceEnvironment(
+              { ...options.environment, T3CODE_THREAD_ID: input.threadId },
+              gitTraceDir,
+            ),
             mcpSession,
             extensionPath,
             sessionPath,
@@ -591,7 +607,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               Effect.forkIn(connectionScope),
             );
           }
-          return { connection, scope: connectionScope };
+          return {
+            connection,
+            scope: connectionScope,
+            gitTraceEnvironment: gitTraceDir === undefined ? undefined : launch.env,
+          };
         }).pipe(
           Effect.provideService(Scope.Scope, connectionScope),
           Effect.onExit((exit) =>
@@ -3545,6 +3565,21 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             if (!isLiveSessionOf(state, turnInput.providerThread.nativeThreadRef?.nativeId)) {
               return yield* protocolError("Pi turn requested for a different native session");
+            }
+            if (
+              started.gitTraceEnvironment !== undefined &&
+              turnInput.threadId === input.threadId
+            ) {
+              yield* recordAttributedThreadGitTraceRun({
+                stateDir: host.paths.stateDir,
+                threadId: turnInput.threadId,
+                runId: turnInput.runId,
+                environment: started.gitTraceEnvironment,
+                shellLaunch: PI_GIT_TRACE_SHELL_LAUNCH,
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              );
             }
             // Fork adoption uses the orchestrator-allocated row; preserve that identity in later updates.
             // A wake this session never held (it ended, or Pi restarted) is sent as its text.

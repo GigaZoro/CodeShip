@@ -2737,6 +2737,59 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
   );
 
+  it.effect(
+    "sets GIT_TRACE2_EVENT on CommandRunner processes only for scratch threads and strips inherited values on repository threads",
+    () =>
+      Effect.gen(function* () {
+        const { baseDir, stateDir } = yield* ServerConfig.ServerConfig;
+        const { TRACE2_FILES_MAX, threadGitTracePaths } = yield* Effect.promise(
+          () => import("@t3tools/provider-core/server/threadGitTrace"),
+        );
+        const scratchWorkspace = NodePath.join(baseDir, "scratch", "command-runner-trace");
+        const repoWorkspace = NodePath.join(baseDir, "repo-command-runner-trace");
+        NodeFS.mkdirSync(scratchWorkspace, { recursive: true });
+        NodeFS.mkdirSync(repoWorkspace, { recursive: true });
+
+        const scratchChat = yield* seedLiveParent({
+          name: "command-runner-scratch-trace",
+          driver,
+          modelSelection,
+          worktreePath: scratchWorkspace,
+        });
+        const repoChat = yield* seedLiveParent({
+          name: "command-runner-repo-trace",
+          driver,
+          modelSelection,
+          worktreePath: repoWorkspace,
+        });
+        const printTraceCommand = isWindowsHost
+          ? '[Console]::WriteLine(($env:GIT_TRACE2_EVENT, $env:GIT_TRACE2_MAX_FILES -join "|"))'
+          : 'printf "%s|%s\\n" "${GIT_TRACE2_EVENT-}" "${GIT_TRACE2_MAX_FILES-}"';
+
+        const runAndRead = (threadId: ThreadId) =>
+          withServer((runner) =>
+            runner
+              .run(callerOf(threadId), keyed({ command: printTraceCommand }))
+              .pipe(Effect.tap(() => nextWake(threadId))),
+          ).pipe(
+            Effect.provideService(HostProcess.Environment, {
+              ...process.env,
+              GIT_TRACE2_EVENT: "/inherited/command-runner-trace",
+              GIT_TRACE2_MAX_FILES: "77",
+            }),
+            Effect.map((started) => NodeFS.readFileSync(started.logPath, "utf8").trim()),
+          );
+
+        const scratchOutput = yield* runAndRead(scratchChat.threadId);
+        const repoOutput = yield* runAndRead(repoChat.threadId);
+        assert.equal(
+          scratchOutput,
+          `${threadGitTracePaths(stateDir, scratchChat.threadId).eventsDir}|${TRACE2_FILES_MAX}`,
+        );
+        assert.equal(repoOutput, "|");
+      }),
+  );
+
   it.effect.each([
     ["Write-Output started", false],
     ["node .github/scripts/landing-turn.cjs land", true],

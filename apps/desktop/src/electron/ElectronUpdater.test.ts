@@ -207,7 +207,7 @@ it.live("electron-updater verifies the pinned artifact bytes from a local fixtur
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   "ElectronUpdater AppImage install",
   () => {
-    it.live("relaunches the installed AppImage without the updating process's descriptors", () =>
+    it.live("relaunches the installed AppImage with its environment and no other descriptors", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -215,15 +215,23 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         const appImagePath = path.join(dir, "T3-Code.AppImage");
         const stagedPath = path.join(dir, "T3-Code-1.0.1.AppImage");
         const fdReportPath = path.join(dir, "relaunched-fds.txt");
+        const homeReportPath = path.join(dir, "relaunched-home.txt");
+        yield* fileSystem.writeFileString(path.join(dir, ".bashrc"), "export HOME=/from-bashrc\n");
         yield* fileSystem.writeFileString(appImagePath, "old AppImage");
         yield* fileSystem.writeFileString(
           stagedPath,
-          `#!/bin/sh\nls /proc/self/fd > '${fdReportPath}'\n`,
+          `#!/bin/sh\nls /proc/self/fd > '${fdReportPath}'\necho "$HOME" > '${homeReportPath}'\n`,
         );
         yield* fileSystem.chmod(stagedPath, 0o755);
 
         yield* Effect.acquireRelease(
-          Effect.sync(() => vi.stubEnv("APPIMAGE", appImagePath)),
+          Effect.sync(() => {
+            vi.stubEnv("APPIMAGE", appImagePath);
+            vi.stubEnv("HOME", dir);
+            // Bash then reads .bashrc unless told not to, at the top level alone.
+            vi.stubEnv("SSH_CLIENT", "192.0.2.1 1 22");
+            vi.stubEnv("SHLVL", "0");
+          }),
           () => Effect.sync(() => vi.unstubAllEnvs()),
         );
 
@@ -245,7 +253,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
             childProcess.spawn = (command, args, options) => {
               const child = realSpawn(
                 "bash",
-                ["-c", 'exec 7</dev/null; exec "$@"', "leaky-parent", command, ...args],
+                ["--norc", "-c", 'exec 7</dev/null; exec "$@"', "leaky-parent", command, ...args],
                 options,
               );
               child.once("exit", () => Deferred.doneUnsafe(relaunched, Effect.void));
@@ -270,6 +278,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
           "7",
           `relaunched AppImage inherited the updating process's fd 7 (open fds: ${descriptors.join(" ")})`,
         );
+        assert.equal(yield* fileSystem.readFileString(homeReportPath), `${dir}\n`);
       }).pipe(Effect.provide([ElectronUpdater.layer, NodeServices.layer])),
     );
   },

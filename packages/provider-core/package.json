@@ -195,6 +195,10 @@
       "types": "./src/server/textGenerationUtils.ts",
       "import": "./src/server/textGenerationUtils.ts"
     },
+    "./server/threadGitTrace": {
+      "types": "./src/server/threadGitTrace.ts",
+      "import": "./src/server/threadGitTrace.ts"
+    },
     "./server/threadTitleContext": {
       "types": "./src/server/threadTitleContext.ts",
       "import": "./src/server/threadTitleContext.ts"

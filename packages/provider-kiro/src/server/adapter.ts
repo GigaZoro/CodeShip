@@ -33,6 +33,7 @@ import {
   type ProviderAdapterDriverCreateInput,
 } from "@t3tools/provider-core/server/adapterDriver";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { withThreadGitTraceEnvironment } from "@t3tools/provider-core/server/threadGitTrace";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -536,11 +537,21 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterV2Options): AcpAdapterV2Fl
   const makeRuntime =
     options.makeRuntime ??
     ((input: AcpAdapterV2RuntimeInput) => {
-      const { runtimePolicy: _runtimePolicy, processEnvironment, ...runtimeInput } = input;
+      const {
+        runtimePolicy: _runtimePolicy,
+        processEnvironment,
+        onResolvedSpawnEnvironment,
+        ...runtimeInput
+      } = input;
+      const environment = {
+        ...withThreadGitTraceEnvironment(options.environment, undefined),
+        ...processEnvironment,
+      };
+      onResolvedSpawnEnvironment?.(environment);
       return makeKiroAcpRuntime({
         ...runtimeInput,
         settings: options.settings,
-        environment: { ...options.environment, ...processEnvironment },
+        environment,
       });
     });
   const stripSteeringNote = makeKiroSteeringNoteFilter();

@@ -35,6 +35,17 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import {
+  CODEX_GIT_TRACE_SHELL_LAUNCH,
+  GIT_TRACE2_EVENT_ENV,
+  hasExactManagedGitTraceEnvironment,
+  prepareThreadGitTrace,
+  recordAttributedThreadGitTraceRun,
+  threadGitTraceEnvironmentEntries,
+  threadGitTracePaths,
+  withThreadGitTraceEnvironment,
+} from "@t3tools/provider-core/server/threadGitTrace";
+import { resolveCodexShellEnvironmentFromConfig } from "../../provider/codexShellEnvironment.ts";
 import type {
   ProviderApprovalDecision,
   ProviderApprovalOption,
@@ -1206,6 +1217,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>;
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly modelSelection: ModelSelection;
+    readonly gitTraceDir?: string | undefined;
     readonly hasT3Mcp?: boolean;
     readonly agentFeedback?: AgentFeedbackMode;
     readonly browserToolsAvailable?: boolean;
@@ -1230,12 +1242,14 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
         ? runtimeModeDefaults.sandboxPolicy
         : yield* decodeTurnSandboxPolicy(input.runtimePolicy.sandboxPolicy);
     const extraRoots = input.runtimePolicy.workspace?.extraRoots ?? [];
+    const writableExtraRoots =
+      input.gitTraceDir === undefined ? extraRoots : [...extraRoots, input.gitTraceDir];
     const sandboxPolicy =
-      baseSandboxPolicy?.type === "workspaceWrite" && extraRoots.length > 0
+      baseSandboxPolicy?.type === "workspaceWrite" && writableExtraRoots.length > 0
         ? {
             ...baseSandboxPolicy,
             writableRoots: [
-              ...new Set([...(baseSandboxPolicy.writableRoots ?? []), ...extraRoots]),
+              ...new Set([...(baseSandboxPolicy.writableRoots ?? []), ...writableExtraRoots]),
             ],
           }
         : baseSandboxPolicy;
@@ -2116,6 +2130,24 @@ const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set([
 ]);
 const CODEX_DIRECT_ONLY_T3_TOOLS = ["t3_thread_wait", "delegate_task"];
 
+function canCodexSandboxWriteGitTrace(
+  sandboxPolicy: CodexTurnStartParams["sandboxPolicy"],
+  gitTraceDir: string,
+): boolean {
+  if (sandboxPolicy?.type === "dangerFullAccess") return true;
+  if (sandboxPolicy?.type === "workspaceWrite") {
+    return sandboxPolicy.writableRoots?.includes(gitTraceDir) === true;
+  }
+  return false;
+}
+
+function configuredCodexGitTraceDir(
+  runtimeParams: ReturnType<typeof codexThreadRuntimeParams>,
+): string | null {
+  const value = runtimeParams.config?.[`shell_environment_policy.set.${GIT_TRACE2_EVENT_ENV}`];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 /** Names of the stdio MCP servers in a `config/read` config, the ones Codex starts per thread. */
 function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
   if (mcpServers === null || typeof mcpServers !== "object") return [];
@@ -2134,6 +2166,7 @@ function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
 function codexThreadRuntimeParams(input: {
   readonly expectedExecutionProfile?: ProviderAdapter.ProviderExecutionProfile | undefined;
   readonly threadId: ThreadId | null;
+  readonly gitTraceDir?: string | undefined;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
   readonly modelSelection?: { readonly model: string };
@@ -2164,16 +2197,24 @@ function codexThreadRuntimeParams(input: {
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       ...(input.threadId === null
         ? {}
-        : {
-            [`shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`]: input.threadId,
-            // Codex starts the user's stdio MCP servers per thread, outside the shell policy.
-            ...Object.fromEntries(
-              (input.stdioMcpServers ?? []).map((name) => [
-                `mcp_servers.${name}.env.${PortScanner.AGENT_THREAD_ENV}`,
-                input.threadId,
-              ]),
-            ),
-          }),
+        : (() => {
+            const traceEntries = Object.entries(
+              threadGitTraceEnvironmentEntries(input.gitTraceDir),
+            );
+            return {
+              [`shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`]: input.threadId,
+              ...Object.fromEntries(
+                traceEntries.map(([key, value]) => [`shell_environment_policy.set.${key}`, value]),
+              ),
+              // Codex starts the user's stdio MCP servers per thread, outside the shell policy.
+              ...Object.fromEntries(
+                (input.stdioMcpServers ?? []).flatMap((name) => [
+                  [`mcp_servers.${name}.env.${PortScanner.AGENT_THREAD_ENV}`, input.threadId],
+                  ...traceEntries.map(([key, value]) => [`mcp_servers.${name}.env.${key}`, value]),
+                ]),
+              ),
+            };
+          })()),
       ...(t3Server === undefined
         ? {}
         : {
@@ -2674,6 +2715,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   // The elicitation handler shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const sessionHostOption = yield* Effect.serviceOption(SessionHostService.SessionHostService);
+  const childProcessSpawnerOption = yield* Effect.serviceOption(
+    ChildProcessSpawner.ChildProcessSpawner,
+  );
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
@@ -2859,12 +2903,57 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
             : undefined;
         const adoptedRequests = new Map<string, AdoptedCodexRequest>();
+        // The trace folder every load of a native thread asked for on this app-server, or null for
+        // good once one asked for none or another. Codex ignores the config of a resume for a thread
+        // it holds and can drop one unannounced, so the order of loads and closes proves nothing.
+        const gitTraceDirOfEveryLoad = new Map<string, string | null>();
+        const noteThreadLoad = (nativeThreadId: string, gitTraceDir: string | null) => {
+          const earlier = gitTraceDirOfEveryLoad.get(nativeThreadId);
+          gitTraceDirOfEveryLoad.set(
+            nativeThreadId,
+            earlier === undefined || earlier === gitTraceDir ? gitTraceDir : null,
+          );
+        };
+        // On a taken-over app-server: the threads that no load of the previous adapter still holds.
+        const loadedOnlyByThisAdapter = new Set<string>();
+        const prepareCodexThreadGitTraceDir = (
+          appThreadId: ThreadId | null,
+          cwd: string | null | undefined,
+        ) =>
+          appThreadId === null || cwd == null
+            ? Effect.undefined
+            : prepareThreadGitTrace({
+                baseDir: serverConfig.baseDir,
+                stateDir: serverConfig.stateDir,
+                threadId: appThreadId,
+                cwd,
+              }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+        /** The folder for a resume that names no workspace: the one the chat already has, if any. */
+        const existingCodexThreadGitTraceDir = Effect.fnUntraced(function* (
+          appThreadId: ThreadId | null,
+        ) {
+          if (appThreadId === null) return undefined;
+          const { eventsDir } = threadGitTracePaths(serverConfig.stateDir, appThreadId);
+          const exists = yield* fileSystem.exists(eventsDir).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("failed to look for the git trace folder of a Codex thread", {
+                threadId: appThreadId,
+                cause,
+              }).pipe(Effect.as(false)),
+            ),
+          );
+          return exists ? eventsDir : undefined;
+        });
         const takeAdoptedRequestId = (providerTurnId: ProviderTurnId, nativeRequestId: string) => {
           const adopted = adoptedRequests.get(nativeRequestId);
           if (adopted === undefined || adopted.providerTurnId !== providerTurnId) return undefined;
           adoptedRequests.delete(nativeRequestId);
           return adopted.id;
         };
+        const sessionEnvironment = withThreadGitTraceEnvironment(
+          resolvedRuntime?.environment ?? adapterOptions.environment,
+          undefined,
+        );
         const client = yield* clientFactory.open({
           ...(adoptedOutput === undefined
             ? {}
@@ -2879,11 +2968,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
           settings: resolvedRuntime?.config ?? { ...adapterOptions.settings, binaryPath },
-          environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          environment: sessionEnvironment,
           privateMcpSignIns:
             resolvedRuntime === undefined && adapterOptions.privateMcpSignIns === true,
         });
-        const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
+        const codexZone = codexTimeZone(sessionEnvironment);
         const additionalContextByThread = yield* Ref.make(
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
         );
@@ -4467,6 +4556,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (registeredSubagents.has(input.nativeThreadId)) {
               return;
             }
+            // Codex loaded it with its parent's settings.
+            noteThreadLoad(input.nativeThreadId, null);
 
             const now = yield* DateTime.now;
             const subagentNodeId = idAllocator.derive.nodeFromProviderItem({
@@ -6584,7 +6675,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.gen(function* () {
             const closing = threadClosings.get(payload.threadId);
             threadClosings.delete(payload.threadId);
-            if (closing !== undefined) yield* Deferred.succeed(closing, undefined);
+            // Replayed output can hold a close from before the previous adapter's last load, so
+            // only a close asked for here proves that load is gone.
+            if (closing !== undefined) {
+              loadedOnlyByThisAdapter.add(payload.threadId);
+              yield* Deferred.succeed(closing, undefined);
+            }
             const completedAt = yield* DateTime.now;
             for (const context of (yield* Ref.get(settledTurns)).values()) {
               if (context.providerThread.nativeThreadRef?.nativeId !== payload.threadId) continue;
@@ -9019,9 +9115,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // one it is still unloading after thread/unsubscribe until it emits thread/closed.
         const resumeNativeThread = Effect.fn("CodexAdapterV2.resumeNativeThread")(function* (
           threadId: string,
-          params: Record<string, unknown>,
+          params: ReturnType<typeof codexThreadRuntimeParams>,
         ) {
-          const resume = client.raw.request("thread/resume", { threadId, ...params });
+          // Codex can load the thread and lose the answer, so the note comes before the request.
+          noteThreadLoad(threadId, configuredCodexGitTraceDir(params));
+          const resume = client.raw.request("thread/resume", {
+            threadId,
+            excludeTurns: true,
+            ...params,
+          });
           return yield* resume.pipe(
             Effect.catchTags({
               CodexAppServerRequestError: (cause) => {
@@ -9084,23 +9186,40 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               appThreadByNativeThread.set(threadId, turnInput.threadId);
               yield* reportStartupPhase();
             }
+            const loadedGitTraceDir =
+              adoptedOutput === undefined || loadedOnlyByThisAdapter.has(threadId)
+                ? (gitTraceDirOfEveryLoad.get(threadId) ?? undefined)
+                : undefined;
+            const expectedGitTraceDir =
+              loadedGitTraceDir === undefined
+                ? undefined
+                : yield* prepareCodexThreadGitTraceDir(
+                    turnInput.threadId,
+                    turnInput.runtimePolicy.cwd,
+                  );
+            const activeGitTraceDir =
+              loadedGitTraceDir === expectedGitTraceDir ? loadedGitTraceDir : undefined;
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
-            const configuredReasoningSummary = yield* client
+            const codexConfig = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
-                Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
+                Effect.map((response) => Option.some(response.config)),
                 Effect.catch(() =>
-                  Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
+                  Effect.logDebug("Codex config read failed.").pipe(Effect.as(Option.none())),
                 ),
                 withAppServerDeadline("config/read"),
               );
+            const configuredReasoningSummary = Option.isSome(codexConfig)
+              ? (codexConfig.value.model_reasoning_summary ?? undefined)
+              : undefined;
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
               codexInput,
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
+              ...(activeGitTraceDir === undefined ? {} : { gitTraceDir: activeGitTraceDir }),
               hasT3Mcp: mcpSession !== undefined,
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
@@ -9113,6 +9232,49 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
               discoveredModels: models,
             });
+            if (
+              activeGitTraceDir !== undefined &&
+              Option.isSome(codexConfig) &&
+              canCodexSandboxWriteGitTrace(turnStartParams.sandboxPolicy, activeGitTraceDir)
+            ) {
+              const effectiveEnvironment = yield* resolveCodexShellEnvironmentFromConfig({
+                config: codexConfig.value,
+                inherited: withThreadGitTraceEnvironment(sessionEnvironment, undefined),
+                threadSet: threadGitTraceEnvironmentEntries(activeGitTraceDir),
+                platform: yield* HostProcess.Platform,
+              }).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning(
+                    "failed to resolve Codex shell environment for git trace attribution",
+                    {
+                      threadId: turnInput.threadId,
+                      runId: turnInput.runId,
+                      cause,
+                    },
+                  ).pipe(Effect.as(undefined)),
+                ),
+              );
+              if (
+                effectiveEnvironment !== undefined &&
+                hasExactManagedGitTraceEnvironment(effectiveEnvironment, activeGitTraceDir)
+              ) {
+                yield* recordAttributedThreadGitTraceRun({
+                  stateDir: serverConfig.stateDir,
+                  threadId: turnInput.threadId,
+                  runId: turnInput.runId,
+                  environment: effectiveEnvironment,
+                  shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH,
+                }).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Option.isSome(childProcessSpawnerOption)
+                    ? Effect.provideService(
+                        ChildProcessSpawner.ChildProcessSpawner,
+                        childProcessSpawnerOption.value,
+                      )
+                    : (effect) => effect,
+                );
+              }
+            }
             const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
@@ -9320,10 +9482,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             detail,
             payload: cause,
           });
-        // Codex unloads idle threads; MCP requests against one fail until it is resumed.
         // The session's model and cwd belong to whichever thread opened this shared
         // app-server, so leave them out: Codex resumes with the thread's saved settings
         // and loads that workspace's project MCP servers.
+        const resumeUnloadedThread = Effect.fnUntraced(function* (
+          appThreadId: ThreadId | null,
+          threadId: string,
+        ) {
+          const params = codexThreadRuntimeParams({
+            threadId: appThreadId,
+            gitTraceDir: yield* existingCodexThreadGitTraceDir(appThreadId),
+            mcpSession: yield* readMcpSession(appThreadId),
+            stdioMcpServers: yield* readStdioMcpServers(undefined),
+          });
+          yield* resumeNativeThread(threadId, params);
+        });
+        // Codex unloads idle threads; MCP requests against one fail until it is resumed.
         const withLoadedThread = <A, E, R>(
           providerThread: OrchestrationV2ProviderThread,
           threadId: string,
@@ -9331,20 +9505,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         ) =>
           request.pipe(
             Effect.catchIf(isCodexThreadNotFoundError, () =>
-              Effect.all([
-                readMcpSession(providerThread.appThreadId),
-                readStdioMcpServers(undefined),
-              ]).pipe(
-                Effect.flatMap(([mcpSession, stdioMcpServers]) =>
-                  resumeNativeThread(threadId, {
-                    excludeTurns: true,
-                    ...codexThreadRuntimeParams({
-                      threadId: providerThread.appThreadId,
-                      mcpSession,
-                      stdioMcpServers,
-                    }),
-                  }),
-                ),
+              resumeUnloadedThread(providerThread.appThreadId, threadId).pipe(
                 Effect.andThen(request),
               ),
             ),
@@ -9605,27 +9766,39 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 Effect.all([
                   mcpSessions.read(threadInput.threadId),
                   readStdioMcpServers(threadInput.runtimePolicy.cwd),
+                  prepareCodexThreadGitTraceDir(
+                    threadInput.threadId,
+                    threadInput.runtimePolicy.cwd,
+                  ),
                 ]),
               ),
-              Effect.flatMap(([mcpSession, stdioMcpServers]) =>
-                client.request("thread/start", {
-                  ...codexThreadRuntimeParams({
-                    expectedExecutionProfile: threadInput.expectedExecutionProfile,
-                    threadId: threadInput.threadId,
-                    mcpSession,
-                    stdioMcpServers,
-                    modelSelection: threadInput.modelSelection,
-                    runtimePolicy: threadInput.runtimePolicy,
-                  }),
-                  // Codex tags the child's MCP calls with thread_source "subagent".
-                  ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
-                    ? { threadSource: "subagent" }
-                    : {}),
-                }),
-              ),
-              Effect.tap((response) => {
-                appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
-                return reportStartupPhase();
+              Effect.flatMap(([mcpSession, stdioMcpServers, gitTraceDir]) => {
+                const runtimeParams = codexThreadRuntimeParams({
+                  expectedExecutionProfile: threadInput.expectedExecutionProfile,
+                  threadId: threadInput.threadId,
+                  gitTraceDir,
+                  mcpSession,
+                  stdioMcpServers,
+                  modelSelection: threadInput.modelSelection,
+                  runtimePolicy: threadInput.runtimePolicy,
+                });
+                const configuredTraceDir = configuredCodexGitTraceDir(runtimeParams);
+                return client
+                  .request("thread/start", {
+                    ...runtimeParams,
+                    // Codex tags the child's MCP calls with thread_source "subagent".
+                    ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
+                      ? { threadSource: "subagent" }
+                      : {}),
+                  })
+                  .pipe(
+                    Effect.tap((response) => {
+                      noteThreadLoad(response.thread.id, configuredTraceDir);
+                      loadedOnlyByThisAdapter.add(response.thread.id);
+                      appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
+                      return reportStartupPhase();
+                    }),
+                  );
               }),
               Effect.map((response): OrchestrationV2ProviderThread =>
                 providerThreadFromCodexThread({
@@ -9654,21 +9827,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
-              const resume = resumeNativeThread(nativeThreadId, {
-                excludeTurns: true,
-                ...codexThreadRuntimeParams({
-                  expectedExecutionProfile: threadInput.expectedExecutionProfile,
-                  threadId: appThreadId,
-                  mcpSession: yield* readMcpSession(appThreadId),
-                  stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
-                  ...(threadInput.modelSelection === undefined
-                    ? {}
-                    : { modelSelection: threadInput.modelSelection }),
-                  ...(threadInput.runtimePolicy === undefined
-                    ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
-                }),
+              const cwd = threadInput.runtimePolicy?.cwd;
+              const gitTraceDir = yield* cwd == null
+                ? existingCodexThreadGitTraceDir(appThreadId)
+                : prepareCodexThreadGitTraceDir(appThreadId, cwd);
+              const runtimeParams = codexThreadRuntimeParams({
+                expectedExecutionProfile: threadInput.expectedExecutionProfile,
+                threadId: appThreadId,
+                gitTraceDir,
+                mcpSession: yield* readMcpSession(appThreadId),
+                stdioMcpServers: yield* readStdioMcpServers(cwd),
+                ...(threadInput.modelSelection === undefined
+                  ? {}
+                  : { modelSelection: threadInput.modelSelection }),
+                ...(threadInput.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: threadInput.runtimePolicy }),
               });
+              const resume = resumeNativeThread(nativeThreadId, runtimeParams);
               // Codex resumes an active goal's turns right after the response; own them before it.
               const previousRoot = rootProviderThreads.get(nativeThreadId);
               rootProviderThreads.set(nativeThreadId, threadInput.providerThread);
@@ -10010,6 +10186,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // unarchives it on the next turn.
               if (unloadInput.archive === true) {
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
+                loadedOnlyByThisAdapter.add(nativeThreadId);
               } else {
                 // Codex may close the thread after a caller stops waiting, so the request runs on
                 // and a later unload joins it instead of reading a notSubscribed as released. The
@@ -10788,16 +10965,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
-              // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
-                yield* resumeNativeThread(threadId, {
-                  excludeTurns: true,
-                  ...codexThreadRuntimeParams({
-                    threadId: threadInput.providerThread.appThreadId,
-                    mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
-                    stdioMcpServers: yield* readStdioMcpServers(undefined),
-                  }),
-                });
+                yield* resumeUnloadedThread(threadInput.providerThread.appThreadId, threadId);
               }
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(revertCodexThread(client, threadId, numTurns)),
@@ -10836,21 +11005,28 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (threadInput) {
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
+              const forkGitTraceDir = yield* prepareCodexThreadGitTraceDir(
+                threadInput.targetThreadId,
+                threadInput.runtimePolicy?.cwd,
+              );
+              const forkRuntimeParams = codexThreadRuntimeParams({
+                threadId: threadInput.targetThreadId,
+                gitTraceDir: forkGitTraceDir,
+                mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
+                stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
+                ...(threadInput.modelSelection === undefined
+                  ? {}
+                  : { modelSelection: threadInput.modelSelection }),
+                ...(threadInput.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: threadInput.runtimePolicy }),
+              });
+              const configuredForkTraceDir = configuredCodexGitTraceDir(forkRuntimeParams);
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
-                ...codexThreadRuntimeParams({
-                  threadId: threadInput.targetThreadId,
-                  mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
-                  stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
-                  ...(threadInput.modelSelection === undefined
-                    ? {}
-                    : { modelSelection: threadInput.modelSelection }),
-                  ...(threadInput.runtimePolicy === undefined
-                    ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
-                }),
+                ...forkRuntimeParams,
               });
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(
@@ -10864,6 +11040,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           : Effect.fail(cause),
                     }),
                   ),
+                ),
+                Effect.tap((forked) =>
+                  Effect.sync(() => {
+                    noteThreadLoad(forked.thread.id, configuredForkTraceDir);
+                    loadedOnlyByThisAdapter.add(forked.thread.id);
+                  }),
                 ),
                 Effect.mapError(
                   (cause) =>

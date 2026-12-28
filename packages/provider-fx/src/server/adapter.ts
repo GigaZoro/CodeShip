@@ -29,6 +29,7 @@ import {
   withFxSessionMode,
 } from "./acpSupport.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { withThreadGitTraceEnvironment } from "@t3tools/provider-core/server/threadGitTrace";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -196,12 +197,23 @@ export interface FxAdapterV2Options {
 function makeFxAcpAdapterFlavor(options: FxAdapterV2Options): AcpAdapterV2Flavor {
   const makeRuntime =
     options.makeRuntime ??
-    (({ runtimePolicy: _runtimePolicy, processEnvironment, ...input }: AcpAdapterV2RuntimeInput) =>
-      makeFxAcpRuntime({
+    (({
+      runtimePolicy: _runtimePolicy,
+      processEnvironment,
+      onResolvedSpawnEnvironment,
+      ...input
+    }: AcpAdapterV2RuntimeInput) => {
+      const environment = {
+        ...withThreadGitTraceEnvironment(options.environment, undefined),
+        ...processEnvironment,
+      };
+      onResolvedSpawnEnvironment?.(environment);
+      return makeFxAcpRuntime({
         ...input,
         fxSettings: options.settings,
-        environment: { ...options.environment, ...processEnvironment },
-      }));
+        environment,
+      });
+    });
   // A runtime serves one folder; "Default" resolves there.
   const runtimeCwds = new WeakMap<AcpSessionRuntime.AcpSessionRuntime["Service"], string>();
   return {

@@ -43,6 +43,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { withThreadGitTraceEnvironment } from "@t3tools/provider-core/server/threadGitTrace";
 import {
   acpRegistryLiveCatalogKey,
   normalizeAcpRegistryCommands,
@@ -151,9 +152,13 @@ function makeAcpRegistryRuntime(
     ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
   > =>
     Effect.gen(function* () {
-      const { processEnvironment, ...runtimeInput } = input;
+      const { processEnvironment, onResolvedSpawnEnvironment, ...runtimeInput } = input;
       const resolved = yield* catalog
-        .resolve(options.settings, input.cwd, options.environment)
+        .resolve(
+          options.settings,
+          input.cwd,
+          withThreadGitTraceEnvironment(options.environment, undefined),
+        )
         .pipe(
           Effect.mapError(
             (cause) =>
@@ -163,15 +168,28 @@ function makeAcpRegistryRuntime(
               }),
           ),
         );
+      // The distribution's own trace target would hide a scratch thread's Git activity and make a
+      // repository thread look traced.
+      const baseSpawnEnv =
+        resolved.spawn.env === undefined
+          ? undefined
+          : withThreadGitTraceEnvironment(resolved.spawn.env, undefined);
+      const spawnEnv =
+        processEnvironment === undefined
+          ? baseSpawnEnv
+          : { ...baseSpawnEnv, ...processEnvironment };
+      if (spawnEnv !== undefined) {
+        onResolvedSpawnEnvironment?.(spawnEnv);
+      }
       const context = yield* Layer.build(
         AcpSessionRuntime.layer({
           ...runtimeInput,
           spawn:
-            processEnvironment === undefined
+            spawnEnv === undefined
               ? resolved.spawn
               : {
                   ...resolved.spawn,
-                  env: { ...resolved.spawn.env, ...processEnvironment },
+                  env: spawnEnv,
                 },
           ...(options.settings.authMethodId ? { authMethodId: options.settings.authMethodId } : {}),
           customModels: readCustomModelEntries(options.settings.customModels).map(

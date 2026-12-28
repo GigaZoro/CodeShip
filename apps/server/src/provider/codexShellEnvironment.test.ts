@@ -8,7 +8,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as CodexClient from "effect-codex-app-server/client";
 import * as Effect from "effect/Effect";
 
-import { makeCodexShellEnvironment } from "./codexShellEnvironment.ts";
+import {
+  makeCodexShellEnvironment,
+  resolveCodexShellEnvironmentFromConfig,
+} from "./codexShellEnvironment.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5" } satisfies ModelSelection;
@@ -283,4 +286,55 @@ it.effect("refuses a policy it cannot apply as Codex would", () =>
     const failure = yield* Effect.flip(codex.shellEnvironment("/work/repo", host, modelSelection));
     assert.include(failure.detail, "Codex could not read its config for '/work/repo'.");
   }),
+);
+
+it.effect.each([
+  [
+    "experimental_use_profile enabled",
+    { shell_environment_policy: { experimental_use_profile: true } },
+    undefined,
+  ],
+  [
+    "shell_snapshot disabled with default allow_login_shell",
+    { features: { shell_snapshot: false } },
+    undefined,
+  ],
+  [
+    "shell_snapshot disabled with explicit allow_login_shell true",
+    { allow_login_shell: true, features: { shell_snapshot: false } },
+    undefined,
+  ],
+  [
+    "shell_snapshot disabled with null allow_login_shell",
+    { allow_login_shell: null, features: { shell_snapshot: false } },
+    undefined,
+  ],
+] as const)("resolveCodexShellEnvironmentFromConfig fails closed on %s", ([, config, expected]) =>
+  Effect.gen(function* () {
+    const resolved = yield* resolveCodexShellEnvironmentFromConfig({
+      config,
+      inherited: { PATH: "/usr/bin" },
+      threadSet: { GIT_TRACE2_EVENT: "/tmp/events", GIT_TRACE2_MAX_FILES: "2000" },
+      platform: "linux",
+    });
+    assert.strictEqual(resolved, expected);
+  }),
+);
+
+it.effect(
+  "resolveCodexShellEnvironmentFromConfig keeps thread overrides when shell_snapshot is off and allow_login_shell is false",
+  () =>
+    Effect.gen(function* () {
+      const resolved = yield* resolveCodexShellEnvironmentFromConfig({
+        config: { allow_login_shell: false, features: { shell_snapshot: false } },
+        inherited: { PATH: "/usr/bin" },
+        threadSet: { GIT_TRACE2_EVENT: "/tmp/events", GIT_TRACE2_MAX_FILES: "2000" },
+        platform: "linux",
+      });
+      assert.deepEqual(resolved, {
+        PATH: "/usr/bin",
+        GIT_TRACE2_EVENT: "/tmp/events",
+        GIT_TRACE2_MAX_FILES: "2000",
+      });
+    }),
 );

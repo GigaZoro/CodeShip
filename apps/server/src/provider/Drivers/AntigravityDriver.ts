@@ -97,6 +97,7 @@ import {
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { withThreadGitTraceEnvironment } from "@t3tools/provider-core/server/threadGitTrace";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
 
@@ -404,14 +405,22 @@ export const AntigravityDriver: ProviderDriver<
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, ...runtimeInput } = input;
+      const {
+        processEnvironment: threadEnvironment,
+        onResolvedSpawnEnvironment,
+        ...runtimeInput
+      } = input;
+      const sanitizedEnvironment = withThreadGitTraceEnvironment(processEnvironment, undefined);
+      const mergedEnvironment =
+        threadEnvironment === undefined
+          ? sanitizedEnvironment
+          : { ...sanitizedEnvironment, ...threadEnvironment };
       const { executable, spawn } = yield* prepareSpawn(
         runtimeInput.cwd,
-        threadEnvironment === undefined
-          ? processEnvironment
-          : { ...processEnvironment, ...threadEnvironment },
+        mergedEnvironment,
         profileDirectory,
       );
+      onResolvedSpawnEnvironment?.(spawn.env ?? mergedEnvironment);
       const toolFiles = runtimeInput.clientFileReads
         ? yield* prepareAntigravityToolFiles(
             instanceId,

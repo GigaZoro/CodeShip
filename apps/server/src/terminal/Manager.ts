@@ -11,6 +11,10 @@ import {
   withWorkspaceProcessStart,
 } from "../workspace/workspaceLease.ts";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  prepareThreadGitTrace,
+  withThreadGitTraceEnvironment,
+} from "@t3tools/provider-core/server/threadGitTrace";
 import type { ResourceMonitorProcessTableEntry } from "@t3tools/contracts/resourceTelemetry";
 import { ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
 import {
@@ -1763,6 +1767,7 @@ function createTerminalSpawnEnv(
   platform: NodeJS.Platform,
   home: string,
   threadId: string,
+  gitTraceDir?: string,
 ): NodeJS.ProcessEnv {
   const spawnEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -1806,7 +1811,10 @@ function createTerminalSpawnEnv(
   if (!fishFeatures?.includes("query-term")) {
     spawnEnv[fishFeaturesKey] = fishFeatures ? `${fishFeatures},no-query-term` : "no-query-term";
   }
-  return stripAppImageRuntimeEnv(spawnEnv);
+  const cleanedEnv = stripAppImageRuntimeEnv(spawnEnv);
+  return gitTraceDir === undefined
+    ? cleanedEnv
+    : withThreadGitTraceEnvironment(cleanedEnv, gitTraceDir);
 }
 
 function normalizedRuntimeEnv(
@@ -1820,6 +1828,8 @@ function normalizedRuntimeEnv(
 
 interface TerminalManagerOptions {
   logsDir: string;
+  baseDir?: string;
+  stateDir?: string;
   historyLineLimit?: number;
   historyByteLimit?: number;
   ptyAdapter: PtyAdapter.PtyAdapter["Service"];
@@ -1959,6 +1969,8 @@ export const make = Effect.fn("TerminalManager.make")(function* (
   );
   return yield* makeWithOptions({
     logsDir: terminalLogsDir,
+    baseDir,
+    stateDir,
     ptyAdapter,
     processTable: nativeTelemetry.processTable.pipe(
       Effect.mapError(
@@ -3106,12 +3118,22 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               withShellPreparationTimeout,
             );
+            const gitTraceDir =
+              options.baseDir === undefined || options.stateDir === undefined
+                ? undefined
+                : yield* prepareThreadGitTrace({
+                    baseDir: options.baseDir,
+                    stateDir: options.stateDir,
+                    threadId: session.threadId,
+                    cwd: session.worktreePath ?? session.cwd,
+                  }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
             const terminalEnv = createTerminalSpawnEnv(
               baseEnv,
               session.runtimeEnv,
               platform,
               yield* HostProcess.HomeDirectory,
               session.threadId,
+              gitTraceDir,
             );
             // Append managed install directories so agent commands resolve without shadowing user/system tools.
             if (

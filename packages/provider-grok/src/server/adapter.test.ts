@@ -20,6 +20,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -293,4 +296,107 @@ it.effect("a steer reaches Grok as an interjection that carries its images", () 
     const refused = yield* steering.send(runtime, "session-1", "Late", []).pipe(Effect.flip);
     assert.strictEqual(refused._tag, "AcpRequestError");
   }),
+);
+
+it.effect(
+  "forwards thread processEnvironment (including GIT_TRACE2_EVENT) into Grok runtime spawn",
+  () =>
+    Effect.gen(function* () {
+      const capturedEnvs: Array<Record<string, string | undefined> | undefined> = [];
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) {
+          const env = command.options.env;
+          capturedEnvs.push(
+            env === undefined
+              ? undefined
+              : Object.fromEntries(
+                  Object.entries(env).map(([key, value]) => [
+                    key,
+                    typeof value === "string" ? value : undefined,
+                  ]),
+                ),
+          );
+        }
+        return Effect.fail(
+          PlatformError.systemError({
+            _tag: "NotFound",
+            module: "ChildProcess",
+            method: "spawn",
+            pathOrDescriptor: "grok",
+          }),
+        );
+      });
+      const flavor = makeGrokAcpAdapterFlavor(
+        {
+          instanceId,
+          settings: { ...DEFAULT_GROK_SETTINGS, binaryPath: process.execPath },
+          environment: { GROK_BASE: "1", GIT_TRACE2_EVENT: "/stale/grok-trace" },
+          hostPlatform: yield* HostProcess.Platform,
+          selfInvocation: yield* resolveSelfInvocation(),
+        },
+        "/home/ada",
+      );
+      const reportedSpawnEnvs: Array<Readonly<NodeJS.ProcessEnv>> = [];
+      yield* flavor
+        .makeRuntime({
+          cwd: process.cwd(),
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          }),
+          mcpServers: [],
+          clientCapabilities: {},
+          clientInfo: { name: "test", version: "0.0.0" },
+          protocolLogging: {},
+          onTermination: () => Effect.void,
+          mcpCallActivity: Effect.succeed({ open: false, quietForMs: undefined }),
+          onResolvedSpawnEnvironment: (env) => {
+            reportedSpawnEnvs.push(env);
+          },
+          processEnvironment: {
+            GIT_TRACE2_EVENT: "/tmp/grok-trace/events",
+            GIT_TRACE2_MAX_FILES: "2000",
+          },
+        })
+        .pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.result,
+        );
+      assert.equal(capturedEnvs[0]?.GROK_BASE, "1");
+      assert.equal(capturedEnvs[0]?.GIT_TRACE2_EVENT, "/tmp/grok-trace/events");
+      assert.equal(capturedEnvs[0]?.GIT_TRACE2_MAX_FILES, "2000");
+      assert.equal(reportedSpawnEnvs[0]?.GROK_BASE, "1");
+      assert.equal(reportedSpawnEnvs[0]?.GIT_TRACE2_EVENT, "/tmp/grok-trace/events");
+      assert.equal(reportedSpawnEnvs[0]?.GIT_TRACE2_MAX_FILES, "2000");
+
+      // Repo thread (no thread GIT_TRACE2_EVENT) strips stale GIT_TRACE2_EVENT from options.environment.
+      yield* flavor
+        .makeRuntime({
+          cwd: process.cwd(),
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          }),
+          mcpServers: [],
+          clientCapabilities: {},
+          clientInfo: { name: "test", version: "0.0.0" },
+          protocolLogging: {},
+          onTermination: () => Effect.void,
+          mcpCallActivity: Effect.succeed({ open: false, quietForMs: undefined }),
+          onResolvedSpawnEnvironment: (env) => {
+            reportedSpawnEnvs.push(env);
+          },
+          processEnvironment: {},
+        })
+        .pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.result,
+        );
+      assert.equal(capturedEnvs[1]?.GROK_BASE, "1");
+      assert.isUndefined(capturedEnvs[1]?.GIT_TRACE2_EVENT);
+      assert.equal(reportedSpawnEnvs[1]?.GROK_BASE, "1");
+      assert.isUndefined(reportedSpawnEnvs[1]?.GIT_TRACE2_EVENT);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );

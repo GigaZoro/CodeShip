@@ -26,14 +26,19 @@ const ShellEnvironmentPolicy = Schema.Struct({
   filters: Schema.optionalKey(
     Schema.NullOr(Schema.Record(Schema.String, Schema.Literals(["include", "exclude"]))),
   ),
+  experimental_use_profile: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
 });
 type ShellEnvironmentPolicy = typeof ShellEnvironmentPolicy.Type;
 const decodeShellEnvironmentConfig = Schema.decodeUnknownEffect(
   Schema.Struct({
+    allow_login_shell: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
     shell_environment_policy: Schema.optionalKey(Schema.NullOr(ShellEnvironmentPolicy)),
     features: Schema.optionalKey(
       Schema.NullOr(
-        Schema.Struct({ apply_patch_preserve_line_endings: Schema.optionalKey(Schema.Boolean) }),
+        Schema.Struct({
+          apply_patch_preserve_line_endings: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+          shell_snapshot: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+        }),
       ),
     ),
   }),
@@ -157,7 +162,7 @@ const codexCommandEnvironment = (
   policy: ShellEnvironmentPolicy,
   platform: NodeJS.Platform,
   preserveLineEndings: boolean,
-) => {
+): Record<string, string> => {
   const filters = Object.entries(policy.filters ?? {});
   const patternsFor = (action: "include" | "exclude") =>
     filters.filter((filter) => filter[1] === action).map(([pattern]) => pattern);
@@ -195,6 +200,41 @@ const codexCommandEnvironment = (
     ...(preserveLineEndings ? { [LINE_ENDINGS_SWITCH]: "1" } : {}),
   };
 };
+
+/**
+ * Resolves Codex's effective shell command environment from an already-read `config/read` payload
+ * plus any per-thread `shell_environment_policy.set` overrides. Fails closed (`undefined`) when
+ * `experimental_use_profile` is enabled or when `features.shell_snapshot` is disabled while
+ * `allow_login_shell` stays allowed, because login profiles execute after `set` overrides.
+ */
+export const resolveCodexShellEnvironmentFromConfig = Effect.fn(
+  "CodexShellEnvironment.resolveFromConfig",
+)(function* (input: {
+  readonly config: unknown;
+  readonly inherited: Readonly<NodeJS.ProcessEnv>;
+  readonly threadSet?: Readonly<Record<string, string>>;
+  readonly platform: NodeJS.Platform;
+  readonly preserveLineEndings?: boolean;
+}) {
+  const decoded = yield* decodeShellEnvironmentConfig(input.config);
+  const basePolicy = decoded.shell_environment_policy ?? {};
+  if (
+    basePolicy.experimental_use_profile === true ||
+    (decoded.features?.shell_snapshot === false && decoded.allow_login_shell !== false)
+  ) {
+    return undefined;
+  }
+  const policy: ShellEnvironmentPolicy =
+    input.threadSet === undefined
+      ? basePolicy
+      : { ...basePolicy, set: { ...basePolicy.set, ...input.threadSet } };
+  return codexCommandEnvironment(
+    input.inherited,
+    policy,
+    input.platform,
+    input.preserveLineEndings ?? decoded.features?.apply_patch_preserve_line_endings ?? false,
+  );
+});
 
 /**
  * The environment Codex's shell commands get in a folder: its account's variables, then

@@ -17,6 +17,7 @@ import { assert, expect, it } from "@effect/vitest";
 import * as CodexClient from "./client.ts";
 import { makeInMemoryStdio } from "./_internal/stdio.ts";
 import * as CodexError from "./errors.ts";
+import * as CodexReplay from "./replay.ts";
 
 const mockPeerPath = Effect.map(Effect.service(Path.Path), (path) =>
   path.join(import.meta.dirname, "../test/fixtures/codex-app-server-mock-peer.ts"),
@@ -267,6 +268,91 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
       // Retiring the transport closes the app-server's stdin, so it does not live on unread.
       assert.equal(yield* handle.exitCode, 0);
     }),
+  );
+
+  it.effect(
+    "replay compares presence of the three GIT_TRACE2_* settings of a thread instead of skipping them",
+    () =>
+      Effect.gen(function* () {
+        const makeTranscript = (
+          config: Record<string, unknown>,
+        ): CodexReplay.CodexAppServerReplayTranscript => ({
+          provider: "codex",
+          protocol: "codex.app-server",
+          version: "1",
+          scenario: "git-trace-presence",
+          entries: [
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 1,
+                method: "thread/start",
+                params: { cwd: "/scratch/a", model: "gpt-5.4", config },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 1,
+                result: { thread: { id: "thr-1", updatedAt: 1 } },
+              },
+            },
+          ],
+        });
+        const sendThreadStart = (
+          transcriptConfig: Record<string, unknown>,
+          actualConfig: Record<string, unknown>,
+        ) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const driver = yield* CodexReplay.makeReplayDriver(makeTranscript(transcriptConfig));
+              return yield* Effect.gen(function* () {
+                const client = yield* CodexClient.CodexAppServerClient;
+                return yield* client.raw.request("thread/start", {
+                  cwd: "/scratch/b",
+                  model: "gpt-5.4",
+                  config: actualConfig,
+                });
+              }).pipe(Effect.provide(CodexReplay.layerReplayWithDriver(driver)));
+            }),
+          );
+
+        const traceConfigA = {
+          "shell_environment_policy.set.GIT_TRACE2_EVENT": "/tmp/a/events",
+          "shell_environment_policy.set.GIT_TRACE2_MAX_FILES": "2000",
+          "shell_environment_policy.set.GIT_TRACE2_ENV_VARS": "GIT_DIR",
+        };
+        const traceConfigB = {
+          "shell_environment_policy.set.GIT_TRACE2_EVENT": "/tmp/other/events",
+          "shell_environment_policy.set.GIT_TRACE2_MAX_FILES": "2000",
+          "shell_environment_policy.set.GIT_TRACE2_ENV_VARS": "GIT_DIR,GIT_WORK_TREE",
+        };
+
+        // Different values match when both sides carry the same trace keys.
+        const matched = yield* sendThreadStart(traceConfigA, traceConfigB);
+        assert.deepEqual(matched, { thread: { id: "thr-1", updatedAt: 1 } });
+
+        // Dropping GIT_TRACE2_EVENT when expected fails replay.
+        const dropped = yield* sendThreadStart(traceConfigA, {}).pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () =>
+              assert.fail("Expected replay mismatch when GIT_TRACE2_EVENT is dropped"),
+          }),
+        );
+        assert.instanceOf(dropped, CodexError.CodexAppServerTransportError);
+        assert.instanceOf(dropped.cause, CodexReplay.CodexAppServerReplayFrameMismatchError);
+
+        // Adding GIT_TRACE2_EVENT on a repo thread where the transcript has none fails replay.
+        const added = yield* sendThreadStart({}, traceConfigB).pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => assert.fail("Expected replay mismatch when GIT_TRACE2_EVENT is added"),
+          }),
+        );
+        assert.instanceOf(added, CodexError.CodexAppServerTransportError);
+        assert.instanceOf(added.cause, CodexReplay.CodexAppServerReplayFrameMismatchError);
+      }),
   );
 });
 

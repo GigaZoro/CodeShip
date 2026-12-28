@@ -158,4 +158,26 @@ describe("mergeProviderInstanceEnvironment", () => {
       });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "strips inherited and configured GIT_TRACE2 variables from provider base environments",
+    () =>
+      Effect.gen(function* () {
+        const merged = yield* mergeProviderInstanceEnvironment(
+          [
+            { name: "GIT_TRACE2_EVENT", value: "/configured/trace", sensitive: false },
+            { name: "CUSTOM_FLAG", value: "1", sensitive: false },
+          ],
+          {
+            PATH: "/usr/bin",
+            git_trace2_event: "/inherited/trace",
+            GIT_TRACE2_MAX_FILES: "50",
+          },
+        );
+        expect(merged).toEqual({
+          PATH: "/usr/bin",
+          CUSTOM_FLAG: "1",
+        });
+      }),
+  );
 });

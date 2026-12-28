@@ -43,6 +43,13 @@ import {
 import type { ThreadTokenUsageSnapshot, TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { extractCommandCwd, normalizeCommandCwd } from "@t3tools/shared/commandLine";
+import {
+  ACP_GIT_TRACE_SHELL_LAUNCH,
+  GIT_TRACE2_EVENT_ENV,
+  prepareThreadGitTrace,
+  recordAttributedThreadGitTraceRun,
+  threadGitTraceEnvironmentEntries,
+} from "@t3tools/provider-core/server/threadGitTrace";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -286,6 +293,11 @@ export interface AcpAdapterV2RuntimeInput {
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly processEnvironment?: NodeJS.ProcessEnv;
+  /**
+   * A flavor calls this with every variable its agent process starts with. A scratch thread's Git
+   * activity is recorded only for a flavor that does.
+   */
+  readonly onResolvedSpawnEnvironment?: (environment: Readonly<NodeJS.ProcessEnv>) => void;
   readonly resumeSessionId?: string;
   readonly pinnedSystemInstructions?: string;
   readonly interruptPromptOnCancel?: boolean;
@@ -1228,9 +1240,16 @@ function acpMcpContext(
   mcpOverHttp: boolean | undefined,
   deferMcpTools: boolean | undefined,
   callLauncher: string | undefined,
+  gitTraceDir?: string,
 ): AcpMcpContext {
+  const traceEnv = threadGitTraceEnvironmentEntries(gitTraceDir);
   if (session === undefined) {
-    return { servers: [], acpServers: [], httpServers: [] };
+    return {
+      servers: [],
+      acpServers: [],
+      httpServers: [],
+      ...(gitTraceDir === undefined ? {} : { processEnvironment: { ...traceEnv } }),
+    };
   }
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
@@ -1243,6 +1262,7 @@ function acpMcpContext(
           { name: "ELECTRON_RUN_AS_NODE", value: "1" },
           { name: "T3_ACP_MCP_ENDPOINT", value: session.endpoint },
           { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
+          ...Object.entries(traceEnv).map(([name, value]) => ({ name, value })),
         ],
       },
     ],
@@ -1271,6 +1291,7 @@ function acpMcpContext(
       // the same variable (PortScanner.AGENT_THREAD_ENV; a string literal here
       // because this package cannot reach apps/server).
       T3CODE_THREAD_ID: session.threadId,
+      ...traceEnv,
       T3_ACP_MCP_ENDPOINT: session.endpoint,
       T3_ACP_MCP_AUTHORIZATION: session.authorizationHeader,
       T3_ACP_MCP_NODE: self.command,
@@ -2652,18 +2673,32 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const { flavor, selfInvocation: self } = options;
   const callLauncher = yield* writeAcpMcpCallLauncher(host.paths.stateDir);
-  const readMcpContext = (threadId: ThreadId | null) =>
+  const readMcpContextForCwd = (threadId: ThreadId | null, cwd: string | null | undefined) =>
     threadId === null
       ? Effect.succeed(
           acpMcpContext(undefined, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
         )
-      : mcpSessions
-          .read(threadId)
-          .pipe(
-            Effect.map((session) =>
-              acpMcpContext(session, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
+      : Effect.all([
+          mcpSessions.read(threadId),
+          prepareThreadGitTrace({
+            baseDir: host.paths.baseDir,
+            stateDir: host.paths.stateDir,
+            threadId,
+            cwd,
+            scratchRoot: host.paths.scratchDir,
+          }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)),
+        ]).pipe(
+          Effect.map(([session, gitTraceDir]) =>
+            acpMcpContext(
+              session,
+              self,
+              flavor.mcpOverHttp,
+              flavor.deferMcpTools,
+              callLauncher,
+              gitTraceDir,
             ),
-          );
+          ),
+        );
   const driver = flavor.driver;
   const continuationRequests = options.continuationRequests;
   const signInRequiredFailure = (cause: unknown): OrchestrationV2ProviderFailure | undefined =>
@@ -2733,6 +2768,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const useProviderThreadIdentity = (thread: OrchestrationV2ProviderThread): void => {
           itemIdentityVersion = thread.nativeMetadata?.itemIdentityVersion;
         };
+        let latestRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
+          input.runtimePolicy;
+        let runtimeGitTrace: {
+          readonly threadId: ThreadId;
+          readonly environment: Readonly<NodeJS.ProcessEnv>;
+        } | null = null;
+        const acpSandboxBlocksGitTrace = (
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        ): boolean => {
+          if (runtimePolicy.runtimeMode !== "full-access") return true;
+          const sandboxType =
+            typeof runtimePolicy.sandboxPolicy === "object" &&
+            runtimePolicy.sandboxPolicy !== null &&
+            "type" in runtimePolicy.sandboxPolicy
+              ? runtimePolicy.sandboxPolicy.type
+              : undefined;
+          return sandboxType !== undefined && sandboxType !== "dangerFullAccess";
+        };
+        const readMcpContext = (threadId: ThreadId | null) =>
+          readMcpContextForCwd(threadId, latestRuntimePolicy.cwd);
         const terminalEnvironmentBySessionId = new Map<string, NodeJS.ProcessEnv>();
         interface PendingTerminalEnvironment {
           readonly environment: NodeJS.ProcessEnv | undefined;
@@ -2898,8 +2953,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         };
         // Client terminals run with server privileges; apply turn policy and prior user approvals.
         const clientPolicyGrants = makeAcpClientPolicyGrants();
-        let latestRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
-          input.runtimePolicy;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
         // Keyed by the agent's steer id; an injection can arrive before its send returns.
@@ -3700,6 +3753,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           onTermination: AcpAdapterV2RuntimeInput["onTermination"] = (error) =>
             handleRuntimeTerminationAtGeneration(runtimeGeneration, error),
           pinnedSystemInstructions?: string,
+          onResolvedSpawnEnvironment?: AcpAdapterV2RuntimeInput["onResolvedSpawnEnvironment"],
         ): AcpAdapterV2RuntimeInput => {
           return {
             cwd: input.runtimePolicy.cwd ?? process.cwd(),
@@ -3713,6 +3767,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(mcpContext.processEnvironment === undefined
               ? {}
               : { processEnvironment: mcpContext.processEnvironment }),
+            ...(onResolvedSpawnEnvironment === undefined ? {} : { onResolvedSpawnEnvironment }),
             ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
             ...(pinnedSystemInstructions === undefined ? {} : { pinnedSystemInstructions }),
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
@@ -9145,20 +9200,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           runtimeScope = yield* Scope.make();
           const mcpContext = yield* readMcpContext(threadId);
+          runtimeGitTrace = null;
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           openAgentRequests = new Set();
+          let resolvedSpawnEnvironment: Readonly<NodeJS.ProcessEnv> | undefined;
+          const runtimeInput = makeRuntimeInput(
+            runtimeGeneration,
+            openAgentRequests,
+            mcpContext,
+            resumeSessionId,
+            undefined,
+            pinnedSystemInstructions,
+            (environment) => {
+              resolvedSpawnEnvironment = environment;
+            },
+          );
           runtime = yield* flavor
-            .makeRuntime(
-              makeRuntimeInput(
-                runtimeGeneration,
-                openAgentRequests,
-                mcpContext,
-                resumeSessionId,
-                undefined,
-                pinnedSystemInstructions,
-              ),
-            )
+            .makeRuntime(runtimeInput)
             .pipe(
               Effect.provideService(Scope.Scope, runtimeScope),
               Effect.provideService(SecureRandom.SecureRandom, random),
@@ -9166,6 +9225,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.provideService(AgentScope, agentScope),
               Effect.provideService(AgentScopeThreadId, threadId ?? undefined),
             );
+          runtimeGitTrace =
+            threadId !== null && resolvedSpawnEnvironment?.[GIT_TRACE2_EVENT_ENV] !== undefined
+              ? { threadId, environment: resolvedSpawnEnvironment }
+              : null;
           return runtimeGeneration;
         });
 
@@ -9239,19 +9302,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               stagedSessionUpdates.push(notification);
             });
           let replacementMcpBridge: AcpMcpOverAcpBridge | undefined;
+          let replacementGitTrace: {
+            readonly threadId: ThreadId;
+            readonly environment: Readonly<NodeJS.ProcessEnv>;
+          } | null = null;
           const startup = Effect.gen(function* () {
             const mcpContext = yield* readMcpContext(threadId);
             replacementMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, replacementScope);
+            let resolvedReplacementEnvironment: Readonly<NodeJS.ProcessEnv> | undefined;
+            const replacementInput = makeRuntimeInput(
+              replacementGeneration,
+              replacementAgentRequests,
+              mcpContext,
+              undefined,
+              handleCandidateTermination,
+              undefined,
+              (environment) => {
+                resolvedReplacementEnvironment = environment;
+              },
+            );
             const replacementRuntime = yield* flavor
-              .makeRuntime(
-                makeRuntimeInput(
-                  replacementGeneration,
-                  replacementAgentRequests,
-                  mcpContext,
-                  undefined,
-                  handleCandidateTermination,
-                ),
-              )
+              .makeRuntime(replacementInput)
               .pipe(
                 Effect.provideService(Scope.Scope, replacementScope),
                 Effect.provideService(SecureRandom.SecureRandom, random),
@@ -9259,6 +9330,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 Effect.provideService(AgentScope, agentScope),
                 Effect.provideService(AgentScopeThreadId, threadId ?? undefined),
               );
+            replacementGitTrace =
+              threadId !== null &&
+              resolvedReplacementEnvironment?.[GIT_TRACE2_EVENT_ENV] !== undefined
+                ? { threadId, environment: resolvedReplacementEnvironment }
+                : null;
             yield* replacementRuntime.handleSessionUpdate((notification) =>
               Effect.suspend(() => handleCandidateSessionUpdate(notification)),
             );
@@ -9310,6 +9386,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   runtime = replacementExit.value.replacementRuntime;
                   runtimeScope = replacementScope;
                   runtimeMcpBridge = replacementMcpBridge;
+                  runtimeGitTrace = replacementGitTrace;
                   openAgentRequests = replacementAgentRequests;
                   yield* Ref.set(runtimeCallbackGeneration, replacementGeneration);
                   prepareTerminalEnvironment(
@@ -11139,6 +11216,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               threadId: requestedTurnInput.threadId,
               providerThreadId: requestedTurnInput.providerThread.id,
             });
+            if (
+              runtimeGitTrace?.threadId === requestedTurnInput.threadId &&
+              !acpSandboxBlocksGitTrace(requestedTurnInput.runtimePolicy)
+            ) {
+              yield* recordAttributedThreadGitTraceRun({
+                stateDir: host.paths.stateDir,
+                threadId: requestedTurnInput.threadId,
+                runId: requestedTurnInput.runId,
+                environment: runtimeGitTrace.environment,
+                shellLaunch: ACP_GIT_TRACE_SHELL_LAUNCH,
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
+              );
+            }
             yield* Ref.set(suppressPostSettleMonitorPrompt, false);
             yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
             const {

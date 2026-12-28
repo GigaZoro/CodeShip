@@ -12093,3 +12093,87 @@ it.live("fails closed without deleting a quarantined worktree when listPendingRe
     }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
   ),
 );
+
+it.live(
+  "removes Git Trace2 directories for deleted and expired orphan threads while preserving archived and settled threads for resume",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { service, sql, config, addThread, enableFiles } = yield* checkpointCleanupFixture();
+        yield* addThread("trace-deleted", { deleted: true });
+        yield* addThread("trace-archived", { archived: true });
+        yield* addThread("trace-active");
+        yield* addThread("trace-settled");
+        yield* sql`UPDATE orchestration_v2_projection_threads
+          SET payload_json = ${JSON.stringify({ settledAt: "2026-06-10T11:00:00.000Z", activeRunId: null })}
+          WHERE thread_id = 'trace-settled'`;
+
+        const {
+          GENERIC_GIT_TRACE_SHELL_LAUNCH,
+          inspectThreadGitTraceForScratchSettle,
+          recordAttributedThreadGitTraceRun,
+          threadGitTracePaths,
+          withThreadGitTraceEnvironment,
+        } = yield* Effect.promise(() => import("@t3tools/provider-core/server/threadGitTrace"));
+        const ids = [
+          "trace-deleted",
+          "trace-archived",
+          "trace-active",
+          "trace-settled",
+          "trace-orphan-expired",
+        ] as const;
+        for (const id of ids) {
+          const { eventsDir } = threadGitTracePaths(config.stateDir, id);
+          yield* fs.makeDirectory(eventsDir, { recursive: true });
+          expect(
+            yield* recordAttributedThreadGitTraceRun({
+              stateDir: config.stateDir,
+              threadId: id,
+              runId: "run-1",
+              environment: withThreadGitTraceEnvironment(process.env, eventsDir),
+              shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
+            }),
+          ).toBe(true);
+        }
+        const orphanRoot = threadGitTracePaths(config.stateDir, "trace-orphan-expired").rootDir;
+        const ancientEpochSeconds = 946_684_800;
+        yield* fs.utimes(orphanRoot, ancientEpochSeconds, ancientEpochSeconds);
+
+        yield* service.runNow;
+
+        expect(
+          yield* fs.exists(threadGitTracePaths(config.stateDir, "trace-deleted").rootDir),
+        ).toBe(false);
+        expect(yield* fs.exists(orphanRoot)).toBe(true);
+
+        enableFiles();
+        yield* service.runNow;
+        expect(yield* fs.exists(orphanRoot)).toBe(false);
+        expect(yield* fs.exists(threadGitTracePaths(config.stateDir, "trace-active").rootDir)).toBe(
+          true,
+        );
+        for (const resumableId of ["trace-archived", "trace-settled"] as const) {
+          const resumablePaths = threadGitTracePaths(config.stateDir, resumableId);
+          expect(yield* fs.exists(resumablePaths.rootDir)).toBe(true);
+          expect(
+            yield* recordAttributedThreadGitTraceRun({
+              stateDir: config.stateDir,
+              threadId: resumableId,
+              runId: "run-2",
+              environment: withThreadGitTraceEnvironment(process.env, resumablePaths.eventsDir),
+              shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
+            }),
+          ).toBe(true);
+          expect(
+            yield* inspectThreadGitTraceForScratchSettle({
+              stateDir: config.stateDir,
+              threadId: resumableId,
+              startedRunIds: ["run-1", "run-2"],
+              hasReceipts: false,
+            }),
+          ).toEqual({ allowed: true, referencedPaths: [] });
+        }
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+);

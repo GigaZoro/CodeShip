@@ -54,11 +54,13 @@ import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -76,6 +78,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Scope from "effect/Scope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { layerHeldProcessGroups, signalSpawnedGroup } from "@t3tools/shared/processGroup";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { makeSleepingHost } from "@t3tools/shared/testing/hostSleep";
 
 import packageJson from "../../../package.json" with { type: "json" };
@@ -1407,6 +1410,768 @@ describe("CodexAdapterV2 per-turn T3 context", () => {
         ),
       ),
     ),
+  );
+
+  /** One adapter over a fake app-server that, like Codex, ignores the config of a thread it holds. */
+  const openCodexGitTraceSession = Effect.fn("openCodexGitTraceSession")(function* (
+    options: {
+      readonly environment?: Readonly<Record<string, string>>;
+      readonly homeFiles?: Readonly<Record<string, string>>;
+      readonly openOptions?: { readonly adoptRunningProcess: true };
+    } = {},
+  ) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const scope = yield* Effect.scope;
+    // Short, because Windows Git opens no trace file whose path passes 260 characters.
+    const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig("git-trace").pipe(
+      Effect.orDie,
+    );
+    const scratchCwd = path.join(serverConfig.baseDir, "scratch", "chat-codex");
+    const repoCwd = path.join(serverConfig.baseDir, "repo-codex");
+    // The probes run real shells, so the machine's own startup files must stay out of the result.
+    const home = path.join(serverConfig.baseDir, "codex-home");
+    for (const directory of [scratchCwd, repoCwd, home]) {
+      yield* fileSystem.makeDirectory(directory, { recursive: true });
+    }
+    for (const [name, content] of Object.entries(options.homeFiles ?? {})) {
+      yield* fileSystem.writeFileString(path.join(home, name), content);
+    }
+    const { inspectThreadGitTraceForScratchSettle } = yield* Effect.promise(
+      () => import("@t3tools/provider-core/server/threadGitTrace"),
+    );
+
+    const statPaths: Array<string> = [];
+    const recordingFileSystem: FileSystem.FileSystem = {
+      ...fileSystem,
+      stat: (target) => {
+        statPaths.push(target);
+        return fileSystem.stat(target);
+      },
+    };
+    const threadStartConfigs: Array<Record<string, unknown> | undefined> = [];
+    const turnStarts: Array<{
+      readonly threadId: string;
+      readonly sandboxPolicy?: {
+        readonly type: string;
+        readonly writableRoots?: ReadonlyArray<string>;
+      };
+    }> = [];
+    interface ClientFrame {
+      readonly id?: number;
+      readonly method: string;
+      readonly params?: Record<string, unknown>;
+    }
+    const control: {
+      configRead:
+        | { readonly ok: true; readonly config: Record<string, unknown> }
+        | { readonly ok: false; readonly message: string };
+      /** Runs before the app-server handles a request; the requests after it do not wait. */
+      beforeRequest: (frame: ClientFrame) => Effect.Effect<void> | undefined;
+      /** Runs once Codex loaded a resumed thread; `true` loses the answer. */
+      afterResumeLoad: (threadId: string) => Effect.Effect<boolean>;
+    } = {
+      configRead: { ok: true, config: {} },
+      beforeRequest: () => undefined,
+      afterResumeLoad: () => Effect.succeed(false),
+    };
+    /** The config each held thread was loaded with. */
+    const loadedThreads = new Map<string, Record<string, unknown> | undefined>();
+    let nextNativeId = 0;
+    let nextTurnId = 0;
+    const input = yield* Queue.unbounded<Uint8Array>();
+    const encoder = new TextEncoder();
+    const emit = (frame: unknown) =>
+      Queue.offer(input, encoder.encode(`${JSON.stringify(frame)}\n`));
+    const emitClosed = (threadId: string) =>
+      emit({ method: "thread/closed", params: { threadId } });
+    const threadResult = (id: string) => ({
+      thread: {
+        id,
+        sessionId: id,
+        projectId: null,
+        forkedFromId: null,
+        preview: "",
+        ephemeral: false,
+        modelProvider: "openai",
+        createdAt: 1,
+        updatedAt: 2,
+        status: { type: "idle" as const },
+        path: `/tmp/${id}.jsonl`,
+        cwd: scratchCwd,
+        cliVersion: "0.179.0",
+        source: "vscode" as const,
+        threadSource: null,
+        agentNickname: null,
+        agentRole: null,
+        gitInfo: null,
+        name: null,
+        turns: [],
+      },
+      model: "gpt-5.4",
+      modelProvider: "openai",
+      serviceTier: null,
+      cwd: scratchCwd,
+      instructionSources: [],
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      sandbox: { type: "dangerFullAccess" },
+      reasoningEffort: null,
+    });
+    const handle = Effect.fnUntraced(function* (frame: ClientFrame) {
+      const answer = (result: unknown) => emit({ id: frame.id, result });
+      const fail = (code: number, message: string) =>
+        emit({ id: frame.id, error: { code, message } });
+      const threadId = String(frame.params?.threadId);
+      const config = frame.params?.config as Record<string, unknown> | undefined;
+      switch (frame.method) {
+        case "initialize":
+          yield* answer({
+            userAgent: "codex-test/0.179.0",
+            codexHome: "/tmp/codex-home",
+            platformFamily: "unix",
+            platformOs: "linux",
+          });
+          return;
+        case "config/read":
+          yield* control.configRead.ok
+            ? answer({ config: control.configRead.config, origins: {} })
+            : fail(-32000, control.configRead.message);
+          return;
+        case "thread/name/set":
+          yield* answer({});
+          return;
+        case "thread/start": {
+          nextNativeId += 1;
+          const nativeId = `native-${nextNativeId}`;
+          threadStartConfigs.push(config);
+          loadedThreads.set(nativeId, config);
+          yield* answer(threadResult(nativeId));
+          return;
+        }
+        case "thread/resume":
+          if (!loadedThreads.has(threadId)) loadedThreads.set(threadId, config);
+          yield* (yield* control.afterResumeLoad(threadId))
+            ? fail(-32000, "the answer was lost")
+            : answer(threadResult(threadId));
+          return;
+        case "thread/unsubscribe":
+          loadedThreads.delete(threadId);
+          yield* answer({ status: "unsubscribed" });
+          yield* emitClosed(threadId);
+          return;
+        case "mcpServerStatus/list":
+          yield* loadedThreads.has(threadId)
+            ? answer({ data: [] })
+            : fail(-32600, `thread not found: ${threadId}`);
+          return;
+        case "turn/start":
+          nextTurnId += 1;
+          turnStarts.push(frame.params as (typeof turnStarts)[number]);
+          yield* answer({
+            turn: makeCodexReplayTurn({ id: `turn-trace-${nextTurnId}`, status: "inProgress" }),
+          });
+      }
+    });
+
+    const client = yield* CodexClient.make(
+      Stdio.make({
+        args: Effect.succeed([]),
+        stdin: Stream.fromQueue(input),
+        stdout: () =>
+          Sink.forEach((chunk: string | Uint8Array) =>
+            Effect.gen(function* () {
+              const frame = JSON.parse(
+                typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+              ) as ClientFrame;
+              if (frame.id === undefined) return;
+              const before = control.beforeRequest(frame);
+              if (before === undefined) yield* handle(frame);
+              else yield* before.pipe(Effect.andThen(handle(frame)), Effect.forkIn(scope));
+            }),
+          ),
+        stderr: () => Sink.drain,
+      }),
+      {},
+    );
+
+    const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+      instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+      settings: DEFAULT_CODEX_SETTINGS,
+      environment: {
+        ...process.env,
+        HOME: home,
+        ZDOTDIR: home,
+        GIT_TRACE2_EVENT: "/inherited/stale",
+        ...options.environment,
+      },
+      clientFactory: { open: () => Effect.succeed(client) },
+      digest: yield* Digest.Digest,
+      fileSystem: recordingFileSystem,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+      serverConfig,
+    });
+    const runtime = yield* adapter.openSession({
+      threadId: ThreadId.make("thread-codex-scratch-root"),
+      providerSessionId: ProviderSessionId.make("session-codex-trace"),
+      modelSelection: CODEX_TEST_MODEL_SELECTION,
+      runtimePolicy: { runtimeMode: "auto", interactionMode: "default", cwd: scratchCwd },
+      ...options.openOptions,
+    });
+
+    const scratchPolicy = {
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: scratchCwd,
+    } satisfies ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+    const startThread = (
+      threadId: ThreadId,
+      runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = scratchPolicy,
+    ) =>
+      runtime.ensureThread({ threadId, modelSelection: CODEX_TEST_MODEL_SELECTION, runtimePolicy });
+    /** Runs one turn and says whether its recorded Git activity would let the chat settle. */
+    const runTurn = Effect.fnUntraced(function* (turn: {
+      readonly label: string;
+      readonly threadId: ThreadId;
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+    }) {
+      const turnInput = {
+        ...makeCodexTestTurnInput({
+          threadId: turn.threadId,
+          providerThread: turn.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`attempt-${turn.label}`),
+          text: turn.label,
+        }),
+        runtimePolicy: turn.runtimePolicy ?? scratchPolicy,
+      };
+      yield* runtime.startTurn(turnInput);
+      const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
+        stateDir: serverConfig.stateDir,
+        threadId: turn.threadId,
+        startedRunIds: [turnInput.runId],
+        hasReceipts: false,
+      });
+      return { runId: turnInput.runId, allowed };
+    });
+    return {
+      control,
+      emitClosed,
+      loadedThreads,
+      repoCwd,
+      runTurn,
+      runtime,
+      scratchCwd,
+      scratchPolicy,
+      serverConfig,
+      startThread,
+      statPaths,
+      threadStartConfigs,
+      turnStarts,
+    };
+  });
+  const provideCodexGitTrace = Effect.provide(
+    Layer.mergeAll(
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      NodeServices.layer,
+      NodeCrypto.layer,
+    ),
+  );
+  const GIT_TRACE2_EVENT_KEY = "shell_environment_policy.set.GIT_TRACE2_EVENT";
+  const GIT_TRACE2_MAX_FILES_KEY = "shell_environment_policy.set.GIT_TRACE2_MAX_FILES";
+
+  it.live(
+    "configures Codex GIT_TRACE2_EVENT and writableRoots only for scratch threads and fails closed on readOnly or already-loaded threads",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { TRACE2_FILES_MAX, threadGitTraceKey, threadGitTracePaths } = yield* Effect.promise(
+          () => import("@t3tools/provider-core/server/threadGitTrace"),
+        );
+        const {
+          control,
+          repoCwd,
+          runTurn,
+          runtime,
+          scratchCwd,
+          scratchPolicy,
+          serverConfig,
+          startThread,
+          statPaths,
+          threadStartConfigs,
+          turnStarts,
+        } = yield* openCodexGitTraceSession();
+
+        // 1. Scratch thread across runtime modes: workspaceWrite adds eventsDir to writableRoots,
+        // full-access records canary + marker, approval-required (readOnly sandbox) refuses to mark.
+        for (const [mode, expectTraced] of [
+          ["full-access", true],
+          ["auto", true],
+          ["auto-accept-edits", true],
+          ["approval-required", false],
+        ] as const) {
+          const threadId = ThreadId.make(`thread-codex-scratch-${mode}`);
+          const runtimePolicy = {
+            runtimeMode: mode,
+            interactionMode: "default" as const,
+            cwd: scratchCwd,
+          };
+          const providerThread = yield* startThread(threadId, runtimePolicy);
+          const expectedEventsDir = threadGitTracePaths(serverConfig.stateDir, threadId).eventsDir;
+          const startConfig = threadStartConfigs.at(-1);
+          assert.equal(startConfig?.[GIT_TRACE2_EVENT_KEY], expectedEventsDir);
+          assert.equal(startConfig?.[GIT_TRACE2_MAX_FILES_KEY], String(TRACE2_FILES_MAX));
+
+          const { allowed } = yield* runTurn({
+            label: mode,
+            threadId,
+            providerThread,
+            runtimePolicy,
+          });
+          const sentTurn = turnStarts.at(-1);
+          if (mode === "auto" || mode === "auto-accept-edits") {
+            assert.equal(sentTurn?.sandboxPolicy?.type, "workspaceWrite");
+            assert.include(sentTurn?.sandboxPolicy?.writableRoots ?? [], expectedEventsDir);
+          }
+          assert.equal(allowed, expectTraced, `mode=${mode}`);
+        }
+
+        // 2. Repository thread sets neither trace variable, adds no trace root, and writes no marker.
+        const repoThreadId = ThreadId.make("thread-codex-repo");
+        const repoPolicy = {
+          runtimeMode: "auto" as const,
+          interactionMode: "default" as const,
+          cwd: repoCwd,
+        };
+        const repoProviderThread = yield* startThread(repoThreadId, repoPolicy);
+        assert.isUndefined(threadStartConfigs.at(-1)?.[GIT_TRACE2_EVENT_KEY]);
+        assert.isUndefined(threadStartConfigs.at(-1)?.[GIT_TRACE2_MAX_FILES_KEY]);
+        statPaths.length = 0;
+        const repoTurn = yield* runTurn({
+          label: "codex-repo",
+          threadId: repoThreadId,
+          providerThread: repoProviderThread,
+          runtimePolicy: repoPolicy,
+        });
+        assert.notInclude(
+          statPaths,
+          repoCwd,
+          "a repository turn must not look for a scratch folder",
+        );
+        assert.isUndefined(turnStarts.at(-1)?.sandboxPolicy?.writableRoots);
+        assert.isFalse(
+          yield* fileSystem.exists(
+            path.join(
+              threadGitTracePaths(serverConfig.stateDir, repoThreadId).runsDir,
+              threadGitTraceKey(repoTurn.runId),
+            ),
+          ),
+        );
+
+        // 3. A chat that never had a trace folder is loaded without one by an MCP app. It stays
+        // refused on this app-server, even once Codex says it unloaded the thread.
+        const earlyThreadId = ThreadId.make("thread-codex-early-load");
+        const earlyProviderThread: OrchestrationV2ProviderThread = {
+          ...repoProviderThread,
+          id: ProviderThreadId.make("provider-thread-early"),
+          appThreadId: earlyThreadId,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "native-loaded-early",
+            strength: "strong",
+          },
+        };
+        yield* runtime.mcpApps!.listTools({
+          providerThread: earlyProviderThread,
+          server: "demo",
+        });
+        const resumeEarly = runtime.resumeThread({
+          threadId: earlyThreadId,
+          providerThread: earlyProviderThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: scratchPolicy,
+        });
+        const whileLoaded = yield* runTurn({
+          label: "early-loaded-without-trace",
+          threadId: earlyThreadId,
+          providerThread: yield* resumeEarly,
+        });
+        assert.isFalse(whileLoaded.allowed);
+
+        yield* runtime.unloadThread!({
+          providerThread: earlyProviderThread,
+          awaitRelease: true,
+        });
+        const afterUnload = yield* runTurn({
+          label: "early-fresh-resume",
+          threadId: earlyThreadId,
+          providerThread: yield* resumeEarly,
+        });
+        assert.isFalse(afterUnload.allowed);
+
+        // 4. Codex shell_environment_policy (include_only, filters, experimental_use_profile) or
+        // a failed config/read fails closed; exclude-only filters still keep thread-set trace vars.
+        for (const [label, configRead, expectAllowed] of [
+          [
+            "include-only-drops-trace",
+            {
+              ok: true as const,
+              config: { shell_environment_policy: { include_only: ["PATH", "HOME"] } },
+            },
+            false,
+          ],
+          [
+            "include-only-drops-max-files",
+            {
+              ok: true as const,
+              config: {
+                shell_environment_policy: { include_only: ["PATH", "GIT_TRACE2_EVENT"] },
+              },
+            },
+            false,
+          ],
+          [
+            "filters-include-drops-trace",
+            {
+              ok: true as const,
+              config: {
+                shell_environment_policy: { filters: { PATH: "include", HOME: "include" } },
+              },
+            },
+            false,
+          ],
+          [
+            "filters-exclude-still-allows-set",
+            {
+              ok: true as const,
+              config: { shell_environment_policy: { filters: { "GIT_TRACE2*": "exclude" } } },
+            },
+            true,
+          ],
+          [
+            "experimental-use-profile-fails-closed",
+            {
+              ok: true as const,
+              config: { shell_environment_policy: { experimental_use_profile: true } },
+            },
+            false,
+          ],
+          [
+            "shell-snapshot-off-default-login-fails-closed",
+            {
+              ok: true as const,
+              config: { features: { shell_snapshot: false } },
+            },
+            false,
+          ],
+          [
+            "shell-snapshot-off-explicit-login-fails-closed",
+            {
+              ok: true as const,
+              config: { allow_login_shell: true, features: { shell_snapshot: false } },
+            },
+            false,
+          ],
+          [
+            "shell-snapshot-off-login-disabled-allows",
+            {
+              ok: true as const,
+              config: { allow_login_shell: false, features: { shell_snapshot: false } },
+            },
+            true,
+          ],
+          [
+            "config-read-failure-fails-closed",
+            { ok: false as const, message: "config/read unavailable" },
+            false,
+          ],
+        ] as const) {
+          control.configRead = configRead;
+          const threadId = ThreadId.make(`thread-codex-policy-${label}`);
+          const { allowed } = yield* runTurn({
+            label,
+            threadId,
+            providerThread: yield* startThread(threadId),
+          });
+          assert.equal(allowed, expectAllowed, label);
+        }
+
+        // 5. Invalid Codex shell_environment_policy decode fails closed and logs threadId/runId/cause.
+        control.configRead = {
+          ok: true,
+          config: { shell_environment_policy: { inherit: "login" } },
+        };
+        const decodeLogs: Array<string> = [];
+        const captureLogger = Logger.make(({ message }) => {
+          decodeLogs.push(String(message));
+        });
+        const decodeThreadId = ThreadId.make("thread-codex-policy-decode-error");
+        const undecodable = yield* runTurn({
+          label: "decode-error",
+          threadId: decodeThreadId,
+          providerThread: yield* startThread(decodeThreadId),
+        }).pipe(Effect.provide(Logger.layer([captureLogger])));
+        assert.isFalse(undecodable.allowed);
+        assert.isTrue(
+          decodeLogs.some((entry) =>
+            entry.includes("failed to resolve Codex shell environment for git trace attribution"),
+          ),
+        );
+      }).pipe(Effect.scoped, provideCodexGitTrace),
+  );
+
+  it.live("trusts a Codex thread's Git traces only when every load asked for its folder", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { threadGitTracePaths } = yield* Effect.promise(
+        () => import("@t3tools/provider-core/server/threadGitTrace"),
+      );
+      const {
+        control,
+        emitClosed,
+        loadedThreads,
+        runTurn,
+        runtime,
+        scratchPolicy,
+        serverConfig,
+        startThread,
+      } = yield* openCodexGitTraceSession();
+
+      type StepError = ProviderAdapter.ProviderAdapterV2Error | PlatformError.PlatformError;
+      type Step = Effect.Effect<unknown, StepError>;
+      interface LoadRace {
+        readonly nativeThreadId: string;
+        readonly resumeWithPolicy: Step;
+        readonly resumeWithoutPolicy: Step;
+        /** An MCP app's request, which resumes a thread Codex does not hold. */
+        readonly listTools: Step;
+      }
+      const races: ReadonlyArray<
+        readonly [
+          label: string,
+          race: (race: LoadRace) => Effect.Effect<unknown, StepError, Scope.Scope>,
+        ]
+      > = [
+        [
+          "app-resume-overtakes",
+          ({ resumeWithPolicy, listTools }) =>
+            Effect.gen(function* () {
+              const waiting = yield* Deferred.make<void>();
+              const release = yield* Deferred.make<void>();
+              control.beforeRequest = (frame) => {
+                if (frame.method !== "config/read") return undefined;
+                control.beforeRequest = () => undefined;
+                return Deferred.succeed(waiting, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                );
+              };
+              const resuming = yield* Effect.forkScoped(resumeWithPolicy);
+              yield* Deferred.await(waiting);
+              yield* listTools;
+              yield* Deferred.succeed(release, undefined);
+              yield* Fiber.join(resuming);
+            }),
+        ],
+        [
+          "app-resume-answer-lost",
+          ({ resumeWithPolicy, listTools }) =>
+            Effect.gen(function* () {
+              control.afterResumeLoad = () => Effect.succeed(true);
+              assert.isTrue(Exit.isFailure(yield* Effect.exit(listTools)));
+              control.afterResumeLoad = () => Effect.succeed(false);
+              yield* resumeWithPolicy;
+            }),
+        ],
+        [
+          "codex-dropped-the-thread-before-the-app-resume",
+          ({ nativeThreadId, resumeWithPolicy, listTools }) =>
+            Effect.gen(function* () {
+              yield* resumeWithPolicy;
+              loadedThreads.delete(nativeThreadId);
+              yield* listTools;
+              yield* resumeWithPolicy;
+            }),
+        ],
+        [
+          "codex-dropped-the-thread-before-a-resume-without-policy",
+          ({ nativeThreadId, resumeWithPolicy, resumeWithoutPolicy }) =>
+            Effect.gen(function* () {
+              yield* resumeWithPolicy;
+              loadedThreads.delete(nativeThreadId);
+              yield* resumeWithoutPolicy;
+            }),
+        ],
+        [
+          "late-close-before-the-app-resume-answer",
+          ({ nativeThreadId, resumeWithPolicy, listTools }) =>
+            Effect.gen(function* () {
+              yield* resumeWithPolicy;
+              loadedThreads.delete(nativeThreadId);
+              control.afterResumeLoad = () => {
+                control.afterResumeLoad = () => Effect.succeed(false);
+                return emitClosed(nativeThreadId).pipe(Effect.as(false));
+              };
+              yield* listTools;
+              yield* resumeWithPolicy;
+            }),
+        ],
+        [
+          "late-close-and-a-whole-resume-before-the-app-resume-answer",
+          ({ nativeThreadId, resumeWithPolicy, listTools }) =>
+            Effect.gen(function* () {
+              yield* resumeWithPolicy;
+              loadedThreads.delete(nativeThreadId);
+              const loaded = yield* Deferred.make<void>();
+              const release = yield* Deferred.make<void>();
+              // An effect here takes the held resume off the reading loop, so later requests get through.
+              control.beforeRequest = (frame) => {
+                if (frame.method !== "thread/resume") return undefined;
+                control.beforeRequest = () => undefined;
+                return Effect.void;
+              };
+              control.afterResumeLoad = () => {
+                control.afterResumeLoad = () => Effect.succeed(false);
+                return emitClosed(nativeThreadId).pipe(
+                  Effect.andThen(Deferred.succeed(loaded, undefined)),
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as(false),
+                );
+              };
+              const listing = yield* Effect.forkScoped(listTools);
+              yield* Deferred.await(loaded);
+              // Its answer comes after the close, so the adapter has read the close by then.
+              yield* listTools;
+              yield* resumeWithPolicy;
+              yield* Deferred.succeed(release, undefined);
+              yield* Fiber.join(listing);
+            }),
+        ],
+      ];
+
+      const outcomes: Array<string> = [];
+      const expected: Array<string> = [];
+      for (const [race, run] of races) {
+        for (const folder of ["kept", "missing"] as const) {
+          const label = `${race}: folder ${folder}`;
+          const threadId = ThreadId.make(`thread-codex-${race}-${folder}`);
+          const { eventsDir, rootDir } = threadGitTracePaths(serverConfig.stateDir, threadId);
+          const providerThread = yield* startThread(threadId);
+          const nativeThreadId = providerThread.nativeThreadRef!.nativeId!;
+          // Without the folder, a resume that names no workspace has nothing to send.
+          const withFolder = <A, E, R>(resume: Effect.Effect<A, E, R>) =>
+            folder === "kept"
+              ? resume
+              : fileSystem
+                  .remove(rootDir, { recursive: true, force: true })
+                  .pipe(Effect.andThen(resume));
+          const resume = { threadId, providerThread, modelSelection: CODEX_TEST_MODEL_SELECTION };
+          yield* runtime.unloadThread!({ providerThread, awaitRelease: true });
+          yield* run({
+            nativeThreadId,
+            resumeWithPolicy: runtime.resumeThread({ ...resume, runtimePolicy: scratchPolicy }),
+            resumeWithoutPolicy: withFolder(runtime.resumeThread(resume)),
+            listTools: withFolder(runtime.mcpApps!.listTools({ providerThread, server: "demo" })),
+          });
+          const loadedFolder = loadedThreads.get(nativeThreadId)?.[GIT_TRACE2_EVENT_KEY];
+          const turn = yield* runTurn({ label, threadId, providerThread });
+          const loaded = loadedFolder === eventsDir ? "traced" : "untraced";
+          outcomes.push(`${label}: ${loaded}, ${turn.allowed ? "trusted" : "refused"}`);
+          expected.push(`${label}: ${folder === "kept" ? "traced, trusted" : "untraced, refused"}`);
+        }
+      }
+      assert.deepEqual(outcomes, expected);
+    }).pipe(Effect.scoped, provideCodexGitTrace),
+  );
+
+  it.live("trusts a taken-over app-server's thread only once this adapter had it unloaded", () =>
+    Effect.gen(function* () {
+      const { emitClosed, loadedThreads, runTurn, runtime, scratchPolicy, startThread } =
+        yield* openCodexGitTraceSession({ openOptions: { adoptRunningProcess: true } });
+      const started = yield* startThread(ThreadId.make("thread-codex-adopted-start"));
+      const startedTurn = yield* runTurn({
+        label: "adopted-start",
+        threadId: ThreadId.make("thread-codex-adopted-start"),
+        providerThread: started,
+      });
+      assert.isTrue(startedTurn.allowed, "a thread this adapter started");
+
+      const threadId = ThreadId.make("thread-codex-adopted-held");
+      const nativeThreadId = "native-held-by-the-previous-adapter";
+      const providerThread: OrchestrationV2ProviderThread = {
+        ...started,
+        id: ProviderThreadId.make("provider-thread-adopted-held"),
+        appThreadId: threadId,
+        nativeThreadRef: { ...started.nativeThreadRef!, nativeId: nativeThreadId },
+      };
+      loadedThreads.set(nativeThreadId, undefined);
+      const resume = runtime.resumeThread({
+        threadId,
+        providerThread,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: scratchPolicy,
+      });
+      const held = yield* runTurn({
+        label: "adopted-held",
+        threadId,
+        providerThread: yield* resume,
+      });
+      assert.isFalse(held.allowed, "the previous adapter loaded it");
+
+      // The replayed output can hold a close from before the previous adapter's last load.
+      yield* emitClosed(nativeThreadId);
+      yield* runtime.mcpApps!.listTools({ providerThread, server: "demo" });
+      const replayedClose = yield* runTurn({
+        label: "adopted-replayed-close",
+        threadId,
+        providerThread: yield* resume,
+      });
+      assert.isFalse(replayedClose.allowed, "a close this adapter did not ask for");
+
+      yield* runtime.unloadThread!({ providerThread, awaitRelease: true });
+      const reloaded = yield* runTurn({
+        label: "adopted-reloaded",
+        threadId,
+        providerThread: yield* resume,
+      });
+      assert.isTrue(reloaded.allowed, "loaded again by this adapter");
+    }).pipe(Effect.scoped, provideCodexGitTrace),
+  );
+
+  it.live.skipIf(isWindowsHost)(
+    "refuses Codex Git traces that real POSIX shell startup files redirect",
+    () =>
+      Effect.gen(function* () {
+        for (const [name, homeFiles, expectAllowed] of [
+          ["harmless-startup", { ".bashrc": "export EDITOR=vi\n" }, true],
+          [
+            "login-profile",
+            { ".bash_profile": 'export GIT_TRACE2_EVENT="$HOME/external-trace"\n' },
+            false,
+          ],
+          [
+            "git-alias",
+            {
+              ".bashrc": `alias git='GIT_TRACE2_EVENT="$HOME/external-trace" command git'\n`,
+            },
+            false,
+          ],
+        ] as const) {
+          const { runTurn, startThread } = yield* openCodexGitTraceSession({
+            homeFiles,
+            environment: { SHELL: "/bin/bash" },
+          });
+          const threadId = ThreadId.make(`thread-codex-${name}`);
+          const { allowed } = yield* runTurn({
+            label: name,
+            threadId,
+            providerThread: yield* startThread(threadId),
+          });
+          assert.equal(allowed, expectAllowed, name);
+        }
+      }).pipe(Effect.scoped, provideCodexGitTrace),
   );
 });
 

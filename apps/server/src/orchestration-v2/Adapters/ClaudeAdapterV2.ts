@@ -6,6 +6,15 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
 import {
+  CLAUDE_GIT_TRACE_SHELL_LAUNCH,
+  discardThreadGitTraceRun,
+  hasExactManagedGitTraceEnvironment,
+  isManagedGitTraceEnvName,
+  prepareThreadGitTrace,
+  recordAttributedThreadGitTraceRun,
+  withThreadGitTraceEnvironment,
+} from "@t3tools/provider-core/server/threadGitTrace";
+import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
@@ -294,6 +303,7 @@ import * as ProcessRunner from "../../processRunner.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { holdProcessGroup, signalProcessGroup } from "@t3tools/shared/processGroup";
+import { asciiUpperCase } from "@t3tools/shared/shell";
 import {
   claudeLocalSettingsDirectory,
   claudeSignedOutMessage,
@@ -7106,6 +7116,68 @@ function queuedClaudeDiscardedWake(queued = 0) {
   return { started: false, queued, receipts: new Set<string>() };
 }
 
+/** Settings variables that move the folder Claude keeps hook environment files in. */
+const CLAUDE_HOME_ENV_NAMES = new Set(["CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE"]);
+
+/**
+ * Whether the launched Claude keeps its settings and hook files in `configDir`, where T3 reads
+ * them. An instance's own HOME moves Claude's folder but not the one T3 reads.
+ */
+export function claudeLaunchUsesConfigDir(
+  path: Path.Path,
+  platform: NodeJS.Platform,
+  environment: Readonly<NodeJS.ProcessEnv>,
+  configDir: string,
+): boolean {
+  // Windows ignores the case of a name, so there can be several, of which one applies.
+  const valuesOf = (name: string) =>
+    Object.entries(environment).flatMap(([key, value]) =>
+      value !== undefined && (platform === "win32" ? asciiUpperCase(key) : key) === name
+        ? [value]
+        : [],
+    );
+  const configured = valuesOf("CLAUDE_CONFIG_DIR");
+  const folders =
+    configured.length > 0
+      ? configured
+      : valuesOf(platform === "win32" ? "USERPROFILE" : "HOME").map((home) =>
+          path.join(home, ".claude"),
+        );
+  return folders.length > 0 && folders.every((folder) => folder === configDir);
+}
+
+/**
+ * What Claude's shell commands start from: its launch environment with the settings `env` over it.
+ * Undefined when a trace probe cannot stand in for those shells.
+ */
+function claudeShellTraceEnvironment(
+  launchEnvironment: Readonly<NodeJS.ProcessEnv>,
+  cascade: ClaudeSettingsCascade,
+): NodeJS.ProcessEnv | undefined {
+  const settingsEnvironment = claudeSettingsEnvironment(cascade.tiers);
+  if (
+    cascade.unreadablePolicy !== undefined ||
+    cascade.tiers.some(({ settings }) => settings.sandbox?.enabled === true) ||
+    Object.keys(settingsEnvironment).some(
+      (name) => isManagedGitTraceEnvName(name) || CLAUDE_HOME_ENV_NAMES.has(name.toUpperCase()),
+    )
+  ) {
+    return undefined;
+  }
+  return { ...launchEnvironment, ...settingsEnvironment };
+}
+
+interface ClaudeGitTrace {
+  readonly stateDir: string;
+  readonly environment: Readonly<NodeJS.ProcessEnv>;
+  // The --settings this process launched with; Claude reloads its settings files but not these.
+  readonly flagSettings: ClaudeSdkSettings | undefined;
+  // What the launch read, for the turn it opened with; reading again costs a worker process.
+  launchCascade: ClaudeSettingsCascade | undefined;
+  readonly hookEnvironmentDir: string;
+  recordedRun: Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "threadId" | "runId"> | undefined;
+}
+
 interface ClaudeLiveQueryContext {
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   /** The assignment this process reviews; every turn on it is verified before its prompt. */
@@ -7116,6 +7188,8 @@ interface ClaudeLiveQueryContext {
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
   readonly nativeThreadId: string;
   readonly settingsCwd: string | null;
+  // Undefined when this process's Git runs cannot be traced, or no longer can.
+  gitTrace: ClaudeGitTrace | undefined;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly nativeTaskServer: ReturnType<typeof createSdkMcpServer>;
   readonly discardedTaskReportUuids: Set<string>;
@@ -7681,6 +7755,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   // `onElicitation` shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const readOpenDelegatedTasksNote = Effect.fn("ClaudeAdapterV2.readOpenDelegatedTasksNote")(
@@ -7948,6 +8023,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     return "";
   });
 
+  const configDirPath = (cwd: string | null) =>
+    resolveClaudeConfigDirPath(
+      adapterOptions.settings,
+      adapterOptions.environment,
+      cwd ?? undefined,
+    ).pipe(Effect.provideService(Path.Path, path));
+
   // Checked every turn so a shared folder created later reaches running threads.
   const sharedSkillsLock = yield* Semaphore.make(1);
   const linkSharedSkills = (cwd: string | null) => {
@@ -7955,14 +8037,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     return bridgeDirectory === undefined
       ? Effect.undefined
       : sharedSkillsLock.withPermits(1)(
-          resolveClaudeConfigDirPath(
-            adapterOptions.settings,
-            adapterOptions.environment,
-            cwd ?? undefined,
-          ).pipe(
-            Effect.flatMap((configDirPath) =>
-              linkClaudeSharedSkills(bridgeDirectory, configDirPath),
-            ),
+          configDirPath(cwd).pipe(
+            Effect.flatMap((configDir) => linkClaudeSharedSkills(bridgeDirectory, configDir)),
             Effect.provideService(FileSystem.FileSystem, fileSystem),
             Effect.provideService(Path.Path, path),
           ),
@@ -16935,6 +17011,57 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
           },
         );
+        const discardRecordedRun = ({ stateDir, recordedRun }: ClaudeGitTrace) =>
+          recordedRun === undefined
+            ? Effect.void
+            : discardThreadGitTraceRun({ stateDir, ...recordedRun }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+              );
+        const stopClaudeGitTrace = (live: ClaudeLiveQueryContext) =>
+          Effect.suspend(() => {
+            const { gitTrace } = live;
+            live.gitTrace = undefined;
+            return gitTrace === undefined ? Effect.void : discardRecordedRun(gitTrace);
+          });
+        const recordClaudeGitTraceRun = Effect.fnUntraced(function* (
+          live: ClaudeLiveQueryContext,
+          run: Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "threadId" | "runId">,
+        ) {
+          const { gitTrace } = live;
+          if (gitTrace === undefined) return;
+          const { launchCascade } = gitTrace;
+          gitTrace.launchCascade = undefined;
+          // Claude applies an edited settings file to the running process, so later turns read again.
+          const environment = yield* (
+            launchCascade === undefined
+              ? readSettingsCascade(live.settingsCwd, gitTrace.flagSettings)
+              : Effect.succeed(launchCascade)
+          ).pipe(
+            Effect.map((cascade) => claudeShellTraceEnvironment(gitTrace.environment, cascade)),
+            Effect.catch((cause) =>
+              Effect.logWarning("orchestration-v2.claude-git-trace-settings-unreadable", {
+                threadId: run.threadId,
+                runId: run.runId,
+                cause,
+              }).pipe(Effect.as(undefined)),
+            ),
+          );
+          if (environment === undefined || live.gitTrace === undefined) return;
+          gitTrace.recordedRun = { threadId: run.threadId, runId: run.runId };
+          yield* recordAttributedThreadGitTraceRun({
+            stateDir: gitTrace.stateDir,
+            threadId: run.threadId,
+            runId: run.runId,
+            environment,
+            shellLaunch: CLAUDE_GIT_TRACE_SHELL_LAUNCH,
+            hookEnvironmentDir: gitTrace.hookEnvironmentDir,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+          // The session moved while the probes ran, before there was a marker to discard.
+          if (live.gitTrace === undefined) yield* discardRecordedRun(gitTrace);
+        });
         const openQuery = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           nativeThreadId: string,
@@ -17263,6 +17390,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   }
                   return {
                     restricted: undefined,
+                    cascade,
                     flagRejected: cascade.flagRejected,
                     ...querySettings(
                       cascade,
@@ -17323,6 +17451,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (pinnedSystemInstructions !== undefined) {
             pinnedSystemInstructionsByNativeThread.set(nativeThreadId, pinnedSystemInstructions);
           }
+          const gitTraceDir =
+            guest || launch.restricted !== undefined || Option.isNone(serverConfig)
+              ? undefined
+              : yield* prepareThreadGitTrace({
+                  baseDir: serverConfig.value.baseDir,
+                  stateDir: serverConfig.value.stateDir,
+                  threadId: turnInput.threadId,
+                  cwd: turnInput.runtimePolicy.cwd,
+                }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
           const launchOptions =
             launch.restricted !== undefined
               ? { restricted: launch.restricted, ordinary: undefined }
@@ -17355,11 +17492,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ...(launchArgSettings === undefined || launch.flagRejected
                       ? {}
                       : { launchArgSettings }),
-                    environment: claudeQueryEnvironment(
-                      turnEnvironment,
-                      turnInput.appThread,
-                      launch.subagentPromptCacheTtl,
-                      shouldResume,
+                    environment: withThreadGitTraceEnvironment(
+                      claudeQueryEnvironment(
+                        turnEnvironment,
+                        turnInput.appThread,
+                        launch.subagentPromptCacheTtl,
+                        shouldResume,
+                      ),
+                      gitTraceDir,
                     ),
                     tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
                     ...(mcpOverrides.allowedTools === undefined
@@ -17795,6 +17935,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             status: "active",
           });
           const closed = yield* Deferred.make<void, never>();
+          const claudeSandboxKind = sandboxPolicyKindForClaudeRuntimePolicy(
+            turnInput.runtimePolicy,
+          );
+          const ordinaryOptions = launchOptions.ordinary;
+          const configDir = yield* configDirPath(turnInput.runtimePolicy.cwd);
+          const gitTrace: ClaudeGitTrace | undefined =
+            gitTraceDir !== undefined &&
+            Option.isSome(serverConfig) &&
+            claudeSandboxKind !== "readOnly" &&
+            claudeSandboxKind !== "externalSandbox" &&
+            launch.restricted === undefined &&
+            ordinaryOptions?.env !== undefined &&
+            typeof ordinaryOptions.settings !== "string" &&
+            hasExactManagedGitTraceEnvironment(ordinaryOptions.env, gitTraceDir) &&
+            claudeLaunchUsesConfigDir(path, hostPlatform, ordinaryOptions.env, configDir)
+              ? {
+                  stateDir: serverConfig.value.stateDir,
+                  environment: ordinaryOptions.env,
+                  flagSettings: ordinaryOptions.settings,
+                  launchCascade: launch.cascade,
+                  hookEnvironmentDir: path.join(configDir, "session-env", nativeThreadId),
+                  recordedRun: undefined,
+                }
+              : undefined;
           const context: ClaudeLiveQueryContext = {
             queryPolicy,
             ...(restrictedReview === undefined ? {} : { restrictedReview }),
@@ -17802,6 +17966,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             launchArgSettings,
             nativeThreadId,
             settingsCwd: turnInput.runtimePolicy.cwd,
+            gitTrace,
             query: querySession,
             nativeTaskServer,
             discardedTaskReportUuids: new Set(),
@@ -17937,6 +18102,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     }
                   }
                   const isInit = message.type === "system" && message.subtype === "init";
+                  // Claude keeps the new session's hook environment files in a folder no marker names.
+                  const endGitTrace =
+                    isInit && message.session_id !== context.nativeThreadId
+                      ? stopClaudeGitTrace(context)
+                      : Effect.void;
                   const id = launchId;
                   const recordSession =
                     id !== undefined &&
@@ -17948,7 +18118,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                           launches.addSession(id, message.session_id),
                         )
                       : Effect.void;
-                  const handled = recordSession.pipe(
+                  const handled = endGitTrace.pipe(
+                    Effect.andThen(recordSession),
                     Effect.andThen(handleSdkMessage({ query: querySession, message })),
                     Effect.andThen(
                       isInit
@@ -18182,6 +18353,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               wakeQuery !== undefined && restrictedReview === undefined
                 ? wakeQuery
                 : yield* openQuery(turnInput, nativeThreadId, restrictedReview);
+            yield* recordClaudeGitTraceRun(querySession, turnInput);
             if (restrictedReview !== undefined) {
               yield* verifyRestrictedReview({
                 live: querySession,

@@ -45,7 +45,7 @@ import { assert, beforeAll, describe, it } from "@effect/vitest";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
-import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
+import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { deriveBlockedOnThreadWait } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
@@ -16174,6 +16174,164 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
     );
   });
+
+  const openAcpGitTraceCases = Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const host = yield* ProviderHost.ProviderHost;
+    const scratchCwd = path.join(host.paths.baseDir, "scratch", "chat-acp");
+    const repoCwd = path.join(host.paths.baseDir, "repo-acp");
+    // The probes run real shells, so the machine's own startup files must stay out of the result.
+    const cleanHome = path.join(host.paths.baseDir, "acp-clean-home");
+    for (const directory of [scratchCwd, repoCwd, cleanHome]) {
+      yield* fileSystem.makeDirectory(directory, { recursive: true });
+    }
+    const { inspectThreadGitTraceForScratchSettle } = yield* Effect.promise(
+      () => import("@t3tools/provider-core/server/threadGitTrace"),
+    );
+    const baseMakeRuntime = makeMockRuntime({
+      childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+      mockAgentPath: yield* bundledMockAgentPath,
+    });
+
+    /** Runs one turn and says whether its recorded Git activity would let the chat settle. */
+    const runCase = Effect.fnUntraced(function* (options: {
+      readonly name: string;
+      readonly cwd?: string;
+      readonly runtimeMode?: "full-access" | "auto";
+      /** What the agent starts with besides a clean home and the thread's variables. */
+      readonly agentEnvironment?: Readonly<Record<string, string>>;
+      readonly reportsEnvironment?: boolean;
+    }) {
+      let env: NodeJS.ProcessEnv | undefined;
+      const hostEnvironment = { ...process.env, HOME: cleanHome, ZDOTDIR: cleanHome };
+      const instanceId = ProviderInstanceId.make(`acp-git-trace-${options.name}`);
+      const threadId = ThreadId.make(`thread-acp-${options.name}`);
+      const modelSelection = { instanceId, model: "default" };
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: options.runtimeMode ?? "full-access",
+        interactionMode: "default",
+        cwd: options.cwd ?? scratchCwd,
+      });
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: (runtimeInput) => {
+            env = runtimeInput.processEnvironment;
+            if (options.reportsEnvironment !== false) {
+              runtimeInput.onResolvedSpawnEnvironment?.({
+                ...hostEnvironment,
+                ...options.agentEnvironment,
+                ...runtimeInput.processEnvironment,
+              });
+            }
+            return baseMakeRuntime(runtimeInput);
+          },
+        },
+      });
+      const runId = yield* Effect.gen(function* () {
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(`session:${threadId}`),
+          modelSelection,
+          runtimePolicy,
+        });
+        const turnInput = makeTurnInput({
+          threadId,
+          providerThread: yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy }),
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        });
+        yield* runtime.startTurn(turnInput);
+        return turnInput.runId;
+      }).pipe(Effect.scoped, Effect.provideService(HostProcess.Environment, hostEnvironment));
+      const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
+        stateDir: host.paths.stateDir,
+        threadId,
+        startedRunIds: [runId],
+        hasReceipts: false,
+      });
+      return { allowed, env, runId, threadId };
+    });
+    return { host, repoCwd, runCase };
+  });
+
+  it.live(
+    "injects GIT_TRACE2_EVENT and records verified canary markers only for full-access ACP scratch threads",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { TRACE2_FILES_MAX, threadGitTraceKey, threadGitTracePaths } = yield* Effect.promise(
+          () => import("@t3tools/provider-core/server/threadGitTrace"),
+        );
+        const { host, repoCwd, runCase } = yield* openAcpGitTraceCases;
+        const eventsDir = (threadId: ThreadId) =>
+          threadGitTracePaths(host.paths.stateDir, threadId).eventsDir;
+
+        // 1. Scratch thread in full-access: processEnvironment has trace vars and run passes settle inspection.
+        const full = yield* runCase({ name: "scratch-full" });
+        assert.equal(full.env?.GIT_TRACE2_EVENT, eventsDir(full.threadId));
+        assert.equal(full.env?.GIT_TRACE2_MAX_FILES, String(TRACE2_FILES_MAX));
+        assert.isTrue(full.allowed);
+
+        // 2. Scratch thread in auto (sandboxed): env is passed, but no run marker is written (fails closed).
+        const auto = yield* runCase({ name: "scratch-auto", runtimeMode: "auto" });
+        assert.equal(auto.env?.GIT_TRACE2_EVENT, eventsDir(auto.threadId));
+        assert.isFalse(auto.allowed);
+
+        // 3. Repository thread: no trace vars in processEnvironment and no run marker.
+        const repo = yield* runCase({ name: "repo", cwd: repoCwd });
+        assert.isUndefined(repo.env?.GIT_TRACE2_EVENT);
+        assert.isUndefined(repo.env?.GIT_TRACE2_MAX_FILES);
+        assert.isFalse(
+          yield* fileSystem.exists(
+            path.join(
+              threadGitTracePaths(host.paths.stateDir, repo.threadId).runsDir,
+              threadGitTraceKey(repo.runId),
+            ),
+          ),
+        );
+
+        // 4. A flavor that does not report its agent's environment leaves nothing to probe.
+        const unreported = yield* runCase({ name: "unreported", reportsEnvironment: false });
+        assert.equal(unreported.env?.GIT_TRACE2_EVENT, eventsDir(unreported.threadId));
+        assert.isFalse(unreported.allowed);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live.skipIf(isWindowsHost)(
+    "refuses ACP Git traces that POSIX shell startup files or the agent's environment redirect",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { host, runCase } = yield* openAcpGitTraceCases;
+        const redirect = 'export GIT_TRACE2_EVENT="$HOME/external-trace"\n';
+        const poisonedHome = path.join(host.paths.baseDir, "acp-poisoned-home");
+        yield* fileSystem.makeDirectory(poisonedHome, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(poisonedHome, ".bashrc"), redirect);
+        const bashEnvScript = path.join(host.paths.baseDir, "acp-instance-bashenv.sh");
+        yield* fileSystem.writeFileString(bashEnvScript, redirect);
+        const allowedCases: Array<string> = [];
+        for (const { name, agentEnvironment } of [
+          { name: "clean-bash", agentEnvironment: {} },
+          { name: "bashrc-override", agentEnvironment: { HOME: poisonedHome } },
+          { name: "instance-bashenv", agentEnvironment: { BASH_ENV: bashEnvScript } },
+        ]) {
+          const { allowed } = yield* runCase({
+            name,
+            agentEnvironment: { SHELL: "/bin/bash", ...agentEnvironment },
+          });
+          if (allowed) allowedCases.push(name);
+        }
+        assert.deepEqual(allowedCases, ["clean-bash"]);
+      }).pipe(Effect.provide(layerTest)),
+  );
 });
 
 describe("acpPostSettleContinuationOfferEvidence", () => {

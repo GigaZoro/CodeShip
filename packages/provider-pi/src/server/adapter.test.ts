@@ -51,6 +51,8 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { markWindowsJobSpawner, owningWindowsJobs } from "@t3tools/shared/windowsJobSpawner";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import {
@@ -7916,6 +7918,164 @@ describe("PiRpc early process exit", () => {
       assert.isFalse(error.message.includes("API_KEY"));
       assert.isFalse(error.message.includes("super-secret"));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  const openPiGitTraceCases = Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const host = yield* ProviderHost.ProviderHost;
+    const scratchCwd = path.join(host.paths.baseDir, "scratch", "chat-pi");
+    const repoCwd = path.join(host.paths.baseDir, "repo-pi");
+    yield* fileSystem.makeDirectory(scratchCwd, { recursive: true });
+    yield* fileSystem.makeDirectory(repoCwd, { recursive: true });
+    const { inspectThreadGitTraceForScratchSettle } = yield* Effect.promise(
+      () => import("@t3tools/provider-core/server/threadGitTrace"),
+    );
+    const processes = yield* ChildProcessSpawner.ChildProcessSpawner;
+    /** On Windows the Git probes start through Pi's spawner, and only real shells answer them. */
+    const withRealGitProbes = (fakePi: FakePi["spawner"]): FakePi["spawner"] => {
+      if (!isWindowsHost) return fakePi;
+      const probes = owningWindowsJobs(processes, "win32");
+      return markWindowsJobSpawner(
+        ChildProcessSpawner.make((command) =>
+          command._tag === "StandardCommand" &&
+          command.args.some((arg) => String(arg).includes("advice.t3tracecanary"))
+            ? probes.spawn(command)
+            : fakePi.spawn(command),
+        ),
+      );
+    };
+
+    /** Runs one turn and says whether its recorded Git activity would let the chat settle. */
+    const runPiCase = Effect.fnUntraced(function* (options: {
+      readonly name: string;
+      readonly cwd?: string;
+      readonly homeFiles?: Readonly<Record<string, string>>;
+      readonly environment?: Readonly<Record<string, string>>;
+    }) {
+      const threadId = ThreadId.make(`thread-pi-${options.name}`);
+      const home = path.join(host.paths.baseDir, `pi-home-${options.name}`);
+      yield* fileSystem.makeDirectory(home, { recursive: true });
+      for (const [name, content] of Object.entries(options.homeFiles ?? {})) {
+        yield* fileSystem.writeFileString(path.join(home, name), content);
+      }
+      const fake = yield* makeFakePi;
+      const adapter = yield* makePiAdapterV2({
+        instanceId: PI_INSTANCE_ID,
+        settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+        environment: {
+          ...process.env,
+          HOME: home,
+          ZDOTDIR: home,
+          GIT_TRACE2_EVENT: "/stale/pi-trace",
+          ...options.environment,
+        },
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          withRealGitProbes(fake.spawner),
+        ),
+      );
+      const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: options.cwd ?? scratchCwd,
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make(`session:${threadId}`),
+        modelSelection: modelSelection("default"),
+        runtimePolicy: policy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection: modelSelection("default"),
+        runtimePolicy: policy,
+      });
+      const runId = RunId.make(`run:${threadId}:1`);
+      yield* ProviderAdapter.dispatchProviderTurn(runtime, {
+        appThread: yield* makeAppThread("default", threadId),
+        threadId,
+        runId,
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make(`attempt:${threadId}:1`),
+        rootNodeId: NodeId.make(`node:${threadId}:1`),
+        providerThread,
+        message: {
+          messageId: `message:${threadId}:1` as never,
+          text: "Hello pi",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection: modelSelection("default"),
+        runtimePolicy: policy,
+      });
+      const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
+        stateDir: host.paths.stateDir,
+        threadId,
+        startedRunIds: [runId],
+        hasReceipts: false,
+      });
+      return { allowed, runId, spawnEnv: fake.lastSpawn().env, threadId };
+    });
+    return { host, repoCwd, runPiCase };
+  });
+
+  it.live(
+    "sets GIT_TRACE2_EVENT and records verified canary markers only for Pi scratch threads",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { TRACE2_FILES_MAX, threadGitTraceKey, threadGitTracePaths } = yield* Effect.promise(
+          () => import("@t3tools/provider-core/server/threadGitTrace"),
+        );
+        const { host, repoCwd, runPiCase } = yield* openPiGitTraceCases;
+
+        const scratch = yield* runPiCase({ name: "scratch-trace" });
+        assert.equal(
+          scratch.spawnEnv.GIT_TRACE2_EVENT,
+          threadGitTracePaths(host.paths.stateDir, scratch.threadId).eventsDir,
+        );
+        assert.equal(scratch.spawnEnv.GIT_TRACE2_MAX_FILES, String(TRACE2_FILES_MAX));
+        assert.isTrue(scratch.allowed);
+
+        const repo = yield* runPiCase({ name: "repo-trace", cwd: repoCwd });
+        assert.isUndefined(repo.spawnEnv.GIT_TRACE2_EVENT);
+        assert.isUndefined(repo.spawnEnv.GIT_TRACE2_MAX_FILES);
+        assert.isFalse(
+          yield* fileSystem.exists(
+            path.join(
+              threadGitTracePaths(host.paths.stateDir, repo.threadId).runsDir,
+              threadGitTraceKey(repo.runId),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.live.skipIf(isWindowsHost)(
+    "refuses Pi Git traces that real POSIX shell startup files redirect",
+    () =>
+      Effect.gen(function* () {
+        const { runPiCase } = yield* openPiGitTraceCases;
+        const allowedCases: Array<string> = [];
+        for (const [name, bashrc] of [
+          ["harmless-startup", "export EDITOR=vi\n"],
+          ["trace-override", 'export GIT_TRACE2_EVENT="$HOME/external-trace"\n'],
+          ["git-alias", `alias git='GIT_TRACE2_EVENT="$HOME/external-trace" command git'\n`],
+        ] as const) {
+          const { allowed } = yield* runPiCase({
+            name,
+            homeFiles: { ".bashrc": bashrc },
+            environment: { SHELL: "/bin/bash" },
+          });
+          if (allowed) allowedCases.push(name);
+        }
+        assert.deepEqual(allowedCases, ["harmless-startup"]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });
 

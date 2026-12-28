@@ -280,12 +280,20 @@ function normalizeThreadRequest(frame: unknown, ignoredConfigKeys: ReadonlySet<s
   const { cwd: _cwd, model: _model, config, ...params } = record.params as Record<string, unknown>;
   if (typeof config !== "object" || config === null) return { ...record, params };
   const owned = Object.fromEntries(
-    Object.entries(config as Record<string, unknown>).filter(
-      ([key]) =>
-        key !== "mcp_servers" &&
-        !key.startsWith("mcp_servers.") &&
-        key !== "shell_environment_policy.set.T3CODE_THREAD_ID",
-    ),
+    Object.entries(config as Record<string, unknown>)
+      .filter(
+        ([key]) =>
+          key !== "mcp_servers" &&
+          !key.startsWith("mcp_servers.") &&
+          key !== "shell_environment_policy.set.T3CODE_THREAD_ID",
+      )
+      .map(([key, value]) =>
+        key === "shell_environment_policy.set.GIT_TRACE2_EVENT" ||
+        key === "shell_environment_policy.set.GIT_TRACE2_MAX_FILES" ||
+        key === "shell_environment_policy.set.GIT_TRACE2_ENV_VARS"
+          ? [key, typeof value === "string" && value.length > 0 ? "<present>" : value]
+          : [key, value],
+      ),
   );
   for (const key of ignoredConfigKeys) delete owned[key];
   return { ...record, params: { ...params, config: owned } };

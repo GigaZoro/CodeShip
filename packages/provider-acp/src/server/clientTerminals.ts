@@ -12,6 +12,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodeBuffer from "node:buffer";
+import { isManagedGitTraceEnvName } from "@t3tools/provider-core/server/threadGitTrace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { gitForWindowsBash, SpawnExecutableResolution } from "@t3tools/shared/shell";
 
@@ -251,16 +252,25 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
           // Thread credentials and identity must come from the requesting session.
           const inheritedEnvironment = Object.fromEntries(
             Object.entries(options.environment ?? (yield* HostProcess.Environment)).filter(
-              ([name]) =>
-                !name.toUpperCase().startsWith("T3_ACP_MCP_") &&
-                name.toUpperCase() !== "T3CODE_THREAD_ID",
+              ([name]) => {
+                const upper = name.toUpperCase();
+                return (
+                  !upper.startsWith("T3_ACP_MCP_") &&
+                  upper !== "T3CODE_THREAD_ID" &&
+                  !isManagedGitTraceEnvName(name)
+                );
+              },
             ),
           );
           const sessionEnvironment = options.environmentForSession?.(request.sessionId);
+          const protectedSessionEntries = Object.entries(sessionEnvironment ?? {}).filter(
+            ([name]) => name.toUpperCase() === "T3CODE_THREAD_ID" || isManagedGitTraceEnvName(name),
+          );
           const environment = mergeEnvironments(isWindows, [
             Object.entries(inheritedEnvironment),
             Object.entries(sessionEnvironment ?? {}),
             (request.env ?? []).map((variable) => [variable.name, variable.value] as const),
+            protectedSessionEntries,
           ]);
           // Agents that send shell source write bash; Node's shell on Windows is cmd.exe.
           const gitExecutable =

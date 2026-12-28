@@ -274,6 +274,8 @@ interface CreateManagerOptions {
   >[0]["resolveProviderInstanceEnvironment"];
   managedBinaryCacheDir?: string;
   managedBinaryToolsDir?: string;
+  baseDir?: string;
+  stateDir?: string;
 }
 
 interface ManagerFixture {
@@ -301,6 +303,8 @@ const createManager = (
 
       const manager = yield* TerminalManager.makeWithOptions({
         logsDir,
+        ...(options.baseDir !== undefined ? { baseDir: options.baseDir } : {}),
+        ...(options.stateDir !== undefined ? { stateDir: options.stateDir } : {}),
         historyLineLimit,
         ptyAdapter,
         ...(options.historyByteLimit !== undefined
@@ -3272,6 +3276,60 @@ it.layer(
       expect(spawnInput.env.ZELLIJ_CONFIG_DIR).toBe("/home/user/.config/zellij");
       expect(ptyAdapter.spawnInputs[1]?.env.TMUX_PANE).toBe("%9");
     }),
+  );
+
+  it.effect(
+    "sets GIT_TRACE2_EVENT only for scratch thread terminals and preserves user GIT_TRACE2_EVENT in repository terminals",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3code-terminal-trace-" }),
+        );
+        const baseDir = path.join(tmp, "home");
+        const stateDir = path.join(baseDir, "state");
+        const scratchCwd = path.join(baseDir, "scratch", "chat-1");
+        const repoCwd = path.join(tmp, "repo");
+        yield* fs.makeDirectory(scratchCwd, { recursive: true });
+        yield* fs.makeDirectory(repoCwd, { recursive: true });
+
+        const { TRACE2_FILES_MAX, threadGitTracePaths } = yield* Effect.promise(
+          () => import("@t3tools/provider-core/server/threadGitTrace"),
+        );
+
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          baseDir,
+          stateDir,
+          env: {
+            GIT_TRACE2_EVENT: "/user/own/trace",
+            GIT_TRACE2_MAX_FILES: "42",
+          },
+        });
+        yield* manager.open(
+          openInput({
+            threadId: "thread-scratch",
+            terminalId: "scratch",
+            cwd: scratchCwd,
+          }),
+        );
+        yield* manager.open(
+          openInput({
+            threadId: "thread-repo",
+            terminalId: "repo",
+            cwd: repoCwd,
+          }),
+        );
+
+        const scratchEnv = ptyAdapter.spawnInputs[0]?.env;
+        const repoEnv = ptyAdapter.spawnInputs[1]?.env;
+        expect(scratchEnv?.GIT_TRACE2_EVENT).toBe(
+          threadGitTracePaths(stateDir, "thread-scratch").eventsDir,
+        );
+        expect(scratchEnv?.GIT_TRACE2_MAX_FILES).toBe(String(TRACE2_FILES_MAX));
+        expect(repoEnv?.GIT_TRACE2_EVENT).toBe("/user/own/trace");
+        expect(repoEnv?.GIT_TRACE2_MAX_FILES).toBe("42");
+      }),
   );
 
   it.effect("strips AppImage runtime env from terminal sessions", () =>

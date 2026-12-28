@@ -218,7 +218,10 @@ const AntigravityProviderCapabilitiesV2 = {
 export type AntigravityAdapterV2RuntimeInput = Omit<
   AntigravityAcpRuntimeInput,
   "spawn" | "childProcessSpawner"
-> & { readonly processEnvironment?: NodeJS.ProcessEnv };
+> & {
+  readonly processEnvironment?: NodeJS.ProcessEnv;
+  readonly onResolvedSpawnEnvironment?: (environment: Readonly<NodeJS.ProcessEnv>) => void;
+};
 
 export type AntigravityAdapterV2Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"] & {
   readonly toolFiles?: AntigravityToolFiles | undefined;

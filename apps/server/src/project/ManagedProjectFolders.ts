@@ -2,6 +2,7 @@ import { CommandId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSche
 import { GitCommandError, type GitManagerServiceError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { VcsProcessSpawnError } from "@t3tools/contracts/vcs";
+import { SCRATCH_FOLDER_NAME } from "@t3tools/provider-core/server/ProviderHost";
 import { foldLatinDiacritics, newProjectFolderName } from "@t3tools/shared/path";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -65,7 +66,7 @@ export class ScratchProjectError extends Schema.TaggedError<ScratchProjectError>
 
 /** Where No project threads keep their folders, whether or not this T3 home allows them. */
 export const scratchFolderRoot = (baseDir: string, path: Path.Path) =>
-  path.resolve(baseDir, "scratch");
+  path.resolve(baseDir, SCRATCH_FOLDER_NAME);
 
 export type ScratchError = ScratchUnavailableError | ScratchFolderError | ScratchProjectError;
 

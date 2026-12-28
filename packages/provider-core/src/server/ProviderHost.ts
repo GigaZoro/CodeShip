@@ -10,6 +10,8 @@ import type * as Stream from "effect/Stream";
 import type { ProviderCompatibilityLookup } from "./compatibility.ts";
 import type { ProviderCredentialError } from "./errors.ts";
 
+export const SCRATCH_FOLDER_NAME = "scratch";
+
 export interface ProviderHostPaths {
   readonly cwd: string;
   readonly baseDir: string;
@@ -17,6 +19,8 @@ export interface ProviderHostPaths {
   readonly providerStatusCacheDir: string;
   /** Where chat attachments are stored; agents that sandbox file reads must be granted it. */
   readonly attachmentsDir: string;
+  /** Where No project scratch threads keep their folders. */
+  readonly scratchDir?: string | undefined;
 }
 
 export interface ProviderCredentials {

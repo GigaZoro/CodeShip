@@ -32,6 +32,10 @@ import {
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerSecurityKill } from "@t3tools/contracts/server";
 import {
+  prepareThreadGitTrace,
+  withThreadGitTraceEnvironment,
+} from "@t3tools/provider-core/server/threadGitTrace";
+import {
   holdProcessGroup,
   isFifoHolderHeld,
   releaseFifoHolder,
@@ -770,7 +774,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
-  const { logsDir, stateDir } = yield* ServerConfig.ServerConfig;
+  const { baseDir, logsDir, stateDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
   const home = yield* HostProcess.HomeDirectory;
   const hostname = yield* HostProcess.Hostname;
@@ -3054,10 +3058,15 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-    const env = overrideEnvironment(
-      agentShellEnv,
-      { [PortScanner.AGENT_THREAD_ENV]: threadId },
-      platform,
+    const gitTraceDir = yield* prepareThreadGitTrace({
+      baseDir,
+      stateDir,
+      threadId,
+      cwd: folder,
+    }).pipe(Effect.provideService(FileSystem.FileSystem, fs));
+    const env = withThreadGitTraceEnvironment(
+      overrideEnvironment(agentShellEnv, { [PortScanner.AGENT_THREAD_ENV]: threadId }, platform),
+      gitTraceDir,
     );
     const shell = resolveCommandShell(
       platform,

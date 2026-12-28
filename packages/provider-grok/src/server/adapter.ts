@@ -7,6 +7,7 @@ import {
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
 import { makeProviderFailure, providerErrorClass } from "@t3tools/provider-core/server/failure";
+import { withThreadGitTraceEnvironment } from "@t3tools/provider-core/server/threadGitTrace";
 import {
   XAiPromptFailureText,
   isXAiTaskCompletedWakeNotification,
@@ -417,14 +418,20 @@ export function makeGrokAcpAdapterFlavor(
     ownedModelOptionIds: [GROK_REASONING_EFFORT_OPTION_ID],
     makeRuntime:
       options.makeRuntime ??
-      (({ runtimePolicy, ...input }) =>
-        makeGrokAcpRuntime({
+      (({ runtimePolicy, processEnvironment, onResolvedSpawnEnvironment, ...input }) => {
+        const environment = {
+          ...withThreadGitTraceEnvironment(options.environment, undefined),
+          ...processEnvironment,
+        };
+        onResolvedSpawnEnvironment?.(environment);
+        return makeGrokAcpRuntime({
           ...input,
           interruptPromptOnCancel: input.interruptPromptOnCancel ?? false,
           grokSettings: options.settings,
-          environment: options.environment,
+          environment,
           runtimeMode: grokLaunchRuntimeMode(runtimePolicy),
-        })),
+        });
+      }),
     // Auto prompts represent classifier refusals and must reach the user.
     permissionDisposition: (policy, request) =>
       grokLaunchRuntimeMode(policy) === "auto" ? "ask" : acpPermissionDisposition(policy, request),

@@ -94,7 +94,7 @@ const spawnOptionsOf = (launch: GroupLaunch) =>
   ({ cwd: launch.cwd, env: launch.env, detached: true }) satisfies NodeChildProcess.SpawnOptions;
 
 /** That the held launch runs as Node's spawn runs `launch`: the same output, errors and exit. */
-const expectRunsAsNode = (launch: GroupLaunch) =>
+const expectRunsAsNode = (launch: GroupLaunch, stdin: "ignore" | "pipe" = "ignore") =>
   Effect.gen(function* () {
     const held = holdProcessGroup(launch, { fd: 4 });
     if (held === undefined) throw new Error(`${launch.command} starts unheld`);
@@ -102,13 +102,13 @@ const expectRunsAsNode = (launch: GroupLaunch) =>
       NodeChildProcess.spawn(launch.command, launch.args, {
         ...spawnOptionsOf(launch),
         shell: launch.shell,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [stdin, "pipe", "pipe"],
       }),
     );
     const actual = yield* outcome(() => {
       const child = NodeChildProcess.spawn(held.command, held.args, {
         ...spawnOptionsOf(launch),
-        stdio: ["ignore", "pipe", "pipe", "ignore", "pipe"],
+        stdio: [stdin, "pipe", "pipe", "ignore", "pipe"],
       });
       holderPipe(child, 4).resume();
       child.once("exit", () => holderPipe(child, 4).end(HOLDER_LINES.quit));
@@ -466,6 +466,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
         for (const env of [named, given, { ...given, LC_ALL: "C" }]) {
           yield* expectRunsAsNode(printEnv(env));
         }
+        // Bash takes itself for a remote host's under SSH and where its stdin is a socket, as the
+        // pipe Node gives a child is one. At the top level it then reads .bashrc.
+        writeFile(NodePath.join(dir, ".bashrc"), "export HOME=/from-bashrc");
+        const topLevel = { ...given, HOME: dir, SHLVL: "0" };
+        yield* expectRunsAsNode(printEnv({ ...topLevel, SSH_CLIENT: "192.0.2.1 1 22" }));
+        yield* expectRunsAsNode(printEnv(topLevel), "pipe");
         const refused = [
           ...["SHELLOPTS", "BASHOPTS", "PPID", "BASH_COMPAT", "BASH_VERSINFO", "BASH_XTRACEFD"].map(
             (name) => ({ [name]: "1" }),
@@ -494,7 +500,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
         // it prints with job control on could reach the command's stderr.
         const launch = { command: "sh", args: ["-c", "echo from the command >&2"] };
         const held = holdProcessGroup(launch, { fd: 3 })!;
-        const child = NodeChildProcess.spawn(held.command, ["-x", ...held.args], {
+        const child = NodeChildProcess.spawn(held.command, held.args.toSpliced(1, 0, "-x"), {
           ...spawnOptionsOf(launch),
           stdio: ["ignore", "ignore", "pipe", "pipe"],
         });

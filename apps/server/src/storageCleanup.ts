@@ -28,6 +28,10 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 import { compactLegacyId } from "@t3tools/provider-core/server/compactId";
+import {
+  THREAD_GIT_TRACE_DIR_NAME,
+  threadGitTraceKey,
+} from "@t3tools/provider-core/server/threadGitTrace";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -3992,6 +3996,52 @@ const make = Effect.gen(function* () {
       );
     }
   });
+  const cleanThreadGitTraces = Effect.fn("StorageCleanup.cleanThreadGitTraces")(function* (
+    now: number,
+    logsAfterDays: number | null,
+  ) {
+    const traceRoot = path.join(config.stateDir, THREAD_GIT_TRACE_DIR_NAME);
+    if (!(yield* fs.exists(traceRoot))) return;
+    const realRoot = yield* fs.realPath(traceRoot);
+    const realParent = yield* fs.realPath(path.dirname(traceRoot));
+    if (realRoot !== path.join(realParent, path.basename(traceRoot))) return;
+    const rows = yield* sql<{
+      threadId: string;
+      deleted: number;
+    }>`
+      SELECT
+        t.thread_id AS "threadId",
+        CASE WHEN t.deleted_at IS NOT NULL THEN 1 ELSE 0 END AS "deleted"
+      FROM orchestration_v2_projection_threads AS t
+    `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+    const liveKeys = new Set<string>();
+    const deletedKeys = new Set<string>();
+    for (const row of rows) {
+      const key = threadGitTraceKey(row.threadId);
+      if (row.deleted === 0) {
+        liveKeys.add(key);
+        deletedKeys.delete(key);
+      } else if (!liveKeys.has(key)) {
+        deletedKeys.add(key);
+      }
+    }
+    for (const entry of yield* fs.readDirectory(realRoot)) {
+      if (!/^[0-9a-f]{64}$/.test(entry) || liveKeys.has(entry)) continue;
+      const target = path.join(realRoot, entry);
+      if (!inside(realRoot, target)) continue;
+      const stat = yield* fs.lstat(target);
+      if (stat.type === "SymbolicLink") continue;
+      if (deletedKeys.has(entry)) {
+        yield* fs.remove(target, { recursive: true, force: true });
+        continue;
+      }
+      if (logsAfterDays === null) continue;
+      const modified = Option.getOrNull(stat.mtime);
+      if (modified !== null && modified.getTime() < now - logsAfterDays * DAY_MS) {
+        yield* fs.remove(target, { recursive: true, force: true });
+      }
+    }
+  });
   // Only deleted threads' worktrees wait on session stops: any stop while one waits, or a stop inside one kept for another reason.
   // A deletion stays pending until a sweep that started after it finishes.
   let deletedWorktreeWaits = true;
@@ -4010,6 +4060,9 @@ const make = Effect.gen(function* () {
     if (!requestsOnly) {
       yield* cleanCheckpointRefs().pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
+      );
+      yield* cleanThreadGitTraces(now, settings.logsAfterDays).pipe(
+        Effect.catch((cause) => Effect.logWarning("git trace2 cleanup failed", { cause })),
       );
       yield* reportLeftovers(entries).pipe(
         Effect.catch((error) =>

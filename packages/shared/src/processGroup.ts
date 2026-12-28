@@ -284,12 +284,19 @@ const execOf = (command: string, cwd: string, pathVariable: string | undefined) 
   return file === undefined ? undefined : ([command, file] satisfies Exec);
 };
 
-/** Whether `file` runs as GNU bash with the privileged mode and job control the holder uses. */
+/**
+ * Privileged mode reads no BASH_ENV, SHELLOPTS or function from the environment and passes exported
+ * functions on unchanged. It alone still reads .bashrc at the top level under SSH or with a socket
+ * as stdin, as the pipe Node gives a child is one. Bash takes its long options first.
+ */
+const HOLDER_FLAGS = ["--norc", "-p"] as const;
+
+/** Whether `file` runs as GNU bash with the flags and job control the holder uses. */
 const isHolderBash = (file: string) => {
   if (!isRunnable(file)) return false;
   const probe = NodeChildProcess.spawnSync(
     file,
-    ["-p", "-c", 'set -m; [ -n "$BASH_VERSION" ] && printf ok'],
+    [...HOLDER_FLAGS, "-c", 'set -m; [ -n "$BASH_VERSION" ] && printf ok'],
     {
       env: {},
       stdio: ["ignore", "pipe", "pipe"],
@@ -455,7 +462,7 @@ const startsQuietlyWith = (holder: string, locale: string, localePath: string | 
   const key = `${localePath ?? ""}\0${locale}`;
   let quiet = quietLocales.get(key);
   if (quiet === undefined) {
-    const probe = NodeChildProcess.spawnSync(holder, ["-p", "-c", ":"], {
+    const probe = NodeChildProcess.spawnSync(holder, [...HOLDER_FLAGS, "-c", ":"], {
       env: localePath === undefined ? { LC_ALL: locale } : { LC_ALL: locale, LOCPATH: localePath },
       stdio: ["ignore", "ignore", "pipe"],
       timeout: 5_000,
@@ -560,10 +567,8 @@ export function holdProcessGroup(
   if (restore === undefined) return undefined;
   return {
     command: holder,
-    // Privileged mode reads no startup file, SHELLOPTS or function from the environment and passes
-    // exported functions on unchanged. The command gets every variable as given, except that an
-    // absent SHLVL reaches it as 0.
-    args: ["-p", "-c", holderScript(options, restore), ...exec, ...args],
+    // The command gets every variable as given, except that an absent SHLVL reaches it as 0.
+    args: [...HOLDER_FLAGS, "-c", holderScript(options, restore), ...exec, ...args],
   };
 }
 
