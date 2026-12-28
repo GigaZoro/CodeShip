@@ -1552,10 +1552,13 @@ export const make = Effect.gen(function* () {
         return;
       }
       if (command.value.type === "acted") {
-        const { by } = command.value;
+        const { threadId, tabId, by, id } = command.value;
         // What the server sends from now on is the viewer's, even before the step it stops ends.
-        tab.agentStep = by === "viewer" || tab.agentStep === null ? null : { used: true };
+        if (by === "viewer") tab.agentStep = null;
+        // The use the step counts as, for its commands that still wait too.
+        else if (tab.agentStep !== null) tab.agentStep.used = true;
         used(activityOf(tab.debuggee.webContents), by);
+        emit({ type: "heard", threadId, tabId, id });
         return;
       }
       relayFor(tab).receive(command.value.message);

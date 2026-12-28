@@ -15,7 +15,13 @@ import { DesktopBrowserChannel, layerFromPipes } from "./DesktopBrowserChannel.t
 
 const tab = (tabId: string) => ({ threadId: "thread-1", tabId });
 
-const connect = (options: { readonly writesWaitFor?: Deferred.Deferred<void> } = {}) =>
+const connect = (
+  options: {
+    readonly writesWaitFor?: Deferred.Deferred<void>;
+    /** Commands that cannot be written. */
+    readonly refuse?: DesktopBrowserCommand["type"];
+  } = {},
+) =>
   Effect.gen(function* () {
     const events = yield* Queue.unbounded<Uint8Array, Cause.Done>();
     const written = yield* Queue.unbounded<DesktopBrowserCommand>();
@@ -23,9 +29,12 @@ const connect = (options: { readonly writesWaitFor?: Deferred.Deferred<void> } =
       layerFromPipes({
         events: Stream.fromQueue(events),
         write: (line) =>
-          (options.writesWaitFor ? Deferred.await(options.writesWaitFor) : Effect.void).pipe(
-            Effect.andThen(Queue.offer(written, JSON.parse(line) as DesktopBrowserCommand)),
-          ),
+          Effect.gen(function* () {
+            const command = JSON.parse(line) as DesktopBrowserCommand;
+            if (options.writesWaitFor) yield* Deferred.await(options.writesWaitFor);
+            if (command.type === options.refuse) return yield* new Cause.UnknownError("EPIPE");
+            yield* Queue.offer(written, command);
+          }),
       }),
     );
     const channel = Context.get(context, DesktopBrowserChannel);
@@ -111,20 +120,120 @@ describe("DesktopBrowserChannel", () => {
 
   it.effect("tells the desktop who acts on a tab's page, in order", () =>
     Effect.gen(function* () {
-      const { channel, takeWrites } = yield* connect();
+      const { channel, startWait, send, takeWrites } = yield* connect();
       const key = tab("tab-1");
+      const attached = yield* startWait("tab-1");
+      yield* send({ type: "attached", ...key });
+      yield* Fiber.join(attached);
+      yield* takeWrites(2);
 
       yield* channel.agentStep(key, true);
-      yield* channel.acted(key, "viewer");
+      const acted = yield* Effect.forkChild(channel.acted(key, "viewer"), {
+        startImmediately: true,
+      });
       yield* channel.agentStep(key, false);
 
       expect(yield* takeWrites(3)).toEqual([
         { type: "agentStep", ...key, active: true },
-        { type: "acted", ...key, by: "viewer" },
+        { type: "acted", ...key, by: "viewer", id: 1 },
         { type: "agentStep", ...key, active: false },
       ]);
+      yield* send({ type: "heard", ...key, id: 1 });
+      expect(yield* Fiber.join(acted)).toBe(true);
     }),
   );
+
+  describe("the word that someone acts on a page", () => {
+    /** Tells the desktop so for a tab it has, and what it wrote of that. */
+    const tell = (options: Parameters<typeof connect>[0] = {}) =>
+      Effect.gen(function* () {
+        const connection = yield* connect(options);
+        const { channel, startWait, send, written } = connection;
+        const attached = yield* startWait("tab-1");
+        yield* send({ type: "attached", ...tab("tab-1") });
+        yield* Fiber.join(attached);
+        const say = Effect.forkChild(channel.acted(tab("tab-1"), "agent"), {
+          startImmediately: true,
+        });
+        /** The number the desktop answers with. */
+        const next = Effect.gen(function* () {
+          let command = yield* Queue.take(written);
+          while (command.type !== "acted") command = yield* Queue.take(written);
+          return command.id;
+        });
+        return { ...connection, say, next };
+      });
+
+    it.effect("holds until the desktop says that it heard that one", () =>
+      Effect.gen(function* () {
+        const { say, next, send } = yield* tell();
+        const first = yield* say;
+        const second = yield* say;
+        const [one, two] = [yield* next, yield* next];
+        expect(one).not.toBe(two);
+
+        yield* send({ type: "heard", ...tab("tab-1"), id: two });
+        expect(yield* Fiber.join(second)).toBe(true);
+        expect(first.pollUnsafe()).toBeUndefined();
+        yield* send({ type: "heard", ...tab("tab-1"), id: one });
+        expect(yield* Fiber.join(first)).toBe(true);
+      }),
+    );
+
+    it.effect("fails when the desktop does not have the tab, or lets go of it meanwhile", () =>
+      Effect.gen(function* () {
+        const { channel, say, next, send, written } = yield* tell();
+        expect(yield* channel.acted(tab("other"), "agent")).toBe(false);
+
+        const left = yield* say;
+        yield* next;
+        yield* send({ type: "detached", ...tab("tab-1") });
+        expect(yield* Fiber.join(left)).toBe(false);
+        expect(yield* channel.acted(tab("tab-1"), "agent")).toBe(false);
+        expect(yield* Queue.size(written)).toBe(0);
+      }),
+    );
+
+    it.effect("fails when the desktop is gone, or cannot be told", () =>
+      Effect.gen(function* () {
+        const { say, next, closePipe } = yield* tell();
+        const waiting = yield* say;
+        yield* next;
+        yield* closePipe;
+        expect(yield* Fiber.join(waiting)).toBe(false);
+
+        const broken = yield* tell({ refuse: "acted" });
+        expect(yield* Fiber.join(yield* broken.say)).toBe(false);
+      }),
+    );
+
+    it.effect("fails when the desktop does not answer in time, even over a full pipe", () =>
+      Effect.gen(function* () {
+        const { say, next, send } = yield* tell();
+        const slow = yield* say;
+        const id = yield* next;
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* Fiber.join(slow)).toBe(false);
+        // Late, and of no use to the next one.
+        yield* send({ type: "heard", ...tab("tab-1"), id });
+        const again = yield* say;
+        yield* next;
+        yield* TestClock.adjust("4 seconds");
+        expect(again.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        expect(yield* Fiber.join(again)).toBe(false);
+
+        const drains = yield* Deferred.make<void>();
+        const stalled = yield* tell({ writesWaitFor: drains });
+        const unwritten = yield* stalled.say;
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* Fiber.join(unwritten)).toBe(false);
+        // What was already on its way still arrives whole, and in order.
+        yield* Deferred.succeed(drains, undefined);
+        yield* stalled.next;
+      }),
+    );
+  });
 
   it.effect("knows while the person at the desktop answers in a tab, attached or not", () =>
     Effect.gen(function* () {

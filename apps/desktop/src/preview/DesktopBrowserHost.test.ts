@@ -103,8 +103,11 @@ const runScript = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], sessi
 const agentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
   Testing.agentStep(host, key, active, ANSWERED_SCRIPT);
 /** The server's word that it does something on the page for the agent or for a viewer. */
-const acted = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], by: "agent" | "viewer") =>
-  host.handleCommandLine(encodeJson({ type: "acted", ...key, by }));
+const acted = (
+  host: DesktopBrowserHost.DesktopBrowserHost["Service"],
+  by: "agent" | "viewer",
+  id = 1,
+) => host.handleCommandLine(encodeJson({ type: "acted", ...key, by, id }));
 /** An agent's step that sends the page no input. */
 const agentActs = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   Effect.andThen(agentStep(host, true), agentStep(host, false));
@@ -2817,6 +2820,52 @@ describe("DesktopBrowserHost", () => {
 
       yield* agentActs(host);
       expect(host.agentLedPage(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("leaves a page to the person who takes it over while a step's command waits", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks } = yield* uploadPage("person", { deferFocus: true });
+      yield* sayAgentStep(host, true);
+      // It waits until the page counts as focused, while the window resizes the page for the step.
+      yield* command(host, 3, "Runtime.evaluate");
+      yield* acted(host, "agent");
+      yield* settle;
+      expect(debuggee.sent).toEqual([]);
+      expect(host.agentLedPage(source)).toBe(true);
+
+      host.windowInput(source);
+      debuggee.settleFocus();
+      yield* settle;
+      expect(debuggee.sent).toEqual([3]);
+      expect(host.personLedPage(source)).toBe(true);
+      expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("tells the server once a page follows whom the server said acts there", () =>
+    Effect.gen(function* () {
+      const { host, source } = yield* uploadPage("person");
+      const heard: Array<unknown> = [];
+      yield* host.events.pipe(
+        Stream.map((line) => JSON.parse(new TextDecoder().decode(line)) as { type: string }),
+        Stream.filter((event) => event.type === "heard"),
+        Stream.runForEach((event) =>
+          Effect.sync(() => heard.push([event, host.agentLedPage(source)])),
+        ),
+        Effect.forkScoped,
+      );
+      yield* settle;
+
+      yield* acted(host, "agent", 7);
+      yield* settle;
+      expect(heard).toEqual([[{ type: "heard", ...key, id: 7 }, true]]);
+
+      // It has no such page to speak of any more.
+      host.detach(key);
+      yield* acted(host, "agent", 8);
+      yield* settle;
+      expect(heard).toHaveLength(1);
     }).pipe(Effect.scoped),
   );
 

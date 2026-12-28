@@ -27,6 +27,9 @@ import * as NodeNet from "node:net";
 import * as ServerConfig from "../config.ts";
 import { writeAllToFileDescriptor } from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 
+/** Its main process answers at once unless it hangs. */
+const HEARD_WAIT = "5 seconds";
+
 const decodeEvent = Schema.decodeUnknownEffect(DesktopBrowserEvent);
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(DesktopBrowserCommand));
 
@@ -82,8 +85,11 @@ export class DesktopBrowserChannel extends Context.Service<
      * agent's, and every other use of the page is the server's own.
      */
     readonly agentStep: (key: DesktopTabKey, active: boolean) => Effect.Effect<void>;
-    /** Says whose the next thing on the page is, where the relayed commands do not. */
-    readonly acted: (key: DesktopTabKey, by: "agent" | "viewer") => Effect.Effect<void>;
+    /**
+     * Says whose the next thing on the page is, where the relayed commands do not. True once the
+     * page follows them. False if the desktop has no such tab, or does not answer in time.
+     */
+    readonly acted: (key: DesktopTabKey, by: "agent" | "viewer") => Effect.Effect<boolean>;
   }
 >()("t3/preview/DesktopBrowserChannel") {}
 
@@ -118,7 +124,7 @@ const noDesktop = DesktopBrowserChannel.of({
     return Effect.void;
   }),
   acted: Effect.fn("DesktopBrowserChannel.acted")(function () {
-    return Effect.void;
+    return Effect.succeed(false);
   }),
   isShown: () => false,
   awaitShown: Effect.fn("DesktopBrowserChannel.awaitShown")(function () {
@@ -143,16 +149,27 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
   const loadFailures = new Map<string, PreviewAutomationLoadError>();
   /** Tabs with a dialog that the person at the desktop is asked about. */
   const personTabs = new Set<string>();
+  /** What the desktop was told of who acts, by id, until it answers or cannot any more. */
+  const unheard = new Map<
+    number,
+    { readonly tab: string; readonly heard: Deferred.Deferred<boolean> }
+  >();
+  let lastNotice = 0;
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
   const closed = yield* Deferred.make<void>();
 
-  const command = (message: DesktopBrowserCommandType) =>
+  const command = (
+    message: DesktopBrowserCommandType,
+    onFailure: Effect.Effect<unknown> = Effect.void,
+  ) =>
     writeLock.withPermits(1)(
       encodeCommand(message).pipe(
         Effect.flatMap((line) => pipes.write(`${line}\n`)),
         Effect.catchCause((cause) =>
-          Effect.logWarning("desktop browser command failed", { cause }),
+          Effect.logWarning("desktop browser command failed", { cause }).pipe(
+            Effect.andThen(onFailure),
+          ),
         ),
       ),
     );
@@ -163,6 +180,9 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     loadFailures.delete(id);
     const queue = inbound.get(id);
     if (queue) yield* Queue.shutdown(queue);
+    for (const { tab, heard } of unheard.values()) {
+      if (tab === id) yield* Deferred.succeed(heard, false);
+    }
     yield* PubSub.publish(changes, { key, change: "detached" as const });
   });
 
@@ -208,6 +228,10 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
           if (event.active) personTabs.add(id);
           else personTabs.delete(id);
           return Effect.void;
+        case "heard": {
+          const notice = unheard.get(event.id);
+          return notice ? Deferred.succeed(notice.heard, true) : Effect.void;
+        }
         case "declined":
           return PubSub.publish(changes, { key, change: event.type });
       }
@@ -360,8 +384,21 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function (key, active) {
       return command({ type: "agentStep", ...key, active });
     }),
-    acted: Effect.fn("DesktopBrowserChannel.acted")(function (key, by) {
-      return command({ type: "acted", ...key, by });
+    acted: Effect.fn("DesktopBrowserChannel.acted")(function* (key, by) {
+      const tab = keyOf(key);
+      if (!attachedTabs.has(tab)) return false;
+      const id = ++lastNotice;
+      const heard = Deferred.makeUnsafe<boolean>();
+      unheard.set(id, { tab, heard });
+      // On the channel's scope: a wait that ends must not cut a line that is half written.
+      yield* command({ type: "acted", ...key, by, id }, Deferred.succeed(heard, false)).pipe(
+        Effect.forkIn(channelScope, { startImmediately: true }),
+      );
+      return yield* Deferred.await(heard).pipe(
+        Effect.timeoutOption(HEARD_WAIT),
+        Effect.map(Option.getOrElse(() => false)),
+        Effect.ensuring(Effect.sync(() => unheard.delete(id))),
+      );
     }),
   });
 });
