@@ -190,10 +190,11 @@ export function quotaRanking(
     const provider = providers.get(entitlement.driver) ?? providers.size;
     providers.set(entitlement.driver, provider);
     // Aliases share one score so adding another login for the same allowance
-    // cannot change its odds. Equivalent profiles keep catalog order.
+    // cannot change its odds. Equivalent profiles keep catalog order, and so does every
+    // allowance when there is no request to draw lots for.
     const tie = requestId
       ? Number.parseInt(usageAccountKey(JSON.stringify([requestId, signature]))!.slice(0, 12), 16)
-      : index;
+      : 0;
     return {
       paid: route.onCredits,
       signIn: facts.needsSignIn,

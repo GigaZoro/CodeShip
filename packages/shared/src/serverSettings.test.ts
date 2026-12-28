@@ -1308,12 +1308,15 @@ describe("quotaAwareAutoTierDistance", () => {
     ["Claude Opus 5.5", "claude-opus", "5.5"],
     ["claude-opus-5-0", "claude-opus", "5"],
     ["claude-opus-5-10", "claude-opus", "5.10"],
+    ["claude-opus-5-06", "claude-opus", "5.6"],
+    ["claude-opus-5-00", "claude-opus", "5"],
     ["openai.gpt-6.3-astra", "gpt-astra", "6.3"],
     ["gemini-4-neon", "gemini-neon", "4"],
     // How a model runs and when it was released make no other model.
     ["claude-opus-4-6-thinking", "claude-opus", "4.6"],
     ["Claude Opus 4.6 (Thinking)", "claude-opus", "4.6"],
     ["anthropic/claude-opus-5.5-fast", "claude-opus", "5.5"],
+    ["claude-opus-5-5-(fast)", "claude-opus", "5.5"],
     ["anthropic/claude-sonnet-4-5-20250929", "claude-sonnet", "4.5"],
     ["claude-opus-4-20250514", "claude-opus", "4"],
     ["claude-3-5-haiku-20241022", "claude-haiku", "3.5"],
@@ -1336,6 +1339,8 @@ describe("quotaAwareAutoTierDistance", () => {
       // A release date is no version.
       { slug: "claude-opus-2026-12-01" },
       { slug: "claude-opus-5-6-v1:0" },
+      { slug: "claude-opus-5-6-(fast" },
+      { slug: "claude-opus-5-6-thinking)" },
     ])
       expect(quotaAwareAutoModelVersion(model)).toBeNull();
   });

@@ -2453,7 +2453,11 @@ it.effect("runs an older Opus only when no account can take the newer one (AB#20
         },
       } satisfies ServerProvider;
     };
-    const choose = (accounts: ServerProvider[], routingConstraints: AutoRoutingConstraints = {}) =>
+    const choose = (
+      accounts: ServerProvider[],
+      routingConstraints: AutoRoutingConstraints = {},
+      requestId?: string,
+    ) =>
       chooseQuotaDestination(
         {
           ...context,
@@ -2468,7 +2472,7 @@ it.effect("runs an older Opus only when no account can take the newer one (AB#20
           },
         },
         "interactive",
-        { routingConstraints },
+        { routingConstraints, ...(requestId === undefined ? {} : { requestId }) },
       ).pipe(
         Effect.map((result) =>
           result.kind === "selected" ? result.decision.selection.model : result.kind,
@@ -2483,17 +2487,41 @@ it.effect("runs an older Opus only when no account can take the newer one (AB#20
     // Another family is not a newer version, so its reset still decides.
     expect(yield* choose([account("neon", "gemini-4-neon", 10, 6), newer])).toBe("gemini-4-neon");
     // One account can offer two versions for a lower tier, and list the older one as its default.
-    const sonnets = ["claude-sonnet-5-5", "claude-sonnet-5-6"].map((slug, index) => ({
-      ...newer.models[0]!,
-      slug,
-      name: slug,
-      isDefault: index === 0,
-    }));
+    const models = (...slugs: ReadonlyArray<string>) =>
+      slugs.map((slug, index) => ({
+        ...newer.models[0]!,
+        slug,
+        name: slug,
+        isDefault: index === 0,
+      }));
+    const sonnets = models("claude-sonnet-5-5", "claude-sonnet-5-6");
     expect(
       yield* choose([{ ...newer, models: [...newer.models, ...sonnets] }], {
         capabilityTier: "standard",
       }),
     ).toBe("claude-sonnet-5-6");
+    // The newer version takes the older one's place, so Luna gains nothing from standing between
+    // them. A preview has no request, and a second login can be the one that offers the newer.
+    const codex = (id: string, ...slugs: ReadonlyArray<string>) => ({
+      ...newer,
+      driver: ProviderDriverKind.make("codex"),
+      instanceId: ProviderInstanceId.make(id),
+      models: models(...slugs),
+    });
+    for (const requestId of [undefined, "request"]) {
+      const fast = (...accounts: ServerProvider[]) =>
+        choose(accounts, { capabilityTier: "fast" }, requestId);
+      expect(yield* fast(codex("one", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol"))).toBe(
+        "gpt-6.2-sol",
+      );
+      expect(
+        yield* fast(codex("one", "gpt-6.1-sol", "gpt-6-luna"), codex("two", "gpt-6.2-sol")),
+      ).toBe("gpt-6.2-sol");
+      // A newer version that stands first already moves nothing, and neither does another family.
+      expect(yield* fast(codex("one", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol"))).toBe(
+        "gpt-6-luna",
+      );
+    }
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 

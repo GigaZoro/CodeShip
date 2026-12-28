@@ -1,5 +1,5 @@
 import { compareQuotaRoom, quotaTier } from "@t3tools/shared/usageLimits";
-import { supersedes, type VersionStanding } from "./autoModelVersions.ts";
+import { newestInPlace, supersedes, type VersionStanding } from "./autoModelVersions.ts";
 
 /** Anonymous inputs shared by live selection and bounded offline replays. */
 export interface PoolBudget {
@@ -39,6 +39,7 @@ export interface QuotaRow extends VersionStanding {
   /** The newest result of Auto's jobs here in the last hour, a refused start included, is a failure. */
   readonly lastJobFailed: boolean;
   readonly last: number | null;
+  /** Settles what nothing else does, lowest first. Rows that share it go in their order. */
   readonly tie: number;
   readonly budgets: readonly PoolBudget[] | null;
 }
@@ -289,7 +290,7 @@ export function rankQuota(input: QuotaRanking) {
   const risk = (r: QuotaRow) => (r.lastJobFailed ? 2 : Number(r.draining));
   const current = routes;
   const outdated = (r: QuotaRow) => current.some((other) => supersedes(other, r, risk));
-  routes = routes.filter((r) => !outdated(r));
+  routes = newestInPlace(current, risk).filter((r) => !outdated(r));
   const eligible = routes;
   const expiry = new Map<QuotaRow, number | null>();
   const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
@@ -353,7 +354,9 @@ export function rankQuota(input: QuotaRanking) {
     if (uncertain) comparisonFailure = "accepted_workflow";
     else if (routes.every((r) => r.room === null)) comparisonFailure = "missing_budget";
     const best = comparisonFailure ? routes : balanced(routes, pools, groupOf, input);
-    const group = groupOf(leastRecent(best, pools, groupOf));
+    // A shared tie goes by order, and an allowance stands where its best route does.
+    const inOrder = eligible.filter((r) => best.includes(r));
+    const group = groupOf(leastRecent(inOrder, pools, groupOf));
     keep(
       routes.filter((r) => groupOf(r) === group),
       comparisonFailure ? "provider_rotation" : "depletion_balance",

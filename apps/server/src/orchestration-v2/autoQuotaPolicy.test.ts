@@ -343,6 +343,14 @@ describe("Auto quota routing", () => {
     expect(pick(newer, older, "astra")).toBe(older);
   });
 
+  it("without a request gives a tie to the allowance whose best route is listed first", () => {
+    const worse = candidate("a", [{ jobs: 50 }], { known: false });
+    const best = candidate("a", [{ jobs: 90 }], { known: false });
+    const other = candidate("b", [{ jobs: 90 }], { known: false });
+    expect(chooseAutoQuotaRoute([worse, other, best], time)?.winner).toBe(other);
+    expect(chooseAutoQuotaRoute([worse, best, other], time)?.winner).toBe(best);
+  });
+
   it("keeps healthy, unread and draining candidates in separate ranks even if a prospective seat is unknown", () => {
     const healthy = candidate("c", [{ jobs: 50 }]);
     const unread = candidate("b");

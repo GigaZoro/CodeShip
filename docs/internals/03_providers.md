@@ -224,11 +224,11 @@ one model. Allowance is never a reason to run the older one: compare versions ac
 the capability tier and before any reset. The older version stays in only while every newer one is
 at its limit or less reliable: ready comes before draining, and draining before just failed. Paid
 use, a sign-in, a seat promised to a workflow and an independent reviewer still come first, since a
-newer version is not worth any of those. A workspace funding proof covers every model of one
-allowance, so ask for it on the newest version first, in the place the first version of that model
-has. Compare accounts only by the version `quotaAwareAutoModelVersion` reads. Two names are versions
-of one model only when nothing but the version differs, so a name it cannot read has no version and
-competes as any other model does.
+newer version is not worth any of those. A newer version takes the place of the first older one it
+replaces, both here and when asking for a workspace funding proof, which covers every model of one
+allowance. Otherwise a model listed between the two would win. Compare accounts only by the version
+`quotaAwareAutoModelVersion` reads. Two names are versions of one model only when nothing but the
+version differs, so a name it cannot read has no version and competes as any other model does.
 
 Save the provider's original measurement in quota history. Repeated events for a different meter
 must never extend a reset or hold.

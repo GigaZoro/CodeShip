@@ -40,14 +40,18 @@ export const supersedes = <T extends VersionStanding>(
   risk(newer) <= risk(older);
 
 /**
- * `items` with the versions of a model together, newest first, where the first of them stood. An
- * item without a known version keeps its place.
+ * `rows` in their order, except that a newer version moves up to the first one it replaces, the
+ * newest in front. No other model then gains from the exchange, and none loses its place to it.
  */
-export function newestVersionFirst<T extends { readonly version: AutoModelVersion | null }>(
-  items: ReadonlyArray<T>,
-): ReadonlyArray<T> {
-  const families = Map.groupBy(items, (item) => item.version?.family ?? item);
-  return [...families.values()].flatMap((members) =>
-    members.toSorted((a, b) => compareModelVersions(b.version!.version, a.version!.version)),
-  );
+export function newestInPlace<T extends VersionStanding>(
+  rows: ReadonlyArray<T>,
+  risk: (row: T) => number = () => 0,
+): T[] {
+  return rows
+    .map((row, index) => ({
+      row,
+      place: rows.findIndex((other, i) => i === index || supersedes(row, other, risk)),
+    }))
+    .sort((a, b) => a.place - b.place || a.row.versionsBehind - b.row.versionsBehind)
+    .map(({ row }) => row);
 }

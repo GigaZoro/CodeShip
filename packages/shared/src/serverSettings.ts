@@ -341,12 +341,13 @@ export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapability
 /** What Auto needs to tell an older model from a newer one that replaces it. */
 export interface AutoModelVersion {
   readonly family: string;
+  /** Written in one way only, so equal versions are equal strings. */
   readonly version: string;
 }
 
 // Words around one version, then how it runs and its release date: neither makes another model.
 const VERSIONED_NAME =
-  /^([a-z]+(?:-[a-z]+)*)-(\d{1,3}(?:[.-]\d{1,3}){0,3})((?:-[a-z]+)*?)(?:-\(?(?:fast|thinking)\)?)?(?:-\d{8})?$/;
+  /^([a-z]+(?:-[a-z]+)*)-(\d{1,3}(?:[.-]\d{1,3}){0,3})((?:-[a-z]+)*?)(?:-(?:fast|thinking|\((?:fast|thinking)\)))?(?:-\d{8})?$/;
 
 /**
  * Two names are versions of one model only when nothing but the version differs. Null for a model
@@ -359,7 +360,11 @@ export function quotaAwareAutoModelVersion(model: AutoProfileModel): AutoModelVe
   const [, before, version, after] = match;
   return {
     family: `${before}${after}`,
-    version: version!.replaceAll("-", ".").replace(/(?:\.0)+$/, ""),
+    version: version!
+      .split(/[.-]/)
+      .map(Number)
+      .join(".")
+      .replace(/(?:\.0)+$/, ""),
   };
 }
 
