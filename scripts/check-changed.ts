@@ -1479,6 +1479,10 @@ const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: stri
 ];
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
+// SQLite can move any read of a table to a new index, and only the read's own plan test sees it.
+const MIGRATION = /^apps\/server\/src\/persistence\/(?:CodeShip)?Migrations\/[^.]+\.ts$/;
+const isPlanTest = (file: string, text: string) =>
+  file.startsWith("apps/server/") && text.includes("EXPLAIN QUERY PLAN");
 // Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
 // omits `require.resolve(` so path-reading helpers stay classified as source readers.
 const MODULE_SPECIFIER_PREFIX =
@@ -1487,7 +1491,8 @@ const RE_EXPORT =
   /export\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+["'][^"']+["'];?/g;
 const COMMENT = /\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
 /**
- * Tests reaching changed files directly, via test-support, or beside importing production files.
+ * Tests reaching changed files directly, via test-support, or beside importing production files,
+ * and the query plan tests of the server for a changed migration.
  * Barrel-only re-exports select nothing; provably erased type-only edits skip runtime fan-out
  * while retaining source-reading tests, `@test-input` guards, and type-assertion tests.
  */
@@ -1512,12 +1517,14 @@ export const testsReaching = (input: {
   const sources = [...input.files].filter((file) => CODE.test(file) && !isReferenceRepoPath(file));
   const testsIn = testsByDirectory(sources);
   const trackErased = erasedChanged.length > 0;
+  const migrates = input.changed.some((file) => MIGRATION.test(file));
   for (const file of sources) {
     const text = input.read(file);
     const targets = new Set<string>();
     const readerTargets = trackErased ? new Set<string>() : undefined;
     if (TEST.test(file)) {
       if (trackErased && (TYPE_TEST.test(file) || TYPE_ASSERTION.test(text))) typeTests.add(file);
+      if (migrates && isPlanTest(file, text)) tests.add(file);
       for (const [, pattern] of text.matchAll(TEST_INPUT)) {
         const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
         if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
