@@ -3,6 +3,7 @@ import { msg, t } from "@t3tools/shared/i18n";
 /** The manager owns the single debugger attachment; the relay shares it. */
 import {
   DESKTOP_BROWSER_ATTACH_WAIT_MS,
+  DESKTOP_VIEWER_METHOD,
   DesktopBrowserCommand,
   DesktopBrowserEvent,
   type DesktopBrowserEvent as DesktopBrowserEventType,
@@ -39,6 +40,8 @@ const lineEncoder = new TextEncoder();
 /** Relayed commands that keep the page focused while the agent's turn lasts. */
 const PAGE_USE_METHOD =
   /^(?:Input\.|Page\.navigate$|DOM\.setFileInputFiles$|Runtime\.(?:evaluate|callFunctionOn)$)/;
+/** A recording's own, which can come while an agent's step runs and is no part of it. */
+const SCREENCAST_METHOD = /^Page\.st(?:art|op)Screencast$/;
 /** The page can tell of a press this long after a relay sent it, or after it was done with it. */
 const RELAYED_INPUT_WINDOW_MS = 5_000;
 const FILE_REQUESTS_METHOD = "Page.setInterceptFileChooserDialog";
@@ -1175,11 +1178,15 @@ export const make = Effect.gen(function* () {
         if (activity.arriving.delete(arrival)) syncFileRequests(activity);
       }
     };
-    /** Viewers and recordings stream; the agent's own sessions never do. */
-    const streamingOwners = new Set<string>();
+    /** The sessions that said they are a viewer's. */
+    const viewers = new Set<string>();
     const relay: CdpRelayConnection = createCdpRelayConnection(
       {
         send: (method, params, sessionId, owner) => {
+          if (method === DESKTOP_VIEWER_METHOD && owner !== undefined) {
+            viewers.add(owner);
+            return Promise.resolve({});
+          }
           // A child session's screencast is not the page's, such as a late one on a detached session.
           const stream =
             sessionId === undefined && method === "Page.startScreencast"
@@ -1189,7 +1196,6 @@ export const make = Effect.gen(function* () {
             stream.pending += 1;
             stream.params = params;
             tab.screencasts.set(owner, stream);
-            if (owner !== undefined) streamingOwners.add(owner);
             params = mergeScreencastParams(
               [...tab.screencasts.values()].map((entry) => entry.params),
             );
@@ -1210,11 +1216,11 @@ export const make = Effect.gen(function* () {
           if (method === FILE_REQUESTS_METHOD) {
             return listenForFileRequests(tab.fileRequests, sessionId, params["enabled"] === true);
           }
-          const fromAgent = owner === undefined || !streamingOwners.has(owner);
+          const fromAgent = owner === undefined || !viewers.has(owner);
           const by = fromAgent ? "agent" : POINTER_TRAVEL.has(params["type"]) ? null : "viewer";
           if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
           // The step can end, or another take the page over, while its command waits.
-          const step = fromAgent ? tab.agentStep : null;
+          const step = fromAgent && !SCREENCAST_METHOD.test(method) ? tab.agentStep : null;
           // Taking the focus runs the page's own handlers ahead of the command it is for, which
           // counts again once the page gets it: a person can act there while it waits.
           if (step?.used === false && !tab.driven) used(activity, "agent");

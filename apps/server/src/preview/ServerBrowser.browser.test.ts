@@ -8,10 +8,11 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type {
-  DesktopBrowserCommand,
-  DesktopBrowserEvent,
-  DesktopDialogAnswer,
+import {
+  DESKTOP_VIEWER_METHOD,
+  type DesktopBrowserCommand,
+  type DesktopBrowserEvent,
+  type DesktopDialogAnswer,
 } from "@t3tools/contracts/desktopBrowser";
 import { type PreviewEvent, PreviewTabId } from "@t3tools/contracts/preview";
 import {
@@ -2929,6 +2930,59 @@ it.effect(
         yield* operator.input({ type: "releaseControl" });
       }),
     ).pipe(Effect.provide(layer)),
+);
+
+it.effect("tells the desktop of a viewer before their input, even while a snapshot runs", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { tabId, viewer, context } = yield* openDesktopViewer;
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const broker = yield* Broker.PreviewAutomationBroker;
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<string>();
+      yield* Effect.addFinalizer(() => Effect.sync(() => finish.resolve("")));
+      context.page.ariaSnapshot.mockImplementationOnce(() => {
+        started.resolve();
+        return finish.promise;
+      });
+      const snapshot = yield* broker
+        .invoke({ scope, tabId, operation: "snapshot", input: {} })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => started.promise);
+      yield* viewer.input({ type: "releaseControl" });
+
+      // The snapshot holds every picture back, so nothing but their own word tells who they are.
+      const next = yield* browser.attachViewer(viewerInput(tabId, true));
+      const session = context.sessions.at(-1)!;
+      const sent = () => session.send.mock.calls.map(([method]) => method);
+      yield* next.input({ type: "key", action: "down", key: "Enter", code: "Enter" });
+      expect(sent()[0]).toBe(DESKTOP_VIEWER_METHOD);
+      expect(sent()).toContain("Input.dispatchKeyEvent");
+      expect(sent()).not.toContain("Page.startScreencast");
+
+      finish.resolve('- button "delete" [ref=e1]');
+      yield* Fiber.join(snapshot);
+      expect(sent()).toContain("Page.startScreencast");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("lets no viewer in whom the desktop does not know", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { tabId, context } = yield* openDesktopViewer;
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const newCDPSession = context.newCDPSession;
+      context.newCDPSession = async (target) => {
+        const session = await newCDPSession(target);
+        session.send.mockRejectedValueOnce(new Error("The tab closed."));
+        return session;
+      };
+      const refused = yield* browser.attachViewer(viewerInput(tabId, true)).pipe(Effect.flip);
+      expect(refused._tag).toBe("ServerBrowserLaunchError");
+      expect(context.sessions.at(-1)!.send).toHaveBeenCalledExactlyOnceWith(DESKTOP_VIEWER_METHOD);
+    }),
+  ).pipe(Effect.provide(layer)),
 );
 
 it.effect(
