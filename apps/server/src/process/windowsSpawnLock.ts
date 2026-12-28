@@ -5,15 +5,12 @@ import * as Effect from "effect/Effect";
 
 // Windows makes a child's stdio pipes inheritable for the length of its CreateProcess, so a child
 // another thread launches meanwhile inherits them and holds the first child's output open. Every
-// thread that starts processes takes this lock around each start.
-const spawnLock = new Int32Array(new SharedArrayBuffer(8));
-/** Cell with the id of the thread that starts a process, 0 if none does. */
-const OWNER = 0;
-/** Cell that is 1 while the server's own thread waits for its turn or takes it. */
-const SERVER_NEXT = 1;
-
-// Workers own the lock by their threadId, which starts at 1.
-const SERVER_THREAD = -1;
+// thread that starts processes takes this lock around each start. Its one cell holds the threadId
+// of the worker that starts a process, or 0.
+const spawnLock = new Int32Array(new SharedArrayBuffer(4));
+// Set on top of that while the server's own thread waits for its turn or takes it. A worker takes
+// the lock by changing 0 to its id, so none can slip in before a server that waits.
+const SERVER = 1 << 30;
 
 /**
  * Defines two ways for a worker's source to start a process while no other thread starts one.
@@ -25,12 +22,10 @@ export const lockedSource = `
 const { threadId, workerData: { lock } } = require("node:worker_threads");
 const startAlone = (start, retry) => {
   while (lock !== undefined) {
-    const serverNext = Atomics.load(lock, ${SERVER_NEXT});
-    const cell = serverNext === 0 ? ${OWNER} : ${SERVER_NEXT};
-    const seen = serverNext || Atomics.compareExchange(lock, ${OWNER}, 0, threadId);
+    const seen = Atomics.compareExchange(lock, 0, 0, threadId);
     if (seen === 0) break;
     // A change since that read ends the wait at once, so no wakeup is lost.
-    const wait = Atomics.waitAsync(lock, cell, seen);
+    const wait = Atomics.waitAsync(lock, 0, seen);
     if (!wait.async) continue;
     wait.value.then(retry);
     return false;
@@ -39,8 +34,8 @@ const startAlone = (start, retry) => {
     start();
   } finally {
     if (lock !== undefined) {
-      Atomics.store(lock, ${OWNER}, 0);
-      Atomics.notify(lock, ${OWNER});
+      Atomics.and(lock, 0, ${SERVER});
+      Atomics.notify(lock, 0);
     }
   }
   return true;
@@ -49,28 +44,36 @@ const whenAlone = (start) => void startAlone(start, () => whenAlone(start));
 `;
 
 // A worker that dies inside a start leaves the lock taken until this thread handles its exit, which
-// it cannot do while it waits here. Past this limit the owner is taken for dead.
-const OWNER_LIMIT_MS = 30_000;
-let ownerLimitMs = OWNER_LIMIT_MS;
+// it cannot do while it waits here. The job host gives a start as long.
+let startLimitMs = 30_000;
 
 /**
- * Runs `start` on the server's own thread. Node's spawn returns a started child, so this has to
- * block, as the start itself does. Going before every waiting worker keeps that to the start in
- * progress.
+ * Runs `start` for a child of the server's own thread. Node's spawn returns a started child, so this
+ * has to block, as the start itself does. Going before every waiting worker keeps that to the start
+ * in progress. If that one takes too long, this one fails: it never runs beside it.
  */
-const startOnServerThread = <A>(start: () => A): A => {
-  Atomics.store(spawnLock, SERVER_NEXT, 1);
+const startOnServerThread = (child: NodeChildProcess.ChildProcess, start: () => number) => {
+  Atomics.or(spawnLock, 0, SERVER);
   try {
     for (;;) {
-      const owner = Atomics.compareExchange(spawnLock, OWNER, 0, SERVER_THREAD);
-      if (owner === 0 || Atomics.wait(spawnLock, OWNER, owner, ownerLimitMs) === "timed-out") break;
+      const seen = Atomics.load(spawnLock, 0);
+      if (seen === SERVER) return start();
+      if (Atomics.wait(spawnLock, 0, seen, startLimitMs) === "timed-out") break;
     }
-    return start();
   } finally {
-    freeWindowsSpawnLock(SERVER_THREAD);
-    Atomics.store(spawnLock, SERVER_NEXT, 0);
-    Atomics.notify(spawnLock, SERVER_NEXT);
+    Atomics.and(spawnLock, 0, ~SERVER);
+    Atomics.notify(spawnLock, 0);
   }
+  const error = new Error(
+    `Windows did not finish starting another process within ${startLimitMs / 1000} s, so this one was not started.`,
+  );
+  // What Node does at the process limit: a child without a pid or streams, then these events.
+  // Callers handle those, while a throw would be a defect in an Effect.callback.
+  process.nextTick(() => {
+    child.emit("error", error);
+    child.emit("close", -1, null);
+  });
+  return -1;
 };
 
 let serverThreadJoined = false;
@@ -84,35 +87,36 @@ export const joinWindowsSpawnLock = () => {
   if (!serverThreadJoined) {
     serverThreadJoined = true;
     const prototype = NodeChildProcess.ChildProcess.prototype as unknown as {
-      spawn: (options: object) => number;
+      spawn: (this: NodeChildProcess.ChildProcess, options: object) => number;
     };
     const { spawn } = prototype;
     prototype.spawn = function (options) {
-      return startOnServerThread(() => spawn.call(this, options));
+      return startOnServerThread(this, () => spawn.call(this, options));
     };
   }
   return spawnLock;
 };
 
-/** Frees the lock if this thread holds it. Call it once a worker has ended: it may have died inside a start. */
+/** Frees the lock if this worker holds it. Call it once the worker has ended: it may have died inside a start. */
 export const freeWindowsSpawnLock = (threadId: number) => {
-  Atomics.compareExchange(spawnLock, OWNER, threadId, 0);
-  Atomics.notify(spawnLock, OWNER);
+  Atomics.compareExchange(spawnLock, 0, threadId, 0);
+  Atomics.notify(spawnLock, 0);
 };
 
 /** @internal Exported for tests. */
 export const __testing = {
-  OWNER,
-  SERVER_NEXT,
-  /** Within the scope, the server's own thread takes an owner for dead after this long. */
-  ownerLimit: (ms: number) =>
+  SERVER,
+  /** Within the scope, the server's own thread waits this long for the start in progress. */
+  startLimit: (ms: number) =>
     Effect.acquireRelease(
       Effect.sync(() => {
-        ownerLimitMs = ms;
+        const before = startLimitMs;
+        startLimitMs = ms;
+        return before;
       }),
-      () =>
+      (before) =>
         Effect.sync(() => {
-          ownerLimitMs = OWNER_LIMIT_MS;
+          startLimitMs = before;
         }),
     ),
 };

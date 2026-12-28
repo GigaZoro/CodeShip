@@ -79,7 +79,7 @@ const startElsewhere = (options: { readonly stuck: boolean } = { stuck: false })
       `${lockedSource}
        const { parentPort, workerData: { over, stuck } } = require("node:worker_threads");
        parentPort.on("message", () => {});
-       const serverWaits = () => Atomics.load(lock, ${__testing.SERVER_NEXT}) === 1;
+       const serverWaits = () => (Atomics.load(lock, 0) & ${__testing.SERVER}) !== 0;
        whenAlone(() => {
          parentPort.postMessage("started");
          while (Atomics.load(over, 0) === 0 && (stuck || !serverWaits())) Atomics.wait(over, 0, 0, 5);
@@ -103,7 +103,7 @@ const anyStart = Effect.flatten(
   startThread(
     `const { parentPort, workerData: { lock } } = require("node:worker_threads");
      const nap = new Int32Array(new SharedArrayBuffer(4));
-     while (Atomics.load(lock, ${__testing.OWNER}) === 0) Atomics.wait(nap, 0, 0, 5);
+     while (Atomics.load(lock, 0) === 0) Atomics.wait(nap, 0, 0, 5);
      parentPort.postMessage("started");`,
   ),
 );
@@ -143,26 +143,35 @@ describe("windowsSpawnLock", () => {
 
       assert.isTrue(other.isOver());
       assert.equal(yield* other.nextStart, "after the server");
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.scoped, Effect.provide(layerLiftedProcessDeadlines)),
   );
 
-  it.live("the server's own thread goes on without a thread that died inside a start", () =>
+  it.live("the server's own thread fails its start when the one in progress takes too long", () =>
     Effect.gen(function* () {
-      yield* __testing.ownerLimit(50);
       const other = yield* startElsewhere({ stuck: true });
 
-      const child = yield* startOnServerThread("");
+      const error = yield* Effect.gen(function* () {
+        yield* __testing.startLimit(50);
+        const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+        return yield* Effect.flip(spawn(node("", quiet)));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
-      assert.isDefined(child.pid);
+      assert.include(
+        String(error.cause),
+        "Windows did not finish starting another process within 0.05 s",
+      );
       assert.isFalse(other.isOver());
-    }).pipe(Effect.scoped),
+      other.end();
+      const child = yield* startOnServerThread("");
+      assert.isDefined(child.pid);
+    }).pipe(Effect.scoped, Effect.provide(layerLiftedProcessDeadlines)),
   );
 
   it.live("a command starts after the command worker died inside a start", () =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       yield* Effect.gen(function* () {
-        yield* WorkerProcessSpawner.__testing.slowStarts(60_000);
+        yield* WorkerProcessSpawner.__testing.slowStarts(Infinity);
         yield* Effect.forkScoped(spawner.spawn(node("", quiet)), { startImmediately: true });
         yield* anyStart;
         yield* WorkerProcessSpawner.__testing.stopWorker;
