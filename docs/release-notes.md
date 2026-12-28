@@ -1,3 +1,11 @@
+## 2026-12-28 — Git trace reader test accepts Apple Git 2.50
+
+- Fixed a test failure in the Git trace reader on macOS with Apple Git 2.50, where the binary's `files-backend $GIT_COMMONDIR` description string was flagged as an unrecognized environment variable. `GIT_COMMON_DIR` remains guarded.
+
+## 2026-12-28 — Migrations run the query plan tests
+
+- Maintainers: `check:changed` now runs the server's query plan tests when a migration changes, because a new index can move an unrelated read to itself.
+
 ## 2026-12-28 — Recovery checks stay fast on large histories
 
 - The check that restarts chats after a usage limit again reads only the failures a limit caused. Since v2026.1228.8, this check and the ones for signed-out accounts, lost connections and account limits also read every failed tool call in the history.
