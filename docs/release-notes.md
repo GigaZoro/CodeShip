@@ -1,3 +1,255 @@
+## 2026-12-28 — Auto evaluations distinguish workers from reviewers
+
+- The tool-use evaluator now checks which worker and reviewer actually started. A rejected request no longer earns credit for a review, and a high-end reviewer can follow an economical worker without invalidating the worker's result.
+
+## 2026-12-28 — The browser tab's dialog test no longer fails on slow machines
+
+- The tests for questions a page asks in a streamed browser tab now use the app's real layout. Without it the question pushed the page apart, the tab reconnected, and the question was gone before a slow Windows machine could answer it. The app itself did not have this problem.
+
+## 2026-12-28 — Faster failure capture audits
+
+- `t3 report-failure --audit` now samples failures across the full seven-day window, even when thousands of large tool results arrive after a failure.
+
+## 2026-12-28 — Checks that list the repository's files run when any of them changes
+
+- One check failed in every full Windows run because a new server test was missing from a list it keeps, and nothing ran that check before the change landed. The test is on the list, and a change to any test file now runs the check first.
+- Two checks that list the repository's files are now chosen by the same rule they list by, so a new, deleted or hidden file, such as one in `.github`, no longer slips past them.
+
+## 2026-12-28 — Auto recognizes new Opus releases sooner
+
+- Auto can select a new Opus version as soon as Claude Code reports it, including on Amazon Bedrock and Google Vertex AI, even before the built-in model list updates. Explicit version choices stay pinned.
+- Choosing Default reasoning on a model that only Claude Code reports no longer stops the turn with an error.
+
+## 2026-12-28 — Telling whether recorded Git commands only read
+
+- CodeShip can now judge a record of Git commands: it says "only read" when every command did, also when a variable such as `GIT_SSH_COMMAND` or `GIT_CONFIG_GLOBAL` could have made a harmless command do more.
+- Nothing uses this yet. A later change records the Git commands of chats without a project and lets those that only read settle.
+
+## 2026-12-28 — Maintainers: replaced test caches no longer fill the disk
+
+- `check:changed` starts a new shared test cache each time the current one reaches 1 GiB, and kept every replaced one for three days. On a busy server that held about 45 GB that no new run could use. A replaced cache is now removed 13 hours after its last run started, when no run can still be using it.
+
+## 2026-12-28 — A failed upgrade test keeps its logs
+
+- Maintainers: when the upgrade test fails in CI, the job now uploads the server's logs and trace and the agents' records. The test setup used to clear the setting that names their folder, so nothing was ever uploaded.
+- The test now says why a resumed agent has no tool list, and a new check fails when the setup clears a setting a workflow gives its tests.
+
+## 2026-12-28 — Worktree cleanup tests use native macOS tools automatically
+
+- Tests that import worktree release or storage cleanup code now run outside the macOS file tracker. Contributors can add or rename these tests without updating a separate list that could break CI on every platform.
+
+## 2026-12-27 — Steadier Windows checks
+
+- A server test no longer fails when a busy Windows machine starts its SQLite worker slowly, and lint now stops new tests from waiting that way.
+
+## 2026-12-27 — Auto keeps the reset time for background work
+
+- If a verified account runs out of quota just before a scheduled task or a delegated result starts, CodeShip records the affected model or account and its known reset time. Automatic recovery can then wait for that reset or use another eligible account when switching is enabled.
+- When the provider gave no reset time, CodeShip no longer shows its own estimate as the reset, and background turns that stop on the limit no longer make it last longer.
+- An account whose sign-in could not be renewed for a moment is tried again instead of being reported as out of usage.
+
+## 2026-12-27 — Auto chats accept messages again after a silent compaction
+
+- When Auto compacted an idle chat on another account, every later message in that chat was refused with "Auto needs a verified route for this account and model". Messages and scheduled continuations now stay on the account the compaction moved to.
+- A message to an Auto chat keeps the mode its agent switched to, instead of going back to the mode the chat started in.
+- Picking Auto again in a chat that already uses it, or while editing a queued message, no longer leaves messages waiting for **Resume**.
+- An independent review now avoids the provider that did the work, even when a queued message is set for another provider.
+- After Auto continues a chat on another account by itself, a message sent from a phone no longer takes that chat off Auto.
+
+## 2026-12-27 — More accurate Claude API credit holds
+
+- CodeShip can price known Claude models before the first price download completes. It checks for new prices when a model is missing and keeps the grant blocked while any cost is unknown.
+- A damaged history record affects only grants whose history could include it. A meter error no longer shows the grant cycle end as a recovery date.
+- One-time tasks waiting for credit can resume when metering recovers or billing is confirmed, even if the balance label stays the same.
+
+## 2026-12-27 — Settle unchanged worktrees on the first turn
+
+- Agents can settle a chat on its first turn without running a check when Git confirms the worktree is clean and matches its starting snapshot.
+
+## 2026-12-27 — Check approval before publishing to main
+
+- CodeShip stops a landing if the code differs from what an independent reviewer approved. A clean rebase keeps its approval when Git proves the change is identical.
+
+## 2026-12-27 — More reliable conflict checks while waiting to land
+
+- Queued landings report when Git cannot check for conflicts and try again while waiting. Conflict and worktree overlap checks now have time limits.
+
+## 2026-12-27 — A busy machine no longer fails tests that ask the system about processes
+
+- CodeShip gives the system tools that list processes and open ports a few seconds to answer, and carries on without the answer when they take longer. Some tests ran under the same limit, so a busy Mac could fail them: one stopped a landing of five finished changes after more than three hours. Those tests now wait for the answer, and a new check refuses a test that would bring the limit back.
+
+## 2026-12-27 — Main no longer stays red when GitHub has no free Mac
+
+- The job that prepares the macOS Codex package on main is restarted by itself, for up to 24 attempts, when GitHub gives it no machine. Before, main's checks stayed red until somebody restarted it, and CodeShip refused to start new work on the repository meanwhile.
+
+## 2026-12-27 — "Message not sent" says why
+
+- The notice for a failed message now gives the reason when you had already typed a new draft or left the chat, names the chat you left, and links back to it.
+- When several messages fail in a row, each keeps its own notice and reason, also after you left the chat, so you can still copy every one. The same holds for prompts sent to several models at once: each one that fails keeps its own reason, **Restore prompt**, **Open thread** and **Allow retry**.
+
+## 2026-12-27 — Preview browser updates Chrome Headless Shell to 159.0.8154.112
+
+- Updated the downloaded Chrome Headless Shell binary and checksums from `158.0.8127.88` to `159.0.8154.112` for December security fixes (backported from upstream T3 Code `2c4daef530c`).
+
+## 2026-12-27 — Double-pressing Cmd+Q no longer bypasses Hold to Quit
+
+- Fixed the desktop quit shortcut handler to use a monotonic clock (`performance.now()`) and only trigger immediate quit on a quick second press when double-click confirmation mode is active, not in Hold to Quit mode or after a backward clock correction (backported from upstream T3 Code `d9d09384640` and `60c37975270`).
+
+## 2026-12-27 — Fresher server test timings
+
+- The server test duration table now uses current Windows and Linux measurements, so test shards are balanced on recent timings.
+
+## 2026-12-27 — T3.CodeShip says when security software stopped it
+
+- When security software on a Mac force-stops T3.CodeShip, the next start names the program and the time in a notice and under **Settings → Maintenance → Diagnostics → Why did it die?**. Before, the app just disappeared and the start was recorded as a crash.
+- Commands lost in such a stop report their result as unknown, not failed. The thread is told to check what the command did before it runs it again.
+
+## 2026-12-27 — Server tests no longer depend on the internet
+
+- A server test that tries to reach the internet now fails and names the address, instead of passing or failing by whether this machine is online. The tests for Auto account checks no longer ask the real network.
+
+## 2026-12-27 — More reliable Ubuntu builds
+
+- CI and release builds now fetch Ubuntu packages without contacting unrelated package servers that can block a build during an outage.
+
+## 2026-12-27 — Upstream sync skips package suites already covered by step 7a
+
+- The receipt of a passed `vp run check:changed` lists every test file that passed or was skipped on that machine, as the test runner itself reported them. After step 7a, `node scripts/upstream-sync.ts suites <package dir>...` reads that list and skips any package already covered at the same commit and base instead of re-running its full suite.
+- Packages with uncovered tests run through `vp run check:changed --suites` on the shared slot budget with a 120-minute default timeout for `apps/server` while renewing the sync lease.
+
+## 2026-12-27 — Worktree handoffs and status checks below Full access skip repository hooks
+
+- Threads running below Full access no longer execute Git repository hooks during worktree handoff fetch, creation, rollback, post-handoff status refresh, or worktree status checks. The thread's access is read as each Git command starts, so work still waiting when a thread leaves Full access runs no hooks either (backported and extended from upstream T3 Code `b2b382bec757`).
+
+## 2026-12-26 — Backfill stored Read-image bloat online and in `t3 doctor`
+
+- Existing CodeShip databases now strip unserved Read-image base64 bytes from `orchestration_v2_projection_turn_items` and `orchestration_events` (including active chats) during background maintenance (`compacted-at-v3`) and offline `t3 doctor --fix`, with durable resumable cursors and in-place incremental vacuum when full `VACUUM` is not required.
+- `t3 doctor` reports `unstripped tool images` bytes and recommends database space reclamation when unstripped payloads are detected.
+- Hardened cold-thread retention and image backfilling with exact payload/tombstone conflict guards, short reader-snapshot byte budgets across pauses and conflict rereads, `json_valid` protection for deeply nested (>1,000-level) JSON, and key-exact SQL candidate matching.
+
+## 2026-12-26 — Group active chats by workstream
+
+- On web and desktop, turn on **Group by workstream** in the sidebar filter to see related active chats together. Your own folders stay in place, and you can switch back at any time.
+- New chats can pass a clear Azure Boards reference on to their children. Explicit and inherited work keys keep priority. Cut-off numbers and conflicting links no longer supply a key.
+
+## 2026-12-26 — Faster failure ledger commands
+
+- `t3 failure-receipts` and `t3 report-failure` now start without loading the rest of the command line, so incident monitoring no longer times out waiting for them on a busy computer.
+- Reading the failure ledger no longer creates folders, changes permissions or removes old uploads in the T3.CodeShip home.
+
+## 2026-12-26 — Commands on a Mac no longer show an error that is not theirs
+
+- About one in two thousand commands CodeShip ran on a Mac printed a line such as `ls: child setpgid (737 to 737): Operation not permitted`, although the command had worked. The line came from the shell CodeShip starts commands through, and it no longer reaches the command's output. Git was the only command whose output had been cleaned of it.
+
+## 2026-12-26 — Claude subagents and scheduled chats start with fewer tokens
+
+- Claude chats nobody types in (subagents, delegated tasks, scheduled chats, chats an agent launched and workflow steps) now start without the Claude Code tools made for a person at the chat: artifact pages, question cards, self-paced wake-ups and Claude Code's own workflows. In a measured start the first request went from about 48,600 to 37,700 tokens, and every later request in the chat is smaller by the same amount.
+- Chats with Ultracode on keep Claude Code's workflows. Chats you start yourself and your forks keep every tool.
+
+## 2026-12-26 — Idle chats with pushed branches give back their repository slot
+
+- An idle chat that committed to or pushed more than one branch is now parked once a remote holds the latest commit of each, under any branch name. Before, a second branch that had not reached the default branch and had no pull request kept the chat active and its repository slot taken for as long as it stayed idle, although nothing could be lost.
+- A branch no remote holds, or a remote that cannot be read, still keeps the chat active, and the chat is checked again every hour. The reason names the branch, or says what could not be read.
+- Settling a chat as finished is unchanged: each branch still has to reach the default branch or be covered by a pull request.
+
+## 2026-12-26 — More accurate run history after a retry
+
+- If a provider rejects a prompt before receiving it, CodeShip keeps the start time from any earlier attempt that ran. A rejected first attempt stays unstarted.
+- After a server restart, CodeShip can still report interrupted background work when it cannot confirm that the provider received the message.
+
+## 2026-12-26 — New messages take priority over a held resume
+
+- When you continue a chat while an earlier resume is waiting for a repository slot, CodeShip cancels that resume so it cannot interrupt your new message or leave the chat showing an error.
+
+## 2026-12-26 — Agent browser tabs stay quiet on your desktop
+
+- Files an agent's browser tab downloads no longer open Finder or File Explorer or land in your Downloads folder. A download you start yourself in that tab still does.
+- An agent's browser tab no longer asks you where to save a file, and a window its page opens waits until T3.CodeShip is in front and never takes the focus.
+- An upload button the agent clicks no longer opens a file picker on your screen, however late the page asks for the file. One you click yourself still does; click it again if the page was still busy with the agent's input.
+- Tabs an agent opens start muted. Unmute one from its tab menu when you want to hear it.
+- What an agent plays in a tab of yours stays silent until you click or type in the page. Sound that was already playing goes on until the agent opens another page there.
+- Keys an agent presses in a page no longer trigger T3.CodeShip's own shortcuts or move your focus, and its right-clicks no longer open a menu on your screen.
+- An agent's page no longer puts message boxes, permission questions, certificate warnings or passkey prompts over your work. Use the tab yourself, or press Reload in it, to be asked.
+
+## 2026-12-26 — Agent tasks wait for a free repository slot
+
+- When a repository is full, ordinary local agent requests through `delegate_task`, `t3_thread_launch` with a message and `create_threads` with prompts return `queued` and explain why. Work starts automatically as slots open. You can check a delegation with `task_status` without submitting it again.
+- If a restart or network failure interrupts a launch before its provider accepts the prompt, automatic recovery gives the slot back, waits in line again and checks memory before starting. It reuses any worktree already prepared. Once the provider accepts a prompt, a later failed attempt keeps that slot.
+- Your own message, **Send now** or **Resume** skips the slot and memory waits. If an update delays your choice, only your latest selection goes ahead when the pause ends. Stopping, cancelling or letting an agent edit that message clears the choice. If you interrupt worktree setup, retry setup or choose a workspace before resuming.
+- Priority blockers still reserve a place and wake the caller to retry. Launches without a message still need a free slot. Failed checks on main can still block new work, and a linked machine can decline a request so the sender can place it elsewhere.
+
+## 2026-12-26 — Worktree reviews wait for setup
+
+- Reviewers on this machine or a linked machine wait for setup to succeed at the requested commit. If setup fails or its result is unknown, the parent gets a failure before the reviewer starts.
+- Restoring a missing review checkout uses the original commit and checks permission before running setup again.
+
+## 2026-12-26 — Schedule research without waiting for a coding slot
+
+- Agents can set a passive intent on scheduled tasks, including shared tasks. Their chats can start when the repository is at capacity and settle without a test receipt when the worktree is clean. Disk, memory, usage and live-run limits still apply.
+
+## 2026-12-26 — Shared reviews explain missing verdicts
+
+- When a shared checkout changes during review, the reviewer gets instructions to report the problem and the coordinator sees why the verdict could not be recorded.
+
+## 2026-12-26 — Stop storing duplicate Read-image base64 bytes in SQLite
+
+- File-read tool outputs that already preview from disk via `viewedImagePath` no longer store unserved base64 image payloads in `statev2.sqlite`, MCP App image outputs use one canonical idempotent bounding rule across storage and detail delivery, and work-log inspectors skip redundant `tool-output-image` asset requests for disk-backed items.
+- Online incremental vacuum now reclaims up to 4,096 pages per minute (~22.5 GiB/day) in small batches without starving writers, and the server logs monotonic-clock-deduplicated warnings when 7 days of projected database growth would exhaust free volume space or when the free-space check fails.
+
+## 2026-12-26 — Threads report setup failures after storage recovers
+
+- If setup fails while the server cannot read the thread, the failure now appears when access returns. The thread no longer gets stuck preparing the workspace.
+
+## 2026-12-26 — The Node version check says how to fix a wrong Node
+
+- When `vp run check:changed` finds another Node first on PATH, its error now names the PATH fix and the documentation section with the exact command.
+
+## 2026-12-25 — Old Antigravity chats take far less disk space
+
+- CodeShip now tidies the conversation databases that Antigravity leaves behind when a chat ends. Each one could keep up to 32 MB of leftovers for good, and two computers had collected 9 and 12 GB. The conversations themselves stay as they were.
+- The first tidy-up starts ten minutes after CodeShip does, and it repeats every hour.
+
+## 2026-12-25 — Browser steps say why they stopped
+
+- When a chat's click, typing, hover, choice or upload in a page runs out of time, its answer now says whether the element was ever found, and that nothing was done if it was not. Before, most of these answers said only "timed out", and a click on a missing element was told it "may have happened".
+- An upload that finds no file field tells the chat to click the page's upload button first.
+- Waiting for a page names the conditions that were still not true.
+- A chat can give a page script up to 60 seconds. Before, every script stopped after 15 seconds.
+
+## 2026-12-25 — A retry says when Claude did not answer
+
+- When Claude gives no answer and CodeShip shows that it is trying again, the message now reads "Claude did not answer." or names the error number. Before, it read "Claude API unknown."
+
+## 2026-12-25 — Tools keep working in chats older than an update
+
+- In a chat started before an update, a tool whose answer changed with that update could be reported as failed although it had done its work. Starting a long command was one of them: the agent saw an error while the command was running. Agents now always get the answer.
+
+## 2026-12-25 — Linked computers' answers are read in full
+
+- Asking a linked computer for its models, seats or tasks no longer fails when that computer leaves out a value it does not know. Before, CodeShip refused the whole answer and told you to update one of the two computers, although both were up to date.
+- A linked computer's refusal keeps its details in the same case, such as whether the request had already run.
+
+## 2026-12-25 — Linked issues no longer keep Azure DevOps busy
+
+- The state shown for issues linked to your chats is now read for many issues at once. Before, CodeShip read every linked issue in full, one by one, and those reads could keep everything else waiting.
+- Linking an issue, opening a pull request or opening a work item in an Azure DevOps project should now fail far less often with "Azure DevOps did not answer in time".
+- When you open or change an issue, its row in the sidebar and in the thread details changes with it.
+- An older server still shows the title of a linked issue, but its state appears only after that server is updated.
+
+## 2026-12-25 — A missing issue says where it was looked for
+
+- When an agent asks for an issue number that the project's GitHub repository does not have, it now gets "GitHub could not find the requested issue" with the repository that was asked, and the advice to pass the full link for an issue kept elsewhere. Before, it got "The GitHub issue request failed" and tried again.
+- A link that names the wrong Azure DevOps project now answers with the project that holds the work item and its correct link.
+
+## 2026-12-25 — An automatic update holds scheduled chats for 75 minutes at most
+
+- Fixed scheduled chats and agents' results that waited half the night. An automatic update that found the machine busy held every start that no person made for up to four hours, until the last chat finished. It now waits up to one hour, plus 15 minutes for background work, and then installs. A chat it interrupts resumes after the restart, as before, and messages you send still start at once.
+
+## 2026-12-25 — A delegated Claude chat can wait for a workflow it started
+
+- When a delegated Claude chat starts a workflow and needs its result, it can now keep its run open until the workflow ends. The chat that delegated the work gets one final answer instead of an unfinished one first and the real one later.
+- When Claude asks to wait for work it did not start in that turn, the refusal now says why and what to do instead.
+
 ## 2026-12-25 — Antigravity chats that start together on one account both open
 
 - When two Antigravity chats on the same account started within a few seconds of each other, one of them could fail before it did any work, with "Antigravity could not read its MCP tool files. Check the Antigravity profile folder permissions and sign in again." Nothing was wrong with the permissions or the sign-in: the other chat had just removed a tool file that it does not use from the folder the two share. CodeShip now goes on to the next tool file. If the tool file it checks is there but cannot be read, the chat still stops with that message.
@@ -70,6 +322,17 @@
 ## 2026-12-25 — A chat that starts while the server is stopping runs after the restart
 
 - A chat that started while the server was already stopping, for example for an automatic update, was lost: it failed with "Worktree setup cancelled." although nobody cancelled it, or ended as "Server shut down", and the restarted server did not pick it up. A scheduled task that came due during an update could lose its run that way. When chats continue after an update, which is the default, the restarted server now sets such a chat up again and sends its message. A setup that you cancel yourself still ends as cancelled.
+
+## 2026-12-24 — Checks before a review finish sooner and are no longer cut off
+
+- Maintainers: `vp run check:changed` ran its tests one file at a time on a computer without a machine check policy, even when nothing else was running, because its own quick checks still held the other places when the tests started. The tests now wait for those quick checks and then use every free place. Replaying the times of earlier runs, two places take about half the time and four about a quarter (AB#18946).
+- Maintainers: a check before a review stopped its tests after at most one hour, so a long but healthy run failed without a failing test. It now has the same three hours as a check during a landing (AB#18944).
+
+## 2026-12-24 — A test no longer hangs when its temporary folder is briefly in use
+
+- When a test's temporary folder could not be removed at once, because a process was still writing into it or Windows still held a file, the next try waited on the test's own clock, which stands still while a test finishes. The test then hung until its time limit and could fail a landing hours in. The next try now waits in real time.
+- Two tests of the Claude CLI's leftover jobs could hang until their time limit on a busy machine: a job that was stopped before it had opened its signal pipe left the test waiting for ever. They now let the CLI go only once the job is known to run and has been seen.
+- Two tests of replaced theme folders could wait on themselves for ever on a busy machine, and three more waited for the system to report a saved file. All five now report their own saves, so a slow machine cannot fail them.
 
 ## 2026-12-24 — A composer test no longer fails at random on a slow Windows runner
 
@@ -186,6 +449,16 @@
 ## 2026-12-24 — Checks before landing reuse most web test results
 
 - Every group of web tests compiled the whole app before it ran, which also made each release note count as something the tests had read. So every web test ran again after each landing, and a full check could run out of time without a single failure. Test runs no longer compile the app first, so most web test results are reused after a landing that only adds a release note. In two test files we measured, processor time fell by about a third.
+
+## 2026-12-23 — Auto no longer mistakes a slow sign-in check for another login
+
+- Before a chat on Auto sends its first message, CodeShip also checks that the login it chose is still the one signed in. On a busy computer that check could take longer than eight seconds, and the chat then stopped with "The provider could not start this turn", even though nothing was wrong with the account. It now gets a minute too. A check that still does not finish, or that cannot read the saved login or its plan limits, is retried a few times without sending anything.
+- An account that turns out to belong to another login, or that would be paid for differently, is still refused at once.
+
+## 2026-12-23 — Edited tests run on Windows before a review
+
+- Maintainers: `node .github/scripts/windows-tests.cjs <commit>` runs the test files a commit edits on Windows, in one GitHub job. Run it from macOS or Linux before asking for a review. A test that fails only on Windows used to show up when the change landed, after its review was over.
+- Maintainers: a landing or an upstream sync started from a shell that sets `T3_WINDOWS_CHECK_PART` still checks the whole change. Before, its check could run one Windows part, and that pass counted for everything.
 
 ## 2026-12-23 — A message can no longer void a review that is still running
 
@@ -439,6 +712,10 @@
 ## 2026-12-23 — A slow Windows runner no longer times out the worktree release tests
 
 - Three tests of releasing a finished checkout each ran up to 460 Git commands in a row. On a test machine that was busy with its own updates, one of them passed the two-minute limit and held up an unrelated change. They are now smaller tests that check the same things, so one slow stretch no longer fails them.
+
+## 2026-12-22 — Finished delegated tasks no longer hold worktrees forever
+
+- Results that a waiting `delegate_task` returned before the parent chat recorded them, and that were never marked as received, are now settled at startup. A result the parent's own reply already showed is marked as received; any other result is delivered to the parent chat, a few chats per restart. The finished chats' worktrees can then be released.
 
 ## 2026-12-22 — Chats move to another provider by themselves when yours is out of usage
 
@@ -916,6 +1193,12 @@
 - When CodeShip stops waiting for a delegate's worktree setup, it now stops that setup too, instead of leaving it installing dependencies in the background.
 - When checking a worktree's installed dependencies runs out of time, setup now says so and leaves them in place, instead of reporting that the installed files changed.
 
+## 2026-12-19 — Commits in two worktrees at once no longer fail on the shared stash
+
+- Contributors can commit in two worktrees at once without the pre-commit hook locking the shared stash or dropping another worktree's backup. The warning about skipping the backup is expected. If a formatter or lint task fails, its edits stay in place for inspection.
+- Unstaged edits stay out of the commit when a formatter triggers a three-way restore or another process edits an unrelated file. The hook handles filenames such as `file[1].txt` literally and explains when a filename cannot be read as UTF-8.
+- The hook stops if a Git step fails, a task is interrupted, or restoring a tracked file would delete a folder in its way. If the hook cannot put unstaged edits back, it prints the recovery patch path and command. Check which edits are missing before applying the patch.
+
 ## 2026-12-19 — ACP wakes count as started only when the agent starts a turn
 
 - On Grok and on ACP agents that report their own work state, a wake now counts as started when the agent itself opens a turn for it, even if the turn fails before its first word. On other ACP agents a wake counts as started once the model writes text or calls a tool. A late tool update that arrives after the agent went idle no longer counts as a started wake. Auto's quota history reads this record.
@@ -1013,6 +1296,11 @@
 ## 2026-12-19 — Windows: a command host that starts late after a restart is stopped
 
 - On Windows, if CodeShip restarted while a `t3_command_run` command was still launching, and the command's host process started after CodeShip had already reported the command as never started, that host could keep running. CodeShip now keeps watching such a launch and stops its job. It stops the job only when the job's member is the host started for that command.
+
+## 2026-12-18 — Background pull request checks no longer make your Azure DevOps actions wait
+
+- CodeShip runs at most two Azure command-line (`az`) processes at once. Its background pull request checks could fill both and queue many more, so creating a pull request, opening an Azure pull request, or refreshing source control discovery in Settings could wait tens of seconds before its own `az` run started. Background checks now use one of the two, and the other stays free for everything else.
+- Pull request discovery and the automatic settle sweep now count as background work for every command-line tool they run, as the pull request status sweep already did, so they also leave a forge CLI slot free for what you open.
 
 ## 2026-12-18 — Windows tests no longer race the 30-second limit for starting a command
 

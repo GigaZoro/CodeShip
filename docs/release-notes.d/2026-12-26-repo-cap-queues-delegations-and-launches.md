@@ -1,6 +1,0 @@
-## 2026-12-26 — Agent tasks wait for a free repository slot
-
-- When a repository is full, ordinary local agent requests through `delegate_task`, `t3_thread_launch` with a message and `create_threads` with prompts return `queued` and explain why. Work starts automatically as slots open. You can check a delegation with `task_status` without submitting it again.
-- If a restart or network failure interrupts a launch before its provider accepts the prompt, automatic recovery gives the slot back, waits in line again and checks memory before starting. It reuses any worktree already prepared. Once the provider accepts a prompt, a later failed attempt keeps that slot.
-- Your own message, **Send now** or **Resume** skips the slot and memory waits. If an update delays your choice, only your latest selection goes ahead when the pause ends. Stopping, cancelling or letting an agent edit that message clears the choice. If you interrupt worktree setup, retry setup or choose a workspace before resuming.
-- Priority blockers still reserve a place and wake the caller to retry. Launches without a message still need a free slot. Failed checks on main can still block new work, and a linked machine can decline a request so the sender can place it elsewhere.
