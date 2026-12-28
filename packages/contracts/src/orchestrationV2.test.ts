@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, expectTypeOf, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -204,6 +204,14 @@ describe("Auto receipts on mixed-version connections", () => {
     const refused = appendAutoRouteRefusal({}, readStored(run).autoRoute!, now);
     const encoded = Schema.encodeSync(wire)(readStored({ ...run, autoRouteRefusals: refused }));
     expect(legacy(encoded).autoRouteRefusals).toEqual([receipt]);
+  });
+
+  // regression: AB#14894 one date with no stored form made every read of the waiting runs fail
+  it("stores every date of a run as text", () => {
+    type Stored = typeof OrchestrationV2RunJson.Encoded;
+    expectTypeOf<Extract<Stored[keyof Stored], DateTime.DateTime>>().toBeNever();
+    const stored = readStored({ ...run, queueAutoBlockedAt: DateTime.formatIso(now) });
+    expect(stored.queueAutoBlockedAt).toEqual(now);
   });
 
   it("keeps when an account refused, and reads refusals from before that was recorded", () => {

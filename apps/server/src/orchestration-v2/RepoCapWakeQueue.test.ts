@@ -31,6 +31,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -69,6 +70,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as QueuedAutoRouteWorker from "./QueuedAutoRouteWorker.ts";
 import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import { restartRetryNoticeId, restartRetryNotices } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -92,11 +94,13 @@ const layerReplay = ProviderReplayHarness.layerWithRegistry(
   ProviderAdapterRegistry.layerFromAdapters([adapter]),
   { databaseLayer: layerDatabase, runEffectWorker: false },
 );
-const layerTest = Layer.mergeAll(
-  layerDatabase,
-  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
-  layerReplay,
-).pipe(Layer.provideMerge(UpdateDrain.layer));
+const layerTestOn = (replay: typeof layerReplay) =>
+  Layer.mergeAll(
+    layerDatabase,
+    ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+    replay,
+  ).pipe(Layer.provideMerge(UpdateDrain.layer));
+const layerTest = layerTestOn(layerReplay);
 
 const createIdleThread = Effect.fn("test.repoCapWakeQueue.createIdleThread")(function* (
   name: string,
@@ -2893,6 +2897,247 @@ it.effect.each([
       assert.equal(thread.autoRouteOwnerRunId, autoRoute === undefined ? undefined : held.id);
       assert.equal(slots.free, 0);
     }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+const reroutedSelection = { ...modelSelection, model: "gpt-5.5" };
+
+/**
+ * `layerTest` where the first account ran out after the task was queued, so its start moves it, and
+ * with Auto's account check, which finds room while `accounts.haveRoom`.
+ */
+const layerAutoRoutes = (
+  accounts: { haveRoom: boolean; checks: number },
+  slots: { free: number },
+  whileChecking: Effect.Effect<void> = Effect.void,
+) =>
+  Layer.merge(
+    ThreadManagementService.layer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          layerTestOn(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "repo-cap-auto-route" },
+              ProviderAdapterRegistry.layerFromAdapters([adapter]),
+              {
+                databaseLayer: layerDatabase,
+                runEffectWorker: false,
+                queueAccounts: Layer.mock(AccountRouting.AccountRouting)({
+                  proveQueuedFunding: () => Effect.succeed(false),
+                  failoverLaunch: ({ selection }) =>
+                    Effect.succeed(
+                      modelSelectionsEqual(selection, modelSelection)
+                        ? { selection: reroutedSelection, failover: { reason: "usageLimit" } }
+                        : { selection, failover: null },
+                    ),
+                }),
+              },
+            ),
+          ),
+          CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase)),
+          ServerSettings.layerTest({
+            providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            route: (input) => Effect.succeed(input.selection),
+            getAutoRoutingConstraints: () => Effect.undefined,
+          }),
+          Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+            withAdmission: (effect) => effect,
+            select: () =>
+              Effect.gen(function* () {
+                accounts.checks++;
+                yield* whileChecking;
+                if (accounts.haveRoom) return autoDecisionFor(reroutedSelection);
+                return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
+                  message: "No account has verified room.",
+                });
+              }),
+          }),
+        ),
+      ),
+    ),
+    layerAdmission(slots, []),
+  );
+
+/** A delegated Auto task in line for a slot, whose decision lapses when its account runs out. */
+const delegateWithLapsedRoute = (name: string) =>
+  delegateHeld(name, { memory: false, childAutoRoute: autoDecisionFor(modelSelection) });
+
+const blockedNoticesIn = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { messages, runs } = yield* orchestrator.getThreadProjection(threadId);
+    return messages
+      .filter((message) => message.id.startsWith("message:queued-auto-blocked:"))
+      .map((message) => ({
+        text: message.text,
+        status: runs.find((run) => run.userMessageId === message.id)?.status,
+      }));
+  });
+
+// regression: AB#14894 a delegated Auto task was paused when its slot came, and nobody was told
+it.effect(
+  "a delegated Auto task whose route lapsed gets a verified one by itself, and its parent is told once while no account has room",
+  () => {
+    const accounts = { haveRoom: false, checks: 0 };
+    const slots = { free: 5 };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = "lapsed-route";
+      const parentThreadId = ThreadId.make(`thread:${name}`);
+      const { childThreadId, held } = yield* delegateWithLapsedRoute(name);
+      const { childThreadId: otherThreadId } = yield* delegateHeld("other-task", { memory: false });
+      const queue = yield* RepoCapWakeQueue.make;
+      const routes = yield* QueuedAutoRouteWorker.make;
+
+      yield* queue.queueChanged;
+      const [parked] = yield* runsOf(childThreadId);
+      assert.deepEqual(
+        [parked?.status, parked?.queueHeldByRepoCap, parked?.queueNeedsAutoRoute],
+        ["queued", true, true],
+      );
+      assert.equal((yield* startedRuns(otherThreadId)).length, 1);
+
+      // The wait takes no slot, starts nothing unfunded, and is told once.
+      yield* routes.queueChanged;
+      const freeSlots = slots.free;
+      yield* Effect.repeat(
+        Effect.gen(function* () {
+          yield* TestClock.adjust("5 minutes");
+          yield* routes.queueChanged;
+          yield* queue.queueChanged;
+        }),
+        { times: 2 },
+      );
+      // A restarted server repeats no notice.
+      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      assert.equal(slots.free, freeSlots);
+      assert.deepEqual(yield* startedRuns(childThreadId), []);
+      const blockedAt = (yield* runsOf(childThreadId))[0]?.queueAutoBlockedAt;
+      assert.isDefined(blockedAt);
+      const told = yield* blockedNoticesIn(parentThreadId);
+      assert.equal(told.length, 1);
+      assert.include(told[0]!.text, "is still waiting to start");
+      assert.equal(told[0]!.status, "queued");
+
+      accounts.haveRoom = true;
+      yield* TestClock.adjust("5 minutes");
+      yield* routes.sweep;
+      yield* queue.queueChanged;
+      yield* routes.queueChanged;
+      yield* queue.queueChanged;
+
+      const { thread, runs } = yield* orchestrator.getThreadProjection(childThreadId);
+      assert.deepEqual(
+        runs.map((run) => [run.id, run.status, run.autoRoute]),
+        [[held.id, "starting", autoDecisionFor(reroutedSelection)]],
+      );
+      assert.equal(thread.autoRouteOwnerRunId, held.id);
+      assert.isUndefined(runs[0]?.queueAutoBlockedAt);
+      assert.equal(slots.free, freeSlots - 1);
+      assert.deepEqual(
+        (yield* blockedNoticesIn(parentThreadId)).map(({ status }) => status),
+        ["cancelled"],
+      );
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, slots)));
+  },
+);
+
+it.effect("a run without a route is checked again no sooner than its delay", () => {
+  const accounts = { haveRoom: false, checks: 0 };
+  return Effect.gen(function* () {
+    yield* delegateWithLapsedRoute("route-delay");
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const routes = yield* QueuedAutoRouteWorker.make;
+    const checksAfter = (seconds: number) =>
+      TestClock.adjust(`${seconds} seconds`).pipe(
+        Effect.andThen(routes.queueChanged),
+        Effect.andThen(Effect.sync(() => accounts.checks)),
+      );
+    assert.deepEqual(yield* Effect.forEach([0, 29, 1, 59, 1], checksAfter), [1, 1, 2, 2, 3]);
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+it.effect("a draining server checks no account, and routes and starts the task after it", () => {
+  const accounts = { haveRoom: true, checks: 0 };
+  const slots = { free: 5 };
+  return Effect.gen(function* () {
+    const { childThreadId, held } = yield* delegateWithLapsedRoute("route-after-drain");
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const drains = yield* takeDrains(["everything"]);
+    yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+    assert.equal(accounts.checks, 0);
+
+    yield* endInnermostDrain(drains);
+    // The restarted server builds both workers again.
+    yield* TestClock.adjust("1 second");
+    const queue = yield* RepoCapWakeQueue.make;
+    const routes = yield* QueuedAutoRouteWorker.make;
+    yield* queue.queueChanged;
+    yield* routes.queueChanged;
+    yield* queue.queueChanged;
+    assert.deepEqual(
+      (yield* startedRuns(childThreadId)).map((run) => [run.id, run.autoRoute]),
+      [[held.id, autoDecisionFor(reroutedSelection)]],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, slots)));
+});
+
+it.effect.each(["cancelled", "edited", "stopped"] as const)(
+  "a route found for a task that was %s meanwhile is dropped",
+  (change) => {
+    const accounts = { haveRoom: true, checks: 0 };
+    let whileChecking: Effect.Effect<void> = Effect.void;
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = `route-${change}`;
+      const { childThreadId, held } = yield* delegateWithLapsedRoute(name);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const target = {
+        commandId: CommandId.make(`command:${change}:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      };
+      const pinned = { ...modelSelection, model: "gpt-5.6" };
+      whileChecking = (
+        change === "stopped"
+          ? stopThread(childThreadId, name)
+          : orchestrator.dispatch(
+              change === "cancelled"
+                ? { type: "queued-run.cancel", ...target }
+                : {
+                    type: "queued-run.edit",
+                    ...target,
+                    text: "On this model",
+                    modelSelection: pinned,
+                  },
+            )
+      ).pipe(Effect.provideService(Orchestrator.OrchestratorV2, orchestrator), Effect.orDie);
+
+      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      yield* queue.queueChanged;
+
+      assert.equal(accounts.checks, 1);
+      const [run] = yield* runsOf(childThreadId);
+      assert.isUndefined(run?.autoRoute);
+      assert.deepEqual(
+        [run?.status, run?.modelSelection.model],
+        change === "edited"
+          ? ["starting", pinned.model]
+          : [change === "cancelled" ? "cancelled" : "queued", reroutedSelection.model],
+      );
+      if (change === "stopped") assert.equal(run?.queueHeld, true);
+    }).pipe(
+      Effect.provide(
+        layerAutoRoutes(
+          accounts,
+          { free: 5 },
+          Effect.suspend(() => whileChecking),
+        ),
+      ),
+    );
   },
 );
 

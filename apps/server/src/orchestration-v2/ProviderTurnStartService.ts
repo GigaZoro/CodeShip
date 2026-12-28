@@ -2905,6 +2905,12 @@ export const layer: Layer.Layer<
                 catchNonInterrupt(() => Effect.succeedNone),
               );
 
+      const startsOnAutoRoute = () =>
+        activeRun.autoRoute !== undefined ||
+        run.autoRoute !== undefined ||
+        projection.thread.autoRouteOwnerRunId !== undefined ||
+        projection.thread.modelSelection.quotaAwareAuto === true;
+
       const selectNextFailoverCandidate = Effect.fn(
         "ProviderTurnStartService.selectNextFailoverCandidate",
       )(function* (selectInput: {
@@ -2914,6 +2920,9 @@ export const layer: Layer.Layer<
         readonly reasonCode: string | null | undefined;
       }) {
         if (Option.isNone(accountRouting)) return false;
+        // This switch proves no funding, so the start check would refuse it and replace the usage
+        // limit that recovery needs. Auto gets another account only with a new route.
+        if (startsOnAutoRoute()) return false;
         if (failoverState.failoverRetries >= MAX_IN_RUN_USAGE_LIMIT_FAILOVERS) return false;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return false;
 
@@ -2923,6 +2932,7 @@ export const layer: Layer.Layer<
             projectId: projection.thread.projectId,
             model: run.modelSelection.model,
             background: true,
+            funding: "recovery",
             requesterThreadId: projection.thread.id,
             ...(resolvedRuntimePolicy.cwd === null ? {} : { cwd: resolvedRuntimePolicy.cwd }),
           }),
@@ -3268,13 +3278,8 @@ export const layer: Layer.Layer<
           activeRun,
           projection.runs,
         );
-        const automatic =
-          activeRun.autoRoute !== undefined ||
-          run.autoRoute !== undefined ||
-          projection.thread.autoRouteOwnerRunId !== undefined ||
-          projection.thread.modelSelection.quotaAwareAuto === true;
         if (
-          automatic &&
+          startsOnAutoRoute() &&
           (expectedRoute === null ||
             expectedRoute.selection.instanceId !== activeRun.providerInstanceId)
         ) {

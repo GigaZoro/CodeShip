@@ -256,6 +256,7 @@ import CodeShipMigration0115 from "./CodeShipMigrations/115_FailedTurnAuditIndex
 import CodeShipMigration0116 from "./CodeShipMigrations/116_UsageStopLineage.ts";
 import CodeShipMigration0117 from "./CodeShipMigrations/117_UsageStopJsonValid.ts";
 import CodeShipMigration0118 from "./CodeShipMigrations/118_ChildrenDropInheritedAutoRoute.ts";
+import CodeShipMigration0119 from "./CodeShipMigrations/119_RouteParkedAutoRuns.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -499,6 +500,7 @@ const codeShipMigrationEntries = [
   [116, "UsageStopLineage", CodeShipMigration0116],
   [117, "UsageStopJsonValid", CodeShipMigration0117],
   [118, "ChildrenDropInheritedAutoRoute", CodeShipMigration0118],
+  [119, "RouteParkedAutoRuns", CodeShipMigration0119],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

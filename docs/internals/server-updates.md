@@ -317,6 +317,10 @@ its workspace queues a `workspace.prepare` effect, which runs the original prepa
 An idle queue waiting for account capacity carries `queueWaitingForQuota` on the
 waiting prompt. When no turn was cut and no continuation takes priority, startup
 checks the current queue head again. Existing manual holds stay in place.
+A queued Auto prompt whose route no longer holds carries `queueNeedsAutoRoute` instead of a
+hold. `QueuedAutoRouteWorker` verifies a new route outside the thread lock and records it with
+`run.auto-route`; `queueAutoBlockedAt` marks since when no account has room, for one notice to
+the parent chat.
 
 For queued messages behind interrupted work, recovery holds them and continues the run they wait
 behind. With the preference on, the hold is marked `queueHeldByRestart`: nobody chose it,

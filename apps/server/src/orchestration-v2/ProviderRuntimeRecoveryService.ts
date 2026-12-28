@@ -1078,13 +1078,15 @@ export const make = Effect.gen(function* () {
       // A message put back at the front of the queue waits for the person to send it again, and
       // everything queued behind it waits with it as their own hold.
       const requeued = retryableRuns.length > 0;
-      // An idle quota timer is lost at shutdown. Leave its queue eligible so
-      // startup admission rechecks the current head, including after a reorder.
+      // An idle quota timer is lost at shutdown, and an Auto route is looked for again at startup.
+      // Leave the queue eligible so admission rechecks the current head, including after a reorder.
       const idleQuotaWait =
         !requeued &&
         continuationRun === undefined &&
         runs.every((run) => run.status === "queued") &&
-        heldRuns.some((run) => run.queueWaitingForQuota && !run.queueHeld);
+        heldRuns.some(
+          (run) => (run.queueWaitingForQuota || run.queueNeedsAutoRoute) && !run.queueHeld,
+        );
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);

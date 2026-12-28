@@ -2813,7 +2813,7 @@ export class AccountRouting extends Context.Service<
         readonly projectId: ProjectId;
         readonly model: string;
         readonly background?: boolean | undefined;
-        readonly funding?: "verified";
+        readonly funding?: "verified" | "recovery";
         /** The destination directory of the actual launch, including a worktree. */
         readonly cwd?: string;
       } & CreditRequest,

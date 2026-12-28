@@ -31,6 +31,7 @@ import {
   type OrchestrationV2SearchThreadInput,
   type OrchestrationV2SearchThreadResult,
   type OrchestrationV2ServerCommand,
+  type QueuedAutoRoute,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
   type OrchestrationV2TerminalRunStatus,
@@ -105,6 +106,7 @@ import {
 import {
   intendedQueuedRun,
   isSupersededResume,
+  queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
@@ -628,6 +630,14 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2DispatchResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  /**
+   * Gives the queued Auto run that would start next a verified route, or records that no account
+   * has room. Answers the run it checked: null when none needs a route now or it is not due.
+   */
+  readonly routeQueuedRun: (
+    threadId: ThreadId,
+    isDue: (runId: RunId) => boolean,
+  ) => Effect.Effect<RunId | null, Orchestrator.OrchestratorV2Error>;
   readonly getThreadHistoryPage: Orchestrator.OrchestratorV2["Service"]["getThreadHistoryPage"];
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
@@ -924,6 +934,7 @@ export const waitsForMachine = Effect.fnUntraced(function* (
       ? run.queueHeldByRepoCap === true ||
         (run.queueHeld !== true &&
           (run.queueWaitingForQuota === true ||
+            run.queueNeedsAutoRoute === true ||
             (holds.update && run.queueHeldByUpdateDrain === true)))
       : holds.memory && orchestrationV2RunAwaitsMemory(run);
   let held = false;
@@ -1997,6 +2008,148 @@ const make = Effect.gen(function* () {
           ),
         );
 
+  /** The verified route a queued Auto message can start on, chosen outside its thread's lock. */
+  const selectQueuedRoute = Effect.fn("ThreadManagementService.selectQueuedRoute")(function* (
+    request: { readonly commandId: CommandId; readonly requestedAtMs: number },
+    target: {
+      readonly thread: OrchestrationV2AppThread;
+      readonly queued: OrchestrationV2Run;
+      readonly message: OrchestrationV2ConversationMessage | undefined;
+    },
+  ) {
+    const { thread, queued, message } = target;
+    const background = isBackgroundRun(thread, queued, message);
+    const requested = queued.modelSelection;
+    const binding = requested.quotaBinding;
+    const routingConstraints = yield* readRoutingConstraints(
+      request.commandId,
+      thread.id,
+      queued.id,
+    );
+    const scheduled = message?.scheduledTaskId !== undefined;
+    const cwd = thread.worktreePath ? { cwd: thread.worktreePath } : {};
+    const destination: AutoQuotaRouting.QuotaDestinationRequest = {
+      requestId: request.commandId,
+      requestedAtMs: request.requestedAtMs,
+      projectId: thread.projectId,
+      requesterThreadId: thread.id,
+      runtimeMode: thread.runtimeMode,
+      background,
+      routingConstraints,
+      ...cwd,
+      // Only a bound seat requires the old provider's concrete profile on retry.
+      ...(binding && requested.options ? { requiredOptions: requested.options } : {}),
+      workClass:
+        binding || thread.delegatedFrom || queued.delegatedTaskId
+          ? "delegated"
+          : scheduled
+            ? "scheduled"
+            : "interactive",
+      ...autoProfileRequirements(
+        requested,
+        thread.runtimeMode,
+        thread.reviewAssignment !== undefined,
+      ),
+    };
+    const accounts = Option.getOrUndefined(accountRouting);
+    // A chat Auto already runs keeps its account while that has room, as a message sent now would.
+    const checked =
+      thread.autoRouteOwnerRunId !== undefined &&
+      binding === undefined &&
+      accounts !== undefined &&
+      Object.hasOwn(accounts, "routeStartedAuto") &&
+      accounts.routeStartedAuto !== undefined
+        ? yield* accounts.routeStartedAuto({
+            selection: pinnedModelSelection(thread.modelSelection),
+            projectId: thread.projectId,
+            ...cwd,
+            scheduled,
+            background,
+            requesterThreadId: thread.id,
+          })
+        : undefined;
+    const kept =
+      checked?.kind === "stay" || checked?.kind === "same_provider" ? checked.selection : undefined;
+    const anyAccount = selectAutoRoute(destination, thread.id, requested);
+    const decision = yield* kept === undefined
+      ? anyAccount
+      : selectAutoRoute(
+          {
+            ...destination,
+            accepts: (provider, profile) =>
+              destination.accepts(provider, profile) &&
+              profile.instanceId === kept.instanceId &&
+              profile.model === kept.model,
+            ...(checked?.kind === "stay" && kept.options ? { requiredOptions: kept.options } : {}),
+          },
+          thread.id,
+          requested,
+        ).pipe(Effect.catchTags({ OrchestratorAutoRouteUnavailableError: () => anyAccount }));
+    yield* assertProviderInstanceEnabled({
+      commandId: request.commandId,
+      projectId: thread.projectId,
+      instanceId: decision.selection.instanceId,
+      background,
+    });
+    return {
+      runId: queued.id,
+      requested,
+      projectId: thread.projectId,
+      worktreePath: thread.worktreePath,
+      runtimeMode: thread.runtimeMode,
+      decision,
+    } satisfies QueuedAutoRoute;
+  });
+
+  const routeQueuedRun: ThreadManagementServiceShape["routeQueuedRun"] = Effect.fn(
+    "ThreadManagementService.routeQueuedRun",
+  )(function* (threadId, isDue) {
+    const { thread, runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"], {
+      runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
+      includeLatestExecutedRun: true,
+    });
+    if (thread.archivedAt !== null || thread.deletedAt !== null || runs.some(isActiveRun))
+      return null;
+    const latest = latestExecutedRun(runs);
+    const waiting = runs.filter(
+      (run) => run.status === "queued" && !isSupersededResume(run, latest),
+    );
+    const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"], {
+      messageRoles: ["user"],
+      messageIds: waiting.map((run) => run.userMessageId),
+    });
+    const queued = queuedRunAwaitingRoute({ runs: waiting, messages });
+    if (queued === undefined || !isDue(queued.id)) return null;
+    const requestedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const commandId = CommandId.make(`server:queued-auto-route:${queued.id}:${requestedAtMs}`);
+    const check = Effect.gen(function* () {
+      const route = yield* selectQueuedRoute(
+        { commandId, requestedAtMs },
+        {
+          thread,
+          queued,
+          message: messages.find((entry) => entry.id === queued.userMessageId),
+        },
+      ).pipe(
+        // Neither lets the message start; both are looked at again later.
+        Effect.catchTags({
+          OrchestratorAutoRouteUnavailableError: () => Effect.undefined,
+          ThreadManagementProviderInstanceDisabledError: () => Effect.undefined,
+        }),
+      );
+      yield* orchestrator.dispatch({
+        type: "run.auto-route",
+        commandId,
+        threadId,
+        runId: queued.id,
+        requested: queued.modelSelection,
+        ...(route === undefined ? {} : { queuedAutoRoute: route }),
+      });
+    });
+    yield* quotaRouting ? quotaRouting.withAdmission(check) : check;
+    return queued.id;
+  });
+
   const dispatchRouted = Effect.fn("ThreadManagementService.dispatchRouted")(function* (
     sent: Parameters<ThreadManagementServiceShape["dispatch"]>[0],
     recorder: Parameters<ThreadManagementServiceShape["dispatch"]>[1],
@@ -2089,64 +2242,13 @@ const make = Effect.gen(function* () {
       );
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
-      const background = isBackgroundRun(thread, queued, message);
-      const requested = queued.modelSelection;
-      const binding = requested.quotaBinding;
       return yield* quotaRouting.withAdmission(
         Effect.gen(function* () {
-          const routingConstraints = yield* readRoutingConstraints(
-            sent.commandId,
-            thread.id,
-            queued.id,
+          const queuedAutoRoute = yield* selectQueuedRoute(
+            { commandId: sent.commandId, requestedAtMs },
+            { thread, queued, message },
           );
-          const decision = yield* selectAutoRoute(
-            {
-              requestId: sent.commandId,
-              requestedAtMs,
-              projectId: thread.projectId,
-              requesterThreadId: thread.id,
-              runtimeMode: thread.runtimeMode,
-              background,
-              routingConstraints,
-              ...(thread.worktreePath ? { cwd: thread.worktreePath } : {}),
-              // Only a bound seat requires the old provider's concrete profile on retry.
-              ...(binding && requested.options ? { requiredOptions: requested.options } : {}),
-              workClass:
-                binding || thread.delegatedFrom || queued.delegatedTaskId
-                  ? "delegated"
-                  : message?.scheduledTaskId
-                    ? "scheduled"
-                    : "interactive",
-              ...autoProfileRequirements(
-                requested,
-                thread.runtimeMode,
-                thread.reviewAssignment !== undefined,
-              ),
-            },
-            thread.id,
-            requested,
-          );
-          yield* assertProviderInstanceEnabled({
-            commandId: sent.commandId,
-            projectId: thread.projectId,
-            instanceId: decision.selection.instanceId,
-            background,
-          });
-          return yield* dispatchRouted(
-            {
-              ...sent,
-              queuedAutoRoute: {
-                runId: queued.id,
-                requested,
-                projectId: thread.projectId,
-                worktreePath: thread.worktreePath,
-                runtimeMode: thread.runtimeMode,
-                decision,
-              },
-            },
-            recorder,
-            requestedAtMs,
-          );
+          return yield* dispatchRouted({ ...sent, queuedAutoRoute }, recorder, requestedAtMs);
         }),
       );
     }
@@ -3616,6 +3718,7 @@ const make = Effect.gen(function* () {
       );
     }),
     dispatch,
+    routeQueuedRun,
     getThreadHistoryPage: Effect.fn("ThreadManagementService.getThreadHistoryPage")(
       function (threadId, cursor, throughEntryId, conversationOnly, workMode) {
         return ensureProjectionTranscript(threadId).pipe(

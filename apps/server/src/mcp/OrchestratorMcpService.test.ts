@@ -5900,12 +5900,41 @@ describe("OrchestratorMcpService provider resolution", () => {
     );
 
   it.effect.each([
-    { memory: "short", waitForMemory: true, status: "queued", reason: "Memory is short" },
-    { memory: "recovered", waitForMemory: undefined, status: "queued", reason: "disk_full" },
+    {
+      memory: "short",
+      waitForMemory: true,
+      waits: { status: "starting", memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } },
+      status: "queued",
+      reason: "Memory is short",
+    },
+    {
+      memory: "recovered",
+      waitForMemory: undefined,
+      waits: {
+        status: "preparing",
+        memoryAdmission: { waitingSince: DateTime.makeUnsafe(0), diskFull: true },
+      },
+      status: "queued",
+      reason: "disk_full",
+    },
     { memory: "free", waitForMemory: undefined, status: "running", reason: undefined },
-  ] as const)(
-    "a delegation asked for while memory is $memory is sent with waitForMemory $waitForMemory",
-    ({ memory, waitForMemory, status, reason }) =>
+    {
+      memory: "free",
+      waitForMemory: undefined,
+      waits: {
+        status: "queued",
+        queueHeld: true,
+        queueHeldByRepoCap: true,
+        queueNeedsAutoRoute: true,
+        queueWaitingForQuota: true,
+        queueAutoBlockedAt: DateTime.makeUnsafe(0),
+      },
+      status: "queued",
+      reason: "Auto finds no account with verified room",
+    },
+  ])(
+    "a delegation asked for while memory is $memory is sent with waitForMemory $waitForMemory, and is $status because: $reason",
+    ({ memory, waitForMemory, waits, status, reason }) =>
       Effect.gen(function* () {
         const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
         const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
@@ -5919,14 +5948,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           checkpointId: null,
           contextHandoffId: null,
           ordinal: 1,
-          status:
-            memory === "short" ? "starting" : memory === "recovered" ? "preparing" : "running",
-          ...(memory === "recovered"
-            ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0), diskFull: true as const } }
-            : {}),
-          ...(memory === "short"
-            ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } }
-            : {}),
+          status: "running",
+          ...waits,
           providerInstanceId: codexInstanceId,
           modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
           rootNodeId: NodeId.make("node:mcp-memory-child-root"),

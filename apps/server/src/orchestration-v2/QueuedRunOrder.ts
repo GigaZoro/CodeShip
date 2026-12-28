@@ -1,4 +1,4 @@
-import type { RunId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, type RunId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
@@ -78,6 +78,20 @@ export function intendedQueuedRun(
   return ordered.find((run) => run.repoCapStartedByPerson === true) ?? ordered[0];
 }
 
+/**
+ * The queued run that would start next, while it needs an Auto route first. Only the server's own
+ * waits count: a run a person, a failure or a restart holds is routed when that hold ends.
+ */
+export function queuedRunAwaitingRoute(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+): OrchestrationV2Run | undefined {
+  const ordered = queuedRunsInDeliveryOrder(projection);
+  const next =
+    intendedQueuedRun(ordered.filter((run) => run.queueHeld !== true)) ??
+    ordered.find((run) => run.queueHeldByRepoCap === true);
+  return next?.queueNeedsAutoRoute === true ? next : undefined;
+}
+
 // A start that Stop or a failure ended before its provider started changed nothing.
 const endedBeforeStart = (run: OrchestrationV2Run) =>
   run.status === "interrupted" || run.status === "failed";
@@ -154,3 +168,14 @@ export function withPendingMemoryWait(
   const memoryAdmission = run.memoryAdmission ?? pendingMemoryWait(runs);
   return memoryAdmission === undefined ? run : { ...run, memoryAdmission };
 }
+
+/** One wait of a queued run for an Auto account, or undefined while it has none. */
+export function autoBlockedWaitKey(run: OrchestrationV2Run): string | undefined {
+  return run.queueAutoBlockedAt === undefined
+    ? undefined
+    : `${run.id}:${DateTime.toEpochMillis(run.queueAutoBlockedAt)}`;
+}
+
+/** The message that tells a delegating chat about that wait. */
+export const autoBlockedNoticeId = (waitKey: string) =>
+  MessageId.make(`message:queued-auto-blocked:${waitKey}`);
