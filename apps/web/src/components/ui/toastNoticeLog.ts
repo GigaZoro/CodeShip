@@ -15,6 +15,7 @@ export const NOTICE_COALESCE_WINDOW_MS = 60_000;
  */
 export type NoticeSource =
   | "user-action"
+  | "database-growth"
   | "desktop-update"
   | "guide-run"
   | "host-freeze"
