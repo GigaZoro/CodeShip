@@ -5070,6 +5070,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
     readonly inspect?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["inspect"];
+    readonly threadId?: ThreadId;
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -5308,7 +5309,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assertComplete: Effect.void,
         },
       });
-      const threadId = ThreadId.make("thread-claude-wake");
+      const threadId = options?.threadId ?? ThreadId.make("thread-claude-wake");
       const runtime = yield* adapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
@@ -38553,6 +38554,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.gen(function* () {
           const config = yield* ServerConfig.ServerConfig;
           const harness = yield* makeWakeHarnessWithOptions({
+            // The record of another case in the same chat would decide this one.
+            threadId: ThreadId.make(`thread-claude-trace-${options.name}`),
             environment: {
               ...process.env,
               ...(options.defaultConfigDir === undefined
