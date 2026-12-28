@@ -464,7 +464,9 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
       await waitForExit([...live, ...killedAgents.values()]);
       const artifacts = process.env.T3CODE_UPGRADE_CHAOS_ARTIFACTS;
       if (artifacts) {
-        for (const kept of [serverLog, agentDir].filter((path) => NodeFS.existsSync(path))) {
+        // The server's trace is in its logs folder; its output names few requests.
+        const logs = NodePath.join(stateDir, "logs");
+        for (const kept of [serverLog, logs, agentDir].filter((path) => NodeFS.existsSync(path))) {
           NodeFS.cpSync(
             kept,
             NodePath.join(artifacts, NodePath.basename(root), NodePath.basename(kept)),

@@ -9,6 +9,8 @@ const KEPT_ENV = new Set([
   "T3CODE_TRANSFER_BUDGET_REPORT_PATH",
   "T3CODE_TRANSFER_BUDGET_RESULT_PATH",
   "T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH",
+  // CI sets this so the upgrade test keeps its server logs and agent records when it fails.
+  "T3CODE_UPGRADE_CHAOS_ARTIFACTS",
   // Opt-in: points the HtmlRender tests at a headless browser, which they skip without.
   "T3CODE_TEST_HEADLESS_SHELL",
 ]);
