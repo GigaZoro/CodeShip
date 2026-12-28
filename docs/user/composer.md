@@ -337,10 +337,11 @@ Sending a new message also resumes the queue, unless it steers a turn that is al
 running. You can edit or remove held messages without starting them.
 
 A message another chat sends to an idle chat shows **Waiting for repository slot** when as many
-chats are working as the machine or the repository allows. It starts when a place frees up, or as
-soon as the chat completes a turn of its own in the meantime. A chat waiting for its own background
-command keeps its place, so a message to it starts right away. Send any message yourself to start
-the waiting ones at once.
+chats are working as the machine or the repository allows, or when the machine is short of memory.
+It starts when there is room, or as soon as the chat completes a turn of its own in the meantime.
+A chat that only waits for a background command or a delegated task leaves its place on the machine
+to others. If the machine is full when the result arrives, the result waits the same way and starts
+ahead of the waiting messages. Send any message yourself to start the waiting ones at once.
 
 When a turn stops because the machine lost its internet connection, T3.CodeShip resumes it on
 its own once the connection is back, for failures up to a day old. A new thread whose worktree
