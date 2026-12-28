@@ -3,16 +3,14 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, expect, it } from "@effect/vitest";
+import { assert, it } from "@effect/vitest";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import {
   CODESHIP_WORKTREE_OWNERS_V1,
@@ -27,10 +25,10 @@ import {
   makeWorktreeOwnershipStore,
   queueReleaseInDatabase,
   setReleaseStageInDatabase,
-  worktreeReleaseName,
+  type PendingReleasesCursor,
+  type PendingReleasesPage,
   type ReleaseRequest,
 } from "./WorktreeOwnershipStore.ts";
-import { listWorktreeBackups, readWorktreeReleaseQueueHealth } from "./worktreeRelease.ts";
 
 const makeRequest = (
   overrides: Partial<ReleaseRequest> & { worktreePath: string },
@@ -96,8 +94,14 @@ it.effect(
       assert.isTrue(yield* store.isReserved(worktreePath));
 
       // completeRelease / quarantineRelease must refuse unclaimed workspaces.
-      assert.isFalse(yield* store.completeRelease({ worktreePath }));
-      assert.isFalse(yield* store.quarantineRelease({ worktreePath, holdReason: "should-fail" }));
+      assert.isFalse(yield* store.completeRelease({ worktreePath, claimToken: "missing" }));
+      assert.isFalse(
+        yield* store.quarantineRelease({
+          worktreePath,
+          claimToken: "missing",
+          holdReason: "should-fail",
+        }),
+      );
 
       const claim = yield* store.claimRelease({
         worktreePath,
@@ -105,11 +109,9 @@ it.effect(
         expectedRequestJson: queued.requestJson ?? undefined,
         allowedOwnerThreadIds: ["thread-owner"],
       });
-      assert.isTrue(claim.claimed);
-      if (claim.claimed) {
-        assert.strictEqual(claim.workspace.state, "releasing");
-        assert.strictEqual(claim.workspace.releaseEpoch, "epoch-1");
-      }
+      if (!claim.claimed) return assert.fail(claim.reason);
+      assert.strictEqual(claim.workspace.state, "releasing");
+      assert.strictEqual(claim.workspace.releaseEpoch, "epoch-1");
 
       // A second claim within the same boot epoch must also be refused (exclusive claim).
       const duplicateClaim = yield* store.claimRelease({
@@ -122,13 +124,20 @@ it.effect(
 
       // A foreign boot epoch cannot complete or quarantine this server's claim.
       const foreignStore = yield* makeWorktreeOwnershipStore({ bootEpoch: "epoch-other" });
-      assert.isFalse(yield* foreignStore.completeRelease({ worktreePath }));
       assert.isFalse(
-        yield* foreignStore.quarantineRelease({ worktreePath, holdReason: "foreign-epoch" }),
+        yield* foreignStore.completeRelease({ worktreePath, claimToken: claim.claimToken }),
+      );
+      assert.isFalse(
+        yield* foreignStore.quarantineRelease({
+          worktreePath,
+          claimToken: claim.claimToken,
+          holdReason: "foreign-epoch",
+        }),
       );
 
       const completed = yield* store.completeRelease({
         worktreePath,
+        claimToken: claim.claimToken,
         expectedRequestJson: queued.requestJson ?? undefined,
       });
       assert.isTrue(completed);
@@ -288,129 +297,173 @@ it.effect("serializes concurrent launch-vs-release races atomically with zero to
 );
 
 it.effect(
-  "performs one-shot startup import of legacy sidecar receipt JSON files, upgrades backfilled active rows, and deletes sidecars cleanly",
+  "upgrades pre-token releases, clears prior preparing claims, and keeps running setup evidence",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const temp = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-own-import-" }),
-      );
-      const stateDir = NodePath.join(temp, "state");
-      const releaseDir = NodePath.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-      yield* fs.makeDirectory(releaseDir, { recursive: true });
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-upgrade-" }));
+      const dbPath = NodePath.join(root, "statev2.sqlite");
+      const worktreePath = NodePath.join(root, "checkout");
+      const request = makeRequest({ worktreePath });
+      const expectedRequestJson = yield* encodeRequest(request);
+      const database = NodeSqliteClient.layer({ filename: dbPath });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toCodeShipMigrationInclusive: 100 });
+        const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "old" });
+        yield* store.upsertWorkspace({ worktreePath });
+        yield* sql`UPDATE workspaces SET state = 'releasing', release_stage = 'releasing',
+          request_json = ${expectedRequestJson}, release_epoch = 'old' WHERE canonical_path = ${worktreePath}`;
+        yield* runMigrations();
+        yield* store.reconcileStaleReleasing();
+        const recovered = yield* store.getWorkspace(worktreePath);
+        assert.strictEqual(recovered?.state, "quarantined");
+        assert.strictEqual(recovered?.requestJson, expectedRequestJson);
+        assert.isNull(recovered?.releaseClaimToken);
+        const setup = {
+          worktreePath,
+          expectedRequestJson,
+          state: "active",
+          releaseStage: "setup",
+        } as const;
+        assert.isTrue(
+          yield* store.setReleaseStage({ ...setup, expectedReleaseStage: "releasing" }),
+        );
+        assert.isFalse(
+          yield* store.setReleaseStage({ ...setup, expectedReleaseStage: "releasing" }),
+        );
+        assert.isTrue(
+          yield* store.setReleaseStage({
+            ...setup,
+            expectedReleaseStage: "setup",
+            nextSetupToken: "preparing:first-setup",
+          }),
+        );
+        yield* store.reconcileStaleReleasing();
+        assert.strictEqual(
+          (yield* store.getWorkspace(worktreePath))?.releaseClaimToken,
+          "preparing:first-setup",
+        );
+      }).pipe(Effect.provide(database));
+      yield* Effect.gen(function* () {
+        const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "new" });
+        const setupRow = Effect.map(store.getWorkspace(worktreePath), (row) => ({
+          stage: row?.releaseStage,
+          token: row?.releaseClaimToken,
+          request: row?.requestJson,
+        }));
+        yield* store.reconcileStaleReleasing();
+        assert.deepStrictEqual(yield* setupRow, {
+          stage: "setup",
+          token: null,
+          request: expectedRequestJson,
+        });
+        const claim = {
+          worktreePath,
+          expectedRequestJson,
+          state: "active",
+          expectedReleaseStage: "setup",
+          releaseStage: "setup",
+        } as const;
+        const late = { ...claim, releaseStage: null, requestJson: null } as const;
+        const restart = Effect.fn(function* (bootEpoch: string) {
+          yield* (yield* makeWorktreeOwnershipStore({ bootEpoch })).reconcileStaleReleasing();
+          return (yield* setupRow).token;
+        });
+        // setReleaseStageInDatabase writes release_epoch = NULL; startup still clears preparing:* claims.
+        assert.isTrue(
+          yield* setReleaseStageInDatabase(dbPath, {
+            ...claim,
+            nextSetupToken: "preparing:null-epoch",
+          }),
+        );
+        assert.isNull(yield* restart("boot-2"));
+        // Running setup claims preserve process evidence across restarts until proven stopped.
+        assert.isTrue(
+          yield* setReleaseStageInDatabase(dbPath, { ...claim, nextSetupToken: "running:proof-1" }),
+        );
+        assert.strictEqual(yield* restart("boot-3"), "running:proof-1");
+        assert.isFalse(
+          yield* store.setReleaseStage({ ...late, claimToken: "preparing:first-setup" }),
+        );
+        assert.isFalse(yield* store.setReleaseStage(late));
+        assert.isFalse(yield* setReleaseStageInDatabase(dbPath, late));
+        assert.isFalse(yield* store.withdrawRelease({ worktreePath, expectedRequestJson }));
+        assert.isFalse(
+          (yield* store.claimRelease({ worktreePath, stage: "releasing", expectedRequestJson }))
+            .claimed,
+        );
+        assert.isFalse(
+          yield* store.setReleaseStage({ ...claim, claimToken: "preparing:first-setup" }),
+        );
+        assert.isTrue(yield* store.setReleaseStage({ ...claim, claimToken: "running:proof-1" }));
+        assert.deepStrictEqual(yield* setupRow, {
+          stage: "setup",
+          token: null,
+          request: expectedRequestJson,
+        });
+        assert.isTrue(
+          yield* store.setReleaseStage({ ...claim, nextSetupToken: "running:proof-2" }),
+        );
+        assert.strictEqual(yield* restart("boot-4"), "running:proof-2");
+        assert.isTrue(yield* store.setReleaseStage({ ...late, claimToken: "running:proof-2" }));
+        assert.deepStrictEqual(yield* setupRow, { stage: null, token: null, request: null });
+      }).pipe(Effect.provide(database));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
-      const wtQueued = NodePath.join(temp, "wt-queued");
-      const wtReleased = NodePath.join(temp, "wt-released");
-      const wtReleasing = NodePath.join(temp, "wt-releasing");
-      const savedDir = NodePath.join(releaseDir, "saved-backup1");
-      yield* fs.makeDirectory(savedDir, { recursive: true });
-      yield* fs.writeFileString(NodePath.join(savedDir, "keep.txt"), "preserved");
-
-      const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "epoch-import" });
-
-      // Simulate migration 078 having already backfilled an active row for wtQueued before import.
-      yield* store.upsertWorkspace({
-        worktreePath: wtQueued,
-        projectId: "proj-1",
-        branch: "feat/worktree-ownership",
-      });
-
-      const reqQueued = makeRequest({
-        worktreePath: wtQueued,
-        threadId: ThreadId.make("t-queued"),
-        savedFiles: savedDir,
-        savedAllocatedBytes: 4096,
-        family: [
-          {
-            threadId: ThreadId.make("t-queued"),
-            runId: RunId.make("run-1"),
-            projectId: ProjectId.make("proj-1"),
-            lineage: {
-              parentThreadId: null,
-              relationshipToParent: null,
-              rootThreadId: ThreadId.make("t-queued"),
-            },
-          },
-        ],
-      });
-      const reqReleased = makeRequest({
-        worktreePath: wtReleased,
-        threadId: ThreadId.make("t-rel"),
-      });
-      const reqReleasing = makeRequest({
-        worktreePath: wtReleasing,
-        threadId: ThreadId.make("t-mid"),
-      });
-
-      const queuedFile = worktreeReleaseName(wtQueued);
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, queuedFile),
-        yield* encodeRequest(reqQueued),
-      );
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, worktreeReleaseName(wtReleased) + ".released"),
-        yield* encodeRequest(reqReleased),
-      );
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, worktreeReleaseName(wtReleasing) + ".releasing"),
-        yield* encodeRequest(reqReleasing),
-      );
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, "queue-status.json"),
-        JSON.stringify([
-          {
-            file: queuedFile,
-            modifiedAt: 1_700_000_000_000,
-            worktreePath: wtQueued,
-            reason: "Waiting on run completion",
-          },
-        ]),
-      );
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, "saved-backup1.json"),
-        yield* encodeRequest(reqQueued),
-      );
-
-      const first = yield* store.importLegacyReleaseReceipts(stateDir);
-      assert.isFalse(first.skipped);
-      assert.strictEqual(first.importedCount, 3);
-      assert.strictEqual(first.deletedFiles, 5);
-
-      // Zero orphaned sidecar JSON files remain, while saved-backup1/ directory is preserved.
-      const remaining = yield* fs.readDirectory(releaseDir);
-      assert.deepStrictEqual(remaining, ["saved-backup1"]);
+it.effect("rejects late callbacks after the same request is claimed again during one boot", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const temp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-claim-" }));
+    const worktreePath = NodePath.join(temp, "checkout");
+    const dbPath = NodePath.join(temp, "statev2.sqlite");
+    const request = makeRequest({ worktreePath });
+    const expectedRequestJson = yield* encodeRequest(request);
+    yield* Effect.gen(function* () {
+      yield* runMigrations();
+      const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "same-boot" });
+      yield* store.queueRelease({ request });
+      const claim = store.claimRelease({ worktreePath, stage: "releasing", expectedRequestJson });
+      const first = yield* claim;
+      if (!first.claimed) return assert.fail(first.reason);
+      const late = { worktreePath, expectedRequestJson, claimToken: first.claimToken };
+      assert.isTrue(yield* store.quarantineRelease({ ...late, holdReason: "interrupted" }));
+      const second = yield* claim;
+      if (!second.claimed) return assert.fail(second.reason);
+      const revert = { ...late, state: "active", releaseStage: "queued" } as const;
+      assert.isFalse(yield* store.setReleaseStage(revert));
+      assert.isFalse(yield* store.quarantineRelease({ ...late, holdReason: "late" }));
+      assert.isFalse(yield* store.completeRelease(late));
+      assert.isFalse(yield* setReleaseStageInDatabase(dbPath, revert));
+      assert.notStrictEqual(second.claimToken, first.claimToken);
       assert.strictEqual(
-        yield* fs.readFileString(NodePath.join(savedDir, "keep.txt")),
-        "preserved",
+        (yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseClaimToken,
+        second.claimToken,
       );
+      assert.isTrue(yield* store.completeRelease({ ...late, claimToken: second.claimToken }));
+      assert.isNull((yield* store.getWorkspace(worktreePath))?.releaseClaimToken);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
-      const importedQueued = yield* store.getWorkspace(wtQueued);
-      assert.strictEqual(importedQueued?.state, "active");
-      assert.strictEqual(importedQueued?.releaseStage, "queued");
-      assert.strictEqual(importedQueued?.holdReason, "Waiting on run completion");
-
-      const importedReleased = yield* store.getWorkspace(wtReleased);
-      assert.strictEqual(importedReleased?.state, "released");
-      assert.strictEqual(importedReleased?.releaseStage, "released");
-
-      const importedReleasing = yield* store.getWorkspace(wtReleasing);
-      assert.strictEqual(importedReleasing?.state, "quarantined");
-      assert.strictEqual(importedReleasing?.releaseStage, "releasing");
-
-      const backups = yield* store.listBackups();
-      expect(backups).toMatchObject([
-        {
-          savedFiles: savedDir,
-          threadId: "t-queued",
-          savedAllocatedBytes: 4096,
-        },
-      ]);
-
-      // Second run is strictly one-shot (skipped: true).
-      const second = yield* store.importLegacyReleaseReceipts(stateDir);
-      assert.isTrue(second.skipped);
-      assert.strictEqual(second.importedCount, 0);
-    }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
+it.effect("keeps cleanup closed when owner synchronization fails at startup", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DROP TABLE orchestration_v2_projection_threads`;
+    yield* Effect.gen(function* () {
+      const store = yield* WorktreeOwnershipStore;
+      const worktreePath = "/state/worktrees/repo/checkout";
+      const change = { worktreePath, state: "active", releaseStage: null } as const;
+      for (const attempt of [
+        store.ensureReady,
+        store.claimRelease({ worktreePath, stage: "releasing" }),
+        store.withdrawRelease({ worktreePath }),
+        store.setReleaseStage(change),
+      ])
+        assert.strictEqual((yield* Effect.exit(attempt))._tag, "Failure");
+    }).pipe(Effect.provide(WorktreeOwnershipStoreLayer));
+  }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );
 
 it.effect("detects case-variant reservations according to host volume case folding", () =>
@@ -476,20 +529,27 @@ it.effect(
         runId: RunId.make("other"),
         head: "2".repeat(40),
       });
-      for (const state of ["releasing", "quarantined"] as const) {
+      assert.isFalse(
         yield* setReleaseStageInDatabase(dbPath, {
           worktreePath: wt,
-          state,
+          state: "releasing",
           releaseStage: "releasing",
-        });
-        const replacement = yield* queueReleaseInDatabase(
-          dbPath,
-          other,
-          yield* encodeRequest(other),
-        ).pipe(Effect.result);
-        assert.strictEqual(replacement._tag, "Failure");
-        assert.strictEqual((yield* getWorkspaceInDatabase(dbPath, wt))?.requestJson, encoded);
-      }
+        }),
+      );
+      assert.isTrue(
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath: wt,
+          state: "quarantined",
+          releaseStage: "releasing",
+        }),
+      );
+      const replacement = yield* queueReleaseInDatabase(
+        dbPath,
+        other,
+        yield* encodeRequest(other),
+      ).pipe(Effect.result);
+      assert.strictEqual(replacement._tag, "Failure");
+      assert.strictEqual((yield* getWorkspaceInDatabase(dbPath, wt))?.requestJson, encoded);
 
       yield* setReleaseStageInDatabase(dbPath, {
         worktreePath: wt,
@@ -554,16 +614,16 @@ it.effect(
       const qQueued = yield* store1.queueRelease({
         request: makeRequest({ worktreePath: wtQuarantined }),
       });
-      assert.isTrue(
-        (yield* store1.claimRelease({
-          worktreePath: wtQuarantined,
-          stage: "releasing",
-          expectedRequestJson: qQueued.requestJson ?? undefined,
-        })).claimed,
-      );
+      const quarantineClaim = yield* store1.claimRelease({
+        worktreePath: wtQuarantined,
+        stage: "releasing",
+        expectedRequestJson: qQueued.requestJson ?? undefined,
+      });
+      if (!quarantineClaim.claimed) return assert.fail(quarantineClaim.reason);
       assert.isTrue(
         yield* store1.quarantineRelease({
           worktreePath: wtQuarantined,
+          claimToken: quarantineClaim.claimToken,
           holdReason: "Windows open handle held checkout",
         }),
       );
@@ -642,18 +702,18 @@ it.effect(
         (yield* store2.getWorkspace(wtSupersede))?.requestJson,
         firstReq.requestJson,
       );
-      assert.isTrue(
-        (yield* store2.claimRelease({
-          worktreePath: wtSupersede,
-          stage: "reconciling",
-          expectedRequestJson: firstReq.requestJson ?? undefined,
-        })).claimed,
-      );
+      const recoveryClaim = yield* store2.claimRelease({
+        worktreePath: wtSupersede,
+        stage: "reconciling",
+        expectedRequestJson: firstReq.requestJson ?? undefined,
+      });
+      if (!recoveryClaim.claimed) return assert.fail(recoveryClaim.reason);
 
       // F3: withdrawRelease refuses already-released workspaces.
       assert.isTrue(
         yield* store2.completeRelease({
           worktreePath: wtSupersede,
+          claimToken: recoveryClaim.claimToken,
           expectedRequestJson: firstReq.requestJson ?? undefined,
         }),
       );
@@ -694,135 +754,6 @@ it.effect(
       if (!sharedClaim.claimed) {
         assert.include(sharedClaim.reason, "t-sharer-b");
       }
-    }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
-);
-
-it.live(
-  "WorktreeOwnershipStore.layer imports legacy receipts on boot and backs queue health and backups from SQLite",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-boot-import-" });
-      const realBase = yield* fs.realPath(baseDir);
-      const config = yield* ServerConfig.deriveServerPaths(realBase, undefined);
-      const releaseDir = NodePath.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-      yield* fs.makeDirectory(releaseDir, { recursive: true });
-
-      const wtQueued = NodePath.join(realBase, "wt-boot-queued");
-      const savedDir = NodePath.join(releaseDir, "saved-boot123");
-      yield* fs.makeDirectory(savedDir, { recursive: true });
-      const req = makeRequest({
-        worktreePath: wtQueued,
-        savedFiles: savedDir,
-        savedAllocatedBytes: 2048,
-      });
-      const encoded = yield* encodeRequest(req);
-      const legacyReceiptPath = NodePath.join(releaseDir, worktreeReleaseName(wtQueued));
-      yield* fs.writeFileString(legacyReceiptPath, encoded);
-      const nowMs = yield* Clock.currentTimeMillis;
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, "queue-status.json"),
-        JSON.stringify([
-          {
-            file: worktreeReleaseName(wtQueued),
-            modifiedAt: nowMs,
-            worktreePath: wtQueued,
-            reason: "Waiting on legacy boot hold",
-          },
-        ]),
-      );
-
-      const bootLayer = WorktreeOwnershipStoreLayer.pipe(
-        Layer.provideMerge(ServerConfig.layerTest(realBase, realBase)),
-        Layer.provideMerge(memoryWithMigrations),
-      );
-      yield* Effect.gen(function* () {
-        const store = yield* WorktreeOwnershipStore;
-        // Legacy JSON receipt and queue-status.json must be imported and deleted on boot.
-        assert.isFalse(yield* fs.exists(legacyReceiptPath));
-        assert.isFalse(yield* fs.exists(NodePath.join(releaseDir, "queue-status.json")));
-
-        const row = yield* store.getWorkspace(wtQueued);
-        assert.isNotNull(row);
-        assert.strictEqual(row?.releaseStage, "queued");
-        assert.strictEqual(row?.holdReason, "Waiting on legacy boot hold");
-
-        // Queue health and backups must read from SQLite with zero JSON sidecar files on disk.
-        const health = yield* readWorktreeReleaseQueueHealth(config.stateDir);
-        assert.strictEqual(health.length, 1);
-        assert.strictEqual(health[0]?.worktreePath, wtQueued);
-        assert.strictEqual(health[0]?.reason, "Waiting on legacy boot hold");
-
-        const backups = yield* listWorktreeBackups(config.stateDir);
-        assert.strictEqual(backups.length, 1);
-        assert.strictEqual(backups[0]?.savedFiles, savedDir);
-        assert.strictEqual(backups[0]?.threadId, req.threadId);
-        assert.strictEqual(backups[0]?.savedAllocatedBytes, 2048);
-      }).pipe(Effect.provide(bootLayer));
-    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
-);
-
-it.live(
-  "preserves corrupt legacy receipts without deleting them, quarantines identifiable paths, and canonicalizes stage priority",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-corrupt-import-" });
-      const realRoot = yield* fs.realPath(root);
-      const stateDir = NodePath.join(realRoot, "userdata");
-      const releaseDir = NodePath.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-      yield* fs.makeDirectory(releaseDir, { recursive: true });
-
-      const wtCorrupt = NodePath.join(realRoot, "wt-corrupt");
-      const corruptFile = NodePath.join(releaseDir, worktreeReleaseName(wtCorrupt) + ".released");
-      const corruptBody = JSON.stringify({ worktreePath: wtCorrupt, unknownField: true });
-      yield* fs.writeFileString(corruptFile, corruptBody);
-
-      const unparseableFile = NodePath.join(releaseDir, "f".repeat(64) + ".json.released");
-      yield* fs.writeFileString(unparseableFile, "{not-valid-json");
-
-      const realParent = NodePath.join(realRoot, "real-parent");
-      const aliasParent = NodePath.join(realRoot, "alias-parent");
-      yield* fs.makeDirectory(realParent, { recursive: true });
-      yield* Effect.promise(() => NodeFSP.symlink(realParent, aliasParent, "junction"));
-      const canonicalWt = NodePath.join(realParent, "wt-alias");
-      const aliasedWt = NodePath.join(aliasParent, "wt-alias");
-      const queuedReq = makeRequest({ worktreePath: canonicalWt, runId: RunId.make("run-queued") });
-      const releasedReq = makeRequest({
-        worktreePath: aliasedWt,
-        runId: RunId.make("run-released"),
-      });
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, worktreeReleaseName(canonicalWt)),
-        yield* encodeRequest(queuedReq),
-      );
-      yield* fs.writeFileString(
-        NodePath.join(releaseDir, worktreeReleaseName(aliasedWt) + ".released"),
-        yield* encodeRequest(releasedReq),
-      );
-
-      const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "epoch-corrupt-import" });
-      yield* store.importLegacyReleaseReceipts(stateDir);
-
-      // Corrupt/unparseable receipts must NOT be deleted on disk.
-      assert.isTrue(yield* fs.exists(corruptFile));
-      assert.isTrue(yield* fs.exists(unparseableFile));
-
-      // Corrupt receipt with extractable worktreePath must be quarantined fail-closed in SQLite.
-      const corruptRow = yield* store.getWorkspace(wtCorrupt);
-      assert.isNotNull(corruptRow);
-      assert.strictEqual(corruptRow?.state, "quarantined");
-      assert.strictEqual(corruptRow?.releaseStage, "released");
-      assert.isTrue(yield* store.isReserved(wtCorrupt));
-
-      // Higher-priority .released stage under aliased spelling wins over bare queued receipt.
-      const mergedRow = yield* store.getWorkspace(canonicalWt);
-      assert.strictEqual(mergedRow?.state, "released");
-      assert.strictEqual(mergedRow?.releaseStage, "released");
-      assert.isFalse(yield* fs.exists(NodePath.join(releaseDir, worktreeReleaseName(canonicalWt))));
-      assert.isFalse(
-        yield* fs.exists(NodePath.join(releaseDir, worktreeReleaseName(aliasedWt) + ".released")),
-      );
     }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );
 
@@ -885,10 +816,11 @@ it.live(
         expectedRequestJson: queued.requestJson ?? undefined,
         allowedOwnerThreadIds: ["t-owner", "t-alias-sharer"],
       });
-      assert.isTrue(okClaim.claimed);
+      if (!okClaim.claimed) return assert.fail(okClaim.reason);
       assert.isTrue(
         yield* store.completeRelease({
           worktreePath: canonicalWt,
+          claimToken: okClaim.claimToken,
           expectedRequestJson: queued.requestJson ?? undefined,
         }),
       );
@@ -970,5 +902,115 @@ it.live(
       ]);
       assert.strictEqual(storeVariant !== null, folds);
       assert.strictEqual(cliVariant !== null, folds);
+
+      // 5. Both setReleaseStage and setReleaseStageInDatabase persist restored lastKnownHeadSha and clear it on release.
+      const restoredHead = "b".repeat(40);
+      assert.isTrue(
+        yield* store.setReleaseStage({
+          worktreePath: wtMixed,
+          state: "active",
+          releaseStage: "setup",
+          lastKnownHeadSha: restoredHead,
+        }),
+      );
+      assert.isTrue(
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath: wtMixed,
+          state: "active",
+          releaseStage: "setup",
+          lastKnownHeadSha: restoredHead,
+        }),
+      );
+      assert.strictEqual((yield* store.getWorkspace(wtMixed))?.lastKnownHeadSha, restoredHead);
+      assert.strictEqual(
+        (yield* getWorkspaceInDatabase(dbPath, wtMixed))?.lastKnownHeadSha,
+        restoredHead,
+      );
+      assert.isTrue(
+        yield* store.setReleaseStage({
+          worktreePath: wtMixed,
+          state: "active",
+          releaseStage: null,
+          requestJson: null,
+        }),
+      );
+      assert.isTrue(
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath: wtMixed,
+          state: "active",
+          releaseStage: null,
+          requestJson: null,
+        }),
+      );
+      assert.strictEqual((yield* store.getWorkspace(wtMixed))?.lastKnownHeadSha, restoredHead);
+      assert.strictEqual(
+        (yield* getWorkspaceInDatabase(dbPath, wtMixed))?.lastKnownHeadSha,
+        restoredHead,
+      );
+
+      // 6. Bounded pending-release paging (F10) and persisted active checkout holds (F5).
+      const pendingRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pending-page-" });
+      const realPendingRoot = yield* fs.realPath(pendingRoot);
+      const createdPaths: Array<string> = [];
+      for (let i = 0; i < 11; i++) {
+        const wt = NodePath.join(realPendingRoot, `wt-${String(i).padStart(2, "0")}`);
+        createdPaths.push(wt);
+        yield* store.queueRelease({
+          request: makeRequest({
+            worktreePath: wt,
+            threadId: ThreadId.make(`t-page-${i}`),
+            runId: RunId.make(`r-page-${i}`),
+          }),
+        });
+      }
+      assert.isTrue(yield* store.hasPendingReleases());
+      const seenIds = new Set<string>();
+      let cursor: PendingReleasesCursor | null = null;
+      let pageCount = 0;
+      while (true) {
+        const page: PendingReleasesPage = yield* store.listPendingReleasesPage({
+          limit: 4,
+          after: cursor,
+        });
+        pageCount += 1;
+        assert.isAtMost(page.rows.length, 4);
+        for (const row of page.rows) {
+          assert.isFalse(seenIds.has(row.id));
+          seenIds.add(row.id);
+        }
+        if (!page.hasMore || page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+      assert.isAtLeast(pageCount, 3);
+      for (const wt of createdPaths) {
+        const row = yield* store.getWorkspace(wt);
+        assert.isNotNull(row);
+        assert.isTrue(seenIds.has(row!.id));
+      }
+
+      const wtHeld = NodePath.join(realPendingRoot, "wt-held-detached");
+      yield* store.recordWorkspaceHold({
+        worktreePath: wtHeld,
+        projectId: ProjectId.make("proj-1"),
+        branch: null,
+        headState: "detached",
+        lastKnownHeadSha: restoredHead,
+        holdReason: "Detached checkout has uncommitted edits.",
+      });
+      const heldRow = yield* store.getWorkspace(wtHeld);
+      assert.strictEqual(heldRow?.state, "active");
+      assert.isNull(heldRow?.releaseStage);
+      assert.isNull(heldRow?.branch);
+      assert.strictEqual(heldRow?.headState, "detached");
+      assert.strictEqual(heldRow?.holdReason, "Detached checkout has uncommitted edits.");
+      yield* store.recordWorkspaceHold({
+        worktreePath: wtHeld,
+        projectId: ProjectId.make("proj-1"),
+        branch: null,
+        headState: "detached",
+        lastKnownHeadSha: restoredHead,
+        holdReason: null,
+      });
+      assert.isNull((yield* store.getWorkspace(wtHeld))?.holdReason);
     }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );
