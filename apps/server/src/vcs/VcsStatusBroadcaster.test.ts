@@ -2777,9 +2777,9 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
       };
-      const access = new Map<string, GitVcsDriver.RepositoryHooksPolicy>([
-        ["lowered", { _tag: "all" }],
-        ["kept", { _tag: "all" }],
+      const access = new Map<string, "all" | "none">([
+        ["lowered", "all"],
+        ["kept", "all"],
       ]);
 
       return Effect.gen(function* () {
@@ -2800,14 +2800,14 @@ describe("VcsStatusBroadcaster", () => {
             Effect.provideService(GitVcsDriver.RepositoryHooks, {
               _tag: "live",
               requester,
-              now: Effect.sync(() => access.get(requester)!),
+              now: Effect.sync(() => ({ _tag: access.get(requester)! })),
             }),
           );
         const waiting = yield* Effect.all(
           [refreshAs("lowered"), refreshAs("lowered"), refreshAs("kept")],
           { concurrency: "unbounded" },
         ).pipe(Effect.forkScoped({ startImmediately: true }));
-        access.set("lowered", { _tag: "none" });
+        access.set("lowered", "none");
         yield* Deferred.succeed(finish, undefined);
         yield* Fiber.join(running);
         yield* Fiber.join(waiting);

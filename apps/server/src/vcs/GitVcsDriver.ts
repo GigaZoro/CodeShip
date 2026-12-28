@@ -443,6 +443,15 @@ export type RepositoryHooksPolicy =
   | { readonly _tag: "approved-push"; readonly digest: string | null };
 
 /**
+ * What a live policy can answer. Not "approved-push": the driver prepares those hooks after it asked, and the answer
+ * could change meanwhile.
+ */
+export type LiveRepositoryHooksPolicy = Exclude<
+  RepositoryHooksPolicy,
+  { readonly _tag: "approved-push" }
+>;
+
+/**
  * The policy of a caller whose answer can change while its work waits, such as a thread a person
  * takes out of Full access: `now` is asked again as each Git command starts. Callers with the same
  * `requester` may share queued work.
@@ -450,7 +459,7 @@ export type RepositoryHooksPolicy =
 export interface LiveRepositoryHooks {
   readonly _tag: "live";
   readonly requester: string;
-  readonly now: Effect.Effect<RepositoryHooksPolicy>;
+  readonly now: Effect.Effect<LiveRepositoryHooksPolicy>;
 }
 
 export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy | LiveRepositoryHooks>(

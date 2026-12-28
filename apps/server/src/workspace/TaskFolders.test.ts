@@ -1006,7 +1006,7 @@ it.live("runs no checkout hook for a caller who lost Full access while the base 
               requester: branch,
               now: fileSystem.exists(ran).pipe(
                 Effect.orDie,
-                Effect.map((fetched): GitVcsDriver.RepositoryHooksPolicy =>
+                Effect.map((fetched): GitVcsDriver.LiveRepositoryHooksPolicy =>
                   fetched && loses ? { _tag: "none" } : { _tag: "all" },
                 ),
               ),

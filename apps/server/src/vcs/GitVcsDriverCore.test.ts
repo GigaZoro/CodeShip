@@ -66,6 +66,7 @@ import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 
 import * as Tracer from "effect/Tracer";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as ServerConfig from "../config.ts";
 import { autoPullProjects } from "../serverRuntimeStartup.ts";
@@ -5571,6 +5572,56 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.isTrue(NodeFS.existsSync(late));
         assert.equal(repo.hooksRun(), "pre-push\n");
       }),
+    );
+
+    it.effect.each(["darwin", "win32"] as const)(
+      "runs no hooks for a caller who lost them while Git was looked up on %s",
+      (platform) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const started: Array<ChildProcess.StandardCommand["args"]> = [];
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(HostProcess.Platform, platform),
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) =>
+                Effect.sync(() => {
+                  if (ChildProcess.isStandardCommand(command)) started.push(command.args);
+                  return makeSuccessfulHandle("");
+                }),
+              ),
+            ),
+          );
+          let policy: "all" | "none" = "all";
+          const args = ["worktree", "add", "../topic"];
+          const addWorktree = driver
+            .execute({ operation: "GitVcsDriverTest.addWorktree", cwd, args })
+            .pipe(
+              Effect.provideService(HostProcess.Platform, platform),
+              Effect.provideService(GitVcsDriver.RepositoryHooks, {
+                _tag: "live",
+                requester: "thread",
+                now: Effect.sync(() => ({ _tag: policy })),
+              }),
+            );
+          const gitFile = platform === "win32" ? "C:\\Git\\cmd\\git.exe" : "/opt/git/bin/git";
+          const lookUpGit = (whileLookingUp: () => void) =>
+            Effect.provideService(SpawnExecutableResolution, async () => {
+              whileLookingUp();
+              return gitFile;
+            });
+
+          yield* addWorktree.pipe(lookUpGit(() => {}));
+          assert.deepEqual(started, [args]);
+          started.length = 0;
+
+          yield* addWorktree.pipe(
+            lookUpGit(() => {
+              policy = "none";
+            }),
+          );
+          assert.deepEqual(started.at(-1), ["-c", "core.hooksPath=/dev/null", ...args]);
+        }),
     );
 
     /** `repoToPush` with a `pre-push` hook, and its approved push by a driver over `services`. */

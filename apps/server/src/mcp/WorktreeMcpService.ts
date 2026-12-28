@@ -173,8 +173,8 @@ const make = Effect.gen(function* () {
       _tag: "live",
       requester: scope.thread.threadId,
       now: projectCommandsForScope(scope).pipe(
-        Effect.map((policy): GitVcsDriver.RepositoryHooksPolicy =>
-          policy === "permitted" ? { _tag: "all" } : { _tag: "none" },
+        Effect.map((commands): GitVcsDriver.LiveRepositoryHooksPolicy =>
+          commands === "permitted" ? { _tag: "all" } : { _tag: "none" },
         ),
       ),
     });
