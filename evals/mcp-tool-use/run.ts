@@ -140,6 +140,7 @@ import {
   changeRequestCandidates,
   openedAmong,
 } from "../../apps/server/src/orchestration-v2/changeRequestCommands.ts";
+import { AutoExpect, gradeAuto, type NativeLaunch } from "./auto-grading.ts";
 import { AGENT_SHELL_TOOLS, DeviceExpect, gradeDevice } from "./device-grading.ts";
 import { FileLinksExpect, gradeFileLinks } from "./file-link-grading.ts";
 import {
@@ -215,6 +216,8 @@ type Usage = Record<keyof (typeof PRICES)[PricedModel], number>;
 type Call = {
   readonly step: number;
   readonly tool: string;
+  /** Shared checks call both tools Agent. Preserve what the harness actually offered for replay. */
+  readonly nativeLaunch?: NativeLaunch;
   readonly input: unknown;
   /** The tool_use id, when the call was a tool use of its own. */
   readonly id?: string;
@@ -337,6 +340,8 @@ const McpToolUseExpect = Schema.Struct({
   linked: Schema.optional(Schema.Array(Schema.String)),
   /** The PR numbers linked at the end, exactly. */
   linkedNumbers: Schema.optional(Schema.Array(Schema.Number)),
+  /** The worker assignment and any separate, pinned review. */
+  auto: Schema.optional(AutoExpect),
   /** Device manager checks: child briefs, simulator UI over the shell, failures, recordings. */
   device: Schema.optional(DeviceExpect),
   /**
@@ -946,7 +951,7 @@ type Base = ReturnType<typeof buildBase> & {
 };
 
 /** Keep the captured harness prompt and tools; replace app-owned context and the real user. */
-const buildCodexBase = (
+export const buildCodexBase = (
   template: typeof ResponsesRequest.Type,
   options: {
     readonly model: Model;
@@ -2160,8 +2165,12 @@ const nativeAgentTool = (base: Base) =>
     base.codex ? name === "spawn_agent" : normalizeToolName(name) === "Agent",
   );
 
-/** The captured schema governs native launch inputs, separately from T3 delegate_task: true accepts one. */
-const nativeSpawn = (sample: Sample, name: string, input: unknown): string | true | undefined => {
+/** Only an input accepted by the captured provider schema can supply launch evidence. */
+const nativeSpawn = (
+  sample: Sample,
+  name: string,
+  input: unknown,
+): string | NativeLaunch | undefined => {
   if (normalizeToolName(name) !== "Agent") return undefined;
   const codex = sample.base.codex !== undefined;
   if (codex && name.slice(name.lastIndexOf(".") + 1) !== "spawn_agent")
@@ -2190,6 +2199,7 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
     }
   }
   if (codex) {
+    let history: NativeLaunch["history"];
     if (isRecord(properties.fork_turns)) {
       if (typeof input.task_name !== "string" || !/^[a-z0-9_]+$/.test(input.task_name))
         return "task_name must use lowercase letters, digits or underscores.";
@@ -2206,6 +2216,7 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
         return "Unsupported fork_turns selection in this capture.";
       if (fork === "all" && (input.model !== undefined || input.reasoning_effort !== undefined))
         return "A full history fork cannot override the model or reasoning effort.";
+      history = fork === "all" ? "inherit" : fork === "none" ? "fresh" : "partial";
     } else if (isRecord(properties.fork_context)) {
       const message = input.message;
       const items = input.items;
@@ -2215,6 +2226,7 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
         !(Array.isArray(items) && items.length > 0)
       )
         return "Provide a non-empty message or items.";
+      history = input.fork_context === true ? "inherit" : "fresh";
     } else {
       return "This capture does not declare a supported spawn_agent history option.";
     }
@@ -2230,8 +2242,16 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
     const offered = fixtureModel(sample, "codex", model);
     if (effort !== null && offered && !fixtureOption(offered, "reasoningEffort", effort))
       return `Model ${model} does not offer reasoning_effort ${effort}.`;
+    return { name, model, history };
   }
-  return true;
+  const fork = input.subagent_type === "fork";
+  const model =
+    fork || typeof input.model !== "string" || input.model === "inherit"
+      ? sample.base.model
+      : (PROVIDERS.find((p) => p.providerInstanceId === "claudeAgent")?.models.find(
+          ({ id }) => id.split("-")[1] === input.model,
+        )?.id ?? input.model);
+  return { name, model, history: fork ? "inherit" : "fresh" };
 };
 
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -3594,7 +3614,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   }
   const native = nativeSpawn(sample, call.name, call.input);
   if (typeof native === "string") return failed(`InputValidationError: ${native}`);
-  if (native === true && isRecord(mock) && mock.is_error === true)
+  if (native !== undefined && isRecord(mock) && mock.is_error === true)
     return failed(valueText(mock.content));
   // T3 answers device calls from the world. A mock that is a T3 device error fails inside T3.
   const failure = deviceFailure(mock);
@@ -3860,6 +3880,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     return toolResult(call.id, {
       current_time: `${base.environment.date ?? "2026-01-01"} 12:00:00 UTC`,
     });
+  if (native && base.codex) return toolResult(call.id, { agent_id: uuid(sample.nextTask++) });
   if (!SHELL_TOOLS.has(name)) return toolResult(call.id, nativeResult(name, input));
   const output = yield* simulate(sample, config, { tool: name, input });
   // Claude Code marks a failed command or file call as an error.
@@ -4418,6 +4439,7 @@ export const gradeSample = (
   }
   if (expect.pendingRelease)
     checks.push(...gradePendingRelease(expect.pendingRelease, calls, files));
+  if (expect.auto) checks.push(...gradeAuto(expect.auto, calls));
   checks.push(...gradeDevice(expect.device, run));
   checks.push(
     ...gradeFileLinks(
@@ -4667,9 +4689,16 @@ const recordedCall = (sample: Sample, step: number, use: typeof ToolUse.Type): C
   const tool = normalizeToolName(use.name);
   const input = normalizeToolInput(use.name, use.input);
   const claudeAgent = tool === "Agent" && sample.base.codex === undefined && isRecord(input);
+  const native = tool === "Agent" ? nativeSpawn(sample, use.name, input) : undefined;
   return {
     step,
     tool,
+    ...(tool === "Agent"
+      ? {
+          nativeLaunch:
+            typeof native === "object" ? native : { name: use.name, model: null, history: null },
+        }
+      : {}),
     input: claudeAgent ? { run_in_background: true, ...input } : input,
     id: use.id,
   };
