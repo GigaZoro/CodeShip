@@ -1,5 +1,6 @@
 import { CommandId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import {
   type Project,
   PROJECT_TRACKED_FOLDERS_MAX,
@@ -23,6 +24,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import * as ServerConfig from "../config.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -52,6 +54,11 @@ import {
   sameProjectFolders,
 } from "../workspace/WorkspaceFolders.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import {
+  decodeReleaseRequest,
+  getWorkspaceInDatabase,
+  WorktreeOwnershipStore,
+} from "../workspace/WorktreeOwnershipStore.ts";
 
 export interface ProjectCreateInput extends ProjectCreatePayload {
   readonly commandId: CommandId;
@@ -213,6 +220,8 @@ export const make = Effect.gen(function* () {
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const worktreeOwnership = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  const { dbPath } = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
@@ -511,6 +520,26 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // Without a branch, only a finished release that saved this thread's commit proves that turn start
+  // can recreate the checkout.
+  const detachedSaveOwner = Effect.fn("ProjectService.detachedSaveOwner")(function* (
+    cwd: string,
+    threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  ) {
+    const row = Option.isSome(worktreeOwnership)
+      ? yield* worktreeOwnership.value.getWorkspace(cwd)
+      : yield* getWorkspaceInDatabase(dbPath, cwd);
+    if (row?.releaseStage !== "released" && row?.releaseStage !== "restoring") return undefined;
+    if (row.requestJson === null) return undefined;
+    const { savedWork, threadId, family } = yield* decodeReleaseRequest(row.requestJson);
+    if (savedWork?.detached !== true) return undefined;
+    return threads.find(
+      ({ id, projectId }) =>
+        projectId === savedWork.projectId &&
+        (id === threadId || family?.some((member) => member.threadId === id) === true),
+    );
+  });
+
   const workspaceScanDirectory = Effect.fn("ProjectService.workspaceScanDirectory")(
     function* (cwd: string) {
       if (yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true))) return cwd;
@@ -518,9 +547,10 @@ export const make = Effect.gen(function* () {
       const snapshot = yield* Effect.flatten(
         threadProjections.readShellSnapshot({ worktreePath: cwd }),
       );
-      const thread = [...snapshot.threads, ...snapshot.archivedThreads].find(
-        (candidate) => candidate.branch !== null,
-      );
+      const threads = [...snapshot.threads, ...snapshot.archivedThreads];
+      const thread =
+        threads.find((candidate) => candidate.branch !== null) ??
+        (yield* detachedSaveOwner(cwd, threads));
       if (thread === undefined) return cwd;
       return Option.getOrUndefined(yield* readRow(thread.projectId))?.workspaceRoot ?? cwd;
     },

@@ -30,6 +30,8 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { WorktreeRecreateError } from "../workspace/WorkspaceGuardService.ts";
+import { GitCommandError } from "@t3tools/contracts/git";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -721,6 +723,48 @@ it.effect("terminalizes a process-bound claim when success settlement fails", ()
     assert.include(terminalError, "after execution started");
     assert.include(terminalError, "simulated success settlement failure");
   }),
+);
+
+it.effect(
+  "preserves the original authorized run beyond the last attempt during a capacity wait",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const layer = layerExecutorFor({
+        events,
+        start: () =>
+          Effect.fail(
+            new ProviderTurnStartService.ProviderTurnStartError({
+              runId,
+              attemptId,
+              rootNodeId: restartRootNodeId,
+              cause: new WorktreeRecreateError({
+                worktreePath: "/worktree",
+                branch: "branch",
+                cause: new GitCommandError({
+                  operation: "restore",
+                  cwd: "/repo",
+                  command: "add",
+                  detail: "Insufficient space",
+                  reason: "disk_full",
+                  freeBytes: 10,
+                }),
+              }),
+            }),
+          ),
+      });
+      const effect: EffectOutbox.OrchestrationEffectV2 = {
+        ...restartEffect(now, { type: "detach" }),
+        request: { type: "provider-turn.start", runId },
+      };
+      const result = yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        return yield* Effect.exit(executor.execute(effect, { willRetry: false }));
+      }).pipe(Effect.provide(layer));
+      assert.deepEqual(yield* Ref.get(events), []);
+      assert.isTrue(Exit.isFailure(result));
+    }),
 );
 
 it.effect.each([
