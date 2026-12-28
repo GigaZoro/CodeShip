@@ -294,11 +294,14 @@ function readAliasReleases(
     const { slug, version } = release;
     if (resolveClaudeCatalogModel(catalog.unscoped ?? catalog, slug)) return [];
     // Reported by its own id too, it launches as that id, unless settings point the id elsewhere.
-    const source =
-      reportedModels.find(
-        ({ value, resolvedModel }) =>
-          value.trim() === slug && readClaudeRelease(resolvedModel ?? value)?.slug === slug,
-      ) ?? info;
+    // The id can be reported twice, so one row that redirects it is enough to rule it out.
+    const own = reportedModels.filter(({ value }) => value.trim() === slug);
+    const ownRunsRelease = own.every(
+      ({ value, resolvedModel }) => readClaudeRelease(resolvedModel ?? value)?.slug === slug,
+    );
+    const source = ownRunsRelease
+      ? (own.find(({ resolvedModel }) => resolvedModel) ?? own[0] ?? info)
+      : info;
     const customCapabilities = custom.find((entry) => entry.slug === slug)?.capabilities;
     const familyName = `${family[0]!.toUpperCase()}${family.slice(1)}`;
     return [

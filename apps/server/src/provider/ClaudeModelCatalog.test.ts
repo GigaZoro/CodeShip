@@ -287,7 +287,8 @@ describe("Claude model catalog", () => {
       supportsEffort: true,
       supportedEffortLevels: ["xhigh" as const],
     });
-    type Rows = ReadonlyArray<ReturnType<typeof row>>;
+    type Row = ReturnType<typeof row>;
+    type Rows = ReadonlyArray<Omit<Row, "resolvedModel"> & Partial<Pick<Row, "resolvedModel">>>;
     type Custom = Parameters<typeof scopeClaudeModelCatalog>[1];
     // The status check routes the whole catalog; a turn routes the one scoped to custom models.
     const listed = (rows: Rows, custom: Custom = []) => {
@@ -368,14 +369,34 @@ describe("Claude model catalog", () => {
       }
     });
 
+    it("takes the options of the own-id row that names its model when the id is reported twice", () => {
+      const named = { ...row(latest, us), supportsEffort: false };
+      const { resolvedModel: _, ...unresolved } = row(latest, us);
+      for (const repeated of [
+        [named, unresolved],
+        [unresolved, named],
+      ]) {
+        const rows = [row("opus", us), ...repeated];
+        assert.strictEqual(sent(latest, rows), latest);
+        const releases = listed(rows).filter(({ slug }) => slug === latest);
+        assert.lengthOf(releases, 1);
+        assert.isEmpty(releases[0]?.capabilities?.optionDescriptors ?? []);
+      }
+    });
+
     it.each(["claude-sonnet-5-5", current, "claude-opus-9-9", `${us}-extra`])(
       "launches by the alias when the release's own id is reported to run another model (%s)",
       (elsewhere) => {
         const alias = row("opus", us);
         const redirected = { ...row(latest, elsewhere), supportsEffort: false };
+        const { resolvedModel: _, ...unresolved } = row(latest, us);
         for (const rows of [
           [alias, redirected],
           [redirected, alias],
+          ...[unresolved, row(latest, us)].flatMap((repeated) => [
+            [alias, redirected, repeated],
+            [repeated, redirected, alias],
+          ]),
         ]) {
           assert.strictEqual(auto(rows), latest);
           assert.strictEqual(sent(latest, rows), "opus");
