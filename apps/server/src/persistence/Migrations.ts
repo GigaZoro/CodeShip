@@ -251,6 +251,7 @@ import CodeShipMigration0110 from "./CodeShipMigrations/110_CaptureAuditIndexes.
 import CodeShipMigration0111 from "./CodeShipMigrations/111_ScheduledTaskIntent.ts";
 import CodeShipMigration0112 from "./CodeShipMigrations/112_RefreshThreadWorkIdentity.ts";
 import CodeShipMigration0113 from "./CodeShipMigrations/113_GrantStopHistory.ts";
+import CodeShipMigration0114 from "./CodeShipMigrations/114_WorktreeReleaseClaim.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -489,6 +490,7 @@ const codeShipMigrationEntries = [
   [111, "ScheduledTaskIntent", CodeShipMigration0111],
   [112, "RefreshThreadWorkIdentity", CodeShipMigration0112],
   [113, "GrantStopHistory", CodeShipMigration0113],
+  [114, "WorktreeReleaseClaim", CodeShipMigration0114],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

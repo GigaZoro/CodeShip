@@ -425,6 +425,45 @@ test("resuming after a sync-lease wait on unchanged main reuses the earlier Wind
   }
 });
 
+test("a sync-lease wait keeps no private checkout", async () => {
+  const { root, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    const lease = { cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN };
+    let checkout = null;
+    let keptDuringWait = null;
+
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      syncWaitMaxMs: 60_000,
+      syncWaitPollMs: 10,
+      check: (_turn, _base, _budgetSeconds, directory) => {
+        if (checkout === null) {
+          checkout = directory;
+          assert.equal(fs.existsSync(checkout), true);
+          const claimed = claimSyncLease({ ...lease, paths: ["contested.txt"], now: () => LIVE });
+          assert.equal(claimed.held, true);
+        }
+        return true;
+      },
+      onSyncWaitPoll: () => {
+        if (keptDuringWait !== null) return;
+        keptDuringWait = fs.existsSync(checkout);
+        assert.equal(releaseSyncLease(lease), true);
+      },
+      report: () => {},
+    });
+
+    assert.equal(result.status, "landed");
+    assert.equal(keptDuringWait, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a short origin outage after preWaitCheck or during localSlotWait does not abort the landing", async () => {
   const { root, git, clone, commit } = setup();
   try {
