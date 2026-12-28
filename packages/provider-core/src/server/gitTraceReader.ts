@@ -302,7 +302,7 @@ function recordedGitDir(summary: Trace2SidSummary): string | null | undefined {
   if (summary.commands.every(({ hierarchy }) => hierarchy.includes("/"))) return null;
   // Git says "." in a bare repository. Beside a work tree, a relative one means that the settings of
   // this repository name the work tree (core.worktree), which then says nothing about the repository.
-  return gitDir === "." && !summary.hasDefRepo ? null : undefined;
+  return gitDir === "." && summary.defRepoPaths.length === 0 ? null : undefined;
 }
 
 /** The variables whose value must be the one the chat was launched with, or null when one is refused. */
@@ -329,16 +329,26 @@ export interface ParsedGitGlobalArgv {
 }
 
 export function parseGitGlobalArgv(argv: ReadonlyArray<string>): ParsedGitGlobalArgv {
+  const globalTargetPaths: Array<string> = [];
+  const configKeys: Array<string> = [];
+  let canaryRunKey: string | null = null;
+  let hasExecPathOption = false;
+  const parsed = (
+    subcommand: string | null,
+    subcommandArgs: ReadonlyArray<string> = [],
+    invalidGlobalOption = false,
+  ): ParsedGitGlobalArgv => ({
+    subcommand,
+    subcommandArgs,
+    globalTargetPaths,
+    configKeys,
+    canaryRunKey,
+    hasExecPathOption,
+    invalidGlobalOption,
+  });
+  const invalid = () => parsed(null, [], true);
   if (argv.length === 0) {
-    return {
-      subcommand: null,
-      subcommandArgs: [],
-      globalTargetPaths: [],
-      configKeys: [],
-      canaryRunKey: null,
-      hasExecPathOption: false,
-      invalidGlobalOption: false,
-    };
+    return parsed(null);
   }
   const exe =
     argv[0]!
@@ -348,68 +358,24 @@ export function parseGitGlobalArgv(argv: ReadonlyArray<string>): ParsedGitGlobal
       ?.replace(/\.exe$/i, "")
       .toLowerCase() ?? "";
   if (exe.startsWith("git-") && exe.length > "git-".length) {
-    return {
-      subcommand: exe.slice("git-".length),
-      subcommandArgs: argv.slice(1),
-      globalTargetPaths: [],
-      configKeys: [],
-      canaryRunKey: null,
-      hasExecPathOption: false,
-      invalidGlobalOption: false,
-    };
+    return parsed(exe.slice("git-".length), argv.slice(1));
   }
-  const globalTargetPaths: Array<string> = [];
-  const configKeys: Array<string> = [];
-  let canaryRunKey: string | null = null;
-  let hasExecPathOption = false;
   let index = 1;
   while (index < argv.length) {
     const token = argv[index]!;
     if (token === "--") {
-      return {
-        subcommand: null,
-        subcommandArgs: [],
-        globalTargetPaths,
-        configKeys,
-        canaryRunKey,
-        hasExecPathOption,
-        invalidGlobalOption: true,
-      };
+      return invalid();
     }
     if (token === "--version" || token === "-v") {
-      return {
-        subcommand: "version",
-        subcommandArgs: argv.slice(index + 1),
-        globalTargetPaths,
-        configKeys,
-        canaryRunKey,
-        hasExecPathOption,
-        invalidGlobalOption: false,
-      };
+      return parsed("version", argv.slice(index + 1));
     }
     if (token === "--help" || token === "-h") {
-      return {
-        subcommand: "help",
-        subcommandArgs: argv.slice(index + 1),
-        globalTargetPaths,
-        configKeys,
-        canaryRunKey,
-        hasExecPathOption,
-        invalidGlobalOption: false,
-      };
+      return parsed("help", argv.slice(index + 1));
     }
     if (GLOBAL_GIT_OPTIONS_WITH_VALUE.has(token)) {
       const value = argv[index + 1];
       if (value === undefined) {
-        return {
-          subcommand: null,
-          subcommandArgs: [],
-          globalTargetPaths,
-          configKeys,
-          canaryRunKey,
-          hasExecPathOption,
-          invalidGlobalOption: true,
-        };
+        return invalid();
       }
       if ((token === "-C" || token === "--work-tree" || token === "--git-dir") && value !== "") {
         globalTargetPaths.push(value);
@@ -459,43 +425,11 @@ export function parseGitGlobalArgv(argv: ReadonlyArray<string>): ParsedGitGlobal
       continue;
     }
     if (token.startsWith("-")) {
-      return {
-        subcommand: null,
-        subcommandArgs: [],
-        globalTargetPaths,
-        configKeys,
-        canaryRunKey,
-        hasExecPathOption,
-        invalidGlobalOption: true,
-      };
+      return invalid();
     }
-    return {
-      subcommand: token,
-      subcommandArgs: argv.slice(index + 1),
-      globalTargetPaths,
-      configKeys,
-      canaryRunKey,
-      hasExecPathOption,
-      invalidGlobalOption: false,
-    };
+    return parsed(token, argv.slice(index + 1));
   }
-  return {
-    subcommand: null,
-    subcommandArgs: [],
-    globalTargetPaths,
-    configKeys,
-    canaryRunKey,
-    hasExecPathOption,
-    invalidGlobalOption: false,
-  };
-}
-
-function extractSubcommandArgs(
-  argv: ReadonlyArray<string>,
-  expectedName: string,
-): ReadonlyArray<string> | null {
-  const parsed = parseGitGlobalArgv(argv);
-  return parsed.subcommand === expectedName ? parsed.subcommandArgs : null;
+  return parsed(null);
 }
 
 const FETCH_OPTIONS_WITH_VALUE = new Set([
@@ -962,6 +896,16 @@ const READ_ONLY_COMMAND_DENIED: ReadOnlyGitCommandInspection = {
   explicitFetchRemote: null,
 };
 
+const READS_REPOSITORY: ReadOnlyGitCommandInspection = {
+  readOnly: true,
+  requiresRepoReference: true,
+  explicitFetchRemote: null,
+};
+const READS_ANYWHERE: ReadOnlyGitCommandInspection = {
+  ...READS_REPOSITORY,
+  requiresRepoReference: false,
+};
+
 function inspectReadOnlyGitCommand(
   name: string,
   hierarchy: string,
@@ -973,7 +917,7 @@ function inspectReadOnlyGitCommand(
 
   // Global query flags such as `git --html-path` emit `_query_` with no subcommand.
   if (name === "_query_" && hierarchy === "_query_" && parsed.subcommand === null) {
-    return { readOnly: true, requiresRepoReference: false, explicitFetchRemote: null };
+    return READS_ANYWHERE;
   }
 
   // Real Git HTTPS/HTTP/FTP fetches and ls-remote spawn `_run_dashed_` -> `remote-curl`,
@@ -984,7 +928,7 @@ function inspectReadOnlyGitCommand(
     (hierarchy === "fetch/_run_dashed_" || hierarchy === "ls-remote/_run_dashed_")
   ) {
     return parsed.subcommand !== null && REMOTE_CURL_HELPER_SUBCOMMANDS.has(parsed.subcommand)
-      ? { readOnly: true, requiresRepoReference: false, explicitFetchRemote: null }
+      ? READS_ANYWHERE
       : READ_ONLY_COMMAND_DENIED;
   }
   if (
@@ -995,27 +939,27 @@ function inspectReadOnlyGitCommand(
       hierarchy === "ls-remote/remote-curl")
   ) {
     return parsed.subcommand !== null && REMOTE_CURL_HELPER_SUBCOMMANDS.has(parsed.subcommand)
-      ? { readOnly: true, requiresRepoReference: false, explicitFetchRemote: null }
+      ? READS_ANYWHERE
       : READ_ONLY_COMMAND_DENIED;
   }
   if (
     name === "upload-pack" &&
     (hierarchy.startsWith("fetch/") || hierarchy.startsWith("ls-remote/"))
   ) {
-    return { readOnly: true, requiresRepoReference: false, explicitFetchRemote: null };
+    return READS_ANYWHERE;
   }
   if (hierarchy.startsWith("fetch/") && FETCH_INTERNAL_GIT_COMMANDS.has(name)) {
-    return { readOnly: true, requiresRepoReference: false, explicitFetchRemote: null };
+    return READS_ANYWHERE;
   }
 
-  const subArgs = extractSubcommandArgs(argv, name);
+  const subArgs = parsed.subcommand === name ? parsed.subcommandArgs : null;
   if (UNCONDITIONAL_READ_ONLY_GIT_COMMANDS.has(name)) {
     const argsToCheck = subArgs ?? parsed.subcommandArgs;
     if (hasUnsafeReadOnlySubcommandOption(name, argsToCheck)) return READ_ONLY_COMMAND_DENIED;
     const repoFree =
       REPO_FREE_READ_ONLY_GIT_COMMANDS.has(name) ||
       (name === "ls-remote" && isUrlOnlyLsRemoteArgs(argsToCheck));
-    return { readOnly: true, requiresRepoReference: !repoFree, explicitFetchRemote: null };
+    return repoFree ? READS_ANYWHERE : READS_REPOSITORY;
   }
   if (subArgs === null) return READ_ONLY_COMMAND_DENIED;
   if (hasUnsafeReadOnlySubcommandOption(name, subArgs)) return READ_ONLY_COMMAND_DENIED;
@@ -1023,22 +967,13 @@ function inspectReadOnlyGitCommand(
     case "fetch": {
       const inspected = inspectReadOnlyFetchArgs(subArgs);
       return inspected.ok
-        ? {
-            readOnly: true,
-            requiresRepoReference: true,
-            explicitFetchRemote: inspected.explicitDestinationRemote,
-          }
+        ? { ...READS_REPOSITORY, explicitFetchRemote: inspected.explicitDestinationRemote }
         : READ_ONLY_COMMAND_DENIED;
     }
     case "config": {
       const inspected = inspectReadOnlyConfigArgs(subArgs);
-      return inspected.ok
-        ? {
-            readOnly: true,
-            requiresRepoReference: !inspected.repoFree,
-            explicitFetchRemote: null,
-          }
-        : READ_ONLY_COMMAND_DENIED;
+      if (!inspected.ok) return READ_ONLY_COMMAND_DENIED;
+      return inspected.repoFree ? READS_ANYWHERE : READS_REPOSITORY;
     }
     case "remote": {
       let idx = 0;
@@ -1047,24 +982,18 @@ function inspectReadOnlyGitCommand(
       }
       const sub = subArgs[idx];
       return sub === undefined || sub === "get-url" || sub === "show"
-        ? { readOnly: true, requiresRepoReference: true, explicitFetchRemote: null }
+        ? READS_REPOSITORY
         : READ_ONLY_COMMAND_DENIED;
     }
     case "worktree":
-      return subArgs[0] === "list"
-        ? { readOnly: true, requiresRepoReference: true, explicitFetchRemote: null }
-        : READ_ONLY_COMMAND_DENIED;
+      return subArgs[0] === "list" ? READS_REPOSITORY : READ_ONLY_COMMAND_DENIED;
     case "branch":
-      return isReadOnlyBranchArgs(subArgs)
-        ? { readOnly: true, requiresRepoReference: true, explicitFetchRemote: null }
-        : READ_ONLY_COMMAND_DENIED;
+      return isReadOnlyBranchArgs(subArgs) ? READS_REPOSITORY : READ_ONLY_COMMAND_DENIED;
     case "tag":
-      return isReadOnlyTagArgs(subArgs)
-        ? { readOnly: true, requiresRepoReference: true, explicitFetchRemote: null }
-        : READ_ONLY_COMMAND_DENIED;
+      return isReadOnlyTagArgs(subArgs) ? READS_REPOSITORY : READ_ONLY_COMMAND_DENIED;
     case "stash":
       return subArgs[0] === "list" || subArgs[0] === "show"
-        ? { readOnly: true, requiresRepoReference: true, explicitFetchRemote: null }
+        ? READS_REPOSITORY
         : READ_ONLY_COMMAND_DENIED;
     case "submodule": {
       let idx = 0;
@@ -1072,9 +1001,7 @@ function inspectReadOnlyGitCommand(
         idx += 1;
       }
       const sub = subArgs[idx];
-      return sub === undefined || sub === "status"
-        ? { readOnly: true, requiresRepoReference: true, explicitFetchRemote: null }
-        : READ_ONLY_COMMAND_DENIED;
+      return sub === undefined || sub === "status" ? READS_REPOSITORY : READ_ONLY_COMMAND_DENIED;
     }
     default:
       return READ_ONLY_COMMAND_DENIED;
@@ -1089,7 +1016,6 @@ interface Trace2SidSummary {
   hasAbsoluteTargetPath: boolean;
   readonly environment: Record<string, string>;
   canaryRunKey: string | null;
-  hasDefRepo: boolean;
   hasAlias: boolean;
   hasExit: boolean;
   exitCode: number | null;
@@ -1164,7 +1090,6 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
         hasAbsoluteTargetPath: false,
         environment: {},
         canaryRunKey: null,
-        hasDefRepo: false,
         hasAlias: false,
         hasExit: false,
         exitCode: null,
@@ -1204,7 +1129,6 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
         summary.commands.push({ name: record.name, hierarchy: record.hierarchy });
         break;
       case "def_repo":
-        summary.hasDefRepo = true;
         if (typeof record.worktree !== "string" || record.worktree === "") return denied;
         referencedPaths.add(record.worktree);
         summary.defRepoPaths.push(record.worktree);
@@ -1230,7 +1154,7 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
   for (const summary of bySid.values()) {
     if (!endsWithNewline && !isDetachedFetchMaintenance(summary.commands)) return denied;
     if (summary.commands.length === 0) {
-      if (summary.hasDefRepo || summary.hasAlias || !summary.hasExit) return denied;
+      if (summary.defRepoPaths.length > 0 || summary.hasAlias || !summary.hasExit) return denied;
       continue;
     }
     const gitDir = recordedGitDir(summary);
@@ -1255,7 +1179,11 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
         });
       }
     }
-    if (requiresRepoReference && !summary.hasDefRepo && !summary.hasAbsoluteTargetPath) {
+    if (
+      requiresRepoReference &&
+      summary.defRepoPaths.length === 0 &&
+      !summary.hasAbsoluteTargetPath
+    ) {
       return denied;
     }
     if (
