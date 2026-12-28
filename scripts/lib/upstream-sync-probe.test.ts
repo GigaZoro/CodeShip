@@ -536,7 +536,8 @@ describe("a fixture repository", () => {
       const blob = git("rev-parse", "HEAD:a.txt");
       const names = (start: string) => Array.from({ length: 10 }, (_, i) => `${start}\x1f${i}`);
       const [before, after] = [names("b".repeat(40)), names("\x01")];
-      // Staged alone, for a file system that has no such names.
+      // Staged alone, for a file system that has no such names. Git for Windows refuses even that without this setting.
+      git("config", "core.protectNTFS", "false");
       const add = (files: ReadonlyArray<string>) =>
         files.flatMap((file) => ["--add", "--cacheinfo", `100644,${blob},${file}`]);
       git("update-index", ...add(before));
