@@ -15,6 +15,7 @@ import {
   type TestSpecification,
 } from "vite-plus/test/node";
 import {
+  CHANGED_MODULE_CACHE_ENV,
   CHECKOUT_HEAD_ENV,
   relativeTestPath,
   TEST_FILES_MARKER,
@@ -510,6 +511,23 @@ export function unstartedWindowsFile(
   return files.find((file) => NodePath.win32.resolve(file) === path);
 }
 
+/** The group's private module cache, dropped from `env` so that a runner its tests start does not write there. */
+export function takeModuleCache(env: NodeJS.ProcessEnv) {
+  const moduleCache = env[CHANGED_MODULE_CACHE_ENV];
+  delete env[CHANGED_MODULE_CACHE_ENV];
+  return moduleCache;
+}
+
+/** The environment of a worker retry, which stands in for its group and so takes the group's module cache. */
+export const workerRetryEnv = (
+  env: NodeJS.ProcessEnv,
+  moduleCache: string | undefined,
+): NodeJS.ProcessEnv => ({
+  ...env,
+  T3_TEST_WORKER_RETRY: "1",
+  ...(moduleCache ? { [CHANGED_MODULE_CACHE_ENV]: moduleCache } : {}),
+});
+
 async function runCachedTestGroup(args: string[]) {
   // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
   // Windows job names has to run (`--require-all`).
@@ -548,6 +566,8 @@ async function runCachedTestGroup(args: string[]) {
   if (filters.some((filter) => filter.includes(":"))) options.includeTaskLocation ??= true;
   if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= true;
   const baseTmp = checkChanged ? NodeOS.tmpdir() : undefined;
+  const moduleCache = checkChanged ? takeModuleCache(process.env) : undefined;
+  if (moduleCache) options.fsModuleCachePath = moduleCache;
   // Only check:changed passes the commit; test:cached groups don't key on HEAD.
   // Keep Git trace2 files in baseTmp so tests inspecting os.tmpdir() never see or disturb them.
   const checkGitTrace = baseTmp !== undefined ? traceCheckoutGit(baseTmp) : undefined;
@@ -764,7 +784,7 @@ async function runCachedTestGroup(args: string[]) {
         {
           stdio: "inherit",
           timeout: 15 * 60_000,
-          env: { ...process.env, T3_TEST_WORKER_RETRY: "1" },
+          env: workerRetryEnv(process.env, moduleCache),
         },
       );
       if (retry.status === 0) {
