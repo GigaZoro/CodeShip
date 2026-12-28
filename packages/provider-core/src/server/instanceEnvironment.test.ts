@@ -172,6 +172,7 @@ describe("mergeProviderInstanceEnvironment", () => {
             PATH: "/usr/bin",
             git_trace2_event: "/inherited/trace",
             GIT_TRACE2_MAX_FILES: "50",
+            GIT_TRACE2_ENV_VARS: "INHERITED",
           },
         );
         expect(merged).toEqual({

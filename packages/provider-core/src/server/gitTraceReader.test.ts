@@ -16,15 +16,19 @@ import {
   inspectTrace2File,
   isSafeGitConfigOverrideKey,
   judgeTrace2Files,
+  launchValuesOf,
   parseGitGlobalArgv,
   TRACE2_CANARY_CONFIG_KEY,
 } from "./gitTraceReader.ts";
 
 const RUN_KEY = "a".repeat(64);
 
-/** Judges records of a chat; a run that is named must have reported how it was launched. */
-const judge = (records: ReadonlyArray<string>, runKeys: ReadonlyArray<string> = []) =>
-  judgeTrace2Files(records.map(inspectTrace2File), new Set(runKeys), []);
+/** Judges records of a chat; a run that is named must have reported its launch. */
+const judge = (
+  records: ReadonlyArray<string>,
+  runKeys: ReadonlyArray<string> = [],
+  knownValues: ReadonlyArray<string> = [],
+) => judgeTrace2Files(records.map(inspectTrace2File), new Set(runKeys), knownValues);
 
 /** The variables that Git reports with a command, its own list first. */
 const reported = (environment: Readonly<Record<string, string>>) =>
@@ -840,7 +844,7 @@ describe("judgeTrace2Files", () => {
     expect(judge([record]) !== null).toBe(expected);
   });
 
-  it("accepts a variable with the value that an expected run was launched with", () => {
+  it("accepts a variable only with a value that the caller knows", () => {
     const status = (home: string) =>
       traceLines([
         { event: "start", argv: ["git", "status"] },
@@ -849,29 +853,26 @@ describe("judgeTrace2Files", () => {
         { event: "cmd_name", name: "status", hierarchy: "status" },
         { event: "exit", code: 0 },
       ]);
-    const launch = (home: string, runKey = RUN_KEY) =>
+    const launch = (home: string) =>
       traceLines([
         {
           event: "start",
-          argv: ["git", "-c", `${TRACE2_CANARY_CONFIG_KEY}=${runKey}`, "--version"],
+          argv: ["git", "-c", `${TRACE2_CANARY_CONFIG_KEY}=${RUN_KEY}`, "--version"],
         },
         ...reported({ HOME: home }),
         { event: "cmd_name", name: "version", hierarchy: "version" },
         { event: "exit", code: 0 },
       ]);
-    const otherRun = "b".repeat(64);
-    expect(judge([launch("/home/me"), status("/home/me")], [RUN_KEY])).not.toBeNull();
-    expect(judge([launch("/home/me"), status("/other")], [RUN_KEY])).toBeNull();
-    // Another run may have been launched another way.
+    const known = ["HOME=/home/me"];
+    expect(judge([launch("/home/me"), status("/home/me")], [RUN_KEY], known)).not.toBeNull();
+    expect(judge([launch("/home/me"), status("/other")], [RUN_KEY], known)).toBeNull();
+    // A command can report the launch of its own run again, with any value.
     expect(
-      judge(
-        [launch("/home/me"), launch("/other", otherRun), status("/other")],
-        [RUN_KEY, otherRun],
-      ),
-    ).not.toBeNull();
-    // Nobody vouches for a run that the caller does not know.
-    expect(judge([launch("/other", otherRun), status("/other")], [])).toBeNull();
-    expect(judge([launch("/home/me"), status("/home/me")], [RUN_KEY, otherRun])).toBeNull();
+      judge([launch("/home/me"), launch("/other"), status("/other")], [RUN_KEY], known),
+    ).toBeNull();
+    expect(
+      judge([launch("/home/me"), status("/home/me")], [RUN_KEY, "b".repeat(64)], known),
+    ).toBeNull();
   });
 
   it("refuses a command whose record names no variables", () => {
@@ -1209,13 +1210,18 @@ it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
         GIT_TRACE2_EVENT: events,
         GIT_TRACE2_ENV_VARS: COMMAND_REPORT,
       });
+      const readRecords = () =>
+        NodeFS.readdirSync(events).map((name) =>
+          NodeFS.readFileSync(NodePath.join(events, name), "utf8"),
+        );
       runGit(folder, ["-c", `${TRACE2_CANARY_CONFIG_KEY}=${RUN_KEY}`, "--version"], launched);
+      const launchValues = readRecords()
+        .flatMap((raw) => inspectTrace2File(raw).canaries)
+        .flatMap(({ environment }) => launchValuesOf(environment));
       runGit(cwd, args, { ...launched, ...variables });
-      const records = NodeFS.readdirSync(events).map((name) =>
-        NodeFS.readFileSync(NodePath.join(events, name), "utf8"),
-      );
+      const records = readRecords();
       expect(records.length).toBeGreaterThan(1);
-      return judge(records, [RUN_KEY]);
+      return judge(records, [RUN_KEY], launchValues);
     };
     return { fs, folder, origin, clone, commit, record };
   });

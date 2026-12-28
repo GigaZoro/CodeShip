@@ -2742,7 +2742,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     () =>
       Effect.gen(function* () {
         const { baseDir, stateDir } = yield* ServerConfig.ServerConfig;
-        const { TRACE2_FILES_MAX, threadGitTracePaths } = yield* Effect.promise(
+        const { threadGitTraceEnvironmentEntries, threadGitTracePaths } = yield* Effect.promise(
           () => import("@t3tools/provider-core/server/threadGitTrace"),
         );
         const scratchWorkspace = NodePath.join(baseDir, "scratch", "command-runner-trace");
@@ -2763,8 +2763,8 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           worktreePath: repoWorkspace,
         });
         const printTraceCommand = isWindowsHost
-          ? '[Console]::WriteLine(($env:GIT_TRACE2_EVENT, $env:GIT_TRACE2_MAX_FILES -join "|"))'
-          : 'printf "%s|%s\\n" "${GIT_TRACE2_EVENT-}" "${GIT_TRACE2_MAX_FILES-}"';
+          ? '[Console]::WriteLine(($env:GIT_TRACE2_EVENT, $env:GIT_TRACE2_MAX_FILES, $env:GIT_TRACE2_ENV_VARS -join "|"))'
+          : 'printf "%s|%s|%s\\n" "${GIT_TRACE2_EVENT-}" "${GIT_TRACE2_MAX_FILES-}" "${GIT_TRACE2_ENV_VARS-}"';
 
         const runAndRead = (threadId: ThreadId) =>
           withServer((runner) =>
@@ -2776,6 +2776,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
               ...process.env,
               GIT_TRACE2_EVENT: "/inherited/command-runner-trace",
               GIT_TRACE2_MAX_FILES: "77",
+              GIT_TRACE2_ENV_VARS: "INHERITED",
             }),
             Effect.map((started) => NodeFS.readFileSync(started.logPath, "utf8").trim()),
           );
@@ -2784,9 +2785,13 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         const repoOutput = yield* runAndRead(repoChat.threadId);
         assert.equal(
           scratchOutput,
-          `${threadGitTracePaths(stateDir, scratchChat.threadId).eventsDir}|${TRACE2_FILES_MAX}`,
+          Object.values(
+            threadGitTraceEnvironmentEntries(
+              threadGitTracePaths(stateDir, scratchChat.threadId).eventsDir,
+            ),
+          ).join("|"),
         );
-        assert.equal(repoOutput, "|");
+        assert.equal(repoOutput, "||");
       }),
   );
 

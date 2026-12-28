@@ -5,6 +5,7 @@ import {
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { threadGitTraceEnvironmentEntries } from "@t3tools/provider-core/server/threadGitTrace";
 import type * as CodexClient from "effect-codex-app-server/client";
 import * as Effect from "effect/Effect";
 
@@ -314,7 +315,7 @@ it.effect.each([
     const resolved = yield* resolveCodexShellEnvironmentFromConfig({
       config,
       inherited: { PATH: "/usr/bin" },
-      threadSet: { GIT_TRACE2_EVENT: "/tmp/events", GIT_TRACE2_MAX_FILES: "2000" },
+      threadSet: threadGitTraceEnvironmentEntries("/tmp/events"),
       platform: "linux",
     });
     assert.strictEqual(resolved, expected);
@@ -328,13 +329,12 @@ it.effect(
       const resolved = yield* resolveCodexShellEnvironmentFromConfig({
         config: { allow_login_shell: false, features: { shell_snapshot: false } },
         inherited: { PATH: "/usr/bin" },
-        threadSet: { GIT_TRACE2_EVENT: "/tmp/events", GIT_TRACE2_MAX_FILES: "2000" },
+        threadSet: threadGitTraceEnvironmentEntries("/tmp/events"),
         platform: "linux",
       });
       assert.deepEqual(resolved, {
         PATH: "/usr/bin",
-        GIT_TRACE2_EVENT: "/tmp/events",
-        GIT_TRACE2_MAX_FILES: "2000",
+        ...threadGitTraceEnvironmentEntries("/tmp/events"),
       });
     }),
 );

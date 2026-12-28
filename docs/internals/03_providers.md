@@ -146,10 +146,13 @@ Traps that have broken multiple adapters:
   the provider's `ThreadGitTraceShellLaunch` profile, which names the shells it could start: recheck
   it against the CLI's source when its shell handling changes. The other is the environment, which
   must be every variable the agent process starts with, since the canaries run in it as it is. An
-  ACP flavor that reports none is not recorded. Claude also sources files its hooks write at any
-  time, after the canaries, from one folder per native session, so a run stops counting when that
-  folder fills or the chat moves to another session. Cursor, OpenCode and Muse Code do not record
-  Git activity, so their runs never count as recorded.
+  ACP flavor that reports none is not recorded. Values count only from the run's private marker,
+  never from the trace folder, where any command can write what looks like a canary. Claude also
+  sources files its hooks write at any time, after the canaries, from one folder per native session,
+  so a run stops counting when that folder fills or the chat moves to another session. Cursor,
+  OpenCode, Muse Code and ACP Registry agents do not record Git activity, so their runs never count
+  as recorded. What a registry or local agent does with its environment is unknown, so that holds
+  for all of them.
 
 ## Auto funding
 

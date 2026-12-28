@@ -3294,17 +3294,19 @@ it.layer(
         yield* fs.makeDirectory(scratchCwd, { recursive: true });
         yield* fs.makeDirectory(repoCwd, { recursive: true });
 
-        const { TRACE2_FILES_MAX, threadGitTracePaths } = yield* Effect.promise(
+        const { threadGitTraceEnvironmentEntries, threadGitTracePaths } = yield* Effect.promise(
           () => import("@t3tools/provider-core/server/threadGitTrace"),
         );
 
+        const ownTrace = {
+          GIT_TRACE2_EVENT: "/user/own/trace",
+          GIT_TRACE2_MAX_FILES: "42",
+          GIT_TRACE2_ENV_VARS: "USER_OWN",
+        };
         const { manager, ptyAdapter } = yield* createManager(5, {
           baseDir,
           stateDir,
-          env: {
-            GIT_TRACE2_EVENT: "/user/own/trace",
-            GIT_TRACE2_MAX_FILES: "42",
-          },
+          env: ownTrace,
         });
         yield* manager.open(
           openInput({
@@ -3323,12 +3325,12 @@ it.layer(
 
         const scratchEnv = ptyAdapter.spawnInputs[0]?.env;
         const repoEnv = ptyAdapter.spawnInputs[1]?.env;
-        expect(scratchEnv?.GIT_TRACE2_EVENT).toBe(
-          threadGitTracePaths(stateDir, "thread-scratch").eventsDir,
+        expect(scratchEnv).toMatchObject(
+          threadGitTraceEnvironmentEntries(
+            threadGitTracePaths(stateDir, "thread-scratch").eventsDir,
+          ),
         );
-        expect(scratchEnv?.GIT_TRACE2_MAX_FILES).toBe(String(TRACE2_FILES_MAX));
-        expect(repoEnv?.GIT_TRACE2_EVENT).toBe("/user/own/trace");
-        expect(repoEnv?.GIT_TRACE2_MAX_FILES).toBe("42");
+        expect(repoEnv).toMatchObject(ownTrace);
       }),
   );
 

@@ -1016,7 +1016,7 @@ export interface Trace2FileInspection {
     readonly environment: ReportedEnvironment;
   }>;
   readonly explicitFetchRemotes: ReadonlyArray<ExplicitFetchRemoteCheck>;
-  /** `readOnly` holds only where the chat or one of its shells was started with these. */
+  /** `readOnly` holds only where the caller knows each of these. */
   readonly launchValues: ReadonlyArray<string>;
 }
 
@@ -1172,28 +1172,23 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
 }
 
 /**
- * What the commands of a chat read, or null unless each of them only read. `runKeys` names the runs
- * that have to have reported how they were launched, and `shellValues` holds what their shells gave
- * to Git. A caller still has to check that every name in `explicitFetchRemotes` is a remote of its
- * repository.
+ * What a chat's commands read, or null unless each only read and all `runKeys` reported a launch.
+ * `knownValues`, what Git got from the launches and their shells, must not come from `files`: any
+ * command can write what looks like a launch there. A caller still has to check that every name in
+ * `explicitFetchRemotes` is a remote of its repository.
  */
 export function judgeTrace2Files(
   files: ReadonlyArray<Trace2FileInspection>,
   runKeys: ReadonlySet<string>,
-  shellValues: ReadonlyArray<string>,
+  knownValues: ReadonlyArray<string>,
 ): Pick<Trace2FileInspection, "referencedPaths" | "explicitFetchRemotes"> | null {
-  const launches = files
-    .flatMap(({ canaries }) => canaries)
-    .filter(({ runKey }) => runKeys.has(runKey));
-  const reportedRuns = new Set(launches.map(({ runKey }) => runKey));
-  if (reportedRuns.size !== runKeys.size) return null;
-  const launchedWith = new Set([
-    ...launches.flatMap(({ environment }) => launchValuesOf(environment)),
-    ...shellValues,
-  ]);
+  const reportedRuns = new Set(
+    files.flatMap(({ canaries }) => canaries.map(({ runKey }) => runKey)),
+  );
+  if (![...runKeys].every((runKey) => reportedRuns.has(runKey))) return null;
+  const known = new Set(knownValues);
   const onlyRead = files.every(
-    ({ readOnly, launchValues }) =>
-      readOnly && launchValues.every((value) => launchedWith.has(value)),
+    ({ readOnly, launchValues }) => readOnly && launchValues.every((value) => known.has(value)),
   );
   if (!onlyRead) return null;
   return {

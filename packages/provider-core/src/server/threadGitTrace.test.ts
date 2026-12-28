@@ -6,7 +6,11 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { gitForWindowsBash, resolveSpawnExecutableWithNode } from "@t3tools/shared/shell";
+import {
+  gitForWindowsBash,
+  resolveSpawnExecutableWithNode,
+  SpawnExecutableResolution,
+} from "@t3tools/shared/shell";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { attachWindowsJob, type WindowsJob } from "@t3tools/shared/windowsJob";
 import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
@@ -33,10 +37,11 @@ import {
   inspectThreadGitTraceForScratchSettle,
   prepareThreadGitTrace,
   recordAttributedThreadGitTraceRun as recordRun,
+  threadGitTraceKey,
   threadGitTracePaths,
   withThreadGitTraceEnvironment,
 } from "./threadGitTrace.ts";
-import { COMMAND_REPORT } from "./gitTraceReader.ts";
+import { COMMAND_REPORT, TRACE2_CANARY_CONFIG_KEY } from "./gitTraceReader.ts";
 
 /** Every Windows machine has one; elsewhere PowerShell is an extra. */
 const powerShell = await resolveSpawnExecutableWithNode(
@@ -422,15 +427,22 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
         });
         expect(eventsDir).toBeDefined();
 
-        // An unattributed started run fails closed even when eventsDir is empty.
-        expect(
-          (yield* inspectThreadGitTraceForScratchSettle({
-            stateDir,
-            threadId,
-            startedRunIds: ["run-1"],
-            hasReceipts: false,
-          })).allowed,
-        ).toBe(false);
+        // Commands that nobody expected to be recorded prove nothing by an empty eventsDir.
+        for (const [startedRunIds, hasReceipts, allowed] of [
+          [[], false, true],
+          [[], true, false],
+          [["run-1"], false, false],
+        ] as const) {
+          expect(
+            (yield* inspectThreadGitTraceForScratchSettle({
+              stateDir,
+              threadId,
+              startedRunIds,
+              hasReceipts,
+            })).allowed,
+            `${startedRunIds.length} runs, receipts: ${hasReceipts}`,
+          ).toBe(allowed);
+        }
 
         const tracedEnv = withThreadGitTraceEnvironment(
           { ...withTestGitIdentity(process.env), GIT_ASKPASS: "t3-askpass" },
@@ -608,6 +620,12 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           { GIT_ASKPASS: "t3-askpass" },
         ],
         ["variables-hidden-from-the-record", status, scratchChild, { GIT_TRACE2_ENV_VARS: "HOME" }],
+        [
+          "variable-in-a-second-report-of-the-launch",
+          ["-c", `${TRACE2_CANARY_CONFIG_KEY}=${threadGitTraceKey("run-1")}`, "--version"],
+          scratchChild,
+          { GIT_TRACE: NodePath.join(tmp, "written-by-git") },
+        ],
         ["relative-git-dir", ["--git-dir=../origin/.git", "branch", "--list"], externalRepo],
         ["bare-no-ref", ["branch", "--list"], bareRepo],
         ["bare-relative-c", ["-C", "bare.git", "branch", "--list"], tmp],
@@ -863,10 +881,9 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           // Even if a stale or forged run marker exists on disk with an empty eventsDir, settle fails closed.
           const paths = threadGitTracePaths(stateDir, threadId);
           yield* fs.makeDirectory(paths.runsDir, { recursive: true });
-          const { threadGitTraceKey } = yield* Effect.promise(() => import("./threadGitTrace.ts"));
           yield* fs.writeFileString(
             NodePath.join(paths.runsDir, threadGitTraceKey("run-ro")),
-            JSON.stringify({ hookEnvironmentDir: null, shellValues: [] }),
+            JSON.stringify({ hookEnvironmentDir: null, knownValues: [] }),
           );
           expect(
             (yield* inspectThreadGitTraceForScratchSettle({
@@ -933,7 +950,7 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           ["function-for-git", "function git { }; ", 0],
           ["function-with-an-extension", "function git.exe { }; ", 0],
           ["alias-with-an-extension", "Set-Alias bash.EXE Get-Date; ", 0],
-          ["function-with-an-odd-extension", "Set-Item function:git.a-b { }; ", 0],
+          ["function-with-an-odd-extension", "Set-Item function:git.a-b.c { }; ", 0],
           ["alias-for-a-path", "Set-Alias C:\\Git\\bin\\sh.exe Get-Date; ", 0],
           ["helpers-from-another-folder", "$env:GIT_EXEC_PATH = $PSHOME; ", 0],
         ] as const) {
@@ -1932,6 +1949,8 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
         const withPowerShell = yield* folderWith("pwsh.exe");
         const cmd = "C:\\Windows\\System32\\cmd.exe";
         const otherCmd = "D:\\tools\\cmd.exe";
+        const gitBash = "C:\\Git\\bin\\bash.exe";
+        const otherBash = "D:\\msys64\\usr\\bin\\bash.exe";
         const powerShellPath = "D:\\tools\\pwsh.exe";
         const path = "C:\\T3Test\\bin;C:\\Git\\cmd";
         const longerProbeDirs: Array<string> = [];
@@ -1952,8 +1971,13 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           readonly unreported?: string;
           /** CLAUDE_CODE_SHELL, a shell besides cmd and Git Bash. */
           readonly shell?: string;
+          /** What the machine has, by the name or the path that finds it. */
+          readonly programs?: Readonly<Record<string, string>>;
+          /** The shells probed, if not cmd, the configured Git Bash and `shell`. */
+          readonly probed?: ReadonlyArray<string>;
           readonly recorded: boolean;
         }
+        const noConfiguredBash = { CLAUDE_CODE_GIT_BASH_PATH: undefined };
         const cases: Readonly<Record<string, WindowsCase>> = {
           clean: { recorded: true },
           harmless: { startup: { PROMPT: "$G" }, recorded: true },
@@ -2052,11 +2076,59 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
             onlyShell: cmd,
             recorded: false,
           },
+          "bash-of-the-git-that-runs": {
+            launch: noConfiguredBash,
+            programs: { [gitBash]: gitBash },
+            probed: [cmd, gitBash],
+            recorded: true,
+          },
+          "bash-of-the-git-that-runs-redirects": {
+            launch: noConfiguredBash,
+            programs: { [gitBash]: gitBash },
+            startup: { GIT_TRACE2_MAX_FILES: "1" },
+            onlyShell: gitBash,
+            probed: [cmd, gitBash],
+            recorded: false,
+          },
+          "bash-on-path-where-git-has-none": {
+            launch: noConfiguredBash,
+            programs: { bash: otherBash },
+            probed: [cmd, otherBash],
+            recorded: true,
+          },
+          // It starts Linux programs, which no probe here speaks for.
+          "bash-of-wsl": {
+            launch: noConfiguredBash,
+            programs: { bash: "C:\\Windows\\System32\\bash.exe" },
+            probed: [cmd],
+            recorded: true,
+          },
+          "zsh-on-path-where-no-bash-can-start-it": {
+            launch: noConfiguredBash,
+            programs: { zsh: "D:\\tools\\zsh.exe" },
+            probed: [],
+            recorded: false,
+          },
+          "another-cmd-on-path": {
+            programs: { cmd: otherCmd },
+            probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, otherCmd],
+            recorded: true,
+          },
+          "script-on-path-by-the-name-of-cmd": {
+            programs: { cmd: "D:\\tools\\cmd.bat" },
+            probed: [],
+            recorded: false,
+          },
+          "script-on-path-by-the-name-of-bash": {
+            programs: { bash: "D:\\tools\\bash.ps1" },
+            probed: [],
+            recorded: false,
+          },
           "stdout-held": { mode: "stdout-held", recorded: false },
           hang: { mode: "hang", recorded: false },
         };
         for (const [name, options] of Object.entries(cases)) {
-          const { launch, mode, onlyShell, shell, startup, unreported } = options;
+          const { launch, mode, onlyShell, programs, shell, startup, unreported } = options;
           const environment = {
             ...launchEnv,
             ...launch,
@@ -2081,6 +2153,7 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           }).pipe(
             Effect.provideService(HostProcess.Platform, "win32"),
             Effect.provideService(HostProcess.Environment, environment),
+            Effect.provideService(SpawnExecutableResolution, (command) => programs?.[command]),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner),
           );
           expect(fake.forceKillAfters.length, name).toBeGreaterThan(0);
@@ -2091,11 +2164,13 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
           expect(fake.jobsStopped, name).toEqual(mode === undefined ? [] : [fake.job.name]);
           if (mode === undefined) {
             expect(new Set(fake.shellsStarted), name).toEqual(
-              new Set([
-                cmd,
-                launchEnv.CLAUDE_CODE_GIT_BASH_PATH,
-                ...(shell === undefined ? [] : [shell]),
-              ]),
+              new Set(
+                options.probed ?? [
+                  cmd,
+                  launchEnv.CLAUDE_CODE_GIT_BASH_PATH,
+                  ...(shell === undefined ? [] : [shell]),
+                ],
+              ),
             );
           }
           const { eventsDir: commandsDir } = threadGitTracePaths(stateDir, threadId);

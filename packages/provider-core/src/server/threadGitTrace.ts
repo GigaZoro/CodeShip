@@ -10,11 +10,7 @@ import {
   ownProcessGroup,
   type OwnedProcessGroup,
 } from "@t3tools/shared/processGroup";
-import {
-  asciiUpperCase,
-  gitForWindowsBash,
-  resolveSpawnExecutableWithNode,
-} from "@t3tools/shared/shell";
+import { asciiUpperCase, SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as Clock from "effect/Clock";
@@ -169,7 +165,7 @@ const nestedCanariesOf = (
   const ids = shellStartIdsOf(kind, shell);
   return shellStartsOf(kind).map(
     ([variables, flag], index) =>
-      `env ${CANARY_START_ENV}='${ids[index]}' ${variables}${shellWord} ${flag} "$${script}" &`,
+      `command env ${CANARY_START_ENV}='${ids[index]}' ${variables}${shellWord} ${flag} "$${script}" &`,
   );
 };
 
@@ -214,8 +210,9 @@ function buildCanaryScripts(offPathShells: ReadonlyArray<OffPathShell>): CanaryS
     fish: `${FISH_CANARY}; and begin; set -g _t3_pids; ${fishNested}wait $_t3_pids; end`,
   };
 }
+const WINDOWS_SHELL_NAMES = [...SHELL_NAMES, "cmd", "pwsh", "powershell"];
 /** The programs that decide where a Windows command and the shells it starts write their traces. */
-const WINDOWS_PROGRAM_NAMES = ["git", ...SHELL_NAMES, "cmd", "pwsh", "powershell"].join("|");
+const WINDOWS_PROGRAM_NAMES = ["git", ...WINDOWS_SHELL_NAMES].join("|");
 /** Any extension: which ones a shell tries, and in which order, is its own choice. */
 const WINDOWS_PROGRAM_FILE_RE = new RegExp(`^(${WINDOWS_PROGRAM_NAMES})(?:\\.[^.]+)?$`, "iu");
 const CMD_CANARY = `set ${WINDOWS_PATH_ENV}=%PATH%&&if not defined ${GIT_EXEC_PATH_ENV} git -c ${TRACE2_CANARY_CONFIG_KEY}=%${CANARY_KEY_ENV}% --version`;
@@ -225,7 +222,7 @@ const CMD_CANARY = `set ${WINDOWS_PATH_ENV}=%PATH%&&if not defined ${GIT_EXEC_PA
  */
 export const POWERSHELL_CANARY = [
   "$ErrorActionPreference = 'Stop'",
-  `if ((Test-Path env:${GIT_EXEC_PATH_ENV}) -or (Get-ChildItem function:, alias: | Where-Object { $_.Name -match '^(.*[\\\\/])?(${WINDOWS_PROGRAM_NAMES})(\\.[^.\\\\/]+)?$' })) { exit 0 }`,
+  `if ((Test-Path env:${GIT_EXEC_PATH_ENV}) -or (Get-ChildItem function:, alias: | Where-Object { $_.Name -match '^(.*[\\\\/])?(${WINDOWS_PROGRAM_NAMES})(\\.[^\\\\/]*)?$' })) { exit 0 }`,
   `$env:${WINDOWS_PATH_ENV} = $env:PATH`,
   `$env:${POWERSHELL_HOME_ENV} = $PSHOME`,
   `& git -c ('${TRACE2_CANARY_CONFIG_KEY}=' + $env:${CANARY_KEY_ENV}) --version | Out-Null`,
@@ -737,7 +734,9 @@ function getProbeEnvValue(
 }
 
 function classifyPosixShell(shellPath: string): StartableShellKind | "unknown" {
-  const base = NodePath.basename(shellPath)
+  // Splits at both separators, as Git Bash names its shells with forward slashes.
+  const base = NodePath.win32
+    .basename(shellPath)
     .toLowerCase()
     .replace(/\.exe$/u, "");
   if (base === "bash" || base === "rbash") return "bash";
@@ -864,7 +863,9 @@ const findOnPath = (
   platform: NodeJS.Platform,
   probeEnv: Readonly<NodeJS.ProcessEnv>,
 ): Effect.Effect<string | undefined> =>
-  Effect.promise(() => resolveSpawnExecutableWithNode(name, platform, probeEnv));
+  Effect.flatMap(SpawnExecutableResolution, (resolve) =>
+    Effect.promise(async () => resolve(name, platform, probeEnv)),
+  );
 
 /** Every shell that the provider starts commands in or that a command can start by name. */
 const collectPosixShells = Effect.fnUntraced(function* (
@@ -927,8 +928,20 @@ const findOffPathShells = Effect.fnUntraced(function* (
 
 const windowsPathKey = (path: string): string => NodePath.win32.resolve(path).toLowerCase();
 
+/** Git for Windows, whose folders hold the Git and the shells that the Git Bash probes cover. */
+const GIT_FOR_WINDOWS_EXEC_PATH_RE =
+  /^([a-z]:[\\/].+?)[\\/][^\\/]+[\\/]libexec[\\/]git-core[\\/]?$/iu;
+
+/** The install folder of the Git that runs, also where a launcher of Scoop or Chocolatey starts it. */
+const gitForWindowsRoot = (launchCanary: ReportedEnvironment): string | undefined =>
+  GIT_FOR_WINDOWS_EXEC_PATH_RE.exec(launchCanary[GIT_EXEC_PATH_ENV] ?? "")?.[1];
+
+/**
+ * Undefined when a shell that a command can start by name could start others that no probe covers.
+ */
 const buildWindowsShellProbes = Effect.fnUntraced(function* (
   probeEnv: Readonly<NodeJS.ProcessEnv>,
+  launchCanary: ReportedEnvironment,
   shellLaunch: ThreadGitTraceShellLaunch,
 ): Effect.fn.Return<ReadonlyArray<ShellProbeSpec> | undefined> {
   const probes: Array<ShellProbeSpec> = [];
@@ -959,22 +972,40 @@ const buildWindowsShellProbes = Effect.fnUntraced(function* (
     });
   };
   addCmd(getProbeEnvValue(probeEnv, "COMSPEC", "win32") ?? "cmd.exe");
-  for (const name of ["pwsh.exe", "powershell.exe"] as const) {
-    const resolved = yield* findOnPath(name, "win32", probeEnv);
-    if (resolved !== undefined) addPowerShell(resolved);
-  }
 
-  const candidates: Array<{ readonly path: string; readonly required: boolean }> = [];
-  for (const key of ["CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_SHELL", "SHELL"] as const) {
-    const configured = getProbeEnvValue(probeEnv, key, "win32");
-    if (configured !== undefined) candidates.push({ path: configured, required: true });
+  const candidates: Array<string> = [];
+  const posixShellsOnPath: Array<string> = [];
+  // PowerShell takes a script of that name before a program in the same folder.
+  const pathExtensions = `.PS1;${getProbeEnvValue(probeEnv, "PATHEXT", "win32") ?? ".COM;.EXE;.BAT;.CMD"}`;
+  const lookupEnv = mergeProbeEnvironment([probeEnv, { PATHEXT: pathExtensions }], "win32");
+  // It runs Linux programs, which no probe here speaks for.
+  const wslBashKey = windowsPathKey(windowsSystem32Path(probeEnv, "bash.exe"));
+  for (const name of WINDOWS_SHELL_NAMES) {
+    const found = yield* findOnPath(name, "win32", lookupEnv);
+    if (found === undefined || windowsPathKey(found) === wslBashKey) continue;
+    // Any other file by that name is a script, which can start any program.
+    if (NodePath.win32.extname(found).toLowerCase() !== ".exe") return undefined;
+    (classifyPosixShell(name) === "unknown" ? candidates : posixShellsOnPath).push(found);
   }
-  const gitExecutable = yield* findOnPath("git", "win32", probeEnv);
-  const detectedBash = gitExecutable === undefined ? undefined : gitForWindowsBash(gitExecutable);
-  if (detectedBash !== undefined) candidates.push({ path: detectedBash, required: false });
+  for (const name of ["CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_SHELL", "SHELL"]) {
+    const configured = getProbeEnvValue(probeEnv, name, "win32");
+    if (configured !== undefined) candidates.push(configured);
+  }
+  const gitRoot = gitForWindowsRoot(launchCanary);
+  if (gitRoot !== undefined) {
+    const gitBash = NodePath.win32.join(gitRoot, "bin", "bash.exe");
+    const found = yield* findOnPath(gitBash, "win32", probeEnv);
+    if (found !== undefined) candidates.push(found);
+  }
+  if (!candidates.some(gitBashStandsFor)) {
+    // Without Git Bash, a bash or an sh on PATH has to speak for the shells that it finds by name.
+    const standIns = posixShellsOnPath.filter(gitBashStandsFor);
+    if (standIns.length === 0 && posixShellsOnPath.length > 0) return undefined;
+    candidates.push(...standIns);
+  }
 
   const canaries = buildCanaryScripts([]);
-  for (const { path, required } of candidates) {
+  for (const path of candidates) {
     const base = NodePath.win32
       .basename(path)
       .toLowerCase()
@@ -993,16 +1024,12 @@ const buildWindowsShellProbes = Effect.fnUntraced(function* (
         "win32",
       );
       if (built !== undefined) probes.push(...built);
-    } else if (required) {
+    } else {
       return undefined;
     }
   }
   return probes;
 });
-
-/** Git for Windows, whose folders hold the Git and the shells that the Git Bash probes cover. */
-const GIT_FOR_WINDOWS_EXEC_PATH_RE =
-  /^([a-z]:[\\/].+?)[\\/][^\\/]+[\\/]libexec[\\/]git-core[\\/]?$/iu;
 
 const splitWindowsPath = (path: string): ReadonlyArray<string> =>
   path
@@ -1043,7 +1070,7 @@ const changedWindowsProgramsVariable = Effect.fnUntraced(function* (
   if (extensionsOf(canary) !== extensionsOf(launchCanary)) return "PATHEXT";
   const path = canary[WINDOWS_PATH_ENV];
   if (path === undefined) return launchPath === "" ? undefined : "PATH";
-  const gitRoot = GIT_FOR_WINDOWS_EXEC_PATH_RE.exec(launchCanary[GIT_EXEC_PATH_ENV] ?? "")?.[1];
+  const gitRoot = gitForWindowsRoot(launchCanary);
   const gitRootKey = gitRoot === undefined ? undefined : windowsPathKey(gitRoot);
   // Git Bash gives one folder of Git for another: its /bin is `usr\bin`.
   const keyOf = (folder: string) => {
@@ -1114,8 +1141,9 @@ const shellStartupKey = ({ path, kind }: StartableShell, environment: ReportedEn
   );
 
 /**
- * What Git got from the shells of a run, or null when one of them could keep a command off the
- * record. Startup files set variables, and Git Bash gives POSIX paths to Git as Windows paths.
+ * What Git got from the launch of a run and from its shells, or null when one of these could keep a
+ * command off the record. Startup files set variables, and Git Bash gives POSIX paths to Git as
+ * Windows paths.
  */
 const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
   readonly fileSystem: FileSystem.FileSystem;
@@ -1155,7 +1183,7 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
   let providerShells: ReadonlyArray<string> = [];
   let offPathShells: ReadonlyArray<OffPathShell> = [];
   if (platform === "win32") {
-    probes = yield* buildWindowsShellProbes(probeEnv, shellLaunch);
+    probes = yield* buildWindowsShellProbes(probeEnv, input.launchCanary, shellLaunch);
   } else {
     providerShells = yield* collectPosixShells(probeEnv, shellLaunch, platform);
     const foundOffPath = yield* findOffPathShells(providerShells, probeEnv, platform);
@@ -1262,10 +1290,10 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
 
   const reported: Array<ReportedEnvironment> = [];
   const probedStartups = new Set<string>();
-  const shellValues = new Set<string>();
+  const knownValues = new Set(launchValuesOf(input.launchCanary));
   for (const result of results) {
     if (result === undefined) return null;
-    for (const value of result.canaries.flatMap(launchValuesOf)) shellValues.add(value);
+    for (const value of result.canaries.flatMap(launchValuesOf)) knownValues.add(value);
     if (!result.spec.startsShells) continue;
     reported.push(...result.canaries);
     for (const shell of shellsStartableFrom(
@@ -1292,14 +1320,14 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
       return null;
     }
   }
-  return [...shellValues];
+  return [...knownValues];
 });
 
 /** Written once a run is proven to be recorded: what its inspection has to know about its launch. */
 const RunMarker = Schema.fromJsonString(
   Schema.Struct({
     hookEnvironmentDir: Schema.NullOr(Schema.String),
-    shellValues: Schema.Array(Schema.String),
+    knownValues: Schema.Array(Schema.String),
   }),
 );
 const encodeRunMarker = Schema.encodeEffect(RunMarker);
@@ -1356,7 +1384,7 @@ export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recor
     const runKey = threadGitTraceKey(input.runId);
     if (!hasExactManagedGitTraceEnvironment(input.environment, eventsDir)) {
       yield* Effect.logWarning(
-        "skipped attributed thread git trace run because environment does not target eventsDir with managed max files",
+        "skipped attributed thread git trace run because environment lacks the managed Git Trace2 variables",
         {
           threadId: input.threadId,
           runId: input.runId,
@@ -1429,7 +1457,7 @@ export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recor
       );
       return false;
     }
-    const shellValues = yield* verifyShellGitTraceProbes({
+    const knownValues = yield* verifyShellGitTraceProbes({
       fileSystem,
       rootDir,
       threadId: input.threadId,
@@ -1441,13 +1469,13 @@ export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recor
       probeTimeoutMs,
       remainingBudgetMs,
     });
-    if (shellValues === null) return false;
+    if (knownValues === null) return false;
     yield* makePrivateDirectory(fileSystem, runsDir);
     yield* fileSystem.writeFileString(
       NodePath.join(runsDir, runKey),
       yield* encodeRunMarker({
         hookEnvironmentDir: input.hookEnvironmentDir ?? null,
-        shellValues,
+        knownValues,
       }),
     );
     return true;
@@ -1512,7 +1540,7 @@ export const inspectThreadGitTraceForScratchSettle = Effect.fn(
     const fileSystem = yield* FileSystem.FileSystem;
     const { eventsDir, runsDir } = threadGitTracePaths(input.stateDir, input.threadId);
     const expectedRunKeys = new Set(input.startedRunIds.map(threadGitTraceKey));
-    const shellValues: Array<string> = [];
+    const knownValues: Array<string> = [];
     for (const runKey of expectedRunKeys) {
       const contents = yield* fileSystem
         .readFileString(NodePath.join(runsDir, runKey))
@@ -1525,20 +1553,18 @@ export const inspectThreadGitTraceForScratchSettle = Effect.fn(
       ) {
         return denied;
       }
-      shellValues.push(...marker.shellValues);
+      knownValues.push(...marker.knownValues);
     }
-    const eventsStat = yield* fileSystem
-      .stat(eventsDir)
-      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
-    if (eventsStat === null) {
-      return expectedRunKeys.size === 0 && !input.hasReceipts
-        ? { allowed: true, referencedPaths: [] }
-        : denied;
+    const entries = yield* fileSystem
+      .readDirectory(eventsDir)
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
+    if (expectedRunKeys.size === 0) {
+      // No run vouches for a command, so there must be no sign of one.
+      return input.hasReceipts || entries.length > 0
+        ? denied
+        : { allowed: true, referencedPaths: [] };
     }
-    if (eventsStat.type !== "Directory") return denied;
-    const entries = yield* fileSystem.readDirectory(eventsDir);
-    if (entries.length > TRACE2_FILES_MAX) return denied;
-    if (expectedRunKeys.size > 0 && entries.length === 0) return denied;
+    if (entries.length === 0 || entries.length > TRACE2_FILES_MAX) return denied;
     const files: Array<Trace2FileInspection> = [];
     for (const entry of entries) {
       if (entry === TRACE2_DISCARD_SENTINEL) return denied;
@@ -1551,7 +1577,7 @@ export const inspectThreadGitTraceForScratchSettle = Effect.fn(
       if (!inspected.readOnly) return denied;
       files.push(inspected);
     }
-    const judged = judgeTrace2Files(files, expectedRunKeys, shellValues);
+    const judged = judgeTrace2Files(files, expectedRunKeys, knownValues);
     if (judged === null) return denied;
     for (const { repositories, remote } of judged.explicitFetchRemotes) {
       if (repositories.length === 0) return denied;

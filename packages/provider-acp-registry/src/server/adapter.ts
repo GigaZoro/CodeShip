@@ -152,7 +152,9 @@ function makeAcpRegistryRuntime(
     ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
   > =>
     Effect.gen(function* () {
-      const { processEnvironment, onResolvedSpawnEnvironment, ...runtimeInput } = input;
+      // Nobody has checked which of these agents start commands with the environment they got, so
+      // none reports it, and the Git activity of their runs never counts as recorded.
+      const { processEnvironment, onResolvedSpawnEnvironment: _unchecked, ...runtimeInput } = input;
       const resolved = yield* catalog
         .resolve(
           options.settings,
@@ -178,9 +180,6 @@ function makeAcpRegistryRuntime(
         processEnvironment === undefined
           ? baseSpawnEnv
           : { ...baseSpawnEnv, ...processEnvironment };
-      if (spawnEnv !== undefined) {
-        onResolvedSpawnEnvironment?.(spawnEnv);
-      }
       const context = yield* Layer.build(
         AcpSessionRuntime.layer({
           ...runtimeInput,

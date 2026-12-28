@@ -34,6 +34,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import {
   makeProviderReplayGate,
@@ -1758,11 +1759,13 @@ describe("AcpRegistryAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  /** Starts an agent for a chat of this checkout and returns the environment it was spawned with. */
+  /** Runs one turn of an agent and returns the environment it was spawned with. */
   const spawnedAgentEnvironment = Effect.fn("spawnedAgentEnvironment")(function* (options: {
     readonly name: string;
     readonly endpoint: string;
     readonly distributionEnvironment?: Readonly<Record<string, string>>;
+    /** The folder of the chat, if not this checkout. */
+    readonly cwd?: string;
   }) {
     const selfInvocation = yield* resolveSelfInvocation();
     const mockAgentPath = yield* (yield* Path.Path).fromFileUrl(
@@ -1814,7 +1817,7 @@ describe("AcpRegistryAdapterV2", () => {
     const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
       runtimeMode: "full-access",
       interactionMode: "default",
-      cwd: process.cwd(),
+      cwd: options.cwd ?? process.cwd(),
     });
     const runtime = yield* withCapturedSpawns(
       adapter.openSession({
@@ -1824,7 +1827,20 @@ describe("AcpRegistryAdapterV2", () => {
         runtimePolicy,
       }),
     );
-    yield* withCapturedSpawns(runtime.ensureThread({ threadId, modelSelection, runtimePolicy }));
+    const providerThread = yield* withCapturedSpawns(
+      runtime.ensureThread({ threadId, modelSelection, runtimePolicy }),
+    );
+    yield* withCapturedSpawns(
+      runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        }),
+      ),
+    );
     const agentEnvironment = spawnEnvironments.find(
       (environment) => environment?.T3_ACP_SESSION_LIFECYCLE === "1",
     );
@@ -1842,6 +1858,24 @@ describe("AcpRegistryAdapterV2", () => {
       assert.equal(agentEnvironment?.T3CODE_THREAD_ID, "thread-acp-registry-thread-env");
       assert.equal(agentEnvironment?.T3_ACP_MCP_ENDPOINT, endpoint);
       assert.equal(agentEnvironment?.T3_ACP_MCP_AUTHORIZATION, "Bearer thread-env-token");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("does not vouch for the Git activity of an agent that nobody has checked", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { paths } = yield* ProviderHost.ProviderHost;
+      const cwd = (yield* Path.Path).join(paths.baseDir, "scratch", "chat-registry");
+      yield* fileSystem.makeDirectory(cwd, { recursive: true });
+      const agentEnvironment = yield* spawnedAgentEnvironment({
+        name: "scratch-chat",
+        endpoint: "http://127.0.0.1:43123/mcp",
+        cwd,
+      });
+      // Recording starts with a Git command that reports to this folder.
+      const eventsDir = agentEnvironment?.GIT_TRACE2_EVENT;
+      if (typeof eventsDir !== "string") throw new Error("The agent got no folder for traces");
+      assert.deepEqual(yield* fileSystem.readDirectory(eventsDir), []);
     }).pipe(Effect.provide(layerTest)),
   );
 
