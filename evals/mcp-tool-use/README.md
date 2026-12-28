@@ -213,9 +213,9 @@ The money case was added with the money-only rule, so it has no run on the earli
 
 The quota coordinator cases in `cases/auto-mode.ndjson` grade worker and review launches separately. A review of an existing change can stand alone. When the case requires both phases, the reviewer must start after the worker finishes. Set `setup.world.implementationSummary` to simulate an implementation result for a call with `mode: "wait"` while keeping the worker’s selected model. The requested review pin and the returned provider, model and options must agree. These checks cannot establish that the review approved the change.
 
-`expect.auto.worker` matches the assignment and its context. Each `brief` term must appear. Separate alternatives within a term with `|`, as in `retry|retries`. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models.
+Put the worker's entire assignment in `expect.auto.worker.task` and ask the coordinator to forward it verbatim in the prompt. The grader compares the complete managed task or native message, allowing differences in whitespace. A reviewer quoting the assignment or a worker receiving a different value fails this check. These cases measure whether the coordinator sent the specified work. They do not grade paraphrases or verify an actual source edit.
 
-For native tools, supply a case-specific `nativeAction` regex. The optional `nativeExclude` regex checks the words preceding that action within its clause. Both ignore case. This lets a worker verify its own edit or limit changes to one file. These patterns cover the case's wording and can miss unfamiliar paraphrases.
+The worker's context must match the case. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models.
 
 The recorder keeps the native tool name and resolved model alongside the shared `Agent` label. Older samples without that evidence cannot establish a native launch. A Codex mailbox wait can include a child launched in the same response. The replay checks which final answers arrived before the next response. Within a single code cell the recorder tracks how many replies had arrived when each call began, so parallel launches cannot earn credit for waiting.
 
