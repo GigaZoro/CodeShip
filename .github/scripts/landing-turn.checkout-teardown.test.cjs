@@ -733,13 +733,15 @@ test("removing an overflow checkout someone moved away leaves the moved checkout
   }
 });
 
-test("removing an overflow checkout fails, rather than reporting it removed, when Git cannot be asked", async () => {
+test("overflow cleanup keeps the files when Git cannot list registrations", async () => {
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "landing-no-repo-"));
   try {
-    await assert.rejects(
-      removeCheckout(outside, path.join(outside, `extra-${randomUUID()}`)),
-      /git rev-parse failed/,
-    );
+    const slot = path.join(outside, `extra-${randomUUID()}`);
+    fs.mkdirSync(slot);
+    const file = path.join(slot, "kept.txt");
+    fs.writeFileSync(file, "kept");
+    await assert.rejects(removeCheckout(outside, slot), /git worktree failed/);
+    assert.equal(fs.readFileSync(file, "utf8"), "kept");
   } finally {
     fs.rmSync(outside, { recursive: true, force: true });
   }
