@@ -101,15 +101,14 @@ it("drops theme defaults from a client's settings patch", () => {
 });
 
 describe("storage cleanup settings", () => {
-  it("keeps cleanup disabled for existing installations", () => {
+  it("frees only the worktrees of deleted threads by default", () => {
     expect(decodeServerSettings({}).worktreeCleanup).toBeNull();
     expect(decodeServerSettings({}).storageCleanup).toEqual({
       worktreeAfterDays: null,
       worktreeSettledAfterDays: null,
       worktreeOnMerge: false,
-      worktreeOnDelete: false,
+      worktreeOnDelete: true,
       worktreeUnchanged: false,
-      worktreeKeepWhen: "uncommitted-changes",
       browserArtifactsAfterDays: null,
       logsAfterDays: null,
       toolOutputAfterDays: 7,
@@ -147,15 +146,17 @@ describe("storage cleanup settings", () => {
       }).projectSettingsOverrides[ProjectId.make("project")]?.worktreeCleanup,
     ).toMatchObject({
       mode: "custom",
-      rules: { worktreeSettledAfterDays: null, worktreeKeepWhen: "uncommitted-changes" },
+      rules: { worktreeSettledAfterDays: null },
     });
   });
 
-  it("decodes older custom rules with the default local-file policy", () => {
+  it("tolerates and strips legacy worktreeKeepWhen in stored settings and patches", () => {
     const settings = decodeServerSettings({
+      storageCleanup: { worktreeKeepWhen: "tracked-changes" },
       worktreeCleanup: {
         mode: "custom",
         rules: {
+          worktreeKeepWhen: "any-local-files",
           worktreeAfterDays: 8,
           worktreeOnMerge: false,
           worktreeOnDelete: false,
@@ -163,15 +164,15 @@ describe("storage cleanup settings", () => {
         },
       },
     });
-    expect(settings.worktreeCleanup).toMatchObject({
-      rules: { worktreeKeepWhen: "uncommitted-changes" },
-    });
+    expect(settings.storageCleanup).not.toHaveProperty("worktreeKeepWhen");
     expect(
-      decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "tracked-changes" } }),
-    ).toEqual({ storageCleanup: { worktreeKeepWhen: "tracked-changes" } });
-    expect(() =>
-      decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "unknown" } }),
-    ).toThrow();
+      settings.worktreeCleanup?.mode === "custom" && settings.worktreeCleanup.rules,
+    ).not.toHaveProperty("worktreeKeepWhen");
+    expect(
+      decodeServerSettingsPatch({
+        storageCleanup: { worktreeKeepWhen: "tracked-changes", worktreeAfterDays: 5 },
+      }),
+    ).toEqual({ storageCleanup: { worktreeAfterDays: 5 } });
   });
 });
 
