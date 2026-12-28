@@ -280,7 +280,7 @@ export const releasePath = (cwd: string) =>
 export const hasNonDirectoryParent = (error: { readonly cause?: unknown }) =>
   error.cause instanceof Error && "code" in error.cause && error.cause.code === "ENOTDIR";
 
-const staleReleaseAgeMs = 24 * 60 * 60 * 1000;
+export const staleReleaseAgeMs = 24 * 60 * 60 * 1000;
 
 export const readWorktreeReleaseQueueHealth = Effect.fn("WorktreeRelease.queueHealth")(function* (
   stateDir: string,
@@ -1021,7 +1021,7 @@ export const finishInterruptedRemoval = Effect.fn("WorktreeRelease.finishInterru
   },
 );
 
-const worktreeStatus = (cwd: string) =>
+export const worktreeStatus = (cwd: string) =>
   readGit(cwd, [
     "status",
     "--porcelain=v1",
@@ -3242,6 +3242,22 @@ const verifiedSetup = (
   request.savedSetupExtras
     ? request.savedFiles !== undefined && !request.requiresSetupProof
     : request.requiresSetupProof === true && request.savedFiles === undefined;
+
+/** Finds the ignored records of a Git status that setup did not make, and whether setup left a receipt. */
+export const recordsOutsideSetup = Effect.fn("WorktreeRelease.recordsOutsideSetup")(function* (
+  cwd: string,
+  projectRoot: string,
+  records: ReadonlyArray<string>,
+) {
+  const admin = yield* existingWorkspacePath(
+    gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"])),
+  );
+  const proof = yield* readCheckoutSetupProof(cwd, admin, projectRoot);
+  return {
+    records: proof ? records.filter((record) => !hasSetupOnlyStatus(proof, record)) : records,
+    hasReceipt: proof !== null,
+  };
+});
 
 const setupExtras = Effect.fn("WorktreeRelease.setupExtras")(function* (
   proof: SetupProof,

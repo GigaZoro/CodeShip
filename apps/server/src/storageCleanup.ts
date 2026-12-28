@@ -103,9 +103,13 @@ import {
   queueWorktreeRelease,
   inspectQueueCheckout,
   releaseHold,
+  recordsOutsideSetup,
+  staleReleaseAgeMs,
   trackedPosixMetadataHold,
+  worktreeStatus,
   type ReleaseRequest,
 } from "./workspace/worktreeRelease.ts";
+import { inspectBuildOutput } from "./workspace/projectBuildOutput.ts";
 import { nextWorktreeBatch, urgentWorktreeBatch } from "./workspace/worktreeReconciliation.ts";
 import { DeviceService, stateStream } from "./device/DeviceService.ts";
 import { PreviewManager } from "./preview/Manager.ts";
@@ -324,6 +328,15 @@ export function storageCleanupActivityAt(thread: OrchestrationV2ThreadShell): nu
     ].flatMap((value) => (value == null ? [] : [DateTime.toEpochMillis(value)])),
   );
 }
+
+/** Settling a chat finishes it however its last run ended. An open chat may still retry a failed one. */
+const lastRunFinished = (shell: OrchestrationV2ThreadShell) =>
+  shell.latestRunCompletedAt != null &&
+  (shell.status === "completed" ||
+    (shell.settledOverride === "settled" &&
+      (shell.status === "failed" ||
+        shell.status === "cancelled" ||
+        shell.status === "interrupted")));
 
 /** Why a checkout whose work never landed stays: only it holds the uncommitted and ignored files. */
 function unlandedWorkHold(
@@ -1383,20 +1396,29 @@ const make = Effect.gen(function* () {
     return path.basename(resolved) === ".git" ? path.dirname(resolved) : resolved;
   });
 
+  const checkoutContext = yield* Effect.context<
+    GitVcsDriver.GitVcsDriver | FileSystem.FileSystem | Path.Path
+  >();
+  const holdsOnlySetupMarkers = Effect.fnUntraced(function* (cwd: string, name: string) {
+    if (setupResults.has(name)) return true;
+    const target = path.join(cwd, name);
+    if ((yield* fs.lstat(target)).type !== "Directory") return false;
+    return (yield* fs.readDirectory(target)).every((file) => setupResults.has(`${name}/${file}`));
+  });
+
   // What installing and setup leave behind, which the next setup makes again. A link or an empty
   // folder holds no data of its own.
   const isRebuildable = Effect.fnUntraced(function* (cwd: string, name: string) {
-    const target = path.join(cwd, name);
-    const { type } = yield* fs.lstat(target);
-    if (type === "SymbolicLink" || setupResults.has(name)) return true;
-    if (type !== "Directory") return false;
-    if (path.basename(name) === "node_modules") return true;
-    return (yield* fs.readDirectory(target)).every((file) => setupResults.has(`${name}/${file}`));
+    const { type } = yield* fs.lstat(path.join(cwd, name));
+    if (type === "SymbolicLink") return true;
+    if (type === "Directory" && path.basename(name) === "node_modules") return true;
+    return yield* holdsOnlySetupMarkers(cwd, name);
   });
 
   const localChangesReason = Effect.fn("StorageCleanup.localChangesReason")(function* (
     cwd: string,
     includeLocalFiles = true,
+    projectRoot: string | null = null,
   ) {
     const status = yield* git.execute({
       operation: "StorageCleanup.localChanges",
@@ -1429,12 +1451,42 @@ const make = Effect.gen(function* () {
       appendTruncationMarker: true,
     });
     if (ignored.stdoutTruncated) return "ignored files exceed the inspection limit";
-    for (const entry of ignored.stdout.split("\0")) {
-      if (entry && !(yield* isRebuildable(cwd, entry.replace(/\/$/, ""))))
-        return `has ignored files (${entry})`;
-    }
-    return null;
+    const others: string[] = [];
+    for (const entry of ignored.stdout.split("\0"))
+      if (entry && !(yield* isRebuildable(cwd, entry.replace(/\/$/, "")))) others.push(entry);
+    const { other } = yield* inspectBuildOutput({ cwd, projectRoot, ignored: others }).pipe(
+      Effect.provide(checkoutContext),
+    );
+    return other === null ? null : `has ignored files (${other})`;
   });
+
+  /**
+   * Clears the build output and setup marker of an idle checkout that is about to be released, so
+   * only source is left to verify and save. Returns the first ignored file that must stay, and then
+   * clears nothing.
+   */
+  const clearRebuildable = Effect.fn("StorageCleanup.clearRebuildable")(function* (
+    cwd: string,
+    projectRoot: string,
+  ) {
+    const records = (yield* worktreeStatus(cwd)).split("\0").filter(Boolean);
+    // Work Git does not have yet refuses the release itself.
+    if (records.some((record) => !record.startsWith("!! "))) return null;
+    const outside = yield* recordsOutsideSetup(cwd, projectRoot, records);
+    const others: string[] = [];
+    const markers: string[] = [];
+    for (const record of outside.records) {
+      const name = record.slice("!! ".length).replace(/\/$/, "");
+      // Checkouts older than the setup receipt still hold the marker their setup wrote.
+      if (!outside.hasReceipt && (yield* holdsOnlySetupMarkers(cwd, name))) markers.push(name);
+      else others.push(record.slice("!! ".length));
+    }
+    const { named, other } = yield* inspectBuildOutput({ cwd, projectRoot, ignored: others });
+    if (other !== null) return other;
+    for (const name of [...named, ...markers])
+      yield* fs.remove(path.join(cwd, name), { recursive: true, force: true });
+    return null;
+  }, Effect.provide(checkoutContext));
 
   // Git recreates none of this from a remote: it only exists in the embedded repository.
   const RECREATABLE_GIT_ENTRIES = new Set([
@@ -1643,9 +1695,6 @@ const make = Effect.gen(function* () {
   const ownershipStore = Option.isSome(maybeOwnershipStore)
     ? maybeOwnershipStore.value
     : yield* makeWorktreeOwnershipStore();
-  const checkoutContext = yield* Effect.context<
-    GitVcsDriver.GitVcsDriver | FileSystem.FileSystem | Path.Path
-  >();
   const diskCheck = yield* HostResources.makeWorkspaceDiskCheck;
   const queueError = (message: string) => new WorktreeQueueError({ message });
   const isQueueError = Schema.is(WorktreeQueueError);
@@ -1814,10 +1863,21 @@ const make = Effect.gen(function* () {
         ? request
         : null;
     const saved = owned?.savedWork;
+    // An old request whose checks still fail must not keep this checkout for good. The request
+    // stays in place until a release that passes every check replaces it.
+    const overdue =
+      owned !== null &&
+      !saved &&
+      row?.releaseStage === "queued" &&
+      row.state === "active" &&
+      row.holdReason !== null &&
+      row.queuedAt !== null &&
+      (yield* Clock.currentTimeMillis) - Date.parse(row.queuedAt) >= staleReleaseAgeMs;
+    const releaseStage = overdue ? null : (row?.releaseStage ?? null);
     const managed = yield* isManagedWorktreePath(worktreePath);
     const exists = managed && (yield* fs.exists(worktreePath));
     const live =
-      exists && !row?.releaseStage
+      exists && !releaseStage
         ? yield* inspectQueueCheckout(worktreePath, branch).pipe(
             Effect.provide(checkoutContext),
             Effect.orElseSucceed(() => null),
@@ -1826,15 +1886,15 @@ const make = Effect.gen(function* () {
     const head =
       owned?.head ?? live?.head ?? (row?.branch === branch ? row.lastKnownHeadSha : null);
     const state: WorktreeQueueEntry["state"] =
-      !managed || row?.state === "quarantined" || (row?.releaseStage && !owned)
+      !managed || row?.state === "quarantined" || (releaseStage && !owned)
         ? "held"
-        : row?.releaseStage === "setup" || row?.releaseStage === "restoring"
+        : releaseStage === "setup" || releaseStage === "restoring"
           ? "restoring"
-          : row?.releaseStage === "released"
+          : releaseStage === "released"
             ? saved
               ? "saved"
               : "released"
-            : row?.releaseStage
+            : releaseStage
               ? "queued"
               : !exists
                 ? "missing"
@@ -1889,9 +1949,7 @@ const make = Effect.gen(function* () {
                             ? branch === null
                               ? "The detached checkout commit could not be verified."
                               : "The checkout or its branch could not be verified."
-                            : thread.latestRunId !== null &&
-                                (thread.status !== "completed" ||
-                                  thread.latestRunCompletedAt == null)
+                            : thread.latestRunId !== null && !lastRunFinished(thread)
                               ? "The most recent run has not completed."
                               : null
                           : (row?.holdReason ?? null);
@@ -1927,7 +1985,7 @@ const make = Effect.gen(function* () {
       hold,
       hasBackup: !!owned?.savedFiles,
     };
-    return { entry, live, owned, row };
+    return { entry, live, owned, row, overdue };
   });
   const worktreeQueue = Effect.fn("WorktreeQueue.list")(function* (query: WorktreeQueueQuery) {
     const search = query.search?.trim().toLowerCase();
@@ -1975,7 +2033,7 @@ const make = Effect.gen(function* () {
           if (!candidate || candidate.worktreePath !== target || !candidate.project)
             return yield* stale;
           const { thread, project, branch } = candidate;
-          const { entry, live, owned, row } = yield* describe(candidate);
+          const { entry, live, owned, row, overdue } = yield* describe(candidate);
           if (entry.generation !== input.generation || entry.action !== input.action)
             return yield* stale;
           const expectedRequestJson = row?.requestJson ?? undefined;
@@ -2014,7 +2072,7 @@ const make = Effect.gen(function* () {
           if (
             !live ||
             (!automatic && (candidate.shared || branch === null || thread.latestRunId === null)) ||
-            row?.releaseStage ||
+            (row?.releaseStage && !overdue) ||
             (yield* taskFolders.find(worktreePath))
           )
             return yield* stale;
@@ -2037,6 +2095,11 @@ const make = Effect.gen(function* () {
             if (hold !== null) return yield* queueError(sentence(hold));
           }
           const { head, identity } = live;
+          const kept = yield* clearRebuildable(worktreePath, projectRoot);
+          if (kept !== null)
+            return yield* queueError(
+              `Keep this checkout. It has an ignored file that is not named build output (${kept}).`,
+            );
           yield* queueWorktreeRelease({
             stateDir: config.stateDir,
             threadId: thread.id,
@@ -2143,7 +2206,7 @@ const make = Effect.gen(function* () {
         return "runless thread has activity or pending work";
     } else if (
       shell.latestRunId !== request.runId ||
-      shell.status !== "completed" ||
+      !lastRunFinished(shell) ||
       shell.latestRunCompletedAt == null ||
       shell.activityRunStatus != null ||
       shell.queueHeld ||
@@ -2162,7 +2225,7 @@ const make = Effect.gen(function* () {
         SELECT 1 WHERE NOT EXISTS (
           SELECT 1 FROM (SELECT run_id, status FROM orchestration_v2_projection_runs
             WHERE thread_id = ${shell.id} ORDER BY ordinal DESC LIMIT 1)
-          WHERE run_id = ${request.runId} AND status = 'completed'
+          WHERE run_id = ${request.runId} AND status = ${shell.status}
         )
       `.pipe(NodeSqliteClient.readOnly);
       if (changed.length) return "latest family run changed or did not complete";
@@ -2762,6 +2825,7 @@ const make = Effect.gen(function* () {
         branch: string | null,
         rules: WorktreeCleanupRules,
         settingsChanged: Effect.Effect<boolean, ServerSettingsError>,
+        projectRoot: string | null,
       ) {
         const reason =
           (yield* worktreePathReason(checkoutPath, false)) ??
@@ -2778,7 +2842,7 @@ const make = Effect.gen(function* () {
         if (submodules.reason !== null)
           return { keep: submodules.reason, force: submodules.force, bytes };
         return {
-          keep: yield* localChangesReason(checkoutPath),
+          keep: yield* localChangesReason(checkoutPath, true, projectRoot),
           force: submodules.force,
           bytes,
         };
@@ -3795,6 +3859,7 @@ const make = Effect.gen(function* () {
                         thread.branch,
                         settings,
                         settingsChangedSinceCheck,
+                        project?.workspaceRoot ?? null,
                       ),
                     ),
                     Effect.tap(({ bytes }) =>
@@ -4091,7 +4156,11 @@ const make = Effect.gen(function* () {
               }
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
-              const changed = yield* localChangesReason(worktreePath);
+              const changed = yield* localChangesReason(
+                worktreePath,
+                true,
+                project.workspaceRoot,
+              );
               if (changed !== null) return keep(changed, bytes);
             }
             const repository = yield* worktreeRepository(worktreePath);

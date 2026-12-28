@@ -1857,6 +1857,132 @@ const startSavedWork = Effect.fn("test.startSavedWork")(function* ({
     );
 });
 
+/** Ignored files in the owner's checkout, and the build output its project names in `t3.json`. */
+const leaveIgnoredFiles = Effect.fn("test.leaveIgnoredFiles")(function* (
+  { fs, repo, worktree }: SavedWorkFixture,
+  names: ReadonlyArray<string>,
+) {
+  yield* fs.writeFileString(
+    NodePath.join(repo, ".git", "info", "exclude"),
+    ".t3/\n*.tsbuildinfo\ncoverage/\n",
+  );
+  yield* fs.writeFileString(
+    NodePath.join(repo, "t3.json"),
+    JSON.stringify({ buildOutput: ["/apps/*/dist/", "*.tsbuildinfo"] }),
+  );
+  for (const name of names) {
+    const target = NodePath.join(worktree, name);
+    yield* fs.makeDirectory(NodePath.dirname(target), { recursive: true });
+    yield* fs.writeFileString(target, name);
+  }
+});
+
+const buildOutput = ["apps/web/dist/assets/app.js", "apps/web/tsconfig.tsbuildinfo"];
+
+it.live.each([
+  ["build output", "plain", buildOutput],
+  ["build output beside a verified install", "install", buildOutput],
+  ["the marker of a setup that left no receipt", "plain", [".t3/setup-done"]],
+] as const)("frees a finished checkout that also holds %s", ([, layout, names]) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* savedWorkFixture(layout);
+      yield* leaveIgnoredFiles(fixture, names);
+
+      const states = yield* yield* startSavedWork(fixture);
+
+      expect(states).toMatchObject({ [fixture.owner.id]: "saved" });
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+    }),
+  ),
+);
+
+it.live.each([
+  ["a secret", ".env", ".env"],
+  ["a secret inside a build folder", "apps/web/dist/.env.local", "apps/web/dist/.env.local"],
+  ["a repository inside a build folder", "apps/web/dist/site/.git", "apps/web/dist/site/.git"],
+  ["output the project does not name", "coverage/index.html", "coverage/"],
+  ["notes beside the setup marker", ".t3/notes.md", ".t3/"],
+] as const)("keeps a finished checkout that holds %s and names it", ([, name, kept]) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* savedWorkFixture();
+      const names = [...buildOutput, ".t3/setup-done", name];
+      yield* leaveIgnoredFiles(fixture, names);
+
+      const refusal = yield* Effect.flip(fixture.unload);
+      const states = yield* yield* startSavedWork(fixture);
+
+      expect(refusal.message).toContain(`(${kept})`);
+      expect(states).toMatchObject({ [fixture.owner.id]: "parked" });
+      for (const file of names)
+        expect(yield* fixture.fs.readFileString(NodePath.join(fixture.worktree, file))).toBe(file);
+    }),
+  ),
+);
+
+it.live.each(["failed", "cancelled", "interrupted"] as const)(
+  "frees the checkout of a settled chat whose last run was %s, and keeps an open chat's",
+  (status) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* savedWorkFixture();
+        const { fs, worktree } = fixture;
+        const owner = { ...fixture.owner, status };
+        const open = {
+          ...(yield* addSavedWork(fixture, "open")),
+          status,
+          settledAt: null,
+          settledReason: null,
+          settledOverride: null,
+        };
+        fixture.setThreads([owner, open]);
+
+        const states = yield* yield* startSavedWork(fixture);
+
+        expect(states).toMatchObject({ [owner.id]: "saved", [open.id]: "parked" });
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect(yield* fs.exists(open.worktreePath)).toBe(true);
+      }),
+    ),
+);
+
+it.live.each([
+  ["replaces a day-old release request", 25, "saved"],
+  ["leaves a recent release request", 23, "queued"],
+] as const)("%s whose checks still fail", ([, hours, state]) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* savedWorkFixture();
+      const { owner, repo, worktree, command, config, ownershipStore } = fixture;
+      yield* command(repo, ["merge", "--ff-only", "feature"]);
+      yield* queueWorktreeRelease({
+        stateDir: config.stateDir,
+        threadId: owner.id,
+        runId: owner.latestRunId!,
+        worktreePath: worktree,
+        durableRef: "refs/heads/main",
+      });
+      // The request named an older commit, so its checks fail from here on.
+      yield* command(worktree, ["commit", "--allow-empty", "-m", "after the request"]);
+      const sql = yield* SqlClient.SqlClient;
+      const queuedAt = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { hours }));
+      yield* sql`
+        UPDATE workspaces SET queued_at = ${queuedAt}, hold_reason = 'branch or head changed'
+        WHERE release_stage = 'queued'
+      `;
+      const before = (yield* ownershipStore.getWorkspace(worktree))?.requestJson;
+
+      const states = yield* yield* startSavedWork(fixture);
+
+      expect(states).toMatchObject({ [owner.id]: state });
+      const after = (yield* ownershipStore.getWorkspace(worktree))?.requestJson;
+      expect(after === before).toBe(state === "queued");
+      expect(yield* fixture.fs.exists(worktree)).toBe(state === "queued");
+    }),
+  ),
+);
+
 it.live("saves an idle checkout and leaves private and shared ones where they are", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -8201,6 +8327,8 @@ describe("deleted thread worktrees", () => {
     ["a private file", ".env.local", ".env.local"],
     ["private data beside the setup marker", ".t3/notes.txt", ".t3/"],
     ["a setup that has not finished", ".t3/setup-running", ".t3/"],
+    ["build output the project names", "dist/app.js", null],
+    ["a private file inside named build output", "dist/.env.local", "dist/.env.local"],
   ] as const)("cleans up a deleted thread's installed worktree with %s", ([, file, kept]) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
@@ -8213,6 +8341,11 @@ describe("deleted thread worktrees", () => {
         NodePath.join(repo, ".git/info/exclude"),
         ".env.local\n.t3/\nbuild/\ntools\n",
       );
+      yield* fs.writeFileString(
+        NodePath.join(repo, "t3.json"),
+        JSON.stringify({ buildOutput: ["/dist/"] }),
+      );
+      yield* fs.makeDirectory(NodePath.join(worktree, "dist"));
       yield* fs.makeDirectory(NodePath.join(worktree, "node_modules/pkg"), { recursive: true });
       yield* fs.writeFileString(NodePath.join(worktree, "node_modules/pkg/index.js"), "installed");
       yield* fs.makeDirectory(NodePath.join(worktree, "build"));

@@ -813,8 +813,13 @@ A completed run makes a checkout eligible for inspection. A timer or a deleted c
 alone cannot establish that a checkout is safe to remove. Cleanup protects tracked
 edits, untracked files and ignored files even when an older client selected a less
 restrictive rule. What setup makes again does not hold a checkout: `node_modules`, links,
-empty folders and CodeShip's own finished-setup marker. Other build output does, and the
-cleanup result names the first such file.
+empty folders and CodeShip's own finished-setup marker. Build output does not hold one either
+once the project names it in [`buildOutput`](./t3-json.md#build-output). Any other ignored file
+does, and the cleanup result names the first one.
+
+A checkout is also freed when its chat is settled and the last run failed or was stopped.
+While the chat is open, such a checkout stays so you can try again. A release request that
+has failed its checks for a day no longer blocks this cleanup.
 
 Releasing the checkout of an idle chat also protects altered packages. If the source must
 stay, CodeShip can store a smaller offline copy of a verified installation and restore it

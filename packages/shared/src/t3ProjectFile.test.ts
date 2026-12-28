@@ -18,6 +18,13 @@ describe("T3ProjectFileFromJson", () => {
     expect(decoded.iconPath).toBe("assets/logo.svg");
     expect(decoded.scripts?.[0]).toEqual({ name: "Dev", command: "pnpm dev", stopOnSettle: true });
   });
+
+  it("trims the named build output and refuses an empty pattern", () => {
+    expect(decodeJson('{ "buildOutput": [" /dist/ ", "*.tsbuildinfo"] }')).toEqual({
+      buildOutput: ["/dist/", "*.tsbuildinfo"],
+    });
+    expect(() => decodeJson('{ "buildOutput": [" "] }')).toThrow();
+  });
 });
 
 describe("parseT3ProjectFile", () => {

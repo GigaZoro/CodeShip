@@ -12,6 +12,7 @@ export const T3_PROJECT_FILE_SCHEMA_URL = "https://t3.codes/schema/t3.json";
 const T3_PROJECT_FILE_PATH_MAX_LENGTH = 512;
 const T3_PROJECT_FILE_COMMAND_MAX_LENGTH = 4096;
 const T3_PROJECT_FILE_MAX_SCRIPTS = 50;
+const T3_PROJECT_FILE_MAX_BUILD_OUTPUTS = 100;
 
 // Encoded-side annotations survive into JSON Schema; decoding still trims and rejects empty strings.
 const trimmedNonEmpty = (annotations: { readonly description: string }, maxLength?: number) => {
@@ -108,6 +109,19 @@ export const T3ProjectFile = Schema.Struct({
       description:
         "Repositories inside the project folder that T3 Code should leave out of the project, as paths relative to it, such as vendor/big. They are then neither reviewed on their own nor given worktrees.",
     }),
+  ),
+  buildOutput: Schema.optionalKey(
+    Schema.Array(
+      trimmedNonEmpty(
+        { description: 'A gitignore pattern, such as "apps/*/dist/" or "*.tsbuildinfo".' },
+        T3_PROJECT_FILE_PATH_MAX_LENGTH,
+      ),
+    )
+      .annotate({
+        description:
+          "Ignored files that building or testing this project makes again, as gitignore patterns. T3.CodeShip deletes them from the worktree of a finished thread, which would otherwise stay on disk because of them. Environment files and repositories inside a named folder still keep the worktree.",
+      })
+      .check(Schema.isMaxLength(T3_PROJECT_FILE_MAX_BUILD_OUTPUTS)),
   ),
   worktreeLayout: Schema.optionalKey(
     Schema.Struct({

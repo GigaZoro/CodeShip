@@ -2,6 +2,21 @@
   "$schema": "https://t3.codes/schema/t3.json",
   "iconPath": "assets/dev/blueprint-web-apple-touch-180.png",
   "defaultThreadEnvMode": "worktree",
+  "buildOutput": [
+    "*.tsbuildinfo",
+    ".astro/",
+    ".turbo/",
+    "/apps/*/dist/",
+    "/apps/*/dist-exe/",
+    "/infra/*/dist/",
+    "/packages/*/dist/",
+    "/apps/mobile/.generated/",
+    "/.generated/",
+    "dist-electron/",
+    "/native/**/target/",
+    "/release/",
+    "/release-mock/"
+  ],
   "scripts": [
     {
       "name": "Dev",

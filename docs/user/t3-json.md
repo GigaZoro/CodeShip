@@ -23,6 +23,7 @@ Add `"$schema": "https://t3.codes/schema/t3.json"` for editor autocomplete and v
   "worktreeSubmodules": "top-level",
   "worktreeSparsePatternsPath": ".t3/sparse-checkout",
   "ignoreRepositories": ["vendor/big"],
+  "buildOutput": ["/apps/*/dist/", "*.tsbuildinfo"],
   "scripts": [
     {
       "name": "Setup",
@@ -58,8 +59,17 @@ Add `"$schema": "https://t3.codes/schema/t3.json"` for editor autocomplete and v
 | `worktreeSubmodules`         | `"recursive"` (default), `"top-level"`, or `"none"`.                                                                                                                                          |
 | `worktreeSparsePatternsPath` | Repo-relative path to a Git sparse-checkout pattern file (non-cone syntax; Git 2.35+).                                                                                                        |
 | `ignoreRepositories`         | Repo-relative paths to exclude in [multi-repo projects](./multi-repo-projects.md).                                                                                                            |
+| `buildOutput`                | Ignored files that a build or test makes again, as gitignore patterns (see [Build output](#build-output)).                                                                                    |
 | `worktreeLayout`             | Custom `{ "create": "...", "remove": "..." }` commands for multi-repo or custom worktrees (requires approval; see [Custom worktree layout](./multi-repo-projects.md#custom-worktree-layout)). |
 | `scripts`                    | Up to 50 project actions (see below).                                                                                                                                                         |
+
+### Build output
+
+CodeShip removes the worktree of a finished thread to free its space, and keeps one that still holds ignored files, since those may be your only copy. Name in `buildOutput` the folders and files your build makes again, such as `/apps/*/dist/` or `*.tsbuildinfo`, and they no longer keep a worktree on disk.
+
+- Patterns follow `.gitignore` rules, up to 100. Only files that Git already ignores are affected.
+- CodeShip reads the `t3.json` in the project folder, so older worktrees are covered too.
+- An environment file such as `.env.local`, or a Git repository, inside a named folder still keeps the worktree. `.env.example`, `.env.sample` and `.env.template` do not.
 
 ## Project actions (`scripts`)
 
