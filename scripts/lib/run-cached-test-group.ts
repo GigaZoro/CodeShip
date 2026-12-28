@@ -18,6 +18,7 @@ import {
 import { shuffle } from "vite-plus/test/plugins/utils-helpers";
 import {
   ANY_ORDER_FLAG,
+  CHANGED_MODULE_CACHE_ENV,
   CHECKOUT_HEAD_ENV,
   EDITED_TEST,
   GROUP_TIME_MARKER,
@@ -569,21 +570,35 @@ export function repeatOrderCommand(
   seed: number,
   packageArgs: ReadonlyArray<string>,
 ): string {
-  // The check's own module cache is not for a run beside it.
-  const cache = packageArgs.indexOf("--fsModuleCachePath");
-  const args = cache < 0 ? packageArgs : packageArgs.toSpliced(cache, 2);
   const words = [
     "node",
     NodePath.posix.relative(directory, "scripts/lib/run-cached-test-group.ts"),
     `./${file}`,
     "--",
-    ...args,
+    ...packageArgs,
     "--sequence.shuffle.tests",
     `--sequence.seed=${seed}`,
   ];
   const quoted = (word: string) => (/[^\w@%+=:,./-]/.test(word) ? quoteArgument(word) : word);
   return `${directory && `cd ${quoted(directory)} && `}${words.map(quoted).join(" ")}`;
 }
+
+/** The group's private module cache, dropped from `env` so that a runner its tests start does not write there. */
+export function takeModuleCache(env: NodeJS.ProcessEnv) {
+  const moduleCache = env[CHANGED_MODULE_CACHE_ENV];
+  delete env[CHANGED_MODULE_CACHE_ENV];
+  return moduleCache;
+}
+
+/** The environment of a worker retry, which stands in for its group and so takes the group's module cache. */
+export const workerRetryEnv = (
+  env: NodeJS.ProcessEnv,
+  moduleCache: string | undefined,
+): NodeJS.ProcessEnv => ({
+  ...env,
+  T3_TEST_WORKER_RETRY: "1",
+  ...(moduleCache ? { [CHANGED_MODULE_CACHE_ENV]: moduleCache } : {}),
+});
 
 async function runCachedTestGroup(args: string[]) {
   // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
@@ -647,6 +662,8 @@ async function runCachedTestGroup(args: string[]) {
     process.stdout.write(`Tests in random order: ${repeatOrder}\n`);
   }
   const baseTmp = checkChanged ? NodeOS.tmpdir() : undefined;
+  const moduleCache = checkChanged ? takeModuleCache(process.env) : undefined;
+  if (moduleCache) options.fsModuleCachePath = moduleCache;
   // Only check:changed passes the commit; test:cached groups don't key on HEAD.
   // Keep Git trace2 files in baseTmp so tests inspecting os.tmpdir() never see or disturb them.
   const checkGitTrace = baseTmp !== undefined ? traceCheckoutGit(baseTmp) : undefined;
@@ -916,7 +933,7 @@ async function runCachedTestGroup(args: string[]) {
         {
           stdio: "inherit",
           timeout: 15 * 60_000,
-          env: { ...process.env, T3_TEST_WORKER_RETRY: "1" },
+          env: workerRetryEnv(process.env, moduleCache),
         },
       );
       if (retry.status === 0) {

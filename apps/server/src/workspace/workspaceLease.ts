@@ -5,6 +5,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Schema from "effect/Schema";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
@@ -316,6 +319,40 @@ export const withWorkspaceProcessStart = <A, E, R>(
   options?: WorkspaceStartOptions,
 ) => Effect.scoped(admitWorkspaceProcess(paths, options).pipe(Effect.andThen(effect)));
 
+// A terminal attach starts on subscription. After the first snapshot the
+// live session owns the checkout, including when the viewer stays connected.
+export const withWorkspaceStreamStart = <A, E, R>(
+  stream: Stream.Stream<A, E, R>,
+  paths: StartPaths,
+) =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const admission = yield* Scope.fork(yield* Effect.scope);
+      yield* admitWorkspaceProcess(paths).pipe(Scope.provide(admission));
+      return stream.pipe(Stream.onFirst(() => Scope.close(admission, Exit.void)));
+    }),
+  );
+
+const startTouchesRoot = Effect.fn("WorkspaceLease.startTouchesRoot")(function* (
+  root: string,
+  candidates: ReadonlyArray<Start>,
+  isWindows: boolean,
+) {
+  for (const start of candidates) {
+    const resolved = { ...start, paths: yield* canonicalPaths(start.paths) };
+    if (touchesRoot(root, resolved, isWindows)) return true;
+  }
+  return false;
+});
+
+/** Whether an admitted use of the checkout is still open. One that cannot be resolved counts as used. */
+export const isWorkspaceInUse = Effect.fn("WorkspaceLease.isWorkspaceInUse")(function* (
+  checkout: string,
+) {
+  const [root] = yield* canonicalPaths([checkout]);
+  return !root || (yield* startTouchesRoot(root, [...starts], yield* HostProcess.isWindows));
+});
+
 const rootsOverlap = (left: CheckoutObserver, right: CheckoutObserver, isWindows: boolean) =>
   overlapsRoot(left.root, [right.root], isWindows) ||
   overlapsRoot(right.root, [left.root], isWindows);
@@ -382,12 +419,7 @@ export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(
         Deferred.doneUnsafe(observer.done, Effect.void);
       }),
   );
-  for (const start of existing) {
-    const resolved = { ...start, paths: yield* canonicalPaths(start.paths) };
-    if (touchesRoot(observer.root, resolved, isWindows)) {
-      observer.hold = "a workspace process is starting";
-      break;
-    }
-  }
+  if (yield* startTouchesRoot(root, existing, isWindows))
+    observer.hold = "a workspace process is starting";
   return Effect.sync(commitCheckout(observer, isWindows));
 });

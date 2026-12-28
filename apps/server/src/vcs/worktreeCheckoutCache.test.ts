@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fixtures drive git and cp directly and read raw stat data.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -17,6 +18,7 @@ import * as Result from "effect/Result";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
@@ -47,6 +49,37 @@ const sh = (cwd: string, args: ReadonlyArray<string>) =>
     encoding: "utf8",
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   }).trim();
+
+// Holds every deletion under `prefix` until `release`, as a slow disk with a large folder does.
+const holdDeletions = (prefix: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const fsp = (NodeModule.createRequire(import.meta.url)("node:fs") as typeof import("node:fs"))
+        .promises;
+      const { rm } = fsp;
+      const gate = Promise.withResolvers<void>();
+      const deleted = Promise.withResolvers<void>();
+      fsp.rm = async (target, options) => {
+        if (!String(target).startsWith(prefix)) return rm(target, options);
+        await gate.promise;
+        await rm(target, options);
+        deleted.resolve();
+      };
+      NodeModule.syncBuiltinESMExports();
+      return { fsp, rm, gate, deleted };
+    }),
+    ({ fsp, rm, gate }) =>
+      Effect.sync(() => {
+        gate.resolve();
+        fsp.rm = rm;
+        NodeModule.syncBuiltinESMExports();
+      }),
+  ).pipe(
+    Effect.map(({ gate, deleted }) => ({
+      release: Effect.sync(() => gate.resolve()),
+      deleted: Effect.promise(() => deleted.promise),
+    })),
+  );
 
 const setup = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -98,6 +131,9 @@ const setup = Effect.gen(function* () {
   const cache = (yield* provide(
     makeWorktreeCheckoutCache({ cacheDir: worktreeCheckoutCacheDir, execute: driver.execute }),
   ))!;
+  // Both caches look for dead sessions as they start, which must not meet the ones a test plants.
+  yield* driver.clearWorktreeCheckoutCache;
+  yield* provide(cache.clear);
   const create = (name: string, refName = "main", fastCheckout = true) =>
     provide(
       driver.createWorktree(
@@ -123,7 +159,9 @@ const setup = Effect.gen(function* () {
     addsOf,
     failing,
     cacheDir: worktreeCheckoutCacheDir,
-    build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
+    build: (worktreePath: string) => provide(cache.build(worktreePath)),
+    clear: provide(cache.clear),
+    makeDriver: () => provide(makeGitVcsDriverCore()),
   };
 });
 
@@ -198,6 +236,19 @@ it.effect.runIf(isWindowsHost)("uses Git checkout on Windows even with fast chec
 const skipCacheTests = isWindowsHost || !symlinksSupported || !gitSupportsCache;
 // quarantine: AB#9814 The copy fixture needs POSIX file modes and cp -a.
 describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
+  it.effect("retires a private checkout copy when its last reader finishes", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const stock = yield* fixture.create("stock", "main", false);
+      yield* fixture.build(stock);
+      const copy = cacheEntry(fixture);
+      const fast = yield* fixture.create("fast");
+      assert.isFalse(fixture.checkedOutWithGit("fast"));
+      assert.isFalse(NodeFS.existsSync(copy));
+      assert.deepStrictEqual(snapshot(fast), snapshot(stock));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect("clones a cached checkout that matches what git worktree add writes", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
@@ -374,10 +425,162 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
   );
 
   const cacheEntry = (fixture: { cacheDir: string }) => {
-    const [bucket] = NodeFS.readdirSync(fixture.cacheDir);
-    const [entry] = NodeFS.readdirSync(NodePath.join(fixture.cacheDir, bucket!));
-    return NodePath.join(fixture.cacheDir, bucket!, entry!, "files");
+    const sessionDir = NodeFS.readdirSync(fixture.cacheDir).find(
+      (name) => name.startsWith("session-") && !name.endsWith(".lock"),
+    );
+    assert.isDefined(sessionDir);
+    const [bucket] = NodeFS.readdirSync(NodePath.join(fixture.cacheDir, sessionDir));
+    const [entry] = NodeFS.readdirSync(NodePath.join(fixture.cacheDir, sessionDir, bucket!));
+    return NodePath.join(fixture.cacheDir, sessionDir, bucket!, entry!, "files");
   };
+
+  it.effect(
+    "sweeps dead owner sessions and legacy layouts without touching live sessions, and clear deletes idle copies immediately",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup;
+        NodeFS.mkdirSync(fixture.cacheDir, { recursive: true });
+        // Plant legacy 16-hex bucket and leftover temp folders from an older layout.
+        const legacyBucket = NodePath.join(fixture.cacheDir, "a".repeat(16));
+        const legacyStaging = NodePath.join(fixture.cacheDir, ".staging-legacy");
+        const legacyTrash = NodePath.join(fixture.cacheDir, ".trash-legacy");
+        for (const dir of [legacyBucket, legacyStaging, legacyTrash]) {
+          NodeFS.mkdirSync(dir, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(dir, "file"), "stale");
+        }
+
+        // Spawn a live sibling owner holding an exclusive SQLite lock on its session.
+        const liveSession = "session-11111111-1111-4111-8111-111111111111";
+        const liveDir = NodePath.join(fixture.cacheDir, liveSession);
+        const liveLock = NodePath.join(fixture.cacheDir, `${liveSession}.lock`);
+        NodeFS.mkdirSync(NodePath.join(liveDir, "b".repeat(16)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(liveDir, "b".repeat(16), "marker"), "live");
+        const holder = NodeChildProcess.spawn(
+          process.execPath,
+          [
+            "-e",
+            `const { DatabaseSync } = require("node:sqlite");
+             const db = new DatabaseSync(process.argv[1], { timeout: 0 });
+             db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+             process.stdout.write("LOCKED\\n");
+             setInterval(() => {}, 1000);`,
+            liveLock,
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              holder.kill("SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }),
+        );
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              let out = "";
+              holder.stdout.on("data", (chunk: Buffer) => {
+                out += chunk.toString("utf8");
+                if (out.includes("LOCKED")) resolve();
+              });
+              holder.once("exit", () => {
+                if (!out.includes("LOCKED")) reject(new Error("holder exited before locking"));
+              });
+            }),
+        );
+
+        // Clearing sweeps legacy layouts while preserving the live sibling session.
+        yield* fixture.clear;
+        assert.isFalse(NodeFS.existsSync(legacyBucket));
+        assert.isFalse(NodeFS.existsSync(legacyStaging));
+        assert.isFalse(NodeFS.existsSync(legacyTrash));
+        assert.isTrue(NodeFS.existsSync(liveDir));
+        assert.isTrue(NodeFS.existsSync(liveLock));
+
+        // Kill the sibling owner; the next sweep removes its session directory and lockfile.
+        const holderExited = new Promise<void>((resolve) => holder.once("exit", () => resolve()));
+        holder.kill("SIGKILL");
+        yield* Effect.promise(() => holderExited);
+        yield* fixture.clear;
+        assert.isFalse(NodeFS.existsSync(liveDir));
+        assert.isFalse(NodeFS.existsSync(liveLock));
+
+        // Building a local copy and calling clear removes the copy from disk immediately.
+        const stock = yield* fixture.create("stock", "main", false);
+        yield* fixture.build(stock);
+        const copy = cacheEntry(fixture);
+        assert.isTrue(NodeFS.existsSync(copy));
+        yield* fixture.clear;
+        assert.isFalse(NodeFS.existsSync(copy));
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("sweeps and locks sessions without disk work on the server's thread", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const dead = NodePath.join(fixture.cacheDir, "session-22222222-2222-4222-8222-222222222222");
+      NodeFS.mkdirSync(dead, { recursive: true });
+      const stock = yield* fixture.create("stock", "main", false);
+
+      const calls = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const recorded = yield* recordSyncDiskCalls(fixture.cacheDir);
+          yield* fixture.clear;
+          yield* fixture.build(stock);
+          return [...recorded];
+        }),
+      );
+
+      assert.deepEqual(calls, []);
+      assert.isFalse(NodeFS.existsSync(dead));
+      assert.isFalse(NodeFS.existsSync(`${dead}.lock`));
+      assert.isTrue(NodeFS.existsSync(cacheEntry(fixture)));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("starts Git without waiting for the sweep of dead sessions", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const dead = NodePath.join(fixture.cacheDir, "session-33333333-3333-4333-8333-333333333333");
+      NodeFS.mkdirSync(dead, { recursive: true });
+      const deletions = yield* holdDeletions(dead);
+
+      yield* fixture.makeDriver();
+      assert.isTrue(NodeFS.existsSync(dead));
+
+      yield* deletions.release;
+      yield* deletions.deleted;
+      assert.isFalse(NodeFS.existsSync(dead));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("sweeps the other dead sessions when one session's lock is unreadable", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const sessionDir = (digit: string) =>
+        NodePath.join(
+          fixture.cacheDir,
+          `session-${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`,
+        );
+      // One unreadable lock on each side, whichever way the folder lists.
+      for (const digit of ["0", "5", "f"]) {
+        NodeFS.mkdirSync(sessionDir(digit), { recursive: true });
+        NodeFS.writeFileSync(
+          `${sessionDir(digit)}.lock`,
+          digit === "5" ? "" : "not a database ".repeat(100),
+        );
+      }
+
+      yield* fixture.clear;
+
+      assert.isFalse(NodeFS.existsSync(sessionDir("5")));
+      assert.isFalse(NodeFS.existsSync(`${sessionDir("5")}.lock`));
+      assert.isTrue(NodeFS.existsSync(sessionDir("0")));
+      assert.isTrue(NodeFS.existsSync(sessionDir("f")));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
 
   it.effect.each([
     {

@@ -15,6 +15,7 @@ import {
   hasSetupEntry,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
+  restoreIdleInstall,
   setupCheckout,
   setupStatus,
   windowsInstallInputsUnchanged,
@@ -409,6 +410,8 @@ const setup = async () => {
   if (!project)
     throw new Error("T3CODE_PROJECT_ROOT is not set. Run this through the t3.json setup action.");
   const projectRoot = await NodeFSP.realpath(project);
+  // The steps below then judge the restored install like any other one.
+  await restoreIdleInstall(projectRoot, worktree);
 
   NodeFS.mkdirSync(markerDir, { recursive: true });
   const markerDirectory = NodeFS.lstatSync(markerDir, { bigint: true });
@@ -533,9 +536,11 @@ const setup = async () => {
         ? !priorProof.inPlace &&
           (previousDone === priorProof.marker || (previousDone === undefined && canRecordProof)) &&
           (await windowsInstallInputsUnchanged(worktree, priorProof.head))
-        : context.head === priorProof.head &&
-          hasSetupOnlyStatus(priorProof, setupStatus(worktree)) &&
-          !(await hasSetupEntry(staging));
+        : !(await hasSetupEntry(staging)) &&
+          ((context.head === priorProof.head &&
+            hasSetupOnlyStatus(priorProof, setupStatus(worktree))) ||
+            (previousDone === priorProof.marker &&
+              (await windowsInstallInputsUnchanged(worktree, priorProof.head))));
       if (sameFiles && canReuse) {
         await requireActive();
         if (previousDone === priorProof.marker) return;

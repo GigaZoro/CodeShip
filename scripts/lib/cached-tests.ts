@@ -218,6 +218,7 @@ const CHANGED_TEST_SCRIPT =
 export const isChangedTestScript = (command: string) => CHANGED_TEST_SCRIPT.test(command);
 const changedTestEnv = "T3_CHECK_CHANGED_TEST_RUNTIME";
 const testInstallEnv = "T3_CHECK_CHANGED_TEST_INSTALL";
+export const CHANGED_MODULE_CACHE_ENV = "T3_CHECK_CHANGED_MODULE_CACHE";
 const testWorkersEnv = "T3CODE_TEST_MAX_WORKERS";
 const checkoutEnv = "T3_CHECK_CHANGED_TEST_CHECKOUT";
 /**
@@ -1040,18 +1041,8 @@ export function cachedTestTasks(
     // named its files refuse one.
     const mode = changed ? (named ? " --require-all" : " --allow-excluded") : "";
     const program = `${nodeCommand} ${quoteArgument(runner)}${mode}`;
-
-    // Each install has its own module cache, which separate Vitest runs would race to rebuild.
-    const moduleCache = relativeTestPath(
-      directory,
-      NodePath.join(
-        normalizedRoot,
-        "node_modules/.vitest-cache/check-changed",
-        process.env[testInstallEnv] ?? "",
-      ),
-    );
     const options = (allowEmpty: boolean) =>
-      `${command.slice("vp test run".length)}${allowEmpty ? " --passWithNoTests" : ""}${changed ? ` --fsModuleCachePath ${quoteArgument(moduleCache)}` : ""}`;
+      `${command.slice("vp test run".length)}${allowEmpty ? " --passWithNoTests" : ""}`;
     const argument = (file: string) =>
       packageArgument(normalizedRoot, directory, file, editedFiles.has(file) ? EDITED_TEST : "");
     const groups = groupPackageTestFiles(
@@ -1156,6 +1147,7 @@ export function cachedTestTasks(
               untrackedEnv: changed
                 ? [
                     testWorkersEnv,
+                    CHANGED_MODULE_CACHE_ENV,
                     "T3_CI_WINDOWS_RECEIPT",
                     "T3_CI_WINDOWS_OUTLIERS",
                     "T3_CI_WINDOWS_JOB_START",

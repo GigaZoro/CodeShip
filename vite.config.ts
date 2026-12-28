@@ -446,6 +446,7 @@ export default defineConfig({
           // Start no process.
           "apps/server/src/observability/crashRecorderProbes.ts",
           "apps/server/src/persistence/initializeV2Database.ts",
+          "packages/shared/src/fileLocks.ts",
           "packages/shared/src/machineCheckPolicy.ts",
           "packages/shared/src/nodeSqliteClient.ts",
           "**/*.{test,spec,testkit}.{ts,tsx}",

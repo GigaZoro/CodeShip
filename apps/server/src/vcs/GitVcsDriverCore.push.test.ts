@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { releaseDigest } from "../workspace/WorktreeOwnershipStore.ts";
 import {
   layerTest,
   makeTmpDir,
@@ -10,6 +11,40 @@ import {
 } from "./GitVcsDriverCore.testkit.ts";
 
 it.layer(layerTest)("Git branch publishing", (it) => {
+  it.effect.each(["head", "destination", "url", "unchanged", "separate push URL"] as const)(
+    "binds an automatic push to its approved revision and destination (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const remote = yield* makeTmpDir("git-remote-");
+        yield* initRepoWithCommit(cwd);
+        yield* git(remote, ["init", "--bare"]);
+        const pushes = scenario === "unchanged" || scenario === "separate push URL";
+        yield* git(cwd, ["remote", "add", "origin", remote]);
+        if (scenario === "separate push URL") {
+          yield* git(cwd, ["remote", "set-url", "origin", yield* makeTmpDir("git-fetch-")]);
+          yield* git(cwd, ["remote", "set-url", "--push", "origin", remote]);
+        }
+        yield* git(cwd, ["checkout", "-b", "feature"]);
+        const head = yield* git(cwd, ["rev-parse", "HEAD"]);
+        if (scenario === "head") yield* git(cwd, ["commit", "--allow-empty", "-m", "private"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const outcome = yield* Effect.result(
+          driver.pushCurrentBranch(cwd, "feature", {
+            automatic: {
+              head,
+              branchName: "feature",
+              remoteName: scenario === "destination" ? "other" : "origin",
+              urlDigest: releaseDigest(scenario === "url" ? "before\n" : remote + "\n"),
+            },
+          }),
+        );
+        const refs = yield* git(remote, ["--git-dir=.", "for-each-ref", "--format=%(objectname)"]);
+        assert.equal(refs, pushes ? head : "");
+        assert.equal(outcome._tag, pushes ? "Success" : "Failure");
+      }),
+  );
+
   it.effect.each([false, true])(
     "pushes with upstream setup and skips when already up to date (autoSetupMerge=%s)",
     (autoSetupMerge) =>
