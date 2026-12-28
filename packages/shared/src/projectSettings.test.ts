@@ -385,7 +385,6 @@ describe("resolveWorktreeCleanup", () => {
       storageCleanup: {
         worktreeAfterDays: 8,
         worktreeSettledAfterDays: 2,
-        worktreeKeepWhen: "any-local-files",
         worktreeOnDelete: true,
         logsAfterDays: 3,
       },
@@ -393,7 +392,6 @@ describe("resolveWorktreeCleanup", () => {
     const inherited = resolveWorktreeCleanup(machine, projectId);
     expect(inherited).toMatchObject({
       worktreeSettledAfterDays: 2,
-      worktreeKeepWhen: "any-local-files",
     });
     const off = applyServerSettingsPatch(machine, {
       projectSettingsOverrides: {
@@ -406,7 +404,6 @@ describe("resolveWorktreeCleanup", () => {
       worktreeOnDelete: false,
       worktreeOnMerge: false,
       worktreeUnchanged: false,
-      worktreeKeepWhen: "any-local-files",
     });
     expect(resolveWorktreeCleanup(off, otherProjectId)).toEqual(inherited);
     const custom = applyServerSettingsPatch(off, {
@@ -446,7 +443,6 @@ describe("resolveWorktreeCleanup", () => {
       worktreeOnDelete: true,
       worktreeOnMerge: true,
       worktreeUnchanged: false,
-      worktreeKeepWhen: "uncommitted-changes",
     });
     expect(
       resolveWorktreeCleanup(applyServerSettingsPatch(edited, { worktreeCleanup: null }), null)
