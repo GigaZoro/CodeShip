@@ -2316,13 +2316,16 @@ const make = Effect.gen(function* () {
   };
 
   /**
-   * Tells the desktop, which only sees what it relays, whose the next thing on the page is: it
-   * reaches the page another way, such as a new size, or it is a viewer's and looks like an
-   * agent's. Comes right before that, once nothing can stop it any more: until it happens, the
-   * page still follows whoever used it last.
+   * Tells the desktop whose the next thing on the page is, where the commands it relays do not.
+   * Comes right before that, once nothing can stop it: until then the page follows whoever used it
+   * last. The window can hear of a new size sooner, so the desktop has to say that it heard this.
    */
   const acts = async (tab: ServerTab, by: "agent" | "viewer") => {
-    if (tab.desktop) await runPromise(desktopChannel.acted(desktopKey(tab), by));
+    if (!tab.desktop || (await runPromise(desktopChannel.acted(desktopKey(tab), by)))) return;
+    throw new ServerBrowserPage.ServerBrowserOperationError({
+      tag: "PreviewAutomationExecutionError",
+      message: "The desktop app did not answer. Check the page before trying again.",
+    });
   };
 
   /** A pending dialog also leaves the probe unanswered, but its script is waiting, not stuck. */
@@ -2839,6 +2842,11 @@ const make = Effect.gen(function* () {
             const reveal = open.open ?? open.show;
             let shown: Promise<void> | undefined;
             if (reveal !== false) {
+              // The page hears that it is seen now, or of its size there. Without `force`, a tab
+              // on screen stays as it is, and nobody else has used a new one.
+              if (existing && (reveal === true || !desktopChannel.isShown(tab))) {
+                await acts(tab, "agent");
+              }
               await runPromise(
                 manager.requestReveal({
                   threadId: tab.threadId,

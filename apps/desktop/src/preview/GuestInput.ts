@@ -158,6 +158,8 @@ export const FRAME_GONE_MESSAGE = msg(
   "The frame under the pointer went away before it took this input. Check the page before retrying.",
 );
 
+/** Elements that show another document in a frame of their own. */
+const FRAME_OWNERS = new Set(["iframe", "frame", "object", "embed"]);
 const MAX_FRAME_DEPTH = 8;
 const LOOKUP_DEADLINE = "1 second";
 
@@ -176,13 +178,16 @@ export const routeMouseToFrame =
     // A wheel over a frame that cannot scroll would no longer reach the page behind it.
     if (params["type"] === "mouseWheel" || frameSessions.size === 0) return null;
     // A frame that was there as the event came is known as one, even if it leaves meanwhile.
-    const routed = await locateFrame(debuggee, new Map(frameSessions), params);
-    if (routed === null) return null;
-    // The page that showed the frame has nothing to do with an event meant for it.
-    if (![...frameSessions.values()].includes(routed.sessionId)) {
-      throw new Error(t(FRAME_GONE_MESSAGE));
-    }
-    return { ...routed, onDetach };
+    const known = new Map(frameSessions);
+    const routed = await locateFrame(debuggee, known, params);
+    // The page that showed a frame has nothing to do with an event meant for it. Once one left,
+    // nothing tells whether a press was: what the page has there now can be what was behind it.
+    // Moves and releases do little by themselves, and a page needs the release of its press.
+    const needed =
+      params["type"] === "mousePressed" ? [...known.values()] : routed ? [routed.sessionId] : [];
+    const standing = new Set(frameSessions.values());
+    if (!needed.every((session) => standing.has(session))) throw new Error(t(FRAME_GONE_MESSAGE));
+    return routed && { ...routed, onDetach };
   };
 
 /** Chromium can drop the reply to input on a frame that detaches before acknowledging it. */
@@ -239,16 +244,17 @@ const locateFrame = async (
     );
     if (hit === null) break;
     const { backendNodeId } = hit;
-    const described = await lookUp<{ readonly node: { readonly frameId?: string } }>(
-      debuggee,
-      "DOM.describeNode",
-      { backendNodeId },
-      sessionId,
-    );
+    const described = await lookUp<{
+      readonly node: { readonly localName: string; readonly frameId?: string };
+    }>(debuggee, "DOM.describeNode", { backendNodeId }, sessionId);
+    if (described === null) break;
+    const { localName, frameId } = described.node;
     // A cross-site frame's target id is its frame id; a same-site frame has no session,
     // and a document's own root element names the frame it is already in.
-    const frameSession = frameSessions.get(described?.node.frameId ?? "");
-    if (frameSession === undefined || frameSession === sessionId) break;
+    const frameSession = frameId === undefined ? undefined : frameSessions.get(frameId);
+    // An element without its frame shows none, or left its page and took the frame along.
+    const mayHaveLeft = frameId === undefined && FRAME_OWNERS.has(localName);
+    if (!mayHaveLeft && (frameSession === undefined || frameSession === sessionId)) break;
     const box = await lookUp<{ readonly model: { readonly content: ReadonlyArray<number> } }>(
       debuggee,
       "DOM.getBoxModel",
@@ -257,6 +263,7 @@ const locateFrame = async (
     );
     // Its element left the page that still named it.
     if (box === null) throw new Error(t(FRAME_GONE_MESSAGE));
+    if (frameSession === undefined) break;
     const xs = box.model.content.filter((_, index) => index % 2 === 0);
     const ys = box.model.content.filter((_, index) => index % 2 === 1);
     const left = Math.min(...xs);

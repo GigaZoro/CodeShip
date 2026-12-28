@@ -305,11 +305,16 @@ describe("preview guest input", () => {
       stop?: {
         readonly sessionId: string | undefined;
         readonly method: string;
-        readonly how: "refused" | "unanswered";
+        /** `removed`: Chromium still describes an element that left its page, but not its box. */
+        readonly how: "refused" | "unanswered" | "removed" | "answered";
+        /** The frame whose session ends meanwhile. */
         readonly leaves?: string;
+        /** The element the page says it has there, when it holds no frame. */
+        readonly localName?: string;
       },
     ) => {
       const standing = new Map(frameSessions);
+      let removed = false;
       const input: Array<{ sessionId: string | undefined; x: unknown; y: unknown }> = [];
       const lookups: Array<{ sessionId: string | undefined; x: unknown; y: unknown }> = [];
       const sendCommand = vi.fn(
@@ -318,7 +323,12 @@ describe("preview guest input", () => {
           if (stop !== undefined && method === stop.method && sessionId === stop.sessionId) {
             if (stop.leaves !== undefined) standing.delete(stop.leaves);
             if (stop.how === "unanswered") return new Promise(() => {});
-            throw new Error("Session with given id not found.");
+            if (stop.how === "refused") throw new Error("Session with given id not found.");
+            removed = stop.how === "removed";
+            if (stop.localName !== undefined) return { node: { localName: stop.localName } };
+          }
+          if (removed && method === "DOM.getBoxModel") {
+            throw new Error("Could not compute box model.");
           }
           if (method === "Page.getLayoutMetrics") return { cssLayoutViewport: document.scroll };
           if (method === "DOM.getNodeForLocation") {
@@ -332,7 +342,9 @@ describe("preview guest input", () => {
           const owner = document.owners[(params["backendNodeId"] as number) - 1];
           // A miss lands on the document's root element, which names the document's own frame.
           if (method === "DOM.describeNode") {
-            return { node: { frameId: owner?.frameId ?? document.ownFrameId } };
+            return owner
+              ? { node: { localName: "iframe", frameId: owner.frameId } }
+              : { node: { localName: "html", frameId: document.ownFrameId } };
           }
           if (method === "DOM.getBoxModel") {
             const [left, top, right, bottom] = owner!.content;
@@ -387,12 +399,14 @@ describe("preview guest input", () => {
       expect(guest.input.map(({ sessionId }) => sessionId)).toEqual(Array(9).fill(undefined));
     });
 
+    type Stop = NonNullable<Parameters<typeof makeFramedGuest>[1]>;
     /** Presses the nested frame while a lookup stops; what the press came to, and what got it. */
-    const pressDuring = async (stop: Parameters<typeof makeFramedGuest>[1]) => {
+    const pressDuring = async (stop: Stop, at: object = {}) => {
       vi.useFakeTimers();
       try {
         const guest = makeFramedGuest(undefined, stop);
-        const outcome = guest.send({ type: "mousePressed", x: 160, y: 250 }, true).then(
+        const event = { type: "mousePressed", x: 160, y: 250, ...at };
+        const outcome = guest.send(event, true).then(
           () => "taken",
           (cause: Error) => cause.message,
         );
@@ -417,6 +431,62 @@ describe("preview guest input", () => {
             outcome: expect.stringContaining("went away"),
             input: [],
           });
+        }
+      },
+    );
+
+    it.each(["mouseMoved", "mousePressed", "mouseReleased"])(
+      "gives nobody a %s for a frame whose element leaves before the page describes it",
+      async (type) => {
+        for (const stop of [
+          { sessionId: undefined, localName: "iframe" },
+          { sessionId: undefined, localName: "object" },
+          { sessionId: "session-cross", localName: "iframe" },
+        ]) {
+          const during = { ...stop, method: "DOM.describeNode", how: "removed" } as const;
+          expect(
+            await pressDuring(during, { type }),
+            `${stop.sessionId} ${stop.localName}`,
+          ).toEqual({
+            outcome: expect.stringContaining("went away"),
+            input: [],
+          });
+        }
+      },
+    );
+
+    it("gives an event over an element that holds no frame to the page", async () => {
+      const stop = { sessionId: undefined, method: "DOM.describeNode", how: "answered" } as const;
+      for (const localName of ["object", "div"]) {
+        expect(await pressDuring({ ...stop, localName }), localName).toEqual({
+          outcome: "taken",
+          input: [{ sessionId: undefined, x: 160, y: 250 }],
+        });
+      }
+    });
+
+    it.each(["refused", "unanswered", "answered"] as const)(
+      "gives nobody a press when a frame of the page leaves during a lookup that is %s",
+      async (how) => {
+        // Over the page itself: it may have been the frame that left which was there.
+        const at = { x: 650, y: 50 };
+        for (const method of [
+          "Page.getLayoutMetrics",
+          "DOM.getNodeForLocation",
+          "DOM.describeNode",
+        ]) {
+          const stop = { sessionId: undefined, method, how, leaves: "CROSS" };
+          expect(await pressDuring(stop, at), method).toEqual({
+            outcome: expect.stringContaining("went away"),
+            input: [],
+          });
+          // The page got the press before it, and does nothing at a move.
+          for (const type of ["mouseMoved", "mouseReleased"]) {
+            expect(await pressDuring(stop, { ...at, type }), `${type} ${method}`).toEqual({
+              outcome: "taken",
+              input: [{ sessionId: undefined, ...at }],
+            });
+          }
         }
       },
     );

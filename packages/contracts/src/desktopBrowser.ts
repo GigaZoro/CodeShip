@@ -34,6 +34,8 @@ export const DesktopBrowserEvent = Schema.Union([
     ...TabKey,
     active: Schema.Boolean,
   }),
+  /** The page follows whom the `acted` with this id named. */
+  Schema.Struct({ type: Schema.Literal("heard"), ...TabKey, id: Schema.Int }),
   /** No window can show the awaited tab, so the server runs it headless. */
   Schema.Struct({ type: Schema.Literal("declined"), ...TabKey }),
 ]);
@@ -87,12 +89,14 @@ export const DesktopBrowserCommand = Schema.Union([
   Schema.Struct({ type: Schema.Literal("agentStep"), ...TabKey, active: Schema.Boolean }),
   /**
    * Whose the next thing on the page is. Comes before what the relayed commands do not show, such
-   * as another size, or show without saying whose it is, such as a viewer's navigation.
+   * as another size, or show without saying whose it is, such as a viewer's navigation. The desktop
+   * answers `heard`, as the window can hear of the next thing over another connection.
    */
   Schema.Struct({
     type: Schema.Literal("acted"),
     ...TabKey,
     by: Schema.Literals(["agent", "viewer"]),
+    id: Schema.Int,
   }),
 ]);
 export type DesktopBrowserCommand = typeof DesktopBrowserCommand.Type;

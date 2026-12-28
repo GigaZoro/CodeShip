@@ -13,6 +13,7 @@ import { type PreviewEvent, PreviewTabId } from "@t3tools/contracts/preview";
 import {
   PREVIEW_HEADLESS_NOTE,
   type PreviewAutomationLoadError,
+  type PreviewAutomationOpenInput,
   type PreviewAutomationResizeResult,
   type PreviewAutomationSnapshot,
   type PreviewAutomationStatus,
@@ -479,8 +480,8 @@ const desktopLoadFailures = new Map<string, PreviewAutomationLoadError>();
 const desktopTurns = new NodeEvents.EventEmitter();
 /** Who the server said acts on a desktop tab's page, among the acts a test records itself. */
 const desktopActs: Array<string> = [];
-/** Runs once a desktop heard that a viewer acts, before the server does what they asked for. */
-let onViewerActed: Effect.Effect<void> = Effect.void;
+/** Runs as a desktop is told who acts; what it gives says whether the desktop heard it. */
+let onActed: Effect.Effect<boolean> = Effect.succeed(true);
 /** Desktop tabs with a dialog that the person at the desktop was asked about. */
 const personTabs = new Set<string>();
 const desktopConnections: Array<{
@@ -560,7 +561,7 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
   acted: (_key, by) =>
     Effect.suspend(() => {
       desktopActs.push(`${by} acts`);
-      return by === "viewer" ? onViewerActed : Effect.void;
+      return onActed;
     }),
   personAnswers: (key) => personTabs.has(key.tabId),
 });
@@ -722,7 +723,7 @@ beforeEach(() => {
   desktopTabs.clear();
   shownDesktopTabs.clear();
   personTabs.clear();
-  onViewerActed = Effect.void;
+  onActed = Effect.succeed(true);
   pageHistory = FIRST_PAGE;
   desktopLoadFailures.clear();
   desktopRendersNext = false;
@@ -874,6 +875,63 @@ it.effect.each([
         yield* Fiber.join(step);
         expect(toldBefore).toEqual(["agent starts", "agent acts"]);
         expect(desktopActs).toEqual([...toldBefore, "agent ends"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { what: "another size", operation: "resize", input: { mode: "fill" } },
+  { what: "another look", operation: "setColorScheme", input: { colorScheme: "dark" } },
+  { what: "a place on screen", operation: "open", input: { show: true } },
+  { what: "a viewer's size", setting: { _tag: "freeform", width: 900, height: 600 } },
+] as const)(
+  "asks the window to give a page $what only once the desktop heard whose act that is",
+  (act) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker } = yield* ready;
+        const browser = yield* ServerBrowser.ServerBrowser;
+        const manager = yield* Manager.PreviewManager;
+        desktopRendersNext = true;
+        const opened = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+        });
+        const tabId = PreviewTabId.make(opened.tabId!);
+        const viewer =
+          "setting" in act ? yield* browser.attachViewer(viewerInput(tabId, true)) : null;
+        if (viewer) yield* viewer.input({ type: "takeControl" });
+        const step =
+          "setting" in act
+            ? viewer!.input({ type: "viewport", setting: act.setting })
+            : broker.invoke<void>({ scope, tabId, operation: act.operation, input: act.input });
+        const events = yield* manager.subscribeEvents;
+        /** Whether the window was asked for anything of the tab's. */
+        const asked = Effect.map(PubSub.takeUpTo(events, 100), (taken) =>
+          taken.some((event) => event.tabId === tabId),
+        );
+        const askedNext = Effect.gen(function* () {
+          while ((yield* PubSub.take(events)).tabId !== tabId);
+          return "window asked";
+        });
+
+        const told = yield* Deferred.make<void>();
+        const heard = yield* Deferred.make<boolean>();
+        onActed = Effect.andThen(Deferred.succeed(told, undefined), Deferred.await(heard));
+        const acting = yield* step.pipe(Effect.exit, Effect.forkScoped);
+        const first = Effect.raceFirst(Effect.as(Deferred.await(told), "desktop told"), askedNext);
+        expect(yield* first).toBe("desktop told");
+
+        // The desktop is gone or hangs: the window may still be there, and would do as it is asked.
+        yield* Deferred.succeed(heard, false);
+        const exit = yield* Fiber.join(acting);
+        expect(yield* asked).toBe(false);
+        if (!viewer) expect(JSON.stringify(exit)).toContain("The desktop app did not answer");
+
+        onActed = Effect.succeed(true);
+        yield* step.pipe(Effect.forkScoped);
+        yield* askedNext;
       }),
     ).pipe(Effect.provide(layer)),
 );
@@ -4043,7 +4101,7 @@ it.effect("tells the desktop that a viewer picks files before the page gets them
 
       // Once the desktop heard of the files, nothing keeps them from the page.
       yield* viewer.input({ type: "takeControl" });
-      onViewerActed = giveBack;
+      onActed = Effect.as(giveBack, true);
       expect(yield* pick(["c.csv"])).toBe(true);
       expect(desktopActs).toEqual(["viewer acts", "files"]);
     }),
@@ -5154,6 +5212,35 @@ it.effect("preview_open reports a hidden desktop tab it reveals as visible", () 
 
       expect(opened.visible).toBe(true);
       expect(opened.tabs).toEqual([expect.objectContaining({ tabId, visible: true })]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("tells the desktop that the agent acts before it shows a tab or moves it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker } = yield* ready;
+      desktopRendersNext = true;
+      const created = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { reuseExistingTab: false, open: false },
+      });
+      const tabId = PreviewTabId.make(created.tabId!);
+      const open = (input: PreviewAutomationOpenInput) =>
+        Effect.gen(function* () {
+          desktopActs.length = 0;
+          yield* broker.invoke({ scope, tabId, operation: "open", input });
+          return [...desktopActs];
+        });
+
+      // The page hears that it is seen now, or of the size it has there.
+      expect(yield* open({})).toEqual(["agent acts"]);
+      shownDesktopTabs.add(tabId);
+      expect(yield* open({ show: true })).toEqual(["agent acts"]);
+      // It is on screen already, and stays where it is.
+      expect(yield* open({})).toEqual([]);
+      expect(yield* open({ show: false })).toEqual([]);
     }),
   ).pipe(Effect.provide(layer)),
 );

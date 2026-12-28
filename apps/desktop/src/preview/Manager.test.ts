@@ -2379,7 +2379,7 @@ describe("PreviewManager", () => {
       now.mockReturnValue(performance.now() + 60_000);
       plays(true);
       expect(yield* muted).toBe(true);
-      yield* say({ type: "acted", by: "viewer" });
+      yield* say({ type: "acted", by: "viewer", id: 1 });
       expect(yield* muted).toBe(true);
       yield* personPresses;
       expect(yield* muted).toBe(false);
