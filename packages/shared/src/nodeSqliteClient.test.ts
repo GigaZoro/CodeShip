@@ -253,6 +253,34 @@ it.effect.each([false, true])("batches worker results without losing rows (reade
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each([{ writerWorker: true }, { writerWorker: false }])(
+  "runs a PRAGMA without columns to its end (writer worker: $writerWorker)",
+  ({ writerWorker }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-pragma-" });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const freePages = Effect.map(
+          sql<{ freelist_count: number }>`PRAGMA freelist_count`,
+          (rows) => rows[0]!.freelist_count,
+        );
+        yield* sql`PRAGMA auto_vacuum = INCREMENTAL`;
+        yield* sql`CREATE TABLE filler (content BLOB)`;
+        yield* sql`INSERT INTO filler VALUES (zeroblob(1000000))`;
+        yield* sql`DELETE FROM filler`;
+        const before = yield* freePages;
+        yield* sql`PRAGMA incremental_vacuum(100)`;
+        assert.equal(before - (yield* freePages), 100);
+      }).pipe(
+        Effect.provide(
+          SqliteClient.layer({ filename: path.join(directory, "state.sqlite"), writerWorker }),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("coalesces savepoints with queries and preserves nested rollback", () =>
   Effect.gen(function* () {
     const { filename } = yield* makeTempDatabase;
