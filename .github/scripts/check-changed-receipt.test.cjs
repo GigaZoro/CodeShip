@@ -70,6 +70,8 @@ const fixture = (root) => {
     ".github/scripts/worktree-lock.cjs",
     "packages/shared/src/windowsProcessTreeScript.ts",
     "packages/shared/src/machineCheckPolicy.ts",
+    "packages/shared/src/fileLocks.ts",
+    "packages/shared/src/workspaceCapacity.ts",
   ]) {
     write(file, fs.readFileSync(path.join(repoRoot, file), "utf8"));
   }
@@ -496,6 +498,7 @@ test("sweeps stale check-changed temp entries older than 24h while sparing fresh
       "t3-patch-check-old",
       "t3-cct-old",
       "t3-ccs-old",
+      "codeship-browser-old",
     ];
     for (const name of staleNames) {
       const dir = path.join(tmp, name);

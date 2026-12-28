@@ -3143,12 +3143,20 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     readonly pushesTo?: string;
     readonly pushes: Array<string>;
     readonly pushFails?: boolean;
-    readonly saved?: "private" | "on origin" | "on another remote" | "mixed";
+    readonly moved?: "head" | "destination";
+    readonly saved?: "private" | "on origin" | "on another remote" | "mixed" | "stale origin";
   }): MachinePlacement.ResolveAutomaticPlacementInput["git"] => {
     let pushed = false;
+    let targets = 0;
     return {
       execute: ({ args, stdin }) => {
         if (args[0] === "branch") return runGit(pushed ? "  origin/feature\n" : "");
+        if (args[0] === "remote") return runGit("https://example.invalid/project\n");
+        if (
+          args.some((arg) => arg.startsWith("refs/t3/saved-origin/")) &&
+          !args.includes("refs/archive/t3-saved/")
+        )
+          return runGit("");
         if (args[0] === "symbolic-ref")
           return runGit(input.branch === null ? "" : `${input.branch}\n`);
         if (args.includes("refs/archive/t3-saved/")) {
@@ -3158,30 +3166,38 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
           return runGit(heads.join("\n") + "\n");
         }
         if (args[0] === "rev-list") {
-          assert.deepEqual(args, [
-            "rev-list",
-            "--max-count=1",
-            "--not",
-            "--remotes=origin",
-            "--not",
-            "--stdin",
-          ]);
+          assert.include(args, "--stdin");
           assert.include(stdin, "a".repeat(40));
           if (input.saved === "mixed") assert.include(stdin, "b".repeat(40));
-          return runGit(input.saved === "on origin" ? "" : "b".repeat(40) + "\n");
+          return runGit(
+            input.saved === "on origin" ||
+              (input.saved === "stale origin" && args.includes("--remotes=origin"))
+              ? ""
+              : "b".repeat(40) + "\n",
+          );
         }
         if (args[0] === "for-each-ref") return runGit(`${input.defaultBranch ?? "main"}\n`);
+        if (args.includes("HEAD^{commit}"))
+          return runGit((targets === 1 && input.moved === "head" ? "e" : "d").repeat(40) + "\n");
         if (args[0] === "rev-parse") return runGit("origin/main\n");
         return Effect.die(`unexpected git ${args.join(" ")}`);
       },
-      resolvePushTarget: (_cwd, current) =>
-        Effect.succeed({
-          remoteName: "origin",
+      executeRemote: () => runGit(`${"c".repeat(40)}\trefs/heads/main\n`),
+      resolvePushTarget: (_cwd, current) => {
+        targets += 1;
+        return Effect.succeed({
+          remoteName: targets > 1 && input.moved === "destination" ? "other" : "origin",
           branchName: input.pushesTo ?? current.branch,
           viaPushRemote: false,
-        }),
-      pushCurrentBranch: (cwd, branch) => {
+        });
+      },
+      pushCurrentBranch: (cwd, branch, options) => {
         input.pushes.push(`${cwd}:${branch}`);
+        assert.deepInclude(options?.automatic, {
+          head: "d".repeat(40),
+          branchName: branch ?? "",
+          remoteName: "origin",
+        });
         if (input.pushFails === true) return Effect.fail(new Error("rejected") as never);
         pushed = true;
         return Effect.succeed({ status: "pushed" } as never);
@@ -3189,7 +3205,22 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     };
   };
 
-  it.effect.each(["private", "on another remote", "mixed", "on origin"] as const)(
+  it.effect.each(["head", "destination"] as const)(
+    "keeps work here if the %s changes during peer placement",
+    (moved) =>
+      Effect.gen(function* () {
+        const pushes: Array<string> = [];
+        const placed = yield* place({
+          here: fullHere,
+          peers: [[PEER_A_ID, linuxPeer]],
+          git: unpushedGit({ branch: "cs/feature", pushes, moved }),
+        });
+        assert.isUndefined(placed);
+        assert.deepEqual(pushes, []);
+      }),
+  );
+
+  it.effect.each(["private", "on another remote", "mixed", "on origin", "stale origin"] as const)(
     "only publishes a descendant if all saved work reached the destination (%s)",
     (saved) =>
       Effect.gen(function* () {

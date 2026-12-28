@@ -17,6 +17,8 @@ const { setup, setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
 const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
 const { inspectWorktreeLock } = require("./worktree-lock.cjs");
+const { landingCheckoutsRoot } = require("../../packages/shared/src/machineCheckPolicy.ts");
+const { claimWorkspaceCapacity } = require("../../packages/shared/src/workspaceCapacity.ts");
 
 // The pre-push hook is a process of its own, which reads the real clock: a lease taken at LIVE is live under it.
 // oxlint-disable-next-line t3code/no-wall-clock-in-tests -- the hook's own process reads the real clock; nothing times anything.
@@ -421,6 +423,117 @@ test("resuming after a sync-lease wait on unchanged main reuses the earlier Wind
     assert.equal(syncPolls, 1);
     assert.equal(winCalls, 1);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync-lease wait keeps no private checkout", async () => {
+  const { root, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    const lease = { cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN };
+    let checkout = null;
+    let keptDuringWait = null;
+
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      syncWaitMaxMs: 60_000,
+      syncWaitPollMs: 10,
+      check: (_turn, _base, _budgetSeconds, directory) => {
+        if (checkout === null) {
+          checkout = directory;
+          assert.equal(fs.existsSync(checkout), true);
+          const claimed = claimSyncLease({ ...lease, paths: ["contested.txt"], now: () => LIVE });
+          assert.equal(claimed.held, true);
+        }
+        return true;
+      },
+      onSyncWaitPoll: () => {
+        if (keptDuringWait !== null) return;
+        keptDuringWait = fs.existsSync(checkout);
+        assert.equal(releaseSyncLease(lease), true);
+      },
+      report: () => {},
+    });
+
+    assert.equal(result.status, "landed");
+    assert.equal(keptDuringWait, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync-lease wait leaves its disk space to other work and claims it again before it resumes", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  const otherWork = new Map();
+  const releaseOther = async () => {
+    for (const claim of otherWork.values()) await claim.release();
+    otherWork.clear();
+  };
+  try {
+    const sync = clone("sync");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    const main = git(origin, "rev-parse", "main");
+    const lease = { cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN };
+    const GiB = 1024 ** 3;
+    const statfs = () => ({ bavail: 50, bsize: GiB });
+    // All of the free space, which only a volume nobody else has a claim on can give.
+    const everything = {
+      id: String(fs.statSync(root, { bigint: true }).dev),
+      freeBytes: 50 * GiB,
+      peakBytes: 49 * GiB,
+      rollbackBytes: GiB,
+    };
+    const capacity = path.join(landingCheckoutsRoot(root, process.env, "linux"), "capacity");
+    const claimEverything = () =>
+      claimWorkspaceCapacity([everything], otherWork, capacity, new Map());
+    let claiming = null;
+    let refusedDuringCheck = null;
+    let refusedDuringWait;
+
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      statfs,
+      syncWaitMaxMs: 60_000,
+      syncWaitPollMs: 10,
+      check: async () => {
+        refusedDuringCheck = await claimEverything();
+        const claimed = claimSyncLease({ ...lease, paths: ["contested.txt"], now: () => LIVE });
+        assert.equal(claimed.held, true);
+        return true;
+      },
+      onSyncWaitPoll: () => {
+        claiming ??= claimEverything().then((refusal) => {
+          refusedDuringWait = refusal;
+          assert.equal(releaseSyncLease(lease), true);
+        });
+      },
+      report: () => {},
+    });
+    await claiming;
+
+    assert.notEqual(refusedDuringCheck, null, "the running landing holds its space");
+    assert.equal(refusedDuringWait, null, "the waiting landing holds none");
+    assert.equal(result.status, "low-disk");
+    assert.equal(git(origin, "rev-parse", "main"), main);
+    assert.equal(inspectWorktreeLock({ cwd: lander }).locked, false);
+
+    await releaseOther();
+    const retried = await land({
+      cwd: lander,
+      remote: origin,
+      statfs,
+      check: () => true,
+      report: () => {},
+    });
+    assert.equal(retried.status, "landed");
+  } finally {
+    await releaseOther();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
