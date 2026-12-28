@@ -2,9 +2,20 @@
 const now = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const turnTable = "orchestration_v2_projection_turn_items";
 const subagentTable = "orchestration_v2_projection_subagents";
-export const failedTurnSql = `i.type='error' OR i.status = 'failed'
-  OR (i.type = 'dynamic_tool' AND i.status = 'completed' AND
-    CASE WHEN json_valid(i.payload_json) THEN json_type(i.payload_json,'$.output.isError') END = 'true')`;
+export const failedTurnExpr = (p: "" | "i.") => `${p}type='error' OR ${p}status = 'failed'
+  OR (${p}type = 'dynamic_tool' AND ${p}status = 'completed' AND
+    CASE WHEN json_valid(${p}payload_json) THEN json_type(${p}payload_json,'$.output.isError') END = 'true')`;
+export const failedTurnSql = failedTurnExpr("i.");
+
+// Audit ownership independently of commandTaskIdSql so a malformed card can't hide a missing receipt.
+// IS TRUE puts unknown ownership in the non-card partition, including invalid JSON.
+export const auditCardFlag = (
+  p: "" | "i.",
+) => `(CASE WHEN ${p}type='subagent' AND json_valid(${p}payload_json) THEN
+      json_extract(${p}payload_json,'$.origin')='app_owned'
+      AND json_type(${p}payload_json,'$.command')='object'
+      AND json_extract(${p}payload_json,'$.childThreadId') IS NULL
+      AND json_extract(${p}payload_json,'$.remoteChild') IS NULL END IS TRUE)`;
 
 // A denial belongs to the tool item alone. Other failures in the same run keep their own receipts.
 export const toolNonExecutionKindSql = `CASE WHEN i.status='failed'
@@ -15,10 +26,13 @@ export const toolNonExecutionKindSql = `CASE WHEN i.status='failed'
   END`;
 
 // Providers update the same native error item as its retry number advances and when it recovers.
-const retry = `CASE WHEN i.type='error' AND json_valid(i.payload_json)
-    THEN json_extract(i.payload_json,'$.retry.attempt') END`;
-export const turnAttemptSql = `CASE WHEN (${retry}) >= 1 THEN 'turn-retry:'||json_array(i.turn_item_id,${retry})
-        ELSE 'turn:'||i.turn_item_id END`;
+const retryExpr = (p: "" | "i.") => `CASE WHEN ${p}type='error' AND json_valid(${p}payload_json)
+    THEN json_extract(${p}payload_json,'$.retry.attempt') END`;
+const retry = retryExpr("i.");
+export const turnAttemptExpr = (p: "" | "i.") =>
+  `CASE WHEN (${retryExpr(p)}) >= 1 THEN 'turn-retry:'||json_array(${p}turn_item_id,${retryExpr(p)})
+        ELSE 'turn:'||${p}turn_item_id END`;
+export const turnAttemptSql = turnAttemptExpr("i.");
 export const scheduleAttemptSql = (row: "NEW" | "s") =>
   `'schedule:'||${row}.run_id||':'||${row}.started_at`;
 
