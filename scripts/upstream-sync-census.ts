@@ -20,7 +20,6 @@ import { Command } from "effect/cli";
 
 import { gitPaths } from "./lib/cached-tests.ts";
 import {
-  conflictFilesAt,
   furthestPointUnderBudget,
   openUpstreamProbe,
   pendingUpstreamCommits,
@@ -31,6 +30,7 @@ import {
   settledGreenAnchor,
   structuralCommits,
   upstreamCommits,
+  type MergeProbe,
   type UpstreamCommit,
   type UpstreamProbe,
 } from "./lib/upstream-sync-probe.ts";
@@ -43,6 +43,8 @@ const TRANCHE_SIZES = [50, 100, 200, 300, 500];
 const CHECKED_COMMITS = 300;
 const HOT_FILES = 30;
 const RECENT_DAYS = 30;
+/** `--since` stops at the first older commit, and dates do not always follow the order of commits. */
+const RECENT_ONLY = `--since-as-filter=${RECENT_DAYS}.days`;
 /** The conflicted files one sync run can resolve with care. */
 const TRANCHE_BUDGET_FILES = 25;
 
@@ -105,13 +107,19 @@ const trancheConflicts = Effect.fn("upstreamCensus.trancheConflicts")(function* 
       ]),
     ),
   );
+  // Upstream keeps changing a file the fork deleted, maybe under a new name: a conflict in every merge, with nothing to
+  // read. A file of the fork's own at that new name brings a conflict of its own.
+  const countDeletedByFork = ({ conflicts, conflictPaths }: MergeProbe) =>
+    conflicts.filter((file) => {
+      const naming = conflictPaths.filter((paths) => paths.includes(file));
+      return naming.length > 0 && naming.every((paths) => paths.some((p) => deletedByFork.has(p)));
+    }).length;
   return tranches.map((tranche, index) => ({
     ...tranche,
     conflictFiles: {
       forkAtMergeBase: atMergeBase[index]!.conflicts.length,
       forkNow: now[index]!.conflicts.length,
-      // Upstream keeps changing a file the fork deleted: a conflict in every merge, with nothing to read.
-      forkNowDeletedByFork: now[index]!.conflicts.filter((file) => deletedByFork.has(file)).length,
+      forkNowDeletedByFork: countDeletedByFork(now[index]!),
     },
   }));
 });
@@ -132,7 +140,11 @@ function checkRates(commits: ReadonlyArray<UpstreamCommit>) {
 }
 
 export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string) {
-  const [fork = "", upstream = ""] = yield* resolveCommits(cwd, ["origin/main", "upstream/main"]);
+  // The short names could mean a local branch or a tag.
+  const [fork = "", upstream = ""] = yield* resolveCommits(cwd, [
+    "refs/remotes/origin/main",
+    "refs/remotes/upstream/main",
+  ]);
   const probe = yield* openUpstreamProbe(cwd);
   const [mergeBase = ""] = yield* probeGitLines(probe, ["merge-base", fork, upstream]);
   // The sync that brought the merge base in is the fork as it stood there, with its own changes.
@@ -153,8 +165,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
         { atMergeBase: forkAtMergeBase, now: fork },
         mergeBase,
       ),
-      underBudget: furthestPointUnderBudget(probe, fork, upstream, TRANCHE_BUDGET_FILES),
-      pendingConflicts: conflictFilesAt(probe, upstream, fork),
+      underBudget: furthestPointUnderBudget(probe, fork, pending, TRANCHE_BUDGET_FILES),
       // One after the other, so that the second finds the answers of the first.
       github: Effect.all({
         checked: upstreamCommits(probe, upstream, { limit: CHECKED_COMMITS }),
@@ -165,7 +176,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
         "rev-list",
         "--first-parent",
         "--count",
-        `--since=${RECENT_DAYS}.days`,
+        RECENT_ONLY,
         upstream,
       ]),
       forkChanges: probeGit(probe, [
@@ -185,27 +196,27 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
         "-z",
         "--name-only",
         "--format=",
-        `--since=${RECENT_DAYS}.days`,
+        RECENT_ONLY,
         upstream,
       ]),
     },
     { concurrency: 3 },
   );
   const now = yield* Clock.currentTimeMillis;
-  const { underBudget } = measured;
+  const { allConflicts, point } = measured.underBudget;
   const { anchor, searched } = measured.github.settled;
   return {
     measuredAt: isoTime(now),
     commits: { fork, forkAtMergeBase, upstream, mergeBase },
     pendingCommits: pending.length,
-    pendingConflictFiles: measured.pendingConflicts.length,
+    pendingConflictFiles: allConflicts.length,
     upstreamCommitsPerDay: Math.round(Number(measured.recent[0]) / RECENT_DAYS),
     tranches: measured.tranches,
-    furthestUnderBudget: underBudget && {
+    furthestUnderBudget: point && {
       budgetFiles: TRANCHE_BUDGET_FILES,
-      commits: underBudget.commits,
-      upstreamCommit: underBudget.commit,
-      conflictFiles: underBudget.conflicts.length,
+      commits: point.commits,
+      upstreamCommit: point.commit,
+      conflictFiles: point.conflicts.length,
     },
     upstreamChecks: checkRates(measured.github.checked),
     settledGreenAnchor: {

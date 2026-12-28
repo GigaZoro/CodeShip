@@ -21,6 +21,7 @@ import {
   resolveCommits,
   settledGreenAnchor,
   structuralCommits,
+  upstreamCommits,
   type UpstreamCommit,
 } from "./upstream-sync-probe.ts";
 import { fixtureRepository, servicesWithGitHub } from "./upstream-sync-probe.testkit.ts";
@@ -40,23 +41,25 @@ describe("parseMergeTrees", () => {
 
   it("reads clean and conflicted merges, where status 1 is clean and 0 has conflicts", () => {
     assert.deepEqual(parseMergeTrees(output(...clean, ...conflicted, ...clean), 3), [
-      { tree: TREE, conflicts: [] },
-      { tree: TREE, conflicts: ["a.ts"] },
-      { tree: TREE, conflicts: [] },
+      { tree: TREE, conflicts: [], conflictPaths: [] },
+      { tree: TREE, conflicts: ["a.ts"], conflictPaths: [["a.ts"]] },
+      { tree: TREE, conflicts: [], conflictPaths: [] },
     ]);
   });
 
   it("reads a clean merge with messages", () => {
     const merged = ["1", TREE, "", ...message("Auto-merging", "a.ts"), ""];
-    assert.deepEqual(parseMergeTrees(output(...merged), 1), [{ tree: TREE, conflicts: [] }]);
+    assert.deepEqual(parseMergeTrees(output(...merged), 1), [
+      { tree: TREE, conflicts: [], conflictPaths: [] },
+    ]);
   });
 
-  it("leaves out paths that only took part in the conflict of a listed file", () => {
-    const moved = message("CONFLICT (directory rename suggested)", "after/a.ts", "before/a.ts");
-    assert.deepEqual(
-      parseMergeTrees(output("0", TREE, "after/a.ts", "", ...moved, ""), 1)[0]?.conflicts,
-      ["after/a.ts"],
-    );
+  it("keeps paths that only took part in the conflict of a listed file out of the conflicts", () => {
+    const paths = ["after/a.ts", "before/a.ts"];
+    const moved = message("CONFLICT (directory rename suggested)", ...paths);
+    assert.deepEqual(parseMergeTrees(output("0", TREE, "after/a.ts", "", ...moved, ""), 1), [
+      { tree: TREE, conflicts: ["after/a.ts"], conflictPaths: [paths] },
+    ]);
   });
 
   it("counts the paths of a conflict that has no listed file", () => {
@@ -147,7 +150,7 @@ describe("anchorAmong", () => {
       commit("settled", 8, "green"),
       commit("older", 9, "green"),
     ];
-    assert.strictEqual(anchorAmong(commits, now, true)?.sha, "settled");
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "settled");
   });
 
   it("falls back to the newest settled commit when none has checks", () => {
@@ -155,14 +158,8 @@ describe("anchorAmong", () => {
     assert.strictEqual(anchorAmong(commits, now, true)?.sha, "b");
   });
 
-  it("does not fall back while older commits could have checks", () => {
-    const commits = [commit("b", 7, "none"), commit("a", 8, "none")];
-    assert.isNull(anchorAmong(commits, now, false));
-  });
-
-  it("does not fall back when some commit has checks", () => {
-    const commits = [commit("b", 7, "none"), commit("a", 8, "failed")];
-    assert.isNull(anchorAmong(commits, now, true));
+  it("takes no commit without checks when upstream has some", () => {
+    assert.isNull(anchorAmong([commit("b", 7, "none"), commit("a", 8, "failed")], now, false));
   });
 
   it.each([
@@ -173,13 +170,16 @@ describe("anchorAmong", () => {
     ["its title alone", 'Revert "feat: new list"'],
     ["its pull request after a conventional prefix", "revert: feat: new list (#12) (#13)"],
     ["several pull requests in the subject", "revert(web): quicker lists (#11, #12) (#13)"],
+    ["its pull request, with no number of its own", "revert(web): quicker lists (#12)"],
+    ["its title after a conventional prefix", "revert(web): feat: new list (#13)"],
+    ["its title without its own prefix", "revert: new list (#13)"],
   ])("skips a commit a later one reverts by %s", (_, text) => {
     const commits = [
       commit("fedcba9", 1, "green", text),
       commit("abcdef1234", 7, "green", "feat: new list (#12)"),
       commit("before", 8, "green"),
     ];
-    assert.strictEqual(anchorAmong(commits, now, true)?.sha, "before");
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "before");
   });
 
   it("keeps a commit that a later one names without reverting it", () => {
@@ -187,7 +187,7 @@ describe("anchorAmong", () => {
       commit("later", 1, "green", "fix: finish the list of #12 (#13)"),
       commit("named", 7, "green", "feat: new list (#12)"),
     ];
-    assert.strictEqual(anchorAmong(commits, now, true)?.sha, "named");
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "named");
   });
 
   const twins = [
@@ -200,25 +200,25 @@ describe("anchorAmong", () => {
     const [second, ...older] = twins;
     const revert = commit("revert", 1, "green", 'Revert "Fix (#2)" (#3)');
     const commits = [revert, second!, ...older];
-    assert.strictEqual(anchorAmong(commits, now, true)?.sha, "first");
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "first");
   });
 
   it("skips the commit a revert names when a newer one shares its title", () => {
     const revert = commit("revert", 1, "green", 'Revert "Fix (#1)" (#3)');
     const [second, ...older] = twins;
     const commits = [revert, { ...second!, checks: "failed" as const }, ...older];
-    assert.strictEqual(anchorAmong(commits, now, true)?.sha, "before");
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "before");
   });
 
   it("skips every commit an unnumbered revert title could mean", () => {
     const commits = [commit("revert", 1, "green", 'Revert "Fix"'), ...twins];
-    assert.strictEqual(anchorAmong(commits, now, true)?.sha, "before");
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "before");
   });
 
   it("keeps a commit whose number only another repository's revert names", () => {
     const text = 'Revert "Fix" upstream of us (#3)\n\nReverts another/project#2';
     assert.strictEqual(
-      anchorAmong([commit("revert", 1, "green", text), ...twins], now, true)?.sha,
+      anchorAmong([commit("revert", 1, "green", text), ...twins], now, false)?.sha,
       "second",
     );
   });
@@ -228,7 +228,7 @@ describe("anchorAmong", () => {
     ["pull request", "Reverts #9"],
   ])("keeps commits that share a title with an older one whose %s the revert names", (_, body) => {
     const revert = commit("revert", 1, "green", `Revert "Fix" (#3)\n\n${body}`);
-    assert.strictEqual(anchorAmong([revert, ...twins], now, true)?.sha, "second");
+    assert.strictEqual(anchorAmong([revert, ...twins], now, false)?.sha, "second");
   });
 
   it.each([
@@ -243,40 +243,57 @@ describe("anchorAmong", () => {
       commit("aaa1111", 8, "failed", "Fix"),
       commit("before", 9, "green"),
     ];
-    assert.strictEqual(anchorAmong(commits, now, true)?.sha, "before");
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "before");
   });
 });
 
 describe("parseStructuralCommits", () => {
-  const record = (sha: string, ...entries: ReadonlyArray<ReadonlyArray<string>>) =>
-    [`\x01${sha}\x1fsubject ${sha}`, ...entries.flat()].join("\0") + "\0";
-  const parse = (...records: ReadonlyArray<string>) =>
-    parseStructuralCommits(Buffer.from(records.join("")));
+  const [MOVED, SMALL, SPLIT] = ["1".repeat(40), "2".repeat(40), "3".repeat(40)] as const;
+  /** Git puts a line break before the first status of a commit. */
+  const record = (sha: string, [first = [], ...entries]: ReadonlyArray<ReadonlyArray<string>>) => [
+    `${sha}\x1fsubject`,
+    ...first.with(0, `\n${first[0]}`),
+    ...entries.flat(),
+  ];
+  const parse = (...records: ReadonlyArray<ReadonlyArray<string>>) =>
+    parseStructuralCommits(output(...records.flat()));
 
   it("keeps mass moves and splits, and drops ordinary commits", () => {
     const moves = Array.from({ length: 10 }, (_, i) => ["R100", `old/${i}.ts`, `new/${i}.ts`]);
     const structural = parse(
-      record("moved", ...moves),
-      record("small", ["M", "a.ts"], ["R090", "b.ts", "c.ts"], ["A", "d.ts"]),
-      record(
-        "split",
+      record(MOVED, moves),
+      record(SMALL, [
+        ["M", "a.ts"],
+        ["R090", "b.ts", "c.ts"],
+        ["A", "d.ts"],
+      ]),
+      record(SPLIT, [
         ["M", "ui/ChatView.tsx"],
         ["A", "ui/ChatView/Header.tsx"],
         ["A", "ui/ChatView.logic.ts"],
         ["A", "ui/ChatViewFooter.tsx"],
-      ),
+      ]),
     );
     assert.deepEqual(structural, [
-      { sha: "moved", subject: "subject moved", renamed: 10, added: 0, deleted: 0, split: [] },
+      { sha: MOVED, subject: "subject", renamed: 10, added: 0, deleted: 0, split: [] },
       {
-        sha: "split",
-        subject: "subject split",
+        sha: SPLIT,
+        subject: "subject",
         renamed: 0,
         added: 3,
         deleted: 0,
         split: ["ui/ChatView.tsx"],
       },
     ]);
+  });
+
+  it.each([
+    ["only the file whose whole name they share", "Widget.logic", ["Widget.logic.ts"]],
+    ["both files they could come from", "Widget", ["Widget.ts", "Widget.tsx"]],
+  ])("finds that parts split %s", (_, folder, split) => {
+    const changed = ["Widget.ts", "Widget.tsx", "Widget.logic.ts"].map((file) => ["M", file]);
+    const parts = ["A", "B", "C"].map((part) => ["A", `${folder}/${part}.ts`]);
+    assert.deepEqual(parse(record(SPLIT, [...changed, ...parts]))[0]?.split, split);
   });
 });
 
@@ -305,10 +322,9 @@ describe("a fixture repository", () => {
           [[], ["a.txt"], ["a.txt", "b.txt"]],
         );
         assert.deepEqual(yield* conflictFilesAt(probe, two, fork), ["a.txt", "b.txt"]);
-        assert.deepEqual(yield* furthestPointUnderBudget(probe, fork, two, 1), {
-          commit: one,
-          commits: 2,
-          conflicts: ["a.txt"],
+        assert.deepEqual(yield* furthestPointUnderBudget(probe, fork, [clean, one, two], 1), {
+          allConflicts: ["a.txt", "b.txt"],
+          point: { commit: one, commits: 2, conflicts: ["a.txt"] },
         });
         assert.deepEqual(yield* structuralCommits(probe, `${fork}..${two}`), []);
       }).pipe(Effect.scoped);
@@ -369,24 +385,61 @@ describe("a fixture repository", () => {
   it.live.each([
     ["GIT_ATTR_SOURCE names", (_: string, commit: string) => ["GIT_ATTR_SOURCE", commit]],
     ["the user keeps", (home: string) => ["XDG_CONFIG_HOME", home]],
-  ] as const)("counts lines whatever attributes %s", ([, variable]) =>
+  ] as const)("measures the same whatever attributes %s", ([, variable]) =>
     Effect.gen(function* () {
-      const { home, root, commit } = fixtureRepository();
-      const noLines = "* -diff\n";
-      const from = commit({ "a.txt": "a\n", ".gitattributes": noLines });
-      const to = commit({ "a.txt": "b\n" });
+      const attributes = "* -diff conflict-marker-size=17\n";
+      const { home, root, git, commit, ours, theirs } = conflictWith("text");
+      git("checkout", "-q", "--detach");
+      const withAttributes = commit({ ".gitattributes": attributes });
       NodeFS.mkdirSync(NodePath.join(home, "git"));
-      NodeFS.writeFileSync(NodePath.join(home, "git/attributes"), noLines);
-      const [name, value] = variable(home, to);
+      NodeFS.writeFileSync(NodePath.join(home, "git/attributes"), attributes);
+      const measure = Effect.gen(function* () {
+        const probe = yield* openUpstreamProbe(root);
+        const lines = yield* probeGit(probe, ["diff", "--numstat", theirs, ours]);
+        const [merge] = yield* probeMerges(probe, [{ ours, theirs }]);
+        return { lines: lines.toString(), tree: merge?.tree };
+      }).pipe(Effect.scoped);
+      const before = yield* measure;
+      const [name, value] = variable(home, withAttributes);
       vi.stubEnv(name!, value);
 
-      const counted = yield* openUpstreamProbe(root).pipe(
-        Effect.flatMap((probe) => probeGit(probe, ["diff", "--numstat", from, to])),
+      const after = yield* measure;
+
+      assert.strictEqual(before.lines, "1\t1\ta.txt\n");
+      assert.deepEqual(after, before);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("reads the repository it is given, whatever Git's variables say", () =>
+    Effect.gen(function* () {
+      const { home, root, git, commit } = fixtureRepository();
+      const known = commit({ "a.txt": "a\n" });
+      const other = NodePath.join(home, "other");
+      git("clone", "-q", root, other);
+      git("-C", other, "commit", "-q", "--allow-empty", "-m", "elsewhere");
+      const trace = NodePath.join(root, "trace.txt");
+      vi.stubEnv("GIT_DIR", NodePath.join(other, ".git"));
+      vi.stubEnv("GIT_TRACE", trace);
+
+      const found = yield* resolveCommits(root, ["main"]);
+      yield* openUpstreamProbe(root).pipe(Effect.scoped);
+
+      assert.deepEqual(found, [known]);
+      assert.isFalse(NodeFS.existsSync(trace));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("reads a whole message that holds the character between a commit's fields", () =>
+    Effect.gen(function* () {
+      const { root, commit } = fixtureRepository();
+      const message = "Revert the example\x1fnotes\n\nThis reverts commit abcdef1.";
+      const newest = commit({ "a.txt": "a\n" }, message);
+      const [read] = yield* openUpstreamProbe(root).pipe(
+        Effect.flatMap((probe) => upstreamCommits(probe, newest, { limit: 1 })),
         Effect.scoped,
       );
-
-      assert.strictEqual(counted.toString(), "1\t1\ta.txt\n");
-    }).pipe(Effect.provide(NodeServices.layer)),
+      assert.strictEqual(read?.message.trim(), message);
+    }).pipe(Effect.provide(servicesWithGitHub(() => null))),
   );
 
   it.live("reports a commit Git does not know as a failure, not as a clean merge", () =>
@@ -476,19 +529,46 @@ describe("a fixture repository", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.live("reads moved files whose names look like a commit's header", () =>
+    Effect.gen(function* () {
+      const { root, git, commit } = fixtureRepository();
+      const base = commit({ "a.txt": "a\n" });
+      const blob = git("rev-parse", "HEAD:a.txt");
+      const names = (start: string) => Array.from({ length: 10 }, (_, i) => `${start}\x1f${i}`);
+      const [before, after] = [names("b".repeat(40)), names("\x01")];
+      // Staged alone, for a file system that has no such names.
+      const add = (files: ReadonlyArray<string>) =>
+        files.flatMap((file) => ["--add", "--cacheinfo", `100644,${blob},${file}`]);
+      git("update-index", ...add(before));
+      git("commit", "-q", "-m", "add");
+      git("update-index", ...add(after), "--force-remove", ...before);
+      git("commit", "-q", "-m", "move");
+
+      const found = yield* openUpstreamProbe(root).pipe(
+        Effect.flatMap((probe) => structuralCommits(probe, `${base}..${git("rev-parse", "HEAD")}`)),
+        Effect.scoped,
+      );
+
+      assert.deepEqual(
+        found.map(({ subject, renamed }) => [subject, renamed]),
+        [["move", 10]],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   const PENDING = 301;
-  const pendingRepository = () => {
+  const pendingRepository = (pending = PENDING) => {
     const { root, git, commit, fill } = fixtureRepository();
     const base = commit({ "a.txt": "a\n" });
     git("branch", "upstream");
-    fill("upstream", PENDING, 7);
+    fill("upstream", pending, 7);
     const newest = git("rev-parse", "upstream");
-    const oldest = git("rev-parse", `upstream~${PENDING - 1}`);
+    const oldest = git("rev-parse", `upstream~${pending - 1}`);
     const anchorSearch = openUpstreamProbe(root).pipe(
       Effect.flatMap((probe) => settledGreenAnchor(probe, base, newest)),
       Effect.scoped,
     );
-    return { anchorSearch, newest, oldest };
+    return { anchorSearch, base, newest, oldest };
   };
 
   it.live.each([
@@ -509,6 +589,25 @@ describe("a fixture repository", () => {
       const github = servicesWithGitHub(() => "FAILURE");
       const { anchor, searched } = yield* anchorSearch.pipe(Effect.provide(github));
       assert.deepEqual([anchor, searched.length], [null, PENDING]);
+    }),
+  );
+
+  it.live.each(["oldest", "base"] as const)(
+    "takes no unchecked commit when only the %s one has checks",
+    (checked) =>
+      Effect.gen(function* () {
+        const { anchorSearch, ...commits } = pendingRepository(2);
+        const github = servicesWithGitHub((sha) => (sha === commits[checked] ? "FAILURE" : null));
+        const { anchor } = yield* anchorSearch.pipe(Effect.provide(github));
+        assert.isNull(anchor);
+      }),
+  );
+
+  it.live("takes the newest settled commit when upstream has no checks at all", () =>
+    Effect.gen(function* () {
+      const { anchorSearch, newest } = pendingRepository(1);
+      const { anchor } = yield* anchorSearch.pipe(Effect.provide(servicesWithGitHub(() => null)));
+      assert.strictEqual(anchor?.sha, newest);
     }),
   );
 

@@ -37,13 +37,17 @@ describe("census", () => {
     readonly base: Files;
     readonly upstream: Files;
     readonly fork: Files;
+    /** Adds to the upstream branch, or around it. */
+    readonly arrange?: (fixture: ReturnType<typeof fixtureRepository>) => void;
   }) {
-    const { root, git, commit, fill, state } = fixtureRepository();
+    const fixture = fixtureRepository();
+    const { root, git, commit, fill, state } = fixture;
     commit(sides.base);
-    git("checkout", "-q", "-b", "upstream");
+    git("checkout", "-q", "-b", "theirs");
     commit(sides.upstream);
-    fill("upstream", 50, 7);
-    git("update-ref", "refs/remotes/upstream/main", "upstream");
+    sides.arrange?.(fixture);
+    fill("theirs", 50, 7);
+    git("update-ref", "refs/remotes/upstream/main", "theirs");
     git("checkout", "-q", "main");
     commit(sides.fork);
     git("update-ref", "refs/remotes/origin/main", "main");
@@ -91,10 +95,57 @@ describe("census", () => {
       });
       assert.deepInclude(result, { pendingCommits: 51, pendingConflictFiles: 1 });
       assert.deepInclude(result.settledGreenAnchor.anchor, {
-        upstreamCommit: git("rev-parse", "upstream"),
+        upstreamCommit: git("rev-parse", "theirs"),
         commitsBehindUpstream: 0,
       });
       assert.deepInclude(result.upstreamChecks, { commits: 52, green: 52 });
+    }),
+  );
+
+  it.live("measures the remote branches when a local one has the same name", () =>
+    Effect.gen(function* () {
+      const { result } = yield* measure({
+        base: { "a.ts": "a\n" },
+        upstream: { "a.ts": "b\n" },
+        fork: { "a.ts": "c\n" },
+        arrange: ({ git }) =>
+          ["origin/main", "upstream/main"].map((name) => git("branch", name, "main")),
+      });
+      assert.deepInclude(result, { pendingCommits: 51, pendingConflictFiles: 1 });
+    }),
+  );
+
+  it.live("counts the commits of the last 30 days, also those behind older ones", () =>
+    Effect.gen(function* () {
+      const { result } = yield* measure({
+        base: { "a.ts": "a\n" },
+        upstream: { "a.ts": "b\n" },
+        fork: { "a.ts": "c\n" },
+        arrange: ({ fill }) => {
+          fill("theirs", 40, 29 * 24);
+          fill("theirs", 60, 31 * 24);
+        },
+      });
+      const changed = { file: "a.ts", forkChangedLines: 2, upstreamTouches: 2, score: 4 };
+      assert.deepInclude(result, { upstreamCommitsPerDay: 3, hotFiles: [changed] });
+    }),
+  );
+
+  it.live.each([
+    ["counts a file as deleted that the fork deleted and upstream renamed", {}, 1],
+    ["leaves out one whose new name the fork gave to a file of its own", { "new.ts": "own\n" }, 0],
+  ] as const)("%s", ([, added, forkNowDeletedByFork]) =>
+    Effect.gen(function* () {
+      const { result } = yield* measure({
+        base: { "old.ts": "one\ntwo\nthree\n" },
+        upstream: { "old.ts": null, "new.ts": "one\ntwo\nthree\n" },
+        fork: { "old.ts": null, ...added },
+      });
+      assert.deepEqual(result.tranches[0]?.conflictFiles, {
+        forkAtMergeBase: 1,
+        forkNow: 1,
+        forkNowDeletedByFork,
+      });
     }),
   );
 

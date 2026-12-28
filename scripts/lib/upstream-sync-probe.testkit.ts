@@ -40,7 +40,7 @@ export function fixtureRepository() {
       maxBuffer: GIT_OUTPUT_MAX_BYTES,
     }).trim();
   const git = (...args: ReadonlyArray<string>) => run(args);
-  const commit = (files: Readonly<Record<string, string | null>>) => {
+  const commit = (files: Readonly<Record<string, string | null>>, message = "change files") => {
     for (const [file, text] of Object.entries(files)) {
       const target = NodePath.join(root, file);
       NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
@@ -48,7 +48,7 @@ export function fixtureRepository() {
       else NodeFS.writeFileSync(target, text);
     }
     git("add", "-A");
-    git("commit", "-q", "-m", "change files");
+    git("commit", "-q", "-m", message);
     return git("rev-parse", "HEAD");
   };
   /** Puts `count` commits that each add a file to `filler/` on `branch`, dated `hoursAgo`. */
@@ -115,7 +115,9 @@ export const servicesWithGitHub = (checksOf: (sha: string) => CheckState | undef
           if (state === undefined) return [];
           return [[name, { oid, statusCheckRollup: state === null ? null : { state } }] as const];
         });
-        const response = { data: { repository: Object.fromEntries(repository) } };
+        // Without its name, gh asks the host that GH_HOST names.
+        const isGitHub = command.args.join(" ").includes("--hostname github.com");
+        const response = { data: { repository: isGitHub ? Object.fromEntries(repository) : {} } };
         return Effect.succeed(processHandle(JSON.stringify(response)));
       });
     }),
