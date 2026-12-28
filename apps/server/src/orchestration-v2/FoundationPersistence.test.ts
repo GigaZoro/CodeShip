@@ -37,6 +37,7 @@ import * as Queue from "effect/Queue";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -259,7 +260,8 @@ it.effect("paces scheduled compaction while preserving retention state and fixed
     let eventPages = 0;
     const pauses: number[] = [];
     const compactionSpans: Tracer.Span[] = [];
-    // The scheduled pass runs other paced maintenance before the event store; count only its pages.
+    // The scheduled pass runs other paced maintenance before the event store, and the reclaim pass times
+    // its disk check; count only the event store's pages and pauses.
     const inEventStoreCompaction = (span: Tracer.AnySpan): boolean =>
       span._tag === "Span" &&
       (span.name === "ProjectionMaintenance.pruneEventStore" ||
@@ -316,16 +318,18 @@ it.effect("paces scheduled compaction while preserving retention state and fixed
       Effect.provideService(Clock.Clock, {
         ...clock,
         monotonicTimeNanos: Effect.sync(() => activeNanos),
-        sleep: (duration) => {
-          const millis = Duration.toMillis(duration);
-          if (millis < 60_000) {
-            pauses.push(millis);
-            Deferred.doneUnsafe(pauseStarted, Effect.void);
-          } else if (millis === 6 * 60 * 60_000) {
-            Deferred.doneUnsafe(completed, Effect.void);
-          }
-          return clock.sleep(duration);
-        },
+        sleep: (duration) =>
+          Effect.withFiber((fiber) => {
+            const millis = Duration.toMillis(duration);
+            const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
+            if (millis === 6 * 60 * 60_000) {
+              Deferred.doneUnsafe(completed, Effect.void);
+            } else if (span !== undefined && inEventStoreCompaction(span)) {
+              pauses.push(millis);
+              Deferred.doneUnsafe(pauseStarted, Effect.void);
+            }
+            return clock.sleep(duration);
+          }),
       }),
     );
     assert.deepEqual(pauses, Array(8).fill(270));
