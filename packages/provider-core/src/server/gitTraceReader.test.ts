@@ -1,11 +1,30 @@
-import { describe, expect, it } from "@effect/vitest";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+
+import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-history.cjs";
 import {
   COMMAND_REPORT,
-  isReadOnlyTrace2File,
+  COMMAND_REPORT_NAMES,
+  inspectTrace2File,
   isSafeGitConfigOverrideKey,
+  judgeTrace2Files,
   parseGitGlobalArgv,
+  TRACE2_CANARY_CONFIG_KEY,
 } from "./gitTraceReader.ts";
+
+const RUN_KEY = "a".repeat(64);
+
+/** Judges records of a chat; a run that is named must have reported how it was launched. */
+const judge = (records: ReadonlyArray<string>, runKeys: ReadonlyArray<string> = []) =>
+  judgeTrace2Files(records.map(inspectTrace2File), new Set(runKeys));
 
 /** The variables that Git reports with a command, its own list first. */
 const reported = (environment: Readonly<Record<string, string>>) =>
@@ -25,7 +44,7 @@ const traceLines = (events: ReadonlyArray<Record<string, unknown>>, trailingNewl
     )
     .map((entry) => JSON.stringify({ sid: "sid-1", ...entry }))
     .join("\n") + (trailingNewline ? "\n" : "");
-describe("isReadOnlyTrace2File", () => {
+describe("judgeTrace2Files", () => {
   it.each([
     [
       "status with def_repo",
@@ -682,7 +701,7 @@ describe("isReadOnlyTrace2File", () => {
       false,
     ],
   ] as const)("%s", (_label, raw, expected) => {
-    expect(isReadOnlyTrace2File(raw)).toBe(expected);
+    expect(judge([raw]) !== null).toBe(expected);
   });
 
   it.each([
@@ -694,14 +713,22 @@ describe("isReadOnlyTrace2File", () => {
       { GIT_DIR: "/other/.git", GIT_WORK_TREE: "/repo" },
       true,
     ],
-    ["the Git folder of the reported work tree", { GIT_DIR: ".git" }, true],
-    ["a bare repository as the working folder", { GIT_DIR: "." }, true],
+    // Git reports these two beside a work tree only where core.worktree names that work tree.
+    ["the Git folder of another work tree", { GIT_DIR: ".git" }, false],
+    ["the working folder as the Git folder of another work tree", { GIT_DIR: "." }, false],
     ["a relative Git folder", { GIT_DIR: "../other/.git" }, false],
     ["a relative Git folder and a work tree", { GIT_DIR: ".git", GIT_WORK_TREE: "/repo" }, false],
     ["a work tree alone", { GIT_WORK_TREE: "/repo" }, false],
     ["another index", { GIT_INDEX_FILE: "/other/index" }, false],
     ["another object folder", { GIT_OBJECT_DIRECTORY: "/other/objects" }, false],
     ["a program that shows diffs", { GIT_EXTERNAL_DIFF: "touch" }, false],
+    ["other settings", { GIT_CONFIG_GLOBAL: "/other/gitconfig" }, false],
+    ["no settings", { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" }, true],
+    ["another home folder", { HOME: "/other" }, false],
+    ["another pager", { GIT_PAGER: "touch" }, false],
+    ["no pager", { GIT_PAGER: "cat", PAGER: "cat" }, true],
+    ["a trace on the terminal", { GIT_TRACE: "1", GIT_TRACE_SETUP: "true" }, true],
+    ["a trace in a file", { GIT_TRACE_SETUP: "/other/trace" }, false],
     ["a harmless setting", { GIT_CONFIG_PARAMETERS: "'color.ui'='always'" }, true],
     ["a harmless setting without a value", { GIT_CONFIG_PARAMETERS: "'color.ui'=" }, true],
     ["a harmless setting in the old form", { GIT_CONFIG_PARAMETERS: "'color.ui=always'" }, true],
@@ -741,17 +768,48 @@ describe("isReadOnlyTrace2File", () => {
     ],
     ["a count that is no number", { GIT_CONFIG_COUNT: "1x" }, false],
   ] as const)("judges a command by its variables: %s", (_label, environment, expected) => {
+    const record = traceLines([
+      { event: "start", argv: ["git", "status"] },
+      ...reported(environment),
+      { event: "def_repo", worktree: "/repo" },
+      { event: "cmd_name", name: "status", hierarchy: "status" },
+      { event: "exit", code: 0 },
+    ]);
+    expect(judge([record]) !== null).toBe(expected);
+  });
+
+  it("accepts a variable with the value that an expected run was launched with", () => {
+    const status = (home: string) =>
+      traceLines([
+        { event: "start", argv: ["git", "status"] },
+        ...reported({ HOME: home }),
+        { event: "def_repo", worktree: "/repo" },
+        { event: "cmd_name", name: "status", hierarchy: "status" },
+        { event: "exit", code: 0 },
+      ]);
+    const launch = (home: string, runKey = RUN_KEY) =>
+      traceLines([
+        {
+          event: "start",
+          argv: ["git", "-c", `${TRACE2_CANARY_CONFIG_KEY}=${runKey}`, "--version"],
+        },
+        ...reported({ HOME: home }),
+        { event: "cmd_name", name: "version", hierarchy: "version" },
+        { event: "exit", code: 0 },
+      ]);
+    const otherRun = "b".repeat(64);
+    expect(judge([launch("/home/me"), status("/home/me")], [RUN_KEY])).not.toBeNull();
+    expect(judge([launch("/home/me"), status("/other")], [RUN_KEY])).toBeNull();
+    // Another run may have been launched another way.
     expect(
-      isReadOnlyTrace2File(
-        traceLines([
-          { event: "start", argv: ["git", "status"] },
-          ...reported(environment),
-          { event: "def_repo", worktree: "/repo" },
-          { event: "cmd_name", name: "status", hierarchy: "status" },
-          { event: "exit", code: 0 },
-        ]),
+      judge(
+        [launch("/home/me"), launch("/other", otherRun), status("/other")],
+        [RUN_KEY, otherRun],
       ),
-    ).toBe(expected);
+    ).not.toBeNull();
+    // Nobody vouches for a run that the caller does not know.
+    expect(judge([launch("/other", otherRun), status("/other")], [])).toBeNull();
+    expect(judge([launch("/home/me"), status("/home/me")], [RUN_KEY, otherRun])).toBeNull();
   });
 
   it("refuses a command whose record names no variables", () => {
@@ -765,8 +823,389 @@ describe("isReadOnlyTrace2File", () => {
       .split("\n")
       .filter((line) => !line.includes("def_param"))
       .join("\n");
-    expect([record, withoutList].map(isReadOnlyTrace2File)).toEqual([true, false]);
+    expect([record, withoutList].map((raw) => judge([raw]) !== null)).toEqual([true, false]);
   });
+});
+
+/** Variables that do no harm to a command that only reads, by the reason why. */
+const HARMLESS_GIT_VARIABLES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "Only `git var` prints a value by this name, or Git only sets it.": [
+    "GIT_ATTR_GLOBAL",
+    "GIT_ATTR_SYSTEM",
+    "GIT_AUTHOR_IDENT",
+    "GIT_COMMITTER_IDENT",
+    "GIT_DEFAULT_BRANCH",
+    "GIT_HTTP_RETRY_AFTER",
+    "GIT_MAX_HEXSZ",
+    "GIT_SHELL_PATH",
+  ],
+  "Acts only on commands that are refused anyway.": [
+    "GIT_AUTHOR_DATE",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN",
+    "GIT_CHERRY_PICK_HELP",
+    "GIT_COMMENT_STRING",
+    "GIT_COMMITTER_DATE",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_OBJECT_STORAGE_FORMAT",
+    "GIT_DEFAULT_REF_FORMAT",
+    "GIT_DEFAULT_REF_STORAGE_FORMAT",
+    "GIT_DIFFTOOL_DIRDIFF",
+    "GIT_DIFFTOOL_EXTCMD",
+    "GIT_DIFFTOOL_NO_PROMPT",
+    "GIT_DIFFTOOL_PROMPT",
+    "GIT_DIFFTOOL_TRUST_EXIT_CODE",
+    "GIT_DIFF_TOOL",
+    "GIT_EDITOR",
+    "GIT_EXT_SERVICE",
+    "GIT_EXT_SERVICE_NOPREFIX",
+    "GIT_HOSTNAME",
+    "GIT_HTTP_EXPORT_ALL",
+    "GIT_HTTP_MAX_REQUEST_BUFFER",
+    "GIT_MERGETOOL_GUI",
+    "GIT_MERGE_AUTOEDIT",
+    "GIT_MERGE_VERBOSITY",
+    "GIT_NOTES_REWRITE_MODE",
+    "GIT_NOTES_REWRITE_REF",
+    "GIT_OBJECT_STORAGE_FORMAT",
+    "GIT_PROJECT_ROOT",
+    "GIT_PUSH_CERT",
+    "GIT_PUSH_CERT_KEY",
+    "GIT_PUSH_CERT_NONCE",
+    "GIT_PUSH_CERT_NONCE_SLOP",
+    "GIT_PUSH_CERT_NONCE_STATUS",
+    "GIT_PUSH_CERT_SIGNER",
+    "GIT_PUSH_CERT_STATUS",
+    "GIT_PUSH_OPTION_",
+    "GIT_PUSH_OPTION_COUNT",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REF_STORAGE_FORMAT",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_TEMPLATE_DIR",
+  ],
+  "Changes what Git prints, or a word in the log of a ref that a fetch moves.": [
+    "GIT_ADVICE",
+    "GIT_BASENAME_FACTOR",
+    "GIT_DIFF_OPTS",
+    "GIT_DIFF_PATH_COUNTER",
+    "GIT_DIFF_PATH_TOTAL",
+    "GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE",
+    "GIT_FLUSH",
+    "GIT_NOTES_DISPLAY_REF",
+    "GIT_NOTES_REF",
+    "GIT_PAGER_IN_USE",
+    "GIT_PREFIX",
+    "GIT_PRINT_SHA1_ELLIPSIS",
+    "GIT_PROGRESS_DELAY",
+    "GIT_REFLOG_ACTION",
+    "GIT_SUPPRESS_USEBUILTINFSMONITOR_ADVICE",
+    "GIT_TEXTDOMAINDIR",
+  ],
+  "Changes how Git reads the repository that the record names.": [
+    "GIT_ALLOC_LIMIT",
+    "GIT_ALLOW_NULL_SHA1",
+    "GIT_ATTR_NOSYSTEM",
+    "GIT_ATTR_SOURCE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMIT_GRAPH_PARANOIA",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_DISABLE_UNTRACKED_CACHE",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_FORCE_THREADS",
+    "GIT_FORCE_UNTRACKED_CACHE",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_VERSION",
+    "GIT_INTERNAL_LAZY_FETCH_DEPTH",
+    "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_MMAP_LIMIT",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_NO_LAZY_FETCH",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OPTIONAL_LOCKS",
+    "GIT_REF_PARANOIA",
+  ],
+  "Changes how Git talks to a server.": [
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_CURL_FTP_NO_EPSV",
+    "GIT_CURL_VERBOSE",
+    "GIT_HTTP_LOW_SPEED_LIMIT",
+    "GIT_HTTP_LOW_SPEED_TIME",
+    "GIT_HTTP_MAX_REQUESTS",
+    "GIT_HTTP_MAX_RETRIES",
+    "GIT_HTTP_MAX_RETRY_TIME",
+    "GIT_HTTP_PROXY_AUTHMETHOD",
+    "GIT_HTTP_RETRY_STATUS_CODES",
+    "GIT_HTTP_USER_AGENT",
+    "GIT_OVERRIDE_VIRTUAL_HOST",
+    "GIT_PROTOCOL",
+    "GIT_PROTOCOL_FROM_USER",
+    "GIT_PROXY_SSL_CAINFO",
+    "GIT_PROXY_SSL_CERT",
+    "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED",
+    "GIT_PROXY_SSL_KEY",
+    "GIT_SMART_HTTP",
+    "GIT_SSH_VARIANT",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_CERT",
+    "GIT_SSL_CERT_PASSWORD_PROTECTED",
+    "GIT_SSL_CERT_TYPE",
+    "GIT_SSL_CIPHER_LIST",
+    "GIT_SSL_KEY",
+    "GIT_SSL_KEY_TYPE",
+    "GIT_SSL_NO_VERIFY",
+    "GIT_SSL_VERSION",
+    "GIT_TCP_KEEPCNT",
+    "GIT_TCP_KEEPIDLE",
+    "GIT_TCP_KEEPINTVL",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_TRANSLOOP_DEBUG",
+    "GIT_TRANSPORT_HELPER_DEBUG",
+    "GIT_USER_AGENT",
+  ],
+  "Chooses among viewers that Git knows or that the settings name.": ["GIT_MAN_VIEWER"],
+  "Names a file that Git only reads.": ["GIT_REDIRECT_STDIN"],
+  "The value of a setting, whose name decides.": ["GIT_CONFIG_VALUE_"],
+  "Reported, for the first ten settings; more are refused.": ["GIT_CONFIG_KEY_"],
+  "Only picks what a trace holds, or steers the recording, which the caller guards.": [
+    "GIT_TRACE_CURL_COMPONENTS",
+    "GIT_TRACE_CURL_NO_DATA",
+    "GIT_TRACE_REDACT",
+    "GIT_TRACE2_BRIEF",
+    "GIT_TRACE2_CONFIG_PARAMS",
+    "GIT_TRACE2_DST_DEBUG",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_EVENT_BRIEF",
+    "GIT_TRACE2_EVENT_NESTING",
+    "GIT_TRACE2_MAX_FILES",
+    "GIT_TRACE2_PARENT_NAME",
+    "GIT_TRACE2_PARENT_SID",
+    "GIT_TRACE2_PERF_BRIEF",
+    "GIT_TRACE2_REDACT",
+  ],
+};
+/** Git's own test suite sets these, and nearly every release has new ones. */
+const GIT_TEST_SUITE_PREFIX = "GIT_TEST_";
+
+const testGitEnvironment = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+  ...process.env,
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_AUTHOR_NAME: "Test",
+  GIT_AUTHOR_EMAIL: "test@example.test",
+  GIT_COMMITTER_NAME: "Test",
+  GIT_COMMITTER_EMAIL: "test@example.test",
+  ...extra,
+});
+
+/** Some commands here fail on purpose, once they have done what the test is about. */
+const runGit = (cwd: string, args: ReadonlyArray<string>, env = testGitEnvironment()) =>
+  NodeChildProcess.spawnSync("git", args, {
+    cwd,
+    env,
+    ...GIT_CALL_LIMITS,
+    maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    windowsHide: true,
+    encoding: "utf8",
+  });
+
+const mustRunGit = (cwd: string, args: ReadonlyArray<string>) => {
+  const { status, stdout, stderr } = runGit(cwd, args);
+  expect(status, `git ${args.join(" ")}: ${stderr}`).toBe(0);
+  return stdout.trim();
+};
+
+it("knows every variable that the installed Git reads", () => {
+  const folder = mustRunGit(process.cwd(), ["--exec-path"]);
+  const names = new Set<string>();
+  for (const program of ["git", "git-remote-http"]) {
+    const bytes = NodeFS.readFileSync(
+      NodePath.join(folder, isWindowsHost ? `${program}.exe` : program),
+    );
+    // Git for Windows also holds names in two bytes a letter, at even or odd places.
+    for (const text of [
+      bytes.toString("latin1"),
+      bytes.toString("utf16le"),
+      bytes.subarray(1).toString("utf16le"),
+    ]) {
+      for (const [name] of text.matchAll(/(?<![A-Za-z0-9_])GIT_[A-Z0-9_]+(?![A-Za-z0-9_])/gu)) {
+        names.add(name);
+      }
+    }
+  }
+  expect(names).toContain("GIT_SSH_COMMAND");
+  const judged = new Set([
+    ...COMMAND_REPORT_NAMES,
+    ...Object.values(HARMLESS_GIT_VARIABLES).flat(),
+  ]);
+  // Does a new one start a program, write a file, or lead Git to other settings or data? Then it goes
+  // into LAUNCH_VALUE_ONLY, else into HARMLESS_GIT_VARIABLES with the reason.
+  expect(
+    [...names].filter((name) => !judged.has(name) && !name.startsWith(GIT_TEST_SUITE_PREFIX)),
+  ).toEqual([]);
+});
+
+it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
+  /** A clone with a tag of its own, and what Git records in it. */
+  const makeClone = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const folder = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-git-trace-reader-" }),
+    );
+    const origin = NodePath.join(folder, "origin");
+    const clone = NodePath.join(folder, "clone");
+    const home = NodePath.join(folder, "home");
+    yield* fs.makeDirectory(origin);
+    yield* fs.makeDirectory(home);
+    mustRunGit(origin, ["init", "-q", "-b", "main"]);
+    yield* fs.writeFileString(NodePath.join(origin, "file"), "one\n");
+    mustRunGit(origin, ["add", "file"]);
+    mustRunGit(origin, ["commit", "-qm", "one"]);
+    mustRunGit(folder, ["clone", "-q", origin, clone]);
+    yield* fs.writeFileString(NodePath.join(clone, "file"), "two\n");
+
+    let recordings = 0;
+    /** Launches a run with `launch`, runs one command with `variables` too, and judges both. */
+    const record = (
+      cwd: string,
+      args: ReadonlyArray<string>,
+      variables: Readonly<Record<string, string>> = {},
+      launch: Readonly<Record<string, string>> = {},
+    ) => {
+      recordings += 1;
+      const events = NodePath.join(folder, `events-${recordings}`);
+      NodeFS.mkdirSync(events);
+      const launched = testGitEnvironment({
+        HOME: home,
+        XDG_CONFIG_HOME: undefined,
+        GIT_CONFIG_GLOBAL: undefined,
+        ...launch,
+        GIT_TRACE2_EVENT: events,
+        GIT_TRACE2_ENV_VARS: COMMAND_REPORT,
+      });
+      runGit(folder, ["-c", `${TRACE2_CANARY_CONFIG_KEY}=${RUN_KEY}`, "--version"], launched);
+      runGit(cwd, args, { ...launched, ...variables });
+      const records = NodeFS.readdirSync(events).map((name) =>
+        NodeFS.readFileSync(NodePath.join(events, name), "utf8"),
+      );
+      expect(records.length).toBeGreaterThan(1);
+      return judge(records, [RUN_KEY]);
+    };
+    return { fs, folder, origin, clone, record };
+  });
+
+  it.effect(
+    "refuses a variable that made a reading command do more, unless it was launched so",
+    () =>
+      Effect.gen(function* () {
+        const { fs, folder, clone, record } = yield* makeClone;
+        const slashes = (path: string) => path.replaceAll("\\", "/");
+        const mark = slashes(NodePath.join(folder, "mark"));
+        const program = slashes(NodePath.join(folder, "program"));
+        yield* fs.writeFileString(program, `#!/bin/sh\necho ran >> '${mark}'\nexit 1\n`);
+        yield* fs.chmod(program, 0o755);
+        const otherHome = NodePath.join(folder, "other-home");
+        const settings = NodePath.join(otherHome, "git", "config");
+        yield* fs.makeDirectory(NodePath.dirname(settings), { recursive: true });
+        for (const file of [settings, NodePath.join(otherHome, ".gitconfig")]) {
+          yield* fs.writeFileString(file, `[core]\n\tfsmonitor = ${program}\n`);
+        }
+        const trackingRef = ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"];
+        const markExists = () => NodeFS.existsSync(mark);
+        const refIsGone = () => runGit(clone, trackingRef).status !== 0;
+
+        for (const [variables, args, didMore] of [
+          [{ GIT_CONFIG_GLOBAL: settings }, ["status"], markExists],
+          [{ GIT_CONFIG_SYSTEM: settings, GIT_CONFIG_NOSYSTEM: "0" }, ["status"], markExists],
+          [{ HOME: otherHome }, ["status"], markExists],
+          [{ XDG_CONFIG_HOME: otherHome }, ["status"], markExists],
+          [{ GIT_TEST_FSMONITOR: program }, ["status"], markExists],
+          [{ GIT_EXTERNAL_DIFF: program }, ["diff"], markExists],
+          [{ GIT_SSH: program }, ["ls-remote", "ssh://example.invalid/x"], markExists],
+          [
+            { GIT_SSH_COMMAND: `'${program}'` },
+            ["ls-remote", "ssh://example.invalid/x"],
+            markExists,
+          ],
+          [{ GIT_PROXY_COMMAND: program }, ["ls-remote", "git://example.invalid/x"], markExists],
+          [{ GIT_TRACE: mark }, ["status"], markExists],
+          [{ GIT_TRACE_SETUP: mark }, ["status"], markExists],
+          [{ GIT_TRACE: "1", GIT_TRACE_BARE: mark }, ["status"], markExists],
+          [{ GIT_TRACE2_PERF: mark }, ["status"], markExists],
+          [{ GIT_NAMESPACE: "other" }, ["fetch", "--prune", "origin"], refIsGone],
+        ] satisfies ReadonlyArray<
+          readonly [Readonly<Record<string, string>>, ReadonlyArray<string>, () => boolean]
+        >) {
+          const label = `${JSON.stringify(variables)} git ${args.join(" ")}`;
+          yield* fs.remove(mark, { force: true });
+          const changed = record(clone, args, variables);
+          expect(didMore(), `did more: ${label}`).toBe(true);
+          expect(changed, `changed by the command: ${label}`).toBeNull();
+          expect(record(clone, args, {}, variables), `launched so: ${label}`).not.toBeNull();
+        }
+      }),
+  );
+
+  it.effect(
+    "refuses a fetch where the settings name another work tree, and finds its repository",
+    () =>
+      Effect.gen(function* () {
+        const { fs, folder, origin, clone, record } = yield* makeClone;
+        const other = NodePath.join(folder, "other");
+        mustRunGit(folder, ["clone", "-q", origin, other]);
+        const subfolder = NodePath.join(clone, "sub");
+        const gitFolder = NodePath.join(clone, ".git");
+        yield* fs.makeDirectory(subfolder);
+        mustRunGit(clone, ["config", "core.worktree", other]);
+        const fetch = ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"];
+        expect(record(clone, fetch)).toBeNull();
+        expect(record(gitFolder, fetch)).toBeNull();
+        expect(
+          record(subfolder, fetch)?.explicitFetchRemotes.map(({ repositories, remote }) => [
+            repositories.map(([option, path]) => [option, NodePath.normalize(path)]),
+            remote,
+          ]),
+        ).toEqual([[[["--git-dir", gitFolder]], "origin"]]);
+      }),
+  );
+
+  it.effect("accepts reading commands in every kind of repository", () =>
+    Effect.gen(function* () {
+      const { folder, origin, clone, record } = yield* makeClone;
+      const bare = NodePath.join(folder, "bare.git");
+      const linked = NodePath.join(folder, "linked");
+      const separated = NodePath.join(folder, "separated");
+      mustRunGit(folder, ["clone", "-q", "--bare", origin, bare]);
+      mustRunGit(clone, ["worktree", "add", "-q", "--detach", linked]);
+      mustRunGit(folder, [
+        "clone",
+        "-q",
+        "--separate-git-dir",
+        `${separated}.git`,
+        origin,
+        separated,
+      ]);
+      const refspec = "+refs/heads/main:refs/remotes/origin/main";
+      for (const [cwd, args] of [
+        [clone, ["status"]],
+        [clone, ["--no-pager", "log", "-1"]],
+        [clone, ["fetch", "--prune", "origin", refspec]],
+        [folder, ["-C", clone, "ls-remote", "origin"]],
+        [folder, ["-C", NodePath.join(clone, ".git"), "branch", "--list"]],
+        [folder, ["-C", bare, "branch", "--list"]],
+        [linked, ["fetch", "origin", refspec]],
+        [separated, ["fetch", "origin", refspec]],
+      ] satisfies ReadonlyArray<readonly [string, ReadonlyArray<string>]>) {
+        expect(record(cwd, args), `${cwd}: git ${args.join(" ")}`).not.toBeNull();
+      }
+    }),
+  );
 });
 
 it("parses positional Git global options without misclassifying subcommand args", () => {

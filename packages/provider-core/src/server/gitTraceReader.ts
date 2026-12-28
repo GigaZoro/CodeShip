@@ -1,3 +1,9 @@
+/**
+ * Judges whether the commands that Git recorded (`GIT_TRACE2_EVENT`) only read. The caller refuses a
+ * chat that changes what no record shows: how Git records, settings files edited without Git, and
+ * what other programs read, above all PATH, which tool hosts change for every command.
+ */
+
 const GIT_TRACE2_ENV_VARS_ENV = "GIT_TRACE2_ENV_VARS";
 const GIT_DIR_ENV = "GIT_DIR";
 const GIT_WORK_TREE_ENV = "GIT_WORK_TREE";
@@ -5,34 +11,87 @@ const GIT_CONFIG_PARAMETERS_ENV = "GIT_CONFIG_PARAMETERS";
 const GIT_CONFIG_COUNT_ENV = "GIT_CONFIG_COUNT";
 /** More settings than this in `GIT_CONFIG_KEY_<n>` are refused unseen. */
 const GIT_CONFIG_KEYS_REPORTED_MAX = 10;
-/** Variables that lead a Git command elsewhere and that Git sets for none we let pass. */
-const REFUSED_GIT_ENV_NAMES = [
-  "GIT_COMMON_DIR",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_SHALLOW_FILE",
-  "GIT_GRAFT_FILE",
-  "GIT_REPLACE_REF_BASE",
-  "GIT_REFERENCE_BACKEND",
-  "GIT_CONFIG",
-  "GIT_EXTERNAL_DIFF",
-];
+
+/** Stands for no settings at all. */
+const NO_SETTINGS_FILE = /^\/dev\/null$/u;
+const PLAIN_PAGER = /^cat$/u;
+/** Git also takes a file name here, and creates that file. */
+const TRACE_SWITCH = /^(?:\d|true|false)$/iu;
+
 /**
- * What Git reports with every command, wherever the variable was set. The list names itself, so a
+ * Variables that make a command that only reads start a program, write a file, or use other settings
+ * or other data. Each may have the value the chat was launched with, because the user chose that
+ * one, or a value that matches the pattern here.
+ */
+const LAUNCH_VALUE_ONLY: Readonly<Record<string, RegExp | null>> = {
+  // Where Git finds its settings, which can name programs.
+  HOME: null,
+  XDG_CONFIG_HOME: null,
+  GIT_CONFIG_GLOBAL: NO_SETTINGS_FILE,
+  GIT_CONFIG_SYSTEM: NO_SETTINGS_FILE,
+  GIT_CONFIG: null,
+  // Programs.
+  GIT_EXEC_PATH: null,
+  GIT_SSH: null,
+  GIT_SSH_COMMAND: null,
+  GIT_PROXY_COMMAND: null,
+  GIT_ASKPASS: null,
+  SSH_ASKPASS: null,
+  GIT_PAGER: PLAIN_PAGER,
+  PAGER: PLAIN_PAGER,
+  GIT_EXTERNAL_DIFF: null,
+  GIT_TEST_FSMONITOR: null,
+  // Other data than that of the repository in the record.
+  GIT_COMMON_DIR: null,
+  GIT_INDEX_FILE: null,
+  GIT_OBJECT_DIRECTORY: null,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: null,
+  GIT_SHALLOW_FILE: null,
+  GIT_GRAFT_FILE: null,
+  GIT_REPLACE_REF_BASE: null,
+  GIT_REFERENCE_BACKEND: null,
+  // Hides the branches of a remote on this machine, so that `fetch --prune` deletes them here.
+  GIT_NAMESPACE: null,
+  // Files Git writes for whoever debugs it.
+  GIT_TRACE: TRACE_SWITCH,
+  GIT_TRACE_BARE: TRACE_SWITCH,
+  GIT_TRACE_CURL: TRACE_SWITCH,
+  GIT_TRACE_FSCACHE: TRACE_SWITCH,
+  GIT_TRACE_FSMONITOR: TRACE_SWITCH,
+  GIT_TRACE_MEMPOOL: TRACE_SWITCH,
+  GIT_TRACE_PACKET: TRACE_SWITCH,
+  GIT_TRACE_PACKFILE: TRACE_SWITCH,
+  GIT_TRACE_PACK_ACCESS: TRACE_SWITCH,
+  GIT_TRACE_PERFORMANCE: TRACE_SWITCH,
+  GIT_TRACE_REFS: TRACE_SWITCH,
+  GIT_TRACE_SETUP: TRACE_SWITCH,
+  GIT_TRACE_SHALLOW: TRACE_SWITCH,
+  GIT_TRACE_WORKING_TREE_ENCODING: TRACE_SWITCH,
+  GIT_TRACE2: TRACE_SWITCH,
+  GIT_TRACE2_PERF: TRACE_SWITCH,
+  // Git for Windows alone: a program, a log file, and files for the output.
+  GIT_ASK_YESNO: null,
+  GIT_STRACE_COMMANDS: null,
+  GIT_REDIRECT_STDERR: null,
+  GIT_REDIRECT_STDOUT: null,
+};
+
+/**
+ * What Git must report with every command, wherever the variable was set. The list names itself, so a
  * command that changed it does not pass for one without any of these variables.
  */
-export const COMMAND_REPORT_NAMES = [
+export const COMMAND_REPORT_NAMES: ReadonlyArray<string> = [
   GIT_TRACE2_ENV_VARS_ENV,
   GIT_DIR_ENV,
   GIT_WORK_TREE_ENV,
   GIT_CONFIG_PARAMETERS_ENV,
   GIT_CONFIG_COUNT_ENV,
   ...Array.from({ length: GIT_CONFIG_KEYS_REPORTED_MAX }, (_, index) => `GIT_CONFIG_KEY_${index}`),
-  ...REFUSED_GIT_ENV_NAMES,
+  ...Object.keys(LAUNCH_VALUE_ONLY),
 ];
 export const COMMAND_REPORT = COMMAND_REPORT_NAMES.join(",");
 
+/** Marks a `git version` that reports how one run of the chat was launched. */
 export const TRACE2_CANARY_CONFIG_KEY = "advice.t3tracecanary";
 const TRACE2_CANARY_RUN_KEY_RE = /^[0-9a-f]{64}$/u;
 
@@ -147,6 +206,10 @@ const GLOBAL_GIT_FLAGS = new Set([
   "--paginate",
 ]);
 
+/**
+ * Settings that a command may bring along. `commit.gpgsign`, `tag.gpgsign` and `init.defaultbranch`
+ * act only on commands that are refused anyway; tool hosts set them for a whole chat.
+ */
 const SAFE_GIT_CONFIG_KEYS_BY_SECTION: Readonly<Record<string, ReadonlySet<string> | "all">> = {
   advice: "all",
   color: "all",
@@ -227,26 +290,32 @@ function configKeysInEnvironment(environment: ReportedEnvironment): ReadonlyArra
 }
 
 /**
- * Whether no variable makes the command do more than its arguments say, and the Git folder it used
- * where that is not the one of the work tree Git reports.
+ * The Git folder a command used, or undefined when nothing in the record tells. Null stands for the
+ * one that belongs to the work tree or the folder that the record names anyway.
  */
-function inspectGitVariables(environment: ReportedEnvironment): {
-  readonly safe: boolean;
-  readonly gitDir: string | null;
-} {
-  const denied = { safe: false, gitDir: null };
+function recordedGitDir(summary: Trace2SidSummary): string | null | undefined {
+  const gitDir = summary.environment[GIT_DIR_ENV];
+  if (gitDir !== undefined && isAbsoluteTargetPath(gitDir)) return gitDir;
+  if (summary.environment[GIT_WORK_TREE_ENV] !== undefined) return undefined;
+  if (gitDir === undefined) return null;
+  // Git hands its own Git folder to the commands it starts, and the record of their parent was judged.
+  if (summary.commands.every(({ hierarchy }) => hierarchy.includes("/"))) return null;
+  // Git says "." in a bare repository. Beside a work tree, a relative one means that the settings of
+  // this repository name the work tree (core.worktree), which then says nothing about the repository.
+  return gitDir === "." && !summary.hasDefRepo ? null : undefined;
+}
+
+/** The variables whose value must be the one the chat was launched with, or null when one is refused. */
+function launchValuesToConfirm(
+  environment: ReportedEnvironment,
+): ReadonlyArray<readonly [name: string, value: string]> | null {
   const report = environment[GIT_TRACE2_ENV_VARS_ENV];
-  if (report !== COMMAND_REPORT && !report?.startsWith(`${COMMAND_REPORT},`)) return denied;
-  if (REFUSED_GIT_ENV_NAMES.some((name) => environment[name] !== undefined)) return denied;
-  if (!configKeysInEnvironment(environment)?.every(isSafeGitConfigOverrideKey)) return denied;
-  const gitDir = environment[GIT_DIR_ENV];
-  if (gitDir !== undefined && isAbsoluteTargetPath(gitDir)) return { safe: true, gitDir };
-  // Git sets these two itself, for the work tree it reports. It reports nothing that tells which
-  // repository any other relative one, or a work tree alone, leads to.
-  const found = gitDir === undefined || gitDir === "." || gitDir === ".git";
-  return found && environment[GIT_WORK_TREE_ENV] === undefined
-    ? { safe: true, gitDir: null }
-    : denied;
+  if (report !== COMMAND_REPORT && !report?.startsWith(`${COMMAND_REPORT},`)) return null;
+  if (!configKeysInEnvironment(environment)?.every(isSafeGitConfigOverrideKey)) return null;
+  return Object.entries(LAUNCH_VALUE_ONLY).flatMap(([name, harmless]) => {
+    const value = environment[name];
+    return value === undefined || harmless?.test(value) ? [] : [[name, value] as const];
+  });
 }
 
 export interface ParsedGitGlobalArgv {
@@ -1050,6 +1119,8 @@ interface Trace2FileInspection {
     readonly environment: ReportedEnvironment;
   }>;
   readonly explicitFetchRemotes: ReadonlyArray<ExplicitFetchRemoteCheck>;
+  /** Variables that make `readOnly` hold only where the chat was launched with these values. */
+  readonly launchValues: ReadonlyArray<readonly [name: string, value: string]>;
 }
 
 export function inspectTrace2File(contents: string): Trace2FileInspection {
@@ -1058,6 +1129,7 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
     referencedPaths: [],
     canaries: [],
     explicitFetchRemotes: [],
+    launchValues: [],
   };
   if (contents.length === 0) return denied;
   const endsWithNewline = contents.endsWith("\n");
@@ -1069,6 +1141,7 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
   const referencedPaths = new Set<string>();
   const canaries: Array<{ runKey: string; environment: ReportedEnvironment }> = [];
   const explicitFetchRemotes: Array<ExplicitFetchRemoteCheck> = [];
+  const launchValues: Array<readonly [name: string, value: string]> = [];
   for (const line of completeLines) {
     if (line === "") continue;
     let parsed: unknown;
@@ -1160,8 +1233,10 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
       if (summary.hasDefRepo || summary.hasAlias || !summary.hasExit) return denied;
       continue;
     }
-    const { safe, gitDir } = inspectGitVariables(summary.environment);
-    if (!safe) return denied;
+    const gitDir = recordedGitDir(summary);
+    const toConfirm = launchValuesToConfirm(summary.environment);
+    if (gitDir === undefined || toConfirm === null) return denied;
+    launchValues.push(...toConfirm);
     if (gitDir !== null) referencedPaths.add(gitDir);
     let requiresRepoReference = false;
     for (const { name, hierarchy } of summary.commands) {
@@ -1199,23 +1274,34 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
     referencedPaths: [...referencedPaths],
     canaries,
     explicitFetchRemotes,
+    launchValues,
   };
 }
 
-export function isReadOnlyTrace2File(contents: string): boolean {
-  return inspectTrace2File(contents).readOnly;
-}
-
-/** What the commands of a chat read, or null unless each of them only read and each run reported its launch. */
+/**
+ * What the commands of a chat read, or null unless each of them only read. `runKeys` names the runs
+ * that have to have reported how they were launched. A caller still has to check that every name in
+ * `explicitFetchRemotes` is a remote of its repository.
+ */
 export function judgeTrace2Files(
   files: ReadonlyArray<Trace2FileInspection>,
   runKeys: ReadonlySet<string>,
 ): Pick<Trace2FileInspection, "referencedPaths" | "explicitFetchRemotes"> | null {
-  const reportedRuns = new Set(
-    files.flatMap(({ canaries }) => canaries.map(({ runKey }) => runKey)),
+  const launches = files
+    .flatMap(({ canaries }) => canaries)
+    .filter(({ runKey }) => runKeys.has(runKey));
+  const reportedRuns = new Set(launches.map(({ runKey }) => runKey));
+  if (reportedRuns.size !== runKeys.size) return null;
+  const launchedWith = new Set(
+    launches.flatMap(({ environment }) =>
+      Object.entries(environment).map(([name, value]) => `${name}=${value}`),
+    ),
   );
-  if (![...runKeys].every((runKey) => reportedRuns.has(runKey))) return null;
-  if (!files.every(({ readOnly }) => readOnly)) return null;
+  const onlyRead = files.every(
+    ({ readOnly, launchValues }) =>
+      readOnly && launchValues.every(([name, value]) => launchedWith.has(`${name}=${value}`)),
+  );
+  if (!onlyRead) return null;
   return {
     referencedPaths: [...new Set(files.flatMap(({ referencedPaths }) => referencedPaths))],
     explicitFetchRemotes: files.flatMap(({ explicitFetchRemotes }) => explicitFetchRemotes),
