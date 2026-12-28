@@ -28,7 +28,7 @@ import * as ServerConfig from "../config.ts";
 import { writeAllToFileDescriptor } from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 
 /** Its main process answers at once unless it hangs. */
-const HEARD_WAIT = "5 seconds";
+const HEARD_WAIT_MS = 5_000;
 
 const decodeEvent = Schema.decodeUnknownEffect(DesktopBrowserEvent);
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(DesktopBrowserCommand));
@@ -87,9 +87,14 @@ export class DesktopBrowserChannel extends Context.Service<
     readonly agentStep: (key: DesktopTabKey, active: boolean) => Effect.Effect<void>;
     /**
      * Says whose the next thing on the page is, where the relayed commands do not. True once the
-     * page follows them. False if the desktop has no such tab, or does not answer in time.
+     * page follows them. False if the desktop has no such tab, or does not answer in time. Once
+     * `performance.now()` is past `untilMs`, nothing of it is sent any more.
      */
-    readonly acted: (key: DesktopTabKey, by: "agent" | "viewer") => Effect.Effect<boolean>;
+    readonly acted: (
+      key: DesktopTabKey,
+      by: "agent" | "viewer",
+      untilMs?: number,
+    ) => Effect.Effect<boolean>;
   }
 >()("t3/preview/DesktopBrowserChannel") {}
 
@@ -152,8 +157,13 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
   /** What the desktop is told of who acts, by id, while someone still waits for its answer. */
   const unheard = new Map<
     number,
-    { readonly tab: string; readonly heard: Deferred.Deferred<boolean> }
+    { readonly tab: string; readonly heard: Deferred.Deferred<boolean>; readonly untilMs: number }
   >();
+  /** The notice, while its answer is still of use. A timer can fire late, so ask the clock. */
+  const awaited = (id: number) => {
+    const notice = unheard.get(id);
+    return notice && performance.now() < notice.untilMs ? notice : undefined;
+  };
   let lastNotice = 0;
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
@@ -171,7 +181,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
         ),
       ),
       // Asked once the pipe is free: what a wait gave up on meanwhile must not reach the desktop.
-      Effect.when(Effect.sync(() => message.type !== "acted" || unheard.has(message.id))),
+      Effect.when(Effect.sync(() => message.type !== "acted" || awaited(message.id) !== undefined)),
       writeLock.withPermits(1),
     );
 
@@ -232,7 +242,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
           else personTabs.delete(id);
           return Effect.void;
         case "heard": {
-          const notice = unheard.get(event.id);
+          const notice = awaited(event.id);
           return notice ? Deferred.succeed(notice.heard, true) : Effect.void;
         }
         case "declined":
@@ -387,17 +397,17 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function (key, active) {
       return command({ type: "agentStep", ...key, active });
     }),
-    acted: Effect.fn("DesktopBrowserChannel.acted")(function* (key, by) {
+    acted: Effect.fn("DesktopBrowserChannel.acted")(function* (key, by, untilMs = Infinity) {
       const tab = keyOf(key);
       if (!attachedTabs.has(tab)) return false;
       const id = ++lastNotice;
       const heard = Deferred.makeUnsafe<boolean>();
-      unheard.set(id, { tab, heard });
+      unheard.set(id, { tab, heard, untilMs });
       // On the channel's scope: a wait that ends must not cut a line that is half written.
       return yield* command({ type: "acted", ...key, by, id }, Deferred.succeed(heard, false)).pipe(
         Effect.forkIn(channelScope, { startImmediately: true }),
         Effect.andThen(Deferred.await(heard)),
-        Effect.timeoutOption(HEARD_WAIT),
+        Effect.timeoutOption(Math.min(HEARD_WAIT_MS, Math.max(0, untilMs - performance.now()))),
         Effect.map(Option.getOrElse(() => false)),
         Effect.ensuring(Effect.sync(() => unheard.delete(id))),
       );

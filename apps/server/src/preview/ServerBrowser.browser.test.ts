@@ -8,10 +8,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { DesktopDialogAnswer } from "@t3tools/contracts/desktopBrowser";
+import type {
+  DesktopBrowserCommand,
+  DesktopBrowserEvent,
+  DesktopDialogAnswer,
+} from "@t3tools/contracts/desktopBrowser";
 import { type PreviewEvent, PreviewTabId } from "@t3tools/contracts/preview";
 import {
   PREVIEW_HEADLESS_NOTE,
+  type PreviewAutomationError,
   type PreviewAutomationLoadError,
   type PreviewAutomationOpenInput,
   type PreviewAutomationResizeResult,
@@ -935,6 +940,176 @@ it.effect.each([
       }),
     ).pipe(Effect.provide(layer)),
 );
+
+describe("an agent's act on a desktop tab's page whose caller waits two seconds", () => {
+  /** A tab that a desktop at the other end of a real pipe draws. */
+  const withDesktop = <A, E>(
+    test: (desktop: {
+      readonly broker: Broker.PreviewAutomationBroker["Service"];
+      readonly page: ReturnType<typeof makeContext>["page"];
+      /** What the desktop was told, oldest first. */
+      readonly told: ReadonlyArray<DesktopBrowserCommand["type"]>;
+      /** Has the next command of a kind wait behind a full pipe. */
+      readonly holdUp: (type: "agentStep" | "acted") => Effect.Effect<{
+        readonly waiting: Effect.Effect<void>;
+        readonly drain: Effect.Effect<void>;
+      }>;
+      readonly act: (
+        operation: "open" | "resize" | "setColorScheme",
+        input: object,
+      ) => Effect.Effect<void, PreviewAutomationError>;
+      /** The next time the window is asked for anything of the tab's. */
+      readonly windowAsked: Effect.Effect<void>;
+      /** Moves both clocks that a request's time is measured with. */
+      readonly pass: (ms: number) => Effect.Effect<void>;
+      readonly tabId: PreviewTabId;
+    }) => Effect.Effect<A, E, Scope.Scope>,
+  ) =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<Uint8Array>();
+      const say = (event: DesktopBrowserEvent) =>
+        Queue.offer(events, new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+      const told: Array<DesktopBrowserCommand["type"]> = [];
+      let drained = Effect.void;
+      let beforeTelling: (type: "agentStep" | "acted") => Effect.Effect<void> = () => Effect.void;
+      const write = (line: string) =>
+        Effect.gen(function* () {
+          const command = JSON.parse(line) as DesktopBrowserCommand;
+          if (command.type === "turn") yield* drained;
+          told.push(command.type);
+          if (command.type === "awaiting" && command.active) {
+            yield* say({ type: "attached", threadId: command.threadId, tabId: command.tabId });
+          }
+          if (command.type === "acted") {
+            const { threadId, tabId, id } = command;
+            yield* say({ type: "heard", threadId, tabId, id });
+          }
+        });
+      const body = Effect.gen(function* () {
+        const { broker, tabId } = yield* ready;
+        const manager = yield* Manager.PreviewManager;
+        const channel = yield* DesktopChannel.DesktopBrowserChannel;
+        const changes = yield* manager.subscribeEvents;
+        let passed = 0;
+        const now = performance.now.bind(performance);
+        const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + passed);
+        yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
+        told.length = 0;
+        return yield* test({
+          broker,
+          tabId,
+          told,
+          page: desktopConnections[0]!.context.page,
+          holdUp: (held) =>
+            Effect.gen(function* () {
+              const waiting = yield* Deferred.make<void>();
+              const drains = yield* Deferred.make<void>();
+              drained = Deferred.await(drains);
+              beforeTelling = (type) =>
+                Effect.gen(function* () {
+                  if (type !== held) return;
+                  beforeTelling = () => Effect.void;
+                  yield* channel
+                    .turn(scope.thread.threadId, true)
+                    .pipe(Effect.forkDetach({ startImmediately: true }));
+                  yield* Deferred.succeed(waiting, undefined);
+                });
+              return {
+                waiting: Deferred.await(waiting),
+                drain: Effect.asVoid(Deferred.succeed(drains, undefined)),
+              };
+            }),
+          act: (operation, input) =>
+            broker.invoke<void>({ scope, tabId, operation, input, timeoutMs: 2_000 }),
+          windowAsked: Effect.gen(function* () {
+            while ((yield* PubSub.take(changes)).tabId !== tabId);
+          }),
+          pass: (ms) =>
+            Effect.suspend(() => {
+              passed += ms;
+              return TestClock.adjust(ms);
+            }),
+        });
+      });
+      const channel = Layer.effect(
+        DesktopChannel.DesktopBrowserChannel,
+        Effect.map(DesktopChannel.DesktopBrowserChannel, (pipes) =>
+          DesktopChannel.DesktopBrowserChannel.of({
+            ...pipes,
+            agentStep: (...step) =>
+              Effect.andThen(
+                Effect.suspend(() => beforeTelling("agentStep")),
+                pipes.agentStep(...step),
+              ),
+            acted: (...act) =>
+              Effect.andThen(
+                Effect.suspend(() => beforeTelling("acted")),
+                pipes.acted(...act),
+              ),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(DesktopChannel.layerFromPipes({ events: Stream.fromQueue(events), write })),
+      );
+      return yield* body.pipe(
+        Effect.provide(ServerBrowser.layer.pipe(Layer.provideMerge(dependenciesWith(channel)))),
+      );
+    }).pipe(Effect.scoped);
+
+  it.effect.each([
+    { operation: "resize", input: { mode: "fill" }, held: "agentStep" },
+    { operation: "setColorScheme", input: { colorScheme: "dark" }, held: "agentStep" },
+    { operation: "resize", input: { mode: "fill" }, held: "acted" },
+    { operation: "setColorScheme", input: { colorScheme: "dark" }, held: "acted" },
+    { operation: "open", input: { show: true }, held: "acted" },
+  ] as const)("does no $operation whose $held outlasts that caller behind a full pipe", (test) =>
+    withDesktop(({ broker, tabId, told, holdUp, act, windowAsked, pass }) =>
+      Effect.gen(function* () {
+        const { waiting, drain } = yield* holdUp(test.held);
+        const acting = yield* act(test.operation, test.input).pipe(
+          Effect.exit,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* waiting;
+        yield* pass(3_000);
+        expect(Exit.isFailure(yield* Fiber.join(acting))).toBe(true);
+
+        yield* drain;
+        // Waits for the page like any step, so the late one is over by then.
+        const next = broker.invoke({ scope, tabId, operation: "status", input: {} });
+        const first = Effect.raceFirst(
+          Effect.as(next, "left alone"),
+          Effect.as(windowAsked, "window asked"),
+        );
+        expect(yield* first).toBe("left alone");
+        expect(told).not.toContain("acted");
+      }),
+    ),
+  );
+
+  it.effect("still shows the tab when its page took all of that time to load", () =>
+    withDesktop(({ page, told, act, windowAsked, pass }) =>
+      Effect.gen(function* () {
+        const loading = Promise.withResolvers<void>();
+        const loaded = Promise.withResolvers<void>();
+        page.goto.mockImplementation(async () => {
+          loading.resolve();
+          await loaded.promise;
+        });
+        const url = "http://localhost:5173/slow";
+        const opening = yield* act("open", { url, show: true }).pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Effect.promise(() => loading.promise);
+        yield* pass(2_000);
+        loaded.resolve();
+        yield* Fiber.join(opening);
+        yield* windowAsked;
+        expect(told.at(-1)).toBe("acted");
+      }),
+    ),
+  );
+});
 
 it.effect("tells the desktop that a viewer gives the page another size", () =>
   Effect.scoped(
@@ -4057,7 +4232,7 @@ it.effect("a page's file picker goes to the controller and takes its uploaded fi
         });
       expect(yield* answer("other")).toBe(false);
       expect(yield* answer(offered.id)).toBe(true);
-      expect(setFiles).toHaveBeenCalledExactlyOnceWith([file("a.csv")]);
+      expect(setFiles).toHaveBeenCalledExactlyOnceWith([file("a.csv")], undefined);
       let closed = yield* Queue.take(viewer.output);
       while (closed._tag !== "fileChooserClosed") closed = yield* Queue.take(viewer.output);
       expect(closed.id).toBe(offered.id);
@@ -4095,7 +4270,7 @@ describe("a file picker of a desktop tab's page that a viewer answers", () => {
       onActed = Effect.andThen(Deferred.succeed(told, undefined), Deferred.await(heard));
       return { told: Deferred.await(told), hear: Deferred.succeed(heard, true) };
     });
-    return { tabId, viewer, page, open, holdDesktop };
+    return { browser, tabId, viewer, page, open, holdDesktop };
   });
 
   it.effect("gets the files once the desktop knows whose they are", () =>
@@ -4120,20 +4295,86 @@ describe("a file picker of a desktop tab's page that a viewer answers", () => {
     ).pipe(Effect.provide(layer)),
   );
 
-  it.effect("gets no files of an answer that fails, and those of the next one once", () =>
+  it.effect("is offered again when the desktop does not hear whose files it gets", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { open } = yield* picker;
+        const { viewer, open } = yield* picker;
         const answer = yield* open;
         onActed = Effect.succeed(false);
-        expect(yield* answer()).toBe(false);
+        const failed = yield* Effect.flip(answer());
+        expect(failed.message).toContain("The desktop app did not answer");
         expect(desktopActs).toEqual(["viewer acts"]);
 
+        // The viewer's client put it away when it answered.
+        let offered = yield* Queue.take(viewer.output);
+        while (offered._tag !== "fileChooser") offered = yield* Queue.take(viewer.output);
         onActed = Effect.succeed(true);
         expect(yield* answer()).toBe(true);
         expect(desktopActs).toEqual(["viewer acts", "viewer acts", "files"]);
       }),
     ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "is not offered again when its files fail on their way, as the page can have them",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { page, open } = yield* picker;
+          const answer = yield* open;
+          page.setChooserFiles.mockRejectedValueOnce(new Error("The page crashed"));
+          const failed = yield* Effect.flip(answer());
+          expect(failed.message).toBe("The page crashed");
+          expect(yield* answer()).toBe(false);
+          expect(page.setChooserFiles).toHaveBeenCalledOnce();
+        }),
+      ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each(["viewer", "agent"] as const)(
+    "gets the %s's files once when another viewer takes the page meanwhile",
+    (whose) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { broker } = yield* ready;
+          const { browser, tabId, viewer, page, open } = yield* picker;
+          const answer = yield* open;
+          const next = yield* browser.attachViewer(viewerInput(tabId, true));
+          const release = viewer.input({ type: "releaseControl" });
+          if (whose === "agent") yield* release;
+          const getting = Promise.withResolvers<void>();
+          const got = Promise.withResolvers<void>();
+          page.setChooserFiles.mockImplementation(async () => {
+            getting.resolve();
+            await got.promise;
+          });
+          const input = { paths: ["/a.csv"] };
+          const giving = yield* Effect.gen(function* () {
+            if (whose === "viewer") yield* answer();
+            else yield* broker.invoke({ scope, tabId, operation: "upload", input });
+          }).pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* Effect.raceFirst(
+            Effect.promise(() => getting.promise),
+            Fiber.join(giving),
+          );
+
+          if (whose === "viewer") {
+            yield* release.pipe(Effect.forkScoped({ startImmediately: true }));
+          }
+          const taking = yield* next
+            .input({ type: "takeControl" })
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          // Whoever controls the page is offered its open picker as another viewer comes.
+          yield* browser.attachViewer(viewerInput(tabId, true));
+          got.resolve();
+          yield* Fiber.join(giving);
+          yield* Fiber.join(taking);
+          const seen = (yield* Queue.takeAll(next.output)).map((item) => item._tag);
+          expect(seen).toContain("control");
+          expect(seen).not.toContain("fileChooser");
+          expect(page.setChooserFiles).toHaveBeenCalledOnce();
+        }),
+      ).pipe(Effect.provide(layer)),
   );
 
   it.effect("gets the files once when the viewer answers twice", () =>
