@@ -8,7 +8,12 @@ import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChild
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import type * as Fiber from "effect/Fiber";
+import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import type * as Path from "effect/Path";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -22,6 +27,8 @@ import {
   windowsStopTreeArgs,
 } from "@t3tools/shared/windowsProcessTreeScript";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+
+import { processLaunches, waitForWorker } from "./processDeadline.ts";
 
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
@@ -42,7 +49,8 @@ type ToWorker =
   | { readonly type: "end"; readonly id: number; readonly fd: number }
   | { readonly type: "flow"; readonly id: number; readonly fd: number; readonly paused: boolean }
   | { readonly type: "destroy"; readonly id: number; readonly fd: number }
-  | { readonly type: "kill"; readonly id: number; readonly signal: NodeJS.Signals | number };
+  | { readonly type: "kill"; readonly id: number; readonly signal: NodeJS.Signals | number }
+  | { readonly type: "sync"; readonly id: number };
 
 interface SerializedError {
   readonly message: string;
@@ -52,6 +60,8 @@ interface SerializedError {
 type FromWorker =
   /** The worker is out of its start, whose child it already reported. */
   | { readonly type: "over" }
+  /** It has reported all it knew of its children when it read the `sync`. */
+  | { readonly type: "synced"; readonly id: number }
   | {
       readonly type: "spawn";
       readonly id: number;
@@ -98,6 +108,8 @@ const serialize = (error) => {
   }
   return out;
 };
+// The poll between two immediates relays what a start held back of the other children.
+const afterPoll = (done) => setImmediate(() => setImmediate(done));
 const start = (request) => {
   const { id } = request;
   const createdFrom = Date.now();
@@ -136,8 +148,11 @@ parentPort.on("message", (request) => {
   const { id } = request;
   if (request.type === "spawn") {
     start(request);
-    // The poll between two immediates relays what the start held back of the other children.
-    setImmediate(() => setImmediate(() => post({ type: "over" })));
+    afterPoll(() => post({ type: "over" }));
+    return;
+  }
+  if (request.type === "sync") {
+    afterPoll(() => post({ type: "synced", id }));
     return;
   }
   const child = children.get(id);
@@ -253,6 +268,8 @@ class WorkerChild
   worker: SpawnWorker | undefined;
   /** Requests made before that. */
   readonly #unsent: Array<Parameters<SpawnWorker["post"]>> = [];
+  /** Ends once its launcher, silent while it is inside a start, has told all it knew by now. */
+  readonly hear = Effect.suspend(() => this.worker?.hear ?? Effect.void);
 
   constructor(
     pool: SpawnWorkerPool,
@@ -491,6 +508,16 @@ class SpawnWorker {
   readonly worker: NodeWorkerThreads.Worker;
   readonly children = new Map<number, WorkerChild>();
   readonly pool: SpawnWorkerPool;
+  readonly #syncs = new Map<number, () => void>();
+  #lastSync = 0;
+  /** Ends once it has told all it knew of its children by now, or can tell no more. */
+  readonly hear = Effect.callback<void>((resume) => {
+    if (this.closed || this.hangs) return resume(Effect.void);
+    const id = ++this.#lastSync;
+    this.#syncs.set(id, () => resume(Effect.void));
+    this.post({ type: "sync", id });
+    return Effect.sync(() => this.#endSync(id));
+  });
   #failure: Error | undefined;
   /** The turn of the start this worker is inside. */
   starting: BeginStart | undefined;
@@ -536,6 +563,17 @@ class SpawnWorker {
     for (const child of this.children.values()) {
       if (child === starting || child.stopping) this.lose(child, hungError());
     }
+    this.#endSyncs();
+  }
+
+  #endSync(id: number): void {
+    const resume = this.#syncs.get(id);
+    this.#syncs.delete(id);
+    resume?.();
+  }
+
+  #endSyncs(): void {
+    for (const id of this.#syncs.keys()) this.#endSync(id);
   }
 
   syncRef(): void {
@@ -552,6 +590,10 @@ class SpawnWorker {
     if (message.type === "over") {
       this.#endTurn();
       this.pool.release(this);
+      return;
+    }
+    if (message.type === "synced") {
+      this.#endSync(message.id);
       return;
     }
     const child = this.children.get(message.id);
@@ -654,6 +696,7 @@ class SpawnWorker {
     this.closed = true;
     this.pool.workers.delete(this);
     this.#endTurn();
+    this.#endSyncs();
     void this.worker.terminate();
   }
 }
@@ -819,6 +862,25 @@ export const spawnPiped = (
   };
 };
 
+/** A handle whose waits have a process deadline around them run `hear` before it expires. */
+const hearing = (handle: ChildProcessSpawner.ChildProcessHandle, hear: Effect.Effect<void>) => {
+  const wait = waitForWorker(hear);
+  const work = <A, E>(self: Effect.Effect<A, E>) => Effect.scoped(Effect.andThen(wait, self));
+  const output = <A, E>(self: Stream.Stream<A, E>) => Stream.unwrap(Effect.as(wait, self));
+  const input = <A, In, L, E>(self: Sink.Sink<A, In, L, E>) => Sink.unwrap(Effect.as(wait, self));
+  return ChildProcessSpawner.makeHandle({
+    ...handle,
+    exitCode: work(handle.exitCode),
+    kill: (options) => work(handle.kill(options)),
+    stdin: input(handle.stdin),
+    stdout: output(handle.stdout),
+    stderr: output(handle.stderr),
+    all: output(handle.all),
+    getInputFd: (fd) => input(handle.getInputFd(fd)),
+    getOutputFd: (fd) => output(handle.getOutputFd(fd)),
+  });
+};
+
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
@@ -827,7 +889,25 @@ export const layer = Layer.unwrap(
       Effect.sync(() => new SpawnWorkerPool(platform, runFork)),
       (pool) => Effect.sync(() => pool.close()),
     );
-    return NodeChildProcessSpawner.layerWithSpawn(pool.spawn);
+    // One spawner per command, as Effect's does not tell which launch belongs to which.
+    const make = Effect.map(Effect.context<FileSystem.FileSystem | Path.Path>(), (services) =>
+      ChildProcessSpawner.make(
+        Effect.fnUntraced(function* (command) {
+          const { hear, launched } = yield* processLaunches;
+          const native = NodeChildProcessSpawner.layerWithSpawn((file, args, options) => {
+            const child = pool.spawn(file, args, options);
+            launched(child);
+            return child;
+          });
+          const { spawn } = yield* Effect.provide(
+            ChildProcessSpawner.ChildProcessSpawner,
+            Layer.provide(native, Layer.succeedContext(services)),
+          );
+          return hearing(yield* spawn(command), hear);
+        }),
+      ),
+    );
+    return Layer.effect(ChildProcessSpawner.ChildProcessSpawner, make);
   }),
 );
 

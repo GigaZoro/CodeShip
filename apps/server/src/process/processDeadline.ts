@@ -51,9 +51,9 @@ const Deadlines = Context.Reference<ReadonlyArray<Deadline>>(
 
 /**
  * Stops the clock of every process deadline around this until the function that the returned one
- * answers with is called. For a start that no Effect runs; `processStart` serves the others.
+ * answers with is called.
  */
-export const processStartMarker = Effect.gen(function* () {
+const processStartMarker = Effect.gen(function* () {
   const clock = yield* Clock.Clock;
   const deadlines = yield* Deadlines;
   return () => {
@@ -97,6 +97,34 @@ export const waitForWorker = (hear: HearWorker) =>
         }),
     ),
   );
+
+/** A child process, with `hear` when a worker started it. */
+export interface LaunchedChild {
+  once(event: "spawn" | "error", listener: () => void): unknown;
+  readonly hear?: HearWorker;
+}
+
+/**
+ * For children that no Effect starts. `launched` marks the start of each for the process deadlines
+ * around this, from the call that launches it on. `hear` serves `waitForWorker` for all of them.
+ */
+export const processLaunches = Effect.map(processStartMarker, (begin) => {
+  const children: Array<LaunchedChild> = [];
+  return {
+    launched: (child: LaunchedChild) => {
+      const end = begin();
+      child.once("spawn", end);
+      child.once("error", end);
+      children.push(child);
+    },
+    hear: Effect.suspend(() =>
+      Effect.forEach(children, ({ hear }) => hear ?? Effect.void, {
+        concurrency: "unbounded",
+        discard: true,
+      }),
+    ),
+  };
+});
 
 // Untraced: a timing step of the deadline below.
 const elapsedMs = Effect.fnUntraced(function* (self: Effect.Effect<unknown>) {

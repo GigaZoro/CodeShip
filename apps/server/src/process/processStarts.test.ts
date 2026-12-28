@@ -1,9 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - blocks real worker threads inside real process starts.
 import * as NodeEvents from "node:events";
+import * as NodeNet from "node:net";
 import * as NodeWorkerThreads from "node:worker_threads";
 
+import { query as claudeQuery } from "@anthropic-ai/claude-agent-sdk";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsStartTurns } from "@t3tools/shared/processStartTurns";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
@@ -14,11 +17,13 @@ import {
 } from "@t3tools/shared/testing/processStarts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -26,10 +31,13 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ProcessRunner from "../processRunner.ts";
+import { probeClaudeCapabilities } from "../provider/ClaudeProvider.ts";
 import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import { timeoutProcessOption } from "./processDeadline.ts";
 import * as SpawnWorker from "./SpawnWorker.ts";
 import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
+
+vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
 
 const threads = vi.hoisted(() => ({
   started: [] as Array<NodeWorkerThreads.Worker>,
@@ -65,6 +73,7 @@ vi.mock("node:worker_threads", async (importOriginal) => {
   return { ...actual, Worker };
 });
 
+const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 const quiet = { stdin: "ignore", stdout: "ignore", stderr: "ignore" } as const;
 const readsStdin = { ...quiet, stdin: "pipe" } as const;
 const node = (script: string, options?: ChildProcess.CommandOptions) =>
@@ -79,6 +88,10 @@ const agentsOn = (platform: NodeJS.Platform) =>
     Layer.provide(Layer.succeed(HostProcess.Platform, platform)),
   );
 const commands = WorkerProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer));
+const starters = [
+  { starter: "a command", spawner: commands },
+  { starter: "an agent", spawner: agentsOn("win32") },
+];
 
 /**
  * For starts that hang one after another. `begun` waits for the next and answers with its thread.
@@ -127,10 +140,7 @@ const endThroughWorker = Effect.fnUntraced(function* (
 });
 
 describe("windowsStartTurns", () => {
-  it.live.each([
-    { starter: "a git or other command", spawner: commands },
-    { starter: "an agent", spawner: agentsOn("win32") },
-  ])(
+  it.live.each(starters)(
     "$starter waits for a start on another thread while its worker serves running children",
     ({ spawner }) =>
       Effect.gen(function* () {
@@ -179,96 +189,272 @@ describe("windowsStartTurns", () => {
     startThenTakeTurn.pipe(Effect.provide([agentsOn("win32"), layerLiftedProcessDeadlines])),
   );
 
-  it.effect("a deadline counts neither its starts nor those of a deadline inside it", () =>
-    Effect.gen(function* () {
-      const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const started = yield* Deferred.make<void>();
-      const endFirst = yield* startElsewhere;
-      const lookup = spawn(node("", quiet)).pipe(
-        Effect.flatMap(({ exitCode }) => exitCode),
-        timeoutProcessOption("1 second"),
-        Effect.map(Option.getOrThrow),
-      );
-      const endSecond = yield* Deferred.make<() => void>();
-      const work = yield* forkUntilAsked(
-        Effect.gen(function* () {
-          yield* lookup;
-          const end = yield* startElsewhere;
-          yield* Deferred.succeed(endSecond, end);
-          yield* spawn(node("", quiet));
-          yield* Deferred.succeed(started, undefined);
-          return yield* Effect.never;
-        }).pipe(Effect.scoped, timeoutProcessOption("2 seconds")),
-      );
+  it.effect.each(starters)(
+    "a deadline of $starter counts neither its starts nor those of a deadline inside it",
+    ({ spawner }) =>
+      Effect.gen(function* () {
+        const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const started = yield* Deferred.make<void>();
+        const endFirst = yield* startElsewhere;
+        const lookup = spawn(node("", quiet)).pipe(
+          Effect.flatMap(({ exitCode }) => exitCode),
+          timeoutProcessOption("1 second"),
+          Effect.map(Option.getOrThrow),
+        );
+        const endSecond = yield* Deferred.make<() => void>();
+        const work = yield* forkUntilAsked(
+          Effect.gen(function* () {
+            yield* lookup;
+            const end = yield* startElsewhere;
+            yield* Deferred.succeed(endSecond, end);
+            yield* spawn(node("", quiet));
+            yield* Deferred.succeed(started, undefined);
+            return yield* Effect.never;
+          }).pipe(Effect.scoped, timeoutProcessOption("2 seconds")),
+        );
 
-      yield* TestClock.adjust("3 minutes");
-      endFirst();
-      const end = yield* Deferred.await(endSecond);
-      yield* TestClock.adjust("3 minutes");
-      assert.isUndefined(work.pollUnsafe());
-      end();
-      yield* Deferred.await(started);
+        yield* TestClock.adjust("3 minutes");
+        endFirst();
+        const end = yield* Deferred.await(endSecond);
+        yield* TestClock.adjust("3 minutes");
+        assert.isUndefined(work.pollUnsafe());
+        end();
+        yield* Deferred.await(started);
 
-      yield* TestClock.adjust("1999 millis");
-      assert.isUndefined(work.pollUnsafe());
-      yield* TestClock.adjust("1 millis");
-      assert.isTrue(Option.isNone(yield* Fiber.join(work)));
-    }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
+        yield* TestClock.adjust("1999 millis");
+        assert.isUndefined(work.pollUnsafe());
+        yield* TestClock.adjust("1 millis");
+        assert.isTrue(Option.isNone(yield* Fiber.join(work)));
+      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
   );
 
-  it.effect("a running command's deadline does not wait for another command's turn", () =>
-    Effect.gen(function* () {
-      const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const running = yield* spawn(node(untilStdin, readsStdin));
-      yield* startElsewhere;
-      yield* forkUntilAsked(spawn(node("", quiet)));
-      const exit = yield* Effect.forkScoped(
-        running.exitCode.pipe(timeoutProcessOption("1 second")),
-        { startImmediately: true },
-      );
+  it.effect.each(starters)(
+    "a deadline of $starter that runs does not wait for another turn",
+    ({ spawner }) =>
+      Effect.gen(function* () {
+        const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const running = yield* spawn(node(untilStdin, readsStdin));
+        const endOther = yield* startElsewhere;
+        yield* forkUntilAsked(spawn(node("", quiet)));
+        const exit = yield* Effect.forkScoped(
+          running.exitCode.pipe(timeoutProcessOption("1 second")),
+          { startImmediately: true },
+        );
 
-      yield* TestClock.adjust("1 second");
-
-      assert.isTrue(Option.isNone(yield* Fiber.join(exit)));
-      assert.isTrue(yield* running.isRunning);
-    }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
-  );
-
-  it.effect("a deadline waits for news from no worker but its own", () =>
-    Effect.gen(function* () {
-      const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const expires = Effect.fnUntraced(function* <A, E>(work: Effect.Effect<A, E>) {
-        const deadline = yield* Effect.forkScoped(work.pipe(timeoutProcessOption("1 second")), {
-          startImmediately: true,
-        });
         yield* TestClock.adjust("1 second");
-        yield* afterMessages;
-        return deadline.pollUnsafe() !== undefined;
+
+        assert.isTrue(Option.isNone(yield* Fiber.join(exit)));
+        assert.isTrue(yield* running.isRunning);
+        endOther();
+      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+  );
+
+  it.effect.each(starters)(
+    "a deadline of $starter waits for news from no worker but its own",
+    ({ spawner }) =>
+      Effect.gen(function* () {
+        const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const expires = Effect.fnUntraced(function* <A, E>(work: Effect.Effect<A, E>) {
+          const deadline = yield* Effect.forkScoped(work.pipe(timeoutProcessOption("1 second")), {
+            startImmediately: true,
+          });
+          yield* TestClock.adjust("1 second");
+          yield* afterMessages;
+          return deadline.pollUnsafe() !== undefined;
+        });
+        const pass = yield* pausedStartLimit;
+        const { begun } = yield* hang;
+        const runBesideHungStart = Effect.gen(function* () {
+          const running = yield* spawn(node(untilStdin));
+          yield* Effect.forkScoped(Effect.exit(spawn(hangs)), { startImmediately: true });
+          yield* begun;
+          return running;
+        });
+
+        const first = yield* runBesideHungStart;
+        assert.isTrue(yield* expires(Effect.never));
+        const waits = [
+          first.exitCode,
+          first.exitCode.pipe(timeoutProcessOption("1 hour")),
+          Stream.runDrain(first.stdout),
+        ];
+        assert.deepEqual(yield* Effect.forEach(waits, expires), [false, false, false]);
+
+        yield* pass(60);
+        const second = yield* runBesideHungStart;
+        assert.isTrue(yield* expires(first.exitCode));
+        assert.isFalse(yield* expires(second.exitCode));
+        assert.isFalse(yield* expires(second.kill()));
+      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+  );
+
+  /** A child is told to answer, and says that it has, past the worker that started it. */
+  const makeAnswering = Effect.gen(function* () {
+    const connected = yield* Deferred.make<NodeNet.Socket>();
+    const server = yield* Effect.acquireRelease(
+      Effect.promise(async () => {
+        const server = NodeNet.createServer((socket) =>
+          Deferred.doneUnsafe(connected, Effect.succeed(socket)),
+        );
+        await NodeEvents.EventEmitter.once(server.listen(0, "127.0.0.1"), "listening");
+        return server;
+      }),
+      (server) => Effect.sync(() => server.close()),
+    );
+    const { port } = server.address() as NodeNet.AddressInfo;
+    return {
+      script: `const socket = require("node:net").connect(${port}, "127.0.0.1");
+        socket.once("data", () => process.stdout.write("answer", () => socket.end()));`,
+      isRunning: Deferred.await(connected),
+      answer: Effect.flatMap(Deferred.await(connected), (socket) =>
+        Effect.promise(async () => {
+          socket.resume().write("answer");
+          await NodeEvents.EventEmitter.once(socket, "end");
+        }),
+      ),
+    };
+  });
+
+  /** `wait` ends with a child's answer, which its worker holds back past the deadline. */
+  const hearsLateAnswer = Effect.fnUntraced(function* <A, E>(options: {
+    readonly answer: Effect.Effect<void>;
+    readonly wait: Fiber.Fiber<A, E>;
+    readonly startAnother: Effect.Effect<unknown, never, Scope.Scope>;
+    readonly limit: Duration.Input;
+  }) {
+    const { begun, end } = yield* hang;
+    yield* Effect.forkScoped(options.startAnother, { startImmediately: true });
+    yield* begun;
+    yield* options.answer;
+
+    yield* TestClock.adjust(options.limit);
+    yield* afterMessages;
+    assert.isUndefined(options.wait.pollUnsafe());
+
+    // Its worker takes a second more, so the deadline lets what comes with that settle.
+    yield* TestClock.adjust("1 second");
+    yield* end;
+    return yield* Fiber.join(options.wait);
+  });
+
+  it.effect.each(starters)(
+    "a deadline returns what $starter wrote while its worker started another process",
+    ({ spawner }) =>
+      Effect.gen(function* () {
+        const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { answer, isRunning, script } = yield* makeAnswering;
+        const child = yield* spawn(node(script, { stdin: "ignore", stderr: "ignore" }));
+        yield* isRunning;
+        const wait = yield* Effect.forkScoped(
+          child.stdout.pipe(
+            Stream.decodeText,
+            Stream.runHead,
+            timeoutProcessOption("1 second"),
+            Effect.map(Option.flatten),
+          ),
+          { startImmediately: true },
+        );
+
+        const heard = yield* hearsLateAnswer({
+          answer,
+          wait,
+          startAnother: Effect.exit(spawn(hangs)),
+          limit: "1 second",
+        });
+
+        assert.deepEqual(heard, Option.some("answer"));
+      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+  );
+
+  const startHangingAgent = Effect.sync(() => {
+    SpawnWorker.spawnPiped(process.execPath, ["-e", "", "hangs"], {}).on("error", () => {});
+  });
+
+  it.effect("the check of a Claude account hears an answer that another start held back", () =>
+    Effect.gen(function* () {
+      const { answer, isRunning, script } = yield* makeAnswering;
+      vi.mocked(claudeQuery).mockImplementationOnce(({ options }) => {
+        const child = options!.spawnClaudeCodeProcess!({
+          command: process.execPath,
+          args: ["-e", script],
+          env: {},
+          signal: options!.abortController!.signal,
+        });
+        return {
+          initializationResult: async () => {
+            await NodeEvents.EventEmitter.once(child.stdout, "data");
+            return { account: { email: "dev@example.com", tokenSource: "oauth" }, commands: [] };
+          },
+        } as unknown as ReturnType<typeof claudeQuery>;
       });
+      const wait = yield* probeClaudeCapabilities(
+        decodeClaudeSettings({ binaryPath: process.execPath }),
+        {},
+        undefined,
+        false,
+      ).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* isRunning;
+
+      const heard = yield* hearsLateAnswer({
+        answer,
+        wait,
+        startAnother: startHangingAgent,
+        limit: "25 seconds",
+      });
+
+      assert.include(heard, { email: "dev@example.com" });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  /** Runs an agent, and asks its launcher for news while that hangs in the start of another. */
+  const hearInHungStart = Effect.fnUntraced(function* (script: string) {
+    const agent = SpawnWorker.spawnPiped(process.execPath, ["-e", script], {});
+    yield* Effect.promise(() => NodeEvents.EventEmitter.once(agent, "spawn"));
+    const { begun, end } = yield* hang;
+    yield* startHangingAgent;
+    const worker = yield* begun;
+    const heard = yield* Effect.forkScoped(agent.hear, { startImmediately: true });
+    yield* afterMessages;
+    assert.isUndefined(heard.pollUnsafe());
+    return { agent, end, heard, worker };
+  });
+
+  it.live("an agent's launcher that is asked for news first tells what a start held back", () =>
+    Effect.gen(function* () {
+      const { answer, isRunning, script } = yield* makeAnswering;
+      const { agent, end, heard } = yield* hearInHungStart(script);
+      const told: Array<string> = [];
+      agent.stdout.on("data", (data) => told.push(String(data)));
+      yield* isRunning;
+      yield* answer;
+
+      yield* end;
+      yield* Fiber.join(heard);
+
+      assert.deepEqual(told, ["answer"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("no news is awaited from an agent's launcher that hangs or has died", () =>
+    Effect.gen(function* () {
       const pass = yield* pausedStartLimit;
-      const { begun } = yield* hang;
-      const runBesideHungStart = Effect.gen(function* () {
-        const running = yield* spawn(node(untilStdin));
-        yield* Effect.forkScoped(Effect.exit(spawn(hangs)), { startImmediately: true });
-        yield* begun;
-        return running;
-      });
-
-      const first = yield* runBesideHungStart;
-      assert.isTrue(yield* expires(Effect.never));
-      const waits = [
-        first.exitCode,
-        first.exitCode.pipe(timeoutProcessOption("1 hour")),
-        Stream.runDrain(first.stdout),
-        first.kill(),
-      ];
-      assert.deepEqual(yield* Effect.forEach(waits, expires), [false, false, false, false]);
-
+      const untilClosed = "process.stdin.resume()";
+      const givenUp = yield* hearInHungStart(untilClosed);
       yield* pass(60);
-      const second = yield* runBesideHungStart;
-      assert.isTrue(yield* expires(first.exitCode));
-      assert.isFalse(yield* expires(second.exitCode));
-    }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
+      yield* Fiber.join(givenUp.heard);
+      yield* givenUp.agent.hear;
+
+      const died = yield* hearInHungStart(untilClosed);
+      yield* Effect.promise(() => died.worker.terminate());
+      yield* Fiber.join(died.heard);
+      yield* died.agent.hear;
+
+      yield* givenUp.end;
+      givenUp.agent.stdin.end();
+    }).pipe(Effect.scoped),
   );
 
   it.live("a hung start fails with all that waits for its worker, and the next gets another", () =>
@@ -496,10 +682,7 @@ describe("windowsStartTurns", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.live.each([
-    { starter: "a command", spawner: commands },
-    { starter: "an agent", spawner: agentsOn("win32") },
-  ])("$starter starts after a worker died inside a start", ({ spawner }) =>
+  it.live.each(starters)("$starter starts after a worker died inside a start", ({ spawner }) =>
     Effect.gen(function* () {
       const { spawn, string } = yield* ChildProcessSpawner.ChildProcessSpawner;
       const { begun } = yield* hang;

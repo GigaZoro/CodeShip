@@ -24,7 +24,12 @@ import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { processStartMarker, timeoutProcessOption } from "../process/processDeadline.ts";
+import {
+  type LaunchedChild,
+  processLaunches,
+  timeoutProcessOption,
+  waitForWorker,
+} from "../process/processDeadline.ts";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -308,7 +313,7 @@ function spawnClaudeProbeOffThread({ command, args, cwd, env, signal }: ClaudeSp
   return SpawnWorker.spawnPiped(command, args, { cwd, env, signal, windowsHide: true });
 }
 
-type ClaudeProbeChild = NodeJS.EventEmitter & { readonly stderr: NodeJS.ReadableStream };
+type ClaudeProbeChild = LaunchedChild & { readonly stderr: NodeJS.ReadableStream };
 
 export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly executablePath: string;
@@ -590,7 +595,8 @@ const probeClaudeCapabilities = (
     if (!abort.signal.aborted) abort.abort();
   });
   return Effect.gen(function* () {
-    const beginStart = yield* processStartMarker;
+    const { hear, launched } = yield* processLaunches;
+    yield* waitForWorker(hear);
     const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
     const executablePath = yield* resolveClaudeSdkExecutablePath(
       claudeSettings.binaryPath,
@@ -639,8 +645,7 @@ const probeClaudeCapabilities = (
               spawnVia,
               onStderr: appendStderr,
               onSpawned: (child) => {
-                const endStart = beginStart();
-                child.once("spawn", endStart).once("error", endStart);
+                launched(child);
                 stderrClosed = new Promise((resolve) =>
                   child.stderr.once("close", () => resolve()),
                 );
@@ -665,6 +670,7 @@ const probeClaudeCapabilities = (
       ),
     );
   }).pipe(
+    Effect.scoped,
     timeoutProcessOption(
       resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, environment),
     ),
