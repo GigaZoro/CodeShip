@@ -240,6 +240,10 @@ describe("upgrade under load", () => {
     it("gives the agent a byte-identical tools/list across the swap and the rollback", async () => {
       const run = await swapAndRollback();
       for (const held of [run.swapHeld, run.rollbackHeld]) {
+        // An agent whose list call failed records why instead of a capture.
+        expect(
+          run.events.filter((e) => e.event === "mcp-failed" && e.sessionId === held.sessionId),
+        ).toEqual([]);
         const lists = capturesOf(run, held.sessionId!, "tools/list").map((c) => c.bytes);
         expect(lists.length).toBeGreaterThan(1);
         expect(JSON.parse(lists[0]!).tools.length).toBeGreaterThan(0);
