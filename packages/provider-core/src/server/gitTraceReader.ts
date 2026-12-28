@@ -5,7 +5,7 @@
  * all PATH, which tool hosts change for every command.
  */
 
-const GIT_TRACE2_ENV_VARS_ENV = "GIT_TRACE2_ENV_VARS";
+export const GIT_TRACE2_ENV_VARS_ENV = "GIT_TRACE2_ENV_VARS";
 const GIT_DIR_ENV = "GIT_DIR";
 const GIT_WORK_TREE_ENV = "GIT_WORK_TREE";
 const GIT_CONFIG_PARAMETERS_ENV = "GIT_CONFIG_PARAMETERS";
@@ -1008,7 +1008,7 @@ export interface ExplicitFetchRemoteCheck {
   readonly remote: string;
 }
 
-interface Trace2FileInspection {
+export interface Trace2FileInspection {
   readonly readOnly: boolean;
   readonly referencedPaths: ReadonlyArray<string>;
   readonly canaries: ReadonlyArray<{
