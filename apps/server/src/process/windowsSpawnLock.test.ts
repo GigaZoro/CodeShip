@@ -120,14 +120,20 @@ describe("windowsSpawnLock", () => {
           yield* Layer.build(commands),
           ChildProcessSpawner.ChildProcessSpawner,
         );
-        // Both threads are up before the first round, so each round's two starts meet.
+        // Both threads are up before the first round. A command reaches its worker a few
+        // milliseconds after the call, so siblings start one after another until one meets it.
         yield* startSibling;
         yield* spawner.string(node(""));
-        for (let round = 0; round < 20; round++) {
+        const startSiblings = Effect.forEach(
+          Array.from({ length: 5 }),
+          () => Effect.andThen(Effect.yieldNow, startSibling),
+          { discard: true },
+        );
+        for (let round = 0; round < 10; round++) {
           const [output] = yield* Effect.all(
-            [spawner.string(node("process.stdout.write('ok')")), startSibling],
+            [spawner.string(node("process.stdout.write('ok')")), startSiblings],
             { concurrency: "unbounded" },
-          );
+          ).pipe(Effect.scoped);
           assert.equal(output, "ok");
         }
       }).pipe(Effect.scoped, Effect.provide(agents)),
