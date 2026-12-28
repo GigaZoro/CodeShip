@@ -11,13 +11,24 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { landingCheckoutsRoot } from "@t3tools/shared/machineCheckPolicy";
+import * as Path from "effect/Path";
+import {
+  claimWorkspaceCapacity,
+  workspaceDemand,
+  type WorkspaceOperation,
+  type WorkspaceClaims,
+} from "@t3tools/shared/workspaceCapacity";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
 import { DiskSpaceCheckError } from "../persistence/DatabaseMaintenance.ts";
+
+class WorkspaceCapacityCheckError extends Schema.TaggedError<WorkspaceCapacityCheckError>()(
+  "WorkspaceCapacityCheckError",
+  { cause: Schema.Defect() },
+) {}
 
 export class HostResources extends Context.Service<
   HostResources,
@@ -151,7 +162,7 @@ export function parseDarwinSwapUsage(output: string): HostSpaceUsage | null {
 
 interface WorkspaceVolume {
   readonly volumeId?: string;
-  readonly floorBytes?: number;
+  readonly rollbackBytes?: number;
   readonly reservationBytes?: number;
 }
 export type StatFs = (
@@ -166,58 +177,33 @@ export const WorkspaceStatFs = Context.Reference<StatFs>("t3/resourceTelemetry/W
 
 const GIB = 1024 ** 3;
 const MAX_WORKSPACE_INSTALL_SAMPLE_BYTES = 4 * GIB;
-const decodeDiskLimit = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({ after: Schema.Struct({ limit_bytes: Schema.Int, total_bytes: Schema.Int }) }),
-  ),
-);
-
+const WORKSPACE_CLAIM_TIMEOUT = "10 seconds";
+const ledgerFolders = new WeakMap<StatFs, string>();
 export const layerWorkspaceStatFs = Layer.effect(
   WorkspaceStatFs,
   Effect.gen(function* () {
     const env = yield* HostProcess.Environment;
     const home = yield* HostProcess.HomeDirectory;
     const path = yield* Path.Path;
-    const fs = yield* FileSystem.FileSystem;
-    const state =
-      (yield* HostProcess.Platform) === "win32"
-        ? env.LOCALAPPDATA || path.join(home, "AppData", "Local")
-        : env.XDG_STATE_HOME || path.join(home, ".local", "state");
-    const receipt = path.join(state, "cleanup", "disk-reclaim.json");
-    // The machine publishes diskSpaceVerdict here. Only its limit applies, never its old free-space reading.
-    const policy = yield* Effect.gen(function* () {
-      const info = yield* fs.stat(receipt);
-      if (info.type !== "File" || info.size > 256 * 1024) return;
-      const decoded = decodeDiskLimit(yield* fs.readFileString(receipt));
-      if (Option.isNone(decoded)) return;
-      const { limit_bytes: limit, total_bytes: total } = decoded.value.after;
-      if (limit <= 0 || limit >= total) return;
-      return { limit, total, device: (yield* fs.stat(home)).dev };
-    }).pipe(
-      Effect.timeout("1 second"),
-      Effect.orElseSucceed(() => undefined),
-    );
-    const configured = env.T3_LANDING_MIN_FREE_BYTES ?? "";
-    const minimum = /^\d+$/.test(configured) ? Number(configured) : 10 * GIB;
+    const platform = yield* HostProcess.Platform;
     const statfs: StatFs = async (target) => {
       const stats = await NodeFSP.statfs(target);
       const { dev } = await NodeFSP.stat(target, { bigint: true });
-      const floor =
-        policy?.device === dev && policy.total === stats.blocks * stats.bsize ? policy.limit : 0;
       return {
         blocks: stats.blocks,
         bsize: stats.bsize,
         bavail: stats.bavail,
         volumeId: String(dev),
-        floorBytes: Math.max(GIB, minimum, floor),
       };
     };
+    ledgerFolders.set(statfs, path.join(landingCheckoutsRoot(home, env, platform), "capacity"));
     return statfs;
   }),
 );
 
-// A timeout cannot stop statfs. Keep two of libuv's default four workers available even
-// when different worktrees on a network drive all stall. Only a native completion frees a slot.
+// A third probe can measure a healthy drive even with two hung mounts. Retain one of
+// libuv's four default workers for other I/O until native completions free a slot.
+const PROBE_LIMIT = 3;
 function makeProbePool(statfs: StatFs) {
   const inFlight = new Map<string, ReturnType<StatFs>>();
   const available = Latch.makeUnsafe(true);
@@ -226,13 +212,13 @@ function makeProbePool(statfs: StatFs) {
       try: (): Promise<Awaited<ReturnType<StatFs>> | null> => {
         const pending = inFlight.get(path);
         if (pending) return pending;
-        if (inFlight.size >= 2) return Promise.resolve(null);
+        if (inFlight.size >= PROBE_LIMIT) return Promise.resolve(null);
         const read = statfs(path).finally(() => {
           inFlight.delete(path);
           available.openUnsafe();
         });
         inFlight.set(path, read);
-        if (inFlight.size >= 2) available.closeUnsafe();
+        if (inFlight.size >= PROBE_LIMIT) available.closeUnsafe();
         return read;
       },
       catch: (cause) => new DiskSpaceCheckError({ path, cause }),
@@ -289,19 +275,21 @@ export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
   ): Effect.Effect<(HostSpaceUsage & WorkspaceVolume) | null> =>
     read(path, dirname).pipe(
       Effect.timeout("1 second"),
-      Effect.map(({ blocks, bsize, bavail, volumeId, floorBytes, reservationBytes }) => {
-        const usage = spaceUsage(blocks * bsize, bavail * bsize);
+      Effect.map(({ blocks, bsize, bavail, volumeId, rollbackBytes, reservationBytes }) => {
+        const usage = bsize > 0 && blocks > 0 ? spaceUsage(blocks * bsize, bavail * bsize) : null;
         return usage === null || volumeId === undefined
           ? usage
           : {
               ...usage,
               volumeId,
-              ...(floorBytes === undefined ? {} : { floorBytes }),
+              ...(rollbackBytes === undefined ? {} : { rollbackBytes }),
               ...(reservationBytes === undefined ? {} : { reservationBytes }),
             };
       }),
       Effect.catch((cause) =>
-        Effect.logWarning("Could not read disk space", { cause }).pipe(Effect.as(null)),
+        Effect.logWarning("Could not read disk space", { reason: cause._tag }).pipe(
+          Effect.as(null),
+        ),
       ),
     );
 }
@@ -309,34 +297,37 @@ export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
 export interface DiskShortage {
   readonly volume: "repository" | "worktree";
   readonly freeBytes: number;
-  readonly floorBytes?: number;
+  readonly rollbackBytes?: number;
   readonly reservedBytes?: number;
+  readonly unavailable?: true;
 }
 
 export function describeDiskShortage(
-  { volume, freeBytes, floorBytes = GIB, reservedBytes = 0 }: DiskShortage,
+  { volume, freeBytes, rollbackBytes = 0, reservedBytes = 0, unavailable }: DiskShortage,
   retry: "manual" | "automatic" = "manual",
 ) {
   const gib = (bytes: number) => Math.ceil((bytes / GIB) * 100) / 100;
-  if (retry === "automatic") {
-    return `This request will retry automatically when the ${volume} volume has at least ${gib(floorBytes + reservedBytes)} GiB free.`;
-  }
-  const installs = reservedBytes ? ` plus ${gib(reservedBytes)} GiB for workspace setup` : "";
-  return `The ${volume} volume has ${freeBytes} bytes free. Free up space until at least ${gib(floorBytes)} GiB${installs} is available and retry.`;
+  if (retry === "automatic")
+    return unavailable
+      ? `This request will retry automatically when space on the ${volume} volume can be verified.`
+      : `This request will retry automatically when the ${volume} volume has at least ${gib(reservedBytes + rollbackBytes)} GiB free.`;
+  if (unavailable)
+    return `Could not verify space on the ${volume} volume. Check the volume and retry.`;
+  return `The ${volume} volume has ${freeBytes} bytes free. The operation and other active work need ${gib(reservedBytes)} GiB plus ${gib(rollbackBytes)} GiB for rollback. Free up space and retry.`;
 }
 
 interface VolumeBudget {
-  reserved: number;
   generation: number;
+  active: number;
   readonly samples: number[];
 }
 
 interface DiskReservation {
   holders: number;
+  readonly leases: WorkspaceClaims;
   readonly claims: Map<
     VolumeBudget,
     {
-      readonly bytes: number;
       readonly generation: number;
       readonly before: number;
       readonly read: Effect.Effect<(HostSpaceUsage & WorkspaceVolume) | null>;
@@ -345,8 +336,13 @@ interface DiskReservation {
   >;
 }
 
-// Every service in one server uses the same probe. A fresh server starts from live free space.
-const budgets = new WeakMap<StatFs, Map<string, VolumeBudget>>();
+const budgets = new WeakMap<
+  StatFs,
+  {
+    readonly volumes: Map<string, VolumeBudget>;
+    readonly local: Map<string, number>;
+  }
+>();
 const currentReservation = Context.Reference<DiskReservation | undefined>(
   "t3/resourceTelemetry/WorkspaceDiskReservation",
   { defaultValue: () => undefined },
@@ -354,17 +350,24 @@ const currentReservation = Context.Reference<DiskReservation | undefined>(
 
 const acquireReservation = Effect.map(currentReservation, (current) => {
   const reservation: DiskReservation =
-    current && current.holders > 0 ? current : { holders: 0, claims: new Map() };
+    current && current.holders > 0 ? current : { holders: 0, claims: new Map(), leases: new Map() };
   reservation.holders++;
   return reservation;
 });
 
-const releaseReservation = (reservation: DiskReservation) =>
-  Effect.sync(() => {
-    if (--reservation.holders > 0) return;
-    for (const [budget, claim] of reservation.claims) budget.reserved -= claim.bytes;
+const releaseReservationClaims = (reservation: DiskReservation) =>
+  Effect.promise(() => {
+    const released = Array.from(reservation.leases.values(), (lease) => lease.release());
+    reservation.leases.clear();
+    for (const budget of reservation.claims.keys()) budget.active--;
     reservation.claims.clear();
+    return Promise.all(released);
   });
+
+const releaseReservation = (reservation: DiskReservation) =>
+  Effect.suspend(() =>
+    --reservation.holders > 0 ? Effect.void : releaseReservationClaims(reservation),
+  );
 
 // A launch hands off to background preparation and then to a terminal. Keep one charge
 // through those transitions, including when the launching fiber has already returned.
@@ -393,8 +396,7 @@ export function withNewWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A
 export const releaseWorkspaceDiskReservation = Effect.gen(function* () {
   const reservation = yield* currentReservation;
   if (!reservation) return;
-  for (const [budget, claim] of reservation.claims) budget.reserved -= claim.bytes;
-  reservation.claims.clear();
+  yield* releaseReservationClaims(reservation);
 });
 
 export const recordWorkspaceInstall = Effect.gen(function* () {
@@ -416,13 +418,23 @@ export const recordWorkspaceInstall = Effect.gen(function* () {
 export const makeWorkspaceDiskCheck = Effect.gen(function* () {
   const path = yield* Path.Path;
   const statfs = yield* WorkspaceStatFs;
-  const volumes = budgets.get(statfs) ?? new Map<string, VolumeBudget>();
-  budgets.set(statfs, volumes);
+  const book = budgets.get(statfs) ?? {
+    volumes: new Map<string, VolumeBudget>(),
+    local: new Map<string, number>(),
+  };
+  budgets.set(statfs, book);
   const readDisk = makeDiskSpaceReader(statfs);
   return Effect.fn("HostResources.checkWorkspaceDisk")(function* (
     repository: string | ReadonlyArray<string>,
     worktree?: string,
-    installs: number | "existing" = 1,
+    request:
+      | number
+      | "existing"
+      | {
+          readonly operation: WorkspaceOperation;
+          readonly peakBytes?: number;
+          readonly rollbackBytes?: number;
+        } = 1,
   ): Effect.fn.Return<DiskShortage | null> {
     const roots = typeof repository === "string" ? [repository] : [...new Set(repository)];
     const reads = [
@@ -435,46 +447,127 @@ export const makeWorkspaceDiskCheck = Effect.gen(function* () {
         : [{ volume: "worktree" as const, read: readDisk(worktree, path.dirname) }]),
     ];
     const spaces = yield* Effect.forEach(reads, ({ read }) => read, { concurrency: 2 });
-    const current = yield* currentReservation;
-    const reservation = current && current.holders > 0 ? current : undefined;
-    // Compare and book synchronously after the probes. No fiber can slip between the two.
-    const pending: DiskReservation["claims"] = new Map();
+    const count = typeof request === "number" ? request : 1;
+    const operation =
+      typeof request === "object"
+        ? request.operation
+        : request === "existing"
+          ? request
+          : roots.length === 0
+            ? "setup"
+            : "checkout";
+    const unavailable = (volume: DiskShortage["volume"]): DiskShortage => ({
+      volume,
+      freeBytes: 0,
+      unavailable: true,
+    });
+    const byVolume = new Map<
+      string,
+      {
+        id: string;
+        freeBytes: number;
+        volume: DiskShortage["volume"];
+        read: (typeof reads)[number]["read"];
+        space: HostSpaceUsage & WorkspaceVolume;
+      }
+    >();
     for (const [index, space] of spaces.entries()) {
-      if (space === null) continue;
       const { volume, read } = reads[index]!;
-      const { availableBytes: freeBytes, volumeId: id } = space;
-      // Keep the small Git safety margin on existing checkouts, including landing work.
-      const floorBytes = installs === "existing" ? GIB : (space.floorBytes ?? GIB);
-      if (installs === "existing" || id === undefined) {
-        if (freeBytes < floorBytes) return { volume, freeBytes };
+      if (space === null) {
+        if (operation !== "existing") return unavailable(volume);
         continue;
       }
-      const budget = volumes.get(id) ?? { reserved: 0, generation: 0, samples: [] };
-      volumes.set(id, budget);
-      const samples = budget.samples.toSorted((a, b) => a - b);
-      const p90 = samples[Math.ceil(samples.length * 0.9) - 1] ?? GIB;
-      const held = reservation?.claims.get(budget);
-      const bytes = held ? 0 : installs * (space.reservationBytes ?? Math.max(GIB, p90));
-      const reservedBytes = budget.reserved - (held?.bytes ?? 0) + bytes;
-      if (freeBytes < floorBytes + reservedBytes)
-        return { volume, freeBytes, floorBytes, reservedBytes };
-      if (bytes > 0 && reservation && !pending.has(budget)) {
-        pending.set(budget, {
-          bytes,
-          id,
-          read,
-          before: freeBytes,
-          generation: budget.reserved > 0 || installs > 1 ? -1 : budget.generation + 1,
-        });
+      const id = space.volumeId ?? String(index);
+      const previous = byVolume.get(id);
+      const freeBytes = Math.min(previous?.freeBytes ?? Infinity, space.availableBytes);
+      byVolume.set(id, { id, freeBytes, volume, read, space });
+    }
+    if (byVolume.size === 0) return null;
+    const readDemands = Effect.try({
+      try: () =>
+        Array.from(byVolume.values(), (input) => {
+          const { id, space, volume } = input;
+          const budget = book.volumes.get(id) ?? { active: 0, generation: 0, samples: [] };
+          book.volumes.set(id, budget);
+          const samples = budget.samples.toSorted((a, b) => a - b);
+          const p90 = samples[Math.ceil(samples.length * 0.9) - 1];
+          const kind = volume === "repository" && worktree !== undefined ? "metadata" : operation;
+          const overrides =
+            typeof request === "object" && kind !== "metadata" ? request : undefined;
+          const learned = kind === "setup" || kind === "checkout" ? p90 : undefined;
+          const demand =
+            kind === "existing"
+              ? workspaceDemand(kind)
+              : workspaceDemand(
+                  kind,
+                  count,
+                  overrides?.peakBytes ?? space.reservationBytes ?? learned,
+                  overrides?.rollbackBytes ?? space.rollbackBytes,
+                );
+          return { ...input, ...demand, budget, kind };
+        }),
+      catch: (cause) => new WorkspaceCapacityCheckError({ cause }),
+    });
+    const claim = Effect.fnUntraced(function* (reservation: DiskReservation | undefined) {
+      const demands = yield* readDemands;
+      const refusal = yield* Effect.tryPromise({
+        try: (signal) =>
+          claimWorkspaceCapacity(
+            demands,
+            reservation?.leases,
+            ledgerFolders.get(statfs),
+            book.local,
+            signal,
+          ),
+        catch: (cause) => new WorkspaceCapacityCheckError({ cause }),
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: WORKSPACE_CLAIM_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new WorkspaceCapacityCheckError({ cause: "The disk did not answer in time" }),
+            ),
+        }),
+      );
+      if (refusal) {
+        const { volume, freeBytes, rollbackBytes } = refusal.demand;
+        return { volume, freeBytes, rollbackBytes, reservedBytes: refusal.reservedBytes };
       }
-    }
-    if (!reservation) return null;
-    for (const [budget, claim] of pending) {
-      budget.generation++;
-      budget.reserved += claim.bytes;
-      reservation.claims.set(budget, claim);
-    }
-    return null;
+      if (reservation) {
+        for (const { budget, kind, id, read, freeBytes } of demands) {
+          if (reservation.claims.has(budget)) {
+            if (count > 1) budget.generation++;
+            continue;
+          }
+          budget.generation++;
+          reservation.claims.set(budget, {
+            before: freeBytes,
+            read,
+            id,
+            generation:
+              budget.active > 0 || count > 1 || kind === "metadata" ? -1 : budget.generation,
+          });
+          budget.active++;
+        }
+      }
+      return null;
+    });
+    const current = yield* currentReservation;
+    // Holding the reservation through its own claim keeps the last holder from releasing it halfway.
+    const result = yield* (
+      current && current.holders > 0
+        ? withWorkspaceDiskReservation(Effect.flatMap(currentReservation, claim))
+        : claim(undefined)
+    ).pipe(
+      Effect.catch((error) =>
+        Effect.logError("Could not verify workspace disk reservations", {
+          cause: error.cause,
+          operation,
+          folder: ledgerFolders.get(statfs),
+        }).pipe(Effect.as(operation === "existing" ? null : unavailable(reads[0]!.volume))),
+      ),
+    );
+    return result;
   });
 });
 
