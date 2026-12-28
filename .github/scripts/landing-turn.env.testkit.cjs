@@ -41,8 +41,6 @@ Object.assign(process.env, {
   GIT_AUTHOR_EMAIL: "fixture@example.invalid",
   GIT_COMMITTER_NAME: "Fixture",
   GIT_COMMITTER_EMAIL: "fixture@example.invalid",
-  // The fixtures' landings are small, so the host's free space decides nothing about them.
-  T3_LANDING_MIN_FREE_BYTES: "0",
 });
 
 const QUEUE_PREFIX = "refs/heads/landing-lease/queue/";
