@@ -33,7 +33,7 @@ import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts"
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
-import { agentStep, settle } from "./DesktopBrowserHost.testing.ts";
+import { agentStep, firstPage, settle } from "./DesktopBrowserHost.testing.ts";
 import * as PreviewManager from "./Manager.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 
@@ -383,7 +383,7 @@ const answerPlaywright = async (method: string) =>
 /** Connects the server's client to a tab's page as far as Playwright does to hear its dialogs. */
 const hearDialogs = (
   host: DesktopBrowserHost.DesktopBrowserHost["Service"],
-  serverTab: { readonly threadId: string; readonly tabId: string },
+  page: ReturnType<typeof firstPage>,
 ) =>
   Effect.gen(function* () {
     const messages = [
@@ -392,7 +392,7 @@ const hearDialogs = (
     ];
     for (const message of messages) {
       yield* host.handleCommandLine(
-        JSON.stringify({ type: "cdp", ...serverTab, message: JSON.stringify(message) }),
+        JSON.stringify({ type: "cdp", ...page, message: JSON.stringify(message) }),
       );
       yield* settle;
     }
@@ -1167,7 +1167,7 @@ describe("PreviewManager", () => {
 
         // Its dialog would hold the page, which the person leaves anyway.
         const answers: Array<string> = [];
-        yield* hearDialogs(host, serverTab);
+        yield* hearDialogs(host, firstPage(serverTab));
         for (const [event, listener] of guestDebugger.on.mock.calls) {
           if (event === "message") listener({}, "Page.javascriptDialogOpening", {}, "");
         }
@@ -2318,11 +2318,11 @@ describe("PreviewManager", () => {
     return {
       manager,
       guest,
-      agentStep: (active: boolean) => agentStep(host, serverTab, active),
+      agentStep: (active: boolean) => agentStep(host, firstPage(serverTab), active),
       /** Sends one of the server's words about the tab. */
       say: (command: Record<string, unknown>) =>
         host
-          .handleCommandLine(JSON.stringify({ ...serverTab, ...command }))
+          .handleCommandLine(JSON.stringify({ ...firstPage(serverTab), ...command }))
           .pipe(Effect.andThen(settle)),
     };
   });
@@ -2723,9 +2723,9 @@ describe("PreviewManager", () => {
         const first = yield* openGuest(42);
         first.commit("https://example.com/");
         if (last === "agent") {
-          yield* agentStep(host, serverTab, true);
+          yield* agentStep(host, firstPage(serverTab), true);
           first.commit("https://example.com/next");
-          yield* agentStep(host, serverTab, false);
+          yield* agentStep(host, firstPage(serverTab), false);
         } else {
           first.events.emit(
             "before-mouse-event",
@@ -2910,7 +2910,7 @@ describe("PreviewManager", () => {
       yield* manager.createTab("tab_1", { agentOpened: true, serverTab });
       yield* manager.prepareWebview(guest.wc);
       yield* manager.registerWebview("tab_1", 42);
-      yield* hearDialogs(host, serverTab);
+      yield* hearDialogs(host, firstPage(serverTab));
       guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
       guest.events.emit("-run-dialog", { messageText: "Delete?" }, vi.fn());
       expect(guest.showBox).not.toHaveBeenCalled();
@@ -2920,7 +2920,7 @@ describe("PreviewManager", () => {
       yield* host.handleCommandLine(
         JSON.stringify({
           type: "cdp",
-          ...serverTab,
+          ...firstPage(serverTab),
           message: JSON.stringify({
             id: 9,
             method: "Page.handleJavaScriptDialog",
@@ -2967,7 +2967,7 @@ describe("PreviewManager", () => {
             guest.events.emit("-run-dialog", { messageText: "Leave?" }, answer);
             return { answer, asked: () => guest.showBox.mock.calls.length > 0 };
           };
-          return { guest, serverTab, ask };
+          return { guest, page: { ...serverTab, attachment: id - 41 }, ask };
         });
 
       const persons = yield* openGuest(42, false);
@@ -2985,7 +2985,7 @@ describe("PreviewManager", () => {
       expect(unattended.answer.mock.calls).toEqual([[false, ""]]);
 
       // With an agent connected, the dialog is its to answer.
-      yield* hearDialogs(host, agents.serverTab);
+      yield* hearDialogs(host, agents.page);
       const held = () => {
         agents.guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
         const dialog = agents.ask();
@@ -3007,7 +3007,7 @@ describe("PreviewManager", () => {
       expect(agents.ask().asked()).toBe(true);
       agents.guest.events.emit("-cancel-dialogs");
       now.mockReturnValue(1_120_000);
-      yield* agentStep(host, agents.serverTab, true);
+      yield* agentStep(host, agents.page, true);
       const left = held();
       yield* manager.navigate("tab_43", "https://example.com/elsewhere");
       expect(left.answer.mock.calls).toEqual([[false, ""]]);
@@ -3749,7 +3749,7 @@ describe("PreviewManager", () => {
               {},
               { kind: "pointer", x: 1, y: 1, button: 0 },
             );
-          return { contents, serverTab, press };
+          return { contents, page: { ...serverTab, attachment: id - 41 }, press };
         });
 
       const persons = yield* openGuest(42, false);
@@ -3761,7 +3761,7 @@ describe("PreviewManager", () => {
       expect(asks(agents.contents)).toBe(true);
 
       // The agent works in the person's own tab.
-      yield* agentStep(host, persons.serverTab, true);
+      yield* agentStep(host, persons.page, true);
       expect(asks(persons.contents)).toBe(false);
       persons.press();
       expect(asks(persons.contents)).toBe(true);
@@ -3806,12 +3806,12 @@ describe("PreviewManager", () => {
         guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
         expect(reachesPerson()).toEqual({ asks: true, copies: true });
 
-        yield* agentStep(host, serverTab, true);
+        yield* agentStep(host, firstPage(serverTab), true);
         if (cause !== "download link") {
           const isMainFrame = cause === "page's navigation";
           guest.events.emit("did-start-navigation", { url, isMainFrame, isSameDocument: false });
         }
-        yield* agentStep(host, serverTab, false);
+        yield* agentStep(host, firstPage(serverTab), false);
         now.mockReturnValue(1_060_000);
         expect(reachesPerson()).toEqual({ asks: false, copies: false });
 
@@ -3849,7 +3849,7 @@ describe("PreviewManager", () => {
         const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
         yield* manager.createTab("tab_1", { serverTab });
         yield* manager.registerWebview("tab_1", 42);
-        yield* hearDialogs(host, serverTab);
+        yield* hearDialogs(host, firstPage(serverTab));
 
         const hear = vi.fn(() => {
           guest.events.emit(event, { preventDefault: vi.fn() }, input);
@@ -3866,7 +3866,7 @@ describe("PreviewManager", () => {
         yield* host.handleCommandLine(
           JSON.stringify({
             type: "cdp",
-            ...serverTab,
+            ...firstPage(serverTab),
             message: JSON.stringify({ id: 3, method, params, sessionId: "t3-preview-page" }),
           }),
         );
@@ -4048,7 +4048,7 @@ describe("PreviewManager", () => {
         host.handleCommandLine(
           JSON.stringify({
             type: "cdp",
-            ...serverTab,
+            ...firstPage(serverTab),
             message: JSON.stringify({
               id,
               method: "Input.insertText",
@@ -4136,7 +4136,7 @@ describe("PreviewManager", () => {
         yield* host.handleCommandLine(
           JSON.stringify({
             type: "cdp",
-            ...serverTab,
+            ...firstPage(serverTab),
             message: JSON.stringify({
               id: 1,
               method: "Page.captureScreenshot",
@@ -4205,7 +4205,7 @@ describe("PreviewManager", () => {
           host.handleCommandLine(
             JSON.stringify({
               type: "cdp",
-              ...serverTab,
+              ...firstPage(serverTab),
               message: JSON.stringify({ id, method, params, sessionId: "t3-preview-page" }),
             }),
           );
@@ -4213,7 +4213,7 @@ describe("PreviewManager", () => {
         expect(yield* openBlankLink).toBe(false);
 
         for (const active of [true, false]) {
-          yield* agentStep(host, serverTab, active);
+          yield* agentStep(host, firstPage(serverTab), active);
           expect(yield* openBlankLink).toBe(true);
         }
 
@@ -4307,14 +4307,22 @@ describe("PreviewManager", () => {
 
       fromId.mockReturnValue(initial.wc);
       yield* manager.registerWebview("tab_1", 42);
-      expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "attached", ...serverTab });
+      expect(JSON.parse(yield* Queue.take(lines))).toEqual({
+        type: "attached",
+        ...serverTab,
+        attachment: 1,
+      });
       initial.fail("https://first.local/");
       expect(JSON.parse(yield* Queue.take(lines))).toEqual(failure("https://first.local/"));
 
       fromId.mockReturnValue(replacement.wc);
       yield* manager.registerWebview("tab_1", 43);
       expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "detached", ...serverTab });
-      expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "attached", ...serverTab });
+      expect(JSON.parse(yield* Queue.take(lines))).toEqual({
+        type: "attached",
+        ...serverTab,
+        attachment: 2,
+      });
       replacement.fail("https://second.local/");
       expect(JSON.parse(yield* Queue.take(lines))).toEqual(failure("https://second.local/"));
 
@@ -4330,7 +4338,11 @@ describe("PreviewManager", () => {
       fromId.mockReturnValue(retried.wc);
       yield* manager.registerWebview("tab_1", 44);
       expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "detached", ...serverTab });
-      expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "attached", ...serverTab });
+      expect(JSON.parse(yield* Queue.take(lines))).toEqual({
+        type: "attached",
+        ...serverTab,
+        attachment: 3,
+      });
       expect(statuses.at(-1)).toMatchObject({ kind: "Loading", url: "https://retry.local/" });
     }).pipe(Effect.provide(managerLayer())),
   );

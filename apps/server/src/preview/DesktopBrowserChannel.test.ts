@@ -4,9 +4,11 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, vi } from "vite-plus/test";
@@ -14,6 +16,8 @@ import { describe, expect, vi } from "vite-plus/test";
 import { DesktopBrowserChannel, layerFromPipes } from "./DesktopBrowserChannel.ts";
 
 const tab = (tabId: string) => ({ threadId: "thread-1", tabId });
+/** The page the desktop has for a tab, by default its first. */
+const pageOf = (tabId: string, attachment = 1) => ({ ...tab(tabId), attachment });
 
 const connect = (
   options: {
@@ -39,6 +43,9 @@ const connect = (
       }),
     );
     const channel = Context.get(context, DesktopBrowserChannel);
+    const send = (event: DesktopBrowserEvent) =>
+      Queue.offer(events, new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+    let sentinels = 0;
     return {
       channel,
       // Started at once, so the wait has subscribed and armed its deadline when this returns.
@@ -46,8 +53,19 @@ const connect = (
         Effect.forkChild(channel.awaitAttached(tab(tabId), "60 seconds"), {
           startImmediately: true,
         }),
-      send: (event: DesktopBrowserEvent) =>
-        Queue.offer(events, new TextEncoder().encode(`${JSON.stringify(event)}\n`)),
+      send,
+      /** Sends these and gives once the channel has taken them in, which writes nothing. */
+      takeIn: (...said: ReadonlyArray<DesktopBrowserEvent>) =>
+        Effect.gen(function* () {
+          const sentinel = pageOf(`sentinel-${++sentinels}`);
+          const seen = yield* channel.attached.pipe(
+            Stream.filter(({ tabId }) => tabId === sentinel.tabId),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Effect.forEach([...said, { type: "attached", ...sentinel } as const], send);
+          yield* Fiber.join(seen);
+        }),
       closePipe: Queue.end(events),
       takeWrites: (count: number) =>
         Effect.gen(function* () {
@@ -74,12 +92,12 @@ describe("DesktopBrowserChannel", () => {
       const key = tab("tab-1");
 
       expect(channel.isShown(key)).toBe(true);
-      yield* send({ type: "attached", ...key });
+      yield* send({ type: "attached", ...pageOf("tab-1") });
       yield* channel.awaitAttached(key, "5 seconds");
       expect(channel.isShown(key)).toBe(true);
 
       yield* send({ type: "shown", ...key, shown: false });
-      yield* send({ type: "attached", threadId: key.threadId, tabId: "sentinel-1" });
+      yield* send({ type: "attached", ...pageOf("sentinel-1") });
       yield* channel.awaitAttached({ threadId: key.threadId, tabId: "sentinel-1" }, "5 seconds");
       expect(channel.isShown(key)).toBe(false);
 
@@ -90,7 +108,7 @@ describe("DesktopBrowserChannel", () => {
 
       yield* send({ type: "shown", ...key, shown: false });
       yield* send({ type: "detached", ...key });
-      yield* send({ type: "attached", threadId: key.threadId, tabId: "sentinel-3" });
+      yield* send({ type: "attached", ...pageOf("sentinel-3") });
       yield* channel.awaitAttached({ threadId: key.threadId, tabId: "sentinel-3" }, "5 seconds");
       expect(channel.isShown(key)).toBe(true);
     }),
@@ -101,9 +119,10 @@ describe("DesktopBrowserChannel", () => {
       const { channel, send } = yield* connect();
       const key = tab("tab-1");
 
-      yield* send({ type: "attached", ...key });
+      yield* send({ type: "attached", ...pageOf("tab-1") });
       yield* channel.awaitAttached(key, "5 seconds");
-      const url = yield* channel.endpoint(key);
+      const { url, page } = yield* channel.endpoint(key);
+      expect(page).toEqual(pageOf("tab-1"));
       const socket = new WebSocket(url);
       yield* Effect.addFinalizer(() => Effect.sync(() => socket.close()));
       const closed = new Promise<void>((resolve) =>
@@ -124,25 +143,119 @@ describe("DesktopBrowserChannel", () => {
       const { channel, startWait, send, takeWrites } = yield* connect();
       const key = tab("tab-1");
       const attached = yield* startWait("tab-1");
-      yield* send({ type: "attached", ...key });
+      yield* send({ type: "attached", ...pageOf("tab-1") });
       yield* Fiber.join(attached);
       yield* takeWrites(2);
 
-      yield* channel.agentStep(key, true);
-      const acted = yield* Effect.forkChild(channel.acted(key, "viewer"), {
+      const page = pageOf("tab-1");
+      yield* channel.agentStep(page, true);
+      const acted = yield* Effect.forkChild(channel.acted(page, "viewer"), {
         startImmediately: true,
       });
-      yield* channel.agentStep(key, false);
+      yield* channel.agentStep(page, false);
 
       expect(yield* takeWrites(3)).toEqual([
-        { type: "agentStep", ...key, active: true },
-        { type: "acted", ...key, by: "viewer", id: 1 },
-        { type: "agentStep", ...key, active: false },
+        { type: "agentStep", ...page, active: true },
+        { type: "acted", ...page, by: "viewer", id: 1 },
+        { type: "agentStep", ...page, active: false },
       ]);
       yield* send({ type: "heard", ...key, id: 1 });
       expect(yield* Fiber.join(acted)).toBe(true);
     }),
   );
+
+  it.effect("sends a page nothing any more once another replaced it, or none did", () =>
+    Effect.gen(function* () {
+      const drains = yield* Deferred.make<void>();
+      const { channel, takeIn, takeWrites, written } = yield* connect({
+        beforeWrite: (type) => (type === "turn" ? Deferred.await(drains) : Effect.void),
+      });
+      const [first, second] = [pageOf("tab-1"), pageOf("tab-1", 2)];
+      const connection = yield* Scope.make();
+      yield* takeIn({ type: "attached", ...first });
+      const { page } = yield* channel.endpoint(first).pipe(Scope.provide(connection));
+      expect(yield* channel.agentStep(page, true)).toBe(true);
+      expect(yield* takeWrites(1)).toEqual([{ type: "agentStep", ...first, active: true }]);
+
+      // One still waits for the pipe as its page goes.
+      yield* Effect.forkChild(channel.turn("thread-1", true), { startImmediately: true });
+      const waiting = yield* Effect.forkChild(channel.agentStep(page, false), {
+        startImmediately: true,
+      });
+      yield* takeIn({ type: "detached", ...tab("tab-1") });
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(drains, undefined);
+      expect(yield* Fiber.join(waiting)).toBe(false);
+      expect((yield* takeWrites(1))[0]!.type).toBe("turn");
+
+      const late = Effect.gen(function* () {
+        expect(yield* channel.agentStep(page, true)).toBe(false);
+        expect(yield* channel.agentStep(page, false)).toBe(false);
+        expect(yield* channel.acted(page, "agent")).toBe(false);
+        yield* channel.pointer(page, { phase: "click", x: 0, y: 0 });
+        expect(yield* Queue.size(written)).toBe(0);
+      });
+      yield* late;
+      yield* takeIn({ type: "attached", ...second });
+      yield* late;
+      yield* Scope.close(connection, Exit.void);
+      expect(yield* Queue.size(written)).toBe(0);
+      expect(yield* channel.agentStep(second, true)).toBe(true);
+    }),
+  );
+
+  describe("the start of an agent's step whose caller waits two seconds", () => {
+    const page = pageOf("tab-1");
+    const start = (beforeWrite: Effect.Effect<void>) =>
+      Effect.gen(function* () {
+        const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+        yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
+        const connection = yield* connect({
+          beforeWrite: (type) => (type === "agentStep" ? beforeWrite : Effect.void),
+        });
+        yield* connection.takeIn({ type: "attached", ...page });
+        const starting = yield* Effect.forkChild(connection.channel.agentStep(page, true, 2_000), {
+          startImmediately: true,
+        });
+        return { ...connection, starting, clock };
+      });
+
+    it.effect("tells whether the desktop knows of it", () =>
+      Effect.gen(function* () {
+        const { channel, starting, clock, takeWrites, written } = yield* start(Effect.void);
+        expect(yield* Fiber.join(starting)).toBe(true);
+        expect(yield* takeWrites(1)).toEqual([{ type: "agentStep", ...page, active: true }]);
+        clock.mockReturnValue(2_000);
+        expect(yield* channel.agentStep(page, true, 2_000)).toBe(false);
+        expect(yield* Queue.size(written)).toBe(0);
+
+        const broken = yield* connect({ refuse: "agentStep" });
+        yield* broken.takeIn({ type: "attached", ...page });
+        expect(yield* broken.channel.agentStep(page, true, 9_000)).toBe(false);
+      }),
+    );
+
+    it.effect("is taken back before anything else when its own way outlasts that caller", () =>
+      Effect.gen(function* () {
+        const drains = yield* Deferred.make<void>();
+        const { channel, starting, clock, takeWrites } = yield* start(Deferred.await(drains));
+        // The desktop would count this, such as the read of a title, as the agent's.
+        const pointer = { phase: "move", x: 0, y: 0 } as const;
+        const reading = yield* Effect.forkChild(channel.pointer(page, pointer), {
+          startImmediately: true,
+        });
+        clock.mockReturnValue(2_000);
+        yield* Deferred.succeed(drains, undefined);
+        expect(yield* Fiber.join(starting)).toBe(false);
+        yield* Fiber.join(reading);
+        expect(yield* takeWrites(3)).toEqual([
+          { type: "agentStep", ...page, active: true },
+          { type: "agentStep", ...page, active: false },
+          { type: "pointer", ...page, ...pointer },
+        ]);
+      }),
+    );
+  });
 
   describe("the word that someone acts on a page", () => {
     const CALLER_WAIT_MS = 2_000;
@@ -154,10 +267,10 @@ describe("DesktopBrowserChannel", () => {
         const connection = yield* connect(options);
         const { channel, startWait, send, written } = connection;
         const attached = yield* startWait("tab-1");
-        yield* send({ type: "attached", ...tab("tab-1") });
+        yield* send({ type: "attached", ...pageOf("tab-1") });
         yield* Fiber.join(attached);
         const say = (untilMs?: number) =>
-          Effect.forkChild(channel.acted(tab("tab-1"), "agent", untilMs), {
+          Effect.forkChild(channel.acted(pageOf("tab-1"), "agent", untilMs), {
             startImmediately: true,
           });
         /** The number the desktop answers with. */
@@ -188,13 +301,13 @@ describe("DesktopBrowserChannel", () => {
     it.effect("fails when the desktop does not have the tab, or lets go of it meanwhile", () =>
       Effect.gen(function* () {
         const { channel, say, next, send, written } = yield* tell();
-        expect(yield* channel.acted(tab("other"), "agent")).toBe(false);
+        expect(yield* channel.acted(pageOf("other"), "agent")).toBe(false);
 
         const left = yield* say();
         yield* next;
         yield* send({ type: "detached", ...tab("tab-1") });
         expect(yield* Fiber.join(left)).toBe(false);
-        expect(yield* channel.acted(tab("tab-1"), "agent")).toBe(false);
+        expect(yield* channel.acted(pageOf("tab-1"), "agent")).toBe(false);
         expect(yield* Queue.size(written)).toBe(0);
       }),
     );
@@ -240,7 +353,7 @@ describe("DesktopBrowserChannel", () => {
         yield* send({ type: "heard", ...tab("tab-1"), id });
         // The channel took that answer once it took this one.
         const after = yield* startWait("tab-2");
-        yield* send({ type: "attached", ...tab("tab-2") });
+        yield* send({ type: "attached", ...pageOf("tab-2") });
         yield* Fiber.join(after);
         expect(waiting.pollUnsafe()).toBeUndefined();
         yield* TestClock.adjust(CALLER_WAIT_MS);
@@ -259,7 +372,7 @@ describe("DesktopBrowserChannel", () => {
         const { channel, say, send, startWait, written, clock } = yield* tell({
           beforeWrite: () => Deferred.await(drains),
         });
-        yield* Effect.forkChild(channel.agentStep(tab("tab-2"), true), {
+        yield* Effect.forkChild(channel.turn("thread-1", true), {
           startImmediately: true,
         });
         const waiting = yield* say(how === "outlasts its caller" ? CALLER_WAIT_MS : undefined);
@@ -273,14 +386,14 @@ describe("DesktopBrowserChannel", () => {
         }
         // The desktop has the tab, still or again: it would credit the agent with its page.
         const again = yield* startWait("tab-1");
-        yield* send({ type: "attached", ...tab("tab-1") });
+        yield* send({ type: "attached", ...pageOf("tab-1") });
         yield* Fiber.join(again);
 
         yield* Deferred.succeed(drains, undefined);
-        yield* channel.turn("thread-1", true);
+        yield* channel.turn("thread-1", false);
         let command = yield* Queue.take(written);
         const types = [command.type];
-        while (command.type !== "turn") {
+        while (command.type !== "turn" || command.active) {
           command = yield* Queue.take(written);
           types.push(command.type);
         }
@@ -310,22 +423,14 @@ describe("DesktopBrowserChannel", () => {
 
   it.effect("knows while the person at the desktop answers in a tab, attached or not", () =>
     Effect.gen(function* () {
-      const { channel, startWait, send, closePipe } = yield* connect();
+      const { channel, startWait, takeIn, closePipe } = yield* connect();
       const key = tab("tab-1");
-      let sentinels = 0;
       /** What the channel says once it has taken this event in. */
       const after = (event: DesktopBrowserEvent) =>
-        Effect.gen(function* () {
-          yield* send(event);
-          const sentinel = `sentinel-${++sentinels}`;
-          const seen = yield* startWait(sentinel);
-          yield* send({ type: "attached", ...tab(sentinel) });
-          yield* Fiber.join(seen);
-          return channel.personAnswers(key);
-        });
+        Effect.map(takeIn(event), () => channel.personAnswers(key));
       const persons = { type: "personAnswers", ...key, active: true } as const;
 
-      expect(yield* after({ type: "attached", ...key })).toBe(false);
+      expect(yield* after({ type: "attached", ...pageOf("tab-1") })).toBe(false);
       expect(yield* after({ ...persons, ...tab("tab-2") })).toBe(false);
       expect(yield* after(persons)).toBe(true);
       // DevTools take the tab's connection, not the question.
@@ -344,7 +449,7 @@ describe("DesktopBrowserChannel", () => {
     Effect.gen(function* () {
       const { channel, startWait, send, closePipe, takeWrites, written } = yield* connect();
       const shown = yield* startWait("shown");
-      yield* send({ type: "attached", ...tab("shown") });
+      yield* send({ type: "attached", ...pageOf("shown") });
       expect(yield* Fiber.join(shown)).toBe("attached");
       const pending = yield* startWait("pending");
 
@@ -371,7 +476,7 @@ describe("DesktopBrowserChannel", () => {
       yield* TestClock.adjust("60 seconds");
       expect(yield* Fiber.join(unanswered)).toBe("timedOut");
       const answered = yield* startWait("answered");
-      yield* send({ type: "attached", ...tab("answered") });
+      yield* send({ type: "attached", ...pageOf("answered") });
       expect(yield* Fiber.join(answered)).toBe("attached");
 
       yield* Deferred.succeed(pipeDrains, undefined);

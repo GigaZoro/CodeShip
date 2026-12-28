@@ -5,10 +5,16 @@ import * as Schema from "effect/Schema";
 import type * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 
 type Host = DesktopBrowserHost.DesktopBrowserHost["Service"];
-type TabKey = { readonly threadId: string; readonly tabId: string };
+type PageKey = DesktopBrowserHost.DesktopBrowserTabKey & { readonly attachment: number };
 
 const encodeCommand = Schema.encodeSync(Schema.fromJsonString(DesktopBrowserCommand));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+/** The page a host attached first, the only one in most tests. Each further one counts up. */
+export const firstPage = (key: DesktopBrowserHost.DesktopBrowserTabKey): PageKey => ({
+  ...key,
+  attachment: 1,
+});
 
 /** Commands wait behind a focus emulation change; it settles within a macrotask. */
 export const settle = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
@@ -16,7 +22,7 @@ export const settle = Effect.promise(() => new Promise<void>((resolve) => setImm
 /** Runs a script in a page, as the server does for itself and for an agent. */
 export const runScript = (
   host: Host,
-  key: TabKey,
+  page: PageKey,
   expression: string,
   sessionId = "t3-preview-page",
 ) =>
@@ -24,7 +30,7 @@ export const runScript = (
     .handleCommandLine(
       encodeCommand({
         type: "cdp",
-        ...key,
+        ...page,
         message: encodeJson({
           id: 1,
           method: "Runtime.evaluate",
@@ -36,11 +42,11 @@ export const runScript = (
     .pipe(Effect.andThen(settle));
 
 /** The server's word that an agent's step starts or ends. */
-export const sayAgentStep = (host: Host, key: TabKey, active: boolean) =>
-  host.handleCommandLine(encodeCommand({ type: "agentStep", ...key, active }));
+export const sayAgentStep = (host: Host, page: PageKey, active: boolean) =>
+  host.handleCommandLine(encodeCommand({ type: "agentStep", ...page, active }));
 
 /** An agent's step starts and sends the page its first script, or ends. */
-export const agentStep = (host: Host, key: TabKey, active: boolean, expression = "0") =>
-  sayAgentStep(host, key, active).pipe(
-    Effect.andThen(active ? runScript(host, key, expression) : settle),
+export const agentStep = (host: Host, page: PageKey, active: boolean, expression = "0") =>
+  sayAgentStep(host, page, active).pipe(
+    Effect.andThen(active ? runScript(host, page, expression) : settle),
   );

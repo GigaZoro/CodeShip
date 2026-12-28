@@ -64,7 +64,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
-import { agentStep } from "./DesktopBrowserHost.testing.ts";
+import { agentStep, firstPage } from "./DesktopBrowserHost.testing.ts";
 
 const { showMessageBox, showErrorBox } = vi.hoisted(() => ({
   showMessageBox: vi.fn<
@@ -727,7 +727,7 @@ describe("BrowserSession", () => {
       );
 
       host.personActed(page);
-      for (const active of [true, false]) yield* agentStep(host, key, active);
+      for (const active of [true, false]) yield* agentStep(host, firstPage(key), active);
       now.mockReturnValue(1_060_000);
       const no = { certificate: false, location: false, app: false };
       assert.deepStrictEqual(yield* answers, no);

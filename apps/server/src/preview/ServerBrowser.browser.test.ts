@@ -552,17 +552,19 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
         }).pipe(Effect.timeoutOrElse({ duration: timeout, orElse: () => Effect.succeed(false) })),
   loadFailure: (key) => desktopLoadFailures.get(key.tabId),
   endpoint: (key) =>
-    Effect.acquireRelease(Effect.succeed(`ws://desktop/${key.tabId}`), () =>
-      Effect.sync(() => {
-        releasedDesktopTabs.push(key.tabId);
-        desktopDetaches.emit("release", key.tabId);
-        desktopReleased.resolve();
-      }),
+    Effect.acquireRelease(
+      Effect.succeed({ url: `ws://desktop/${key.tabId}`, page: { ...key, attachment: 1 } }),
+      () =>
+        Effect.sync(() => {
+          releasedDesktopTabs.push(key.tabId);
+          desktopDetaches.emit("release", key.tabId);
+          desktopReleased.resolve();
+        }),
     ),
   pointer: () => Effect.void,
   turn: (threadId, active) => Effect.sync(() => desktopTurns.emit("turn", threadId, active)),
   agentStep: (_key, active) =>
-    Effect.sync(() => void desktopActs.push(active ? "agent starts" : "agent ends")),
+    Effect.sync(() => desktopActs.push(active ? "agent starts" : "agent ends") > 0),
   acted: (_key, by) =>
     Effect.suspend(() => {
       desktopActs.push(`${by} acts`);
@@ -570,9 +572,12 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
     }),
   personAnswers: (key) => personTabs.has(key.tabId),
 });
-const dependenciesWith = (desktopChannel: Layer.Layer<DesktopChannel.DesktopBrowserChannel>) =>
+const dependenciesWith = (
+  desktopChannel: Layer.Layer<DesktopChannel.DesktopBrowserChannel>,
+  broker: typeof Broker.layer = Broker.layer,
+) =>
   Layer.mergeAll(
-    Broker.layer,
+    broker,
     Manager.layer,
     Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Effect.succeed(scope.environmentId),
@@ -954,12 +959,15 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
         readonly waiting: Effect.Effect<void>;
         readonly drain: Effect.Effect<void>;
       }>;
+      /**
+       * What the browser does next: asks the window for something of the tab's, or answers a
+       * request, which can be after its caller gave up.
+       */
+      readonly next: Effect.Effect<"window asked" | "answered">;
       readonly act: (
         operation: "open" | "resize" | "setColorScheme",
         input: object,
       ) => Effect.Effect<void, PreviewAutomationError>;
-      /** The next time the window is asked for anything of the tab's. */
-      readonly windowAsked: Effect.Effect<void>;
       /** Moves both clocks that a request's time is measured with. */
       readonly pass: (ms: number) => Effect.Effect<void>;
       readonly tabId: PreviewTabId;
@@ -970,15 +978,18 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
       const say = (event: DesktopBrowserEvent) =>
         Queue.offer(events, new TextEncoder().encode(`${JSON.stringify(event)}\n`));
       const told: Array<DesktopBrowserCommand["type"]> = [];
+      const answers = yield* Queue.unbounded<void>();
       let drained = Effect.void;
-      let beforeTelling: (type: "agentStep" | "acted") => Effect.Effect<void> = () => Effect.void;
+      const atOnce = <A>(_type: "agentStep" | "acted", tell: Effect.Effect<A>) => tell;
+      let telling = atOnce;
       const write = (line: string) =>
         Effect.gen(function* () {
           const command = JSON.parse(line) as DesktopBrowserCommand;
           if (command.type === "turn") yield* drained;
           told.push(command.type);
           if (command.type === "awaiting" && command.active) {
-            yield* say({ type: "attached", threadId: command.threadId, tabId: command.tabId });
+            const { threadId, tabId } = command;
+            yield* say({ type: "attached", threadId, tabId, attachment: 1 });
           }
           if (command.type === "acted") {
             const { threadId, tabId, id } = command;
@@ -990,11 +1001,15 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
         const manager = yield* Manager.PreviewManager;
         const channel = yield* DesktopChannel.DesktopBrowserChannel;
         const changes = yield* manager.subscribeEvents;
-        let passed = 0;
-        const now = performance.now.bind(performance);
-        const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + passed);
+        // Stands still in between: a slow machine must not use up a request's time.
+        let now = 1_000_000;
+        const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
         yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
         told.length = 0;
+        yield* Queue.clear(answers);
+        // The hidden window paints nothing. Captures that a late resize asks for would otherwise
+        // follow each other at once and let nothing else run.
+        heldStill = () => new Promise(() => {});
         return yield* test({
           broker,
           tabId,
@@ -1005,14 +1020,17 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
               const waiting = yield* Deferred.make<void>();
               const drains = yield* Deferred.make<void>();
               drained = Deferred.await(drains);
-              beforeTelling = (type) =>
+              telling = (type, tell) =>
                 Effect.gen(function* () {
-                  if (type !== held) return;
-                  beforeTelling = () => Effect.void;
+                  if (type !== held) return yield* tell;
+                  telling = atOnce;
                   yield* channel
                     .turn(scope.thread.threadId, true)
                     .pipe(Effect.forkDetach({ startImmediately: true }));
+                  // Its own wait has begun before the test lets time pass.
+                  const told = yield* tell.pipe(Effect.forkChild({ startImmediately: true }));
                   yield* Deferred.succeed(waiting, undefined);
+                  return yield* Fiber.join(told);
                 });
               return {
                 waiting: Deferred.await(waiting),
@@ -1021,12 +1039,16 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
             }),
           act: (operation, input) =>
             broker.invoke<void>({ scope, tabId, operation, input, timeoutMs: 2_000 }),
-          windowAsked: Effect.gen(function* () {
-            while ((yield* PubSub.take(changes)).tabId !== tabId);
-          }),
+          next: Effect.raceFirst(
+            Effect.gen(function* () {
+              while ((yield* PubSub.take(changes)).tabId !== tabId);
+              return "window asked" as const;
+            }),
+            Effect.as(Queue.take(answers), "answered" as const),
+          ),
           pass: (ms) =>
             Effect.suspend(() => {
-              passed += ms;
+              now += ms;
               return TestClock.adjust(ms);
             }),
         });
@@ -1037,22 +1059,27 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
           DesktopChannel.DesktopBrowserChannel.of({
             ...pipes,
             agentStep: (...step) =>
-              Effect.andThen(
-                Effect.suspend(() => beforeTelling("agentStep")),
-                pipes.agentStep(...step),
-              ),
-            acted: (...act) =>
-              Effect.andThen(
-                Effect.suspend(() => beforeTelling("acted")),
-                pipes.acted(...act),
-              ),
+              Effect.suspend(() => telling("agentStep", pipes.agentStep(...step))),
+            acted: (...act) => Effect.suspend(() => telling("acted", pipes.acted(...act))),
           }),
         ),
       ).pipe(
         Layer.provide(DesktopChannel.layerFromPipes({ events: Stream.fromQueue(events), write })),
       );
+      const broker = Layer.effect(
+        Broker.PreviewAutomationBroker,
+        Effect.map(Broker.PreviewAutomationBroker, (real) =>
+          Broker.PreviewAutomationBroker.of({
+            ...real,
+            respond: (response) =>
+              Effect.andThen(Queue.offer(answers, undefined), real.respond(response)),
+          }),
+        ),
+      ).pipe(Layer.provide(Broker.layer));
       return yield* body.pipe(
-        Effect.provide(ServerBrowser.layer.pipe(Layer.provideMerge(dependenciesWith(channel)))),
+        Effect.provide(
+          ServerBrowser.layer.pipe(Layer.provideMerge(dependenciesWith(channel, broker))),
+        ),
       );
     }).pipe(Effect.scoped);
 
@@ -1063,7 +1090,7 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
     { operation: "setColorScheme", input: { colorScheme: "dark" }, held: "acted" },
     { operation: "open", input: { show: true }, held: "acted" },
   ] as const)("does no $operation whose $held outlasts that caller behind a full pipe", (test) =>
-    withDesktop(({ broker, tabId, told, holdUp, act, windowAsked, pass }) =>
+    withDesktop(({ told, holdUp, act, next, pass }) =>
       Effect.gen(function* () {
         const { waiting, drain } = yield* holdUp(test.held);
         const acting = yield* act(test.operation, test.input).pipe(
@@ -1075,20 +1102,14 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
         expect(Exit.isFailure(yield* Fiber.join(acting))).toBe(true);
 
         yield* drain;
-        // Waits for the page like any step, so the late one is over by then.
-        const next = broker.invoke({ scope, tabId, operation: "status", input: {} });
-        const first = Effect.raceFirst(
-          Effect.as(next, "left alone"),
-          Effect.as(windowAsked, "window asked"),
-        );
-        expect(yield* first).toBe("left alone");
+        expect(yield* next).toBe("answered");
         expect(told).not.toContain("acted");
       }),
     ),
   );
 
   it.effect("still shows the tab when its page took all of that time to load", () =>
-    withDesktop(({ page, told, act, windowAsked, pass }) =>
+    withDesktop(({ page, told, act, next, pass }) =>
       Effect.gen(function* () {
         const loading = Promise.withResolvers<void>();
         const loaded = Promise.withResolvers<void>();
@@ -1104,7 +1125,7 @@ describe("an agent's act on a desktop tab's page whose caller waits two seconds"
         yield* pass(2_000);
         loaded.resolve();
         yield* Fiber.join(opening);
-        yield* windowAsked;
+        expect(yield* next).toBe("window asked");
         expect(told.at(-1)).toBe("acted");
       }),
     ),
@@ -4263,12 +4284,16 @@ describe("a file picker of a desktop tab's page that a viewer answers", () => {
           files: files.map((name) => ({ name, mimeType: "text/csv", buffer: Buffer.from("") })),
         });
     });
-    /** Has the desktop hear who acts only as the test says so, which this gives once it is told. */
+    /** Has the desktop say whether it heard who acts only as the test does, once it is told. */
     const holdDesktop = Effect.gen(function* () {
       const told = yield* Deferred.make<void>();
       const heard = yield* Deferred.make<boolean>();
       onActed = Effect.andThen(Deferred.succeed(told, undefined), Deferred.await(heard));
-      return { told: Deferred.await(told), hear: Deferred.succeed(heard, true) };
+      return {
+        told: Deferred.await(told),
+        hear: Deferred.succeed(heard, true),
+        miss: Deferred.succeed(heard, false),
+      };
     });
     return { browser, tabId, viewer, page, open, holdDesktop };
   });
@@ -4313,6 +4338,43 @@ describe("a file picker of a desktop tab's page that a viewer answers", () => {
         expect(desktopActs).toEqual(["viewer acts", "viewer acts", "files"]);
       }),
     ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each(["another picker opened", "another viewer took the page"] as const)(
+    "is not offered again when the desktop does not hear, but %s meanwhile",
+    (meanwhile) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { browser, tabId, viewer, open, holdDesktop } = yield* picker;
+          const next = yield* browser.attachViewer(viewerInput(tabId, true));
+          const answer = yield* open;
+          const { told, miss } = yield* holdDesktop;
+          const answering = yield* answer().pipe(Effect.exit, Effect.forkScoped);
+          yield* told;
+          const replaced = meanwhile === "another picker opened";
+          const answerNext = replaced ? yield* open : null;
+          const handingOver = [
+            viewer.input({ type: "releaseControl" }),
+            next.input({ type: "takeControl" }),
+          ];
+          const meantime = yield* Effect.all(replaced ? [] : handingOver, {
+            concurrency: "unbounded",
+          }).pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* miss;
+          expect(Exit.isFailure(yield* Fiber.join(answering))).toBe(true);
+          yield* Fiber.join(meantime);
+
+          const offers = (viewers: ReadonlyArray<ServerBrowser.ServerBrowserViewer>) =>
+            Effect.map(
+              Effect.forEach(viewers, ({ output }) => Queue.clear(output)),
+              (outputs) => outputs.flat().filter((item) => item._tag === "fileChooser").length,
+            );
+          // Whoever takes the page is offered its open picker for that, and only for that.
+          expect(yield* offers([viewer, next])).toBe(replaced ? 0 : 1);
+          onActed = Effect.succeed(true);
+          if (answerNext) expect(yield* answerNext()).toBe(true);
+        }),
+      ).pipe(Effect.provide(layer)),
   );
 
   it.effect(
