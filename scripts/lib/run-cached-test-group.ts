@@ -14,7 +14,12 @@ import {
   type TestRunEndReason,
   type TestSpecification,
 } from "vite-plus/test/node";
-import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
+import {
+  CHECKOUT_HEAD_ENV,
+  relativeTestPath,
+  TEST_FILES_MARKER,
+  type TestFileResult,
+} from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
 import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
@@ -66,6 +71,20 @@ export function classifySlowPassingTest(input: {
 
 export function formatSlowTestMarker(test: SlowPassingTest): string {
   return `${SLOW_TEST_MARKER}${JSON.stringify(test)}`;
+}
+
+/** The marker line for a group's files, of which `modules` ran, once per Vitest project that includes them. */
+export function formatTestFilesMarker(
+  requested: Iterable<string>,
+  modules: Iterable<{ readonly file: string; readonly passed: boolean }>,
+): string {
+  const results = new Map<string, TestFileResult>();
+  for (const file of requested) results.set(file, "excluded");
+  for (const { file, passed } of modules) {
+    if (passed) results.set(file, "passed");
+    else if (results.get(file) !== "passed") results.set(file, "skipped");
+  }
+  return `${TEST_FILES_MARKER}${JSON.stringify(Object.fromEntries(results))}`;
 }
 
 const checkout = NodePath.resolve(import.meta.dirname, "../..");
@@ -687,6 +706,17 @@ async function runCachedTestGroup(args: string[]) {
         for (const slow of slowTests.values()) {
           process.stdout.write(`${formatSlowTestMarker(slow)}\n`);
         }
+      }
+      if (checkChanged && completed) {
+        const checkoutPath = (file: string) => relativeTestPath(checkout, NodePath.resolve(file));
+        const marker = formatTestFilesMarker(
+          [...requested].map(checkoutPath),
+          _modules.map((module) => ({
+            file: checkoutPath(module.moduleId),
+            passed: !module.children.allTests("passed").next().done,
+          })),
+        );
+        process.stdout.write(`\n${marker}\n`);
       }
       if (checkChanged && reason === "failed") {
         for (const module of _modules) {

@@ -1,6 +1,12 @@
 export function alternateObjectDirectory(directory: string): string;
 export function workingTree(cwd: string, objects: string): string;
-export function recordPass(cwd: string, tree: string, base: string): void;
+/** Repo-relative POSIX paths of the test files a pass ran: `skipped` ones had no passing test on this host. */
+export interface CheckedTests {
+  readonly passed: ReadonlyArray<string>;
+  readonly skipped: ReadonlyArray<string>;
+}
+export function recordPass(cwd: string, tree: string, base: string, tests?: CheckedTests): void;
+export function checkedTests(cwd: string, commit: string, base: string): CheckedTests | undefined;
 export function requirePass(cwd: string, localSha: string, remoteSha: string): void;
 export function sweepStaleTempDirs(options?: {
   readonly dir?: string;

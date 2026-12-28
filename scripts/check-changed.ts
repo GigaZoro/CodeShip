@@ -68,6 +68,7 @@ import {
   alternateObjectDirectory,
   recordPass,
   sweepStaleTempDirs,
+  type CheckedTests,
   workingTree,
 } from "../.github/scripts/check-changed-receipt.cjs";
 import { GIT_CALL_TIMEOUT_MS, REAL_HISTORY_ENV } from "../.github/scripts/git-history.cjs";
@@ -103,6 +104,8 @@ import {
   nameKey,
   serverTestChainCount,
   TEST_FILE,
+  TEST_FILES_MARKER,
+  type TestFileResult,
   unlessAbsent,
 } from "./lib/cached-tests.ts";
 import {
@@ -693,6 +696,43 @@ export const extractSlowPassingTests = (
   return { tests, cleanedOutput };
 };
 
+const decodeTestFileResults = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Record(Schema.String, Schema.Literals(["passed", "skipped", "excluded"])),
+  ),
+);
+const LEAST_COVERED_FIRST: ReadonlyArray<TestFileResult> = ["excluded", "skipped", "passed"];
+
+/**
+ * What the test step's groups report of the `selected` files. A test can print a marker too, so of several
+ * results for a file the least covered one counts, and a file no group reports is in neither list.
+ */
+export const extractCheckedTests = (
+  output: string,
+  selected: ReadonlyArray<string>,
+): { readonly checkedTests: CheckedTests; readonly cleanedOutput: string } => {
+  const { entries, cleanedOutput } = extractOutputMarkers(
+    output,
+    TEST_FILES_MARKER,
+    decodeTestFileResults,
+  );
+  const reported = new Map<string, Set<TestFileResult>>();
+  for (const [file, result] of entries.flatMap((entry) => Object.entries(entry))) {
+    reported.set(file, (reported.get(file) ?? new Set()).add(result));
+  }
+  const ended = (result: TestFileResult) =>
+    selected
+      .filter((file) => {
+        const results = reported.get(file);
+        return LEAST_COVERED_FIRST.find((candidate) => results?.has(candidate)) === result;
+      })
+      .toSorted();
+  return {
+    checkedTests: { passed: ended("passed"), skipped: ended("skipped") },
+    cleanedOutput,
+  };
+};
+
 const formatSlowTestDuration = (ms: number) =>
   ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
 
@@ -722,6 +762,7 @@ export interface Step<R> {
       readonly output: string;
       readonly note?: ReadonlyArray<string>;
       readonly slowTests?: ReadonlyArray<SlowPassingTest>;
+      readonly checkedTests?: CheckedTests;
     },
     never,
     R
@@ -840,6 +881,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             ? [`stopped after ${slowStopCause.name} ended ${slowStopCause.outcome}`]
             : [],
         slowTests: [] as ReadonlyArray<SlowPassingTest>,
+        checkedTests: undefined,
       });
       const timed = Effect.fnUntraced(function* (slots: number) {
         const timeoutSeconds = step.timeoutSeconds ?? options.timeoutSeconds;
@@ -863,18 +905,20 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         const time =
           outcome === "TIMEOUT" ? `killed after ${timeoutSeconds}s` : `${seconds.toFixed(1)}s`;
         yield* Console.log(`\n> vp ${step.name}  ${outcome}  ${time}`);
-        const { output, note, slowTests } = Option.match(result, {
+        const { output, note, slowTests, checkedTests } = Option.match(result, {
           onSome: (stepResult) => ({
             output: stepResult.output.trimEnd(),
             note: stepResult.note ?? [],
             slowTests: stepResult.slowTests ?? [],
+            checkedTests: stepResult.checkedTests,
           }),
           onNone: () => {
             const extracted = extractSlowPassingTests(collected);
             return {
-              output: extracted.cleanedOutput.trimEnd(),
+              output: extractCheckedTests(extracted.cleanedOutput, []).cleanedOutput.trimEnd(),
               note: [],
               slowTests: extracted.tests,
+              checkedTests: undefined,
             };
           },
         });
@@ -885,7 +929,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         );
         if (cleanedOutput.trimEnd()) yield* Console.log(cleanedOutput.trimEnd());
         const failedTests = outcome === "pass" ? [] : parseTestFailures(entries);
-        return { name: step.name, outcome, time, note, slowTests, failedTests };
+        return { name: step.name, outcome, time, note, slowTests, checkedTests, failedTests };
       });
       const limited = Effect.scoped(
         Effect.gen(function* () {
@@ -2732,9 +2776,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     yield* Console.log(changedWhileCheckingMessage(changedPaths(changes, new Map(), new Map())));
     return false;
   });
-  const recordCheckedPass = Effect.gen(function* () {
+  const recordCheckedPass = Effect.fnUntraced(function* (tests: CheckedTests) {
     yield* Effect.try({
-      try: () => recordPass(root, tree, base),
+      try: () => recordPass(root, tree, base, tests),
       catch: (cause) =>
         `check:changed passed but cannot record it for the push gate: ${String(cause)}`,
     });
@@ -2746,9 +2790,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
     return true;
   });
-  const recordPassForPush = Effect.gen(function* () {
+  const recordPassWithoutTests = Effect.gen(function* () {
     if (!(yield* treeUnchanged)) return false;
-    return yield* recordCheckedPass;
+    return yield* recordCheckedPass({ passed: [], skipped: [] });
   });
 
   // The files the checked tree changes, as a commit of the checkout under Git's own settings would
@@ -2759,7 +2803,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   if (files.length === 0 && namedTests === undefined) {
     yield* Console.log(`check:changed: no changes since ${base.slice(0, 12)} (${ref}).`);
-    return shard === undefined ? yield* recordPassForPush : true;
+    return shard === undefined ? yield* recordPassWithoutTests : true;
   }
   yield* Console.log(`check:changed: ${files.length} files since ${base.slice(0, 12)} (${ref})`);
   const { files: workspaceFiles, regularFiles: regularWorkspaceFiles } = parseTreeEntries(
@@ -3370,10 +3414,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           );
           const { changed, publishFailures, publishMillis } = yield* finish;
           metrics.onTestCache({ ...result.cache, publishMs: Math.round(publishMillis) });
-          const { tests: slowTests, cleanedOutput } = extractSlowPassingTests(result.output);
+          const { tests: slowTests, cleanedOutput: withoutSlow } = extractSlowPassingTests(
+            result.output,
+          );
+          const { checkedTests, cleanedOutput } = extractCheckedTests(withoutSlow, vitestTests);
           const unpublished = unpublishedTestsNote(publishFailures);
           return changed.length === 0
-            ? { ...result, output: cleanedOutput, slowTests, note: unpublished }
+            ? { ...result, output: cleanedOutput, slowTests, checkedTests, note: unpublished }
             : {
                 ...result,
                 output: cleanedOutput,
@@ -3505,6 +3552,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     onSlotWaitMs: metrics.onSlotWaitMs,
   });
   metrics.onFailedSteps(failedStepsOf(results));
+  const checkedTests = results.find((result) => result.checkedTests)?.checkedTests ?? {
+    passed: [],
+    skipped: [],
+  };
 
   const summary = ["check:changed summary"];
   for (const result of results) {
@@ -3566,7 +3617,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     yield* Console.log("Checks passed with the previous run's summary.\n");
     for (const line of previousPass.value.summary) yield* Console.log(line);
     if (slotWaitLine !== undefined) yield* Console.log(slotWaitLine);
-    return yield* recordCheckedPass;
+    return yield* recordCheckedPass(checkedTests);
   }
   yield* Console.log(`\n${[...summary, ...(slotWaitLine ? [slotWaitLine] : [])].join("\n")}`);
   if (after.source !== before.source) {
@@ -3597,7 +3648,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         ? ` (${changedIgnored.slice(0, CHANGED_PATHS_SHOWN).join(", ")}${changedIgnored.length > CHANGED_PATHS_SHOWN ? `, and ${changedIgnored.length - CHANGED_PATHS_SHOWN} more` : ""})`
         : "";
     yield* Console.log(`  pass not cached: generated files changed during the run${detail}`);
-    return yield* recordCheckedPass;
+    return yield* recordCheckedPass(checkedTests);
   }
   // Write then rename, so a concurrent run never reads half a file.
   const temp = `${cachePath}.${process.pid}`;
@@ -3606,7 +3657,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     yield* fs.writeFileString(temp, yield* encodeCacheEntry({ key, summary }));
     yield* fs.rename(temp, cachePath);
   }).pipe(Effect.catch((error) => Console.warn(`  pass not cached: ${error.message}`)));
-  return yield* recordCheckedPass;
+  return yield* recordCheckedPass(checkedTests);
 }, Effect.scoped);
 
 const checkChanged = Effect.fn("checkChanged")(function* (input: {

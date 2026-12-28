@@ -46,6 +46,7 @@ import {
   dependencyChangeFiles,
   directTests,
   docReaderTests,
+  extractCheckedTests,
   extractSlowPassingTests,
   formatErasedTypeOnlyMessage,
   formatSlowPassingTestsSummary,
@@ -88,6 +89,7 @@ import {
   changedTestRequestEnv,
   hostUncachedTests,
   machineBashTests,
+  TEST_FILES_MARKER,
 } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
@@ -2453,6 +2455,38 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       "    apps/server/src/slow.test.ts :: handles heavy integration (7.50s / 10.00s, 75%)",
       "    apps/web/src/medium.test.ts :: renders table (450ms / 1.00s, 45%)",
     ]);
+  });
+
+  it("counts a selected file only by its least covered result, so printed text never adds coverage", () => {
+    const marker = (results: Record<string, string>) =>
+      `${TEST_FILES_MARKER}${JSON.stringify(results)}`;
+    const output = [
+      "group one",
+      marker({ "a.test.ts": "passed", "host.test.ts": "skipped", "excluded.test.ts": "excluded" }),
+      // What a test could print: results its own group contradicts, and a file outside the run.
+      marker({ "excluded.test.ts": "passed", "host.test.ts": "passed", "other.test.ts": "passed" }),
+      marker({ "a.test.ts": "unknown" }),
+      " ✓ unreported.test.ts (1 test) 1ms",
+      "end",
+    ].join("\n");
+
+    assert.deepStrictEqual(
+      extractCheckedTests(output, [
+        "unreported.test.ts",
+        "host.test.ts",
+        "excluded.test.ts",
+        "a.test.ts",
+      ]),
+      {
+        checkedTests: { passed: ["a.test.ts"], skipped: ["host.test.ts"] },
+        cleanedOutput: [
+          "group one",
+          marker({ "a.test.ts": "unknown" }),
+          " ✓ unreported.test.ts (1 test) 1ms",
+          "end",
+        ].join("\n"),
+      },
+    );
   });
 
   it.effect("does not count a Mac's sleep against a step's timeout", () =>
@@ -7763,6 +7797,65 @@ it("surfaces slow passing tests in check:changed summary across cached runs and 
     "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
   );
   expect(testCacheReplay.stdout).not.toContain(SLOW_TEST_MARKER);
+});
+
+it("keeps in the pass receipt what became of each test file, whatever a test prints, when the run or its groups are replayed", () => {
+  using project = launcherFixture();
+  const config = "vite.config.mjs";
+  project.write(
+    config,
+    NodeFS.readFileSync(NodePath.join(project.root, config), "utf8").replace(
+      'include: ["**/*.test.ts"],',
+      'include: ["**/*.test.ts"], exclude: ["**/node_modules/**", "**/excluded.test.ts"],',
+    ),
+  );
+  project.commit("exclude a test file");
+  // A nested run that ends the enclosing one's report, then launches and passes a file that never ran.
+  const nested = [
+    " Test Files  1 passed (1)",
+    "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './excluded.test.ts' -- ◉ cache hit, replaying",
+    " RUN  v5.1.1 /elsewhere",
+    " ✓ excluded.test.ts (1 test) 1ms",
+    `${TEST_FILES_MARKER}${JSON.stringify({ "excluded.test.ts": "passed", "unselected.test.ts": "passed" })}`,
+    " Test Files  1 passed (1)",
+  ].join("\n");
+  project.write(
+    "fixture.test.ts",
+    `import { it } from "vite-plus/test";
+    it("prints a nested run", () => { console.log(${JSON.stringify(nested)}); });`,
+  );
+  project.write(
+    "host.test.ts",
+    'import { it } from "vite-plus/test"; it.skip("runs on another host", () => {});',
+  );
+  project.write("excluded.test.ts", 'throw new Error("the config leaves this file out");');
+
+  const receipts = NodePath.join(project.root, ".git/t3-check-changed/passed");
+  const takeReceipts = () =>
+    NodeFS.readdirSync(receipts).map((name) => {
+      const file = NodePath.join(receipts, name);
+      const text = NodeFS.readFileSync(file, "utf8");
+      NodeFS.rmSync(file);
+      return JSON.parse(text);
+    });
+  const expected = [{ passed: ["fixture.test.ts"], skipped: ["host.test.ts"] }];
+
+  const first = project.run();
+  expect(first.status, first.stdout + first.stderr).toBe(0);
+  expect(first.stdout).toContain("pass  test (3 files)");
+  expect(first.stdout).not.toContain(TEST_FILES_MARKER);
+  expect(takeReceipts()).toEqual(expected);
+
+  const reusedPass = project.run();
+  expect(reusedPass.stdout).toContain("Checks passed with the previous run's summary.");
+  expect(takeReceipts()).toEqual(expected);
+
+  NodeFS.rmSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json"));
+  const replayedGroups = project.run();
+  const cacheHits = ({ stdout }: { stdout: string }) => stdout.split("cache hit, replaying").length;
+  expect(cacheHits(replayedGroups)).toBeGreaterThan(cacheHits(first));
+  expect(replayedGroups.stdout).not.toContain("Checks passed with the previous run's summary.");
+  expect(takeReceipts()).toEqual(expected);
 });
 
 it("narrows runtime importer fan-out for provably erased type-only edits while retaining typecheck, colocated/source-reading tests, push gate receipt, and fail-open behavior", () => {

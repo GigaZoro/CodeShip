@@ -110,6 +110,15 @@ export function relativeTestPath(base: string, target: string): string {
   return NodePath.relative(base, target).split(NodePath.sep).join("/");
 }
 
+/**
+ * A cached test group ends its output with this marker and what became of each file it was given, so a
+ * replayed group reports it too. check:changed reads it, and no other text a test prints, as coverage.
+ */
+export const TEST_FILES_MARKER = "__T3_TEST_FILES__=";
+
+/** `skipped`: ran with no passing test. `excluded`: the package's test config leaves the file out. */
+export type TestFileResult = "passed" | "skipped" | "excluded";
+
 /** Resolve Git and caller spellings to the same entry without merging distinct links. */
 export function testPathResolver(root: string) {
   const resolved = new Map<string, string | undefined>([["", ""]]);

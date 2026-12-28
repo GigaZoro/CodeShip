@@ -9,7 +9,7 @@ import { list as listScenarios } from "e2e/runner";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 import machineConfig from "../../machine-config.json" with { type: "json" };
 
-import { recordPass } from "../../.github/scripts/check-changed-receipt.cjs";
+import { recordPass, type CheckedTests } from "../../.github/scripts/check-changed-receipt.cjs";
 import {
   claimSyncLease,
   SYNC_LEASE_REF,
@@ -19,11 +19,9 @@ import {
   begin,
   changedScenarioFiles,
   checkCommand,
-  discoverPackageConfiguredTests,
   keepingLease,
   land,
   lockfileCheck,
-  parseCheckTestCoverage,
   planSuites,
   recordCheck,
   release,
@@ -32,8 +30,8 @@ import {
   status,
   toScenarioRunnerPath,
   writeReleaseNote,
-  type CheckedTestCoverage,
 } from "./upstream-sync.ts";
+import { discoverPackageConfiguredTests } from "./upstream-sync-suites.ts";
 
 const START = new Date("2026-11-16T07:00:00Z");
 /** Release notes with one bullet per `YYYY-MM-DD — Title` entry. */
@@ -183,15 +181,19 @@ function fixture(
 }
 
 /** The receipt check:changed records when it passes for `covers`. */
-function recordReceipt(worktree: string, covers: ReturnType<typeof checkCommand>["covers"]) {
-  recordPass(worktree, git(worktree, "rev-parse", `${covers.commit}^{tree}`), covers.base);
+function recordReceipt(
+  worktree: string,
+  covers: ReturnType<typeof checkCommand>["covers"],
+  tests?: CheckedTests,
+) {
+  recordPass(worktree, git(worktree, "rev-parse", `${covers.commit}^{tree}`), covers.base, tests);
 }
 
 /** Step 7a passes for the checkout as it is. */
-function passCheck(worktree: string, coverage?: CheckedTestCoverage) {
+function passCheck(worktree: string, tests?: CheckedTests) {
   const { covers } = checkCommand(worktree, {});
-  recordReceipt(worktree, covers);
-  recordCheck(worktree, coverage === undefined ? covers : { ...covers, coverage });
+  recordReceipt(worktree, covers, tests);
+  recordCheck(worktree, covers);
 }
 
 /** Step 8's answer to `verify`: the sync branch fast-forwards to the merge `land` made. */
@@ -1292,196 +1294,15 @@ it("runs the scenarios the upstream merge added or changed before it lands", () 
 });
 
 describe("upstream sync suites (AB#18874)", () => {
-  it("parses passed and host-skipped tests across fresh, cached, cross-worktree replay, multi-project, and root-delegated output while rejecting spoofed fixture lines", () => {
-    const worktree = "/work/CodeShip-sync-current";
-    const otherWorktree = "/work/CodeShip-sync-previous";
-    const output = [
-      "> vp lint  pass  1.2s",
-      // Unrelated step output before `> vp test` must be ignored.
-      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/spoofed-in-lint.test.ts' -- --passWithNoTests",
-      ` RUN  v5.1.1 ${worktree}/apps/server`,
-      " ✓ src/spoofed-in-lint.test.ts (1 test) 2ms",
-      "",
-      "> vp test (8 files)  pass  42.0s",
-      // Cross-worktree cache replay with inline `◉ cache hit, replaying` on the launch line.
-      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/a.test.ts' './src/host-only.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
-      ` RUN  v5.1.1 ${otherWorktree}/apps/server`,
-      " \u001b[32m✓\u001b[39m src/a.test.ts (4 tests) 18ms",
-      // All-skipped file (symbol ↓ or all tests skipped).
-      " ↓ src/host-only.test.ts (2 tests | 2 skipped)",
-      // Indented test case line must not be parsed as a file.
-      "   ✓ src/unrequested.test.ts (1 test) 1ms",
-      // Failed count must never count as passed.
-      " ✓ src/broken.test.ts (2 tests | 1 failed) 1ms",
-      " Test Files  1 passed | 1 skipped (2)",
-      "",
-      // Cross-worktree cache replay with standalone `◉ cache hit, replaying` line and Windows path.
-      "~\\apps\\web$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/unit.test.tsx' './src/modal.browser.test.tsx' -- --passWithNoTests --project unit --project browser",
-      "◉ cache hit, replaying",
-      ` RUN  v5.1.1 ${otherWorktree}/apps/web`,
-      " ✓ |unit| src/unit.test.tsx (3 tests) 11ms",
-      " \u001b[32m✓\u001b[39m  \u001b[46m browser (chromium) \u001b[49m  src/modal.browser.test.tsx (2 tests) 412ms",
-      " Test Files  2 passed (2)",
-      "",
-      // Cross-worktree cache replay for a root-delegated nested project test.
-      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
-      ` RUN  v5.1.1 ${otherWorktree}`,
-      " ✓ |@t3tools/desktop (unit)| ../../native/kde-snap-shot/src/activate.test.ts (2 tests) 5ms",
-      " Test Files  1 passed (1)",
-      "",
-      // Fresh scripts task whose nested fixture emits a foreign RUN block mid-run: the fixture must
-      // be ignored while the outer scripts test still counts.
-      "~/scripts$ VITE_CACHE_PATH= node '../scripts/lib/run-cached-test-group.ts' --allow-excluded './lib/demo.test.ts' -- --passWithNoTests",
-      ` RUN  v5.1.1 ${worktree}/scripts`,
-      ` RUN  v5.1.1 /tmp/nested-fixture/apps/server`,
-      " ✓ src/unrun.test.ts (1 test) 1ms",
-      " Test Files  1 passed (1)",
-      " ✓ lib/demo.test.ts (1 test) 4ms",
-      " ✓ ../apps/server/src/unrun.test.ts (1 test) 1ms",
-      " Test Files  1 passed (1)",
-      "",
-      "Checks passed with the previous run's summary.",
-      ` RUN  v5.1.1 ${worktree}/apps/server`,
-      " ✓ src/after-summary.test.ts (1 test) 1ms",
-    ].join("\n");
-
-    expect(parseCheckTestCoverage(worktree, output)).toEqual({
-      passed: [
-        "apps/server/src/a.test.ts",
-        "apps/web/src/modal.browser.test.tsx",
-        "apps/web/src/unit.test.tsx",
-        "native/kde-snap-shot/src/activate.test.ts",
-        "scripts/lib/demo.test.ts",
-      ],
-      skipped: ["apps/server/src/host-only.test.ts"],
-    });
-  });
-
-  it("preserves cross-worktree coverage when package and root launches are batched before their RUN blocks", () => {
-    const worktree = "/work/CodeShip-sync-current";
-    const otherWorktree = "/work/CodeShip-sync-previous";
-    // Root is launched last while server RUN arrives first: specific package dirs must match
-    // before the root fallback so root never consumes a package's replayed RUN block.
-    const batchedOutput = [
-      "> vp test (3 files)  pass  4.0s",
-      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/a.test.ts' './src/host-only.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
-      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
-      "",
-      ` RUN  v5.1.1 ${otherWorktree}/apps/server`,
-      " ✓ src/a.test.ts (2 tests) 8ms",
-      " ↓ src/host-only.test.ts (1 test | 1 skipped)",
-      " Test Files  1 passed | 1 skipped (2)",
-      "",
-      ` RUN  v5.1.1 ${otherWorktree}`,
-      " ✓ |@t3tools/desktop (unit)| ../../native/kde-snap-shot/src/activate.test.ts (2 tests) 5ms",
-      " Test Files  1 passed (1)",
-    ].join("\n");
-
-    expect(parseCheckTestCoverage(worktree, batchedOutput)).toEqual({
-      passed: ["apps/server/src/a.test.ts", "native/kde-snap-shot/src/activate.test.ts"],
-      skipped: ["apps/server/src/host-only.test.ts"],
-    });
-  });
-
-  it("preserves coverage across mixed fresh and cached groups in the same directory in both RUN orders, including a pending root replay", () => {
-    const worktree = "/work/CodeShip-sync-current";
-    const otherWorktree = "/work/CodeShip-sync-previous";
-    const launches = [
-      "> vp test (4 files)  pass  8.0s",
-      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/cached.test.ts' './src/cached-skip.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
-      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/fresh.test.ts' -- --passWithNoTests",
-      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
-      "",
-    ];
-    const freshServerBlock = [
-      ` RUN  v5.1.1 ${worktree}/apps/server`,
-      " ✓ src/fresh.test.ts (3 tests) 10ms",
-      " Test Files  1 passed (1)",
-      "",
-    ];
-    const cachedServerBlock = [
-      ` RUN  v5.1.1 ${otherWorktree}/apps/server`,
-      " ✓ src/cached.test.ts (2 tests) 5ms",
-      " ↓ src/cached-skip.test.ts (1 test | 1 skipped)",
-      " Test Files  1 passed | 1 skipped (2)",
-      "",
-    ];
-    const cachedRootBlock = [
-      ` RUN  v5.1.1 ${otherWorktree}`,
-      " ✓ |@t3tools/desktop (unit)| ../../native/kde-snap-shot/src/activate.test.ts (2 tests) 5ms",
-      " Test Files  1 passed (1)",
-      "",
-    ];
-    const expected = {
-      passed: [
-        "apps/server/src/cached.test.ts",
-        "apps/server/src/fresh.test.ts",
-        "native/kde-snap-shot/src/activate.test.ts",
-      ],
-      skipped: ["apps/server/src/cached-skip.test.ts"],
-    };
-
-    // Fresh server RUN arrives before cached server RUN, with a pending root replay.
-    expect(
-      parseCheckTestCoverage(
-        worktree,
-        [...launches, ...freshServerBlock, ...cachedServerBlock, ...cachedRootBlock].join("\n"),
-      ),
-    ).toEqual(expected);
-
-    // Cached server RUN arrives before fresh server RUN.
-    expect(
-      parseCheckTestCoverage(
-        worktree,
-        [...launches, ...cachedServerBlock, ...freshServerBlock, ...cachedRootBlock].join("\n"),
-      ),
-    ).toEqual(expected);
-
-    // Pending root replay arrives between fresh server RUN and cached server RUN.
-    expect(
-      parseCheckTestCoverage(
-        worktree,
-        [...launches, ...freshServerBlock, ...cachedRootBlock, ...cachedServerBlock].join("\n"),
-      ),
-    ).toEqual(expected);
-
-    // Nested fixture inside an open scripts block emitting step headers, a cached server
-    // GROUP_LAUNCH, a fixture RUN, passing output, and a summary must neither grant coverage
-    // to the nested launch nor break coverage for the enclosing scripts test.
-    const nestedInterference = [
-      ...launches,
-      "~/scripts$ VITE_CACHE_PATH= node '../scripts/lib/run-cached-test-group.ts' --allow-excluded './lib/demo.test.ts' -- --passWithNoTests",
-      ` RUN  v5.1.1 ${worktree}/scripts`,
-      "> vp lint  pass  0.2s",
-      "> vp test (1 files)  pass  1.0s",
-      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/cached.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
-      ` RUN  v5.1.1 /tmp/fixture/apps/server`,
-      " ✓ src/cached.test.ts (1 test) 1ms",
-      " Test Files  1 passed (1)",
-      "check:changed summary",
-      " ✓ lib/demo.test.ts (1 test) 2ms",
-      " Test Files  1 passed (1)",
-      "",
-      ...freshServerBlock,
-      ...cachedRootBlock,
-    ].join("\n");
-    expect(parseCheckTestCoverage(worktree, nestedInterference)).toEqual({
-      passed: [
-        "apps/server/src/fresh.test.ts",
-        "native/kde-snap-shot/src/activate.test.ts",
-        "scripts/lib/demo.test.ts",
-      ],
-      skipped: [],
-    });
-  });
-
-  it("propagates unexpected filesystem errors during worktree canonicalization", () => {
+  it("propagates unexpected filesystem errors during worktree canonicalization", async () => {
     const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
     const spy = vi.spyOn(NodeFS.realpathSync, "native").mockImplementation(() => {
       throw eacces;
     });
     try {
-      expect(() => parseCheckTestCoverage("/restricted/worktree", "")).toThrow("permission denied");
+      await expect(
+        discoverPackageConfiguredTests("/restricted/worktree", "apps/pkg", "vp test run"),
+      ).rejects.toThrow("permission denied");
     } finally {
       spy.mockRestore();
     }
@@ -1698,7 +1519,19 @@ describe("upstream sync suites (AB#18874)", () => {
     expect(movedBase.invalidReason).toMatch(/not current base/);
     expect(movedBase.toRun).toEqual(["apps/server"]);
 
-    // 3. Replacing recorded step 7a coverage during discovery at the same commit and base must
+    // 3. A pass whose receipt lists no test files, as an older check:changed leaves it, covers no package.
+    passCheck(repo.sync);
+    const withoutTests = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      { discoverConfiguredTests: discover },
+    );
+    expect(withoutTests.recordValid).toBe(false);
+    expect(withoutTests.invalidReason).toMatch(/lists no test files/);
+    expect(withoutTests.toRun).toEqual(["apps/server"]);
+
+    // 4. Replacing recorded step 7a coverage during discovery at the same commit and base must
     // classify against the final snapshot rather than reusing pre-discovery coverage.
     passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
     const replacedDuringDiscovery = await planSuites(
@@ -1725,7 +1558,7 @@ describe("upstream sync suites (AB#18874)", () => {
       },
     ]);
 
-    // 4. Advancing HEAD during asynchronous package discovery invalidates the 7a pass and discards
+    // 5. Advancing HEAD during asynchronous package discovery invalidates the 7a pass and discards
     // all stale coverage-derived fields.
     passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
     const movedDuringDiscovery = await planSuites(

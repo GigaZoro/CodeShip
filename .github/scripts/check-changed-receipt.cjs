@@ -136,7 +136,9 @@ function readWorkingTree(cwd, objects) {
   }
 }
 
-function recordPass(cwd, tree, base) {
+// The push gate reads only the receipt's name; `tests`, the files the pass ran, is what an upstream sync's
+// `suites` need not run again.
+function recordPass(cwd, tree, base, tests) {
   if (!OBJECT_ID.test(tree) || !OBJECT_ID.test(base)) {
     throw new Error(`check-changed-receipt: not object ids: ${tree} ${base}`);
   }
@@ -148,7 +150,21 @@ function recordPass(cwd, tree, base) {
     const stat = fs.statSync(file, { throwIfNoEntry: false });
     if (stat && now - stat.mtimeMs > RECEIPT_DAYS * DAY_MS) fs.rmSync(file, { force: true });
   }
-  fs.writeFileSync(path.join(directory, `${tree}.${base}`), "");
+  // Written then renamed, so a reader never finds half of it. The temporary name names no tree.
+  const temp = path.join(directory, `writing-${process.pid}-${tree}.${base}`);
+  fs.writeFileSync(temp, tests === undefined ? "" : JSON.stringify(tests));
+  fs.renameSync(temp, path.join(directory, `${tree}.${base}`));
+}
+
+// The test files the recorded pass of `commit`'s tree against `base` ran, or undefined without a pass that
+// recorded them, as one by an older check:changed did not.
+function checkedTests(cwd, commit, base) {
+  const tree = rerunAfterTimeout(() =>
+    git(cwd, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`]),
+  );
+  const receipt = path.join(receiptDirectory(cwd), `${tree}.${base}`);
+  const text = fs.existsSync(receipt) ? fs.readFileSync(receipt, "utf8") : "";
+  return text === "" ? undefined : JSON.parse(text);
 }
 
 // The commits each recorded pass of `tree` was compared against.
@@ -248,6 +264,7 @@ function reviewCoverage(cwd, sha) {
 
 module.exports = {
   alternateObjectDirectory,
+  checkedTests,
   recordPass,
   requirePass,
   reviewCoverage,

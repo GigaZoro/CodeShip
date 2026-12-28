@@ -2,7 +2,11 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { requirePass } from "../../.github/scripts/check-changed-receipt.cjs";
+import {
+  checkedTests,
+  requirePass,
+  type CheckedTests,
+} from "../../.github/scripts/check-changed-receipt.cjs";
 import { markedFiles } from "../../.github/scripts/git-history.cjs";
 import { FRAGMENTS_DIR, foldReleaseNotes } from "../../.github/scripts/release-notes.cjs";
 // Loaded with this script, so a checkout that moves while `land` runs cannot swap the push it runs.
@@ -24,22 +28,10 @@ import {
   DEFAULT_SUITE_TIMEOUT_SECONDS,
   SERVER_SUITE_TIMEOUT_SECONDS,
   classifyPackageSuiteCoverage,
-  createCheckCoverageCollector,
-  discoverPackageConfiguredTests,
   discoverPackageSuites,
   normalizePackageDirectory,
-  parseCheckTestCoverage,
-  type CheckedTestCoverage,
   type PackageSuiteCoverage,
 } from "./upstream-sync-suites.ts";
-
-export {
-  createCheckCoverageCollector,
-  discoverPackageConfiguredTests,
-  parseCheckTestCoverage,
-  type CheckedTestCoverage,
-  type PackageSuiteCoverage,
-};
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -65,11 +57,10 @@ interface MergeAttempt {
   readonly merge?: string;
 }
 
-/** What a pass of step 7a covered: the commit, its base, and the test files it ran. */
+/** What a pass of step 7a covered. The pass's own receipt holds the test files it ran. */
 interface CheckedCommit {
   readonly commit: string;
   readonly base: string;
-  readonly coverage?: CheckedTestCoverage;
 }
 
 export interface SuitePlan {
@@ -712,7 +703,11 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
   writeState(worktree, { ...readState(worktree), checked: covers });
 }
 
-function checkedCoverageInvalidReason(state: SyncState, commit: string): string | undefined {
+function checkedCoverageInvalidReason(
+  state: SyncState,
+  commit: string,
+  tests: CheckedTests | undefined,
+): string | undefined {
   if (state.checked === undefined) {
     return "No recorded step 7a check pass.";
   }
@@ -722,14 +717,14 @@ function checkedCoverageInvalidReason(state: SyncState, commit: string): string 
   if (state.checked.commit !== commit) {
     return `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
   }
-  if (state.checked.coverage === undefined) {
-    return "Recorded step 7a pass has no per-file test coverage.";
+  if (tests === undefined) {
+    return "The receipt of the recorded step 7a pass lists no test files.";
   }
   return undefined;
 }
 
 /**
- * Compares the test files recorded by step 7a (`check`) against each requested package's tracked
+ * Compares the test files in the receipt of step 7a's pass against each requested package's tracked
  * and configured test files. Skips packages covered in full at the same commit and base, separates
  * host-skipped and config-excluded files, and builds the `check:changed --suites` invocation for
  * any package with uncovered tests (or when the 7a record is missing or stale).
@@ -766,7 +761,10 @@ export async function planSuites(
   // and classify all coverage fields against this single final validated snapshot.
   const stateAfter = readState(worktree);
   const commitAfter = cleanHead(worktree);
-  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter);
+  const tests =
+    stateAfter.checked &&
+    checkedTests(worktree, stateAfter.checked.commit, stateAfter.checked.base);
+  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter, tests);
   if (
     invalidReason === undefined &&
     (commitAfter !== commitBefore || stateAfter.base !== stateBefore.base)
@@ -775,7 +773,7 @@ export async function planSuites(
   }
   const recordValid = invalidReason === undefined;
   const packages = classifyPackageSuiteCoverage(discovered, {
-    coverage: stateAfter.checked?.coverage,
+    checkedTests: tests,
     recordValid,
   });
 

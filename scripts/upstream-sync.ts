@@ -12,7 +12,6 @@ import {
   begin,
   changedScenarioFiles,
   checkCommand,
-  createCheckCoverageCollector,
   keepingLease,
   land,
   lockfileCheck,
@@ -97,27 +96,18 @@ if (command === "lockfile") {
       process.exitCode = 1;
     } else {
       const [vpBin, vpArgs] = vitePlusCommand(checkArgs);
-      const coverage = createCheckCoverageCollector(process.cwd());
       // Not spawnSync, which would hold back the lease's heartbeat until the check ends.
       const exitStatus = await keepingLease(
         process.cwd(),
         () =>
           new Promise<number | null>((resolve, reject) => {
-            const child = NodeChildProcess.spawn(vpBin, vpArgs, {
-              stdio: ["inherit", "pipe", "inherit"],
-              env,
-            });
-            child.stdout.setEncoding("utf8");
-            child.stdout.on("data", (chunk: string) => {
-              process.stdout.write(chunk);
-              coverage.push(chunk);
-            });
+            const child = NodeChildProcess.spawn(vpBin, vpArgs, { stdio: "inherit", env });
             child.once("error", reject);
             child.once("close", resolve);
           }),
         (text) => console.error(text),
       );
-      if (exitStatus === 0) recordCheck(process.cwd(), { ...covers, coverage: coverage.finish() });
+      if (exitStatus === 0) recordCheck(process.cwd(), covers);
       process.exitCode = exitStatus ?? 1;
     }
   } else {
