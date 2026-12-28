@@ -929,9 +929,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   SharedTaskPull.layerWorker.pipe(
     Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
   ),
-  FleetPause.layerWorker.pipe(
-    Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
-  ),
+  FleetPause.layerWorker.pipe(Layer.provide(layerPeerMcpClient)),
   SharedSettingsPull.layerWorker.pipe(
     Layer.provide(SharedSettings.layer),
     Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
@@ -1240,11 +1238,7 @@ const layerMakeRoutes = Layer.mergeAll(
       ),
     ),
     // Fleet pauses asked of this machine or by it, served to agents and to linked machines by /mcp.
-    Layer.provide(
-      FleetPause.layer.pipe(
-        Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
-      ),
-    ),
+    Layer.provide(FleetPause.layer.pipe(Layer.provide(layerPeerMcpClient))),
     // Run counts, failures and cost per scheduled task, read from the run history and the threads' usage.
     Layer.provide(ScheduledTaskStats.layer),
     // Chats that fix a weak point; they read the analyses below.

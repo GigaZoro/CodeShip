@@ -196,3 +196,110 @@ it.effect("applies the pauses a linked machine holds for it before launches are 
     expect(order).toEqual(["hold", "release"]);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory));
 });
+
+it.effect(
+  "surfaces unverifiedStartupLinks in status when a reachable peer fails startup decode, ignores offline peers, and clears on reconcile",
+  () =>
+    Effect.gen(function* () {
+      const released = yield* Deferred.make<void>();
+      const scope = yield* Scope.make();
+      const heldPauses: Array<{ pauseId: string; held: boolean }> = [];
+      let pcMode: "framing" | "unreachable" | "ok" = "framing";
+      yield* Effect.gen(function* () {
+        const fleet = yield* FleetPause.FleetPause;
+        yield* Deferred.await(released);
+        const duringOutage = yield* fleet.handle({ action: "status" });
+        expect(duringOutage).toMatchObject({
+          pause: null,
+          unverifiedStartupLinks: [
+            {
+              environmentId: PC,
+              label: "Zoro-PC",
+              code: "peer_framing_error",
+              error: "Malformed JSON reply.",
+            },
+          ],
+        });
+        expect(duringOutage.unverifiedStartupLinks).toHaveLength(1);
+
+        // Going offline later does not clear an unverified startup decode failure.
+        pcMode = "unreachable";
+        yield* fleet.reconcile;
+        expect(
+          (yield* fleet.handle({ action: "status" })).unverifiedStartupLinks?.map(
+            (entry) => entry.environmentId,
+          ),
+        ).toEqual([PC]);
+
+        // A later decoded reconcile applies pauses and clears unverifiedStartupLinks.
+        pcMode = "ok";
+        yield* fleet.reconcile;
+        expect(yield* fleet.handle({ action: "status" })).toMatchObject({
+          pause: null,
+          unverifiedStartupLinks: [],
+        });
+        expect(heldPauses).toEqual([{ pauseId: "pause-startup", held: true }]);
+      }).pipe(
+        Effect.provideService(Scope.Scope, scope),
+        Effect.provide(
+          FleetPause.layerWorker.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                layerSharedTaskIdentities(),
+                NodeCrypto.layer,
+                Layer.mock(PeerLinks.PeerLinks)({
+                  enabled: Effect.succeed(true),
+                  listStored: Effect.succeed([link(PC, "Zoro-PC"), link(CPC, "CPC")]),
+                }),
+                Layer.mock(PeerMcpClient.PeerMcpClient)({
+                  callIfAvailable: (({ environmentId }: { environmentId: string }) => {
+                    if (environmentId === CPC) {
+                      return Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "unreachable",
+                          executed: "no",
+                          message: "Offline.",
+                        }),
+                      );
+                    }
+                    if (pcMode === "framing") {
+                      return Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "peer_framing_error",
+                          executed: "unknown",
+                          message: "Malformed JSON reply.",
+                        }),
+                      );
+                    }
+                    if (pcMode === "unreachable") {
+                      return Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "unreachable",
+                          executed: "no",
+                          message: "Offline.",
+                        }),
+                      );
+                    }
+                    return Effect.succeed({
+                      _tag: "Some",
+                      value: { pauses: [{ pauseId: "pause-startup", held: true }] },
+                    });
+                  }) as never,
+                }),
+                Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+                  holdLaunches: Effect.void,
+                  holdFleetPause: (pause) =>
+                    Effect.sync(() => {
+                      heldPauses.push(pause);
+                      return { startableTasks: 0 };
+                    }),
+                  releaseLaunches: Deferred.succeed(released, undefined).pipe(Effect.asVoid),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      yield* Scope.close(scope, { _tag: "Success", value: undefined } as never);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

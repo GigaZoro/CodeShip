@@ -105,6 +105,12 @@ export const peerFailureLogContext = (failure: PeerFailure) => ({
   linkHealthClass: classifyPeerFailure(failure).linkHealthClass,
 });
 
+/** True when a reachable peer replied, but its payload or envelope could not be decoded. */
+export const isPeerDecodeFailure = (failure: PeerFailure): boolean => {
+  const { linkHealthClass } = classifyPeerFailure(failure);
+  return linkHealthClass === "unreadable" || linkHealthClass === "version_skew";
+};
+
 export const peerVersionOrder = (version: string): number | undefined =>
   /^[0-9A-Za-z.+-]{1,80}$/.test(version) &&
   parseSemver(version) !== null &&

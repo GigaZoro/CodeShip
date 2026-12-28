@@ -1,6 +1,7 @@
 import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestratorMcpClaimScheduledTaskOccurrenceResult,
+  type OrchestratorMcpFailure,
   OrchestratorMcpScheduledOccurrence,
   OrchestratorMcpScheduledTask,
 } from "@t3tools/contracts/orchestratorMcp";
@@ -15,10 +16,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
-import { classifyPeerFailure } from "../peer/PeerFailure.ts";
+import { classifyPeerFailure, isPeerDecodeFailure, peerVersionOrder } from "../peer/PeerFailure.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 
@@ -50,6 +52,24 @@ const decodePeerTask = Schema.decodeUnknownOption(
 
 // The first claim protocol that counts the machine order's witness.
 const WITNESS_CLAIM_PROTOCOL = 2;
+
+interface CachedClaimProtocol {
+  readonly serverVersion: string;
+  /** Decoded numeric `claimProtocol`, or `null` when a decoded response lacked one (or `lastRun`). */
+  readonly claimProtocol: number | null;
+}
+
+const isRetryableUnreadableFailure = (failure: OrchestratorMcpFailure) =>
+  classifyPeerFailure(failure).linkHealthClass === "unreadable";
+
+const isProvenVersionSkew = (serverVersion: string | undefined) => {
+  if (serverVersion === undefined) return false;
+  const order = peerVersionOrder(serverVersion);
+  return order !== undefined && order !== 0;
+};
+
+const normalizeServerVersion = (serverVersion: string | undefined) =>
+  serverVersion !== undefined && serverVersion.length > 0 ? serverVersion : undefined;
 
 interface LinkStatus {
   readonly enabled: boolean;
@@ -155,6 +175,67 @@ export class SharedTaskPeerCheck extends Context.Service<
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const client = yield* PeerMcpClient.PeerMcpClient;
+  // Last decoded claim protocol per `(environmentId, serverVersion)`. Overwritten on every decoded
+  // response so a same-version peer (or a different-version peer already proven compatible) is not
+  // marked `otherVersion` on transient unreadable replies.
+  const protocolCache = yield* Ref.make<ReadonlyMap<EnvironmentId, CachedClaimProtocol>>(new Map());
+
+  const cachedClaimProtocol = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    serverVersion: string | undefined,
+  ) {
+    const version = normalizeServerVersion(serverVersion);
+    if (version === undefined) return undefined;
+    const entry = (yield* Ref.get(protocolCache)).get(environmentId);
+    return entry !== undefined && entry.serverVersion === version ? entry.claimProtocol : undefined;
+  });
+
+  const rememberClaimProtocol = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    serverVersion: string | undefined,
+    claimProtocol: number | null,
+  ) {
+    const version = normalizeServerVersion(serverVersion);
+    if (version === undefined) return;
+    yield* Ref.update(protocolCache, (current) =>
+      new Map(current).set(environmentId, { serverVersion: version, claimProtocol }),
+    );
+  });
+
+  const otherVersionOnUnreadable = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    serverVersion: string | undefined,
+    failure: OrchestratorMcpFailure,
+    peerVersionMatches?: boolean,
+  ) {
+    const version = normalizeServerVersion(serverVersion);
+    const cached = yield* cachedClaimProtocol(environmentId, version);
+    if (cached !== undefined) return cached !== SCHEDULED_TASK_CLAIM_PROTOCOL;
+    if (version !== undefined) return isProvenVersionSkew(version);
+    if (peerVersionMatches === true) return false;
+    return classifyPeerFailure(failure).impliesProtocolSkew;
+  });
+
+  const listPeerTasks = (environmentId: EnvironmentId, taskId: ScheduledTaskId) =>
+    client.callWithVersion({
+      environmentId,
+      tool: "list_scheduled_tasks",
+      // One task keeps the peer's live-run counts to that task's chats. A version without
+      // the filter answers with every task, this one among them.
+      arguments: { scheduledTaskId: taskId },
+      ignorableArguments: ["scheduledTaskId"],
+      limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+      success: Schema.Unknown,
+    });
+
+  const withUnreadableRetry = <A>(attempt: Effect.Effect<A>, shouldRetry: (result: A) => boolean) =>
+    attempt.pipe(
+      Effect.filterOrElse(
+        (first) => !shouldRetry(first),
+        () => attempt,
+      ),
+      Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
+    );
 
   // Stored links only: `list` first probes every linked machine.
   const linkStatus: SharedTaskPeerCheck["Service"]["linkStatus"] = links.enabled.pipe(
@@ -219,74 +300,139 @@ const make = Effect.gen(function* () {
         });
         const problem = yield* linkProblem(environmentId);
         if (problem !== null) return unchecked(problem);
-        const response = yield* client
-          .call({
-            environmentId,
-            tool: "list_scheduled_tasks",
-            // One task keeps the peer's live-run counts to that task's chats. A version without
-            // the filter answers with every task, this one among them.
-            arguments: { scheduledTaskId: input.taskId },
-            ignorableArguments: ["scheduledTaskId"],
-            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
-            success: Schema.Unknown,
-          })
-          .pipe(
-            Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
-            Effect.map(
-              Option.match({
-                onNone: () => unchecked("It did not answer in time."),
-                onSome: (answer) => ({
-                  listed: decodePeerTaskList(answer),
-                  protocolMatches:
-                    Predicate.isReadonlyObject(answer) &&
-                    answer.claimProtocol === SCHEDULED_TASK_CLAIM_PROTOCOL,
-                }),
-              }),
-            ),
-            // The client recorded an answer it could not read already.
-            Effect.catch((error) =>
-              Effect.succeed(
-                unchecked(error.message, classifyPeerFailure(error).impliesProtocolSkew),
-              ),
-            ),
-          );
-        if (!("listed" in response)) return response;
-        const { listed, protocolMatches } = response;
-        const unreadable = (schemaPath: string) =>
-          Effect.map(
-            client.recordResultSchemaFailure(environmentId, "list_scheduled_tasks", schemaPath),
-            ({ failure, peerVersionMatches }) =>
-              unchecked(
-                failure.message,
-                !protocolMatches ||
-                  !peerVersionMatches ||
-                  classifyPeerFailure(failure).impliesProtocolSkew,
-              ),
-          );
-        if (Option.isNone(listed)) return yield* unreadable("$.tasks");
-        const entry = listed.value.tasks.find(
-          (candidate) =>
-            Predicate.hasProperty(candidate, "scheduledTaskId") &&
-            candidate.scheduledTaskId === input.taskId,
-        );
-        if (entry === undefined) {
-          // An entry without an id this version reads may be this task in another shape.
-          const unidentified = listed.value.tasks.some(
+        const attempt = Effect.fnUntraced(function* () {
+          const outcome = yield* listPeerTasks(environmentId, input.taskId);
+          if (outcome._tag === "Failure") {
+            return {
+              _tag: "CallFailed" as const,
+              failure: outcome.failure,
+              serverVersion: outcome.serverVersion,
+            };
+          }
+          const listed = decodePeerTaskList(outcome.value);
+          if (Option.isNone(listed)) {
+            return { _tag: "InvalidList" as const, serverVersion: outcome.serverVersion };
+          }
+          const claimProtocol =
+            typeof listed.value.claimProtocol === "number" ? listed.value.claimProtocol : null;
+          const entry = listed.value.tasks.find(
             (candidate) =>
-              !Predicate.hasProperty(candidate, "scheduledTaskId") ||
-              typeof candidate.scheduledTaskId !== "string",
+              Predicate.hasProperty(candidate, "scheduledTaskId") &&
+              candidate.scheduledTaskId === input.taskId,
           );
-          // Without the task it cannot run it, whichever protocol it follows.
-          return unidentified
-            ? yield* unreadable("$.tasks[*].scheduledTaskId")
-            : unchecked("It does not have this task yet.");
+          if (entry === undefined) {
+            // An entry without an id this version reads may be this task in another shape.
+            const unidentified = listed.value.tasks.some(
+              (candidate) =>
+                !Predicate.hasProperty(candidate, "scheduledTaskId") ||
+                typeof candidate.scheduledTaskId !== "string",
+            );
+            return unidentified
+              ? {
+                  _tag: "UnidentifiedEntry" as const,
+                  claimProtocol,
+                  serverVersion: outcome.serverVersion,
+                }
+              : {
+                  _tag: "TaskAbsent" as const,
+                  claimProtocol,
+                  serverVersion: outcome.serverVersion,
+                };
+          }
+          const decoded = decodePeerTask(entry);
+          if (Option.isNone(decoded)) {
+            return {
+              _tag: "InvalidEntry" as const,
+              claimProtocol,
+              serverVersion: outcome.serverVersion,
+            };
+          }
+          // A version before `lastRun` reports no run it started outside the claims.
+          const { lastRun } = decoded.value;
+          if (lastRun === undefined) {
+            return { _tag: "MissingLastRun" as const, serverVersion: outcome.serverVersion };
+          }
+          return {
+            _tag: "DecodedTask" as const,
+            task: { ...decoded.value, lastRun },
+            claimProtocol,
+            serverVersion: outcome.serverVersion,
+          };
+        });
+        const read = yield* withUnreadableRetry(
+          attempt(),
+          (result) =>
+            result._tag === "InvalidList" ||
+            (result._tag === "CallFailed" && isRetryableUnreadableFailure(result.failure)) ||
+            ((result._tag === "UnidentifiedEntry" || result._tag === "InvalidEntry") &&
+              result.claimProtocol === SCHEDULED_TASK_CLAIM_PROTOCOL),
+        );
+        if (Option.isNone(read)) return unchecked("It did not answer in time.");
+        const result = read.value;
+        const recordSchemaDefect = Effect.fnUntraced(function* (
+          schemaPath: string,
+          observedVersion: string | undefined,
+        ) {
+          const recorded = yield* client.recordResultSchemaFailure(
+            environmentId,
+            "list_scheduled_tasks",
+            schemaPath,
+          );
+          return {
+            recorded,
+            version:
+              normalizeServerVersion(observedVersion) ??
+              normalizeServerVersion(recorded.serverVersion),
+          };
+        });
+        if (result._tag === "CallFailed") {
+          const otherVersion = isPeerDecodeFailure(result.failure)
+            ? yield* otherVersionOnUnreadable(environmentId, result.serverVersion, result.failure)
+            : false;
+          return unchecked(result.failure.message, otherVersion);
         }
-        const otherVersion = !protocolMatches;
-        const decoded = decodePeerTask(entry);
-        if (Option.isNone(decoded)) return yield* unreadable("$.tasks[*]");
-        const task = decoded.value;
-        // A version before `lastRun` reports no run it started outside the claims.
-        if (task.lastRun === undefined) return yield* unreadable("$.tasks[*].lastRun");
+        if (result._tag === "TaskAbsent") {
+          yield* rememberClaimProtocol(environmentId, result.serverVersion, result.claimProtocol);
+          // Without the task it cannot run it, whichever protocol it follows.
+          return unchecked("It does not have this task yet.");
+        }
+        if (result._tag === "InvalidList") {
+          const { recorded, version } = yield* recordSchemaDefect("$.tasks", result.serverVersion);
+          const otherVersion = yield* otherVersionOnUnreadable(
+            environmentId,
+            version,
+            recorded.failure,
+            recorded.peerVersionMatches,
+          );
+          return unchecked(recorded.failure.message, otherVersion);
+        }
+        if (result._tag === "MissingLastRun") {
+          const { recorded, version } = yield* recordSchemaDefect(
+            "$.tasks[*].lastRun",
+            result.serverVersion,
+          );
+          yield* rememberClaimProtocol(environmentId, version, null);
+          return unchecked(recorded.failure.message, true);
+        }
+        if (result._tag === "UnidentifiedEntry" || result._tag === "InvalidEntry") {
+          const schemaPath =
+            result._tag === "UnidentifiedEntry" ? "$.tasks[*].scheduledTaskId" : "$.tasks[*]";
+          const { recorded, version } = yield* recordSchemaDefect(schemaPath, result.serverVersion);
+          if (result.claimProtocol !== SCHEDULED_TASK_CLAIM_PROTOCOL) {
+            yield* rememberClaimProtocol(environmentId, version, result.claimProtocol);
+            return unchecked(recorded.failure.message, true);
+          }
+          const otherVersion = yield* otherVersionOnUnreadable(
+            environmentId,
+            version,
+            recorded.failure,
+            recorded.peerVersionMatches,
+          );
+          return unchecked(recorded.failure.message, otherVersion);
+        }
+        yield* rememberClaimProtocol(environmentId, result.serverVersion, result.claimProtocol);
+        const otherVersion = result.claimProtocol !== SCHEDULED_TASK_CLAIM_PROTOCOL;
+        const { task } = result;
         // A peer without live-run counts reports only whether its last run's chat works.
         const liveRuns =
           (task.liveRuns ??
@@ -397,26 +543,48 @@ const make = Effect.gen(function* () {
     Effect.fn("SharedTaskPeerCheck.unconfirmedWitnessSupport")(function* (input) {
       const confirms = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
         if ((yield* linkProblem(environmentId)) !== null) return false;
-        return yield* client
-          .call({
-            environmentId,
-            tool: "list_scheduled_tasks",
-            arguments: { scheduledTaskId: input.taskId },
-            ignorableArguments: ["scheduledTaskId"],
-            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
-            success: Schema.Unknown,
-          })
-          .pipe(
-            Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
-            Effect.map((answer) => {
-              const protocol = Option.flatMap(answer, decodePeerTaskList).pipe(
-                Option.map((listed) => listed.claimProtocol),
-                Option.getOrUndefined,
-              );
-              return typeof protocol === "number" && protocol >= WITNESS_CLAIM_PROTOCOL;
-            }),
-            Effect.orElseSucceed(() => false),
-          );
+        const attempt = Effect.fnUntraced(function* () {
+          const outcome = yield* listPeerTasks(environmentId, input.taskId);
+          if (outcome._tag === "Failure") {
+            return {
+              _tag: "CallFailed" as const,
+              failure: outcome.failure,
+              serverVersion: outcome.serverVersion,
+            };
+          }
+          const listed = decodePeerTaskList(outcome.value);
+          if (Option.isNone(listed)) {
+            return { _tag: "InvalidList" as const, serverVersion: outcome.serverVersion };
+          }
+          const claimProtocol =
+            typeof listed.value.claimProtocol === "number" ? listed.value.claimProtocol : null;
+          return {
+            _tag: "Decoded" as const,
+            claimProtocol,
+            serverVersion: outcome.serverVersion,
+          };
+        });
+        const read = yield* withUnreadableRetry(
+          attempt(),
+          (result) =>
+            result._tag === "InvalidList" ||
+            (result._tag === "CallFailed" && isRetryableUnreadableFailure(result.failure)),
+        );
+        if (Option.isNone(read)) return false;
+        const result = read.value;
+        if (result._tag === "Decoded") {
+          yield* rememberClaimProtocol(environmentId, result.serverVersion, result.claimProtocol);
+          return result.claimProtocol !== null && result.claimProtocol >= WITNESS_CLAIM_PROTOCOL;
+        }
+        if (result._tag === "CallFailed" && !isPeerDecodeFailure(result.failure)) return false;
+        const version = normalizeServerVersion(result.serverVersion);
+        const cached = yield* cachedClaimProtocol(environmentId, version);
+        if (cached !== undefined) return cached !== null && cached >= WITNESS_CLAIM_PROTOCOL;
+        return (
+          version !== undefined &&
+          peerVersionOrder(version) === 0 &&
+          SCHEDULED_TASK_CLAIM_PROTOCOL >= WITNESS_CLAIM_PROTOCOL
+        );
       });
       const confirmed = yield* Effect.forEach(input.peers, confirms, {
         concurrency: "unbounded",

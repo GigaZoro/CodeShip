@@ -6,6 +6,7 @@ import {
   type OrchestratorMcpFleetPause,
   type OrchestratorMcpFleetPauseInput,
   type OrchestratorMcpFleetPauseResult,
+  type OrchestratorMcpFleetPauseUnverifiedStartupLink,
 } from "@t3tools/contracts/orchestratorMcp";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -13,12 +14,13 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { peerFailureLogContext } from "../peer/PeerFailure.ts";
+import { isPeerDecodeFailure, peerFailureLogContext } from "../peer/PeerFailure.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -107,6 +109,20 @@ const make = Effect.gen(function* () {
   `;
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+  // Reachable links whose startup pause read failed to decode before launches were released.
+  const unverifiedStartupLinks = yield* Ref.make<
+    ReadonlyMap<EnvironmentId, OrchestratorMcpFleetPauseUnverifiedStartupLink>
+  >(new Map());
+
+  const sortedUnverifiedStartupLinks = Ref.get(unverifiedStartupLinks).pipe(
+    Effect.map((entries) =>
+      [...entries.values()].toSorted(
+        (left, right) =>
+          left.label.localeCompare(right.label) ||
+          left.environmentId.localeCompare(right.environmentId),
+      ),
+    ),
+  );
 
   const toPause = (pause: PauseRow, hosts: ReadonlyArray<HostRow>): OrchestratorMcpFleetPause => ({
     pauseId: pause.pause_id,
@@ -125,14 +141,15 @@ const make = Effect.gen(function* () {
   });
 
   const latest = Effect.gen(function* () {
+    const unverified = yield* sortedUnverifiedStartupLinks;
     const [pause] = yield* sql<PauseRow>`
       SELECT pause_id, requested_at, reason, resumed_at FROM fleet_pauses
       ORDER BY requested_at DESC, rowid DESC LIMIT 1`;
-    if (pause === undefined) return { pause: null };
+    if (pause === undefined) return { pause: null, unverifiedStartupLinks: unverified };
     const hosts = yield* sql<HostRow>`
       SELECT * FROM fleet_pause_hosts WHERE pause_id = ${pause.pause_id}
       ORDER BY label, environment_id`;
-    return { pause: toPause(pause, hosts) };
+    return { pause: toPause(pause, hosts), unverifiedStartupLinks: unverified };
   }).pipe(Effect.orDie);
 
   const record = (
@@ -248,52 +265,100 @@ const make = Effect.gen(function* () {
     );
 
   // Pulls from every link, so a returning machine needs only its own links to learn of a pause.
-  const pullFromLinks = Effect.gen(function* () {
-    if (!(yield* links.enabled)) return;
-    const stored = yield* links.listStored;
-    const now = yield* DateTime.now;
-    yield* Effect.forEach(
-      stored.filter((link) => DateTime.isGreaterThan(link.expiresAt, now)),
-      (link) =>
-        client
-          .callIfAvailable({
-            environmentId: link.environmentId,
-            tool: "t3_fleet_pauses",
-            arguments: { forEnvironmentId: hereId },
-            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
-            success: OrchestratorMcpFleetPausesResult,
-          })
-          .pipe(
-            Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
-            Effect.catch((error) =>
-              Effect.logWarning("Could not pull fleet pauses from a linked machine", {
-                peer: link.environmentId,
-                ...peerFailureLogContext(error),
-              }).pipe(Effect.as(Option.none())),
+  const pullFromLinks = Effect.fn("FleetPause.pullFromLinks")(
+    function* (mode: "startup" | "reconcile") {
+      if (!(yield* links.enabled)) {
+        yield* Ref.set(unverifiedStartupLinks, new Map());
+        return;
+      }
+      const stored = yield* links.listStored;
+      const now = yield* DateTime.now;
+      const activeLinks = stored.filter((link) => DateTime.isGreaterThan(link.expiresAt, now));
+      const activeIds = new Set(activeLinks.map((link) => link.environmentId));
+      yield* Ref.update(unverifiedStartupLinks, (current) => {
+        let changed = false;
+        const next = new Map(current);
+        for (const id of next.keys()) {
+          if (!activeIds.has(id)) {
+            next.delete(id);
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+      yield* Effect.forEach(
+        activeLinks,
+        (link) =>
+          client
+            .callIfAvailable({
+              environmentId: link.environmentId,
+              tool: "t3_fleet_pauses",
+              arguments: { forEnvironmentId: hereId },
+              limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+              success: OrchestratorMcpFleetPausesResult,
+            })
+            .pipe(
+              Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  yield* Effect.logWarning("Could not pull fleet pauses from a linked machine", {
+                    peer: link.environmentId,
+                    ...peerFailureLogContext(error),
+                  });
+                  if (isPeerDecodeFailure(error)) {
+                    const checkedAt =
+                      (yield* nowIso) as OrchestratorMcpFleetPauseUnverifiedStartupLink["checkedAt"];
+                    yield* Ref.update(unverifiedStartupLinks, (current) => {
+                      if (mode !== "startup" && !current.has(link.environmentId)) {
+                        return current;
+                      }
+                      return new Map(current).set(link.environmentId, {
+                        environmentId: link.environmentId,
+                        label: link.label,
+                        code: error.code,
+                        error: error.message,
+                        checkedAt,
+                      });
+                    });
+                  }
+                  return Option.none();
+                }),
+              ),
+              Effect.flatMap((answer) =>
+                Option.isNone(answer)
+                  ? Effect.void
+                  : (Option.isSome(answer.value)
+                      ? Effect.forEach(
+                          answer.value.value.pauses,
+                          (pause) => tasks.holdFleetPause(pause),
+                          { discard: true },
+                        )
+                      : Effect.void
+                    ).pipe(
+                      Effect.andThen(
+                        Ref.update(unverifiedStartupLinks, (current) => {
+                          if (!current.has(link.environmentId)) return current;
+                          const next = new Map(current);
+                          next.delete(link.environmentId);
+                          return next;
+                        }),
+                      ),
+                    ),
+              ),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Could not pull fleet pauses from a linked machine", {
+                  peer: link.environmentId,
+                  cause,
+                }),
+              ),
             ),
-            Effect.flatMap((answer) =>
-              Option.isSome(answer) && Option.isSome(answer.value)
-                ? Effect.forEach(
-                    answer.value.value.pauses,
-                    (pause) => tasks.holdFleetPause(pause),
-                    { discard: true },
-                  )
-                : Effect.void,
-            ),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Could not pull fleet pauses from a linked machine", {
-                peer: link.environmentId,
-                cause,
-              }),
-            ),
-          ),
-      { concurrency: "unbounded", discard: true },
-    );
-  }).pipe(
+        { concurrency: "unbounded", discard: true },
+      );
+    },
     Effect.catchCause((cause) => Effect.logWarning("Could not pull fleet pauses", { cause })),
   );
 
-  const reconcile = pullFromLinks.pipe(
+  const reconcile = pullFromLinks("reconcile").pipe(
     Effect.andThen(pushOutstanding),
     Effect.catchCause((cause) => Effect.logWarning("Could not reconcile fleet pauses", { cause })),
     Effect.withSpan("FleetPause.reconcile"),
@@ -353,7 +418,7 @@ const make = Effect.gen(function* () {
 
   // Launches are always released, whatever the pull did, so a machine never stays unable to run.
   const start = forkParked(
-    pullFromLinks.pipe(
+    pullFromLinks("startup").pipe(
       Effect.timeoutOption(STARTUP_RECONCILE_LIMIT),
       Effect.ensuring(tasks.releaseLaunches),
       Effect.andThen(pushOutstanding),
@@ -361,7 +426,7 @@ const make = Effect.gen(function* () {
         Effect.logWarning("Could not reconcile fleet pauses at startup", { cause }),
       ),
       Effect.andThen(
-        reconcile.pipe(Effect.andThen(Effect.sleep(RECONCILE_INTERVAL)), Effect.forever),
+        Effect.sleep(RECONCILE_INTERVAL).pipe(Effect.andThen(reconcile), Effect.forever),
       ),
     ),
   );

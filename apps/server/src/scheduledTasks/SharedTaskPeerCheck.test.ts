@@ -10,13 +10,18 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import packageJson from "../../package.json" with { type: "json" };
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 
 const TASK = ScheduledTaskId.make("scheduled-task:shared");
 const PEER = EnvironmentId.make("environment-peer");
+const PEER_B = EnvironmentId.make("environment-peer-b");
 const HERE = EnvironmentId.make("environment-here");
+const SAME_VERSION = packageJson.version;
+const OTHER_VERSION = "9.0.0";
+const UPGRADED_VERSION = "9.1.0";
 // The occurrence due at 12:00 of a half-hourly task; a run that names none counts from SINCE.
 const OCCURRENCE = "2026-09-09T12:00:00.000Z";
 const SINCE = "2026-09-09T11:30:00.000Z";
@@ -61,11 +66,12 @@ const MISMATCH = "Peer runs T3.CodeShip 9.0.0, newer than 1.0.0 here. Update T3.
 
 const SCHEMA_DEFECT = "The peer returned an invalid list_scheduled_tasks result.";
 
-/** As the real client answers: decoded with the schema the call asks for. */
-const decodedAs =
-  (answer: PeerAnswer) =>
+/** As the real client answers: decoded with the schema the call asks for, carrying serverVersion. */
+const decodedWithVersion =
+  (answer: PeerAnswer, serverVersion?: (environmentId: EnvironmentId) => string | undefined) =>
   (call: { readonly environmentId: EnvironmentId; readonly success: Schema.Decoder<unknown> }) => {
     const decode = Schema.decodeUnknownEffect(call.success);
+    const version = serverVersion?.(call.environmentId);
     return answer(call).pipe(
       Effect.flatMap((value) =>
         decode(value).pipe(
@@ -74,6 +80,14 @@ const decodedAs =
           ),
         ),
       ),
+      Effect.match({
+        onSuccess: (value) => ({ _tag: "Success" as const, value, serverVersion: version ?? "" }),
+        onFailure: (failure) => ({
+          _tag: "Failure" as const,
+          failure,
+          serverVersion: version,
+        }),
+      }),
     );
   };
 
@@ -81,11 +95,14 @@ const check = (
   input: PeerSetup & {
     readonly answer: PeerAnswer;
     readonly occurrence?: string;
+    readonly peerVersion?: string;
     readonly peerVersionMatches?: boolean;
     readonly failureCode?: OrchestratorMcpFailure["code"];
   },
-) =>
-  Effect.gen(function* () {
+) => {
+  const version =
+    input.peerVersion ?? (input.peerVersionMatches === true ? SAME_VERSION : undefined);
+  return Effect.gen(function* () {
     const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
     return yield* service.check({
       taskId: TASK,
@@ -96,7 +113,7 @@ const check = (
   }).pipe(
     Effect.provide(
       peerCheckLayer(input, {
-        call: decodedAs(input.answer) as never,
+        callWithVersion: decodedWithVersion(input.answer, () => version) as never,
         recordResultSchemaFailure: (_environmentId, tool, schemaPath) =>
           Effect.succeed({
             failure: new OrchestratorMcpFailure({
@@ -106,11 +123,13 @@ const check = (
               schemaPath,
               executed: "unknown",
             }),
-            peerVersionMatches: input.peerVersionMatches ?? false,
+            peerVersionMatches: version === SAME_VERSION || input.peerVersionMatches === true,
+            serverVersion: version,
           }),
       }),
     ),
   );
+};
 
 const claim = (
   input: PeerSetup & {
@@ -500,7 +519,7 @@ it.effect.each([
     otherVersion: false,
   },
   {
-    name: "an unknown version returns an undecodable entry",
+    name: "an unknown version returns an undecodable entry with matching protocol",
     input: {
       answer: () =>
         Effect.succeed({
@@ -509,11 +528,12 @@ it.effect.each([
         }),
     },
     reason: SCHEMA_DEFECT,
-    otherVersion: true,
+    otherVersion: false,
   },
   {
     name: "another version returns an undecodable entry and names the older side",
     input: {
+      peerVersion: OTHER_VERSION,
       failureCode: "version_mismatch" as const,
       answer: () =>
         Effect.succeed({
@@ -534,21 +554,101 @@ it.effect.each([
     otherVersion: true,
   },
   {
+    name: "a same-version peer fails with a framing error",
+    input: {
+      peerVersion: SAME_VERSION,
+      answer: () =>
+        Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "peer_framing_error",
+            executed: "unknown",
+            message: "Truncated MCP response.",
+          }),
+        ),
+    },
+    reason: "Truncated MCP response.",
+    otherVersion: false,
+  },
+  {
+    name: "a same-version peer fails with an envelope error",
+    input: {
+      peerVersion: SAME_VERSION,
+      answer: () =>
+        Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "peer_envelope_error",
+            executed: "unknown",
+            message: "Missing MCP response.",
+          }),
+        ),
+    },
+    reason: "Missing MCP response.",
+    otherVersion: false,
+  },
+  {
+    name: "another version without cached protocol fails with a framing error",
+    input: {
+      peerVersion: OTHER_VERSION,
+      answer: () =>
+        Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "peer_framing_error",
+            executed: "unknown",
+            message: "Truncated MCP response.",
+          }),
+        ),
+    },
+    reason: "Truncated MCP response.",
+    otherVersion: true,
+  },
+  {
     name: "it predates lastRun",
     input: { answer: () => Effect.succeed({ tasks: [{ scheduledTaskId: TASK }] }) },
     reason: SCHEMA_DEFECT,
     otherVersion: true,
   },
   {
-    name: "its answer is not a list of tasks",
-    input: { answer: () => Effect.succeed({ tasks: null }) },
+    name: "its answer is not a list of tasks on the same version",
+    input: {
+      peerVersion: SAME_VERSION,
+      answer: () => Effect.succeed({ tasks: null }),
+    },
     reason: SCHEMA_DEFECT,
+    otherVersion: false,
+  },
+  {
+    name: "its answer is not a list of tasks on another version",
+    input: {
+      peerVersion: OTHER_VERSION,
+      failureCode: "version_mismatch" as const,
+      answer: () => Effect.succeed({ tasks: null }),
+    },
+    reason: MISMATCH,
     otherVersion: true,
   },
   {
-    name: "its answer about the task does not decode",
-    input: { answer: peerTask({ at: OCCURRENCE, outcome: "paused" }) },
+    name: "its answer is not a list of tasks on an unknown version",
+    input: { answer: () => Effect.succeed({ tasks: null }) },
     reason: SCHEMA_DEFECT,
+    otherVersion: false,
+  },
+  {
+    name: "its answer about the task does not decode on the same version",
+    input: {
+      peerVersion: SAME_VERSION,
+      answer: peerTask({ at: OCCURRENCE, outcome: "paused" }),
+    },
+    reason: SCHEMA_DEFECT,
+    otherVersion: false,
+  },
+  {
+    name: "its answer about the task does not decode on another version",
+    input: {
+      peerVersion: OTHER_VERSION,
+      failureCode: "version_mismatch" as const,
+      answer: peerTask({ at: OCCURRENCE, outcome: "paused" }),
+    },
+    reason: MISMATCH,
     otherVersion: true,
   },
 ])("a peer is unchecked when $name", ({ input, reason, otherVersion }) =>
@@ -643,6 +743,218 @@ it.effect.each([
   ),
 );
 
+it.effect("retries an unreadable check response once inside the read timeout budget", () => {
+  let calls = 0;
+  return check({
+    peerVersion: SAME_VERSION,
+    answer: () => {
+      calls += 1;
+      if (calls === 1) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "peer_framing_error",
+            executed: "unknown",
+            message: "Truncated MCP response.",
+          }),
+        );
+      }
+      return peerTask({ at: OCCURRENCE, outcome: "completed", occurrence: OCCURRENCE })();
+    },
+  }).pipe(
+    Effect.map((result) => {
+      expect(calls).toBe(2);
+      expect(result.ranOn).toBe(PEER);
+      expect(result.unchecked).toEqual([]);
+      expect(result.otherVersion).toEqual([]);
+    }),
+  );
+});
+
+it.effect(
+  "stops after one retry when unreadable framing persists and bounds both attempts by 20s",
+  () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const persistent = yield* check({
+        peerVersion: SAME_VERSION,
+        answer: () => {
+          calls += 1;
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "peer_framing_error",
+              executed: "unknown",
+              message: "Truncated MCP response.",
+            }),
+          );
+        },
+      });
+      expect(calls).toBe(2);
+      expect(persistent.otherVersion).toEqual([]);
+      expect(persistent.unchecked).toEqual([
+        { environmentId: PEER, reason: "Truncated MCP response." },
+      ]);
+
+      let slowCalls = 0;
+      const fiber = yield* Effect.forkChild(
+        check({
+          peerVersion: SAME_VERSION,
+          answer: () => {
+            slowCalls += 1;
+            return slowCalls === 1
+              ? Effect.sleep("12 seconds").pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "peer_framing_error",
+                        executed: "unknown",
+                        message: "Truncated MCP response.",
+                      }),
+                    ),
+                  ),
+                )
+              : Effect.never;
+          },
+        }),
+      );
+      yield* TestClock.adjust("12 seconds");
+      yield* TestClock.adjust("8 seconds");
+      const timedOut = yield* Fiber.join(fiber);
+      expect(slowCalls).toBe(2);
+      expect(timedOut.unchecked).toEqual([
+        { environmentId: PEER, reason: "It did not answer in time." },
+      ]);
+      expect(timedOut.otherVersion).toEqual([]);
+    }),
+);
+
+it.effect(
+  "caches decoded claimProtocol per (environmentId, serverVersion) and invalidates on version change or decoded overwrite",
+  () => {
+    let version = OTHER_VERSION;
+    let mode: "ok" | "framing" | "nullList" | "newerProtocol" = "ok";
+    const serviceLayer = peerCheckLayer(
+      { linked: "reachable" },
+      {
+        callWithVersion: decodedWithVersion(
+          () => {
+            if (mode === "framing") {
+              return Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "peer_framing_error",
+                  executed: "unknown",
+                  message: "Truncated MCP response.",
+                }),
+              );
+            }
+            if (mode === "nullList") return Effect.succeed({ tasks: null });
+            if (mode === "newerProtocol") {
+              return Effect.succeed({
+                tasks: [{ scheduledTaskId: TASK, lastRun: null }],
+                claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL + 1,
+              });
+            }
+            return peerTask(null)();
+          },
+          () => version,
+        ) as never,
+        recordResultSchemaFailure: (_environmentId, tool, schemaPath) =>
+          Effect.succeed({
+            failure: new OrchestratorMcpFailure({
+              code: version === SAME_VERSION ? "peer_schema_error" : "version_mismatch",
+              message: version === SAME_VERSION ? SCHEMA_DEFECT : MISMATCH,
+              tool,
+              schemaPath,
+              executed: "unknown",
+            }),
+            peerVersionMatches: version === SAME_VERSION,
+            serverVersion: version,
+          }),
+      },
+    );
+    return Effect.gen(function* () {
+      const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
+      const runCheck = () =>
+        service.check({ taskId: TASK, peers: [PEER], occurrence: OCCURRENCE, since: SINCE });
+
+      // 1. Decode matching protocol on OTHER_VERSION (9.0.0) -> cached under (PEER, 9.0.0).
+      expect((yield* runCheck()).otherVersion).toEqual([]);
+
+      // 2. Transient framing error and null task list on same OTHER_VERSION stay plain unchecked.
+      mode = "framing";
+      expect((yield* runCheck()).otherVersion).toEqual([]);
+      mode = "nullList";
+      expect((yield* runCheck()).otherVersion).toEqual([]);
+      expect(yield* service.unconfirmedWitnessSupport({ taskId: TASK, peers: [PEER] })).toEqual([]);
+
+      // 3. Peer moves to UPGRADED_VERSION (9.1.0) without a decoded response -> cache miss -> otherVersion.
+      version = UPGRADED_VERSION;
+      mode = "framing";
+      expect((yield* runCheck()).otherVersion).toEqual([PEER]);
+      expect(yield* service.unconfirmedWitnessSupport({ taskId: TASK, peers: [PEER] })).toEqual([
+        PEER,
+      ]);
+
+      // 4. Dev worktree on SAME_VERSION overwrites cached matching protocol when protocol changes.
+      version = SAME_VERSION;
+      mode = "ok";
+      expect((yield* runCheck()).otherVersion).toEqual([]);
+      mode = "newerProtocol";
+      expect((yield* runCheck()).otherVersion).toEqual([PEER]);
+      mode = "framing";
+      expect((yield* runCheck()).otherVersion).toEqual([PEER]);
+      mode = "ok";
+      expect((yield* runCheck()).otherVersion).toEqual([]);
+    }).pipe(Effect.provide(serviceLayer));
+  },
+);
+
+it.effect(
+  "leaves otherVersion empty across 2-node and 3-node same-version checks with unreadable replies on one or all links",
+  () =>
+    Effect.gen(function* () {
+      const twoNode = yield* check({
+        peers: [PEER],
+        peerVersion: SAME_VERSION,
+        answer: () =>
+          Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "peer_framing_error",
+              executed: "unknown",
+              message: "Truncated MCP response.",
+            }),
+          ),
+      });
+      expect(twoNode.otherVersion).toEqual([]);
+      expect(twoNode.unchecked.map((u) => u.environmentId)).toEqual([PEER]);
+
+      const threeNodeOneBroken = yield* check({
+        peers: [PEER, PEER_B],
+        peerVersion: SAME_VERSION,
+        answer: ({ environmentId }) =>
+          environmentId === PEER_B ? Effect.succeed({ tasks: null }) : peerTask(null)(),
+      });
+      expect(threeNodeOneBroken.otherVersion).toEqual([]);
+      expect(threeNodeOneBroken.unchecked.map((u) => u.environmentId)).toEqual([PEER_B]);
+
+      const threeNodeAllBroken = yield* check({
+        peers: [PEER, PEER_B],
+        peerVersion: SAME_VERSION,
+        answer: ({ environmentId }) =>
+          environmentId === PEER
+            ? Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "peer_framing_error",
+                  executed: "unknown",
+                  message: "Truncated MCP response.",
+                }),
+              )
+            : Effect.succeed({ tasks: null }),
+      });
+      expect(threeNodeAllBroken.otherVersion).toEqual([]);
+      expect(threeNodeAllBroken.unchecked.map((u) => u.environmentId)).toEqual([PEER, PEER_B]);
+    }),
+);
+
 // A machine counts the witness only on a claim protocol that has one; anything else is unconfirmed.
 it.effect.each([
   {
@@ -663,27 +975,64 @@ it.effect.each([
     confirmed: false,
   },
   {
-    name: "failing to answer",
+    name: "failing to answer with version mismatch",
     answer: Effect.fail(
       new OrchestratorMcpFailure({ code: "version_mismatch", message: MISMATCH }),
     ),
+    peerVersion: OTHER_VERSION,
     confirmed: false,
   },
-])("a peer $name confirms witness support: $confirmed", ({ answer, linked, confirmed }) =>
-  Effect.gen(function* () {
-    const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
-    const unconfirmed = yield* service.unconfirmedWitnessSupport({ taskId: TASK, peers: [PEER] });
-    expect(unconfirmed).toEqual(confirmed ? [] : [PEER]);
-  }).pipe(
-    Effect.provide(
-      peerCheckLayer(
-        { linked: linked ?? "reachable" },
-        {
-          call: decodedAs(() =>
-            Effect.isEffect(answer) ? answer : Effect.succeed(answer),
-          ) as never,
-        },
+  {
+    name: "failing to answer with framing error on the same version",
+    answer: Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "peer_framing_error",
+        executed: "unknown",
+        message: "Truncated MCP response.",
+      }),
+    ),
+    peerVersion: SAME_VERSION,
+    confirmed: true,
+  },
+  {
+    name: "returning an unreadable task list on the same version",
+    answer: { tasks: null },
+    peerVersion: SAME_VERSION,
+    confirmed: true,
+  },
+  {
+    name: "unreachable on the same version",
+    answer: Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "unreachable",
+        executed: "no",
+        message: "Peer is unreachable.",
+      }),
+    ),
+    peerVersion: SAME_VERSION,
+    confirmed: false,
+  },
+])(
+  "a peer $name confirms witness support: $confirmed",
+  ({ answer, linked, peerVersion, confirmed }) =>
+    Effect.gen(function* () {
+      const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
+      const unconfirmed = yield* service.unconfirmedWitnessSupport({
+        taskId: TASK,
+        peers: [PEER],
+      });
+      expect(unconfirmed).toEqual(confirmed ? [] : [PEER]);
+    }).pipe(
+      Effect.provide(
+        peerCheckLayer(
+          { linked: linked ?? "reachable" },
+          {
+            callWithVersion: decodedWithVersion(
+              () => (Effect.isEffect(answer) ? answer : Effect.succeed(answer)),
+              () => peerVersion,
+            ) as never,
+          },
+        ),
       ),
     ),
-  ),
 );

@@ -6,6 +6,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import {
   classifyPeerFailure,
+  isPeerDecodeFailure,
   isPeerRelayFailure,
   mayHaveStartedPeerLaunch,
   peerFailureLogContext,
@@ -73,6 +74,7 @@ describe.each(OrchestratorMcpFailure.fields.code.literals)("peer failure policy 
 
   it("tells shared task checks whether the peer failure implies protocol skew", () => {
     expect(policy.impliesProtocolSkew).toBe(skew);
+    expect(isPeerDecodeFailure(failure)).toBe(health === "unreadable" || health === "version_skew");
   });
 
   it("tells workflows whether to retry", () => {

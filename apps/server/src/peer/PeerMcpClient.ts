@@ -106,6 +106,19 @@ interface PeerCallInput<S extends Schema.Decoder<unknown>> extends PeerRequestOp
   readonly ignorableArguments?: ReadonlyArray<string>;
 }
 
+/** Result of a peer call alongside the peer's resolved server version, when resolution succeeded. */
+export type PeerVersionedCallResult<A> =
+  | {
+      readonly _tag: "Success";
+      readonly value: A;
+      readonly serverVersion: string;
+    }
+  | {
+      readonly _tag: "Failure";
+      readonly failure: OrchestratorMcpFailure;
+      readonly serverVersion: string | undefined;
+    };
+
 export class PeerMcpClient extends Context.Service<
   PeerMcpClient,
   {
@@ -113,6 +126,13 @@ export class PeerMcpClient extends Context.Service<
     readonly call: <S extends Schema.Decoder<unknown>>(
       input: PeerCallInput<S>,
     ) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    /**
+     * Calls `tool` on the peer and returns its decoded result or failure alongside the server
+     * version that `PeerLinks.resolve` observed for that exact call.
+     */
+    readonly callWithVersion: <S extends Schema.Decoder<unknown>>(
+      input: PeerCallInput<S>,
+    ) => Effect.Effect<PeerVersionedCallResult<S["Type"]>>;
     /**
      * `call` for the server's own background work, which skips a peer that does not have `tool`,
      * such as one running an older version: none then, and the link counts as answering.
@@ -128,6 +148,7 @@ export class PeerMcpClient extends Context.Service<
     ) => Effect.Effect<{
       readonly failure: OrchestratorMcpFailure;
       readonly peerVersionMatches: boolean;
+      readonly serverVersion: string | undefined;
     }>;
   }
 >()("t3/peer/PeerMcpClient") {}
@@ -810,39 +831,10 @@ const make = Effect.gen(function* () {
    * The peer's result decoded with `success`, or none when the peer has no such tool. Its callers
    * own the span and record the outcome on the link.
    */
-  const request = Effect.fnUntraced(function* (input: PeerCallInput<Schema.Decoder<unknown>>) {
-    const resolved = yield* links
-      .resolve(input.environmentId)
-      .pipe(Effect.mapError((error) => fromLinkError(error, input.tool)));
-    const peer: Peer = {
-      link: resolved.link,
-      environmentId: input.environmentId,
-      key: `${input.environmentId} ${resolved.url}`,
-      label: resolved.link.label,
-      url: resolved.url,
-      token: resolved.token,
-      serverVersion: resolved.serverVersion,
-      callHeaders: {
-        [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
-        ...(input.sender === undefined
-          ? {}
-          : {
-              [McpInvocationContext.SENDER_THREAD_HEADER]: [
-                input.sender.environmentId,
-                input.sender.threadId,
-                Array.from(input.sender.title).slice(0, SENDER_TITLE_MAX_LENGTH).join(""),
-              ]
-                .map((part) => encodeURIComponent(part.toWellFormed()))
-                .join("/"),
-              ...(input.sender.drains === true
-                ? { [McpInvocationContext.SENDER_DRAINS_HEADER]: "1" }
-                : {}),
-            }),
-        ...(input.demandId === undefined
-          ? {}
-          : { [McpInvocationContext.DEMAND_HEADER]: input.demandId }),
-      },
-    };
+  const sendRequest = Effect.fnUntraced(function* (
+    peer: Peer,
+    input: PeerCallInput<Schema.Decoder<unknown>>,
+  ) {
     const { response } = yield* send(
       peer,
       Effect.map(checkedCall(peer, input), ({ sessionId, toolArguments }) => ({
@@ -909,32 +901,114 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const recorded = <A>(
-    effect: Effect.Effect<A, OrchestratorMcpFailure>,
-    input: { readonly environmentId: EnvironmentId },
-  ) =>
-    effect.pipe(
-      Effect.tapError((error) =>
-        links.recordOutcome(input.environmentId, { error: error.message }),
-      ),
-      Effect.tap(() => links.recordOutcome(input.environmentId, { error: null })),
+  const requestWithVersion = Effect.fnUntraced(function* (
+    input: PeerCallInput<Schema.Decoder<unknown>>,
+  ): Effect.fn.Return<
+    | {
+        readonly _tag: "Success";
+        readonly result: Result.Result<Option.Option<unknown>, OrchestratorMcpFailure>;
+        readonly serverVersion: string;
+      }
+    | {
+        readonly _tag: "Failure";
+        readonly failure: OrchestratorMcpFailure;
+        readonly serverVersion: string | undefined;
+      }
+  > {
+    const resolved = yield* links.resolve(input.environmentId).pipe(
+      Effect.mapError((error) => fromLinkError(error, input.tool)),
+      Effect.result,
     );
+    if (resolved._tag === "Failure") {
+      yield* links.recordOutcome(input.environmentId, { error: resolved.failure.message });
+      return { _tag: "Failure", failure: resolved.failure, serverVersion: undefined };
+    }
+    const peer: Peer = {
+      link: resolved.success.link,
+      environmentId: input.environmentId,
+      key: `${input.environmentId} ${resolved.success.url}`,
+      label: resolved.success.link.label,
+      url: resolved.success.url,
+      token: resolved.success.token,
+      serverVersion: resolved.success.serverVersion,
+      callHeaders: {
+        [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
+        ...(input.sender === undefined
+          ? {}
+          : {
+              [McpInvocationContext.SENDER_THREAD_HEADER]: [
+                input.sender.environmentId,
+                input.sender.threadId,
+                Array.from(input.sender.title).slice(0, SENDER_TITLE_MAX_LENGTH).join(""),
+              ]
+                .map((part) => encodeURIComponent(part.toWellFormed()))
+                .join("/"),
+              ...(input.sender.drains === true
+                ? { [McpInvocationContext.SENDER_DRAINS_HEADER]: "1" }
+                : {}),
+            }),
+        ...(input.demandId === undefined
+          ? {}
+          : { [McpInvocationContext.DEMAND_HEADER]: input.demandId }),
+      },
+    };
+    const outcome = yield* sendRequest(peer, input).pipe(Effect.result);
+    if (outcome._tag === "Failure") {
+      yield* links.recordOutcome(input.environmentId, { error: outcome.failure.message });
+      return { _tag: "Failure", failure: outcome.failure, serverVersion: peer.serverVersion };
+    }
+    yield* links.recordOutcome(input.environmentId, { error: null });
+    return { _tag: "Success", result: outcome.success, serverVersion: peer.serverVersion };
+  });
+
+  const executeCall = Effect.fnUntraced(function* <S extends Schema.Decoder<unknown>>(
+    input: PeerCallInput<S>,
+  ): Effect.fn.Return<PeerVersionedCallResult<S["Type"]>> {
+    const outcome = yield* requestWithVersion(input);
+    if (outcome._tag === "Failure") return outcome;
+    if (outcome.result._tag === "Failure") {
+      return {
+        _tag: "Failure",
+        failure: outcome.result.failure,
+        serverVersion: outcome.serverVersion,
+      };
+    }
+    if (Option.isNone(outcome.result.success)) {
+      return {
+        _tag: "Failure",
+        failure: new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Tool '${input.tool}' not found`,
+        }),
+        serverVersion: outcome.serverVersion,
+      };
+    }
+    return {
+      _tag: "Success",
+      value: outcome.result.success.value as S["Type"],
+      serverVersion: outcome.serverVersion,
+    };
+  });
 
   const call: PeerMcpClient["Service"]["call"] = Effect.fn("PeerMcpClient.call")(function* (input) {
-    const result = yield* recorded(request(input), input).pipe(Effect.flatMap(Effect.fromResult));
-    if (Option.isNone(result)) {
-      return yield* new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: `Tool '${input.tool}' not found`,
-      });
-    }
-    return result.value;
+    const outcome = yield* executeCall(input);
+    return outcome._tag === "Success" ? outcome.value : yield* outcome.failure;
+  });
+
+  const callWithVersion: PeerMcpClient["Service"]["callWithVersion"] = Effect.fn(
+    "PeerMcpClient.callWithVersion",
+  )(function* (input) {
+    return yield* executeCall(input);
   });
 
   const callIfAvailable: PeerMcpClient["Service"]["callIfAvailable"] = Effect.fn(
     "PeerMcpClient.callIfAvailable",
   )(function* (input) {
-    return yield* recorded(request(input), input).pipe(Effect.flatMap(Effect.fromResult));
+    const outcome = yield* requestWithVersion(input);
+    if (outcome._tag === "Failure") return yield* outcome.failure;
+    return (yield* Effect.fromResult(outcome.result)) as Option.Option<
+      (typeof input)["success"]["Type"]
+    >;
   });
 
   const recordResultSchemaFailure: PeerMcpClient["Service"]["recordResultSchemaFailure"] =
@@ -948,15 +1022,18 @@ const make = Effect.gen(function* () {
         }));
         const failure = yield* resultSchemaFailure(Option.getOrUndefined(peer), tool, schemaPath);
         yield* links.recordOutcome(environmentId, { error: failure.message });
+        const serverVersion = Option.getOrUndefined(
+          Option.map(peer, (resolvedPeer) => resolvedPeer.serverVersion),
+        );
         return {
           failure,
-          peerVersionMatches:
-            Option.isSome(peer) && peerVersionOrder(peer.value.serverVersion) === 0,
+          peerVersionMatches: serverVersion !== undefined && peerVersionOrder(serverVersion) === 0,
+          serverVersion,
         };
       },
     );
 
-  return PeerMcpClient.of({ call, callIfAvailable, recordResultSchemaFailure });
+  return PeerMcpClient.of({ call, callWithVersion, callIfAvailable, recordResultSchemaFailure });
 });
 
 export const layer = Layer.effect(PeerMcpClient, make);

@@ -45,6 +45,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
+import packageJson from "../../package.json" with { type: "json" };
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import {
   HERE_ENVIRONMENT_ID,
@@ -2189,13 +2190,24 @@ const linkedPeersListing = (
             } as never),
         }),
         Layer.mock(PeerMcpClient.PeerMcpClient)({
-          call: ({ environmentId }) => {
+          callWithVersion: ({ environmentId }) => {
             const task = taskOn(environmentId);
             return task === null
-              ? off
+              ? Effect.succeed({
+                  _tag: "Failure" as const,
+                  failure: new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "It is off.",
+                  }),
+                  serverVersion: undefined,
+                })
               : (Effect.succeed({
-                  tasks: [{ scheduledTaskId: "scheduled-task:shared", ...task }],
-                  claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+                  _tag: "Success" as const,
+                  value: {
+                    tasks: [{ scheduledTaskId: "scheduled-task:shared", ...task }],
+                    claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+                  },
+                  serverVersion: packageJson.version,
                 }) as never);
           },
           callIfAvailable: ({ environmentId, arguments: args }) =>
@@ -3538,6 +3550,181 @@ it.effect.each([
     ),
 );
 
+const NODE_A = "environment-node-a";
+const NODE_B = "environment-node-b";
+const NODE_C = "environment-node-c";
+
+it.effect.each([
+  {
+    name: "2-node fleet with unreadable task list on all links",
+    order: [NODE_A, NODE_B] as const,
+    unreadablePeers: [NODE_A, NODE_B] as const,
+    mode: "nullList" as const,
+    claimsFail: false,
+  },
+  {
+    name: "2-node fleet with framing errors on all links during check and claim",
+    order: [NODE_A, NODE_B] as const,
+    unreadablePeers: [NODE_A, NODE_B] as const,
+    mode: "framing" as const,
+    claimsFail: true,
+  },
+  {
+    name: "3-node fleet with unreadable task list on one peer",
+    order: [NODE_A, NODE_B, NODE_C] as const,
+    unreadablePeers: [NODE_C] as const,
+    mode: "nullList" as const,
+    claimsFail: false,
+  },
+  {
+    name: "3-node fleet with framing errors on all links during check",
+    order: [NODE_A, NODE_B, NODE_C] as const,
+    unreadablePeers: [NODE_A, NODE_B, NODE_C] as const,
+    mode: "framing" as const,
+    claimsFail: false,
+  },
+])(
+  "same-version $name runs rank-0 with zero other_version stand-downs and zero duplicate runs",
+  ({ order, unreadablePeers, mode, claimsFail }) =>
+    Effect.gen(function* () {
+      const fleetOrder: ReadonlyArray<string> = order;
+      const brokenPeers = new Set<string>(unreadablePeers);
+      const claimsByPeer = new Map<string, string>();
+      const ranByMachine = new Map<string, number>();
+      const otherVersionSkips: Array<string> = [];
+
+      for (const localId of fleetOrder) {
+        const toServiceId = (id: string) => (id === localId ? HERE_ENVIRONMENT_ID : id);
+        const fromServiceId = (id: string) => (id === HERE_ENVIRONMENT_ID ? localId : id);
+        const rank = fleetOrder.indexOf(localId);
+        const orientedOrder = fleetOrder.map(toServiceId);
+        const activated = yield* Deferred.make<void>();
+        const launches = yield* Queue.unbounded<unknown>();
+        const peerCheck = SharedTaskPeerCheck.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(PeerLinks.PeerLinks)({
+                enabled: Effect.succeed(true),
+                listStored: Effect.succeed([]),
+                get: (environmentId) =>
+                  Effect.succeedSome({
+                    environmentId,
+                    expiresAt: DateTime.makeUnsafe("2100-01-01T00:00:00Z"),
+                  } as never),
+              }),
+              Layer.mock(PeerMcpClient.PeerMcpClient)({
+                callWithVersion: ({ environmentId }) => {
+                  if (brokenPeers.has(environmentId)) {
+                    return mode === "framing"
+                      ? Effect.succeed({
+                          _tag: "Failure" as const,
+                          failure: new OrchestratorMcpFailure({
+                            code: "peer_framing_error",
+                            executed: "unknown",
+                            message: "Truncated MCP response.",
+                          }),
+                          serverVersion: packageJson.version,
+                        })
+                      : (Effect.succeed({
+                          _tag: "Success" as const,
+                          value: { tasks: null },
+                          serverVersion: packageJson.version,
+                        }) as never);
+                  }
+                  const ran = (ranByMachine.get(environmentId) ?? 0) > 0;
+                  return Effect.succeed({
+                    _tag: "Success" as const,
+                    value: {
+                      tasks: [
+                        {
+                          scheduledTaskId: "scheduled-task:shared",
+                          lastRun: ran
+                            ? { at: iso(DUE), outcome: "completed", occurrence: iso(DUE) }
+                            : null,
+                        },
+                      ],
+                      claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+                    },
+                    serverVersion: packageJson.version,
+                  }) as never;
+                },
+                recordResultSchemaFailure: (_environmentId, tool, schemaPath) =>
+                  Effect.succeed({
+                    failure: new OrchestratorMcpFailure({
+                      code: "peer_schema_error",
+                      executed: "unknown",
+                      tool,
+                      schemaPath,
+                      message: "The linked task list is unreadable.",
+                    }),
+                    peerVersionMatches: true,
+                    serverVersion: packageJson.version,
+                  }),
+                callIfAvailable: ({ environmentId, arguments: args }) => {
+                  if (claimsFail) {
+                    return Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "peer_framing_error",
+                        executed: "unknown",
+                        message: "Truncated MCP claim response.",
+                      }),
+                    );
+                  }
+                  const holderId = fromServiceId((args as { holder: string }).holder);
+                  const current = claimsByPeer.get(environmentId) ?? holderId;
+                  claimsByPeer.set(environmentId, current);
+                  return Effect.succeedSome({ holder: toServiceId(current) }) as never;
+                },
+              }),
+            ),
+          ),
+        );
+        yield* withService(
+          (service, sql) =>
+            Effect.gen(function* () {
+              yield* service.upsert(
+                upsertInput({
+                  shared: oneMachineShared(orientedOrder),
+                  schedule: { type: "interval", everyMs: HOUR_MS },
+                }),
+                ScheduledTaskService.CHANGED_IN_APP,
+              );
+              const scenario = { sql, ...(yield* watchTicks(service, activated)) };
+              const turns = rank === 0 ? 1 : 2;
+              for (let step = 0; step < turns; step++) yield* fireWhenDue(scenario);
+              const launchCount = yield* Queue.size(launches);
+              ranByMachine.set(localId, launchCount);
+              if (launchCount > 0 && !claimsByPeer.has(localId)) {
+                claimsByPeer.set(localId, localId);
+              }
+              const runs = (yield* service.listRuns({
+                id: "scheduled-task:shared" as ScheduledTaskId,
+              })).runs;
+              if (runs.some((run) => run.skipReason === "other_version")) {
+                otherVersionSkips.push(localId);
+              }
+              expect(
+                (yield* taskOf(service))?.lastOneMachineDecision?.otherVersion,
+              ).toBeUndefined();
+            }).pipe(Effect.scoped),
+          [repoProject, plainProject],
+          {
+            peerCheck,
+            activation: Deferred.await(activated),
+            launch: (input) =>
+              Queue.offer(launches, input).pipe(
+                Effect.as({ threadId: `thread-${localId}` } as never),
+              ),
+          },
+        );
+      }
+
+      expect(otherVersionSkips).toEqual([]);
+      expect(ranByMachine.get(order[0]!)).toBe(1);
+      expect([...ranByMachine.values()].reduce((sum, count) => sum + count, 0)).toBe(1);
+    }),
+);
+
 it.effect("an unreadable older peer blocks a one-machine scheduled occurrence", () =>
   Effect.gen(function* () {
     const activated = yield* Deferred.make<void>();
@@ -3556,7 +3743,12 @@ it.effect("an unreadable older peer blocks a one-machine scheduled occurrence", 
               } as never),
           }),
           Layer.mock(PeerMcpClient.PeerMcpClient)({
-            call: () => Effect.succeed({ tasks: [{ id: "scheduled-task:shared" }] }) as never,
+            callWithVersion: () =>
+              Effect.succeed({
+                _tag: "Success" as const,
+                value: { tasks: [{ id: "scheduled-task:shared" }] },
+                serverVersion: "0.0.1",
+              }) as never,
             // A legacy peer names neither the current id field nor the claim protocol.
             recordResultSchemaFailure: () =>
               Effect.succeed({
@@ -3565,6 +3757,7 @@ it.effect("an unreadable older peer blocks a one-machine scheduled occurrence", 
                   message: "The linked task entry is unreadable.",
                 }),
                 peerVersionMatches: false,
+                serverVersion: "0.0.1",
               }),
             callIfAvailable: ({ arguments: args }) =>
               Ref.update(peerCalls, (count) => count + 1).pipe(

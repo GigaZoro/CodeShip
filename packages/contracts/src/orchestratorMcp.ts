@@ -1921,9 +1921,27 @@ export const OrchestratorMcpFleetPause = Schema.Struct({
 });
 export type OrchestratorMcpFleetPause = typeof OrchestratorMcpFleetPause.Type;
 
+export const OrchestratorMcpFleetPauseUnverifiedStartupLink = Schema.Struct({
+  environmentId: EnvironmentId,
+  label: Schema.String,
+  /** Normalized failure code from the failed startup pause decode. */
+  code: Schema.String,
+  error: Schema.String,
+  checkedAt: IsoDateTime,
+});
+export type OrchestratorMcpFleetPauseUnverifiedStartupLink =
+  typeof OrchestratorMcpFleetPauseUnverifiedStartupLink.Type;
+
 /** The latest pause, or null when none was ever requested. */
 export const OrchestratorMcpFleetPauseResult = Schema.Struct({
   pause: Schema.NullOr(OrchestratorMcpFleetPause),
+  /**
+   * Reachable linked machines whose startup pause read failed to decode before launches were
+   * released, cleared once a later reconcile verifies each link. Absent from older servers.
+   */
+  unverifiedStartupLinks: Schema.optional(
+    Schema.Array(OrchestratorMcpFleetPauseUnverifiedStartupLink),
+  ),
 });
 export type OrchestratorMcpFleetPauseResult = typeof OrchestratorMcpFleetPauseResult.Type;
 

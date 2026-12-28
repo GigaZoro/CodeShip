@@ -1,6 +1,7 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { PeerLinkError } from "@t3tools/contracts/peerLink";
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
@@ -697,6 +698,7 @@ it.effect.each([
         ).toMatchObject({
           failure: { code: "version_mismatch", message },
           peerVersionMatches: false,
+          serverVersion,
         });
         expect(yield* listed).toEqual({ lastError: message, versionWarning: message });
         // Once it is seen on another version, by a call or by the list, an outage does not bring the warning back.
@@ -2013,6 +2015,121 @@ it.effect.each([
         expect(methods).toEqual(["initialize"]);
         expect(failure).toMatchObject(expected);
         expect(classifyPeerFailure(failure).postDispatchOutcomeUnknown).toBe(false);
+      }),
+    ),
+);
+
+it.effect(
+  "callWithVersion returns the resolved serverVersion on success and post-resolve failure, and undefined on resolve failure",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const box = descriptorOf("environment-box", "Box");
+        let mode: "ok" | "framing" | "unreachable" = "ok";
+        const http = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const { method } = JSON.parse(
+              request.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(request.body.body)
+                : "{}",
+            ) as { method: string };
+            if (method === "initialize") {
+              return HttpClientResponse.fromWeb(
+                request,
+                new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 0,
+                    result: { protocolVersion: "2025-06-18" },
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      "mcp-session-id": "s-versioned",
+                      "content-type": "application/json",
+                    },
+                  },
+                ),
+              );
+            }
+            if (method === "notifications/initialized") {
+              return HttpClientResponse.fromWeb(request, new Response("", { status: 202 }));
+            }
+            const body =
+              mode === "framing"
+                ? "{truncated"
+                : JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    result: {
+                      content: [{ type: "text", text: JSON.stringify({ modes: "plan" }) }],
+                    },
+                  });
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(body, { headers: { "content-type": "application/json" } }),
+            );
+          }),
+        );
+        const context = yield* Layer.build(
+          PeerMcpClient.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(HttpClient.HttpClient, http),
+                Layer.mock(PeerLinks.PeerLinks)({
+                  resolve: (environmentId) =>
+                    mode === "unreachable"
+                      ? Effect.fail(
+                          new PeerLinkError({ reason: "unreachable", message: "Peer offline." }),
+                        )
+                      : Effect.succeed({
+                          link: {
+                            environmentId,
+                            label: box.label,
+                            urls: ["https://peer.example"],
+                            access: "auto",
+                            linkedAt: DateTime.makeUnsafe(0),
+                            expiresAt: DateTime.makeUnsafe(1),
+                            lastReachedAt: null,
+                            lastError: null,
+                          },
+                          url: "https://peer.example",
+                          token: "fixture",
+                          serverVersion: "2.3.4",
+                          capabilities: box.capabilities,
+                        }),
+                  recordOutcome: () => Effect.void,
+                }),
+              ),
+            ),
+          ),
+        );
+        const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+        const call = () =>
+          client.callWithVersion({
+            environmentId: box.environmentId,
+            tool: "probe",
+            arguments: {},
+            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+            success: Result,
+          });
+        expect(yield* call()).toEqual({
+          _tag: "Success",
+          value: { modes: "plan" },
+          serverVersion: "2.3.4",
+        });
+        mode = "framing";
+        expect(yield* call()).toMatchObject({
+          _tag: "Failure",
+          failure: { code: "peer_framing_error" },
+          serverVersion: "2.3.4",
+        });
+        mode = "unreachable";
+        expect(yield* call()).toMatchObject({
+          _tag: "Failure",
+          failure: { code: "unreachable" },
+          serverVersion: undefined,
+        });
       }),
     ),
 );
