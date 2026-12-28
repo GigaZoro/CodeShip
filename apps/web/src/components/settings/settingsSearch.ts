@@ -262,16 +262,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["disk storage branch checkout unload resume saved local parked release restore"],
   },
   {
-    id: "storage-worktree-keep-when",
-    targetId: "storage-worktrees",
-    title: msg("Keep worktrees with local changes"),
-    to: "/settings/maintenance",
-    scope: "project-defaults",
-    searchTerms: [
-      "any local files uncommitted changes edited tracked files ignored env build output cleanup",
-    ],
-  },
-  {
     id: "storage-delete-now",
     title: msg("Delete now"),
     to: "/settings/maintenance",
@@ -1949,6 +1939,7 @@ const MOVED_SECTION_ANCHORS: Readonly<Record<string, SettingsPath>> = {
 };
 
 const CONSOLIDATED_SETTING_ANCHORS: Readonly<Record<string, string>> = {
+  "storage-worktree-keep-when": "storage-worktrees",
   "usage-limits": "recovery",
   "auto-resume-limited-threads": "usage-limit-recovery",
   "snooze-limited-threads": "usage-limit-recovery",
