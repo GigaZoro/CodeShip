@@ -34,7 +34,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { freeWindowsSpawnLock, joinWindowsSpawnLock, lockedSource } from "./windowsSpawnLock.ts";
+import { freeWindowsSpawnLock, lockedSource, windowsSpawnLock } from "./windowsSpawnLock.ts";
 
 const STOP_TREE_TIMEOUT_MS = 30_000;
 
@@ -795,7 +795,7 @@ const connect = (): Connection => {
   const worker = new NodeWorkerThreads.Worker(workerSource, {
     eval: true,
     env: NodeWorkerThreads.SHARE_ENV,
-    workerData: { lock: joinWindowsSpawnLock() },
+    workerData: { lock: windowsSpawnLock },
   });
   // Node sets worker.threadId to -1 after exit, but the lock still holds its original id.
   const { threadId } = worker;

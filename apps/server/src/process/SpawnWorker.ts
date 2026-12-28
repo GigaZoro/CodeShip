@@ -16,7 +16,7 @@ import {
 } from "@t3tools/shared/windowsProcessTreeScript";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 
-import { freeWindowsSpawnLock, joinWindowsSpawnLock, lockedSource } from "./windowsSpawnLock.ts";
+import { freeWindowsSpawnLock, lockedSource, windowsSpawnLock } from "./windowsSpawnLock.ts";
 
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
@@ -501,7 +501,7 @@ class SpawnWorker {
     this.pool = pool;
     this.worker = new NodeWorkerThreads.Worker(workerSource, {
       eval: true,
-      workerData: { lock: pool.platform === "win32" ? joinWindowsSpawnLock() : undefined },
+      workerData: { lock: pool.platform === "win32" ? windowsSpawnLock : undefined },
     });
     this.threadId = this.worker.threadId;
     this.worker.on("message", (message: FromWorker) => this.onMessage(message));

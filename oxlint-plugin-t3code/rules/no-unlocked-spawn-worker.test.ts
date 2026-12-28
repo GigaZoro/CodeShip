@@ -42,7 +42,7 @@ describe("t3code/no-unlocked-spawn-worker", () => {
       \`;
     `,
     (output) => {
-      assert.match(output, /joinWindowsSpawnLock/);
+      assert.match(output, /windowsSpawnLock/);
     },
   );
 });
