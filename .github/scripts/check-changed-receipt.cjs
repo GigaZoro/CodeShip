@@ -157,7 +157,8 @@ function recordPass(cwd, tree, base, run) {
 }
 
 // The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that recorded them:
-// one by an older check:changed did not, and a pass of another commit with the same tree replaces this one's.
+// one with no test step or by an older check:changed did not, and a pass of another commit with the same tree
+// replaces this one's.
 function checkedTests(cwd, commit, base) {
   const tree = rerunAfterTimeout(() =>
     git(cwd, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`]),

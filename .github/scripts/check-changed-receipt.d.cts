@@ -5,12 +5,11 @@ export interface CheckedTests {
   readonly passed: ReadonlyArray<string>;
   readonly skipped: ReadonlyArray<string>;
 }
-export function recordPass(
-  cwd: string,
-  tree: string,
-  base: string,
-  run?: CheckedTests & { readonly commit: string },
-): void;
+/** The test files a pass ran, with the commit HEAD was at while they ran. */
+export interface CheckedRun extends CheckedTests {
+  readonly commit: string;
+}
+export function recordPass(cwd: string, tree: string, base: string, run?: CheckedRun): void;
 export function checkedTests(cwd: string, commit: string, base: string): CheckedTests | undefined;
 export function requirePass(cwd: string, localSha: string, remoteSha: string): void;
 export function sweepStaleTempDirs(options?: {

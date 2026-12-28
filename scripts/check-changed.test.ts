@@ -5397,6 +5397,12 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     // Windows gives a finished step's pid to the next process at once, so a pid-named record could be replaced.
     const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => ${CALLER_SETTINGS}.test(name)));
     fs.writeFileSync(path.join(process.env.RECORDS, randomUUID() + '.json'), JSON.stringify({ args, cwd: process.cwd(), settings, workers: process.env.T3CODE_TEST_MAX_WORKERS }), { flag: 'wx' });
+    const moveHead = () => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', 'commit', '--allow-empty', '-m', 'move HEAD']);
+    // The node:test step ends before the Vitest step starts, and the render budget step starts after it ended.
+    if (process.env.MOVE_HEAD === 'around the tests') {
+      if (args.slice(0, 3).join(' ') === 'exec node --test') moveHead();
+      if (args.slice(0, 3).join(' ') === 'exec node scripts/render-metrics.ts') execFileSync('git', ['reset', '--soft', 'HEAD~1']);
+    }
     const edit = args[0] === process.env.EDIT_STEP || args.includes(process.env.EDIT_STEP);
     if (edit && !args.includes('test-cache')) {
       fs.mkdirSync(path.dirname(process.env.EDIT_FILE), { recursive: true });
@@ -5407,9 +5413,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       if (process.env.TEST_STEP_LOADS) {
         await (await import(pathToFileURL(path.resolve(process.env.TEST_STEP_LOADS)).href)).default;
       }
-      if (process.env.MOVE_HEAD) {
-        execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', 'commit', '--allow-empty', '-m', 'move HEAD']);
-      }
+      if (process.env.MOVE_HEAD === 'during the tests') moveHead();
       const result = spawnSync(process.execPath, [fileURLToPath(import.meta.resolve('vite-plus/bin')), ...args], {
         stdio: 'inherit',
       });
@@ -7277,7 +7281,7 @@ it("discards test results recorded while HEAD moved, and replays them at a commi
   using project = launcherFixture();
   project.write("fixture.test.ts", `import { it } from "vite-plus/test"; it("passes", () => {});`);
 
-  const first = project.run("", "", project.source, [], { MOVE_HEAD: "1" });
+  const first = project.run("", "", project.source, [], { MOVE_HEAD: "during the tests" });
   expect(first.status, first.stdout + first.stderr).toBe(1);
   expect(first.stdout).toContain("FAIL  test (1 files)");
   expect(summaryOf(first.stdout)).toContain("HEAD, which moved from");
@@ -7862,6 +7866,27 @@ it("keeps in the pass receipt what became of each test file, whatever a test pri
   expect(cacheHits(replayedGroups)).toBeGreaterThan(cacheHits(first));
   expect(replayedGroups.stdout).not.toContain("Checks passed with the previous run's summary.");
   expect(takeReceipts()).toEqual(expected);
+});
+
+it("records the test files of a pass for the commit their tests ran at, not the one HEAD is back at when the run ends", () => {
+  using project = launcherFixture();
+  project.write("fixture.test.ts", 'import { it } from "vite-plus/test"; it("passes", () => {});');
+  project.write(".github/scripts/first.test.cjs", "");
+  project.write("scripts/render-metrics.ts", "export {};\n");
+  const head = project.git("rev-parse", "HEAD").toString().trim();
+
+  const result = project.run("", "", project.source, [], { MOVE_HEAD: "around the tests" });
+
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(project.git("rev-parse", "HEAD").toString().trim()).toBe(head);
+  const ranAt = project.git("rev-parse", "HEAD@{1}").toString().trim();
+  expect(ranAt).not.toBe(head);
+  const receipts = NodePath.join(project.root, ".git/t3-check-changed/passed");
+  expect(
+    NodeFS.readdirSync(receipts).map((name) =>
+      JSON.parse(NodeFS.readFileSync(NodePath.join(receipts, name), "utf8")),
+    ),
+  ).toEqual([{ commit: ranAt, passed: ["fixture.test.ts"], skipped: [] }]);
 });
 
 it("narrows runtime importer fan-out for provably erased type-only edits while retaining typecheck, colocated/source-reading tests, push gate receipt, and fail-open behavior", () => {
