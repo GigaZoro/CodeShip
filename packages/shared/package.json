@@ -508,6 +508,10 @@
       "types": "./src/testing/finishedLines.ts",
       "import": "./src/testing/finishedLines.ts"
     },
+    "./testing/lineReader": {
+      "types": "./src/testing/lineReader.ts",
+      "import": "./src/testing/lineReader.ts"
+    },
     "./testing/freedProcessGroups": {
       "types": "./src/testing/freedProcessGroups.ts",
       "import": "./src/testing/freedProcessGroups.ts"

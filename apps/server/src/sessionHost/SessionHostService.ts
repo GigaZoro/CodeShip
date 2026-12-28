@@ -115,7 +115,6 @@ export interface SpawnSessionHostInput {
   readonly args: ReadonlyArray<string>;
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly orphanTtlMs?: number;
   readonly maxBufferBytes?: number;
   readonly maxBufferFrames?: number;
   readonly onStderr?: (chunk: string) => void;
@@ -767,7 +766,7 @@ const make = Effect.gen(function* () {
       args: [...input.args],
       cwd: input.cwd,
       env: sanitizeEnv(input.env),
-      orphanTtlMs: input.orphanTtlMs ?? DEFAULT_ORPHAN_TTL_MS,
+      orphanTtlMs: DEFAULT_ORPHAN_TTL_MS,
       maxBufferBytes: input.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES,
       maxBufferFrames: input.maxBufferFrames ?? DEFAULT_MAX_BUFFER_FRAMES,
       readyFilePath,

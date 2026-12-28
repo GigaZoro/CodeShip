@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "@effect/vitest";
 import { HOLDER_LINES, holdProcessGroup } from "@t3tools/shared/processGroup";
 import { hostHoldsProcessGroups } from "@t3tools/shared/testing/freedProcessGroups";
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
@@ -908,9 +909,7 @@ describe("terminatePosixOwnedProcessTree", () => {
             (child.stdio[3] as NodeNet.Socket).end(HOLDER_LINES.quit);
           }),
         );
-        yield* Effect.callback<void>((resume) => {
-          child.stdout!.once("data", () => resume(Effect.void));
-        });
+        yield* Effect.promise(() => createLineReader(child.stdout!).nextLine());
         const controller = AcpSessionRuntime.makePosixProcessTreeController("linux");
         const rootPid = child.pid!;
 

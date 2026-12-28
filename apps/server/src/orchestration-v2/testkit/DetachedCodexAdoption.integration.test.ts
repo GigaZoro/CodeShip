@@ -17,6 +17,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -123,15 +124,16 @@ const answeredBeforeUpdateTranscript = () => {
 
 /** Lets the paused peer write its held frames and resolves once they are out. */
 const continuePeer = (controlPort: number) =>
-  Effect.callback<void, Error>((resume) => {
-    const socket = NodeNet.connect(controlPort, "127.0.0.1", () => socket.write("continue\n"));
-    socket.setEncoding("utf8");
-    socket.on("data", (data) => {
-      if (String(data).includes("done")) resume(Effect.void);
-    });
-    socket.on("error", (cause) => resume(Effect.fail(cause)));
-    return Effect.sync(() => socket.destroy());
-  });
+  Effect.acquireUseRelease(
+    Effect.sync(() => NodeNet.connect(controlPort, "127.0.0.1")),
+    (socket) =>
+      Effect.promise(async () => {
+        const reply = createLineReader(socket);
+        socket.write("continue\n");
+        assert.equal(await reply.nextLine(), "done");
+      }),
+    (socket) => Effect.sync(() => socket.destroy()),
+  );
 
 /** A real broker and a fake Codex app server that every server built by `serverLayer` shares. */
 const setUpAdoption = (transcriptLines: ReadonlyArray<string>) => {

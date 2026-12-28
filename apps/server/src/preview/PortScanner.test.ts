@@ -11,6 +11,7 @@ import {
 import * as ProcessGroup from "@t3tools/shared/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -1271,10 +1272,15 @@ const agentServer = () =>
       );
       const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
       child.once("error", (error) => resume(Effect.die(error)));
-      child.stdout?.once("data", (chunk) => {
-        const [pid, port] = String(chunk).trim().split(" ").map(Number);
-        resume(Effect.succeed({ child, pid: pid!, port: port!, exited }));
-      });
+      createLineReader(child.stdout!)
+        .nextLine()
+        .then(
+          (line) => {
+            const [pid, port] = line.split(" ").map(Number);
+            resume(Effect.succeed({ child, pid: pid!, port: port!, exited }));
+          },
+          (error) => resume(Effect.die(error)),
+        );
     }),
     ({ child, pid }) =>
       Effect.sync(() => {

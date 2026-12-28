@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import type * as NodeStream from "node:stream";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -21,6 +22,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -95,19 +97,7 @@ const sendBurst = (port: number): Promise<void> =>
     socket.resume();
   });
 
-const readNextLine = (stream: NodeJS.ReadableStream): Promise<string> =>
-  new Promise((resolve) => {
-    let buffer = "";
-    const onData = (chunk: Buffer | string) => {
-      buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      const nl = buffer.indexOf("\n");
-      if (nl !== -1) {
-        stream.off("data", onData);
-        resolve(buffer.slice(0, nl).replace(/\r$/, ""));
-      }
-    };
-    stream.on("data", onData);
-  });
+const readNextLine = (stream: NodeStream.Readable) => createLineReader(stream).nextLine();
 
 const makeRunningProjection = (input: {
   readonly threadId: ThreadId;

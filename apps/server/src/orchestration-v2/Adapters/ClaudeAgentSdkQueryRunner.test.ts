@@ -29,6 +29,7 @@ import { AGENT_NICE_INCREMENT, AgentScope } from "@t3tools/shared/AgentScope";
 import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { hostHoldsProcessGroups } from "@t3tools/shared/testing/freedProcessGroups";
 import { leaderLeavingChild } from "@t3tools/shared/testing/leftoverChild";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import { probeProcess } from "@t3tools/shared/processProbe";
 import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -1576,8 +1577,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           },
           () => exitHandled.resolve(),
         ) as NodeChildProcess.ChildProcess;
-        const started = new Promise<void>((resolve) => child.stdout!.once("data", () => resolve()));
-        yield* Effect.promise(() => started);
+        yield* Effect.promise(() => createLineReader(child.stdout!).nextLine());
 
         const group = -child.pid!;
         const signalsToGroup = (pid: number, signal: string | number | undefined) =>

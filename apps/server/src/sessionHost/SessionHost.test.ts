@@ -11,6 +11,7 @@ import * as NodeURL from "node:url";
 import { assert, describe, it } from "@effect/vitest";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 
@@ -94,56 +95,16 @@ stdinRl.on("line", (line) => {
 });
 `;
 
-const createLineReader = (stream: NodeJS.ReadableStream) => {
-  const buffered: Array<string> = [];
-  const waiters: Array<(line: string) => void> = [];
-  let partial = "";
-
-  stream.on("data", (chunk: Buffer | string) => {
-    partial += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    let newlineIndex = partial.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = partial.slice(0, newlineIndex).replace(/\r$/, "");
-      partial = partial.slice(newlineIndex + 1);
-      const waiter = waiters.shift();
-      if (waiter !== undefined) {
-        waiter(line);
-      } else {
-        buffered.push(line);
-      }
-      newlineIndex = partial.indexOf("\n");
-    }
-  });
-
-  return {
-    nextLine: (): Promise<string> => {
-      const next = buffered.shift();
-      if (next !== undefined) return Promise.resolve(next);
-      return new Promise<string>((resolve) => {
-        waiters.push(resolve);
-      });
-    },
-  };
+const sendControlCommand = async (port: number, command: string): Promise<string> => {
+  const socket = NodeNet.createConnection({ host: "127.0.0.1", port });
+  const reply = createLineReader(socket);
+  socket.write(`${command}\n`);
+  try {
+    return await reply.nextLine();
+  } finally {
+    socket.end();
+  }
 };
-
-const sendControlCommand = (port: number, command: string): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const socket = NodeNet.createConnection({ host: "127.0.0.1", port });
-    let response = "";
-    socket.once("error", reject);
-    socket.on("data", (chunk) => {
-      response += chunk.toString("utf8");
-      const nl = response.indexOf("\n");
-      if (nl !== -1) {
-        const line = response.slice(0, nl);
-        socket.end();
-        resolve(line);
-      }
-    });
-    socket.once("connect", () => {
-      socket.write(`${command}\n`);
-    });
-  });
 
 interface SpawnedTestBroker {
   readonly dir: string;
@@ -355,7 +316,8 @@ describe("Detached session host broker (__session-host)", () => {
   });
 
   it("auto-terminates child and unlinks socket when left detached past orphanTtlMs", async () => {
-    const host = await spawnTestBroker({ orphanTtlMs: 80 });
+    // Shorter than any attach, so this also fails if the limit runs before the first client.
+    const host = await spawnTestBroker({ orphanTtlMs: 1 });
     let childPid: number | null = null;
     try {
       const handle = await DetachedStdioHandle.connect({
@@ -817,20 +779,11 @@ describe("DetachedStdioHandle held output", () => {
     const socketPath = isWindowsHost
       ? resolveSessionHostSocketPath(dir, NodeCrypto.randomUUID(), HOST_PLATFORM)
       : NodePath.join(dir, "fake.sock");
-    const received: Array<{ type: string }> = [];
-    const receivedWaiters: Array<() => void> = [];
+    const client = Promise.withResolvers<ReturnType<typeof createLineReader>>();
     const sockets = new Set<NodeNet.Socket>();
     const server = NodeNet.createServer((socket) => {
       sockets.add(socket);
-      const reader = createLineReader(socket);
-      const readNext = (): void => {
-        void reader.nextLine().then((line) => {
-          received.push(JSON.parse(line) as { type: string });
-          for (const waiter of receivedWaiters.splice(0)) waiter();
-          readNext();
-        });
-      };
-      readNext();
+      client.resolve(createLineReader(socket));
       socket.write(messages.map((message) => `${JSON.stringify(message)}\n`).join(""));
     });
     await new Promise<void>((resolve, reject) => {
@@ -840,9 +793,11 @@ describe("DetachedStdioHandle held output", () => {
     return {
       socketPath,
       waitForReceived: async (type: string) => {
-        while (!received.some((message) => message.type === type)) {
-          await new Promise<void>((resolve) => receivedWaiters.push(resolve));
-        }
+        const reader = await client.promise;
+        let message: { type: string };
+        do {
+          message = JSON.parse(await reader.nextLine()) as typeof message;
+        } while (message.type !== type);
       },
       close: async () => {
         for (const socket of sockets) socket.destroy();

@@ -285,6 +285,7 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
 
   let activeClient: NodeNet.Socket | null = null;
   let orphanTimer: ReturnType<typeof setTimeout> | null = null;
+  let everAttached = false;
   let shuttingDown = false;
   let resolveDone: (() => void) | null = null;
   const donePromise = new Promise<void>((resolve) => {
@@ -538,9 +539,9 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
   const armOrphanTimer = () => {
     clearOrphanTimer();
     if (shuttingDown) return;
-    const ttlMs = childExited
-      ? Math.min(config.orphanTtlMs, POST_EXIT_IDLE_CAP_MS)
-      : config.orphanTtlMs;
+    // Until its first client the host is starting, not orphaned, so a short limit must not end it.
+    const idleMs = everAttached ? config.orphanTtlMs : DEFAULT_ORPHAN_TTL_MS;
+    const ttlMs = childExited ? Math.min(idleMs, POST_EXIT_IDLE_CAP_MS) : idleMs;
     orphanTimer = setTimeout(() => {
       void shutdown("SIGTERM", DEFAULT_TERMINATE_GRACE_MS);
     }, ttlMs);
@@ -608,6 +609,7 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
         }
 
         activeClient = socket;
+        everAttached = true;
         clearOrphanTimer();
 
         const oldestSeq = ringBuffer.length > 0 ? ringBuffer[0]!.frame.seq : latestSeq + 1;
