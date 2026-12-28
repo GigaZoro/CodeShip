@@ -25,6 +25,12 @@ const settle = (work: Promise<unknown>) =>
     () => undefined,
   );
 
+/** Its caller may no longer wait for an answer, and would not know of what still changed. */
+export const refuseExpired = (deadlineMs: number) => {
+  if (performance.now() < deadlineMs) return;
+  throw new DOMException("This browser request expired before it could start.", "TimeoutError");
+};
+
 /** Reserves control immediately, but drains running work before the new owner can act. */
 export class SessionControl {
   readonly agentId: string | null;
@@ -95,12 +101,7 @@ export class SessionControl {
     return this.enqueue(async () => {
       this.assertOpen();
       if (epoch !== this.epoch || !allowed()) throw new BrowserControlInterrupted();
-      if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
-        throw new DOMException(
-          "This browser request expired before it could start.",
-          "TimeoutError",
-        );
-      }
+      if (deadlineMs !== undefined) refuseExpired(deadlineMs);
       return run();
     });
   }

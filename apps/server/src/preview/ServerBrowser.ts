@@ -96,7 +96,7 @@ import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as HostSandboxProfiles from "../hostSandboxProfiles.ts";
 import { presentAsChrome, ServerBrowserContexts } from "./ServerBrowserContexts.ts";
-import { BrowserControlInterrupted, SessionControl } from "./SessionControl.ts";
+import { BrowserControlInterrupted, refuseExpired, SessionControl } from "./SessionControl.ts";
 import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNavigation.ts";
 
 const SERVER_HOST_CLIENT_ID = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
@@ -391,7 +391,7 @@ export class ServerBrowser extends Context.Service<
         readonly mimeType: string;
         readonly buffer: Buffer;
       }>;
-    }) => Effect.Effect<boolean>;
+    }) => Effect.Effect<boolean, ServerBrowserPage.ServerBrowserOperationError>;
     readonly openDownload: (input: {
       readonly threadId: string;
       readonly tabId: string;
@@ -1815,6 +1815,20 @@ const make = Effect.gen(function* () {
     for (const viewer of tab.viewers) viewer.push({ _tag: "fileChooserClosed", id: open.id });
   };
 
+  /**
+   * Answers the page's open picker, with no files to cancel it. The page gets them once: nobody is
+   * offered the picker from here on, not even after a failure, as the page can have them by then.
+   */
+  const giveFiles = async (
+    tab: ServerTab,
+    { chooser }: NonNullable<ServerTab["fileChooser"]>,
+    files: Extract<Parameters<FileChooser["setFiles"]>[0], ReadonlyArray<unknown>>,
+    options?: Parameters<FileChooser["setFiles"]>[1],
+  ) => {
+    closeFileChooser(tab);
+    if (files.length > 0) await chooser.setFiles(files, options);
+  };
+
   const setChooserFiles = async (
     input: Parameters<ServerBrowser["Service"]["answerFileChooser"]>[0],
   ) => {
@@ -1827,13 +1841,16 @@ const make = Effect.gen(function* () {
     return tab.control.human(open.offeredTo, async () => {
       if (tab.fileChooser !== open) return false;
       if (input.files.length > 0) {
-        await acts(tab, "viewer");
+        try {
+          await acts(tab, "viewer");
+        } catch (cause) {
+          // Nothing was sent. The viewer's client put the picker away as it answered.
+          pushFileChooser(tab);
+          throw cause;
+        }
         if (tab.fileChooser !== open) return false;
-        await open.chooser.setFiles(
-          open.chooser.isMultiple() ? [...input.files] : input.files.slice(0, 1),
-        );
       }
-      if (tab.fileChooser === open) closeFileChooser(tab);
+      await giveFiles(tab, open, open.chooser.isMultiple() ? input.files : input.files.slice(0, 1));
       return true;
     });
   };
@@ -1857,16 +1874,21 @@ const make = Effect.gen(function* () {
         tag: "PreviewAutomationExecutionError",
         message: "This file picker accepts one file.",
       });
-    if (input.paths.length > 0)
-      await open.chooser.setFiles([...input.paths], {
-        timeout: input.timeoutMs ?? NAVIGATION_TIMEOUT_MS,
-      });
-    if (tab.fileChooser === open) closeFileChooser(tab);
+    await giveFiles(tab, open, input.paths, { timeout: input.timeoutMs ?? NAVIGATION_TIMEOUT_MS });
     return undefined;
   };
 
   const answerFileChooser: ServerBrowser["Service"]["answerFileChooser"] = (input) =>
-    Effect.promise(() => setChooserFiles(input).catch(() => false));
+    Effect.tryPromise({
+      try: () => setChooserFiles(input),
+      catch: ServerBrowserPage.toOperationError,
+    }).pipe(
+      // The page is someone else's by now, and the picker with it.
+      Effect.catchIf(
+        (error) => error.tag === "PreviewAutomationControlInterruptedError",
+        () => Effect.succeed(false),
+      ),
+    );
 
   const openDownload: ServerBrowser["Service"]["openDownload"] = (input) =>
     Effect.sync(() => {
@@ -2304,13 +2326,14 @@ const make = Effect.gen(function* () {
 
   /**
    * Tells the desktop, which keeps a page quiet while the agent leads it, that what this step sends
-   * the page is the agent's. A step refused before it sends anything leaves the page as it was.
-   * `tab.control` runs one step at a time.
+   * the page is the agent's. A step refused before it sends anything leaves the page as it was, as
+   * does one whose time ran out behind other writes. `tab.control` runs one step at a time.
    */
-  const asAgentStep = async <A>(tab: ServerTab, run: () => Promise<A>) => {
+  const asAgentStep = async <A>(tab: ServerTab, deadlineMs: number, run: () => Promise<A>) => {
     if (!tab.desktop) return run();
     try {
       await runPromise(desktopChannel.agentStep(desktopKey(tab), true));
+      refuseExpired(deadlineMs);
       return await run();
     } finally {
       await runPromise(desktopChannel.agentStep(desktopKey(tab), false));
@@ -2321,9 +2344,14 @@ const make = Effect.gen(function* () {
    * Tells the desktop whose the next thing on the page is, where the commands it relays do not.
    * Comes right before that, once nothing can stop it: until then the page follows whoever used it
    * last. The window can hear of a new size sooner, so the desktop has to say that it heard this.
+   * An agent's page follows it no later than `untilMs`, when its caller may have given up.
    */
-  const acts = async (tab: ServerTab, by: "agent" | "viewer") => {
-    if (!tab.desktop || (await runPromise(desktopChannel.acted(desktopKey(tab), by)))) return;
+  const acts = async (
+    tab: ServerTab,
+    ...[by, untilMs]: readonly ["viewer", untilMs?: undefined] | readonly ["agent", untilMs: number]
+  ) => {
+    if (!tab.desktop || (await runPromise(desktopChannel.acted(desktopKey(tab), by, untilMs))))
+      return;
     throw new ServerBrowserPage.ServerBrowserOperationError({
       tag: "PreviewAutomationExecutionError",
       message: "The desktop app did not answer. Check the page before trying again.",
@@ -2819,7 +2847,10 @@ const make = Effect.gen(function* () {
           async () => {
             refuseBehindDialog(tab);
             if (existing) {
-              if (url) await asAgentStep(tab, () => navigate(tab, url, "load", navigationTimeout));
+              if (url)
+                await asAgentStep(tab, deadlineMs, () =>
+                  navigate(tab, url, "load", navigationTimeout),
+                );
             } else {
               // A failed open returns no tabId; a leftover hidden tab would block later reuse.
               await Promise.resolve(tab.initialNavigation)
@@ -2846,8 +2877,14 @@ const make = Effect.gen(function* () {
             if (reveal !== false) {
               // The page hears that it is seen now, or of its size there. Without `force`, a tab
               // on screen stays as it is, and nobody else has used a new one.
+              // A slow page's load can take all of the request's time: its tab still shows while
+              // the answer can arrive.
               if (existing && (reveal === true || !desktopChannel.isShown(tab))) {
-                await acts(tab, "agent");
+                await acts(
+                  tab,
+                  "agent",
+                  deadlineMs + PreviewAutomationBroker.HOST_RESPONSE_GRACE_MS / 2,
+                );
               }
               await runPromise(
                 manager.requestReveal({
@@ -2974,7 +3011,9 @@ const make = Effect.gen(function* () {
         const generation = tab.control.generation;
         const step = () => executeTabOperation(tab, request, deadlineMs);
         try {
-          return await (READ_OPERATIONS.has(request.operation) ? step() : asAgentStep(tab, step));
+          return await (READ_OPERATIONS.has(request.operation)
+            ? step()
+            : asAgentStep(tab, deadlineMs, step));
         } finally {
           if (generation !== tab.control.generation) ServerBrowserPage.invalidateRefs(tab.page);
         }
@@ -3005,7 +3044,7 @@ const make = Effect.gen(function* () {
       case "resize": {
         const setting = resolvePreviewViewport(input as PreviewAutomationResizeInput);
         // The window resizes the page, whose own resize handler then runs.
-        await acts(tab, "agent");
+        await acts(tab, "agent", deadlineMs);
         const from = fixedViewportSize(tab.setting);
         const to = fixedViewportSize(setting);
         const drawn = tab.desktopResize.promise;
@@ -3077,7 +3116,7 @@ const make = Effect.gen(function* () {
       case "setColorScheme": {
         const { colorScheme } = input as PreviewAutomationSetColorSchemeInput;
         // The window can apply it to the page before the server does.
-        await acts(tab, "agent");
+        await acts(tab, "agent", deadlineMs);
         const snapshot = await runPromise(
           manager.adjust({ threadId: tab.threadId, tabId: tab.tabId, colorScheme }),
         );

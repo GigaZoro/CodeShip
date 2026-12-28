@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { describe, expect } from "vite-plus/test";
+import { describe, expect, vi } from "vite-plus/test";
 
 import { DesktopBrowserChannel, layerFromPipes } from "./DesktopBrowserChannel.ts";
 
@@ -145,31 +145,35 @@ describe("DesktopBrowserChannel", () => {
   );
 
   describe("the word that someone acts on a page", () => {
-    /** Tells the desktop so for a tab it has, and what it wrote of that. */
+    const CALLER_WAIT_MS = 2_000;
+    /** Tells the desktop so for a tab it has, and what it wrote of that. `clock` starts at 0. */
     const tell = (options: Parameters<typeof connect>[0] = {}) =>
       Effect.gen(function* () {
+        const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+        yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
         const connection = yield* connect(options);
         const { channel, startWait, send, written } = connection;
         const attached = yield* startWait("tab-1");
         yield* send({ type: "attached", ...tab("tab-1") });
         yield* Fiber.join(attached);
-        const say = Effect.forkChild(channel.acted(tab("tab-1"), "agent"), {
-          startImmediately: true,
-        });
+        const say = (untilMs?: number) =>
+          Effect.forkChild(channel.acted(tab("tab-1"), "agent", untilMs), {
+            startImmediately: true,
+          });
         /** The number the desktop answers with. */
         const next = Effect.gen(function* () {
           let command = yield* Queue.take(written);
           while (command.type !== "acted") command = yield* Queue.take(written);
           return command.id;
         });
-        return { ...connection, say, next };
+        return { ...connection, say, next, clock };
       });
 
     it.effect("holds until the desktop says that it heard that one", () =>
       Effect.gen(function* () {
         const { say, next, send } = yield* tell();
-        const first = yield* say;
-        const second = yield* say;
+        const first = yield* say();
+        const second = yield* say();
         const [one, two] = [yield* next, yield* next];
         expect(one).not.toBe(two);
 
@@ -186,7 +190,7 @@ describe("DesktopBrowserChannel", () => {
         const { channel, say, next, send, written } = yield* tell();
         expect(yield* channel.acted(tab("other"), "agent")).toBe(false);
 
-        const left = yield* say;
+        const left = yield* say();
         yield* next;
         yield* send({ type: "detached", ...tab("tab-1") });
         expect(yield* Fiber.join(left)).toBe(false);
@@ -198,26 +202,26 @@ describe("DesktopBrowserChannel", () => {
     it.effect("fails when the desktop is gone, or cannot be told", () =>
       Effect.gen(function* () {
         const { say, next, closePipe } = yield* tell();
-        const waiting = yield* say;
+        const waiting = yield* say();
         yield* next;
         yield* closePipe;
         expect(yield* Fiber.join(waiting)).toBe(false);
 
         const broken = yield* tell({ refuse: "acted" });
-        expect(yield* Fiber.join(yield* broken.say)).toBe(false);
+        expect(yield* Fiber.join(yield* broken.say())).toBe(false);
       }),
     );
 
     it.effect("fails when the desktop does not answer in time", () =>
       Effect.gen(function* () {
         const { say, next, send } = yield* tell();
-        const slow = yield* say;
+        const slow = yield* say();
         const id = yield* next;
         yield* TestClock.adjust("5 seconds");
         expect(yield* Fiber.join(slow)).toBe(false);
         // Late, and of no use to the next one.
         yield* send({ type: "heard", ...tab("tab-1"), id });
-        const again = yield* say;
+        const again = yield* say();
         yield* next;
         yield* TestClock.adjust("4 seconds");
         expect(again.pollUnsafe()).toBeUndefined();
@@ -226,39 +230,62 @@ describe("DesktopBrowserChannel", () => {
       }),
     );
 
-    it.effect.each(["runs out of time", "is given up", "loses its tab"] as const)(
-      "never reaches the desktop once its wait %s behind a full pipe",
-      (how) =>
-        Effect.gen(function* () {
-          const drains = yield* Deferred.make<void>();
-          const { channel, say, send, startWait, written } = yield* tell({
-            beforeWrite: () => Deferred.await(drains),
-          });
-          yield* Effect.forkChild(channel.agentStep(tab("tab-2"), true), {
-            startImmediately: true,
-          });
-          const waiting = yield* say;
-          if (how === "is given up") yield* Fiber.interrupt(waiting);
-          else {
-            if (how === "runs out of time") yield* TestClock.adjust("5 seconds");
-            else yield* send({ type: "detached", ...tab("tab-1") });
-            expect(yield* Fiber.join(waiting)).toBe(false);
-          }
-          // The desktop has the tab, still or again: it would credit the agent with its page.
-          const again = yield* startWait("tab-1");
-          yield* send({ type: "attached", ...tab("tab-1") });
-          yield* Fiber.join(again);
+    it.effect("fails once its caller's time is over, whatever the desktop answers then", () =>
+      Effect.gen(function* () {
+        const { say, next, send, startWait, clock } = yield* tell();
+        const waiting = yield* say(CALLER_WAIT_MS);
+        const id = yield* next;
+        // No timer has noticed yet.
+        clock.mockReturnValue(CALLER_WAIT_MS);
+        yield* send({ type: "heard", ...tab("tab-1"), id });
+        // The channel took that answer once it took this one.
+        const after = yield* startWait("tab-2");
+        yield* send({ type: "attached", ...tab("tab-2") });
+        yield* Fiber.join(after);
+        expect(waiting.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust(CALLER_WAIT_MS);
+        expect(yield* Fiber.join(waiting)).toBe(false);
+      }),
+    );
 
-          yield* Deferred.succeed(drains, undefined);
-          yield* channel.turn("thread-1", true);
-          let command = yield* Queue.take(written);
-          const types = [command.type];
-          while (command.type !== "turn") {
-            command = yield* Queue.take(written);
-            types.push(command.type);
-          }
-          expect(types).not.toContain("acted");
-        }),
+    it.effect.each([
+      "runs out of time",
+      "outlasts its caller",
+      "is given up",
+      "loses its tab",
+    ] as const)("never reaches the desktop once its wait %s behind a full pipe", (how) =>
+      Effect.gen(function* () {
+        const drains = yield* Deferred.make<void>();
+        const { channel, say, send, startWait, written, clock } = yield* tell({
+          beforeWrite: () => Deferred.await(drains),
+        });
+        yield* Effect.forkChild(channel.agentStep(tab("tab-2"), true), {
+          startImmediately: true,
+        });
+        const waiting = yield* say(how === "outlasts its caller" ? CALLER_WAIT_MS : undefined);
+        if (how === "is given up") yield* Fiber.interrupt(waiting);
+        // No timer has noticed yet.
+        else if (how === "outlasts its caller") clock.mockReturnValue(CALLER_WAIT_MS);
+        else {
+          if (how === "runs out of time") yield* TestClock.adjust("5 seconds");
+          else yield* send({ type: "detached", ...tab("tab-1") });
+          expect(yield* Fiber.join(waiting)).toBe(false);
+        }
+        // The desktop has the tab, still or again: it would credit the agent with its page.
+        const again = yield* startWait("tab-1");
+        yield* send({ type: "attached", ...tab("tab-1") });
+        yield* Fiber.join(again);
+
+        yield* Deferred.succeed(drains, undefined);
+        yield* channel.turn("thread-1", true);
+        let command = yield* Queue.take(written);
+        const types = [command.type];
+        while (command.type !== "turn") {
+          command = yield* Queue.take(written);
+          types.push(command.type);
+        }
+        expect(types).not.toContain("acted");
+      }),
     );
 
     it.effect("arrives whole when its wait ends while it is written", () =>
@@ -271,7 +298,7 @@ describe("DesktopBrowserChannel", () => {
               ? Effect.andThen(Deferred.succeed(started, undefined), Deferred.await(drains))
               : Effect.void,
         });
-        const waiting = yield* say;
+        const waiting = yield* say();
         yield* Deferred.await(started);
         yield* TestClock.adjust("5 seconds");
         expect(yield* Fiber.join(waiting)).toBe(false);

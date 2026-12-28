@@ -287,15 +287,31 @@ const receiveUpload = Effect.fnUntraced(
           })),
         ),
     );
-    const answered = yield* browser.answerFileChooser({
-      threadId: params.get("threadId") ?? "",
-      tabId: params.get("tabId") ?? "",
-      chooserId: params.get("chooser") ?? "",
-      files,
-    });
-    return answered
-      ? HttpServerResponse.empty({ status: 204 })
-      : HttpServerResponse.text("The page's file picker is no longer open.", { status: 409 });
+    return yield* browser
+      .answerFileChooser({
+        threadId: params.get("threadId") ?? "",
+        tabId: params.get("tabId") ?? "",
+        chooserId: params.get("chooser") ?? "",
+        files,
+      })
+      .pipe(
+        Effect.map((answered) =>
+          answered
+            ? HttpServerResponse.empty({ status: 204 })
+            : HttpServerResponse.text("The page's file picker is no longer open.", { status: 409 }),
+        ),
+        Effect.catchTags({
+          ServerBrowserOperationError: (error) =>
+            Effect.logWarning("preview upload failed", { cause: error }).pipe(
+              Effect.as(
+                HttpServerResponse.text(
+                  "The files may not have reached the page. Check it before you try again.",
+                  { status: 503 },
+                ),
+              ),
+            ),
+        }),
+      );
   },
   (effect, _browser, _params) => effect.pipe(Effect.scoped),
 );
