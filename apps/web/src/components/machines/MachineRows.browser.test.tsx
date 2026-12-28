@@ -8,6 +8,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { axeViolations } from "../../../test/axe";
+import { GROWING_DATABASE_WARNING, growingDatabase } from "../../../test/growingDatabase";
 import { codexLimitPresentations } from "../../../test/limitPresentations";
 import { act, fakeTimers, render } from "../../../test/render";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
@@ -19,6 +20,7 @@ import { MachineRows } from "./MachineRows";
 const hostResourcePollInterval = 5_000;
 
 const state = vi.hoisted(() => ({
+  databases: [] as ReadonlyArray<ReturnType<typeof growingDatabase>>,
   machines: [] as readonly SidebarMachine[],
   machineListeners: new Set<() => void>(),
   snapshots: new Map<string, HostResourcesSnapshot>(),
@@ -56,6 +58,10 @@ vi.mock("../../state/server", async (importOriginal) => {
       liveHostResources: ({ environmentId }: { environmentId: string }) => load(environmentId),
     },
   };
+});
+vi.mock("../../state/databaseStorage", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { databaseStatusesAtom: Atom.make(() => state.databases) };
 });
 vi.mock("../../state/presentation", async (importOriginal) => {
   const { Atom } = await import("effect/reactivity");
@@ -128,6 +134,7 @@ function seed(machines: readonly SidebarMachine[], disks: Record<string, number>
   state.reconnect.mockClear();
   state.pollResources.mockClear();
   state.presentations = new Map();
+  state.databases = [];
   state.machines = machines;
   state.snapshots = new Map(
     machines
@@ -197,6 +204,19 @@ it("draws exactly one bar, with icon and text, for a disk at 94%", async () => {
   await expect.element(meter).toBeVisible();
   await expect.element(meter).toMatchTextContent("Disk6 B free of 100 B");
   expect(meter.element().querySelector(".lucide-octagon-alert")).toBeVisible();
+});
+
+it("needs attention while the database could soon fill the disk", async () => {
+  seed([machine("Desk"), machine("Server")]);
+  state.databases = [
+    growingDatabase("desk"),
+    growingDatabase("server", { startedAt: 1, daysLeft: 4 }),
+  ];
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachineRows machines={state.machines} />));
+
+  await expect.element(screen.getByRole("status")).toHaveTextContent("1 machine needs attention");
+  await expect.element(screen.getByText(GROWING_DATABASE_WARNING)).toBeVisible();
 });
 
 it("does not report a switched-off machine, and counts an unanswered one as unchecked", async () => {
