@@ -27,6 +27,11 @@ const {
   machineBudgetSlots,
   readMachineCheckPolicy,
 } = require("../../packages/shared/src/machineCheckPolicy.ts");
+const {
+  claimWorkspaceCapacity,
+  estimateCheckoutBytes,
+  workspaceDemand,
+} = require("../../packages/shared/src/workspaceCapacity.ts");
 const { awakeNow } = require("./awake-clock.cjs");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
@@ -2610,16 +2615,20 @@ function overlappingWorktrees({ cwd, base, report = () => {} }) {
   const probe = gitProbe(cwd, { localRead: true });
   let warned = false;
   const read = (args) => {
+    let result;
     try {
-      return probe(args).stdout;
+      result = probe(args);
     } catch {
+      // Reported below, as a read that ended with a warning is.
+    }
+    if (!result || result.stderr) {
       if (!warned)
         report(
           `landing: ${PROBE_UNAVAILABLE.reason} (git ${args[0]}). Worktree overlap results may be incomplete.`,
         );
       warned = true;
-      return "";
     }
+    return result?.stdout ?? "";
   };
   const changed = (ref) =>
     read([
@@ -2662,28 +2671,39 @@ function overlappingWorktrees({ cwd, base, report = () => {} }) {
       });
     }
   }
-  const pins = read([
-    "for-each-ref",
-    `--no-merged=${base}`,
-    "--count=257",
-    "--format=%(refname) %(objectname) %(symref)",
-    "refs/archive/t3-saved/",
-  ]).split("\n");
-  if (pins.length > 256) report("Could not inspect every saved branch for overlap.");
-  for (const pin of pins.slice(0, 256)) {
+  // Git versions without --start-after still support one sorted snapshot. Compare immutable heads
+  // and read the ref set again before describing the result as complete.
+  const readPins = () =>
+    read([
+      "for-each-ref",
+      `--no-merged=${base}`,
+      "--format=%(refname) %(objectname) %(symref)",
+      "refs/archive/t3-saved/",
+    ]);
+  const saved = readPins();
+  let incomplete = false;
+  for (const [pin] of saved.matchAll(/^[^\n]+/gm)) {
     const [ref, head, symbolic] = pin.split(" ");
+    // Must stay aligned with savedWorkRef in apps/server/src/workspace/WorktreeOwnershipStore.ts (manual and idle/ pins).
     if (
       symbolic ||
       !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) ||
-      seen.has(head) ||
-      !/^refs\/archive\/t3-saved\/[a-f0-9]{64}\//.test(ref) ||
+      !/^refs\/archive\/t3-saved\/(?:idle\/)?[a-f0-9]{64}\/(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(
+        ref,
+      ) ||
       !ref.endsWith("/" + head)
-    )
+    ) {
+      incomplete = true;
       continue;
+    }
+    if (seen.has(head)) continue;
     seen.add(head);
     const files = changed(head).filter((file) => mine.has(file));
     if (files.length > 0)
       overlaps.push({ branch: `saved ${head.slice(0, 10)}`, worktree: "local queue", files });
+  }
+  if (incomplete || readPins() !== saved) {
+    report("Could not inspect every saved branch for overlap.");
   }
   return overlaps;
 }
@@ -2710,6 +2730,7 @@ const QUEUE_FOLDER = "queue";
 const QUEUE_TICKET = /^wait-(\d+)-[0-9a-f-]+\.lock$/;
 // Unique name for transient under-turn overflow slots so unlinked lockfiles never collide on inode reuse.
 const EXTRA_SLOT_NAME = /^extra-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PRIVATE_SLOT_NAME = /^private-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // A temp-folder checkout of a landing from before the pool; a killed one stayed on disk and in `git worktree list`.
 const OLD_CHECKOUT = /^t3-landing-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SQLITE_BUSY = 5;
@@ -2844,28 +2865,55 @@ function checkoutsFolder(common) {
   return path.join(landingCheckoutsRoot(os.homedir(), process.env, process.platform), clone);
 }
 
-// A landing writes a checkout, its node_modules and git objects; running out halfway lost a landing's status (AB#6941).
-const MIN_FREE_BYTES = 10 * 1024 ** 3;
-
-/**
- * The first of `folders` whose volume has less than the floor free, with what it has, or null.
- * `T3_LANDING_MIN_FREE_BYTES` sets another floor, for a volume that is not the landing's to fill, as the tests' is.
- */
-function lowDiskSpace(folders, { statfs = fs.statfsSync } = {}) {
-  const floor = process.env.T3_LANDING_MIN_FREE_BYTES ?? "";
-  const minFree = /^\d+$/.test(floor) ? Number(floor) : MIN_FREE_BYTES;
-  for (const folder of folders) {
+/** The claim lives through the last local check. The rebased process takes a fresh claim. */
+async function reserveLanding(cwd, claims, statfs = fs.statfsSync) {
+  const common = fs.realpathSync.native(commonGitDir(cwd));
+  const cache = checkoutsFolder(common);
+  const demands = new Map();
+  const add = (folder, estimate) => {
     let existing = path.resolve(folder);
     while (!fs.existsSync(existing) && path.dirname(existing) !== existing)
       existing = path.dirname(existing);
     const { bavail, bsize } = statfs(existing);
     const freeBytes = Number(bavail) * Number(bsize);
-    if (freeBytes < minFree) return { folder: existing, freeBytes, minFree };
-  }
-  return null;
+    if (!Number.isSafeInteger(freeBytes) || freeBytes < 0 || !(bsize > 0))
+      throw new Error("Invalid free space");
+    const id = String(fs.statSync(existing, { bigint: true }).dev);
+    const other = demands.get(id);
+    demands.set(id, {
+      id,
+      folder: other && other.freeBytes <= freeBytes ? other.folder : existing,
+      freeBytes: Math.min(other?.freeBytes ?? Infinity, freeBytes),
+      peakBytes: (other?.peakBytes ?? 0) + estimate.peakBytes,
+      rollbackBytes: (other?.rollbackBytes ?? 0) + estimate.rollbackBytes,
+    });
+  };
+  // A partial clone lacks some file versions, and Git before 2.36 the format. Neither is worth a fetch or a refusal.
+  const tree = git(cwd, ["ls-tree", "-r", "--format=%(objectsize)", "HEAD"], {
+    timeoutMs: LEASE_CALL_MS,
+    allowFailure: true,
+    env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+  });
+  const checkout = tree.ok
+    ? estimateCheckoutBytes(tree.stdout)
+    : workspaceDemand("checkout").peakBytes;
+  add(common, workspaceDemand("metadata"));
+  add(cwd, workspaceDemand("restore", 1, checkout, checkout));
+  const install = fs.existsSync(path.join(cwd, LOCKFILE))
+    ? workspaceDemand("landing")
+    : workspaceDemand("metadata");
+  add(cache, { ...install, peakBytes: install.peakBytes + checkout });
+  const folder = path.join(path.dirname(cache), "capacity");
+  const low = await claimWorkspaceCapacity([...demands.values()], claims, folder, new Map());
+  if (!low) return null;
+  const { freeBytes, folder: location, rollbackBytes } = low.demand;
+  return {
+    status: "low-disk",
+    folder: location,
+    freeBytes,
+    requiredBytes: low.reservedBytes + rollbackBytes,
+  };
 }
-
-const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 /** Whether `worktree` is a checkout a landing checks a commit in, not one holding work. */
 function landingCheckout(worktree) {
@@ -2874,7 +2922,7 @@ function landingCheckout(worktree) {
   const pooled =
     path.basename(path.dirname(cloneDir)) === CHECKOUTS_FOLDER &&
     /^[0-9a-f]{16}$/.test(path.basename(cloneDir)) &&
-    (/^\d+$/.test(base) || EXTRA_SLOT_NAME.test(base));
+    (/^\d+$/.test(base) || EXTRA_SLOT_NAME.test(base) || PRIVATE_SLOT_NAME.test(base));
   return pooled || OLD_CHECKOUT.test(base) || isRemoteLandingWorktree(worktree);
 }
 
@@ -3108,10 +3156,10 @@ async function stopDirtyGroup(
   return true;
 }
 
-// Interrupted overflow adds can leave an incomplete entry that Git cannot list or remove by checkout path.
+// Interrupted overflow or private adds can leave an incomplete entry that Git cannot list or remove by checkout path.
 async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal }) {
   const name = path.basename(directory);
-  if (!EXTRA_SLOT_NAME.test(name)) return;
+  if (!EXTRA_SLOT_NAME.test(name) && !PRIVATE_SLOT_NAME.test(name)) return;
   const shown = await gitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
     timeoutMs,
     trackChild,
@@ -3169,16 +3217,22 @@ async function checkoutRegistrations(cwd, options) {
       const [location, ...attributes] = block.split("\0");
       return {
         directory: path.resolve(location.slice("worktree ".length)),
+        detached: attributes.includes("detached"),
         locked: attributes.find((field) => field === "locked" || field.startsWith("locked ")),
       };
     });
 }
 
-async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
+async function removeCheckout(
+  cwd,
+  directory,
+  { timeoutMs, trackChild, signal, isStopping, allowIncompletePrivate = false } = {},
+) {
   const stopped = () => isStopping?.() || signal?.aborted;
   if (stopped()) return;
   const options = { timeoutMs, trackChild, signal };
-  if (EXTRA_SLOT_NAME.test(path.basename(directory))) {
+  const basename = path.basename(directory);
+  if (EXTRA_SLOT_NAME.test(basename)) {
     await fs.promises.rm(directory, RM_OPTIONS);
     if (stopped()) return;
     await removeOverflowRegistration(cwd, directory, options);
@@ -3186,12 +3240,36 @@ async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, i
   if (stopped()) return;
   const parent = path.dirname(directory);
   const target = fs.existsSync(parent)
-    ? path.join(fs.realpathSync.native(parent), path.basename(directory))
+    ? path.join(fs.realpathSync.native(parent), basename)
     : path.resolve(directory);
-  const registrations = await checkoutRegistrations(cwd, options);
+  const findRegistration = async () =>
+    (await checkoutRegistrations(cwd, options)).find(
+      (entry) => path.relative(target, entry.directory) === "",
+    );
+  let registered = await findRegistration();
   if (stopped()) return;
-  const registered = registrations.find((entry) => path.relative(target, entry.directory) === "");
   if (registered?.locked) throw new Error(`landing: ${target} is ${registered.locked}`);
+  if (PRIVATE_SLOT_NAME.test(basename)) {
+    const dirStat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (
+      dirStat?.isSymbolicLink() ||
+      (registered && !registered.detached) ||
+      (!allowIncompletePrivate &&
+        dirStat &&
+        (!registered?.detached ||
+          !dirStat.isDirectory() ||
+          !fs.lstatSync(path.join(directory, ".git"), { throwIfNoEntry: false })?.isFile()))
+    )
+      throw new Error("Private checkout registration changed");
+    if (allowIncompletePrivate) {
+      if (dirStat) await fs.promises.rm(directory, RM_OPTIONS);
+      if (stopped()) return;
+      await removeOverflowRegistration(cwd, directory, options);
+      if (stopped()) return;
+      // Git refuses to remove a checkout that is no longer registered.
+      registered = await findRegistration();
+    }
+  }
   // Git refuses to remove a checkout whose .git file vanished during an interrupted teardown.
   if (!registered || !fs.existsSync(path.join(target, ".git"))) {
     await fs.promises.rm(directory, RM_OPTIONS);
@@ -3324,7 +3402,13 @@ async function prepareCheckout(
  * Best-effort sweep of extra checkouts whose landing is gone, dead local-queue tickets, and old temp-folder checkouts
  * older than any turn. Never throws so a sweep failure cannot abort a new landing.
  */
-async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), { tmpDirs } = {}) {
+async function sweepCheckouts(
+  cwd,
+  folder,
+  now,
+  warmLimit = resolveWarmLimit(),
+  { preserveWarmDirs = false, tmpDirs } = {},
+) {
   let entries = [];
   try {
     entries = fs.readdirSync(folder);
@@ -3332,8 +3416,18 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), 
     if (error?.code !== "ENOENT") warnLanding(`list landing checkouts in ${folder}`, error);
     entries = [];
   }
+  const privateSlots = new Set();
   const extraSlots = new Set();
+  const legacyWarmSlots = new Set();
   for (const name of entries) {
+    const privateMatch =
+      /^(private-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(?:lock|dirty(?:\.tmp)?))?$/.exec(
+        name,
+      );
+    if (privateMatch) {
+      privateSlots.add(privateMatch[1]);
+      continue;
+    }
     const extraMatch =
       /^(extra-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(?:lock|dirty(?:\.tmp)?))?$/.exec(
         name,
@@ -3342,9 +3436,59 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), 
       extraSlots.add(extraMatch[1]);
       continue;
     }
-    // Also sweep any legacy numeric overflow slots (>= warmLimit) left by earlier versions.
+    // Sweep legacy numeric overflow slots (>= warmLimit) and, when warm directories are no longer
+    // kept, remove unused legacy warm checkout directories (0..warmLimit - 1) whose lock is free.
     const numMatch = /^(\d+)(?:\.(?:lock|dirty(?:\.tmp)?))?$/.exec(name);
-    if (numMatch && Number(numMatch[1]) >= warmLimit) extraSlots.add(numMatch[1]);
+    if (numMatch) {
+      if (Number(numMatch[1]) >= warmLimit) {
+        extraSlots.add(numMatch[1]);
+      } else if (!preserveWarmDirs && name !== `${numMatch[1]}.lock`) {
+        legacyWarmSlots.add(numMatch[1]);
+      }
+    }
+  }
+  for (const slotName of privateSlots) {
+    const directory = path.join(folder, slotName);
+    const lockPath = path.join(folder, `${slotName}.lock`);
+    const dirtyPath = path.join(folder, `${slotName}.dirty`);
+    try {
+      const lock = lockCheckout(folder, slotName);
+      if (!lock) continue;
+      let cleaned = false;
+      try {
+        await stopDirtyGroup(dirtyPath);
+        await removeCheckout(cwd, directory, {
+          timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+          allowIncompletePrivate: true,
+        });
+        removeDirtyMarker(dirtyPath);
+        fs.rmSync(`${dirtyPath}.tmp`, { force: true });
+        cleaned = true;
+      } finally {
+        if (cleaned) removeLockFile(lockPath, lock);
+        else lock.close();
+      }
+    } catch (error) {
+      warnLanding(`sweep private landing checkout ${slotName}`, error);
+    }
+  }
+  for (const slotName of legacyWarmSlots) {
+    const directory = path.join(folder, slotName);
+    const dirtyPath = path.join(folder, `${slotName}.dirty`);
+    try {
+      const slot = lockCheckout(folder, slotName);
+      if (!slot) continue;
+      try {
+        await stopDirtyGroup(dirtyPath);
+        await removeCheckout(cwd, directory, { timeoutMs: CLEANUP_GIT_TIMEOUT_MS });
+        removeDirtyMarker(dirtyPath);
+        fs.rmSync(`${dirtyPath}.tmp`, { force: true });
+      } finally {
+        slot.close();
+      }
+    } catch (error) {
+      warnLanding(`sweep legacy warm landing checkout ${slotName}`, error);
+    }
   }
   for (const slotName of extraSlots) {
     try {
@@ -3357,6 +3501,7 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), 
         await stopDirtyGroup(dirtyPath);
         await removeCheckout(cwd, path.join(folder, slotName));
         removeDirtyMarker(dirtyPath);
+        fs.rmSync(`${dirtyPath}.tmp`, { force: true });
         cleaned = true;
       } finally {
         if (cleaned) removeLockFile(lockPath, slot);
@@ -3419,6 +3564,7 @@ async function acquireCheckoutSlot({
   role = "preWait",
   warmLimit,
   preferredIndex,
+  preserveWarmDirs = false,
   policy = readMachineCheckPolicy(),
   now = Date.now,
   waitSlot = defaultWaitSlot,
@@ -3525,7 +3671,7 @@ async function acquireCheckoutSlot({
     throw new Error(`landing: could not create overflow checkout lock in ${folder}`);
   }
 
-  await sweepCheckouts(cwd, folder, now, limit);
+  await sweepCheckouts(cwd, folder, now, limit, { preserveWarmDirs });
   throwIfAborted(signal);
   const queueDir = path.join(folder, QUEUE_FOLDER);
   if (!hasLiveWaiter(queueDir)) {
@@ -3702,13 +3848,13 @@ async function runInCheckoutSlot(slot, commit, run, { signal } = {}) {
     });
     await waitIfStopping();
     if (signal?.aborted) dirtyOnExit = true;
-    if (!extra && !dirtyOnExit) removeDirtyMarker(dirtyPath);
+    if ((!extra || slot.retained) && !dirtyOnExit) removeDirtyMarker(dirtyPath);
     return result;
   } finally {
     if (stopping) {
       await new Promise(() => {});
     }
-    if (extra) {
+    if (extra && !slot.retained) {
       await teardownExtra();
     } else {
       stopListening();
@@ -3724,6 +3870,7 @@ async function runInCheckoutSlot(slot, commit, run, { signal } = {}) {
  */
 async function withPrivateCheckout(
   {
+    runInSlot = runInCheckoutSlot,
     cwd,
     commit,
     role = "preWait",
@@ -3742,13 +3889,14 @@ async function withPrivateCheckout(
     role,
     warmLimit,
     preferredIndex,
+    preserveWarmDirs: runInSlot === runInCheckoutSlot,
     now,
     waitSlot,
     localSlotPollMs,
     onWaitStart,
   });
   try {
-    return await runInCheckoutSlot(slot, commit, run, { signal });
+    return await runInSlot(slot, commit, run, { signal });
   } finally {
     slot.release();
   }
@@ -3770,8 +3918,40 @@ async function land({
 }) {
   const record = startLandingRecord({ now, clock: recordClock, carried });
   let status;
+  const claims = new Map();
+  const releaseSpace = async () => {
+    const held = [...claims.values()];
+    claims.clear();
+    await Promise.all(held.map((claim) => claim.release()));
+  };
+  const reserveSpace = async () => {
+    let refusal;
+    try {
+      refusal = await reserveLanding(options.cwd, claims, options.statfs);
+      if (refusal) {
+        // The checkouts of ended landings can hold the missing space. The next sweep runs only after this check passes.
+        const folder = checkoutsFolder(fs.realpathSync.native(commonGitDir(options.cwd)));
+        await sweepCheckouts(options.cwd, folder, now, resolveWarmLimit(options.warmLimit));
+        refusal = await reserveLanding(options.cwd, claims, options.statfs);
+      }
+    } catch (error) {
+      warnLanding("verify disk space for the landing", error);
+      return { status: "low-disk", unavailable: true };
+    }
+    if (refusal) {
+      console.error(
+        `landing: ${refusal.folder} has ${refusal.freeBytes} bytes free. This landing, rollback and concurrent work need ${refusal.requiredBytes} bytes.`,
+      );
+    }
+    return refusal;
+  };
   try {
-    const result = await runLanding({ ...options, now }, record);
+    const refusal = await reserveSpace();
+    if (refusal) {
+      status = refusal.status;
+      return refusal;
+    }
+    const result = await runLanding({ ...options, now, reserveSpace, releaseSpace }, record);
     status = result.status;
     if (status === "rebased") onRebased(record.carry());
     if (status === "check-failed") onCheckFailed(record.failure(status));
@@ -3782,6 +3962,7 @@ async function land({
     if (status === "conflict") record.note({ conflictFiles: error.conflictFiles });
     throw error;
   } finally {
+    await releaseSpace();
     if (status !== "rebased") record.write(() => commonGitDir(options.cwd), status);
   }
 }
@@ -3998,7 +4179,7 @@ function acquireWorktreeLock({
         probePid,
       });
       if (existing.locked || existing.self) {
-        throw new Error(formatWorktreeLockError(existing.marker));
+        throw new Error(formatWorktreeLockError(existing.marker), { cause: error });
       }
     }
   }
@@ -4253,6 +4434,68 @@ function formatCheckBackoff(head, failures) {
   return lines.join("\n");
 }
 
+// A slot limits running checks. The install instead belongs to the landing, even
+// while that landing returns the slot to wait for Windows or for the remote turn.
+function landingCheckouts() {
+  const owned = new Set();
+  let finished = false;
+  const retire = async (entry) => {
+    if (entry.busy || !owned.delete(entry)) return;
+    const { cwd, directory, lock, common } = entry;
+    try {
+      if (fs.existsSync(directory)) {
+        if (!fs.lstatSync(directory).isDirectory() || !(await checkoutOf(directory, common)))
+          throw new Error("Private checkout ownership could not be verified");
+        const registered = (await checkoutRegistrations(cwd)).find(
+          (item) => path.relative(item.directory, fs.realpathSync.native(directory)) === "",
+        );
+        if (!registered?.detached || registered.locked)
+          throw new Error("Private checkout registration changed");
+        await removeCheckout(cwd, directory, { timeoutMs: CLEANUP_GIT_TIMEOUT_MS });
+      }
+      removeDirtyMarker(`${directory}.dirty`);
+      removeLockFile(`${directory}.lock`, lock);
+    } catch (error) {
+      lock.close();
+      warnLanding("retire the private checkout", error);
+    }
+  };
+  return {
+    async run(slot, commit, run, options) {
+      if (slot.extra) return runInCheckoutSlot(slot, commit, run, options);
+      let entry = [...owned].find((item) => !item.busy);
+      if (!entry) {
+        const name = `private-${randomUUID()}`;
+        const directory = path.join(slot.folder, name);
+        const lock = lockCheckout(slot.folder, name, { tolerateCantOpen: false });
+        if (!lock) throw new Error("Could not reserve a private landing checkout");
+        if (fs.lstatSync(directory, { throwIfNoEntry: false })) {
+          lock.close();
+          throw new Error("Private checkout path already exists");
+        }
+        entry = { name, directory, lock, cwd: slot.cwd, common: slot.common };
+        owned.add(entry);
+      }
+      entry.busy = true;
+      try {
+        return await runInCheckoutSlot(
+          { ...slot, index: entry.name, directory: entry.directory, extra: true, retained: true },
+          commit,
+          run,
+          options,
+        );
+      } finally {
+        entry.busy = false;
+        if (finished) await retire(entry);
+      }
+    },
+    async close() {
+      finished = true;
+      for (const entry of owned) await retire(entry);
+    },
+  };
+}
+
 async function runLanding(
   {
     cwd,
@@ -4282,6 +4525,8 @@ async function runLanding(
     onSyncWaitPoll = () => {},
     orphaned = () => false,
     starterPollMs = STARTER_POLL_MS,
+    reserveSpace,
+    releaseSpace,
     ...rest
   },
   record,
@@ -4561,6 +4806,7 @@ async function runLanding(
   let worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
   let preTurnWindowsChecked = null;
   let overlapsReported = false;
+  let privateCheckouts = landingCheckouts();
   // An earlier landing of this commit can have pushed it and died before it answered: nothing is left to land.
   const landedAlready = async (base) => {
     const commit = landedOnMain(cwd, base, tip);
@@ -4837,7 +5083,7 @@ async function runLanding(
         try {
           preWaitPassed = await checkOnce("preWait", tipTree, checked, () =>
             record.time("preWaitCheck", () =>
-              runInCheckoutSlot(
+              privateCheckouts.run(
                 preSlot,
                 tip,
                 (directory, checkoutContext) =>
@@ -4897,7 +5143,16 @@ async function runLanding(
     const preferredIndex = preSlot.index;
     const checkUnderTurn = (turn, base, budgetSeconds, signal) =>
       withPrivateCheckout(
-        { cwd, commit: tip, role: "underTurn", warmLimit, preferredIndex, now, signal },
+        {
+          cwd,
+          commit: tip,
+          role: "underTurn",
+          warmLimit,
+          preferredIndex,
+          now,
+          signal,
+          runInSlot: privateCheckouts.run,
+        },
         (directory, checkoutContext) =>
           check(turn, base, budgetSeconds, directory, signal, {
             ...checkoutContext,
@@ -5020,7 +5275,7 @@ async function runLanding(
             });
             try {
               if (specSignal.aborted || checkHeadDrift()) return;
-              const ok = await runInCheckoutSlot(
+              const ok = await privateCheckouts.run(
                 specSlot,
                 tip,
                 async (directory, checkoutContext) => {
@@ -5421,6 +5676,7 @@ async function runLanding(
                     {
                       cwd,
                       commit: finalizedTip,
+                      runInSlot: privateCheckouts.run,
                       role: "underTurn",
                       warmLimit,
                       now,
@@ -5567,9 +5823,12 @@ async function runLanding(
       ) {
         return finishSyncLease(outcome);
       }
-      // Hold no worktree lock, warm checkout, queue entry, or turn while waiting for the upstream sync lease.
+      // Hold no worktree lock, checkout, disk space, queue entry, or turn while waiting for the upstream sync lease.
       worktreeLock.release();
       worktreeLock = null;
+      await privateCheckouts.close();
+      privateCheckouts = landingCheckouts();
+      await releaseSpace();
       report(
         `landing: ${outcome._holds} Waiting outside main's queue for the upstream sync lease to clear.`,
       );
@@ -5581,6 +5840,8 @@ async function runLanding(
       }
       const issueAfterSyncWait = checkLocalWorktree(cwd);
       if (issueAfterSyncWait) return issueAfterSyncWait;
+      const spaceRefusal = await reserveSpace();
+      if (spaceRefusal) return spaceRefusal;
       worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
       attemptRebased = undefined;
       record.note({
@@ -5594,6 +5855,7 @@ async function runLanding(
     }
   } finally {
     worktreeLock?.release();
+    await privateCheckouts.close();
   }
 }
 
@@ -8022,21 +8284,6 @@ async function main(
         return remoteResult.status === "landed" && remoteResult.releaseConfirmed !== false ? 0 : 1;
       }
     }
-    if (command === "land") {
-      // Git writes objects, FETCH_HEAD and rebase state in the clone's Git folder, and checks install in the warm
-      // checkouts; the worktree takes little, and a remote landing's lives in a temporary folder that may be small.
-      const common = fs.realpathSync.native(commonGitDir(cwd));
-      const low = lowDiskSpace([common, checkoutsFolder(common)], statfs ? { statfs } : {});
-      if (low) {
-        console.error(
-          `landing: only ${gib(low.freeBytes)} free on the volume of ${low.folder}, below the ${gib(low.minFree)} a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
-        );
-        console.log(
-          JSON.stringify({ status: "low-disk", folder: low.folder, freeBytes: low.freeBytes }),
-        );
-        return 1;
-      }
-    }
     // Only the first process: a relaunch after a rebase starts on the rebased lockfile.
     const firstProcess = command === "land";
     const lockBefore = firstProcess ? lockfileBlob(cwd) : null;
@@ -8053,6 +8300,7 @@ async function main(
       const result = await land({
         cwd,
         remote: "origin",
+        statfs,
         ...limits,
         rebased,
         carried,
@@ -8114,6 +8362,7 @@ async function main(
         if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
         return relaunch.status ?? 1;
       }
+      if (result.status === "low-disk") staysForWork = false;
       terminalOutcome?.(result.status);
       console.log(
         JSON.stringify(result.status === "check-failed" ? { ...result, ...checkFailure } : result),
