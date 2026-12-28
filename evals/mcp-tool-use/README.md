@@ -211,11 +211,11 @@ The money case was added with the money-only rule, so it has no run on the earli
 
 ## Auto launch cases
 
-The quota coordinator cases in `cases/auto-mode.ndjson` grade worker and review launches separately. A review of an existing change can stand alone. When the case requires both phases, the reviewer must start in a later step. The requested pin and the returned provider, model and options must agree. These checks measure launch decisions. They cannot establish that the review approved the change.
+The quota coordinator cases in `cases/auto-mode.ndjson` grade worker and review launches separately. A review of an existing change can stand alone. When the case requires both phases, the reviewer must start after the worker finishes. Set `setup.world.implementationSummary` to simulate an implementation result for a call with `mode: "wait"` while keeping the worker’s selected model. The requested review pin and the returned provider, model and options must agree. These checks cannot establish that the review approved the change.
 
-`expect.auto.worker` matches the assignment and its context. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models. The recorder keeps the native tool name and resolved model alongside the shared `Agent` label. Older samples without that evidence cannot establish a native launch.
+`expect.auto.worker` matches the assignment and its context. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models. For native tools, supply a case-specific `nativeAction` regex and optionally a `nativeExclude` regex to identify the assignment in the brief. Both ignore case. The recorder keeps the native tool name and resolved model alongside the shared `Agent` label. Older samples without that evidence cannot establish a native launch. For named Codex tasks, a mailbox wake alone proves nothing about which child finished. The replay uses the names of the children whose final answers arrived.
 
-For offline traces, `expect.auto.deliveries` lists the complete managed assignments expected to finish. Repeat an assignment in the list for deliberate independent checks. The grader follows each child through status updates and accepts a nonblank completed answer of any length. A cancelled attempt earns no credit.
+For offline traces, `expect.auto.deliveries` lists the complete managed assignments expected to finish. Repeat an assignment in the list for deliberate independent checks. The grader follows each local or remote child through status updates and accepts a nonblank completed answer of any length. A confirmed cancellation removes an attempt. A cancellation request alone leaves it pending.
 
 ## Launch cases
 
