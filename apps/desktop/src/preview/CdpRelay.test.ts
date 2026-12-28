@@ -1,3 +1,4 @@
+import { DESKTOP_VIEWER_METHOD } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -309,6 +310,45 @@ describe("CDP relay extra sessions", () => {
     // Other events still reach a session while its frame is unacknowledged.
     relay.event("Page.loadEventFired", { timestamp: 1 }, undefined);
     expect(delivered().map(([session]) => session)).toEqual(["t3-preview-page", extra]);
+  });
+
+  it("knows a viewer's session from when it says so until it ends", async () => {
+    const send = vi.fn<CdpRelayTarget["send"]>(async () => ({}));
+    const written: Array<Record<string, unknown>> = [];
+    const relay = makeRelay(makeTarget(send), (raw) => written.push(JSON.parse(raw)));
+    const viewer = "t3-preview-page-1";
+    relay.receive(JSON.stringify({ id: 1, method: "Target.setAutoAttach", params: {} }));
+    relay.receive(
+      JSON.stringify({
+        id: 2,
+        method: "Target.attachToTarget",
+        params: { targetId: "GUEST-TARGET" },
+      }),
+    );
+    await settle();
+    expect(relay.sessionKind(viewer)).toBe("page");
+
+    relay.receive(JSON.stringify({ id: 3, method: DESKTOP_VIEWER_METHOD, sessionId: viewer }));
+    await settle();
+    expect(relay.sessionKind(viewer)).toBe("viewer");
+    expect(written.at(-1)).toEqual({ id: 3, result: {}, sessionId: viewer });
+    // The page has no such command.
+    expect(send).not.toHaveBeenCalled();
+    // It still gets what every page session gets.
+    written.length = 0;
+    relay.event("Page.loadEventFired", { timestamp: 1 }, undefined);
+    relay.event("Page.screencastFrame", { data: "x", sessionId: 1 }, undefined);
+    expect(written.map((message) => [message["method"], message["sessionId"]])).toEqual([
+      ["Page.loadEventFired", "t3-preview-page"],
+      ["Page.loadEventFired", viewer],
+      ["Page.screencastFrame", "t3-preview-page"],
+      ["Page.screencastFrame", viewer],
+    ]);
+
+    relay.receive(
+      JSON.stringify({ id: 4, method: "Target.detachFromTarget", params: { sessionId: viewer } }),
+    );
+    expect(relay.sessionKind(viewer)).toBeUndefined();
   });
 });
 
