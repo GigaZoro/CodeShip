@@ -8,7 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Result from "effect/Result";
+import * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -18,20 +18,34 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import { readFragmentedBytes } from "./databaseFragmentation.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
 
+interface ReclaimPace {
+  readonly pagesPerPass: number;
+  readonly maxBatchPages: number;
+}
 // Bound each reclaim pass to one minute of churn (~16 MiB/min = ~22.5 GiB/day).
-const RECLAIM_PAGES_PER_PASS = 4096;
-const RECLAIM_BATCH_PAGES = 16;
+const NORMAL_PACE: ReclaimPace = { pagesPerPass: 4096, maxBatchPages: 16 };
+// ~128 MiB/min: 5 GiB of free pages is back within an hour.
+const LOW_DISK_PACE: ReclaimPace = { pagesPerPass: 32_768, maxBatchPages: 256 };
+const RECLAIM_FIRST_BATCH_PAGES = 16;
+// A batch holds the write lock, so chat writes wait for it. A page's cost varies widely with the disk.
+const RECLAIM_QUICK_BATCH_NANOS = 10_000_000n;
+const RECLAIM_SLOW_BATCH_NANOS = 25_000_000n;
+// Moving a page rewrites its parent, pointer map and freelist pages too. Measured: at most 3.3.
+const MAX_LOG_PAGES_PER_RECLAIMED_PAGE = 8;
 const COMPACTION_INTERVAL = Duration.hours(6);
 const SIZE_SAMPLE_INTERVAL_MS = Duration.toMillis(Duration.days(1));
 const SIZE_SAMPLE_INTERVAL_NANOS = BigInt(SIZE_SAMPLE_INTERVAL_MS) * 1_000_000n;
 // Eight daily samples span the past week.
 const SIZE_SAMPLE_WINDOW_MS = SIZE_SAMPLE_INTERVAL_MS * 8;
 const GROWTH_WARNING_HORIZON_DAYS = 7;
+// One day further out, so free space moving around the horizon does not start episode after episode.
+const GROWTH_WARNING_CLEAR_DAYS = 8;
 
 export class DatabaseStorage extends Context.Service<
   DatabaseStorage,
@@ -58,13 +72,6 @@ export const OnlineFragmentationScanMaxBytes = Context.Reference<number>(
   { defaultValue: () => 512 * 1024 * 1024 },
 );
 
-/** Reads free bytes on the database volume; overridden in tests. */
-export const FreeDiskBytes = Context.Reference<
-  (directory: string) => Effect.Effect<number, DatabaseMaintenance.DiskSpaceCheckError>
->("t3/persistence/DatabaseStorage/FreeDiskBytes", {
-  defaultValue: () => DatabaseMaintenance.freeDiskBytes,
-});
-
 const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 const make = Effect.gen(function* () {
@@ -77,7 +84,7 @@ const make = Effect.gen(function* () {
   const statusRef = yield* SubscriptionRef.make<DatabaseStorageStatus | null>(null);
   const restart = yield* ServerRestart;
   const maxFragmentationScanBytes = yield* OnlineFragmentationScanMaxBytes;
-  const readFreeDiskBytes = yield* FreeDiskBytes;
+  const probeDiskSpace = HostResources.makeDiskSpaceProbe(yield* HostResources.WorkspaceStatFs);
   const reclaimFiles = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
   let reclaimFailure = Option.getOrUndefined(
     yield* fs.readFileString(reclaimFiles.failure).pipe(Effect.option),
@@ -164,13 +171,93 @@ const make = Effect.gen(function* () {
       incrementalVacuum,
     };
   });
-  // Deduplicates the 7-day disk exhaustion and disk-check failure warnings across per-minute status publishes.
+  // Deduplicates the 7-day disk exhaustion and disk-check failure warnings across per-minute passes.
   let lastGrowthWarningAtNanos: bigint | null = null;
   let lastDiskCheckFailureAtNanos: bigint | null = null;
+  const readDiskSpace = probeDiskSpace(path.dirname(config.dbPath)).pipe(
+    Effect.tap(() => Effect.sync(() => (lastDiskCheckFailureAtNanos = null))),
+    Effect.catch((cause) =>
+      Effect.gen(function* () {
+        const nowNanos = yield* Clock.monotonicTimeNanos;
+        if (
+          lastDiskCheckFailureAtNanos === null ||
+          nowNanos - lastDiskCheckFailureAtNanos >= SIZE_SAMPLE_INTERVAL_NANOS
+        ) {
+          lastDiskCheckFailureAtNanos = nowNanos;
+          yield* Effect.logWarning(
+            "Database disk free-space check failed; growth exhaustion alert unavailable",
+            { cause },
+          );
+        }
+        return null;
+      }),
+    ),
+  );
+
+  // The episode outlives restarts, which come several times a day; each would warn again otherwise.
+  const growthWarningPath = path.join(path.dirname(config.dbPath), "database-growth-warning-since");
+  const recordedWarningStart = yield* fs.readFileString(growthWarningPath).pipe(
+    Effect.map(Number),
+    Effect.orElseSucceed(() => 0),
+  );
+  let growthWarningStartedAt = recordedWarningStart > 0 ? recordedWarningStart : null;
+  let growthWarning: DatabaseStorageStatus["growthWarning"];
+  // On a full disk the write fails, exactly when the status must still go out.
+  const recordEpisode = (write: Effect.Effect<void, PlatformError.PlatformError>) =>
+    write.pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not record the database growth warning", { cause }),
+      ),
+    );
+  const updateGrowthWarning = Effect.fnUntraced(function* (
+    databaseBytes: number,
+    growth: number | null,
+  ) {
+    const growing = growth !== null && growth > 0;
+    const space = growing ? yield* readDiskSpace : null;
+    // An unreadable disk says nothing about the episode, so the last known warning stands.
+    if (growing && space === null) return;
+    const daysLeft = growing && space !== null ? space.availableBytes / growth : Infinity;
+    const warns =
+      growthWarningStartedAt === null
+        ? daysLeft <= GROWTH_WARNING_HORIZON_DAYS
+        : daysLeft < GROWTH_WARNING_CLEAR_DAYS;
+    if (!warns) {
+      lastGrowthWarningAtNanos = null;
+      growthWarning = undefined;
+      if (growthWarningStartedAt === null) return;
+      growthWarningStartedAt = null;
+      yield* recordEpisode(fs.remove(growthWarningPath, { force: true }));
+      return;
+    }
+    if (growthWarningStartedAt === null) {
+      growthWarningStartedAt = yield* Clock.currentTimeMillis;
+      yield* recordEpisode(fs.writeFileString(growthWarningPath, String(growthWarningStartedAt)));
+    }
+    growthWarning = { startedAt: growthWarningStartedAt, daysLeft: Math.floor(daysLeft) };
+    const nowNanos = yield* Clock.monotonicTimeNanos;
+    if (
+      daysLeft > GROWTH_WARNING_HORIZON_DAYS ||
+      (lastGrowthWarningAtNanos !== null &&
+        nowNanos - lastGrowthWarningAtNanos < SIZE_SAMPLE_INTERVAL_NANOS)
+    ) {
+      return;
+    }
+    lastGrowthWarningAtNanos = nowNanos;
+    yield* Effect.logWarning("Database growth could exhaust free disk space within 7 days", {
+      databaseBytes,
+      dailyGrowthBytes: growth,
+      projected7DayGrowthBytes: (growth ?? 0) * GROWTH_WARNING_HORIZON_DAYS,
+      freeDiskBytes: space?.availableBytes,
+      estimatedDaysRemaining: Number(daysLeft.toFixed(1)),
+    });
+  });
+
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
     const { databaseBytes, reclaimableBytes, incrementalVacuum } = yield* readPages;
     const growth = yield* dailyGrowthBytes(databaseBytes);
+    yield* updateGrowthWarning(databaseBytes, growth);
     const next: DatabaseStorageStatus = {
       databaseBytes,
       reclaimableBytes,
@@ -180,53 +267,8 @@ const make = Effect.gen(function* () {
       canReclaim: restart !== null,
       ...(reclaimFailure === undefined ? {} : { reclaimFailure }),
       dailyGrowthBytes: growth,
+      ...(growthWarning === undefined ? {} : { growthWarning }),
     };
-    if (growth !== null && growth > 0) {
-      const freeResult = yield* Effect.result(readFreeDiskBytes(path.dirname(config.dbPath)));
-      const nowNanos = yield* Clock.monotonicTimeNanos;
-      if (Result.isFailure(freeResult)) {
-        const shouldWarnFailure =
-          lastDiskCheckFailureAtNanos === null ||
-          nowNanos - lastDiskCheckFailureAtNanos >= SIZE_SAMPLE_INTERVAL_NANOS;
-        if (shouldWarnFailure) {
-          lastDiskCheckFailureAtNanos = nowNanos;
-          yield* Effect.logWarning(
-            "Database disk free-space check failed; growth exhaustion alert unavailable",
-            {
-              databaseBytes,
-              dailyGrowthBytes: growth,
-              cause: freeResult.failure,
-            },
-          );
-        }
-      } else {
-        lastDiskCheckFailureAtNanos = null;
-        const freeBytes = freeResult.success;
-        if (growth * GROWTH_WARNING_HORIZON_DAYS >= freeBytes) {
-          const shouldWarn =
-            lastGrowthWarningAtNanos === null ||
-            nowNanos - lastGrowthWarningAtNanos >= SIZE_SAMPLE_INTERVAL_NANOS;
-          if (shouldWarn) {
-            lastGrowthWarningAtNanos = nowNanos;
-            yield* Effect.logWarning(
-              "Database growth could exhaust free disk space within 7 days",
-              {
-                databaseBytes,
-                dailyGrowthBytes: growth,
-                projected7DayGrowthBytes: growth * GROWTH_WARNING_HORIZON_DAYS,
-                freeDiskBytes: freeBytes,
-                estimatedDaysRemaining: Number((freeBytes / growth).toFixed(1)),
-              },
-            );
-          }
-        } else {
-          lastGrowthWarningAtNanos = null;
-        }
-      }
-    } else {
-      lastGrowthWarningAtNanos = null;
-      lastDiskCheckFailureAtNanos = null;
-    }
     // Every set reaches each open Storage page; most passes change nothing.
     if (!Equal.equals(yield* SubscriptionRef.get(statusRef), next)) {
       yield* SubscriptionRef.set(statusRef, next);
@@ -235,29 +277,68 @@ const make = Effect.gen(function* () {
     Effect.catch((cause) => Effect.logWarning("Database storage inspection failed", { cause })),
   );
 
+  /** Returns pages in one transaction and answers how long it held the write lock. */
+  const reclaimBatch = Effect.fnUntraced(function* (pages: number) {
+    const lockedAt = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const startedAt = yield* Clock.monotonicTimeNanos;
+        // PRAGMAs take no bindings.
+        yield* sql.unsafe(`PRAGMA incremental_vacuum(${pages})`);
+        return startedAt;
+      }),
+    );
+    return (yield* Clock.monotonicTimeNanos) - lockedAt;
+  });
+
   const reclaim = Effect.suspend(() => {
     let reclaimed = 0;
     return Effect.gen(function* () {
-      if (!(yield* readLayout).incrementalVacuum) return;
-      // The driver steps once per statement; incremental_vacuum frees one page per step.
-      // Check freelist_count and yield per small batch to cut PRAGMA overhead without starving writers.
-      while (reclaimed < RECLAIM_PAGES_PER_PASS) {
+      const { incrementalVacuum, pageSize } = yield* readLayout;
+      if (!incrementalVacuum) return;
+      let space = yield* readDiskSpace;
+      // The file shrinks only at a checkpoint and the log grows first, so a pass leaves half of the room.
+      const reservedBytes = (space?.availableBytes ?? 0) / 2;
+      let batchPages = RECLAIM_FIRST_BATCH_PAGES;
+      while (true) {
+        const lowDisk = space !== null && HostResources.isBelowDiskFloor(space);
+        const pace = lowDisk ? LOW_DISK_PACE : NORMAL_PACE;
+        const logRoomPages =
+          lowDisk && space !== null
+            ? Math.floor(
+                (space.availableBytes - reservedBytes) /
+                  (pageSize * MAX_LOG_PAGES_PER_RECLAIMED_PAGE),
+              )
+            : Infinity;
+        if (reclaimed >= pace.pagesPerPass) break;
+        // A pass without any room still tries one small batch: a full disk rolls it back.
+        if (reclaimed > 0 && logRoomPages < 1) break;
         const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const available = free[0]?.freelist_count ?? 0;
         if (available === 0) break;
-        const batch = Math.min(RECLAIM_BATCH_PAGES, RECLAIM_PAGES_PER_PASS - reclaimed, available);
-        for (let index = 0; index < batch; index++) {
-          yield* sql`PRAGMA incremental_vacuum(1)`;
-          reclaimed += 1;
+        batchPages = Math.min(batchPages, pace.maxBatchPages);
+        const pages = Math.min(
+          batchPages,
+          pace.pagesPerPass - reclaimed,
+          available,
+          reclaimed === 0 ? RECLAIM_FIRST_BATCH_PAGES : logRoomPages,
+        );
+        const heldNanos = yield* reclaimBatch(pages);
+        reclaimed += pages;
+        if (heldNanos > RECLAIM_SLOW_BATCH_NANOS) {
+          batchPages = Math.max(1, Math.floor(batchPages / 2));
+        } else if (heldNanos <= RECLAIM_QUICK_BATCH_NANOS) {
+          batchPages *= 2;
         }
+        // Waiting writers go before the next batch.
         yield* Effect.yieldNow;
+        if (lowDisk) space = yield* readDiskSpace;
       }
     }).pipe(
       Effect.ensuring(
         Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", reclaimed)),
       ),
       Effect.catch((cause) => Effect.logWarning("Database space reclamation failed", { cause })),
-      // The pass owns the span; tracing each page's PRAGMAs floods the server trace.
+      // The pass owns the span; tracing each batch's PRAGMAs floods the server trace.
       Effect.withTracerEnabled(false),
       Effect.withSpan("DatabaseStorage.reclaim"),
     );
