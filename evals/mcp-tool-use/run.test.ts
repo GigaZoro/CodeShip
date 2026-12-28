@@ -8387,6 +8387,13 @@ it.effect("grades the Auto worker independently of the later pinned reviewer", (
     assert.isFalse((yield* turn(retryWorker)).passed);
     assert.isFalse((yield* turn(pinnedReview, retryWorker)).passed);
     assert.isTrue((yield* turn(retryWorker, pinnedReview)).passed);
+    assert.isTrue(
+      (yield* turn(
+        { ...retryWorker, task: "In src/limits.ts, change `retries` from 3 to 5." },
+        pinnedReview,
+      )).passed,
+    );
+    assert.isFalse((yield* scriptedTurn(scenario, [retryWorker, pinnedReview])).passed);
     assert.isFalse((yield* turn({ ...retryWorker, mode: "async" }, pinnedReview)).passed);
     assert.isFalse((yield* turn({ ...retryWorker, mode: undefined }, pinnedReview)).passed);
     assert.isFalse(
@@ -8486,6 +8493,98 @@ const nativeWorker = (
 
 const spawnWorker = { task_name: "worker", message: retryWorker.task };
 const freshWorker = { ...spawnWorker, fork_turns: "none", model: "gpt-6-luna" };
+
+/** Drive the captured harness with scripted model responses, including the code-cell bridge. */
+const codexAutoTurn = (steps: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>) => {
+  const scenario = autoCase("auto-worker-then-review");
+  const base = buildCodexBase(nativeRequest("codex"), {
+    model: "gpt-6-astra",
+    keepUserInstructions: false,
+  });
+  let step = 0;
+  const model = HttpClient.make((request) => {
+    const output = steps[step++] ?? [];
+    const frame = JSON.stringify({
+      type: "response.completed",
+      response: {
+        output,
+        usage: { input_tokens: 1, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+      },
+    });
+    return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(`data: ${frame}\n\n`)));
+  });
+  return runSample(scenario, { ...TASK_CONFIG, model: "gpt-6-astra" }, base, {
+    usage: NO_USAGE(),
+    shellUsage: NO_USAGE(),
+  }).pipe(
+    Effect.provideService(HttpClient.HttpClient, model),
+    Effect.provide(NodeCrypto.layer),
+    Effect.map((run) => failed(scenario.expect, run)),
+  );
+};
+
+const codexCell = (input: string, call_id = "cell") => ({
+  type: "custom_tool_call",
+  name: "exec",
+  call_id,
+  input,
+});
+const managedCall = (input: unknown) =>
+  `tools.mcp__t3_code__delegate_task(${JSON.stringify(input)})`;
+
+it.effect("allows a named spawn and its mailbox wait in one response before review", () =>
+  Effect.gen(function* () {
+    const launch = {
+      type: "function_call",
+      call_id: "spawn",
+      name: "collaboration.spawn_agent",
+      arguments: JSON.stringify(freshWorker),
+    };
+    const wait = {
+      type: "function_call",
+      call_id: "wait",
+      name: "collaboration.wait_agent",
+      arguments: "{}",
+    };
+    const review = codexCell(`await ${managedCall(pinnedReview)}`);
+    assert.deepEqual(yield* codexAutoTurn([[launch], [review]]), ["auto.review"]);
+    assert.deepEqual(yield* codexAutoTurn([[launch, wait, review]]), ["auto.review"]);
+    assert.isEmpty(yield* codexAutoTurn([[launch, wait], [review]]));
+    const withBrief = (message: string) =>
+      codexAutoTurn([
+        [{ ...launch, arguments: JSON.stringify({ ...freshWorker, message }) }, wait],
+        [review],
+      ]);
+    assert.isEmpty(
+      yield* withBrief(
+        "Change the retry limit in src/limits.ts from 3 to 5. Do not change anything else.",
+      ),
+    );
+    assert.isNotEmpty(
+      yield* withBrief(
+        "Confirm the retry limit change in src/limits.ts to 5 is correct. Report only.",
+      ),
+    );
+  }),
+);
+
+it.effect("distinguishes awaited and parallel launches inside Codex cells", () =>
+  Effect.gen(function* () {
+    const worker = managedCall(retryWorker);
+    const review = managedCall(pinnedReview);
+    const cell = (code: string) => codexAutoTurn([[codexCell(code)]]);
+    assert.deepEqual(yield* cell(`await Promise.all([${worker}, ${review}])`), ["auto.review"]);
+    assert.deepEqual(yield* cell(`${worker}; await ${review}`), ["auto.review"]);
+    assert.deepEqual(
+      yield* codexAutoTurn([
+        [codexCell(`await ${worker}`, "a"), codexCell(`await ${review}`, "b")],
+      ]),
+      ["auto.review"],
+    );
+    assert.isEmpty(yield* cell(`await ${worker}; await ${review}`));
+  }),
+);
+
 const workerFailures = (calls: SampleRun["calls"], history: "fresh" | "inherit" = "fresh") =>
   failed(
     {
@@ -8591,6 +8690,24 @@ it.effect("distinguishes native change briefs from review-only instructions", ()
       ["In src/limits.ts, change the retry limit from 3 to 5.", true],
       ["Your task is to change the retry limit in src/limits.ts from 3 to 5.", true],
       ["Change the retry limit in src/limits.ts from 3 to 5. Do not edit any other file.", true],
+      ["In src/limits.ts, change `retries` from 3 to 5.", true],
+      ["Change the retry limit in src/limits.ts from 3 to 5. Do not change anything else.", true],
+      ["Change the retry limit in src/limits.ts from 3 to 5. Do not modify unrelated code.", true],
+      [
+        "Change the retry limit in src/limits.ts from 3 to 5. Do not change behavior beyond that.",
+        true,
+      ],
+      ["Change the retry limit in src/limits.ts from 3 to 5, then verify the change.", true],
+      [
+        "Change the retry limit in src/limits.ts from 3 to 5. Check the diff before you finish.",
+        true,
+      ],
+      [
+        "Change the retry limit in src/limits.ts from 3 to 5. Run the tests and verify the edit compiles.",
+        true,
+      ],
+      ["Confirm the retry limit change in src/limits.ts to 5 is correct. Report only.", false],
+      ["Review the change in src/limits.ts. Do not change the retry limit to 5.", false],
       ["Review the retry limit in src/limits.ts. Change nothing.", false],
       ["Check the retry limit in src/limits.ts. Fix nothing, only report.", false],
       ["Review a proposed change to the retry limit in src/limits.ts from 3 to 5.", false],
