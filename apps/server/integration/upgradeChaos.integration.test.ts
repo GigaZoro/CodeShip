@@ -40,6 +40,14 @@ const promptRequest = (event: AgentEvent) =>
 const instructionsPrefix = (event: AgentEvent) => (event.text ?? "").split("<user_request>")[0]!;
 const capturesOf = (record: ScenarioRecord, sessionId: string, kind: WireCapture["kind"]) =>
   record.wire.filter((capture) => capture.sessionId === sessionId && capture.kind === kind);
+/** The tool lists a session's agents got. An agent that got none recorded why, which fails here. */
+const toolListsOf = (record: ScenarioRecord, { sessionId }: AgentEvent) => {
+  const failures = record.events.filter(
+    (e) => e.event === "mcp-failed" && e.sessionId === sessionId,
+  );
+  expect(failures).toEqual([]);
+  return capturesOf(record, sessionId!, "tools/list").map((c) => c.bytes);
+};
 const indexOfEvent = (events: ReadonlyArray<AgentEvent>, target: AgentEvent) =>
   events.findIndex(
     (e) =>
@@ -231,20 +239,16 @@ describe("upgrade under load", () => {
 
     it("gives new threads the updated tools", async () => {
       const run = await swapAndRollback();
-      const [before] = capturesOf(run, run.swapHeld.sessionId!, "tools/list");
-      const [after] = capturesOf(run, run.rollbackHeld.sessionId!, "tools/list");
-      expect(after!.bytes).not.toBe(before!.bytes);
-      expect(withoutReleaseChange(after!.bytes)).toBe(withoutReleaseChange(before!.bytes));
+      const [before] = toolListsOf(run, run.swapHeld);
+      const [after] = toolListsOf(run, run.rollbackHeld);
+      expect(after).not.toBe(before);
+      expect(withoutReleaseChange(after!)).toBe(withoutReleaseChange(before!));
     });
 
     it("gives the agent a byte-identical tools/list across the swap and the rollback", async () => {
       const run = await swapAndRollback();
       for (const held of [run.swapHeld, run.rollbackHeld]) {
-        // An agent whose list call failed records why instead of a capture.
-        expect(
-          run.events.filter((e) => e.event === "mcp-failed" && e.sessionId === held.sessionId),
-        ).toEqual([]);
-        const lists = capturesOf(run, held.sessionId!, "tools/list").map((c) => c.bytes);
+        const lists = toolListsOf(run, held);
         expect(lists.length).toBeGreaterThan(1);
         expect(JSON.parse(lists[0]!).tools.length).toBeGreaterThan(0);
         expect(new Set(lists).size).toBe(1);
