@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { CHANGED_MODULE_CACHE_ENV } from "./cached-tests.ts";
 import { SLOW_TEST_TIMEOUT_RATIO } from "./windows-stall.ts";
 
 import {
@@ -8,6 +9,8 @@ import {
   formatSlowTestMarker,
   formatTestFilesMarker,
   SLOW_TEST_MARKER,
+  takeModuleCache,
+  workerRetryEnv,
 } from "./run-cached-test-group.ts";
 
 describe("run-cached-test-group slow passing test reporting", () => {
@@ -143,6 +146,21 @@ it("reports each requested file once: passed in any project, else skipped, else 
       "excluded.test.ts": "excluded",
     })}`,
   );
+});
+
+it("gives a worker retry the module cache its group no longer has in the environment", () => {
+  const env: NodeJS.ProcessEnv = { KEPT: "yes", [CHANGED_MODULE_CACHE_ENV]: "/run/modules" };
+  const moduleCache = takeModuleCache(env);
+  assert.deepStrictEqual(env, { KEPT: "yes" });
+  assert.deepStrictEqual(workerRetryEnv(env, moduleCache), {
+    KEPT: "yes",
+    T3_TEST_WORKER_RETRY: "1",
+    [CHANGED_MODULE_CACHE_ENV]: "/run/modules",
+  });
+  assert.deepStrictEqual(workerRetryEnv(env, takeModuleCache(env)), {
+    KEPT: "yes",
+    T3_TEST_WORKER_RETRY: "1",
+  });
 });
 
 it("retries only the single uncollected spec whose Windows pool timed out starting", () => {

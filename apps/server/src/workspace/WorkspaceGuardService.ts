@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { IdleInstallBlockedError } from "../../../../scripts/lib/install-worktree-dependencies.ts";
 import * as ServerConfig from "../config.ts";
 import {
   findCaseVariantWorkspaceInDatabase,
@@ -53,6 +54,8 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
   override get message(): string {
     const disk = this.diskFailure;
     if (disk) return disk.detail;
+    // Only the path tells the user what to move.
+    if (this.cause instanceof IdleInstallBlockedError) return this.cause.message;
     return this.branch === null
       ? `Could not recreate the worktree at ${this.worktreePath}.`
       : `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`;
@@ -109,7 +112,8 @@ export const workspaceMissingReasonText: Record<WorkspaceMissingReason, string> 
   read_only: "a read-only run cannot recreate it",
   release_pending: "it was released, and only a new message can restore it",
   release_held: "its release record holds it for recovery, so it is not recreated automatically",
-  circuit_open: "the last automatic recovery failed; send a new message to retry",
+  circuit_open:
+    "automatic recovery is waiting for the checkout to change or the retry delay to expire",
 };
 
 /** Structured failure for UI and Chat Doctor: an enum, the path, and commit names only. */
@@ -184,6 +188,7 @@ export type WorkspaceGuardOutcome =
   | { readonly _tag: "unmanaged" }
   /** A release record owns this checkout; only turn start may restore it. */
   | { readonly _tag: "reserved" }
+  /** Recreated, or back without its dependencies: the project's setup has to run. */
   | ({ readonly _tag: "recovered" } & RecoveredWorktree);
 
 export interface EnsureOptions {
