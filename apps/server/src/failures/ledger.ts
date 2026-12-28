@@ -2,10 +2,15 @@
 const now = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const turnTable = "orchestration_v2_projection_turn_items";
 const subagentTable = "orchestration_v2_projection_subagents";
-export const failedTurnExpr = (p: "" | "i.") => `${p}type='error' OR ${p}status = 'failed'
+const failedTurnExpr = (p: "" | "i.") => `${p}type='error' OR ${p}status = 'failed'
   OR (${p}type = 'dynamic_tool' AND ${p}status = 'completed' AND
     CASE WHEN json_valid(${p}payload_json) THEN json_type(${p}payload_json,'$.output.isError') END = 'true')`;
-export const failedTurnSql = failedTurnExpr("i.");
+const failedTurnSql = failedTurnExpr("i.");
+// IS TRUE keeps the audit's index to queries that repeat this text. As a bare OR, SQLite may read it
+// for any query on failed or error items, in place of the index made for that query. Keep triggers on
+// failedTurnSql so upgrading existing databases preserves failure_turn_* trigger parity.
+export const failedTurnAuditExpr = (p: "" | "i.") => `(${failedTurnExpr(p)}) IS TRUE`;
+export const failedTurnAuditSql = failedTurnAuditExpr("i.");
 
 // Audit ownership independently of commandTaskIdSql so a malformed card can't hide a missing receipt.
 // IS TRUE puts unknown ownership in the non-card partition, including invalid JSON.

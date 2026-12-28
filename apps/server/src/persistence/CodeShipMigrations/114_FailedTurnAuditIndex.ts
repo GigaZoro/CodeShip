@@ -3,7 +3,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import {
   auditCardFlag,
   delegateSubagentIdExpr,
-  failedTurnExpr,
+  failedTurnAuditExpr,
   turnAttemptExpr,
 } from "../../failures/ledger.ts";
 
@@ -18,6 +18,6 @@ export default Effect.gen(function* () {
       ${auditCardFlag("")}, updated_at DESC, type, status, thread_id,
       ${delegateSubagentIdExpr()}, ${turnAttemptExpr("")}
     )
-    WHERE ${failedTurnExpr("")}
+    WHERE ${failedTurnAuditExpr("")}
   `);
 });

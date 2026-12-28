@@ -15504,6 +15504,69 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("recovery and limits reads keep their own indexes", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const turnItemsRead = /orchestration_v2_projection_turn_items (?:failure|held)\b/;
+      const traceLookups = <A, E, R>(run: Effect.Effect<A, E, R>, expectedStatements: number) =>
+        Effect.gen(function* () {
+          const { statements, tracer } = traceSqlStatements();
+          yield* run.pipe(Effect.withTracer(tracer));
+          const matching = statements.filter((statement) => turnItemsRead.test(statement));
+          assert.lengthOf(matching, expectedStatements);
+          const plans = yield* Effect.forEach(matching, (statement) =>
+            sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${statement}`),
+          );
+          return plans
+            .flat()
+            .map((row) => row.detail)
+            .filter((detail) => /^(?:SCAN|SEARCH) (?:failure|refused|held)\b/.test(detail));
+        });
+
+      assert.deepEqual(
+        yield* traceLookups(
+          store.getLimitRecoveryCandidates({
+            now,
+            autoResume: true,
+            snooze: false,
+            waiting: true,
+          }),
+          2,
+        ),
+        [
+          "SCAN failure USING INDEX orchestration_v2_projection_turn_items_usage_limit_idx",
+          "SCAN held USING INDEX orchestration_v2_projection_turn_items_active_run_idx",
+        ],
+      );
+      assert.deepEqual(
+        yield* traceLookups(store.getSignedOutCandidates({ now, maxAgeMs: 86_400_000 }), 1),
+        ["SCAN failure USING INDEX orchestration_v2_projection_turn_items_failed_error_idx"],
+      );
+      assert.deepEqual(
+        yield* traceLookups(
+          store.getNetworkRecoveryCandidates({ now, since: DateTime.subtract(now, { days: 1 }) }),
+          1,
+        ),
+        ["SCAN failure USING INDEX orchestration_v2_projection_turn_items_failed_error_idx"],
+      );
+      assert.deepEqual(
+        yield* traceLookups(
+          store.getUsageLimitedProviderInstances(now, () => true),
+          1,
+        ),
+        [
+          "SEARCH failure USING INDEX orchestration_v2_projection_turn_items_usage_limit_hold_end_idx (<expr>>?)",
+          "SCAN refused USING INDEX orchestration_v2_projection_turn_items_failed_error_idx",
+          "SCAN held USING INDEX orchestration_v2_projection_turn_items_active_run_idx",
+          // The outer CTE in getUsageLimitedProviderInstances is also named `held`.
+          "SCAN held",
+        ],
+      );
+    }),
+  );
+
   it.effect("selects the latest waiting secret only from active runs", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;

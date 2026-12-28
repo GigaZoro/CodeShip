@@ -8,7 +8,7 @@ import {
   delegateSubagentIdExpr,
   delegateSubagentSql,
   delegateTurnSql,
-  failedTurnSql,
+  failedTurnAuditSql,
   failureSchema,
   ledgerStateSchema,
   scheduleAttemptSql,
@@ -174,7 +174,7 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
   // Sample commands separately so a burst cannot displace delegate failures.
   for (const row of db
     .prepare(`SELECT coalesce(${subagentReceiptSql},${turnAttemptSql}) AS attempt FROM orchestration_v2_projection_turn_items i
-    WHERE i.updated_at BETWEEN ? AND ? AND (${failedTurnSql}) AND ${auditCardFlag("i.")} = 0
+    WHERE i.updated_at BETWEEN ? AND ? AND (${failedTurnAuditSql}) AND ${auditCardFlag("i.")} = 0
     ORDER BY i.updated_at DESC LIMIT 100`)
     .all(from, until))
     attempts.add(String(row.attempt));
@@ -241,7 +241,7 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
     .prepare(`SELECT ${taskId} task_id,i.thread_id,c.task_id IS NULL AS orphan,${fields}
       FROM orchestration_v2_projection_turn_items i
       LEFT JOIN command_runs c ON c.thread_id=i.thread_id AND c.task_id=${taskId}
-      WHERE (${failedTurnSql}) AND ${auditCardFlag("i.")} = 1
+      WHERE (${failedTurnAuditSql}) AND ${auditCardFlag("i.")} = 1
         AND i.type='subagent' AND i.status='failed' AND i.updated_at BETWEEN ? AND ?
         AND NOT ${command.cli}
       ORDER BY i.updated_at DESC LIMIT 100`)
