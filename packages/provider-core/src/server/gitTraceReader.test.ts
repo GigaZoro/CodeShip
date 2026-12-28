@@ -772,6 +772,7 @@ describe("judgeTrace2Files", () => {
     ["a relative Git folder", { GIT_DIR: "../other/.git" }, false],
     ["a relative Git folder and a work tree", { GIT_DIR: ".git", GIT_WORK_TREE: "/repo" }, false],
     ["a work tree alone", { GIT_WORK_TREE: "/repo" }, false],
+    ["another common Git folder", { GIT_COMMON_DIR: "/other/.git" }, false],
     ["another index", { GIT_INDEX_FILE: "/other/index" }, false],
     ["another object folder", { GIT_OBJECT_DIRECTORY: "/other/objects" }, false],
     ["a program that shows diffs", { GIT_EXTERNAL_DIFF: "touch" }, false],
@@ -889,9 +890,10 @@ const HARMLESS_GIT_VARIABLES: Readonly<Record<string, ReadonlyArray<string>>> = 
     "GIT_COMMITTER_IDENT",
     "GIT_DEFAULT_BRANCH",
     "GIT_HTTP_RETRY_AFTER",
-    "GIT_MAX_HEXSZ",
     "GIT_SHELL_PATH",
   ],
+  "Only a literal string in the binary (such as `files-backend $GIT_COMMONDIR`), not a variable Git reads.":
+    ["GIT_COMMONDIR", "GIT_MAX_HEXSZ"],
   "Acts only on commands that are refused anyway.": [
     "GIT_AUTHOR_DATE",
     "GIT_AUTHOR_EMAIL",
@@ -1144,10 +1146,11 @@ it("knows every variable that the installed Git reads", () => {
     }
   }
   expect(names).toContain("GIT_SSH_COMMAND");
-  const judged = new Set([
-    ...COMMAND_REPORT_NAMES,
-    ...Object.values(HARMLESS_GIT_VARIABLES).flat(),
-  ]);
+  const harmless = Object.values(HARMLESS_GIT_VARIABLES).flat();
+  const guarded = new Set(COMMAND_REPORT_NAMES);
+  expect(guarded).toContain("GIT_COMMON_DIR");
+  expect(harmless.filter((name) => guarded.has(name))).toEqual([]);
+  const judged = new Set([...COMMAND_REPORT_NAMES, ...harmless]);
   // Does a new one start a program, write a file, or lead Git to other settings or data? Then it goes
   // into LAUNCH_VALUE_ONLY, else into HARMLESS_GIT_VARIABLES with the reason.
   expect([...names].filter((name) => !judged.has(name))).toEqual([]);
