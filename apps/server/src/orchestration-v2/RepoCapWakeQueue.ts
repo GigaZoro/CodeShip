@@ -368,10 +368,12 @@ export const make = Effect.gen(function* () {
       const opened = yield* openThread(run);
       if (opened === undefined || opened === "busy") return false;
       const { thread, runs, messages, held } = opened;
-      // One that arrived after this sweep read the results. Its arrival woke the queue again, which
-      // starts it behind the results that came before it.
-      if (held.some((candidate) => candidate.deliversResult === true)) {
-        stillWaiting = true;
+      // One that arrived after this sweep read the results, or waits behind a cut turn. Its
+      // arrival woke the queue again, which starts it behind the results that came before it.
+      if (
+        runs.some((candidate) => candidate.status === "queued" && candidate.deliversResult === true)
+      ) {
+        if (held.some((candidate) => candidate.deliversResult === true)) stillWaiting = true;
         return false;
       }
       const { projectId } = thread;

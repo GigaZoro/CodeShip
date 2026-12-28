@@ -2541,9 +2541,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       () => null,
     );
     if (exemption === null) return input;
-    return exemption === "drain"
-      ? { ...input, scheduledPurpose: exemption }
-      : { ...input, exempt: true };
+    if (exemption === "drain") {
+      // A result already bypasses red main, shadow repo cap, memory, disk and blocker places; keep
+      // it in result order and out of waitingDrains rather than tagging it as a scheduled drain.
+      return input.resumesResult !== undefined ? input : { ...input, scheduledPurpose: exemption };
+    }
+    return { ...input, exempt: true };
   });
 
   const check: RepoConcurrencyAdmission["Service"]["check"] = Effect.fn(

@@ -8,6 +8,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import {
+  type OrchestrationV2ReviewAssignment,
+  ReviewAssignmentHandle,
+} from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -17,8 +21,10 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import * as UpdateDrain from "../cloud/updateDrain.ts";
 import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
@@ -162,7 +168,7 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
 const send = Effect.fn("test.resultWake.send")(function* (
   threadId: ThreadId,
   name: string,
-  sender: "person" | "agent at a full machine",
+  sender: "person" | "person queued" | "agent at a full machine" | "agent queued" | "server wake",
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({
@@ -172,11 +178,18 @@ const send = Effect.fn("test.resultWake.send")(function* (
     messageId: MessageId.make(`message:${name}`),
     text: `Work on ${name}`,
     attachments: [],
-    dispatchMode: { type: "start_immediately" },
+    dispatchMode:
+      sender === "person" || sender === "agent at a full machine"
+        ? { type: "start_immediately" }
+        : { type: "queue_after_active" },
     modelSelection,
-    ...(sender === "person"
+    ...(sender === "person" || sender === "person queued"
       ? { createdBy: "user", creationSource: "web" }
-      : { createdBy: "agent", creationSource: "mcp", holdForRepoCap: true }),
+      : sender === "server wake"
+        ? { createdBy: "agent", creationSource: "server" }
+        : sender === "agent queued"
+          ? { createdBy: "agent", creationSource: "mcp" }
+          : { createdBy: "agent", creationSource: "mcp", holdForRepoCap: true }),
   });
 });
 
@@ -185,12 +198,20 @@ const runOf = Effect.fn("test.resultWake.runOf")(function* (threadId: ThreadId) 
   return (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
 });
 
+interface ChatShape {
+  readonly tags?: ReadonlyArray<string>;
+  readonly interactionMode?: "default" | "plan";
+  readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
+}
+
 const createChat = Effect.fn("test.resultWake.createChat")(function* (
   name: string,
-  tags?: ReadonlyArray<string>,
+  shape?: ReadonlyArray<string> | ChatShape,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const threadId = ThreadId.make(`thread:${name}`);
+  const options: ChatShape =
+    shape === undefined ? {} : Symbol.iterator in shape ? { tags: shape } : shape;
   yield* orchestrator.dispatch({
     type: "thread.create",
     createdBy: "user",
@@ -201,20 +222,35 @@ const createChat = Effect.fn("test.resultWake.createChat")(function* (
     title: name,
     modelSelection,
     runtimeMode: "full-access",
-    interactionMode: "default",
+    interactionMode: options.interactionMode ?? "default",
     branch: name,
     worktreePath: `/worktrees/${name}`,
-    ...(tags === undefined ? {} : { tags }),
+    ...(options.tags === undefined ? {} : { tags: options.tags }),
   });
+  if (options.reviewAssignment !== undefined) {
+    const sink = yield* EventSink.EventSinkV2;
+    const { thread } = yield* orchestrator.getThreadProjection(threadId);
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make(`event:review-assignment:${name}`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: yield* DateTime.now,
+          payload: { ...thread, reviewAssignment: options.reviewAssignment },
+        },
+      ],
+    });
+  }
   return threadId;
 });
 
 /** A chat whose turn runs, as a person starts it. */
 const runningChat = Effect.fn("test.resultWake.runningChat")(function* (
   name: string,
-  tags?: ReadonlyArray<string>,
+  shape?: ReadonlyArray<string> | ChatShape,
 ) {
-  const threadId = yield* createChat(name, tags);
+  const threadId = yield* createChat(name, shape);
   yield* send(threadId, name, "person");
   return threadId;
 });
@@ -301,9 +337,9 @@ const startCommand = Effect.fn("test.resultWake.startCommand")(function* (
 /** A chat whose turn started a command and ended: only the command is left to wait for. */
 const chatWaitingForCommand = Effect.fn("test.resultWake.chatWaitingForCommand")(function* (
   name: string,
-  tags?: ReadonlyArray<string>,
+  shape?: ReadonlyArray<string> | ChatShape,
 ) {
-  const threadId = yield* runningChat(name, tags);
+  const threadId = yield* runningChat(name, shape);
   yield* startCommand(threadId, name);
   yield* endTurn(threadId);
   return threadId;
@@ -810,3 +846,266 @@ it.effect.each([
     assert.deepEqual(yield* running([waiting, sentTo]), [waiting, sentTo]);
   }).pipe(Effect.provide(layerMachine(2, machine)), withIsolatedMachineChecks);
 });
+
+it.effect(
+  "non-person messages queued before, during, or while idle alongside a held result wait behind it for a seat",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const chat = yield* runningChat("same-chat");
+      yield* startCommand(chat, "same-chat");
+      // Queued before the result arrives (joinsRepoCapLine is false), then result, then server wake.
+      yield* send(chat, "agent-before", "agent queued");
+      yield* TestClock.adjust("1 millis");
+      yield* endCommand(chat);
+      yield* TestClock.adjust("1 millis");
+      yield* send(chat, "server-during", "server wake");
+      const busy = yield* runningChat("busy");
+      yield* endTurn(chat);
+      yield* orchestrator.resumeQueuedRuns;
+
+      // Neither waiting non-person message starts without a seat or ahead of the result.
+      assert.deepEqual(yield* running([busy, chat]), [busy]);
+      // A server wake arriving once the chat is idle with the result held also waits behind it.
+      yield* send(chat, "server-while-idle", "server wake");
+      assert.deepEqual(yield* running([busy, chat]), [busy]);
+      const queued = (yield* orchestrator.getThreadProjection(chat)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      assert.lengthOf(queued, 4);
+      assert.isTrue(queued.every((run) => run.queueHeldByRepoCap === true));
+
+      yield* endTurn(busy);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const active = (yield* orchestrator.getThreadProjection(chat)).runs.filter(isActiveRun);
+      assert.deepEqual(
+        active.map((run) => run.deliversResult),
+        [true],
+      );
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect("a person's message queued during a turn still starts ahead of a later result", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const chat = yield* runningChat("person-queued");
+    yield* startCommand(chat, "person-queued");
+    yield* send(chat, "from-person", "person queued");
+    yield* TestClock.adjust("1 millis");
+    yield* endCommand(chat);
+    const busy = yield* runningChat("busy");
+    yield* endTurn(chat);
+    yield* orchestrator.resumeQueuedRuns;
+
+    assert.deepEqual(yield* running([busy, chat]), [busy, chat]);
+    const active = (yield* orchestrator.getThreadProjection(chat)).runs.filter(isActiveRun);
+    assert.deepEqual(
+      active.map((run) => run.deliversResult),
+      [undefined],
+    );
+  }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "releasing restart, earlier-send, or MCP holds keeps sibling non-person messages behind a chat's result",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const busy = yield* runningChat("busy");
+
+      // 1. Restart holds on [R, S] released by releaseUnattendedHolds after a continuation completes.
+      const restartChat = yield* chatWaitingForCommand("restart-holds");
+      yield* endCommand(restartChat);
+      yield* send(restartChat, "restart-sibling", "agent at a full machine");
+      const restartQueued = (yield* orchestrator.getThreadProjection(restartChat)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      yield* sink.write({
+        events: restartQueued.map((run) => {
+          const { queueHeldByRepoCap: _drop, ...rest } = run;
+          return {
+            id: EventId.make(`event:restart-hold:${run.id}`),
+            type: "run.updated" as const,
+            threadId: restartChat,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...rest, queueHeld: true, queueHeldByRestart: true },
+          };
+        }),
+      });
+      yield* continueTurn(restartChat);
+      yield* endTurn(restartChat);
+
+      // 2. Held send queued BEFORE a result during a turn: releaseUnattendedHolds must keep both held.
+      const beforeChat = yield* runningChat("held-before-result");
+      yield* startCommand(beforeChat, "held-before-result");
+      yield* send(beforeChat, "held-early", "agent at a full machine");
+      const earlySend = yield* runOf(beforeChat);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:cap-hold:${earlySend.id}`),
+            type: "run.updated",
+            threadId: beforeChat,
+            runId: earlySend.id,
+            occurredAt: now,
+            payload: { ...earlySend, queueHeld: true, queueHeldByRepoCap: true },
+          },
+        ],
+      });
+      yield* TestClock.adjust("1 millis");
+      yield* endCommand(beforeChat);
+      yield* TestClock.adjust("1 millis");
+      yield* endTurn(beforeChat);
+
+      // 3. MCP queue.resume (respectRepoCapHold: true) on plain-held [R, S].
+      const mcpChat = yield* chatWaitingForCommand("mcp-resume");
+      yield* endCommand(mcpChat);
+      yield* send(mcpChat, "mcp-sibling", "agent at a full machine");
+      const mcpQueued = (yield* orchestrator.getThreadProjection(mcpChat)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      yield* sink.write({
+        events: mcpQueued.map((run) => {
+          const { queueHeldByRepoCap: _drop, ...rest } = run;
+          return {
+            id: EventId.make(`event:plain-hold:${run.id}`),
+            type: "run.updated" as const,
+            threadId: mcpChat,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...rest, queueHeld: true },
+          };
+        }),
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("command:mcp-resume-holds"),
+        threadId: mcpChat,
+        respectRepoCapHold: true,
+      });
+
+      yield* orchestrator.resumeQueuedRuns;
+      assert.deepEqual(yield* running([busy, restartChat, beforeChat, mcpChat]), [busy]);
+      for (const chat of [restartChat, beforeChat, mcpChat]) {
+        const queued = (yield* orchestrator.getThreadProjection(chat)).runs.filter(
+          (run) => run.status === "queued",
+        );
+        assert.lengthOf(queued, 2);
+        assert.isTrue(queued.every((run) => run.queueHeldByRepoCap === true));
+      }
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "a held send never overtakes a queued result sitting on a plain hold on the same chat",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const chat = yield* chatWaitingForCommand("plain-result-held-send");
+      yield* endCommand(chat);
+      const resultRun = yield* runOf(chat);
+      yield* send(chat, "send-with-cap-hold", "agent at a full machine");
+      const { queueHeldByRepoCap: _drop, ...plainResult } = resultRun;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:plain-result:${resultRun.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: resultRun.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...plainResult, queueHeld: true },
+          },
+        ],
+      });
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* running([chat]), []);
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "passive threads and person-claimed starts do not reserve implementation seats for their held results",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const sql = yield* SqlClient.SqlClient;
+      const passiveAndClaimed = [
+        yield* chatWaitingForCommand("plan-mode", { interactionMode: "plan" }),
+        yield* chatWaitingForCommand("review-assignment", {
+          reviewAssignment: { handle: ReviewAssignmentHandle.make("review-1") },
+        }),
+        yield* chatWaitingForCommand("review-tag", { tags: ["review"] }),
+        yield* chatWaitingForCommand("research-tag", { tags: [" Research "] }),
+        yield* chatWaitingForCommand("delegate-tag", { tags: ["Delegate:General"] }),
+        yield* chatWaitingForCommand("person-claimed"),
+      ];
+      yield* Effect.forEach(passiveAndClaimed, endCommand);
+      yield* pickResult(passiveAndClaimed.at(-1)!, true);
+      const impl = yield* chatWaitingForCommand("impl");
+      yield* endCommand(impl);
+      const implResult = yield* runOf(impl);
+
+      // Every held result still wakes via getHeldResultRuns (including passive chats).
+      assert.lengthOf(yield* projections.getHeldResultRuns(), 7);
+      // None of the passive or person-claimed chats count ahead of impl or against new work.
+      const statements: Array<string> = [];
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (endTime, exit) => {
+            end(endTime, exit);
+            const query = span.attributes.get("db.query.text");
+            if (typeof query === "string") statements.push(query);
+          };
+          return span;
+        },
+      });
+      const aheadOfImpl = yield* projections
+        .countThreadsWithHeldResults({ excluding: [], before: implResult.id, limit: 3 })
+        .pipe(Effect.withTracer(tracer));
+      assert.equal(aheadOfImpl, 0);
+      assert.equal(yield* projections.countThreadsWithHeldResults({ excluding: [], limit: 3 }), 1);
+      assert.equal(
+        yield* projections.countThreadsWithHeldResults({ excluding: [impl], limit: 3 }),
+        0,
+      );
+
+      // Verify the SQLite plan stays indexed on runs and threads.
+      const countQuery = statements.find((statement) =>
+        statement.includes("SELECT COUNT(*) AS threads"),
+      );
+      assert.isDefined(countQuery);
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${countQuery}`,
+      )).map((row) => row.detail);
+      assert.isTrue(
+        plan.some((detail) => detail.includes("orchestration_v2_projection_runs_recovery_idx")),
+        plan.join("\n"),
+      );
+      assert.isFalse(
+        plan.some((detail) => /^SCAN (?:run|thread|active|picked)\b/.test(detail)),
+        plan.join("\n"),
+      );
+
+      // Admission lets impl start immediately and counts only impl for new work.
+      const implDecision = yield* admission.check({
+        projectId,
+        wakeThreadId: impl,
+        resumesResult: implResult.id,
+      });
+      assert.isTrue(implDecision.allowed);
+      const newWork = yield* admission.check({ projectId });
+      assert.deepEqual(
+        [newWork.allowed, newWork.gateFailure, newWork.resultsAhead],
+        [false, "machine_full", 1],
+      );
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);

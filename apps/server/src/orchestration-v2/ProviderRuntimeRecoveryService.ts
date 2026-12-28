@@ -1086,6 +1086,9 @@ export const make = Effect.gen(function* () {
         runs.every((run) => run.status === "queued") &&
         heldRuns.some((run) => run.queueWaitingForQuota && !run.queueHeld);
       const turnCut = runs.some((run) => run.status !== "queued");
+      const resultBehindCutTurn =
+        (turnCut || requeued) &&
+        heldRuns.some((run) => run.deliversResult === true && run.queueHeldByRepoCap === true);
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
@@ -1093,9 +1096,9 @@ export const make = Effect.gen(function* () {
         }
         if (!requeued) {
           // Existing holds keep their owner across a restart, minus any obsolete update-drain flag.
-          // A result in line for its seat waits for a cut turn's continuation like an unheld run.
-          const inLineBehindCutTurn =
-            turnCut && run.deliversResult === true && run.queueHeldByRepoCap === true;
+          // A result in line for its seat (and any send held alongside it) waits for a cut turn's
+          // continuation like an unheld run.
+          const inLineBehindCutTurn = resultBehindCutTurn && run.queueHeldByRepoCap === true;
           if ((run.queueHeld === true && !inLineBehindCutTurn) || idleQuotaWait) {
             if (run.queueHeldByUpdateDrain === true) {
               const { queueHeldByUpdateDrain: _staleDrain, ...withoutDrain } = run;
@@ -1137,7 +1140,7 @@ export const make = Effect.gen(function* () {
         }
         const { queueHeldByRepoCap, queueHeldByUpdateDrain: _staleDrain, ...unowned } = run;
         const withoutDrain =
-          queueHeldByRepoCap === undefined || run.deliversResult === true
+          queueHeldByRepoCap === undefined || resultBehindCutTurn
             ? unowned
             : { ...unowned, queueHeldByRepoCap };
         const {

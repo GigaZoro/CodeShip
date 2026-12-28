@@ -64,6 +64,7 @@ import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import { withRepoSlotOrUserRequest } from "./RepoCapUserRequest.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
+import { isNonImplementationThread } from "./ThreadIntent.ts";
 import * as RepoSlotReservations from "./RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
@@ -277,7 +278,13 @@ function makeAdmissionDependencies(input: {
           const held = input.heldResults ?? [];
           const inFront =
             before === undefined ? held : held.slice(0, held.map(runOf).indexOf(before));
-          const waiting = inFront.filter((id) => !excluding.includes(id));
+          const waiting = inFront.filter((id) => {
+            const thread = threads.get(id);
+            return (
+              !excluding.includes(id) &&
+              (thread === undefined || !isNonImplementationThread(thread))
+            );
+          });
           return Math.min(limit, new Set(waiting).size);
         }),
       hasChangeInFlight: (threadId) =>
@@ -1156,6 +1163,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     it.effect.each([
       { chat: "writer", line: ["writer", "other"], outcome: [true, undefined, undefined] },
       { chat: "writer", line: ["other", "writer"], outcome: [false, "machine_full", 1] },
+      { chat: "writer", line: ["reviewer", "writer"], outcome: [true, undefined, undefined] },
       { chat: "reviewer", line: ["other", "reviewer"], outcome: [true, undefined, undefined] },
     ])(
       "with free seats, the $chat's result in the line $line gets $outcome",
@@ -1199,6 +1207,41 @@ describe("RepoConcurrencyAdmission.check", () => {
         ]);
       }).pipe(Effect.provide(layer));
     });
+
+    it.effect(
+      "a drain schedule chat's result waits behind older results and does not reserve a drain seat",
+      () => {
+        const heldResults = [named("older"), named("drain"), named("exempt")];
+        const layer = makeAdmissionLayer({
+          threads: chats("older", "drain", "exempt"),
+          heldResults,
+          capExemptions: new Map([
+            [named("drain"), "drain"],
+            [named("exempt"), "broken_main"],
+          ]),
+        }).pipe(Layer.provide(gateSettings("enforce", 1)));
+        return Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const drainDecision = yield* admission.check(resultOf("drain"));
+          assert.deepEqual<unknown>(
+            [drainDecision.allowed, drainDecision.gateFailure, drainDecision.resultsAhead],
+            [false, "machine_full", 1],
+          );
+          const reserved = yield* admission.withReservation(resultOf("drain"), () => Effect.void);
+          assert.isFalse(reserved.admitted);
+
+          // Exempt schedules (broken_main / incident) still bypass the result line.
+          const exemptDecision = yield* admission.check(resultOf("exempt"));
+          assert.isTrue(exemptDecision.allowed);
+
+          // The refused drain result must not have registered a 4-minute waitingDrains reservation.
+          heldResults.length = 0;
+          const writer = yield* admission.check({ projectId: OTHER_PROJECT_ID });
+          assert.isTrue(writer.allowed);
+          assert.isUndefined(writer.reservedForDrain);
+        }).pipe(Effect.provide(layer));
+      },
+    );
 
     it.effect("only a start that finds a free seat counts the results in line", () => {
       let reads = 0;

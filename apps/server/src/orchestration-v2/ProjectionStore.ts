@@ -90,6 +90,7 @@ import {
   type OrchestrationV2UndeliveredResultSummary,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { NON_IMPLEMENTATION_TAGS } from "@t3tools/contracts/repoCap";
 import { ScheduledTaskCapExemption, ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
 import {
@@ -1490,8 +1491,9 @@ export interface ProjectionStoreV2Shape {
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   /**
-   * How many other threads getHeldResultRuns would name, for results that arrived before `before`
-   * when it is given, counting no further than `limit`.
+   * How many other seat-bearing implementation threads getHeldResultRuns would name (excluding
+   * passive threads and threads whose next start is already claimed by a person), for results that
+   * arrived before `before` when it is given, counting no further than `limit`.
    */
   readonly countThreadsWithHeldResults: (options: {
     readonly excluding: ReadonlyArray<ThreadId>;
@@ -9353,6 +9355,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             SELECT DISTINCT run.thread_id ${heldResults}
               AND run.thread_id NOT IN (SELECT value FROM json_each(${encodeIdList(options.excluding)}))
               ${before === undefined ? sql`` : sql`AND run.rowid < ${arrivalOf(before)}`}
+              AND json_extract(thread.payload_json, '$.interactionMode') IS NOT 'plan'
+              AND COALESCE(json_type(thread.payload_json, '$.reviewAssignment'), 'null') != 'object'
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(thread.payload_json, '$.tags') AS tag
+                WHERE json_type(thread.payload_json, '$.tags') = 'array'
+                  AND typeof(tag.value) = 'text'
+                  AND lower(trim(tag.value, ${JAVASCRIPT_TRIM_WHITESPACE})) IN ${sql.in(NON_IMPLEMENTATION_TAGS)}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs AS picked
+                WHERE picked.thread_id = run.thread_id
+                  AND picked.status = 'queued'
+                  AND json_extract(picked.payload_json, '$.repoCapStartedByPerson') IS 1
+              )
             LIMIT ${options.limit}
           )
         `;

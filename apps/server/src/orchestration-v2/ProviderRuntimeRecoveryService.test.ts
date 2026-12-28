@@ -3039,6 +3039,7 @@ it.effect.each([
     const providerInstanceId = ProviderInstanceId.make("codex");
     const driver = "codex";
     const resultRunId = RunId.make("run_result");
+    const sendRunId = RunId.make("run_sibling_send");
     const cutAttemptId = RunAttemptId.make("attempt_cut");
     let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
       null;
@@ -3094,6 +3095,16 @@ it.effect.each([
           userMessageId: "message_result",
           providerInstanceId,
         },
+        {
+          id: sendRunId,
+          ordinal: 3,
+          status: "queued",
+          queuePosition: 2,
+          queueHeld: true,
+          queueHeldByRepoCap: true,
+          userMessageId: "message_send",
+          providerInstanceId,
+        },
       ],
       attempts: [],
       nodes: [],
@@ -3101,6 +3112,7 @@ it.effect.each([
       messages: [
         { id: "message_cut", createdBy: "user" },
         { id: "message_result", createdBy: "agent" },
+        { id: "message_send", createdBy: "agent" },
       ],
       turnItems: [],
     } as unknown as OrchestrationV2ThreadProjection;
@@ -3137,23 +3149,25 @@ it.effect.each([
     return Effect.gen(function* () {
       yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
 
-      const recovered = committedInput?.events.flatMap((event) =>
-        event.type === "run.updated" && event.payload.id === resultRunId
-          ? [
-              {
-                queueHeld: event.payload.queueHeld,
-                queueHeldByRestart: event.payload.queueHeldByRestart,
-                queueHeldByRepoCap: event.payload.queueHeldByRepoCap,
-              },
-            ]
-          : [],
-      );
-      assert.deepEqual(
-        recovered ?? [],
-        hold === "untouched"
-          ? []
-          : [{ queueHeldByRestart: undefined, queueHeldByRepoCap: undefined, ...hold }],
-      );
+      for (const runId of [resultRunId, sendRunId]) {
+        const recovered = committedInput?.events.flatMap((event) =>
+          event.type === "run.updated" && event.payload.id === runId
+            ? [
+                {
+                  queueHeld: event.payload.queueHeld,
+                  queueHeldByRestart: event.payload.queueHeldByRestart,
+                  queueHeldByRepoCap: event.payload.queueHeldByRepoCap,
+                },
+              ]
+            : [],
+        );
+        assert.deepEqual(
+          recovered ?? [],
+          hold === "untouched"
+            ? []
+            : [{ queueHeldByRestart: undefined, queueHeldByRepoCap: undefined, ...hold }],
+        );
+      }
     }).pipe(Effect.provide(layer));
   },
 );
