@@ -12587,10 +12587,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A restart kept the thread's latest message from its agent. When a person or an agent sends
     // another, that message goes first, in the workspace it asked for, and this one queues behind
     // it. Server and provider messages (wakes, notifications, scheduled runs) bring nothing back.
+    const repoCapHeldRuns = projection.runs.filter(
+      (run) => run.status === "queued" && run.queueHeldByRepoCap === true,
+    );
+    // A result goes ahead of held sends, so only an older held result makes it wait in line.
+    const joinsRepoCapLine =
+      delegatedCompletion === undefined
+        ? repoCapHeldRuns.length > 0
+        : repoCapHeldRuns.some((run) => isAutomaticCompletionRun(projection, run));
     if (
       command.requireActiveRunForRepoCap === true &&
       !projection.runs.some(isActiveRun) &&
-      !projection.runs.some((run) => run.status === "queued" && run.queueHeldByRepoCap === true)
+      !joinsRepoCapLine
     ) {
       return yield* new OrchestratorRepoCapAdmissionRequiredError({
         commandId: command.commandId,
@@ -12613,8 +12621,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.creationSource === "mcp" &&
       startsOrQueuesRun &&
       !sentByUserFromClient &&
-      (projection.runs.some((run) => run.status === "queued" && run.queueHeldByRepoCap === true) ||
-        (command.holdForRepoCap === true && !projection.runs.some(isActiveRun)));
+      (joinsRepoCapLine || (command.holdForRepoCap === true && !projection.runs.some(isActiveRun)));
     const sentBySomeone =
       automaticSourceRunId === undefined &&
       command.manualContinuationOfRunId === undefined &&
@@ -12689,18 +12696,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       activeRun ?? worktreeMissingRun ?? stoppedSteerRun ?? steerFollowUpSource;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const queueForUpdateDrain = updateDraining && queueBehindRun === undefined && startsOrQueuesRun;
-    // At the repository's cap an agent's message waits, held, unless a run it queues behind holds a
+    // At the cap an agent's message or a result waits, held, unless a run it queues behind holds a
     // slot. A failed worktree setup holds none, and its retry needs one; a setup the person
-    // cancelled waits for them instead. Later agent messages join the line, in order.
+    // cancelled waits for them instead. Later agent messages and results join the line, in order.
     const joinsRepoCapQueue =
       startsOrQueuesRun &&
       !sentByUserFromClient &&
       ((queueBehindRun === undefined && awaitsRepoCapLaunch(projection.runs)) ||
         (command.createdBy === "agent" &&
-          command.creationSource === "mcp" &&
-          (projection.runs.some(
-            (run) => run.status === "queued" && run.queueHeldByRepoCap === true,
-          ) ||
+          (command.creationSource === "mcp" || delegatedCompletion !== undefined) &&
+          (joinsRepoCapLine ||
             (command.holdForRepoCap === true &&
               (queueBehindRun === undefined ||
                 (queueBehindRun === worktreeMissingRun &&

@@ -3865,8 +3865,8 @@ it.effect.each([
         // Only a drain that already found work protects a seat across a recheck.
         if (implementation !== null)
           expect(yield* finishedRuns(service, implementation.id)).toMatchObject([
-            reviewSkip === "disk_full"
-              ? { outcome: "skipped", skipReason: "disk_full" }
+            reviewSkip === "disk_full" || reviewSkip === "memory"
+              ? { outcome: "skipped", skipReason: reviewSkip }
               : seats === 0 || slowCheck
                 ? { outcome: "skipped", skipReason: slowCheck ? "drain_priority" : "machine_full" }
                 : { outcome: "succeeded", skipReason: null },

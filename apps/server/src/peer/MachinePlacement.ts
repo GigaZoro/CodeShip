@@ -598,38 +598,54 @@ export const landingTurnRefusal = Effect.fn("MachinePlacement.landingTurnRefusal
   return `This chat belongs to the landing unit of its landing chat (${head.id}), so it only commits: commit your work on its branch and report the commit; the landing chat lands it on main.`;
 });
 
+/**
+ * What a member of a landing unit does: a `turn` runs, a `blocked` turn waits on another thread, a
+ * `waiting` member's turn ended while its command or delegate works on, and an `idle` one only
+ * keeps its slot.
+ */
+export type SeatWork = "turn" | "blocked" | "waiting" | "idle";
+
 /** A member of a landing unit as its seats are counted. */
 export interface SeatMember {
   readonly threadId: ThreadId;
   /** The thread that delegated it as a subagent. */
   readonly parentId: ThreadId | null;
-  /** Whether something of it runs, as opposed to an idle thread keeping its slot. */
-  readonly running: boolean;
-  /** Whether it only waits on another thread, so its seat can run a child it delegated. */
-  readonly lends: boolean;
+  readonly work: SeatWork;
 }
+
+/** What a seat is held for, so a full machine shows whether turns fill it. */
+type SeatReason = keyof NonNullable<OrchestratorMcpMachineCapacity["occupiedSeatsByReason"]>;
 
 /** A counted member of a landing unit, with the repository keys it works under. */
 interface UnitMember extends SeatMember {
   readonly keys: ReadonlyArray<string>;
+  readonly seatReason: SeatReason;
 }
 
 /**
- * The machine seats a landing unit takes: one for each running turn. A member blocked on another
- * thread runs nothing, so a running child it delegated takes its seat; a chain of such waits holds
- * one seat. Idle work keeps its repository slot without consuming a machine seat.
+ * The members of a landing unit that take a machine seat: one for each running turn. A turn
+ * blocked on another thread runs nothing, so a child running below it takes its seat, and a chain
+ * of such waits holds one. A chat waiting for its command or delegate takes none: the result
+ * passes admission before it starts a turn.
  */
-export function unitSeats(members: ReadonlyArray<SeatMember>): number {
-  if (members.length === 0) return 0;
-  const runningParents = new Set(
-    members.flatMap((member) =>
-      member.running && member.parentId !== null ? [member.parentId] : [],
-    ),
-  );
+function seatedMembers<A extends SeatMember>(members: ReadonlyArray<A>): ReadonlyArray<A> {
+  const byId = new Map(members.map((member) => [member.threadId, member]));
+  const runningBelow = new Set<ThreadId>();
+  for (const member of members) {
+    let current = member.work === "turn" || member.work === "blocked" ? member : undefined;
+    while (current !== undefined && current.work !== "idle" && current.parentId !== null) {
+      if (runningBelow.has(current.parentId)) break;
+      runningBelow.add(current.parentId);
+      current = byId.get(current.parentId);
+    }
+  }
   return members.filter(
-    (member) => member.running && !(member.lends && runningParents.has(member.threadId)),
-  ).length;
+    ({ threadId, work }) => work === "turn" || (work === "blocked" && !runningBelow.has(threadId)),
+  );
 }
+
+export const unitSeats = (members: ReadonlyArray<SeatMember>): number =>
+  seatedMembers(members).length;
 
 /** `members` with `joining` in place of the members they are, as when those threads start. */
 export const withMembers = (
@@ -660,10 +676,18 @@ function unitSeatCount(units: ReadonlyMap<ThreadId, ReadonlyArray<UnitMember>>):
   return seats;
 }
 
+function seatsByReason(units: ReadonlyMap<ThreadId, ReadonlyArray<UnitMember>>) {
+  const seats = { turn: 0, command: 0, delegate: 0 } satisfies Record<SeatReason, number>;
+  for (const members of units.values()) {
+    for (const { seatReason } of seatedMembers(members)) seats[seatReason] += 1;
+  }
+  return seats;
+}
+
 /**
  * Why a holder keeps its slot while nothing of it runs. Linked machines send these as text, so a
- * reason missing here, such as a newer server's, counts as running. "active delegate" is missing
- * on purpose: the delegate's result restarts its parent without asking for a slot.
+ * reason missing here, such as a newer server's, counts as running. A chat waiting for its command
+ * or delegate is missing on purpose: that work goes on in the slot, though it takes no seat.
  */
 const IDLE_HOLDER_REASONS: ReadonlySet<string> = new Set([
   ...RepoWorktreeCapacity.WORKTREE_REASONS,
@@ -676,8 +700,22 @@ const isRunningReason = (reason: string) => !IDLE_HOLDER_REASONS.has(reason);
 /** A turn that only waits on another thread: a `t3_thread_wait` or a `delegate_task` wait. */
 const WAITING_ON_THREAD_REASON = "waiting on another thread";
 
-/** Holders blocked on another thread, whose seats can run children they delegated. */
-const LENDING_REASONS: ReadonlySet<string> = new Set([WAITING_ON_THREAD_REASON, "active delegate"]);
+const LANDING_COMMAND_REASON = "landing or check command";
+const RUNNING_COMMAND_REASON = "running command";
+const ACTIVE_DELEGATE_REASON = "active delegate";
+
+const seatReasonOf = (reason: string): SeatReason =>
+  reason === LANDING_COMMAND_REASON || reason === RUNNING_COMMAND_REASON
+    ? "command"
+    : reason === ACTIVE_DELEGATE_REASON
+      ? "delegate"
+      : "turn";
+
+const seatWorkOf = (reason: string): SeatWork => {
+  if (!isRunningReason(reason)) return "idle";
+  if (reason === WAITING_ON_THREAD_REASON) return "blocked";
+  return seatReasonOf(reason) === "turn" ? "turn" : "waiting";
+};
 
 type SlotHolder = Pick<
   OrchestratorMcpImplementationSlotHolder,
@@ -706,7 +744,7 @@ export interface CountedUnit {
 
 /** The slots a woken thread adds: machine seats, and slots under `targetRepoKeys`. */
 export interface WakeDelta {
-  /** Beyond the seat `occupiedImplementationSeats` counts for it already. */
+  /** Beyond a seat `occupiedImplementationSeats` counts for it already. */
   readonly seats: number;
   /** `seats` without `targetRepoKeys`. */
   readonly slots: number;
@@ -722,7 +760,7 @@ export interface LocalCapacityWithUnits {
   readonly wakeUnitHead: ThreadId | undefined;
   /** `wakeThreadId` as the running member of its unit it becomes; unset without projections. */
   readonly wakeMember: SeatMember | undefined;
-  /** `wakeThreadId` as it is counted before the wake; unset when it holds no slot or seat. */
+  /** `wakeThreadId` as it is counted before the wake; unset when it holds no slot. */
   readonly wakeCounted: SeatMember | undefined;
   /** What waking `wakeThreadId` adds to every counted unit; one seat and slot without projections. */
   readonly wake: WakeDelta;
@@ -797,6 +835,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
 
     const readProjectionCounts = Effect.gen(function* () {
       let occupiedImplementationSeats = 0;
+      let occupiedSeatsByReason = seatsByReason(new Map());
       const finishedChangesByRepo: Record<string, number> = {};
       const finishedThreadIds = new Set<ThreadId>();
       let activeThreads = 0;
@@ -818,6 +857,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const wakeSlots = deps.wakeThreadId === undefined ? 0 : 1;
         return {
           occupiedImplementationSeats,
+          occupiedSeatsByReason,
           finishedChangesByRepo,
           activeThreads,
           activeLandingCommands,
@@ -923,19 +963,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       for (const [key, units] of finishedUnitsByKey) finishedChangesByRepo[key] = units.size;
       targetFinished = finishedTargetUnits.size;
 
-      // A command result wakes its parent without admission. Keep its seat through delivery,
-      // even after the process has stopped using its checkout.
-      const commandWakeIds = new Set(
-        openCommands
-          .filter((command) => command.threadClosed === null)
-          .map((command) => command.parentThreadId),
-      );
       const commandThreadIds = new Set(liveCommands.map((command) => command.parentThreadId));
       const landingThreadIds = new Set(landingCommands.map((command) => command.parentThreadId));
       const worktreesByThread = new Map(worktrees.map((entry) => [entry.threadId, entry]));
       const countedThreadIds = new Set([
         ...turningThreadIds,
-        ...commandWakeIds,
+        ...commandThreadIds,
         ...worktreesByThread.keys(),
       ]);
       if (deps.wakeThreadId !== undefined) countedThreadIds.add(deps.wakeThreadId);
@@ -992,16 +1025,14 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           const activity =
             (usageLimited && "usage limit") ||
             (turningThreadIds.has(threadId) && "active turn") ||
-            (landingThreadIds.has(threadId) && "landing or check command") ||
-            (commandThreadIds.has(threadId) && "running command") ||
+            (landingThreadIds.has(threadId) && LANDING_COMMAND_REASON) ||
+            (commandThreadIds.has(threadId) && RUNNING_COMMAND_REASON) ||
             worktree?.wakeReason ||
             null;
           if (
             thread.lineage?.relationshipToParent === "subagent" &&
             thread.lineage.parentThreadId != null &&
-            (threadId === deps.wakeThreadId ||
-              commandWakeIds.has(threadId) ||
-              (activity !== null && isRunningReason(activity)))
+            (threadId === deps.wakeThreadId || (activity !== null && isRunningReason(activity)))
           )
             parentsWithRunningChildren.add(thread.lineage.parentThreadId);
           return { threadId, thread, worktree, activity };
@@ -1040,7 +1071,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             const waiting =
               threadId !== deps.assumeActiveThreadId &&
               activity === "active turn" &&
-              !commandWakeIds.has(threadId) &&
               (keys.length > 0 || parentsWithRunningChildren.has(threadId)) &&
               (yield* fallbackOnNonInterrupt(
                 Effect.suspend(
@@ -1086,10 +1116,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               });
               if (checked === RepoWorktreeCapacity.SUBMITTED || reason === null) reason = checked;
             }
-            const wakeOnly = reason === null && threadId !== deps.wakeThreadId;
-            if (wakeOnly && !commandWakeIds.has(threadId)) return null;
+            if (reason === null && threadId !== deps.wakeThreadId) return null;
             const head = yield* repositories.unitHead(thread, readThread);
-            return { threadId, thread, head, reason, parkedReason, keys: wakeOnly ? [] : keys };
+            return { threadId, thread, head, reason, parkedReason, keys };
           }),
           // Each new checkout may run git once; the lookups are cached after that.
           { concurrency: 8 },
@@ -1125,7 +1154,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const units = new Map<ThreadId, ReadonlyArray<UnitMember>>();
         const memberOf = (entry: CountedThread, reason: string): UnitMember => {
           const { lineage } = entry.thread;
-          const commandWake = commandWakeIds.has(entry.threadId);
           return {
             threadId: entry.threadId,
             parentId:
@@ -1133,8 +1161,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                 ? (lineage.parentThreadId ?? null)
                 : null,
             keys: entry.keys,
-            running: commandWake || isRunningReason(reason),
-            lends: !commandWake && LENDING_REASONS.has(reason),
+            work: seatWorkOf(reason),
+            seatReason: seatReasonOf(reason),
           };
         };
         const joinUnit = (
@@ -1148,15 +1176,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           (entry) => entry !== null && entry.threadId === deps.wakeThreadId,
         );
         const everyKey = () => true;
-        const running = (member: UnitMember) => member.running;
+        const running = (member: UnitMember) => member.work !== "idle";
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
-          if (released.has(entry.threadId)) {
-            // Submission releases the checkout, but a command result can still resume its parent.
-            if (commandWakeIds.has(entry.threadId))
-              joinUnit(units, entry, memberOf({ ...entry, keys: [] }, "command delivery"));
-            continue;
-          }
+          if (released.has(entry.threadId)) continue;
           const { threadId, thread, head, keys } = entry;
           const holderReason = holderReasonOf(entry);
           joinUnit(units, entry, memberOf(entry, holderReason));
@@ -1200,12 +1223,11 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           const { reason } = woken;
           const isCounted =
             (!isNonImplementationThread(woken.thread) || landingThreadIds.has(woken.threadId)) &&
-            (reason !== null || commandWakeIds.has(woken.threadId));
+            reason !== null;
           const heldKeys = yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId });
           if (isCounted) {
-            // Other starts count this seat already. A submitted change's slot may be released, so
-            // only the seat of one that still runs is its own.
-            const keepsSlot = reason !== null && reason !== RepoWorktreeCapacity.SUBMITTED;
+            // A submitted change's slot may be released, so its wake does not count on one.
+            const keepsSlot = reason !== RepoWorktreeCapacity.SUBMITTED;
             const counted = memberOf(
               { ...woken, keys: keepsSlot ? heldKeys : [] },
               holderReasonOf(woken),
@@ -1238,16 +1260,17 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           // alias it is woken into, and not while it leaves a passive intent.
           wakeHoldsSlot =
             isCounted &&
-            reason !== null &&
             reason !== RepoWorktreeCapacity.CHECK_PENDING &&
             (targetRepoKeys === undefined ||
               (targetRepoKeys.length > 0 && includesAll(heldKeys, targetRepoKeys)));
         }
         occupiedImplementationSeats = unitSeatCount(seated);
+        occupiedSeatsByReason = seatsByReason(seated);
       }
 
       return {
         occupiedImplementationSeats,
+        occupiedSeatsByReason,
         finishedChangesByRepo,
         activeThreads,
         activeLandingCommands,
@@ -1288,6 +1311,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       capacity: {
         implementationBudget: yield* readImplementationBudget,
         occupiedImplementationSeats: projectionCounts.occupiedImplementationSeats,
+        occupiedSeatsByReason: projectionCounts.occupiedSeatsByReason,
         finishedChangesByRepo: projectionCounts.finishedChangesByRepo,
         loadAverage1m: hostMetrics.loadAverage1m,
         cpuCores: hostMetrics.cpuCores,
@@ -1373,8 +1397,7 @@ export const readRequesterWakeDelta = Effect.fn("MachinePlacement.readRequesterW
         thread.lineage?.relationshipToParent === "subagent"
           ? (thread.lineage.parentThreadId ?? null)
           : null,
-      running: true,
-      lends: false,
+      work: "turn",
     };
     const seats = Math.max(
       0,

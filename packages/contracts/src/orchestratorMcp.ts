@@ -1484,6 +1484,10 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
   /** Refused blocker launches on this machine, oldest first; ordinary starts leave room for them. */
   slotReservations: Schema.optional(Schema.Array(OrchestratorMcpSlotReservation)),
   occupiedImplementationSeats: Schema.optional(NonNegativeInt),
+  /** What `occupiedImplementationSeats` are held for. Only running turns should fill a machine. */
+  occupiedSeatsByReason: Schema.optional(
+    Schema.Struct({ turn: NonNegativeInt, command: NonNegativeInt, delegate: NonNegativeInt }),
+  ),
   finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
   activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
   implementationSlotHoldersByRepo: Schema.optional(
