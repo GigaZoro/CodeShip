@@ -360,53 +360,26 @@ describe("ProviderContinuationService", () => {
     });
   });
 
-  it.effect.each([true, false])(
-    "asks for a seat when the turn it would join ends before the result is stored (seat free: %s)",
-    (seatIsFree) =>
+  const deliveries = {
+    "a delegated completion": {
+      delivery: "message_text",
+      delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+    },
+    "a result the provider delivers as text": { delivery: "message_text" },
+    "output the provider already streams": { delivery: "adapter_buffered" },
+  } as const;
+  it.effect.each([
+    { result: "a delegated completion", countsSeats: true, waits: true },
+    { result: "a delegated completion", countsSeats: false, waits: undefined },
+    { result: "a result the provider delivers as text", countsSeats: true, waits: true },
+    { result: "a result the provider delivers as text", countsSeats: false, waits: undefined },
+    // The provider's turn already runs, so there is no start to hold.
+    { result: "output the provider already streams", countsSeats: true, waits: undefined },
+  ] as const)(
+    "$result waits for a seat: $waits (the server counts seats: $countsSeats)",
+    ({ result, countsSeats, waits }) =>
       Effect.gen(function* () {
-        const asked: Array<unknown> = [];
-        const dispatches = yield* Queue.unbounded<{
-          readonly requireActiveRunForRepoCap?: true;
-          readonly holdForRepoCap?: true;
-        }>();
-        const admission = RepoConcurrencyAdmission.layerTest({
-          withReservation: (input, use) =>
-            Effect.gen(function* () {
-              asked.push([input.wakeThreadId, input.resumesResult]);
-              const decision = {
-                allowed: seatIsFree,
-                activeCount: 1,
-                requestedCount: 1,
-                limit: 1,
-                repoKey: null,
-                breakdown: [],
-              };
-              return seatIsFree
-                ? { admitted: true as const, decision, value: yield* use(decision) }
-                : { admitted: false as const, decision };
-            }),
-        });
-        const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadRecords: () =>
-            Effect.succeed({
-              ...delegatedProjection(),
-              runs: [
-                ...delegatedProjection().runs,
-                { id: RunId.make("run:joined"), status: "running" },
-              ],
-            } as unknown as OrchestrationV2ThreadProjection),
-          dispatch: (command) =>
-            Effect.gen(function* () {
-              yield* Queue.offer(dispatches, command as never);
-              if ("requireActiveRunForRepoCap" in command) {
-                return yield* new Orchestrator.OrchestratorRepoCapAdmissionRequiredError({
-                  commandId: command.commandId,
-                  threadId,
-                });
-              }
-              return {} as never;
-            }),
-        });
+        const dispatched = yield* Queue.unbounded<unknown>();
         yield* Effect.gen(function* () {
           const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
           yield* requests.offer({
@@ -414,32 +387,17 @@ describe("ProviderContinuationService", () => {
             providerThreadId,
             driver,
             detail: null,
-            delivery: "message_text",
-            delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+            ...deliveries[result],
           });
-          const joining = yield* Queue.take(dispatches);
-          const admitted = yield* Queue.take(dispatches);
-          assert.deepEqual(asked, [[threadId, true]]);
-          assert.deepEqual(
-            [joining.requireActiveRunForRepoCap, admitted.requireActiveRunForRepoCap],
-            [true, undefined],
-          );
-          assert.equal(admitted.holdForRepoCap, seatIsFree ? undefined : true);
+          const command = (yield* Queue.take(dispatched)) as { readonly deliversResult?: true };
+          assert.equal(command.deliversResult, waits);
         }).pipe(
           Effect.provide(
-            Layer.merge(
-              ProviderContinuationRequests.layer,
-              ProviderContinuationService.layer.pipe(
-                Layer.provide(
-                  Layer.mergeAll(
-                    IdAllocator.layer,
-                    ProviderContinuationRequests.layer,
-                    layerThreads,
-                    layerSessions,
-                    admission,
-                  ),
-                ),
-              ),
+            layerTest({
+              dispatched,
+              getThreadRecords: () => Effect.succeed(delegatedProjection()),
+            }).pipe(
+              Layer.provide(countsSeats ? RepoConcurrencyAdmission.layerTest() : Layer.empty),
             ),
           ),
           Effect.scoped,

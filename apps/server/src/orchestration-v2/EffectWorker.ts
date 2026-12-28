@@ -434,6 +434,7 @@ export const layerExecutor: Layer.Layer<
                                 effect.request.steerFollowUpAfterRunOrdinal,
                             }
                           : {}),
+                        ...(effect.request.deliversResult === true ? { deliversResult: true } : {}),
                         text: message.text,
                         ...(message.context ? { context: message.context } : {}),
                         attachments: message.attachments,

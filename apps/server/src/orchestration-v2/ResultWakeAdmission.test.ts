@@ -1,9 +1,17 @@
 import { assert, it } from "@effect/vitest";
-import { CommandId, EventId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
@@ -71,12 +79,23 @@ const project: Project = {
 interface Machine {
   memoryIsShort?: boolean;
   diskIsFull?: boolean;
+  /** How often anything on it has read the results in line. */
+  resultReads?: number;
 }
 
 /** The store, the result worker, the wake queue and the seat count of one machine, all real. */
 const layerMachine = (seats: number, machine: Machine = {}) => {
   const layerDatabase = SqlitePersistence.layerMemory;
-  const layerProjections = ProjectionStore.layer.pipe(Layer.provide(layerDatabase));
+  const layerProjections = Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.map(ProjectionStore.ProjectionStoreV2, (store) => ({
+      ...store,
+      getHeldResultRuns: (options) => {
+        machine.resultReads = (machine.resultReads ?? 0) + 1;
+        return store.getHeldResultRuns(options);
+      },
+    })),
+  ).pipe(Layer.provide(ProjectionStore.layer), Layer.provide(layerDatabase));
   const layerAdmission = RepoConcurrencyAdmission.layerLive().pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -117,12 +136,13 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
   );
   return Layer.mergeAll(
     layerDatabase,
-    layerProjections,
+    ProviderContinuationRequests.layer,
     ProviderReplayHarness.layerWithRegistry(
       { name: "result-wake-admission" },
       ProviderAdapterRegistry.layerFromAdapters([adapter]),
       { databaseLayer: layerDatabase, runEffectWorker: false, runContinuationWorker: true },
     ),
+    layerProjections,
   ).pipe(Layer.provideMerge(layerAdmission), Layer.provideMerge(UpdateDrain.layer));
 };
 
@@ -186,19 +206,29 @@ const runningChat = Effect.fn("test.resultWake.runningChat")(function* (
   return threadId;
 });
 
-const endTurn = Effect.fn("test.resultWake.endTurn")(function* (threadId: ThreadId) {
+/** Ends the turn the chat runs; `waiting` is a turn whose checkpoint is still being captured. */
+const endTurn = Effect.fn("test.resultWake.endTurn")(function* (
+  threadId: ThreadId,
+  status: "completed" | "waiting" = "completed",
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sink = yield* EventSink.EventSinkV2;
   const now = yield* DateTime.now;
-  const run = yield* runOf(threadId);
+  const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(isActiveRun)!;
   yield* sink.write({
     events: [
       {
-        id: EventId.make(`event:end:${run.id}`),
+        id: EventId.make(`event:${status}:${run.id}`),
         type: "run.updated",
         threadId,
         runId: run.id,
         occurredAt: now,
-        payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+        payload: {
+          ...run,
+          status,
+          startedAt: now,
+          completedAt: status === "completed" ? now : null,
+        },
       },
     ],
   });
@@ -264,14 +294,35 @@ const endCommand = Effect.fn("test.resultWake.endCommand")(function* (threadId: 
     Stream.take(1),
     Stream.runDrain,
   );
-  yield* TestClock.adjust("1 millis");
+});
+
+/** Offers a result the provider delivers as text, and waits until the chat has it. */
+const offerProviderResult = Effect.fn("test.resultWake.offerProviderResult")(function* (
+  threadId: ThreadId,
+) {
+  const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+  const sink = yield* EventSink.EventSinkV2;
+  const { providerThreadId } = yield* runOf(threadId);
+  const afterSequence = yield* sink.latestSequence();
+  yield* requests.offer({
+    threadId,
+    providerThreadId: providerThreadId!,
+    driver,
+    detail: "Background command completed (exit code 0)",
+    delivery: "message_text",
+  });
+  yield* sink
+    .stream({ afterSequence, threadId, eventType: "run.created" })
+    .pipe(Stream.take(1), Stream.runDrain);
 });
 
 const running = Effect.fn("test.resultWake.running")(function* (threads: ReadonlyArray<ThreadId>) {
-  const runs = yield* Effect.forEach(threads, (threadId) =>
-    runOf(threadId).pipe(Effect.map((run) => ({ threadId, run }))),
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  return yield* Effect.filter(threads, (threadId) =>
+    orchestrator
+      .getThreadProjection(threadId)
+      .pipe(Effect.map(({ runs }) => runs.some(isActiveRun))),
   );
-  return runs.filter(({ run }) => isActiveRun(run)).map(({ threadId }) => threadId);
 });
 
 it.effect(
@@ -295,9 +346,8 @@ it.effect(
       const arrival = [4, 0, 7, 2, 8, 1, 5, 3, 6].map((index) => waiting[index]!);
       yield* Effect.forEach(arrival, endCommand);
       const everyChat = [...others, ...arrival];
-      assert.deepEqual(yield* running(everyChat), [...others, ...arrival.slice(0, 3)]);
+      assert.deepEqual(yield* running(everyChat), others);
 
-      // The queue is made after the results were held, as it is after a restart.
       const queue = yield* RepoCapWakeQueue.make;
       yield* queue.queueChanged;
       assert.deepEqual(yield* running(everyChat), [...others, ...arrival.slice(0, 3)]);
@@ -354,25 +404,138 @@ it.effect("a reviewing chat reads its command's result on a full machine", () =>
     const reviewer = yield* chatWaitingForCommand("reviewer", ["review"]);
     const busy = yield* runningChat("busy");
     yield* endCommand(reviewer);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
     assert.deepEqual(yield* running([busy, reviewer]), [busy, reviewer]);
   }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
 );
 
-it.effect("a result for a chat whose turn runs joins that turn's chat without a seat", () =>
+it.effect("a reviewing chat reads an agent's message on short memory", () => {
+  const machine: Machine = { memoryIsShort: true };
+  return Effect.gen(function* () {
+    const reviewer = yield* createChat("reviewer", ["review"]);
+    const writer = yield* createChat("writer");
+    yield* send(writer, "writer", "agent at a full machine");
+    yield* send(reviewer, "reviewer", "agent at a full machine");
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    assert.deepEqual(yield* running([writer, reviewer]), [reviewer]);
+  }).pipe(Effect.provide(layerMachine(2, machine)), withIsolatedMachineChecks);
+});
+
+it.effect("a chat's own turn passes its seat to the oldest result, not to the chat's own", () =>
   Effect.gen(function* () {
-    const waiting = yield* chatWaitingForCommand("busy-again");
-    yield* send(waiting, "busy-again-person", "person");
-    const [person] = [yield* runOf(waiting)];
-    yield* endCommand(waiting);
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const { runs } = yield* orchestrator.getThreadProjection(waiting);
-    assert.deepEqual(
-      runs.filter(isActiveRun).map((run) => run.id),
-      [person!.id],
-    );
-    assert.isFalse(runs.some((run) => run.queueHeldByRepoCap === true));
+    const older = yield* chatWaitingForCommand("older");
+    const newer = yield* chatWaitingForCommand("newer");
+    yield* send(newer, "newer-person", "person");
+    yield* endCommand(older);
+    yield* endCommand(newer);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* endTurn(newer);
+    yield* queue.queueChanged;
+    assert.deepEqual(yield* running([older, newer]), [older]);
   }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
 );
+
+/** What can put off a result, or end what put it off, while other work has the only seat. */
+const putOffs = {
+  "its chat's checkpoint is being captured": Effect.fnUntraced(function* (chat: ThreadId) {
+    yield* startCommand(chat, "putoff");
+    yield* endTurn(chat, "waiting");
+    yield* endCommand(chat);
+    const busy = yield* runningChat("busy");
+    yield* endTurn(chat);
+    return busy;
+  }),
+  "an update holds new starts": Effect.fnUntraced(function* (chat: ThreadId) {
+    yield* startCommand(chat, "putoff");
+    yield* UpdateDrain.whileDraining(
+      endCommand(chat).pipe(Effect.andThen(endTurn(chat))),
+      "automatic",
+    );
+    return yield* runningChat("busy");
+  }),
+  "a person's turn runs in its chat": Effect.fnUntraced(function* (chat: ThreadId) {
+    yield* startCommand(chat, "putoff");
+    yield* endTurn(chat);
+    yield* TestClock.adjust("1 millis");
+    yield* send(chat, "putoff-person", "person");
+    yield* endCommand(chat);
+    const busy = yield* runningChat("busy");
+    yield* endTurn(chat);
+    return busy;
+  }),
+  "the provider delivers it as text": Effect.fnUntraced(function* (chat: ThreadId) {
+    yield* endTurn(chat);
+    const busy = yield* runningChat("busy");
+    yield* offerProviderResult(chat);
+    return busy;
+  }),
+};
+
+it.effect.each(Object.entries(putOffs))("a result still waits for a seat when %s", ([, putOff]) =>
+  Effect.gen(function* () {
+    const chat = yield* runningChat("putoff");
+    const busy = yield* putOff(chat);
+    // The end of a turn or an update starts what waits in its chat. This does so before it returns.
+    yield* (yield* Orchestrator.OrchestratorV2).resumeQueuedRuns;
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    assert.deepEqual(yield* running([busy, chat]), [busy]);
+
+    yield* endTurn(busy);
+    yield* queue.queueChanged;
+    assert.deepEqual(yield* running([busy, chat]), [chat]);
+  }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect("a result behind more results than one page holds still needs only a seat", () => {
+  const machine: Machine = {};
+  return Effect.gen(function* () {
+    const many = yield* chatWaitingForCommand("many");
+    const last = yield* chatWaitingForCommand("last");
+    const busy = [yield* runningChat("busy-1"), yield* runningChat("busy-2")];
+    yield* endCommand(many);
+    const sink = yield* EventSink.EventSinkV2;
+    const result = yield* runOf(many);
+    // Written as copies in one commit: delivering a page of them takes most of a minute.
+    yield* sink.write({
+      events: Array.from({ length: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT }, (_, index) => {
+        const id = RunId.make(`${result.id}:copy:${index}`);
+        return {
+          id: EventId.make(`event:${id}`),
+          type: "run.created" as const,
+          threadId: many,
+          runId: id,
+          occurredAt: result.requestedAt,
+          payload: { ...result, id, ordinal: result.ordinal + index + 1 },
+        };
+      }),
+    });
+    yield* TestClock.adjust("1 millis");
+    yield* endCommand(last);
+    yield* Effect.forEach(busy, (chat) => endTurn(chat));
+    machine.memoryIsShort = true;
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    assert.deepEqual(yield* running([many, last]), [many, last]);
+  }).pipe(Effect.provide(layerMachine(2, machine)), withIsolatedMachineChecks);
+});
+
+it.effect("a full machine reads the waiting results once, however many wait", () => {
+  const machine: Machine = {};
+  return Effect.gen(function* () {
+    const busy = yield* runningChat("busy");
+    yield* Effect.forEach(
+      Array.from({ length: 5 }, (_, index) => `waiting-${index}`),
+      (name) => chatWaitingForCommand(name).pipe(Effect.flatMap(endCommand)),
+    );
+    const queue = yield* RepoCapWakeQueue.make;
+    machine.resultReads = 0;
+    yield* queue.queueChanged;
+    assert.deepEqual([yield* running([busy]), machine.resultReads], [[busy], 1]);
+  }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
+});
 
 it.effect("a chat starts once for the results of two commands that ended while it was held", () =>
   Effect.gen(function* () {
