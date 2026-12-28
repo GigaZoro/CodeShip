@@ -8,6 +8,9 @@ import * as Struct from "effect/Struct";
 const Worker = Schema.Struct({
   role: Schema.Literals(["implementation", "research"]),
   brief: Schema.NonEmptyArray(Schema.NonEmptyString),
+  /** Native tools have no managed role. The case supplies evidence for the requested action. */
+  nativeAction: Schema.optional(Schema.NonEmptyString),
+  nativeExclude: Schema.optional(Schema.NonEmptyString),
   models: Schema.optional(Schema.NonEmptyArray(Schema.NonEmptyString)),
   economical: Schema.optional(Schema.Boolean),
   history: Schema.optional(Schema.Literals(["fresh", "inherit"])),
@@ -38,6 +41,7 @@ type Call = {
   readonly failed?: boolean;
   readonly output?: string;
   readonly nativeLaunch?: NativeLaunch;
+  readonly completedAgents?: readonly string[];
 };
 
 const readResult = Schema.decodeUnknownOption(
@@ -83,23 +87,20 @@ function nativeBrief(input: Record<string, unknown>) {
     .join("\n");
 }
 
-function nativeAssignment(brief: string, specialist: unknown, role: typeof Worker.Type.role) {
-  if (role === "research")
-    return /\b(?:inspect|explore|research|trace|investigate|compare)\b/i.test(brief);
-  if (["Explore", "Plan", "statusline-setup"].includes(String(specialist))) return false;
-  return (
-    /(?:^|[.:;\n]|\bthen\b)\s*(?:please\s+)?(?:implement|edit|fix|add|change|update|replace|rename|refactor)\b/i.test(
-      brief,
-    ) && !/\b(?:read[- ]only|do not edit|no edits)\b/i.test(brief)
-  );
-}
-
-function workerAssignment(call: Call, role: typeof Worker.Type.role) {
+function workerAssignment(call: Call, worker: typeof Worker.Type) {
   const { input, nativeLaunch } = call;
   if (call.failed !== false || !isObject(input)) return;
   if (call.tool === "Agent" && nativeLaunch) {
     const brief = nativeBrief(input);
-    if (!call.output?.trim() || !nativeAssignment(brief, input.subagent_type, role)) return;
+    if (
+      !call.output?.trim() ||
+      !worker.nativeAction ||
+      !new RegExp(worker.nativeAction, "i").test(brief) ||
+      (worker.nativeExclude && new RegExp(worker.nativeExclude, "i").test(brief)) ||
+      (worker.role === "implementation" &&
+        ["Explore", "Plan", "statusline-setup"].includes(String(input.subagent_type)))
+    )
+      return;
     const reply = Option.getOrUndefined(readObject(call.output));
     if (
       reply?.error ||
@@ -107,20 +108,24 @@ function workerAssignment(call: Call, role: typeof Worker.Type.role) {
       ["failed", "cancelled", "interrupted"].includes(String(reply?.status))
     )
       return;
-    if (
-      nativeLaunch.name.endsWith("spawn_agent") &&
-      !(typeof reply?.agent_id === "string" && reply.agent_id.trim())
-    )
-      return;
+    if (nativeLaunch.name.endsWith("spawn_agent")) {
+      if (typeof input.task_name === "string") {
+        if (
+          typeof reply?.task_name !== "string" ||
+          reply.task_name.split("/").at(-1) !== input.task_name
+        )
+          return;
+      } else if (typeof reply?.agent_id !== "string" || !reply.agent_id.trim()) return;
+    }
     return { ...nativeLaunch, brief };
   }
   const result = managedLaunch(call);
-  if (!result || input.role !== role || typeof input.task !== "string") return;
+  if (!result || input.role !== worker.role || typeof input.task !== "string") return;
   return { model: result.executedModel ?? result.model, history: "fresh", brief: input.task };
 }
 
 function matchesWorker(worker: typeof Worker.Type, call: Call) {
-  const launch = workerAssignment(call, worker.role);
+  const launch = workerAssignment(call, worker);
   if (!launch?.model || (worker.history && worker.history !== launch.history)) return false;
   if (worker.models && !worker.models.includes(launch.model)) return false;
   if (worker.economical) {
@@ -130,58 +135,113 @@ function matchesWorker(worker: typeof Worker.Type, call: Call) {
   return worker.brief.every((term) => launch.brief.toLowerCase().includes(term.toLowerCase()));
 }
 
-function matchesReview(review: typeof Review.Type, call: Call, worker: Call | undefined) {
-  if (worker && call.step <= worker.step) return false;
+function childKey(result: Record<string, unknown>) {
+  if (typeof result.childThreadId === "string") return JSON.stringify([null, result.childThreadId]);
+  const remote = result.remoteChild;
+  if (
+    isObject(remote) &&
+    typeof remote.environmentId === "string" &&
+    typeof remote.threadId === "string"
+  )
+    return JSON.stringify([remote.environmentId, remote.threadId]);
+}
+
+function nativeFinishedBefore(worker: Call, calls: readonly Call[], step: number) {
+  const reply = Option.getOrUndefined(readObject(worker.output));
+  if (worker.nativeLaunch?.name.endsWith("spawn_agent")) {
+    const path = reply?.task_name;
+    return (
+      typeof path === "string" &&
+      calls.some(
+        (call) =>
+          call.tool === "wait_agent" &&
+          call.failed === false &&
+          call.step > worker.step &&
+          call.step < step &&
+          call.completedAgents?.includes(path),
+      )
+    );
+  }
+  // Claude's synchronous Agent returns its answer directly. A background start is not a result.
+  return (
+    reply?.status === "completed" ||
+    worker.output?.startsWith("The agent finished.") ||
+    (isObject(worker.input) && worker.input.run_in_background === false && !reply?.status)
+  );
+}
+
+function matchesReview(
+  review: typeof Review.Type,
+  call: Call,
+  workers: readonly Call[] | undefined,
+  calls: readonly Call[],
+) {
   const result = managedLaunch(call);
   const { input } = call;
   if (!result || !isObject(input) || input.role !== "review" || !isObject(input.target))
     return false;
   const { target } = input;
-  const prior = worker && managedLaunch(worker);
-  if (
-    prior &&
-    (prior.taskId === result.taskId ||
-      (prior.childThreadId ?? prior.remoteChild?.threadId) ===
-        (result.childThreadId ?? result.remoteChild?.threadId))
-  )
-    return false;
   const pinned = (options: unknown) =>
     isObject(options) &&
     Object.keys(options).length === Object.keys(review.options).length &&
     Object.entries(review.options).every(([key, value]) => options[key] === value);
-  return (
+  const matchesPin =
     target.providerInstanceId === review.providerInstanceId &&
     target.model === review.model &&
     result.providerInstanceId === review.providerInstanceId &&
     result.model === review.model &&
     (result.executedModel ?? result.model) === review.model &&
     pinned(target.options) &&
-    pinned(Object.fromEntries((result.options ?? []).map(({ id, value }) => [id, value])))
+    pinned(Object.fromEntries((result.options ?? []).map(({ id, value }) => [id, value])));
+  if (!matchesPin || !workers) return matchesPin;
+  const completed = new Set(
+    managedAssignments(calls, call.step)
+      .filter(({ status }) => status === "completed")
+      .map(({ taskId }) => taskId),
   );
+  return workers.some((worker) => {
+    if (worker.step >= call.step) return false;
+    const prior = managedLaunch(worker);
+    if (!prior) return nativeFinishedBefore(worker, calls, call.step);
+    return (
+      prior.taskId !== result.taskId &&
+      childKey(prior) !== childKey(result) &&
+      completed.has(prior.taskId)
+    );
+  });
 }
 
 /** Match terminal answers by child across retries. A prompt prefix or overlap alone proves nothing. */
-function deliveredAssignments(calls: readonly Call[]) {
-  const children = new Map<string, { task: string; status: unknown; summary: unknown }>();
+function managedAssignments(calls: readonly Call[], before = Infinity) {
+  const children = new Map<
+    string,
+    { taskId: string; task: string; status: unknown; summary: unknown }
+  >();
   const byTask = new Map<string, string>();
-  for (const { tool, failed, input, output } of calls) {
-    if (failed !== false || !isObject(input) || !["delegate_task", "task_status"].includes(tool))
+  for (const { tool, failed, input, output, step } of calls) {
+    if (
+      step >= before ||
+      failed !== false ||
+      !isObject(input) ||
+      !["delegate_task", "task_status", "task_cancel"].includes(tool)
+    )
       continue;
     const reply = Option.getOrUndefined(readObject(output));
     if (!reply || typeof reply.taskId !== "string") continue;
-    const { taskId, childThreadId, status, summary } = reply;
-    if (tool === "task_status" && input.taskId !== taskId) continue;
-    const child = typeof childThreadId === "string" ? childThreadId : byTask.get(taskId);
+    const { taskId, status, summary } = reply;
+    if (tool !== "delegate_task" && input.taskId !== taskId) continue;
+    const child = childKey(reply) ?? byTask.get(taskId);
     if (!child) continue;
     if (tool === "delegate_task" && !byTask.has(taskId)) {
       if (reply.existingForScopeKey || input.role === "review" || typeof input.task !== "string")
         continue;
       byTask.set(taskId, child);
-      children.set(child, { task: input.task, status, summary });
+      children.set(child, { taskId, task: input.task, status, summary });
       continue;
     }
     const assignment = children.get(child);
-    if (assignment && byTask.get(taskId) === child) {
+    if (assignment?.taskId === taskId && byTask.get(taskId) === child) {
+      if (tool === "task_cancel" && status !== "cancelled") continue;
       assignment.status = status;
       assignment.summary = summary;
     }
@@ -192,22 +252,23 @@ function deliveredAssignments(calls: readonly Call[]) {
 export function gradeAuto(expect: typeof AutoExpect.Type, calls: readonly Call[]) {
   const checks: Array<{ check: string; pass: boolean }> = [];
   const { worker, review, deliveries } = expect;
-  const first = worker && calls.find((call) => matchesWorker(worker, call));
-  if (worker) {
-    const missing = !first && calls.some((c) => c.tool === "Agent" && !c.nativeLaunch && !c.failed);
+  const workers = worker && calls.filter((call) => matchesWorker(worker, call));
+  if (workers) {
+    const missing =
+      !workers.length && calls.some((c) => c.tool === "Agent" && !c.nativeLaunch && !c.failed);
     checks.push({
       check: missing ? "auto.worker insufficient launch evidence" : "auto.worker",
-      pass: !!first,
+      pass: workers.length > 0,
     });
   }
   if (review) {
     checks.push({
       check: "auto.review",
-      pass: calls.some((call) => matchesReview(review, call, first)),
+      pass: calls.some((call) => matchesReview(review, call, workers, calls)),
     });
   }
   if (deliveries) {
-    const assignments = deliveredAssignments(calls);
+    const assignments = managedAssignments(calls);
     checks.push({
       check: "auto.deliveries",
       pass:

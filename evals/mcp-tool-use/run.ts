@@ -218,6 +218,8 @@ type Call = {
   readonly tool: string;
   /** Shared checks call both tools Agent. Preserve what the harness actually offered for replay. */
   readonly nativeLaunch?: NativeLaunch;
+  /** Named children whose final messages accompanied this mailbox wake. */
+  completedAgents?: readonly string[];
   readonly input: unknown;
   /** The tool_use id, when the call was a tool use of its own. */
   readonly id?: string;
@@ -359,6 +361,8 @@ const McpToolUseExpect = Schema.Struct({
  */
 const McpToolUseWorld = Schema.StructWithRest(
   Schema.Struct({
+    /** A synchronous implementation task finishes with this answer in the simulated turn. */
+    implementationSummary: Schema.optional(Schema.NonEmptyString),
     /** GitHub `owner/name`. Defaults to `acme/app`. */
     repo: Schema.optional(Schema.String),
     /** `origin`'s host and path, such as `git.cafe/acme/app`. Defaults to `github.com/<repo>`. */
@@ -582,6 +586,7 @@ const CODEX_NAMES: Readonly<Record<string, string>> = {
   shell_command: "Bash",
   shell: "Bash",
   spawn_agent: "Agent",
+  wait_agent: "wait_agent",
   apply_patch: "Edit",
   request_user_input: "AskUserQuestion",
   request_user_input_async: "AskUserQuestion",
@@ -1181,6 +1186,7 @@ type Sample = {
   readonly merged: Set<string>;
   readonly codeStore: Record<string, unknown>;
   readonly scheduledTasks: Map<string, OrchestratorMcpScheduleTaskResult>;
+  readonly pendingAgents: string[];
   nextTask: number;
   /** Threads t3_thread_launch started, so a replay or a read of one answers as T3 would. */
   readonly launches: Array<{
@@ -1854,6 +1860,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
         .find((number) => number > 0),
     codeStore: {},
     scheduledTasks: new Map(),
+    pendingAgents: [],
     nextTask: Math.max(0, ...taskNumbers) + 1,
     launches: [],
     threads: new Map(),
@@ -2420,6 +2427,10 @@ export const t3Default = (
     case "delegate_task": {
       const n = sample.nextTask++;
       const task = Option.getOrUndefined(decodeDelegateTask(input));
+      const summary =
+        task?.role === "implementation" && task.mode === "wait"
+          ? sample.testCase.setup.world?.implementationSummary
+          : undefined;
       const target = task?.target ?? (isRecord(input.target) ? input.target : undefined);
       const destination = task === undefined ? undefined : destinationInstance(sample, task);
       const options =
@@ -2428,8 +2439,8 @@ export const t3Default = (
         taskId: `task-${n}`,
         childThreadId: uuid(n),
         childRunId: `run-${n}`,
-        status: "running",
-        workState: "working",
+        status: summary ? "completed" : "running",
+        workState: summary ? "result_available" : "working",
         hasPendingChildRuns: false,
         providerInstanceId:
           destination ??
@@ -2444,7 +2455,7 @@ export const t3Default = (
           typeof target?.model === "string" ? target.model : undefined,
         ),
         ...(options !== undefined ? { options } : {}),
-        summary: null,
+        summary: summary ?? null,
         hasPendingQuestion: false,
         pendingApproval: null,
       };
@@ -3880,7 +3891,23 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     return toolResult(call.id, {
       current_time: `${base.environment.date ?? "2026-01-01"} 12:00:00 UTC`,
     });
-  if (native && base.codex) return toolResult(call.id, { agent_id: uuid(sample.nextTask++) });
+  if (native && base.codex) {
+    // The fork_turns tool returns a named path. The earlier fork_context tool returned an ID.
+    if (typeof input.task_name !== "string")
+      return toolResult(call.id, { agent_id: uuid(sample.nextTask++) });
+    const path = `/root/${input.task_name}`;
+    sample.pendingAgents.push(path);
+    return toolResult(call.id, { task_name: path });
+  }
+  if (base.codex && name === "wait_agent") {
+    const completedAgents = sample.pendingAgents.splice(0);
+    return completedAgents.length
+      ? {
+          ...toolResult(call.id, { message: "Wait completed.", timed_out: false }),
+          completedAgents,
+        }
+      : toolResult(call.id, { message: "Wait timed out.", timed_out: true });
+  }
   if (!SHELL_TOOLS.has(name)) return toolResult(call.id, nativeResult(name, input));
   const output = yield* simulate(sample, config, { tool: name, input });
   // Claude Code marks a failed command or file call as an error.
@@ -4712,6 +4739,7 @@ const settle = (call: Call | undefined, result: Block, review: ReviewRound | und
   if (call !== undefined) {
     call.failed = result.is_error === true;
     call.output = valueText(result.content);
+    if (Array.isArray(result.completedAgents)) call.completedAgents = result.completedAgents;
     if (review !== undefined) call.review = review;
   }
   return result;
@@ -4843,6 +4871,26 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
         });
       }),
     );
+    // Codex wait_agent only signals mailbox activity. The final answers arrive separately.
+    if (input) {
+      for (const call of calls) {
+        if (call.step !== step || !call.completedAgents) continue;
+        for (const path of call.completedAgents) {
+          const item = {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: `Final answer from ${path}: ${nativeResult("Agent", {})}`,
+              },
+            ],
+          };
+          input.push(item);
+          transcript.push(item);
+        }
+      }
+    }
     // Claude Code adds this text after a ToolSearch that loaded tools.
     const loaded = results.some((result) => Array.isArray(result.content));
     messages.push({ role: "user", content: [...results, ...(loaded ? [text(TOOL_LOADED)] : [])] });
