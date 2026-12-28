@@ -22,6 +22,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { layerHeldProcessGroups } from "@t3tools/shared/processGroup";
 import { hostHoldsProcessGroups } from "@t3tools/shared/testing/freedProcessGroups";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
 import * as ProcessRunner from "./processRunner.ts";
@@ -575,9 +576,8 @@ describe("ProcessRunner.layer", () => {
           readable: true,
           writable: false,
         });
-        const commandReady = Deferred.makeUnsafe<void>();
+        const commandOutput = createLineReader(alive);
         const commandGone = Deferred.makeUnsafe<void>();
-        alive.once("data", () => Deferred.doneUnsafe(commandReady, Exit.void));
         alive.once("end", () => Deferred.doneUnsafe(commandGone, Exit.void));
 
         const helperPaused = Deferred.makeUnsafe<number>();
@@ -612,7 +612,7 @@ describe("ProcessRunner.layer", () => {
           })
           .pipe(Effect.forkChild);
         const helper = yield* Deferred.await(helperPaused);
-        yield* Deferred.await(commandReady);
+        expect(yield* Effect.promise(() => commandOutput.nextLine())).toBe("ready");
         process.kill(helper, "SIGKILL");
 
         expect((yield* Effect.flip(Fiber.join(run)))._tag).toBe("ProcessSpawnError");

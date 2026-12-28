@@ -1,10 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 
 import { describe, expect, it } from "@effect/vitest";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 
 import { parseReplayTurns, SCENARIOS, streamChunks } from "./dev-replay-agent.ts";
 
@@ -35,7 +35,7 @@ async function talkToAgent(
     [NodeURL.fileURLToPath(new URL("./dev-replay-agent.ts", import.meta.url))],
     { stdio: ["pipe", "pipe", "inherit"] },
   );
-  const lines = NodeReadline.createInterface({ input: agent.stdout })[Symbol.asyncIterator]();
+  const output = createLineReader(agent.stdout);
   const received: Array<AgentMessage> = [];
   let sessionId = "";
   try {
@@ -44,7 +44,7 @@ async function talkToAgent(
         `${JSON.stringify({ jsonrpc: "2.0", id: index + 1, ...request(sessionId) })}\n`,
       );
       for (;;) {
-        const message = JSON.parse((await lines.next()).value as string) as AgentMessage;
+        const message = JSON.parse(await output.nextLine()) as AgentMessage;
         received.push(message);
         if (message.method === "session/request_permission") {
           const answer = { jsonrpc: "2.0", id: message.id, result: permissionResult };

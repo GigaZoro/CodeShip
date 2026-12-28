@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - a socket observes fixture processes after their parent exits.
 import * as NodeNet from "node:net";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
@@ -10,20 +11,19 @@ export const makeProcessProbe = Effect.gen(function* () {
   const sockets = new Set<NodeNet.Socket>();
   const server = NodeNet.createServer((socket) => {
     sockets.add(socket);
-    let output = "";
-    socket.on("data", (chunk) => {
-      output += chunk.toString();
-      if (output.includes("\n")) {
-        const pid = Number(output.trim());
-        if (Number.isSafeInteger(pid) && pid > 0) {
-          Deferred.doneUnsafe(started, Effect.succeed(pid));
-        }
-      }
-    });
-    // Windows resets the connection of a killed peer; the close event that follows is the signal.
-    socket.on("error", (error) => {
-      if ((error as NodeJS.ErrnoException).code !== "ECONNRESET") socket.destroy(error);
-    });
+    createLineReader(socket)
+      .nextLine()
+      .then(
+        (line) => {
+          const pid = Number(line);
+          return Number.isSafeInteger(pid) && pid > 0
+            ? Effect.succeed(pid)
+            : Effect.die(new Error(`The probe got "${line}", which is not a process ID.`));
+        },
+        (error: unknown) => Effect.die(error),
+      )
+      .then((result) => Deferred.doneUnsafe(started, result));
+    // Windows resets the connection of a killed peer. The reader takes that error; close follows it.
     socket.on("close", () => {
       sockets.delete(socket);
       Deferred.doneUnsafe(exited, Effect.void);

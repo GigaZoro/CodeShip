@@ -335,6 +335,7 @@ describe("Detached session host broker (__session-host)", () => {
 
       // Broker watchdog fires after orphanTtlMs and exits cleanly without any polling in the test.
       await host.exited;
+      assert.equal(host.broker.exitCode, 0);
       assert.isFalse(isProcessAlive(childPid));
       if (!isWindowsHost) {
         assert.isFalse(NodeFS.existsSync(host.socketPath));
