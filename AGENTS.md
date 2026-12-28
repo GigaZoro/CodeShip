@@ -89,7 +89,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 
 When a task changes this repository and is done, land it on `main` in the same turn as the [ship skill](.agents/skills/ship/SKILL.md) describes. That is the go-ahead `/ship` gives, so do not ask for it or wait for it. It holds in every chat, whoever started it.
 
-- Done means verified: `vp run check:changed` passes at the commit you push, and the change carries the proof [Verifying](#verifying) asks for. Land only through the ship skill's `node .github/scripts/landing-turn.cjs land`; `.vite-hooks/pre-push` refuses any other push to `main`.
+- Land only through the ship skill’s `node .github/scripts/landing-turn.cjs land` with the proof in [Verifying](#verifying). The pre-push hook requires the landing turn, independent approval of the candidate and a `check:changed` pass for its tree against current `main`.
 - Leave it on its branch, and say why in your report, when the developer asked for a PR, a review first, a draft, or no push; when a check still fails after you traced its cause; or when the work waits on a money decision.
 - A subagent or delegated child never ships; the chat that owns the task lands it once, after integrating and reviewing its children's work. A scheduled task's prompt can add landing rules of its own.
 

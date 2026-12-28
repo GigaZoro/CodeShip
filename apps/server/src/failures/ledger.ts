@@ -23,18 +23,26 @@ export const scheduleAttemptSql = (row: "NEW" | "s") =>
   `'schedule:'||${row}.run_id||':'||${row}.started_at`;
 
 // A subagent row is a delegate unless it is a command card, whose runner row owns the failure.
-const delegateSubagentSql = (row: string) => `CASE WHEN ${row}.origin='app_owned'
-    AND ${row}.child_thread_id IS NULL AND json_valid(${row}.payload_json)
-    THEN json_type(${row}.payload_json,'$.command')='object' AND json_extract(${row}.payload_json,'$.remoteChild') IS NULL
+export const delegateSubagentSql = (row = "") => {
+  const prefix = row ? `${row}.` : "";
+  return `CASE WHEN ${prefix}origin='app_owned'
+    AND ${prefix}child_thread_id IS NULL AND json_valid(${prefix}payload_json)
+    THEN json_type(${prefix}payload_json,'$.command')='object' AND json_extract(${prefix}payload_json,'$.remoteChild') IS NULL
   END IS NOT TRUE`;
+};
 // subagent_id is the projection's primary key. Each failure settles the row anew, so a restart's failure stays
 // distinct, while started_at can be NULL for a queued workflow member and can still change after the failure.
 // A failed row gets its key, and its receipt, once it has a failure time.
 export const subagentAttemptSql = (row: string) =>
   `'subagent:'||json_array(${row}.subagent_id,${row}.completed_at)`;
+// Explicit TEXT cast aligns expression-index affinity with TEXT subagent_id.
+export const delegateSubagentIdExpr = (row = "") => {
+  const prefix = row ? `${row}.` : "";
+  return `CAST(CASE WHEN json_valid(${prefix}payload_json) THEN json_extract(${prefix}payload_json,'$.subagentId') END AS TEXT)`;
+};
 // Matches the turn item i that stands for a delegate row.
 export const delegateTurnSql = (row: string) => `i.thread_id=${row}.thread_id AND i.type='subagent'
-  AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.subagentId') END=${row}.subagent_id`;
+  AND ${delegateSubagentIdExpr("i")}=${row}.subagent_id`;
 // For turn item i: the receipt its failed delegate row recorded before the item failed, else NULL.
 export const subagentReceiptSql = `(SELECT e.attempt_id FROM ${subagentTable} s
     JOIN failure_events e ON e.attempt_id=${subagentAttemptSql("s")}
@@ -51,6 +59,9 @@ export const commandTaskIdSql = `CASE WHEN i.type='subagent' AND json_valid(i.pa
     AND json_extract(i.payload_json,'$.remoteChild') IS NULL
     AND json_type(i.payload_json,'$.subagentId')='text'
   THEN nullif(json_extract(i.payload_json,'$.subagentId'),'') END END`;
+
+export const commandAuditFailureSql = (declared = "expected_assertion IS NOT NULL") =>
+  `(status IN ('lost','timed_out','unstarted') OR (status='exited' AND (exit_code IS NOT 0 OR (${declared}))))`;
 
 export function commandFailureSql(row: "NEW" | "c") {
   const operation = `${row}.required_operation`;
@@ -147,7 +158,7 @@ export function captureSubagents(source: string, row: string, range: string, liv
     FROM ${source}
     WHERE (${range}) AND ${row}.status='failed' AND ${row}.completed_at IS NOT NULL AND ${delegateSubagentSql(row)}
       AND NOT EXISTS(SELECT 1 FROM ${turnTable} i WHERE ${delegateTurnSql(row)} AND ((i.status<>'failed' AND i.status NOT IN ${endedWithoutFailing})
-        OR EXISTS(SELECT 1 FROM failure_events e WHERE e.attempt_id=${turnAttemptSql})))
+        OR EXISTS(SELECT 1 FROM failure_events e WHERE e.attempt_id='turn:'||i.turn_item_id)))
     ${live ? "" : `ORDER BY ${row}.completed_at,${row}.subagent_id`}
     ON CONFLICT(attempt_id) DO NOTHING`;
 }

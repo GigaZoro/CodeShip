@@ -58,6 +58,8 @@ jobs:
 
       - uses: ./.github/actions/setup-ci-deps
 
+      - uses: ./.github/actions/setup-apt-mirrors
+
       - name: Install Chromium
         run: node scripts/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
 
@@ -125,6 +127,9 @@ jobs:
 
       - if: steps.again.outputs.files == 'true'
         uses: ./.github/actions/setup-ci-deps
+
+      - if: steps.again.outputs.files == 'true'
+        uses: ./.github/actions/setup-apt-mirrors
 
       - name: Install Chromium
         if: steps.again.outputs.files == 'true'

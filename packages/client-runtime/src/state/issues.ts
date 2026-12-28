@@ -26,6 +26,7 @@ import {
   createEnvironmentRpcQueryAtomFamily,
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentQueryAtomFamily,
+  selectEnvironmentQueryData,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -199,10 +200,36 @@ export function createIssueEnvironmentAtoms<R, E>(
       ),
     );
   });
+  const detailRef = ({ projectId, tracker, host, scope, key }: IssueRef): IssueRef => ({
+    projectId,
+    tracker,
+    ...(host === undefined ? {} : { host }),
+    scope,
+    key,
+  });
+  /** What a linked-issue row shows. The server reads the rows asked for together in one go. */
+  const summary = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:issues:summary",
+    tag: WS_METHODS.issuesSummary,
+    staleTimeMs: 60_000,
+  });
   type DetailRequest = ReturnType<typeof request<typeof WS_METHODS.issuesDetail>>;
   const detail = createEnvironmentQueryAtomFamily(runtime, {
     label: "environment-data:issues:detail",
     staleTimeMs: 30_000,
+    // The server answers a row from the detail it just read, so the row follows the open issue
+    // without another tracker read.
+    onAnswer: (
+      { environmentId, input }: { readonly environmentId: EnvironmentId; readonly input: IssueRef },
+      { host }: IssueDetail,
+      registry,
+    ) =>
+      Effect.sync(() =>
+        // A row always names its host; a link that opened the issue may leave it out.
+        registry.refresh(
+          summary({ environmentId, input: detailRef({ ...input, host: input.host ?? host }) }),
+        ),
+      ),
     execute: Effect.fnUntraced(function* (
       input: IssueRef,
     ): Effect.fn.Return<
@@ -218,13 +245,38 @@ export function createIssueEnvironmentAtoms<R, E>(
       );
     }),
   });
-  const detailRef = ({ projectId, tracker, host, scope, key }: IssueRef): IssueRef => ({
-    projectId,
-    tracker,
-    ...(host === undefined ? {} : { host }),
-    scope,
-    key,
-  });
+  // Reuse a single subscription for the same set of scoped labels on either client.
+  // Keep the cache key to the reference, so edits to a linked title never remount the read.
+  type LabelTarget = readonly [string, EnvironmentId, IssueRef];
+  const labelsFor = Atom.family((key: string) =>
+    Atom.make((get): ReadonlyMap<string, readonly string[]> => {
+      const result = new Map<string, readonly string[]>();
+      for (const [id, environmentId, input] of JSON.parse(key) as LabelTarget[]) {
+        const issue = selectEnvironmentQueryData(get(summary({ environmentId, input }, "sidebar")));
+        if (issue)
+          result.set(
+            id,
+            issue.labels.map((label) => label.name),
+          );
+      }
+      return result;
+    }).pipe(Atom.withLabel("issues:workstream-labels")),
+  );
+  const workstreamLabels = (
+    targets: ReadonlyMap<
+      string,
+      { readonly environmentId: EnvironmentId; readonly link: IssueRef }
+    >,
+  ) =>
+    labelsFor(
+      JSON.stringify(
+        Array.from(
+          targets,
+          ([id, { environmentId, link }]) =>
+            [id, environmentId, detailRef(link)] satisfies LabelTarget,
+        ),
+      ),
+    );
   const refreshDetail = (
     { environmentId, input }: { readonly environmentId: EnvironmentId; readonly input: IssueRef },
     registry: AtomRegistry.AtomRegistry,
@@ -283,7 +335,9 @@ export function createIssueEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
       },
     }),
+    summary,
     detail,
+    workstreamLabels,
     /** Marks a detail atom so its next read skips the server's shared copy of the issue. */
     oweDetailRefresh: owe,
     /** Older comments past the cursor the detail handed over; the panel prepends what arrives. */

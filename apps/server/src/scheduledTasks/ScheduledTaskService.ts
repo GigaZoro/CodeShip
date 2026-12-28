@@ -33,6 +33,7 @@ import type {
   OrchestratorMcpSharedTaskActivityResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { passiveIntentOf } from "@t3tools/contracts/repoCap";
 import {
   compareScheduledTaskSharedRevisions,
   DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS,
@@ -150,6 +151,7 @@ import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { intentOfThread, scheduledTaskIntent } from "../peer/ThreadIntent.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -166,6 +168,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/projectSettings";
+import { apiCreditExpiresAt, hasUsableApiCredit } from "@t3tools/shared/usageLimits";
 import * as DueHint from "../scheduling/DueHint.ts";
 import {
   isDraining as isUpdateDraining,
@@ -181,6 +184,7 @@ import { launchKey, readScheduledRunChains, type ScheduledRunRow } from "./Sched
 import * as LaunchJournal from "./LaunchJournal.ts";
 import { scheduledTaskWorkKey } from "./scheduledTaskWorkKey.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import {
   isMissedFixedTimeRun,
@@ -191,7 +195,10 @@ import {
   nextScheduledRunAt,
   occurrenceSlot,
 } from "./Schedule.ts";
-import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestRootProviderFailure,
+  runStartedOrFailed,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   redactHeaders,
   redactQuery,
@@ -374,7 +381,7 @@ const workForTask = (
     if (forTask || !completed) own.push(run);
     if (!forTask || byPerson) continue;
     if (run.status === "completed") completed = completed || !demandShared;
-    else if (hasTaskDemand && run.startedAt !== null && run.status !== "rolled_back") {
+    else if (hasTaskDemand && runStartedOrFailed(run) && run.status !== "rolled_back") {
       completed = false;
     }
   }
@@ -705,6 +712,7 @@ interface ScheduledTaskRow {
   readonly fallback_model_selections_json: string | null;
   readonly runtime_mode: string;
   readonly interaction_mode: string;
+  readonly thread_intent: string | null;
   readonly created_by: string;
   readonly creation_source: string;
   readonly created_at: string;
@@ -1259,6 +1267,7 @@ const decodeRow = Effect.fnUntraced(
           }),
       runtimeMode: row.runtime_mode,
       interactionMode: row.interaction_mode,
+      ...(row.thread_intent == null ? {} : { intent: row.thread_intent }),
       createdBy: row.created_by,
       creationSource: row.creation_source,
       createdAt: row.created_at,
@@ -1926,6 +1935,7 @@ export const layer = Layer.effect(
         fallback_model_selections_json,
         runtime_mode,
         interaction_mode,
+        thread_intent,
         created_by,
         creation_source,
         created_at,
@@ -2066,6 +2076,7 @@ export const layer = Layer.effect(
         fallback_model_selections_json,
         runtime_mode,
         interaction_mode,
+        thread_intent,
         created_by,
         creation_source,
         created_at,
@@ -2234,6 +2245,7 @@ export const layer = Layer.effect(
           fallback_model_selections_json,
           runtime_mode,
           interaction_mode,
+          thread_intent,
           created_by,
           creation_source,
           created_at,
@@ -2262,6 +2274,7 @@ export const layer = Layer.effect(
           ${task.fallbackModelSelections === undefined ? null : encodeFallbackModelSelectionsJson(task.fallbackModelSelections)},
           ${task.runtimeMode},
           ${task.interactionMode},
+          ${task.intent ?? null},
           ${task.createdBy},
           ${task.creationSource},
           ${task.createdAt},
@@ -2309,13 +2322,17 @@ export const layer = Layer.effect(
           fallback_model_selections_json = COALESCE(excluded.fallback_model_selections_json, scheduled_tasks.fallback_model_selections_json),
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
+          thread_intent = COALESCE(excluded.thread_intent, scheduled_tasks.thread_intent),
           creation_source = excluded.creation_source,
           updated_at = excluded.updated_at,
           -- Keep a next_run_at that a finishing run moved during this save, unless
           -- another edit changed the schedule or enabled state meanwhile.
           next_run_at = CASE WHEN ${keepRunTiming}
             THEN scheduled_tasks.next_run_at ELSE excluded.next_run_at END,
+          -- A changed intent releases the slot wait through scheduled_task_reset_repo_wait.
           repo_retry_at = CASE WHEN ${keepRunTiming}
+            AND (scheduled_tasks.repo_wait_key IS NULL OR excluded.thread_intent IS NULL
+              OR excluded.thread_intent IS scheduled_tasks.thread_intent)
             THEN scheduled_tasks.repo_retry_at ELSE NULL END,
           backoff_interval_ms = CASE WHEN ${keepRunTiming}
             THEN scheduled_tasks.backoff_interval_ms ELSE NULL END,
@@ -3223,6 +3240,7 @@ export const layer = Layer.effect(
           UPDATE scheduled_tasks SET thread_id = ${threadId}
           WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
             AND project_id = ${task.projectId}
+            AND thread_intent IS ${task.intent ?? null}
             AND thread_id IS NULL AND thread_mode != 'new_thread'
         `;
         const shell = yield* threadManagement.getThreadShell(threadId);
@@ -3393,6 +3411,42 @@ export const layer = Layer.effect(
         WHERE run_id = ${runId}`;
     });
 
+    const requireDestinationThread = Effect.fn("ScheduledTaskService.requireDestinationThread")(
+      function* (
+        threadId: ThreadId,
+        taskId: ScheduledTaskId,
+        intent: ScheduledTask["intent"],
+        bindInProject?: ProjectId,
+      ) {
+        const thread = yield* threadManagement
+          .getThreadShell(threadId)
+          .pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not read the destination thread.", { taskId, cause }),
+            ),
+          );
+        if (thread === null || thread.deletedAt !== null) {
+          return yield* taskError("That thread no longer exists.", { taskId });
+        }
+        if (bindInProject !== undefined && thread.archivedAt !== null) {
+          return yield* taskError(
+            "That thread is archived. Unarchive it or pick another destination.",
+            { taskId },
+          );
+        }
+        if (bindInProject !== undefined && thread.projectId !== bindInProject) {
+          return yield* taskError("That thread belongs to a different project.", { taskId });
+        }
+        if (intent !== undefined && intentOfThread(thread) !== intent) {
+          return yield* taskError(
+            "The destination thread has a different intent. Choose a matching thread or start a new one.",
+            { taskId },
+          );
+        }
+        return thread;
+      },
+    );
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
       source: "scheduled" | "manual" | "webhook" | { readonly manualRunId: string },
@@ -3428,6 +3482,11 @@ export const layer = Layer.effect(
           return { task, threadId: null, dispatchFailed: false };
         }
         const active = previous.task;
+        const passive = passiveIntentOf(active.intent);
+        // A save after admission must not turn a slot-free launch into an implementation.
+        if (trigger === "scheduled" && scheduledTaskIntent(active) !== scheduledTaskIntent(task)) {
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
         // Every start waits out a fleet pause, so "verified" means nothing can start here. An
         // automatic one stays due, and runs under the usual missed-run rules after the release.
         const heldByFleetPause = Effect.gen(function* () {
@@ -3701,6 +3760,13 @@ export const layer = Layer.effect(
 
         yield* milestone("prompt_ready", Result.isSuccess(prompt) ? "read" : "failed");
 
+        const readDestination = (
+          threadId: ThreadId,
+        ): Effect.Effect<OrchestrationV2ThreadShell | null, ScheduledTaskError> =>
+          active.intent === undefined
+            ? readBoundThread(threadId)
+            : requireDestinationThread(threadId, active.id, scheduledTaskIntent(active));
+
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
         const sendBound = (
@@ -3708,7 +3774,10 @@ export const layer = Layer.effect(
           projectId: ProjectId,
           text: string,
           retries: number,
-        ): ReturnType<typeof threadManagement.sendToThread> =>
+        ): Effect.Effect<
+          ThreadManagementService.ThreadManagementSendResult,
+          Effect.Error<ReturnType<typeof threadManagement.sendToThread>> | ScheduledTaskError
+        > =>
           threadManagement
             .sendToThread({
               projectId,
@@ -3740,8 +3809,7 @@ export const layer = Layer.effect(
                 ThreadManagementThreadNotFoundError: (error) =>
                   retries === 0
                     ? Effect.fail(error)
-                    : threadManagement.getThreadShell(threadId).pipe(
-                        Effect.orElseSucceed(() => null),
+                    : readDestination(threadId).pipe(
                         Effect.flatMap((shell) =>
                           shell === null || shell.projectId === projectId
                             ? Effect.fail(error)
@@ -3796,6 +3864,7 @@ export const layer = Layer.effect(
                     modelSelection: target.selection,
                     runtimeMode: active.runtimeMode,
                     interactionMode: active.interactionMode,
+                    ...(passive === undefined ? {} : { tags: [passive] }),
                     workspaceStrategy: active.workspaceStrategy,
                     initialMessage: {
                       messageId,
@@ -3819,9 +3888,12 @@ export const layer = Layer.effect(
                 }),
               )
             : yield* Effect.exit(
-                sendBound(target.threadId, active.projectId, prompt.success, 2).pipe(
-                  Effect.as(target.threadId),
-                ),
+                Effect.gen(function* () {
+                  // A bound chat can be retagged between runs.
+                  if (active.intent !== undefined) yield* readDestination(target.threadId);
+                  yield* sendBound(target.threadId, active.projectId, prompt.success, 2);
+                  return target.threadId;
+                }),
               );
 
         if (
@@ -4129,7 +4201,7 @@ export const layer = Layer.effect(
     // a new time or another condition since then make the answer someone else's.
     const occurrenceUnmoved = (task: ScheduledTask) => sql`
       task_id = ${task.id} AND enabled = 1 AND last_run_status <> 'running'
-        AND next_run_at = ${task.nextRunAt}
+        AND next_run_at = ${task.nextRunAt} AND thread_intent IS ${task.intent ?? null}
     `;
     const occurrenceAsChecked = (task: ScheduledTask, condition: RunConditionRow) => sql`
       ${occurrenceUnmoved(task)}
@@ -4353,8 +4425,21 @@ export const layer = Layer.effect(
         Effect.map((rows) => rows[0]?.constraints_json ?? null),
       );
 
+    const workspaceOf = (task: ScheduledTask) => ({
+      projectId: task.projectId,
+      // A bound run wakes in its existing checkout regardless of the task's workspace strategy.
+      ...(task.threadId === null || scheduledTaskThreadMode(task) === "new_thread"
+        ? task.workspaceStrategy.type === "existing_worktree"
+          ? { checkoutPath: task.workspaceStrategy.worktreePath }
+          : task.workspaceStrategy.type === "worktree"
+            ? { createsWorktree: true }
+            : {}
+        : { wakeThreadId: task.threadId }),
+    });
+
     const repoAdmissionInput = Effect.fnUntraced(function* (task: ScheduledTask) {
-      if (task.interactionMode === "plan") return null;
+      if (task.interactionMode === "plan" || passiveIntentOf(task.intent) !== undefined)
+        return null;
       const exemption = yield* capExemptionOf(task.id).pipe(Effect.orElseSucceed(() => null));
       if (exemption === "broken_main" || exemption === "incident") {
         return {
@@ -4363,18 +4448,9 @@ export const layer = Layer.effect(
         } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
       }
       return {
-        projectId: task.projectId,
+        ...workspaceOf(task),
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
         ...(exemption === "drain" && { drainTaskId: task.id }),
-        // A bound run wakes its thread in the checkout it already works in; a new thread starts
-        // in the worktree the task names.
-        ...(task.threadId === null || scheduledTaskThreadMode(task) === "new_thread"
-          ? task.workspaceStrategy.type === "existing_worktree"
-            ? { checkoutPath: task.workspaceStrategy.worktreePath }
-            : task.workspaceStrategy.type === "worktree"
-              ? { createsWorktree: true }
-              : {}
-          : { wakeThreadId: task.threadId }),
       } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
 
@@ -4505,6 +4581,16 @@ export const layer = Layer.effect(
       },
     );
 
+    const skippedForPassiveResources = Effect.fn("ScheduledTaskService.skippedForPassiveResources")(
+      function* (task: ScheduledTask, fire: ScheduledFire, checked?: CheckedOccurrence) {
+        if (Option.isNone(repoConcurrencyAdmission) || passiveIntentOf(task.intent) === undefined)
+          return false;
+        const refusal = yield* repoConcurrencyAdmission.value.checkDisk(workspaceOf(task));
+        if (refusal) return yield* recordRepoCapacityDeferral(task, fire, refusal, checked);
+        return yield* skippedForMemory(task, fire, checked);
+      },
+    );
+
     /**
      * Only unconditional launches need a seat before claiming shared work or fetching a prompt.
      */
@@ -4512,7 +4598,7 @@ export const layer = Layer.effect(
       function* (task: ScheduledTask, fire: ScheduledFire, checked?: CheckedOccurrence) {
         if (Option.isNone(repoConcurrencyAdmission)) return false;
         const input = yield* repoAdmissionInput(task);
-        if (input === null) return false;
+        if (input === null) return yield* skippedForPassiveResources(task, fire, checked);
         const decision = yield* repoConcurrencyAdmission.value.check(input);
         if (decision.allowed && !(yield* yieldsToCapacityRetry(task, input, decision))) {
           return false;
@@ -4548,12 +4634,29 @@ export const layer = Layer.effect(
         run: () => Effect.Effect<A, E, R>,
         checked?: CheckedOccurrence,
       ) {
-        const input = Option.isNone(repoConcurrencyAdmission)
-          ? null
-          : yield* repoAdmissionInput(task);
-        if (Option.isNone(repoConcurrencyAdmission) || input === null) {
+        if (Option.isNone(repoConcurrencyAdmission)) {
           yield* run();
           return;
+        }
+        const input = yield* repoAdmissionInput(task);
+        const holdIfDeferralFails = <E>(effect: Effect.Effect<boolean, E>) =>
+          effect.pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning(
+                  "Could not record repository concurrency deferral for schedule task run",
+                  { taskId: task.id, cause },
+                ).pipe(Effect.as(true)),
+            ),
+          );
+        if (input === null) {
+          return yield* HostResources.withNewWorkspaceDiskReservation(
+            Effect.gen(function* () {
+              if (!(yield* holdIfDeferralFails(skippedForPassiveResources(task, fire, checked))))
+                yield* run();
+            }),
+          );
         }
         const admission = repoConcurrencyAdmission.value;
         const outcome = yield* admission
@@ -4580,20 +4683,10 @@ export const layer = Layer.effect(
           return;
         }
         if (!outcome.admitted) {
-          return yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
-            Effect.catchCauseIf(
-              (cause) => !Cause.hasInterruptsOnly(cause),
-              (cause) =>
-                Effect.logWarning(
-                  "Could not record repository concurrency deferral for schedule task run",
-                  {
-                    taskId: task.id,
-                    cause,
-                  },
-                ),
-            ),
-            Effect.asVoid,
+          yield* holdIfDeferralFails(
+            recordRepoCapacityDeferral(task, fire, outcome.decision, checked),
           );
+          return;
         }
         if (outcome.value._tag === "Failure") {
           return yield* Effect.failCause(outcome.value.cause);
@@ -6651,6 +6744,7 @@ export const layer = Layer.effect(
                     : { routingConstraints: task.routingConstraints }),
                   runtimeMode: task.runtimeMode,
                   interactionMode: task.interactionMode,
+                  ...(task.intent === undefined ? {} : { intent: task.intent }),
                   createdBy: task.createdBy,
                   creationSource: task.creationSource,
                   createdAt: task.createdAt,
@@ -6838,30 +6932,6 @@ export const layer = Layer.effect(
       sql`SELECT 1 AS found FROM scheduled_tasks WHERE task_id = ${id}`.pipe(
         Effect.map((rows) => rows.length > 0),
       );
-    const requireDestinationThread = Effect.fn("ScheduledTaskService.requireDestinationThread")(
-      function* (threadId: ThreadId, projectId: ProjectId, taskId: ScheduledTaskId) {
-        const thread = yield* threadManagement
-          .getThreadShell(threadId)
-          .pipe(
-            Effect.mapError((cause) =>
-              taskError("Could not read the destination thread.", { taskId, cause }),
-            ),
-          );
-        if (thread === null || thread.deletedAt !== null) {
-          return yield* taskError("That thread no longer exists.", { taskId });
-        }
-        if (thread.archivedAt !== null) {
-          return yield* taskError(
-            "That thread is archived. Unarchive it or pick another destination.",
-            { taskId },
-          );
-        }
-        if (thread.projectId !== projectId) {
-          return yield* taskError("That thread belongs to a different project.", { taskId });
-        }
-      },
-    );
-
     const normalizeDescription = (description: ScheduledTask["description"], id: ScheduledTaskId) =>
       decodeDescription(description).pipe(
         Effect.mapError((cause) =>
@@ -6959,8 +7029,18 @@ export const layer = Layer.effect(
         }
       }
       // An unchanged destination is not rechecked, so a task on an archived thread stays editable.
-      if (threadId !== null && threadId !== existingTask?.threadId) {
-        yield* requireDestinationThread(threadId, input.projectId, id);
+      const intent = input.intent ?? existingTask?.intent;
+      const expectedIntent =
+        intent === undefined
+          ? undefined
+          : scheduledTaskIntent({ intent, interactionMode: input.interactionMode });
+      if (
+        threadId !== null &&
+        (threadId !== existingTask?.threadId ||
+          intent !== existingTask?.intent ||
+          (intent !== undefined && input.interactionMode !== existingTask?.interactionMode))
+      ) {
+        yield* requireDestinationThread(threadId, id, expectedIntent, input.projectId);
       }
       // Refused on save rather than at run time; a disabled task can still be saved, so one
       // stored above the ceiling can be turned off before its mode is lowered. A task bound to a
@@ -7173,6 +7253,7 @@ export const layer = Layer.effect(
           : { fallbackModelSelections: input.fallbackModelSelections }),
         runtimeMode: input.runtimeMode,
         interactionMode: input.interactionMode,
+        ...(input.intent === undefined ? {} : { intent: input.intent }),
         createdBy: existingTask?.createdBy ?? input.createdBy ?? "user",
         creationSource: input.creationSource ?? "web",
         createdAt: existingTask?.createdAt ?? iso(now),
@@ -7408,6 +7489,17 @@ export const layer = Layer.effect(
               WHERE task_id = ${taskId} AND fallback_model_selections_json IS NULL
               RETURNING task_id
             `;
+            const filledIntent =
+              task.intent === undefined
+                ? []
+                : yield* sql`
+              UPDATE scheduled_tasks SET thread_intent = ${task.intent},
+                repo_wait_since = CASE WHEN repo_wait_key IS NULL THEN repo_wait_since END,
+                repo_retry_at = CASE WHEN repo_wait_key IS NULL THEN repo_retry_at END,
+                repo_wait_key = NULL
+              WHERE task_id = ${taskId} AND thread_intent IS NULL
+              RETURNING task_id
+            `;
             const descriptionJson =
               description === undefined ? null : encodeDescriptionJson(description);
             const filledDescription =
@@ -7466,6 +7558,7 @@ export const layer = Layer.effect(
               !capExemptionDiffers &&
               !routingConstraintsDiffers &&
               !changedByMissing &&
+              filledIntent.length === 0 &&
               filledDescription.length === 0 &&
               filledFallbacks.length === 0
             ) {
@@ -7581,6 +7674,7 @@ export const layer = Layer.effect(
           : { fallbackModelSelections: task.fallbackModelSelections }),
         runtimeMode: task.runtimeMode,
         interactionMode: task.interactionMode,
+        ...(task.intent === undefined ? {} : { intent: task.intent }),
         createdBy: existingTask?.createdBy ?? task.createdBy,
         creationSource: task.creationSource,
         createdAt: existingTask?.createdAt ?? task.createdAt,
@@ -9381,26 +9475,32 @@ export const layer = Layer.effect(
         Stream.fromEffect(registry.value.getProviders),
         registry.value.streamChanges,
       ).pipe(
-        Stream.map((providers) =>
-          JSON.stringify(
-            providers.map((provider) => [
-              provider.instanceId,
-              provider.enabled,
-              provider.installed,
-              provider.auth.status,
-              provider.status,
-              provider.availability,
-              provider.billingKind,
-              provider.models,
-              provider.usageLimits?.credits,
-              provider.payPerUse?.balanceState,
-              provider.usageLimits?.usageAllowed,
-              provider.usageLimits?.windows.map((window) => [
-                window.id,
-                window.usedPercent,
-                window.resetsAt,
+        Stream.mapEffect((providers) =>
+          Effect.map(Clock.currentTimeMillis, (nowMs) =>
+            JSON.stringify(
+              providers.map((provider) => [
+                provider.instanceId,
+                provider.enabled,
+                provider.installed,
+                provider.auth.status,
+                provider.status,
+                provider.availability,
+                provider.billingKind,
+                provider.models,
+                provider.usageLimits?.credits,
+                // A meter repair can leave the raw balance unchanged. A confirmation
+                // can also expire and be renewed between two registry events.
+                provider.payPerUse && hasUsableApiCredit(provider, nowMs)
+                  ? apiCreditExpiresAt(provider.payPerUse)
+                  : null,
+                provider.usageLimits?.usageAllowed,
+                provider.usageLimits?.windows.map((window) => [
+                  window.id,
+                  window.usedPercent,
+                  window.resetsAt,
+                ]),
               ]),
-            ]),
+            ),
           ),
         ),
         Stream.changes,

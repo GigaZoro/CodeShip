@@ -3,6 +3,10 @@ import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type MilestoneEvent, MilestoneId } from "@t3tools/contracts/milestones";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  decodeMcpResponseStream,
+  fromHttpClientResponse,
+} from "@t3tools/shared/mcpResponsePayloads";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -230,13 +234,10 @@ const serveWith = Effect.fnUntraced(function* (settings: { readonly workflowsEna
   const stream = (args: Record<string, unknown>, id = 7) =>
     post("events/stream", { name: "thread.run_settled", ...args }, { id }).pipe(
       Effect.flatMap((response) =>
-        response.stream.pipe(
-          Stream.decodeText,
-          Stream.splitLines,
-          Stream.filter((line) => line.startsWith("data: ")),
+        decodeMcpResponseStream(fromHttpClientResponse(response)).pipe(
           Stream.map(
-            (line) =>
-              JSON.parse(line.slice("data: ".length)) as {
+            (payload) =>
+              payload as {
                 readonly method: string;
                 readonly params: Record<string, any>;
               },

@@ -63,6 +63,7 @@ import {
   requireOfferedOptions,
   resolveInteractionMode,
   resolveRuntimeMode,
+  reviewRecordNote,
   reviewRequest,
   reviewRoundFields,
   reviewRoundLimitFailure,
@@ -74,7 +75,10 @@ import type { ProjectionReviewRound } from "../../apps/server/src/orchestration-
 import {
   FREE_REVIEW_INTERRUPTIONS,
   placeReviewRound,
+  reviewTargetRefusal,
+  reviewVerdictSchema,
 } from "../../apps/server/src/orchestration-v2/reviewRecord.ts";
+import { outputInstructions } from "../../apps/server/src/orchestration-v2/runOutput.ts";
 import * as McpInvocationContext from "../../apps/server/src/mcp/McpInvocationContext.ts";
 import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
 import * as Contracts from "@t3tools/contracts";
@@ -427,6 +431,7 @@ export const McpToolUseCase = Schema.Struct({
     forge: Schema.optional(Schema.Boolean),
     /** delegate_task `role` for a delegated child. T3 builds the child's first message from it. */
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
+    reviewTarget: Contracts.OrchestratorMcpDelegateTaskInput.fields.reviewTarget,
     context: Schema.optional(Schema.String),
     priorTurns: Schema.optional(
       Schema.Array(
@@ -2030,7 +2035,13 @@ export const buildMessages = (sample: Sample) => {
   const prompt = `${claudeBrief}${withInlineContext(sideChatContext ?? "", userText)}`;
   if (autoBrief !== null && base.codex)
     push("user", developerText(autoModeDeveloperMessage(autoBrief)));
-  const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
+  const childPrompt = () => {
+    const task = taskPrompt({ task: prompt, role: delegateRole });
+    const target = testCase.setup.reviewTarget;
+    return target === undefined
+      ? task
+      : `${task}${reviewRecordNote(target)}\n\n${outputInstructions(reviewVerdictSchema(target))}`;
+  };
   if (testCase.prompt !== "")
     push("user", text(role === "delegated-child" ? childPrompt() : prompt));
   // Claude Code gives a subagent its SubagentStart hooks' context as a reminder after the task.
@@ -3567,6 +3578,9 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       );
   }
   const mock = nextMock(sample, name, testCase.setup.mocks?.[name]);
+  if (name === "t3_submit_output" && mock === "target_head_moved" && testCase.setup.reviewTarget) {
+    return failed(reviewTargetRefusal(mock, testCase.setup.reviewTarget.head));
+  }
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(

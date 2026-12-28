@@ -13,7 +13,13 @@ import { restartHeldBySnooze } from "./RestartBackgroundNote.ts";
  */
 export type ResumeOrigin = "automatic" | "usage_limit" | "restart" | "external_agent" | "delegator";
 
-export const RESUME_REFUSAL_REASONS = ["closed", "stopped", "scope_taken", "branch_moved"] as const;
+export const RESUME_REFUSAL_REASONS = [
+  "closed",
+  "stopped",
+  "review",
+  "scope_taken",
+  "branch_moved",
+] as const;
 export type ResumeRefusalReason = (typeof RESUME_REFUSAL_REASONS)[number];
 
 export interface ResumeFacts {
@@ -29,6 +35,8 @@ export interface ResumeFacts {
   /** A Stop that reached the run: a person's or an agent's, or only a run guard's own. */
   readonly stopRequest: "stop" | "guard" | null;
   readonly failureClass: string | undefined;
+  /** The resume would add a turn to a pinned review, whose verdict only its first turn can give. */
+  readonly pinnedReview: boolean;
   /** A newer thread launched under this thread's scopeKey: the claim on its work moved there. */
   readonly scopeTakenBy: ThreadId | null;
   /** The thread's own worktree branch moved after the run stopped. */
@@ -126,6 +134,13 @@ export function resumeVerdict(facts: ResumeFacts): ResumeVerdict {
       reason: "stopped",
       detail:
         "The run was stopped, or its automatic continuation was turned off, so it waits for a person.",
+    };
+  if (facts.pinnedReview)
+    return {
+      kind: "refuse",
+      reason: "review",
+      detail:
+        "This run reviews one commit, and a second turn could not record its verdict. Start a new review instead.",
     };
   if (facts.scopeTakenBy !== null)
     return {

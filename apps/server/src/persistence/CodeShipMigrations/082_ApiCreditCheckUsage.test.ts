@@ -39,6 +39,8 @@ it.effect("keeps legacy costs and stops intact when auxiliary receipt tracking s
       billing_binding: null,
       charge_stop_reason: null,
       charge_lifted_at: null,
+      // The old stop remains in force without inventing a priced history for it.
+      grant_stop_history_usd: null,
       probe_count_in_cycle: null,
       probe_spend_usd: null,
     });

@@ -648,6 +648,22 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         }).pipe(Effect.provide(layerGuard)),
     );
 
+    it.effect("recovers a review at its accepted commit without moving the changed branch", () =>
+      Effect.gen(function* () {
+        const { root, worktreePath, thread } = yield* missingWorktree("feat/review");
+        const reviewHead = git(root, "rev-parse", "HEAD");
+        git(root, "commit", "--allow-empty", "-qm", "Advance the branch");
+        git(root, "update-ref", "refs/heads/feat/review", "HEAD");
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+        const outcome = yield* guard.ensure(thread, { entryPoint: "turn-start", reviewHead });
+
+        assert.strictEqual(outcome._tag, "recovered");
+        assert.strictEqual(git(worktreePath, "rev-parse", "HEAD"), reviewHead);
+        assert.strictEqual(git(root, "rev-parse", "feat/review"), git(root, "rev-parse", "HEAD"));
+      }).pipe(Effect.provide(layerGuard)),
+    );
+
     it.effect("send restores the checkout and hands it to turn start's setup once", () =>
       Effect.gen(function* () {
         const { worktreePath, thread } = yield* missingWorktree("feat/send");

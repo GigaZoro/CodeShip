@@ -122,18 +122,16 @@ test(
     await startCheck(2);
     await commit(REFERENCE_A);
     await startCheck(3);
-    const pending = await browser.evaluate(async () => {
+    await browser.evaluate(async () => {
       await window.secretCheckGate!.finishFirst();
       // Nothing follows a stale reply on the fix, so give its RPC and React update time to land.
       for (let frame = 0; frame < 10; frame++) {
         await new Promise<number>((resolve) => requestAnimationFrame(resolve));
       }
-      return (
-        document.querySelector<HTMLButtonElement>('button[aria-label="Check GitHub token"]')
-          ?.disabled === true
-      );
+      return null;
     });
     await app.screenshot("new-secret-check-after-old-reply");
-    expect(pending, "The newer secret check is still pending after the earlier reply").toBe(true);
+    // The newer check is still pending: a finished one enables the button and renames it.
+    await expect(check).toBeDisabled();
   },
 );

@@ -51,6 +51,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { printJson } from "./printJson.ts";
 
 /**
  * Short enough that a run which stops to ask the user something is noticed
@@ -180,8 +181,6 @@ export const reportThreadErrors = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   );
 
 const decodeFailureText = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestratorMcpFailure));
-const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-export const printJson = (value: unknown) => Console.log(encodeJson(value));
 
 const ToolResult = Schema.Struct({
   isError: Schema.optional(Schema.Boolean),

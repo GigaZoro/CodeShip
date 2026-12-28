@@ -101,7 +101,11 @@ import {
   evaluateRecoveryScarcity,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  intendedQueuedRun,
+  isSupersededResume,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -128,6 +132,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { admitForkWorkspace } from "./ThreadForkService.ts";
+import { reviewTargetRefusal } from "./reviewRecord.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 import { forkParked } from "../serverActivation.ts";
@@ -2051,18 +2056,24 @@ const make = Effect.gen(function* () {
         ...(sent.type === "queued-run.start" ? { runIds: [sent.runId] } : {}),
       });
       if (!runs.some((queued) => queued.queueNeedsAutoRoute)) return yield* run;
-      const { thread, messages } = yield* orchestrator.getThreadRecords(
-        sent.threadId,
-        ["messages"],
-        {
-          messageRoles: ["user"],
-          messageIds: runs.map((queued) => queued.userMessageId),
-        },
+      // Auto must pick the same queue head the orchestrator sees after cancelling stale resumes.
+      const hasResume = runs.some((run) => run.manualContinuationOfRunId !== undefined);
+      const {
+        thread,
+        messages,
+        runs: executed,
+      } = yield* orchestrator.getThreadRecords(sent.threadId, ["messages", "runs"], {
+        runStatuses: [],
+        ...(hasResume ? { includeLatestExecutedRun: true } : {}),
+        messageRoles: ["user"],
+        messageIds: runs.map((queued) => queued.userMessageId),
+      });
+      const latest = latestExecutedRun(executed);
+      const eligible = runs.filter((run) => !isSupersededResume(run, latest));
+      const queued = intendedQueuedRun(
+        queuedRunsInDeliveryOrder({ runs: eligible, messages }),
+        sent.type === "queued-run.start" ? sent.runId : undefined,
       );
-      const queued =
-        sent.type === "queued-run.start"
-          ? runs.find((candidate) => candidate.id === sent.runId)
-          : queuedRunsInDeliveryOrder({ runs, messages })[0];
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
       const background = isBackgroundRun(thread, queued, message);
@@ -2578,9 +2589,30 @@ const make = Effect.gen(function* () {
           head: subject.head,
         });
         if (problem !== null) {
+          // A refusal is evidence for the parent, never a receipt for the submitted output.
+          yield* orchestrator
+            .dispatch({
+              type: "run.review.refuse",
+              commandId: CommandId.make(`review-target-refused:${run.id}`),
+              threadId: input.threadId,
+              runId: run.id,
+              attemptId: run.activeAttemptId,
+              reason: problem,
+              head: subject.head,
+            })
+            .pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Unable to record a review target refusal", {
+                  threadId: input.threadId,
+                  runId: run.id,
+                  reason: problem,
+                  error,
+                }),
+              ),
+            );
           return yield* new ThreadManagementRunOutputRejectedError({
             threadId: input.threadId,
-            problem,
+            problem: reviewTargetRefusal(problem, subject.head),
           });
         }
       }

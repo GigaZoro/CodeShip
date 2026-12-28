@@ -59,13 +59,18 @@ test suites and the jobs the summary lists, so a local pass does not promise a g
 passes and the license check are Vite+ tasks that, like typecheck, replay their last result while
 none of the files they read has changed, so a rebase over unrelated commits does not run them again.
 
-The steps run side by side, as many at once as the machine allows: one per two cores and per 6 GiB
-of available memory, with a typecheck per affected package and the test step's workers counted
-too. Runs in every worktree of the repository share that budget, so several agents checking at once
+The steps run side by side within one host-sized slot pool shared by every run on the machine
+(sized by `check_slots.max_workers` when configured, otherwise one slot per two cores and per 6 GiB of total memory),
+while each run caps its own take at one worker per two cores and per 6 GiB of available memory,
+with a typecheck per affected package and the test step's workers counted too.
+Runs in every worktree and clone on the host share that slot set, so several agents checking at once
 take turns instead of overloading the machine; a run that finds every slot taken says so and waits.
+A step keeps the slots it starts with, so the test step first waits for its own run's static checks and
+then takes every slot no other run holds.
 On a large machine a run takes about as long as its slowest step, usually
-knip's exports pass at about 10 s. Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
-change the limit (`1` runs the steps one by one). A step that runs past `--timeout <seconds>` or
+knip's exports pass at about 10 s.
+Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
+cap a run's own take (`1` runs its steps one by one) without changing the host's slot pool (`CHECK_CHANGED_SLOT_BUDGET` overrides the pool size in isolated fixtures). A step that runs past `--timeout <seconds>` or
 `CHECK_CHANGED_TIMEOUT` (default 900), counted in time the machine is awake, is killed with every process it started and reported as
 `TIMEOUT`, not as a failing check. On macOS and Windows, whose test timers count sleep, if the machine slept during a failed
 test attempt, failed and unfinished groups run once more. A run whose checkout changed while it ran fails and lists the
@@ -89,13 +94,16 @@ selection.
 Set `CHECK_CHANGED_FAIL_FAST=1` (as every landing check does, including pre-wait and speculative checks) to stop remaining test groups and slow test steps at the first test failure while static checks still finish.
 Slot priority stays with the turn holder.
 A speculative check gets it when the turn arrives while it runs: the landing creates the file named by `CHECK_CHANGED_PROMOTION_FILE`.
-That variable and `CHECK_CHANGED_FAIL_FAST` are stripped from spawned step and test environments.
+Set `CHECK_CHANGED_SLOT_PRIORITY=1` (as a leased upstream-sync check does) to wait ahead of ordinary runs without preempting landing turns, blocking free slots while running, or enabling fail-fast.
+Those variables, `CHECK_CHANGED_SLOT_BUDGET`, and `CHECK_CHANGED_FAIL_FAST` are stripped from spawned step and test environments.
 A run under the landing turn stops every remaining step at its first failure instead, since it can no longer pass: the first step to end
 `FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
 once that cache reaches 1 GiB, runs start a new one, and a cache is removed after three days
-without a run. While the tests run, the step publishes the groups that passed every 15 seconds,
-and again when it ends, even after a timeout or interruption, each time only if HEAD and runtime
-inputs still match. A change to either fails the test step and stops its publishing. A force-killed
+without a run.
+While the tests run, the step publishes the groups that passed every 15 seconds whenever HEAD and runtime inputs match,
+and again when it ends, even after a timeout or interruption.
+A mid-run difference (such as a short-lived test scratch executable) holds back only that publish, and later clean checks resume publishing;
+only the comparison after the tests end decides whether the test step is discarded. A force-killed
 run loses the groups no publish has reached yet: those that passed after its last publish, or whose
 publish failed or found the inputs could not be compared. The summary names a publish that failed,
 and later runs rerun its groups. Retries and rebases across
@@ -131,13 +139,12 @@ Editing a changed file during checks fails the run because tests keep the first 
 load. Editing and restoring a file during a run, or changing an installed package in place, can
 invalidate even an uncached verdict. A generated declaration that the checks themselves rewrite
 keeps the whole-run pass out of the cache, and fails a run that reused an earlier pass, because
-only its tests saw the new file. Each test step's limit (Vitest and `node --test`; React Compiler stays at the default) grows by two minutes
-per selected test file, because each server chain runs its test files one at a time. A landing passes
-its own test-step budget instead (`CHECK_CHANGED_TEST_STEP_MAX`: the turn's maximum before it holds the
-turn, what the lease has left under it), and every test step gets all of it: a few heavy files on a
-loaded machine outlast any per-file allowance, and a timeout there fails the landing with no failing
-test. A hung `node --test` file, which has no per-test timeout, can use that whole budget; under the
-turn, a lost lease also stops it.
+only its tests saw the new file. Each test step may take as long as a landing turn (3 hours), however many
+files it runs: a few heavy files on a loaded machine outlast any per-file allowance, and a timeout fails
+the run with no failing test. `--timeout` and `CHECK_CHANGED_TIMEOUT` set another limit, and so does
+`CHECK_CHANGED_TEST_STEP_MAX`, with which a landing that holds the turn passes what its lease has left. A hung
+`node --test` file, which has no per-test timeout, can use that whole time; under the turn, a lost lease
+also stops it.
 
 The checks select their files from the tree a commit of the checkout would get under Git's own
 settings: tracked changes and untracked files that are not ignored. Each pass, a cached one
@@ -152,6 +159,32 @@ hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` de
 `node ~/.agents/tools/machine-config.mjs check <checkout> --fix` applies it. A checkout with no
 install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
 generated `.vite-hooks/_` shims, which exist only after an install.
+
+The pre-commit hook runs `vp staged --no-stash`. The warning about skipping the backup is expected.
+All worktrees share `refs/stash`, so two simultaneous commits could block each other or drop the
+wrong backup. If a task fails, inspect its edits in both the working tree and the index before
+retrying. The hook leaves those edits in place.
+
+The hook hides the unstaged parts of partly staged files while tasks run. It stages edits only to
+files matched by the tasks, then restores the hidden parts. A three-way restore uses a copy of the
+index so that only conflicts carry over to the real index. Resolve any conflicts Git reports.
+Some failures, such as an unstaged deletion that conflicts with a formatter edit, can leave a
+recovery patch without conflict markers.
+
+If the hook cannot finish restoring your edits, it prints the path to
+`lint-staged/<run>/unstaged.patch` under the worktree's Git directory. Inspect the patch and
+`git diff` first. Some edits may already be back. If the entire patch is missing from the working
+tree, run `git apply --check --unidiff-zero '<patch>'` from the repository root, then use the
+printed `git apply --unidiff-zero '<patch>'` command in Git Bash or sh. The patch has zero lines of
+context. If only some edits are missing, recover those by hand. Check `git diff --cached` before
+committing again.
+
+When updating Vite+, run `vp test run scripts/pre-commit.test.ts` against the installed bundle.
+Keep literal path handling scoped to file lists so `file[1].txt` cannot match `file1.txt` and
+`git stash push --keep-index` can still use its internal `:/` pattern in backup mode. The patch
+also preserves POSIX backslashes, file type changes and raw file contents despite diff drivers.
+The hook stops on unreadable Git output, non-UTF-8 file names, or an obstruction that restoring a
+tracked file would delete. Rename the file or move the obstruction aside before retrying.
 
 Run `vp run check:changed` on the committed head before any review round, so a review starts on a
 commit that can land. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
@@ -192,12 +225,16 @@ After landing, the ship skill and the upstream sync run
 `node .github/scripts/windows-check.cjs <commit>`, which waits for that commit's windows-check-fork.yml
 run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so
 there it exits 3 as `unreadable`.
+Before a review, `node .github/scripts/windows-tests.cjs <commit>` runs only the test files the commit edits
+since it left `main`, in one job of the same workflow, and answers the same way, except that `none` exits 3 when the
+commit has test files to run. Add `--file <test file>` for each other test to run, such as the one that reads a helper
+the commit changes. A file its package's test config leaves out fails the run.
 
 ### Windows shadow sample
 
 With a current `origin/main` and GitHub CLI access to Actions logs, run
 `node .github/scripts/windows-shadow.cjs collect <file>` with a new JSON path outside the checkout.
-It reads the last 100 workflow dispatches oldest first, excluding reruns. It keeps the first
+It reads the last 100 landing dispatches oldest first, excluding reruns. It keeps the first
 conclusive landing dispatch per distinct tree that reached public main. Candidates that never landed are
 absent, so this sample cannot estimate rejection rates. Expired logs require a fresh window.
 No branch is published and no job starts.
@@ -236,6 +273,21 @@ A pass of `check:changed` covers only the tree it checked, and main moves faster
 `node .github/scripts/landing-turn.cjs land` takes its turn by claiming the lease at `refs/heads/landing-lease/main` on origin.
 One atomic push then moves main and deletes the lease (and any candidate ref), and origin refuses it unless the lease is still the commit this lander holds.
 
+### Approval for the candidate
+
+Record the independent review with the landing machine's `~/.agents/tools/review-receipt.mjs record` before landing.
+Use the reviewed commit and its full diff base. For a work item, include `AB#<id>` in the commit subject and pass the same ID with `--item`.
+Only first-parent subjects identify the stack’s items. The review still covers the full diff, including merged code.
+One review of the entire stack under one of its items covers the stack. For work without an item, omit `--item` for a commit-scoped receipt.
+The managed repository requires approval even when the candidate omits the item or removes the machine manifest.
+
+The lander checks approval before queuing unless a finalizer can supply it under the turn.
+It always checks the final candidate after validation and the pre-push hook checks Git's proposed update again.
+Both use the shared receipt verifier on the publishing host, including when a cached check passed or a custom finalizer ran.
+If main advanced, the verifier must prove the rebase identical before approval can carry over. The rebased tree still needs its own checks.
+On `review-failed`, check the receipt on that host. If the change differs, have the new candidate reviewed.
+For offload, the host needs the reviewed Git objects and receipt. Use `land --local` when only the submitting machine has them.
+
 ### Checks before the wait
 
 Before the wait it rebases onto main and runs the checks, so a conflict or a failing check shows at once and holds no turn.
@@ -254,7 +306,7 @@ Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a t
 A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
 and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
 a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
-Only a landing's own passes count, since they read a private checkout; a `vp run check:changed` in a worktree is not reused, so a ship with no review skips one just before `land`.
+Only a landing's own passes count because they read a private checkout. A `vp run check:changed` in a worktree is not reused.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,
@@ -301,7 +353,10 @@ so on Linux a waiter in a worktree of that clone takes over a lease whose lander
 The weekly [upstream sync](../../automations/upstream-sync.md) goes before other landers on the files it resolves, since every change to them on main is another merge for it.
 While it has files to resolve, it holds a sync lease at `refs/heads/landing-lease/sync` on origin:
 its tranche's upstream commit and run, those files and the ones that import them directly (except for a file more than 50 import, such as a barrel), and an expiry 90 minutes after its last renewal.
-While that lease is live, `land` and `.vite-hooks/pre-push` refuse a push to `main` that changes a leased path, or every push when the run's state file sets `blockAll`, naming the expiry; other pushes land.
+While that lease is live, `.vite-hooks/pre-push` refuses a push to `main` that changes a leased path, or every push when the run's state file sets `blockAll`, naming the expiry; other pushes land.
+`land` watches the sync lease across slot waits, pre-wait checks, Windows checks, speculative checks, queue waits, and under-turn checks so a newly taken overlapping lease stops work promptly and releases any slot, queue entry, or turn.
+When an overlapping sync lease is live, `land` waits outside main's queue, warm checkouts, and worktree lock for up to four hours awake (`phases.syncLeaseWait`, carried across `rebased` relaunches).
+Once the lease clears or expires, `land` rebases onto fresh `main` if needed and resumes automatically; if the awake wait budget runs out, it stops with `sync-lease`.
 A lease expiring more than 100 minutes ahead came from a wrong clock and blocks nothing.
 A push that holds the lease's upstream commit, the sync's own or any made on top of it once landed, passes.
 The sync releases the lease when it lands or holds, and one it stops renewing blocks nothing once it expires, so nobody removes it by hand.
@@ -319,7 +374,7 @@ Windows does not show that a parent ended, so a lander there keeps its place.
 A remote landing keeps its place too: its run on the landing host outlives its lander by design, and landing again follows that run.
 Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name;
 `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's.
-`.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, or one for a tree no pass covers (the hook cannot tell whether a push is atomic,
+`.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, one without approval or one for a tree no pass covers (the hook cannot tell whether a push is atomic,
 so land only with `land`), and a `check:changed` run the lander starts under the turn has the machine's check budget to itself:
 from its first step until it ends, other runs start no new step, while steps they already run finish.
 `vp run check:changed` for your own work needs none of this.
@@ -328,6 +383,7 @@ from its first step until it ends, other runs start no new step, while steps the
 
 Every `land` run, failed ones included, appends one JSON line to `t3-landing/landings.jsonl` in the clone's common Git folder (`git rev-parse --git-common-dir`):
 what it landed, the stage it ended in, its final status, the check mode (`checkMode`), the time of each phase and what failed.
+At publication, compare the candidate (`head`) with `reviewedCommit`, the original review subject or the closest receipt on refusal. A missing subject is recorded as `null`.
 [landing-record.cjs](../../.github/scripts/landing-record.cjs) and [landing-turn.cjs](../../.github/scripts/landing-turn.cjs) write the fields.
 A record never names a host or an absolute path; the fleet metrics export uses aggregate counts and timings only.
 Every record that did not land names the step it failed at in `failedStep`, one of the fixed set in `FAILED_STEPS`.
@@ -430,6 +486,10 @@ not download.
   If recovery stops for another reason, preserve the files named `t3-idle-install-v1*` under `git rev-parse --absolute-git-dir` along with the checkout while investigating.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
+  It prints the reason first, because the second install doubles the setup time.
+  A Windows setup that is short of time skips the proof of its installed files instead of running into its time limit.
+  The worktree works without the proof, but storage cleanup then keeps it.
+  A repeated setup there refuses to replace files it can't verify, so run `vp i` instead.
   A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
   Keep `.t3/setup-stage-cleanup` with the stage. It identifies the directory and tells setup whether to resume removal or leave it alone.
   Storage cleanup holds the worktree while a stage remains.
@@ -443,6 +503,7 @@ not download.
 - **Windows bash and `check:changed`.**
   A bash `t3_command_run` finds the system Node before the Vite+ shims, so `vp run check:changed` fails within seconds with `resolved v24…, expected v26…`.
   Start the command with `export PATH="/c/Users/<user>/AppData/Local/vite-plus/bin:$PATH";`.
+  `vp env doctor` prints this machine's shim folder as `Bin dir`.
   Prepending `js_runtime/node/<version>` does not help: `.github/scripts/check-node-runtime.cjs` drops `js_runtime` entries and probes `node` per package through the shims.
 - **Scripted edits on Windows.**
   The repo is LF (`.gitattributes` `eol=lf`) and oxfmt reads the working tree, but Python text mode (`Path.write_text`, `open(f, "w")`) writes CRLF.

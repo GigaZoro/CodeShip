@@ -38,7 +38,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
-import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
+import { machineBudgetSlots, readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -75,6 +75,7 @@ import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
+import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 import { changedWebScenarios, isComparedForScenarios } from "./lib/changed-scenarios.ts";
 import {
@@ -94,9 +95,11 @@ import {
   type GitEnvironment,
   gitPaths,
   hostUncachedTests,
+  machineBashTests,
   installFingerprint,
   isFileAt,
   isReferenceRepoPath,
+  isTestFile,
   MAX_SERVER_CHAINS,
   nameKey,
   serverTestChainCount,
@@ -123,26 +126,17 @@ import {
 } from "./lib/staged-test-cache.ts";
 
 const GiB = 1024 ** 3;
-// A test step's limit grows by this much per selected file: with one slot, a step runs its files one at a time.
-const TEST_FILE_SECONDS = 120;
-// Without an explicit timeout or a caller's budget, a test step stops growing here, so a run selecting thousands
-// of files ends.
-const TEST_STEP_MAX_SECONDS = 3600;
-
-// A landing budgets its test steps (CHECK_CHANGED_TEST_STEP_MAX) before and under its turn, and they get all of it:
-// on a loaded machine a few heavy files outlast any per-file allowance, and a timeout fails the landing with no
-// failing test.
+// The number of files does not tell how long a test step takes: on a loaded machine a few heavy ones outlast any
+// per-file allowance, and a timeout fails the run with no failing test. So a run before a review gets what a landing
+// gives its own (CHECK_CHANGED_TEST_STEP_MAX), both from TURN_MAX_MS.
 export const testStepTimeoutSeconds = (
-  files: number,
-  timeoutSeconds: number,
-  explicit: boolean,
-  budgetSeconds: Option.Option<number> = Option.none(),
+  timeout: Option.Option<number>,
+  budget: Option.Option<number>,
 ) =>
-  explicit
-    ? timeoutSeconds
-    : Option.getOrElse(budgetSeconds, () =>
-        Math.min(Math.max(timeoutSeconds, TEST_FILE_SECONDS * files), TEST_STEP_MAX_SECONDS),
-      );
+  Option.getOrElse(
+    Option.orElse(timeout, () => budget),
+    () => Math.floor(TURN_MAX_MS / 1000),
+  );
 
 export const argumentBatches = (
   items: ReadonlyArray<string>,
@@ -189,19 +183,31 @@ const batched = <S>(
 // A typecheck or test step can take several cores and gigabytes of memory, so
 // allow one step per two cores and per 6 GiB of available memory.
 export const defaultConcurrency = (cores: number, availableBytes: number) =>
-  Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(availableBytes / (6 * GiB))));
+  machineBudgetSlots(cores, availableBytes);
+
+// Every run on the machine shares one slot-file set sized by the host's check policy or total
+// host hardware, independent of a calling process's CPU affinity, cgroup memory, or --concurrency.
+export const hostSlotBudget = (cores: number, totalBytes: number, policyMaxWorkers?: number) =>
+  policyMaxWorkers !== undefined
+    ? Math.max(1, policyMaxWorkers)
+    : machineBudgetSlots(cores, totalBytes);
 
 // Another run frees its slots without telling this one, so a run that found none looks again this often.
 const SLOT_POLL_INTERVAL = "1 second";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
 const CHECK_FAIL_FAST_ENV = "CHECK_CHANGED_FAIL_FAST";
 const CHECK_PROMOTION_FILE_ENV = "CHECK_CHANGED_PROMOTION_FILE";
+const CHECK_SLOT_BUDGET_ENV = "CHECK_CHANGED_SLOT_BUDGET";
+const CHECK_SLOT_PRIORITY_ENV = "CHECK_CHANGED_SLOT_PRIORITY";
 // Every variable that is this run's own, in upper case.
-const RUN_SCOPED_ENV: ReadonlyArray<string> = [
+export const RUN_SCOPED_ENV: ReadonlyArray<string> = [
   CHECK_METRICS_FILE_ENV,
   CHECK_FAIL_FAST_ENV,
   CHECK_PROMOTION_FILE_ENV,
+  CHECK_SLOT_BUDGET_ENV,
+  CHECK_SLOT_PRIORITY_ENV,
   "T3_WINDOWS_CHECK_PART",
+  "T3_WINDOWS_CHECK_TESTS",
 ];
 const CHECK_METRICS_SCHEMA = 1;
 
@@ -214,6 +220,8 @@ const clearMetricsEnv = (
     [CHECK_METRICS_FILE_ENV]: undefined,
     [CHECK_FAIL_FAST_ENV]: undefined,
     [CHECK_PROMOTION_FILE_ENV]: undefined,
+    [CHECK_SLOT_BUDGET_ENV]: undefined,
+    [CHECK_SLOT_PRIORITY_ENV]: undefined,
   };
   for (const key of Object.keys(source)) {
     if (RUN_SCOPED_ENV.includes(key.toUpperCase())) env[key] = undefined;
@@ -226,6 +234,7 @@ const clearMetricsEnv = (
 let nextWaiterSequence = 0;
 
 const WAITER_MARKER_PREFIX = "waiter-";
+const PRIORITY_WAITER_MARKER_PREFIX = "priority-wait-";
 const WAITER_MARKER_PATTERN = /^waiter-(\d+)-(\d+)-(\d+)\.sqlite$/;
 
 interface WaiterMarkerKey {
@@ -262,8 +271,10 @@ const sharedBudget = (
   size: number,
   startsUnderTurn: boolean,
   platform: NodeJS.Platform,
+  prioritySlots: boolean,
 ) => {
   let landing = startsUnderTurn;
+  const priority = startsUnderTurn || prioritySlots;
   const files = Array.from({ length: size }, (_, index) =>
     NodePath.join(directory, `slot-${index}.sqlite`),
   );
@@ -393,13 +404,14 @@ const sharedBudget = (
     // its transaction is already closed, so a later probe removes it once the handle closes.
     removeMarker(markerFile);
   };
-  /** Acquires a FIFO waiter marker for a non-landing run that is waiting with zero held slots. */
+  /** Acquires a waiter marker for a non-landing run that is waiting with zero held slots. */
   const markWaiter = (now: number) => {
     if (landing || waiter) return true;
     if (waiterTicket === undefined) {
       const sequence = ++nextWaiterSequence;
       const timestamp = Math.max(0, Math.floor(now));
-      const name = `${WAITER_MARKER_PREFIX}${String(timestamp).padStart(16, "0")}-${String(process.pid).padStart(10, "0")}-${String(sequence).padStart(6, "0")}.sqlite`;
+      const prefix = priority ? PRIORITY_WAITER_MARKER_PREFIX : WAITER_MARKER_PREFIX;
+      const name = `${prefix}${String(timestamp).padStart(16, "0")}-${String(process.pid).padStart(10, "0")}-${String(sequence).padStart(6, "0")}.sqlite`;
       waiterTicket = {
         key: { name, timestamp, pid: process.pid, sequence },
         file: NodePath.join(directory, name),
@@ -441,6 +453,10 @@ const sharedBudget = (
       // A held marker's -journal file is not a database.
       .filter((name) => name.startsWith(markerPrefix) && name.endsWith(".sqlite"))
       .some((name) => probeMarkerLive(NodePath.join(directory, name)));
+  const priorityWaits = () =>
+    NodeFS.readdirSync(directory)
+      .filter((name) => name.startsWith(PRIORITY_WAITER_MARKER_PREFIX) && name.endsWith(".sqlite"))
+      .some((name) => probeMarkerLive(NodePath.join(directory, name)));
   const olderWaiterExists = () => {
     const self = waiter?.key;
     const candidates = NodeFS.readdirSync(directory)
@@ -459,7 +475,12 @@ const sharedBudget = (
       try: () => {
         const held: Array<NodeSqlite.DatabaseSync> = [];
         const warnNotADb: Array<string> = [];
-        if (!landing && (landingWaits() || olderWaiterExists())) return { held, warnNotADb };
+        if (
+          !landing &&
+          (landingWaits() || (!priority && (priorityWaits() || olderWaiterExists())))
+        ) {
+          return { held, warnNotADb };
+        }
         try {
           for (const file of files) {
             if (held.length === max) break;
@@ -560,6 +581,7 @@ const sharedBudget = (
     while (!(yield* Effect.try({ try: markLanding, catch: String }))) {
       yield* Effect.sleep(SLOT_POLL_INTERVAL);
     }
+    unmarkWaiter();
   });
   const close = () => {
     try {
@@ -705,8 +727,8 @@ export interface Step<R> {
     never,
     R
   >;
-  // The most workers the step can run in parallel. It starts once one slot is
-  // free and takes as many free ones as it can use, so other runs never wait on it.
+  // The most workers the step can run in parallel. It keeps the slots it starts with, so it first waits for the
+  // steps of its own run that hold them, then takes those no other run holds: one is enough to start.
   readonly workers?: number;
   // Vitest runs started together race to rebuild node_modules/.vitest-cache (ENOTEMPTY).
   readonly serial?: boolean;
@@ -721,7 +743,7 @@ export interface Step<R> {
 // before a fast node:test failure stops the rest.
 export const nodeTestSteps = <R>(
   files: ReadonlyArray<string>,
-  timeoutSeconds: (files: number) => number,
+  timeoutSeconds: number,
   run: (batch: ReadonlyArray<string>) => Step<R>["run"],
 ): Array<Step<R>> =>
   batched(files, (batch, part) => ({
@@ -729,7 +751,7 @@ export const nodeTestSteps = <R>(
     workers: batch.length,
     serial: true,
     slowTest: true,
-    timeoutSeconds: timeoutSeconds(batch.length),
+    timeoutSeconds,
     run: run(batch),
   }));
 
@@ -741,6 +763,8 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
   options: {
     readonly concurrency: number;
+    // Host-level slot-file pool ceiling shared by all runs using `slotDirectory`; defaults to `concurrency`.
+    readonly slotBudget?: number;
     readonly maxWorkers?: number;
     readonly timeoutSeconds: number;
     // An existing directory holding the machine's budget slots; every run given the same one shares them.
@@ -748,6 +772,9 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     // Set for the run that holds main's landing turn: other runs start no step until it ends,
     // and its first failing step stops the rest.
     readonly landing?: boolean;
+    // Prioritizes this run's slot waits ahead of ordinary waiters (behind landing turns) without
+    // holding a marker while running or enabling landing fail-fast.
+    readonly prioritySlots?: boolean;
     // The landing command creates this file when its turn reaches a check that already runs. From then on
     // the run takes slots as `landing` does; how it stops after a failure stays as it started.
     readonly promotionFile?: string | undefined;
@@ -763,18 +790,22 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   const slowStopped = yield* Deferred.make<void>();
   let slowStopCause: { readonly name: string; readonly outcome: "FAIL" | "TIMEOUT" } | undefined;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
+  const slotBudget = Math.max(1, options.slotBudget ?? options.concurrency);
+  const maxWorkers = Math.max(
+    1,
+    Math.min(options.concurrency, slotBudget, options.maxWorkers ?? Infinity),
+  );
   const budget = sharedBudget(
     options.slotDirectory,
-    options.concurrency,
+    slotBudget,
     options.landing ?? false,
     yield* HostProcess.Platform,
+    options.prioritySlots ?? false,
   );
   // Steps claim budget one at a time, in order, so a step later in the list
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
-  const maxWorkers = Math.min(options.concurrency, options.maxWorkers ?? Infinity);
-  const workerLimit =
-    options.maxWorkers === undefined ? undefined : yield* Semaphore.make(maxWorkers);
+  const workerLimit = yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
   const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
   const stopSignalFor = (step: Step<R>) =>
@@ -863,13 +894,11 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           const slots = yield* untilStopped(
             admission.withPermit(
               Effect.gen(function* () {
-                if (workerLimit !== undefined) {
-                  yield* Effect.acquireRelease(
-                    workerLimit.take(requested),
-                    () => workerLimit.release(requested),
-                    { interruptible: true },
-                  );
-                }
+                yield* Effect.acquireRelease(
+                  workerLimit.take(requested),
+                  () => workerLimit.release(requested),
+                  { interruptible: true },
+                );
                 return yield* budget.take(requested);
               }),
             ),
@@ -987,6 +1016,7 @@ const TestRequest = Schema.Struct({
   completed: Schema.optional(Schema.Array(Schema.String)),
   serverChains: Schema.optional(Schema.Number),
   priority: Schema.optional(Schema.Array(Schema.String)),
+  requireAll: Schema.optional(Schema.Boolean),
 });
 const encodeTestRequest = Schema.encodeEffect(Schema.fromJsonString(TestRequest));
 const decodeTestSummary = Schema.decodeEffect(
@@ -1390,6 +1420,19 @@ export const isTestSupport = (file: string) => {
       parts.slice(0, -1).some((part) => SUPPORT_DIR.test(part)))
   );
 };
+/** Whether `file` is a testkit of this repository, by its name. */
+export const isTestkitName = (file: string) =>
+  /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !/\.test\./.test(file) && !isReferenceRepoPath(file);
+// Tests that list the checkout's files, each with the filter it lists them by. A glob beside the test
+// would state that filter a second time, and passes over hidden names.
+const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: string) => boolean]> = [
+  [
+    "scripts/command-arguments.test.ts",
+    (file) => isRepositoryCommandSource(file) || isRepositoryCommandManifest(file),
+  ],
+  ["scripts/testkit-names.test.ts", isTestkitName],
+  ["scripts/worktree-release-suites.test.ts", isTestFile],
+];
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
 // Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
@@ -1416,14 +1459,8 @@ export const testsReaching = (input: {
   const { resolvePath, resolvePackage } = importResolver(input);
 
   const tests = new Set<string>();
-  const argumentGuard = "scripts/command-arguments.test.ts";
-  if (
-    input.files.has(argumentGuard) &&
-    input.changed.some(
-      (file) => isRepositoryCommandSource(file) || isRepositoryCommandManifest(file),
-    )
-  ) {
-    tests.add(argumentGuard);
+  for (const [test, lists] of CHECKOUT_LISTERS) {
+    if (input.files.has(test) && input.changed.some(lists)) tests.add(test);
   }
   const importers = new Map<string, Array<string>>();
   const sourceReaders = new Map<string, Array<string>>();
@@ -1726,17 +1763,12 @@ export const uncachedTests = [
   "apps/server/src/htmlRender/HtmlRender.test.ts",
   "packages/shared/src/shell.test.ts",
   "scripts/install.test.ts",
-  // On macOS the file tracker runs every bash and sh as Vite+'s bundled Oils osh,
-  // which refuses bash's own flags such as --noprofile.
-  "apps/server/src/peer/ThreadIntent.test.ts",
-  "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
-  "packages/ssh/src/tunnel.test.ts",
-  "scripts/release-desktop-workflow.test.ts",
+  ...machineBashTests,
   // These skip cases without a cgroup this process may join or delegate.
   "apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts",
   "apps/server/src/provider/acp/AcpSessionRuntime.processTree.test.ts",
-  // Lists files through git, whose reads no input covers.
-  "scripts/testkit-names.test.ts",
+  // These list files through git, whose reads no input covers.
+  ...CHECKOUT_LISTERS.map(([test]) => test),
   // These fixtures start their own Vite+ task cache and file tracker.
   "scripts/check-changed.test.ts",
   "scripts/lib/cached-tests.test.ts",
@@ -2528,7 +2560,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
     }),
   );
-  yield* Effect.sync(() => sweepStaleTempDirs());
   // macOS counts its file cache as used, so available memory there would
   // starve a large Mac. Elsewhere availableMemory() honors a cgroup limit.
   const platform = yield* HostProcess.Platform;
@@ -2545,12 +2576,35 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // The landing command (.github/scripts/landing-turn.cjs) gives its checks the turn it holds,
   // and sets CHECK_CHANGED_FAIL_FAST=1 for every landing check (including pre-wait and speculative).
   const shard = Option.getOrUndefined(yield* Config.option(Config.String("T3_WINDOWS_CHECK_PART")));
-  const landing =
-    shard !== undefined || Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
-  const failFast =
-    landing ||
+  // No landing waits for the `tests` job (.github/scripts/windows-tests.cjs), whose caller wants every failure.
+  const namedTests =
+    shard === "tests"
+      ? [
+          ...new Set(
+            (yield* Config.String("T3_WINDOWS_CHECK_TESTS").pipe(Config.withDefault("")))
+              .split("\n")
+              .map((file) => file.trim())
+              .filter((file) => file !== ""),
+          ),
+        ]
+      : undefined;
+  const landingTurn = Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
+  const failFastSet =
     Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
-      "1";
+    "1";
+  // A landing counts its check's pass as the whole change's, and a Windows part checks only some of it.
+  if (shard !== undefined && (landingTurn || failFastSet)) {
+    return yield* Effect.fail(
+      "T3_WINDOWS_CHECK_PART runs one part of the check, and a landing needs all of it. Unset it.",
+    );
+  }
+  const landing = landingTurn || (shard !== undefined && namedTests === undefined);
+  const prioritySlots =
+    Option.getOrElse(
+      yield* Config.option(Config.String(CHECK_SLOT_PRIORITY_ENV)),
+      () => "",
+    ).trim() === "1";
+  const failFast = landing || failFastSet;
   metrics.onCheckMode(failFast ? "fail-fast" : "full");
   const promotionFile = Option.getOrUndefined(
     yield* Config.option(Config.String(CHECK_PROMOTION_FILE_ENV)),
@@ -2568,6 +2622,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const { settings: checkPolicy } = yield* Effect.sync(() =>
     readMachineCheckPolicy(home, hostname),
   );
+  const hostCores = NodeOS.cpus().length || NodeOS.availableParallelism();
+  const slotBudget = Option.getOrElse(
+    yield* override("slot-budget", Option.none(), CHECK_SLOT_BUDGET_ENV),
+    () => hostSlotBudget(hostCores, NodeOS.totalmem(), checkPolicy?.max_workers),
+  );
   const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
   const explicitTimeout = Option.isSome(timeoutOverride);
@@ -2577,13 +2636,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     Option.none(),
     "CHECK_CHANGED_TEST_STEP_MAX",
   );
-  // For a step whose length its number of files does not tell: a whole suite, or the web scenarios.
-  const testStepMaxSeconds = testStepTimeoutSeconds(
-    Number.POSITIVE_INFINITY,
-    timeoutSeconds,
-    explicitTimeout,
-    testStepBudget,
-  );
+  const testStepMaxSeconds = testStepTimeoutSeconds(timeoutOverride, testStepBudget);
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -2612,10 +2665,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ),
       {
         concurrency,
+        slotBudget,
         ...workerOptions,
         timeoutSeconds: testStepMaxSeconds,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
+        prioritySlots,
         promotionFile,
         failFast,
         onSlotWaitMs: metrics.onSlotWaitMs,
@@ -2689,7 +2744,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     paths("diff-tree", "-r", "--name-only", "--no-renames", against, current);
   const files = (yield* changedIn(tree, base)).sort();
 
-  if (files.length === 0) {
+  if (files.length === 0 && namedTests === undefined) {
     yield* Console.log(`check:changed: no changes since ${base.slice(0, 12)} (${ref}).`);
     return shard === undefined ? yield* recordPassForPush : true;
   }
@@ -2697,6 +2752,16 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const { files: workspaceFiles, regularFiles: regularWorkspaceFiles } = parseTreeEntries(
     yield* paths("ls-tree", "-r", tree),
   );
+  if (namedTests !== undefined) {
+    const unknown = namedTests.filter(
+      (file) => !regularWorkspaceFiles.has(file) || !isTestFile(file),
+    );
+    if (namedTests.length === 0 || unknown.length > 0) {
+      return yield* Effect.fail(
+        `T3_WINDOWS_CHECK_TESTS must name test files of this commit, one per line: ${unknown.join(", ") || "it names none"}.`,
+      );
+    }
+  }
   // Where core.ignoreCase is on for a disk that tells case apart, Git can record a name the disk
   // does not hold, whose checks would then find nothing.
   const requireOnDisk = Effect.fn("checkChanged.requireOnDisk")(function* (
@@ -2991,13 +3056,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     tests.add("apps/server/src/orchestration-v2/PhoneClientCompat.test.ts");
     tests.add("apps/server/src/orchestration-v2/SteeringCompletion.integration.test.ts");
   }
-  yield* requireOnDisk(tests);
+  const wantedTests = namedTests ?? [...tests];
+  yield* requireOnDisk(wantedTests);
   // A test the change deletes has nothing to run.
   const { vitestTests: selectedTests, nodeTests } = splitTests(
-    yield* Effect.filter([...tests], isFile),
+    yield* Effect.filter(wantedTests, isFile),
   );
   const vitestTests =
-    shard === undefined
+    shard === undefined || namedTests !== undefined
       ? selectedTests
       : shard === "checks"
         ? []
@@ -3211,8 +3277,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   const cacheDirectory = yield* budgetDirectory(root);
   const slotDirectory = yield* hostBudgetDirectory();
-  const testStepLimit = (files: number) =>
-    testStepTimeoutSeconds(files, timeoutSeconds, explicitTimeout, testStepBudget);
   const testStep: Step<never> = {
     name: `test (${vitestTests.length} files)`,
     run: (slots, collect) =>
@@ -3266,6 +3330,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               groupSize: CHANGED_TEST_GROUP_SIZE,
               uncached: requestUncached,
               serverChains,
+              ...(namedTests !== undefined ? { requireAll: true } : {}),
               ...(priorityTests.length > 0 ? { priority: priorityTests } : {}),
             },
             concurrencyLimit,
@@ -3313,9 +3378,33 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     workers: testWorkers,
     serial: true,
     slowTest: true,
-    timeoutSeconds: testStepLimit(vitestTests.length),
+    timeoutSeconds: testStepMaxSeconds,
   };
 
+  const nodeSteps = nodeTestSteps(
+    nodeTests,
+    testStepMaxSeconds,
+    (batch) => (slots, collect) =>
+      spawnVpIsolated(
+        fs,
+        spawner,
+        platform,
+        [
+          "exec",
+          "node",
+          "--test",
+          `--test-concurrency=${slots}`,
+          "--test-reporter=spec",
+          "--test-reporter-destination=stdout",
+          "--test-reporter=./.github/scripts/check-test-failures.cjs",
+          "--test-reporter-destination=stdout",
+          ...batch,
+        ],
+        root,
+        {},
+        collect,
+      ),
+  );
   const steps: Array<Step<never>> = [
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
@@ -3352,30 +3441,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...affected.map((name) =>
       command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
     ),
-    ...nodeTestSteps(
-      nodeTests,
-      testStepLimit,
-      (batch) => (slots, collect) =>
-        spawnVpIsolated(
-          fs,
-          spawner,
-          platform,
-          [
-            "exec",
-            "node",
-            "--test",
-            `--test-concurrency=${slots}`,
-            "--test-reporter=spec",
-            "--test-reporter-destination=stdout",
-            "--test-reporter=./.github/scripts/check-test-failures.cjs",
-            "--test-reporter-destination=stdout",
-            ...batch,
-          ],
-          root,
-          {},
-          collect,
-        ),
-    ),
+    ...nodeSteps,
     ...(vitestTests.length > 0 ? [testStep] : []),
     // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.
     ...(files.some(movesRenderBudget)
@@ -3401,24 +3467,27 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         ),
         serial: true,
         slowTest: true,
-        // One Vitest process for every compiler file: no per-file growth, the landing's budget when it gives one.
-        timeoutSeconds: testStepLimit(0),
+        timeoutSeconds: testStepMaxSeconds,
       }),
     ),
   ];
 
   const stepsToRun =
-    shard !== undefined
-      ? steps.filter((step) => (shard === "checks" ? step !== testStep : step === testStep))
-      : Option.isSome(previousPass)
-        ? steps.filter((step) => step === testStep)
-        : steps;
+    namedTests !== undefined
+      ? steps.filter((step) => step === testStep || nodeSteps.includes(step))
+      : shard !== undefined
+        ? steps.filter((step) => (shard === "checks" ? step !== testStep : step === testStep))
+        : Option.isSome(previousPass)
+          ? steps.filter((step) => step === testStep)
+          : steps;
   const results = yield* runSteps(stepsToRun, {
     concurrency,
+    slotBudget,
     ...workerOptions,
     timeoutSeconds,
     slotDirectory,
     landing,
+    prioritySlots,
     promotionFile,
     failFast,
     onSlotWaitMs: metrics.onSlotWaitMs,
@@ -3597,7 +3666,7 @@ export const checkChangedCommand = Command.make(
     ),
     concurrency: Flag.Int("concurrency").pipe(
       Flag.withDescription(
-        "Budget of parallel steps and test workers, shared by every run on this machine, in any clone or repository (slots live in the temp folder, or CHECK_CHANGED_BUDGET_DIR); also CHECK_CHANGED_CONCURRENCY. Defaults to one per two cores and per 6 GiB of available memory.",
+        "Maximum parallel steps and test workers this run may hold from the host's shared slot pool (slots live in the temp folder, or CHECK_CHANGED_BUDGET_DIR, sized by machine policy or host hardware); also CHECK_CHANGED_CONCURRENCY. Defaults to one per two cores and per 6 GiB of available memory.",
       ),
       Flag.optional,
     ),

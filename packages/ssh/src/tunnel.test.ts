@@ -32,7 +32,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { captureLauncher, captureLauncherFor, runLauncher } from "./launcherTestHarness.ts";
-import { verifyBundledRuntimeRepair } from "../../../scripts/install.testkit.ts";
+import { RUNTIME_REPAIR_CASES } from "../../../scripts/install.testkit.ts";
 import * as SshAuth from "./auth.ts";
 import { remoteStateKey } from "./command.ts";
 import { SshCommandError, SshPasswordPromptError, SshReadinessError } from "./errors.ts";
@@ -291,13 +291,13 @@ describe("ssh tunnel scripts", () => {
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.runIf(isDarwinHost || isLinuxHost)(
-    "repairs a damaged same-version SSH runtime from the verified archive",
-    () =>
-      verifyBundledRuntimeRepair((archiveVersion, releaseBaseUrl) =>
+  describe.runIf(isDarwinHost || isLinuxHost)("a repair of the remote runtime's version", () => {
+    it.each(RUNTIME_REPAIR_CASES)("$name", ({ verify }) =>
+      verify((archiveVersion, releaseBaseUrl) =>
         SshTunnel.buildRemoteT3RunnerScript({ archiveVersion, releaseBaseUrl }),
       ),
-  );
+    );
+  });
   it("rejects archive versions that are not a single exact version segment", () => {
     for (const archiveVersion of [
       "../other",
@@ -1987,14 +1987,17 @@ describe.skipIf(isWindowsHost)("SSH launch during desktop update", () => {
     }),
   );
 
-  it.effect("bounds the wait when the host clock jumps back", () =>
+  it.effect.each([
+    { to: "before the update", startedAt: 0, clockJump: -30_000, polls: 1 },
+    { to: "early in the update", startedAt: -3_600_000, clockJump: -3_600_000, polls: 60 },
+  ])("bounds the wait when the host clock jumps back to $to", ({ startedAt, clockJump, polls }) =>
     Effect.gen(function* () {
       const result = runLauncher(yield* captureLauncher, {
-        marker: { startedAt: 0, expiresAt: 60_000 },
-        clockJump: -30_000,
+        marker: { startedAt, expiresAt: 60_000 },
+        clockJump,
       });
       assert.deepEqual(result.output, { remotePort: 5999, serverKind: "managed" });
-      assert.isBelow(result.events.filter((event) => event.startsWith("runtime ")).length, 62);
+      assert.equal(result.now, clockJump + (polls - 1) * 1_000);
     }),
   );
 
@@ -2057,8 +2060,7 @@ describe.skipIf(isWindowsHost)("SSH launch during desktop update", () => {
         marker: { startedAt: 0, expiresAt: 60_000 },
       });
       assert.deepEqual(result.output, { remotePort: 5999, serverKind: "managed" });
-      assert.isAtLeast(result.now, 60_000);
-      assert.isAtMost(result.now, 61_000);
+      assert.equal(result.now, 60_000);
       assert.isTrue(result.markerExists, "an expired marker is ignored, not deleted");
       assert.equal(result.events.filter((event) => event.startsWith("start ")).length, 1);
     }),
@@ -2071,24 +2073,30 @@ describe.skipIf(isWindowsHost)("SSH launch during desktop update", () => {
         const script = yield* archive
           ? captureLauncherFor({ archiveVersion: "1.2.3" })
           : captureLauncher;
-        const result = runLauncher(script, { archive, serviceServing: true, readyAt: 5_000 });
+        const result = runLauncher(script, { archive, serviceServing: true, readyAt: 2_000 });
         assert.deepEqual(result.output, { remotePort: 4888, serverKind: "external" });
-        assert.equal(result.now, 5_000);
+        assert.equal(result.now, 2_000);
         assert.isFalse(result.events.some((event) => event.startsWith("start ")));
       }),
   );
 
-  it.effect("fails without starting a second server when the home's owner never answers", () =>
-    Effect.gen(function* () {
-      const result = runLauncher(yield* captureLauncher, {
-        serviceServing: true,
-        allowFailure: true,
-      });
-      assert.equal(result.status, 1);
-      assert.include(result.stderr, "no second server was started");
-      assert.equal(result.now, 60_000);
-      assert.isFalse(result.events.some((event) => event.startsWith("start ")));
-    }),
+  it.effect.each([
+    { clock: "the clock passes its deadline", clockJump: 59_000, polls: 2 },
+    { clock: "the clock was set back", clockJump: -3_600_000, polls: 60 },
+  ])(
+    "fails without starting a second server when the home's owner never answers and $clock",
+    ({ clockJump, polls }) =>
+      Effect.gen(function* () {
+        const result = runLauncher(yield* captureLauncher, {
+          serviceServing: true,
+          allowFailure: true,
+          clockJump,
+        });
+        assert.equal(result.status, 1);
+        assert.include(result.stderr, "no second server was started");
+        assert.equal(result.now, clockJump + (polls - 1) * 1_000);
+        assert.isFalse(result.events.some((event) => event.startsWith("start ")));
+      }),
   );
 
   it.effect("starts immediately without a marker", () =>

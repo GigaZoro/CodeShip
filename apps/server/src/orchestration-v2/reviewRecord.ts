@@ -14,6 +14,7 @@ import {
   DELEGATED_REBASE_REVIEW_ROUND,
   DELEGATED_REVIEW_ROUND_LIMIT,
   isOrchestrationV2WorkActive,
+  OrchestrationV2ReviewTargetProblem,
 } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpReviewRecord } from "@t3tools/contracts/orchestratorMcp";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Digest is effectful; these review helpers stay plain functions.
@@ -91,7 +92,7 @@ export interface ReviewerThread {
     Pick<OrchestrationV2ConversationMessage, "id" | "text" | "attachments" | "context">
   >;
   readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id">>;
-  readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "id">>;
+  readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "id" | "reason">>;
   readonly runtimeRequests: ReadonlyArray<
     Pick<OrchestrationV2RuntimeRequest, "answers" | "feedback">
   >;
@@ -102,10 +103,9 @@ export const instructionDigest = (text: string) =>
   NodeCrypto.createHash("sha256").update(text).digest("hex");
 
 /**
- * How the reviewer answered, when its first turn is the only thing that happened in its thread:
- * one run, one attempt, its unedited instruction and nothing anyone added to it. A verdict from
- * any later turn could be about another request or an unverified checkout, so which turns are
- * harmless is never judged. Judged where the reviewer ran, since only there is all of it known.
+ * How the reviewer answered, when its first turn is all that happened in its thread. A later turn's
+ * verdict could be about another request, so which turns are harmless is never judged. A `retry`
+ * attempt is no later turn: the provider refused the start before the instruction was sent.
  */
 export function openingTurnOf(input: {
   readonly thread: ReviewerThread;
@@ -118,7 +118,8 @@ export function openingTurnOf(input: {
   const [instruction, ...others] = thread.messages;
   if (
     new Set(thread.runs.map((run) => run.id)).size !== 1 ||
-    new Set(thread.attempts.map((attempt) => attempt.id)).size !== 1 ||
+    new Set(thread.attempts.flatMap((attempt) => (attempt.reason === "retry" ? [] : [attempt.id])))
+      .size !== 1 ||
     others.length !== 0 ||
     instruction === undefined ||
     !input.isInstruction(instruction) ||
@@ -187,7 +188,40 @@ export function unrecordedReview(task: {
 /** Restart retries a pinned review round allows; one more server interruption spends it. */
 export const FREE_REVIEW_INTERRUPTIONS = 2;
 
+function targetProblemText(reason: OrchestrationV2ReviewTargetProblem, head: string) {
+  switch (reason) {
+    case "target_head_moved":
+      return `The review target HEAD moved from ${head}.`;
+    case "target_dirty":
+      return "The review target has uncommitted tracked changes.";
+    case "target_status_unverified":
+      return "Unable to verify tracked changes in the review target checkout.";
+    case "target_head_unverified":
+      return "Unable to verify HEAD in the review target checkout.";
+  }
+}
+
+const freshReview =
+  "Verify the intended commit and clean checkout before starting a fresh review with delegate_task and a new clientRequestId.";
+
+export function reviewTargetRefusal(
+  reason: OrchestrationV2ReviewTargetProblem,
+  head: string,
+  audience: "reviewer" | "coordinator" = "reviewer",
+) {
+  const next =
+    audience === "coordinator"
+      ? `${freshReview} If you cannot start one, report the reason in your final message.`
+      : "Do not retry. Report the reason in your final message.";
+  return `${targetProblemText(reason, head)} No verdict can be recorded for this target. ${next}`;
+}
+
+const isTargetProblem = Schema.is(OrchestrationV2ReviewTargetProblem);
+
 export function reviewRetryHint(unrecorded: OrchestrationV2UnrecordedReview, head: string) {
+  if (isTargetProblem(unrecorded.reason)) {
+    return `Review verdict unrecorded. ${targetProblemText(unrecorded.reason, head)} ${freshReview}`;
+  }
   return `Review verdict unrecorded (${unrecorded.reason}). Start a fresh review with delegate_task on ${head} using a new clientRequestId.`;
 }
 

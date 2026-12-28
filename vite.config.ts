@@ -381,6 +381,7 @@ export default defineConfig({
       "t3code/require-centered-scroll-gutter": "error",
       "t3code/require-force-kill-under-deadline": "error",
       "t3code/require-json-wrapped-subquery": "error",
+      "t3code/require-lifted-process-limits-in-live-tests": "error",
       "t3code/require-suppression-reason": "error",
     },
     overrides: [
@@ -695,7 +696,10 @@ export default defineConfig({
       {
         // These run the whole app with its default shortcuts, on Macs and on Linux. Tests in src set their own.
         files: ["scripts/scenarios/**", "apps/web/test/**"],
-        rules: { "t3code/no-control-only-shortcut": "error" },
+        rules: {
+          "t3code/no-control-only-shortcut": "error",
+          "t3code/no-raw-disabled-state": "error",
+        },
       },
       {
         files: ["apps/web/src/**"],

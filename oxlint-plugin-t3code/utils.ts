@@ -1147,8 +1147,24 @@ const PATH_ARGUMENT = new Map([
   ["resolve", -1],
   ["fileURLToPath", 0],
   ["realpathSync", 0],
+  ["realpath", 0],
+  ["realPath", 0],
   ["URL", 0],
 ]);
+
+/** Text that names no folder or file, such as the "/" that closes a path. */
+const ONLY_SEPARATORS = /^[/\\]*$/u;
+
+/** Whether a piece of a path adds only a separator to it: `"/"`, or `NodePath.sep`. */
+const isSeparator = (sourceCode: SourceCode, piece: unknown) =>
+  Option.exists(resolveStringValue(sourceCode, piece), (text) => ONLY_SEPARATORS.test(text)) ||
+  isIdentifier(unwrapExpression(piece), "sep") ||
+  Option.exists(
+    unwrapExpression(piece),
+    (expression) =>
+      expression.type === "MemberExpression" &&
+      Option.contains(resolvePropertyName(sourceCode, expression.property), "sep"),
+  );
 
 /** Whether a path expression, followed through `const` names, ends in text that `ending` matches. */
 export const pathEndsIn = (
@@ -1165,16 +1181,25 @@ export const pathEndsIn = (
     case "Literal":
       return typeof expression.value === "string" && ending.test(expression.value);
     case "TemplateLiteral": {
-      const tail = expression.quasis.at(-1)?.value.cooked ?? "";
-      const last = expression.expressions.at(-1);
-      return tail === "" && last !== undefined
-        ? pathEndsIn(sourceCode, last, ending, depth + 1)
-        : ending.test(tail);
-    }
-    case "BinaryExpression":
-      return (
-        expression.operator === "+" && pathEndsIn(sourceCode, expression.right, ending, depth + 1)
+      const pieces = expression.quasis.flatMap(({ value }, index) => [
+        value.cooked ?? "",
+        ...expression.expressions.slice(index, index + 1),
+      ]);
+      const last = pieces.findLast((piece) =>
+        typeof piece === "string" ? !ONLY_SEPARATORS.test(piece) : !isSeparator(sourceCode, piece),
       );
+      return typeof last === "string"
+        ? ending.test(last)
+        : pathEndsIn(sourceCode, last, ending, depth + 1);
+    }
+    case "BinaryExpression": {
+      const { left, operator, right } = expression;
+      const last = isSeparator(sourceCode, right) ? left : right;
+      return operator === "+" && pathEndsIn(sourceCode, last, ending, depth + 1);
+    }
+    case "AwaitExpression":
+    case "YieldExpression":
+      return pathEndsIn(sourceCode, expression.argument, ending, depth + 1);
     case "CallExpression":
     case "NewExpression": {
       const at = Option.map(calleeName(sourceCode, expression.callee), (name) =>

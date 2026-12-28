@@ -1,3041 +1,3158 @@
 {
   "apps/server/integration/transferBudgetV2.integration.test.ts": {
-    "linux": 9263,
-    "win32": 4832
+    "linux": 7834,
+    "win32": 4857
+  },
+  "apps/server/integration/upgradeChaos/harness.test.ts": {
+    "win32": 1025,
+    "linux": 144
   },
   "apps/server/scripts/dev-replay-agent.test.ts": {
-    "win32": 9306,
-    "linux": 10207
+    "win32": 9274,
+    "linux": 9332
   },
   "apps/server/scripts/migrate-dev-db.test.ts": {
-    "win32": 128734,
-    "linux": 32172
+    "win32": 141348,
+    "linux": 36696
   },
   "apps/server/scripts/replayRecorderArguments.test.ts": {
-    "win32": 57424,
-    "linux": 57732
+    "win32": 61025,
+    "linux": 45558
   },
   "apps/server/scripts/speech-catalog.test.ts": {
-    "win32": 24,
-    "linux": 187
+    "win32": 25,
+    "linux": 57
   },
   "apps/server/scripts/t3-sqlite-state.test.ts": {
-    "win32": 138,
-    "linux": 121
+    "win32": 161,
+    "linux": 159
   },
   "apps/server/src/assets/AssetAccess.test.ts": {
-    "linux": 11555,
-    "win32": 1870
+    "linux": 4321,
+    "win32": 2298
   },
   "apps/server/src/assets/AttachmentUpload.test.ts": {
-    "win32": 613,
-    "linux": 1050
+    "win32": 608,
+    "linux": 577
   },
   "apps/server/src/assets/NativeAppIconResolver.test.ts": {
-    "win32": 44,
-    "linux": 61
+    "win32": 34,
+    "linux": 97
   },
   "apps/server/src/assets/icns.test.ts": {
-    "win32": 3,
-    "linux": 4
+    "win32": 4,
+    "linux": 7
   },
   "apps/server/src/attachmentStore.test.ts": {
-    "win32": 22,
-    "linux": 14
+    "win32": 19,
+    "linux": 17
   },
   "apps/server/src/auth/EnvironmentAuth.test.ts": {
-    "linux": 4081,
-    "win32": 2241
+    "linux": 2319,
+    "win32": 2331
   },
   "apps/server/src/auth/EnvironmentAuthAdmin.test.ts": {
-    "linux": 1888,
-    "win32": 1098
+    "linux": 954,
+    "win32": 735
   },
   "apps/server/src/auth/EnvironmentAuthPolicy.test.ts": {
-    "win32": 35,
-    "linux": 58
+    "win32": 56,
+    "linux": 85
   },
   "apps/server/src/auth/McpOAuth.test.ts": {
-    "linux": 2653,
-    "win32": 1814
+    "linux": 1958,
+    "win32": 1792
   },
   "apps/server/src/auth/PairingGrantStore.test.ts": {
-    "win32": 765,
-    "linux": 1036
+    "win32": 843,
+    "linux": 971
   },
   "apps/server/src/auth/RpcAuthorization.test.ts": {
-    "win32": 55,
-    "linux": 149
+    "win32": 84,
+    "linux": 127
   },
   "apps/server/src/auth/ServerSecretStore.test.ts": {
-    "win32": 134,
-    "linux": 114
+    "win32": 131,
+    "linux": 124
   },
   "apps/server/src/auth/SessionStore.test.ts": {
-    "linux": 8858,
-    "win32": 4472
+    "linux": 7219,
+    "win32": 3067
   },
   "apps/server/src/auth/dpop.test.ts": {
-    "linux": 3,
-    "win32": 2
+    "linux": 11,
+    "win32": 3
   },
   "apps/server/src/auth/http.test.ts": {
-    "linux": 2095,
-    "win32": 1695
+    "linux": 1634,
+    "win32": 1851
   },
   "apps/server/src/auth/replayMarkers.test.ts": {
-    "linux": 161,
-    "win32": 188
+    "linux": 435,
+    "win32": 218
   },
   "apps/server/src/auth/utils.test.ts": {
-    "win32": 8,
-    "linux": 18
+    "win32": 7,
+    "linux": 12
   },
   "apps/server/src/background/BackgroundPolicy.test.ts": {
-    "win32": 50,
-    "linux": 102
+    "win32": 42,
+    "linux": 181
   },
   "apps/server/src/background/HostPowerMonitor.test.ts": {
-    "win32": 21,
-    "linux": 18
-  },
-  "apps/server/src/background/KeepAwake.test.ts": {
-    "win32": 10,
-    "linux": 32
-  },
-  "apps/server/src/binCli.test.ts": {
-    "win32": 19499,
-    "linux": 6302
-  },
-  "apps/server/src/bootstrap.test.ts": {
-    "win32": 29,
-    "linux": 132
-  },
-  "apps/server/src/checkpointing/CheckpointDiffQuery.test.ts": {
-    "linux": 4332,
-    "win32": 8021
-  },
-  "apps/server/src/checkpointing/CheckpointStore.test.ts": {
-    "linux": 21648,
-    "win32": 54176
-  },
-  "apps/server/src/checkpointing/Diffs.test.ts": {
-    "win32": 12,
-    "linux": 24
-  },
-  "apps/server/src/claudeModelOptions.test.ts": {
-    "win32": 9,
+    "win32": 14,
     "linux": 20
   },
-  "apps/server/src/cli/app.test.ts": {
-    "linux": 3771,
-    "win32": 3382
-  },
-  "apps/server/src/cli/automaticPort.test.ts": {
-    "win32": 19,
-    "linux": 58
-  },
-  "apps/server/src/cli/browser.test.ts": {
-    "win32": 24,
-    "linux": 67
-  },
-  "apps/server/src/cli/config.test.ts": {
-    "linux": 1136,
-    "win32": 3409
-  },
-  "apps/server/src/cli/connect.test.ts": {
-    "win32": 10179,
-    "linux": 16907
-  },
-  "apps/server/src/cli/consoleStdin.test.ts": {
+  "apps/server/src/background/KeepAwake.test.ts": {
     "win32": 12,
-    "linux": 46
+    "linux": 44
   },
-  "apps/server/src/cli/deferredImports.test.ts": {
-    "win32": 2487,
-    "linux": 4246
+  "apps/server/src/binCli.test.ts": {
+    "win32": 18292,
+    "linux": 4832
   },
-  "apps/server/src/cli/doctor.test.ts": {
-    "win32": 1672,
-    "linux": 1190
+  "apps/server/src/bootstrap.test.ts": {
+    "win32": 21,
+    "linux": 59
   },
-  "apps/server/src/cli/environment.test.ts": {
-    "win32": 3883,
-    "linux": 9667
+  "apps/server/src/checkpointing/CheckpointDiffQuery.test.ts": {
+    "linux": 2381,
+    "win32": 6654
   },
-  "apps/server/src/cli/feedback.test.ts": {
-    "win32": 1386,
-    "linux": 2795
+  "apps/server/src/checkpointing/CheckpointStore.test.ts": {
+    "linux": 16295,
+    "win32": 55250
   },
-  "apps/server/src/cli/install.test.ts": {
-    "win32": 29,
-    "linux": 197
+  "apps/server/src/checkpointing/Diffs.test.ts": {
+    "win32": 13,
+    "linux": 36
   },
-  "apps/server/src/cli/invocation.test.ts": {
-    "win32": 296,
-    "linux": 173
-  },
-  "apps/server/src/cli/pair.test.ts": {
-    "linux": 42595,
-    "win32": 21276
-  },
-  "apps/server/src/cli/policy.test.ts": {
-    "win32": 617,
-    "linux": 249
-  },
-  "apps/server/src/cli/project.test.ts": {
-    "linux": 44175,
-    "win32": 24227
-  },
-  "apps/server/src/cli/provider.test.ts": {
-    "win32": 663,
-    "linux": 693
-  },
-  "apps/server/src/cli/service.test.ts": {
-    "linux": 686,
-    "win32": 733
-  },
-  "apps/server/src/cli/sshHelper.test.ts": {
-    "win32": 6,
+  "apps/server/src/claudeModelOptions.test.ts": {
+    "win32": 7,
     "linux": 13
   },
+  "apps/server/src/cli/app.test.ts": {
+    "linux": 3170,
+    "win32": 1942
+  },
+  "apps/server/src/cli/automaticPort.test.ts": {
+    "win32": 13,
+    "linux": 35
+  },
+  "apps/server/src/cli/browser.test.ts": {
+    "win32": 33,
+    "linux": 123
+  },
+  "apps/server/src/cli/config.test.ts": {
+    "linux": 399,
+    "win32": 3229
+  },
+  "apps/server/src/cli/connect.test.ts": {
+    "win32": 8987,
+    "linux": 12885
+  },
+  "apps/server/src/cli/consoleStdin.test.ts": {
+    "win32": 14,
+    "linux": 20
+  },
+  "apps/server/src/cli/deferredImports.test.ts": {
+    "win32": 1829,
+    "linux": 3098
+  },
+  "apps/server/src/cli/doctor.test.ts": {
+    "win32": 1567,
+    "linux": 6734
+  },
+  "apps/server/src/cli/environment.test.ts": {
+    "win32": 2487,
+    "linux": 5030
+  },
+  "apps/server/src/cli/feedback.test.ts": {
+    "win32": 1406,
+    "linux": 1805
+  },
+  "apps/server/src/cli/install.test.ts": {
+    "win32": 32,
+    "linux": 184
+  },
+  "apps/server/src/cli/invocation.test.ts": {
+    "win32": 284,
+    "linux": 164
+  },
+  "apps/server/src/cli/pair.test.ts": {
+    "linux": 38910,
+    "win32": 18359
+  },
+  "apps/server/src/cli/policy.test.ts": {
+    "win32": 609,
+    "linux": 292
+  },
+  "apps/server/src/cli/project.test.ts": {
+    "linux": 31656,
+    "win32": 20981
+  },
+  "apps/server/src/cli/provider.test.ts": {
+    "win32": 452,
+    "linux": 421
+  },
+  "apps/server/src/cli/service.test.ts": {
+    "linux": 480,
+    "win32": 963
+  },
+  "apps/server/src/cli/sshHelper.test.ts": {
+    "win32": 7,
+    "linux": 45
+  },
   "apps/server/src/cli/theme.test.ts": {
-    "linux": 285,
-    "win32": 204
+    "linux": 313,
+    "win32": 162
   },
   "apps/server/src/cli/thread.test.ts": {
-    "win32": 6249,
-    "linux": 3319
+    "win32": 13812,
+    "linux": 5588
   },
   "apps/server/src/cli/trace.test.ts": {
-    "linux": 504,
-    "win32": 224
+    "linux": 347,
+    "win32": 212
   },
   "apps/server/src/cli/triage.test.ts": {
-    "win32": 20673,
-    "linux": 18533
+    "win32": 21246,
+    "linux": 13194
   },
   "apps/server/src/cli/uninstall.test.ts": {
-    "linux": 208,
-    "win32": 2334
+    "linux": 203,
+    "win32": 2320
   },
   "apps/server/src/cli/up.connect.test.ts": {
-    "win32": 2874,
-    "linux": 8902
+    "win32": 3124,
+    "linux": 3314
   },
   "apps/server/src/cli/up.test.ts": {
-    "win32": 11831,
-    "linux": 22810
+    "win32": 8410,
+    "linux": 14001
   },
   "apps/server/src/cli/update.test.ts": {
-    "linux": 929,
-    "win32": 369
+    "linux": 477,
+    "win32": 368
   },
   "apps/server/src/cli/workflow.test.ts": {
-    "win32": 854,
-    "linux": 835
+    "win32": 521,
+    "linux": 542
+  },
+  "apps/server/src/cli/worktreeQueue.test.ts": {
+    "win32": 732,
+    "linux": 365
   },
   "apps/server/src/cliCompileCache.test.ts": {
-    "win32": 24543,
-    "linux": 29873
+    "win32": 48820,
+    "linux": 26618
   },
   "apps/server/src/cloud/CliState.test.ts": {
-    "win32": 61,
-    "linux": 74
+    "win32": 56,
+    "linux": 79
   },
   "apps/server/src/cloud/CliTokenManager.test.ts": {
-    "linux": 130,
-    "win32": 35
+    "linux": 63,
+    "win32": 40
   },
   "apps/server/src/cloud/CloudLink.lifecycle.test.ts": {
-    "linux": 1349,
-    "win32": 358
+    "linux": 557,
+    "win32": 524
   },
   "apps/server/src/cloud/CloudLink.test.ts": {
-    "linux": 150,
-    "win32": 64
+    "linux": 179,
+    "win32": 54
   },
   "apps/server/src/cloud/ConnectReachability.test.ts": {
-    "win32": 96,
-    "linux": 208
+    "win32": 71,
+    "linux": 287
   },
   "apps/server/src/cloud/ManagedEndpointRuntime.test.ts": {
-    "win32": 702,
-    "linux": 621
+    "win32": 549,
+    "linux": 563
   },
   "apps/server/src/cloud/RelayClientLedger.test.ts": {
     "win32": 12,
-    "linux": 1490
+    "linux": 911
   },
   "apps/server/src/cloud/autoUpdate.test.ts": {
-    "win32": 1361,
-    "linux": 2640
+    "win32": 1322,
+    "linux": 1164
   },
   "apps/server/src/cloud/bootService.test.ts": {
-    "linux": 11284,
-    "win32": 1678
+    "linux": 3472,
+    "win32": 1682
   },
   "apps/server/src/cloud/environmentKeys.test.ts": {
-    "win32": 70,
-    "linux": 112
+    "win32": 77,
+    "linux": 78
   },
   "apps/server/src/cloud/http.test.ts": {
-    "linux": 1942,
-    "win32": 1001
+    "linux": 1609,
+    "win32": 1040
   },
   "apps/server/src/cloud/linkChecks.test.ts": {
-    "win32": 6,
-    "linux": 4
+    "win32": 5,
+    "linux": 14
   },
   "apps/server/src/cloud/machineReboot.test.ts": {
-    "win32": 854,
-    "linux": 1608
+    "win32": 1078,
+    "linux": 1356
   },
   "apps/server/src/cloud/machineRestartHold.test.ts": {
-    "win32": 207,
-    "linux": 654
+    "win32": 230,
+    "linux": 475
   },
   "apps/server/src/cloud/managedTunnelStartup.test.ts": {
     "linux": 43,
-    "win32": 21
+    "win32": 20
   },
   "apps/server/src/cloud/npmRelease.test.ts": {
-    "win32": 90,
-    "linux": 179
+    "win32": 88,
+    "linux": 268
   },
   "apps/server/src/cloud/pinnedRuntime.test.ts": {
-    "win32": 322,
-    "linux": 9413
+    "win32": 328,
+    "linux": 4427
   },
   "apps/server/src/cloud/publicConfig.test.ts": {
-    "win32": 14,
-    "linux": 54
-  },
-  "apps/server/src/cloud/relayResponse.test.ts": {
-    "win32": 45,
-    "linux": 69
-  },
-  "apps/server/src/cloud/relayTracing.test.ts": {
-    "win32": 23,
-    "linux": 86
-  },
-  "apps/server/src/cloud/selfUpdate.test.ts": {
-    "linux": 1985,
-    "win32": 420
-  },
-  "apps/server/src/cloud/serviceLauncherClient.test.ts": {
-    "win32": 20,
-    "linux": 257
-  },
-  "apps/server/src/cloud/servicePreflight.test.ts": {
-    "win32": 6441,
-    "linux": 1222
-  },
-  "apps/server/src/cloud/serviceProtection.test.ts": {
-    "win32": 50,
-    "linux": 231
-  },
-  "apps/server/src/cloud/serviceSelectionLock.test.ts": {
-    "win32": 80,
-    "linux": 103
-  },
-  "apps/server/src/cloud/traceRelayRequest.test.ts": {
-    "win32": 25,
-    "linux": 32
-  },
-  "apps/server/src/cloud/updateDrain.test.ts": {
-    "win32": 22,
-    "linux": 57
-  },
-  "apps/server/src/cloud/updateHandoff.test.ts": {
-    "win32": 36,
-    "linux": 77
-  },
-  "apps/server/src/cloud/updateReceipts.test.ts": {
-    "win32": 844,
-    "linux": 1346
-  },
-  "apps/server/src/cloud/userManagerOom.test.ts": {
-    "linux": 117
-  },
-  "apps/server/src/codexModelOptions.test.ts": {
-    "linux": 3,
-    "win32": 3
-  },
-  "apps/server/src/commandRunner/CommandRunner.test.ts": {
-    "win32": 127873,
-    "linux": 60987
-  },
-  "apps/server/src/commandRunner/processIdentity.test.ts": {
-    "win32": 6,
-    "linux": 6
-  },
-  "apps/server/src/desktopUpdate/DesktopAppUpdate.test.ts": {
-    "win32": 83,
-    "linux": 111
-  },
-  "apps/server/src/desktopUpdate/DesktopUpdateMarker.test.ts": {
-    "win32": 19,
-    "linux": 32
-  },
-  "apps/server/src/device/AgentDeviceTarget.test.ts": {
-    "win32": 3076,
-    "linux": 6884
-  },
-  "apps/server/src/device/DeviceActions.test.ts": {
-    "linux": 132,
-    "win32": 18
-  },
-  "apps/server/src/device/DeviceHubProxy.stream.test.ts": {
-    "linux": 79,
-    "win32": 60
-  },
-  "apps/server/src/device/DeviceHubProxy.test.ts": {
-    "win32": 70,
-    "linux": 159
-  },
-  "apps/server/src/device/DeviceMultiHost.test.ts": {
-    "linux": 70,
-    "win32": 43
-  },
-  "apps/server/src/device/DeviceService.test.ts": {
-    "linux": 1032,
-    "win32": 424
-  },
-  "apps/server/src/device/DeviceToolchain.test.ts": {
-    "win32": 32,
-    "linux": 40
-  },
-  "apps/server/src/device/EasDeviceHost.test.ts": {
-    "win32": 442,
-    "linux": 1101
-  },
-  "apps/server/src/device/ExpoApi.test.ts": {
-    "win32": 65,
-    "linux": 218
-  },
-  "apps/server/src/device/LocalDeviceHost.test.ts": {
-    "win32": 631,
-    "linux": 908
-  },
-  "apps/server/src/device/SimlockDeviceHost.test.ts": {
-    "win32": 251,
-    "linux": 285
-  },
-  "apps/server/src/device/SshDeviceHost.test.ts": {
-    "linux": 678,
-    "win32": 195
-  },
-  "apps/server/src/device/deviceHubNodeArgs.test.ts": {
-    "win32": 67,
-    "linux": 78
-  },
-  "apps/server/src/device/deviceToolMaintenance.test.ts": {
-    "linux": 1515,
-    "win32": 1957
-  },
-  "apps/server/src/device/easProjectId.test.ts": {
-    "win32": 179,
-    "linux": 229
-  },
-  "apps/server/src/device/localSshDeviceHost.test.ts": {
-    "win32": 37,
-    "linux": 51
-  },
-  "apps/server/src/device/sshDeviceScript.test.ts": {
-    "linux": 3338
-  },
-  "apps/server/src/diagnostics/ProcessDiagnostics.test.ts": {
-    "win32": 21,
-    "linux": 36
-  },
-  "apps/server/src/diagnostics/TraceDiagnostics.test.ts": {
-    "win32": 19,
-    "linux": 40
-  },
-  "apps/server/src/entrypoint.test.ts": {
-    "win32": 6,
-    "linux": 5
-  },
-  "apps/server/src/environment/DirectEndpoints.test.ts": {
-    "win32": 888,
-    "linux": 1678
-  },
-  "apps/server/src/environment/RemoteOpenTargets.test.ts": {
-    "win32": 27,
-    "linux": 47
-  },
-  "apps/server/src/environment/ServerEnvironment.test.ts": {
-    "linux": 1487,
-    "win32": 243
-  },
-  "apps/server/src/environment/ServerEnvironmentLabel.test.ts": {
-    "win32": 17,
-    "linux": 30
-  },
-  "apps/server/src/environment/staleWhileRevalidate.test.ts": {
-    "win32": 14,
-    "linux": 45
-  },
-  "apps/server/src/environmentTheme.test.ts": {
-    "win32": 687,
-    "linux": 7417
-  },
-  "apps/server/src/failures/cli.test.ts": {
-    "win32": 1181,
-    "linux": 2274
-  },
-  "apps/server/src/failures/contracts.test.ts": {
-    "win32": 78,
-    "linux": 110
-  },
-  "apps/server/src/failures/failureCorpus.test.ts": {
-    "win32": 116,
-    "linux": 136
-  },
-  "apps/server/src/failures/ledger.test.ts": {
-    "win32": 1559,
-    "linux": 557
-  },
-  "apps/server/src/failures/receipts.test.ts": {
-    "win32": 8174,
-    "linux": 2079
-  },
-  "apps/server/src/feedback/FeedbackService.test.ts": {
-    "win32": 1809,
-    "linux": 2011
-  },
-  "apps/server/src/feedback/scrubFeedback.test.ts": {
-    "win32": 17,
-    "linux": 59
-  },
-  "apps/server/src/git/GitManager.test.ts": {
-    "linux": 403507,
-    "win32": 984912
-  },
-  "apps/server/src/git/GitWorkflowService.test.ts": {
-    "linux": 24822,
-    "win32": 65326
-  },
-  "apps/server/src/git/linkCreatedPullRequest.test.ts": {
-    "linux": 21,
-    "win32": 13
-  },
-  "apps/server/src/git/repositorySnapshot.test.ts": {
-    "win32": 4,
-    "linux": 11
-  },
-  "apps/server/src/git/sharedCheckoutGuard.test.ts": {
-    "win32": 10,
-    "linux": 17
-  },
-  "apps/server/src/git/supersededHead.test.ts": {
-    "win32": 17190,
-    "linux": 6806
-  },
-  "apps/server/src/guest/GuestShareService.test.ts": {
-    "win32": 6517,
-    "linux": 12319
-  },
-  "apps/server/src/guest/guestAttachments.test.ts": {
-    "win32": 25,
+    "win32": 16,
     "linux": 71
   },
-  "apps/server/src/guest/guestView.test.ts": {
-    "win32": 3,
-    "linux": 9
-  },
-  "apps/server/src/guest/http.test.ts": {
-    "win32": 27,
-    "linux": 90
-  },
-  "apps/server/src/htmlRender/HtmlRender.test.ts": {
-    "win32": 235,
-    "linux": 641
-  },
-  "apps/server/src/htmlRender/HtmlRenderLibrary.test.ts": {
-    "win32": 1895,
-    "linux": 3488
-  },
-  "apps/server/src/htmlRender/publicProxy.test.ts": {
-    "win32": 43,
-    "linux": 209
-  },
-  "apps/server/src/http.test.ts": {
-    "linux": 1066,
-    "win32": 275
-  },
-  "apps/server/src/httpResponseErrorGuard.test.ts": {
-    "win32": 88,
-    "linux": 171
-  },
-  "apps/server/src/imageMime.test.ts": {
-    "win32": 6,
-    "linux": 7
-  },
-  "apps/server/src/issue/IssueService.test.ts": {
-    "win32": 36,
-    "linux": 204
-  },
-  "apps/server/src/issue/IssueTrackerConnections.test.ts": {
-    "win32": 690,
-    "linux": 951
-  },
-  "apps/server/src/issue/linkedThreads.test.ts": {
-    "win32": 900,
-    "linux": 1008
-  },
-  "apps/server/src/keybindings.test.ts": {
-    "win32": 1209,
-    "linux": 1694
-  },
-  "apps/server/src/keyedGate.test.ts": {
-    "win32": 11,
-    "linux": 72
-  },
-  "apps/server/src/launcherWatch.test.ts": {
-    "win32": 12,
-    "linux": 55
-  },
-  "apps/server/src/mcp/AcpMcpStdioBridge.test.ts": {
-    "win32": 48,
-    "linux": 114
-  },
-  "apps/server/src/mcp/McpDeviceToolkit.test.ts": {
-    "linux": 494,
-    "win32": 243
-  },
-  "apps/server/src/mcp/McpHttpServer.test.ts": {
-    "linux": 8699,
-    "win32": 2651
-  },
-  "apps/server/src/mcp/McpInvocationContext.test.ts": {
-    "win32": 16,
-    "linux": 40
-  },
-  "apps/server/src/mcp/McpSessionRegistry.test.ts": {
-    "linux": 1044,
-    "win32": 747
-  },
-  "apps/server/src/mcp/McpToolAccess.race.test.ts": {
-    "linux": 1372,
-    "win32": 1134
-  },
-  "apps/server/src/mcp/McpToolAccess.test.ts": {
-    "linux": 1075,
-    "win32": 448
-  },
-  "apps/server/src/mcp/McpWebhookTransport.test.ts": {
-    "win32": 46,
-    "linux": 54
-  },
-  "apps/server/src/mcp/OrchestratorMcpService.activity.test.ts": {
-    "linux": 284,
-    "win32": 118
-  },
-  "apps/server/src/mcp/OrchestratorMcpService.schedules.test.ts": {
-    "win32": 1070,
-    "linux": 988
-  },
-  "apps/server/src/mcp/OrchestratorMcpService.test.ts": {
-    "linux": 13252,
-    "win32": 13559
-  },
-  "apps/server/src/mcp/OrchestratorMcpToolkit.integration.test.ts": {
-    "linux": 23763,
-    "win32": 25758
-  },
-  "apps/server/src/mcp/PreviewAutomationBroker.test.ts": {
-    "linux": 243,
-    "win32": 114
-  },
-  "apps/server/src/mcp/ReviewAssignmentRegistry.test.ts": {
-    "win32": 140,
-    "linux": 317
-  },
-  "apps/server/src/mcp/TaskCancelNativeSubagent.integration.test.ts": {
-    "linux": 54539,
-    "win32": 42835
-  },
-  "apps/server/src/mcp/TaskCancelUsageLimit.integration.test.ts": {
-    "win32": 16422,
-    "linux": 15075
-  },
-  "apps/server/src/mcp/WorktreeMcpService.test.ts": {
-    "linux": 2778,
-    "win32": 3399
-  },
-  "apps/server/src/mcp/advertisedJsonSchema.test.ts": {
-    "win32": 88,
-    "linux": 205
-  },
-  "apps/server/src/mcp/delegatedLaunchRefusal.test.ts": {
-    "win32": 5,
-    "linux": 10
-  },
-  "apps/server/src/mcp/delegatedTaskModes.test.ts": {
-    "win32": 12,
-    "linux": 21
-  },
-  "apps/server/src/mcp/linkOrigin.test.ts": {
-    "win32": 8488,
-    "linux": 9645
-  },
-  "apps/server/src/mcp/orchestratorUsage.test.ts": {
-    "win32": 10,
-    "linux": 52
-  },
-  "apps/server/src/mcp/reviewCarryForward.test.ts": {
-    "win32": 4348,
-    "linux": 2045
-  },
-  "apps/server/src/mcp/settleGate.test.ts": {
-    "win32": 10,
-    "linux": 22
-  },
-  "apps/server/src/mcp/threadAccess.test.ts": {
-    "win32": 28,
-    "linux": 16
-  },
-  "apps/server/src/mcp/toolTextArguments.test.ts": {
-    "win32": 5,
-    "linux": 4
-  },
-  "apps/server/src/mcp/toolkits.testkit.test.ts": {
-    "win32": 22
-  },
-  "apps/server/src/mcp/toolkits/core.test.ts": {
-    "linux": 2808,
-    "win32": 1495
-  },
-  "apps/server/src/mcp/toolkits/device/handlers.test.ts": {
-    "linux": 11,
-    "win32": 10
-  },
-  "apps/server/src/mcp/toolkits/environment/handlers.test.ts": {
-    "linux": 465,
-    "win32": 540
-  },
-  "apps/server/src/mcp/toolkits/issues/handlers.test.ts": {
-    "win32": 27,
-    "linux": 139
-  },
-  "apps/server/src/mcp/toolkits/orchestrator/tools.test.ts": {
-    "win32": 23,
-    "linux": 187
-  },
-  "apps/server/src/mcp/toolkits/preview/handlers.test.ts": {
-    "linux": 116,
-    "win32": 48
-  },
-  "apps/server/src/mcp/toolkits/preview/tools.test.ts": {
-    "linux": 28,
-    "win32": 12
-  },
-  "apps/server/src/mcp/toolkits/previewControls/handlers.test.ts": {
-    "linux": 137,
-    "win32": 47
-  },
-  "apps/server/src/mcp/toolkits/project/handlers.test.ts": {
-    "linux": 13280,
-    "win32": 13463
-  },
-  "apps/server/src/mcp/toolkits/providerMcp/handlers.test.ts": {
-    "win32": 24,
-    "linux": 37
-  },
-  "apps/server/src/mcp/toolkits/pullRequests/handlers.test.ts": {
-    "linux": 878,
-    "win32": 356
-  },
-  "apps/server/src/mcp/toolkits/terminal/handlers.test.ts": {
-    "win32": 1023,
-    "linux": 964
-  },
-  "apps/server/src/mcp/toolkits/theme/handlers.test.ts": {
-    "win32": 14,
+  "apps/server/src/cloud/relayResponse.test.ts": {
+    "win32": 22,
     "linux": 47
   },
-  "apps/server/src/mcp/toolkits/workflow/handlers.test.ts": {
-    "win32": 51,
+  "apps/server/src/cloud/relayTracing.test.ts": {
+    "win32": 24,
+    "linux": 79
+  },
+  "apps/server/src/cloud/selfUpdate.test.ts": {
+    "linux": 642,
+    "win32": 423
+  },
+  "apps/server/src/cloud/serviceLauncherClient.test.ts": {
+    "win32": 23,
+    "linux": 307
+  },
+  "apps/server/src/cloud/servicePreflight.test.ts": {
+    "win32": 7035,
+    "linux": 1138
+  },
+  "apps/server/src/cloud/serviceProtection.test.ts": {
+    "win32": 41,
+    "linux": 234
+  },
+  "apps/server/src/cloud/serviceSelectionLock.test.ts": {
+    "win32": 74,
+    "linux": 99
+  },
+  "apps/server/src/cloud/traceRelayRequest.test.ts": {
+    "win32": 10,
+    "linux": 33
+  },
+  "apps/server/src/cloud/updateDrain.test.ts": {
+    "win32": 21,
+    "linux": 37
+  },
+  "apps/server/src/cloud/updateHandoff.test.ts": {
+    "win32": 27,
+    "linux": 42
+  },
+  "apps/server/src/cloud/updateReceipts.test.ts": {
+    "win32": 1333,
+    "linux": 891
+  },
+  "apps/server/src/cloud/userManagerOom.test.ts": {
     "linux": 113
   },
-  "apps/server/src/mcp/toolkits/workflow/tools.test.ts": {
-    "win32": 5,
-    "linux": 5
-  },
-  "apps/server/src/mcp/toolkits/worktree/handlers.test.ts": {
-    "win32": 26538,
-    "linux": 15269
-  },
-  "apps/server/src/mcpApps/McpAppModelContext.test.ts": {
-    "linux": 569,
-    "win32": 269
-  },
-  "apps/server/src/mcpApps/McpAppRequests.test.ts": {
-    "linux": 34,
-    "win32": 17
-  },
-  "apps/server/src/milestones/MilestoneEvents.test.ts": {
-    "win32": 549,
-    "linux": 2053
-  },
-  "apps/server/src/milestones/MilestoneHub.test.ts": {
-    "win32": 31,
-    "linux": 131
-  },
-  "apps/server/src/milestones/OrchestrationMilestones.test.ts": {
-    "win32": 1191,
-    "linux": 1707
-  },
-  "apps/server/src/monitoring/MonitoringFixChats.test.ts": {
-    "win32": 1020,
-    "linux": 1209
-  },
-  "apps/server/src/monitoring/MonitoringFixOutcome.test.ts": {
-    "win32": 746,
-    "linux": 1281
-  },
-  "apps/server/src/monitoring/MonitoringService.test.ts": {
-    "win32": 1308,
-    "linux": 2478
-  },
-  "apps/server/src/monitoring/ThreadAnalyzer.test.ts": {
-    "win32": 52,
-    "linux": 195
-  },
-  "apps/server/src/observability/ClientConnectionLog.test.ts": {
-    "win32": 16,
-    "linux": 49
-  },
-  "apps/server/src/observability/CrashRecorder.test.ts": {
-    "win32": 4198,
-    "linux": 3670
-  },
-  "apps/server/src/observability/DefectReporter.test.ts": {
-    "linux": 43,
-    "win32": 9
-  },
-  "apps/server/src/observability/EventLoopMonitor.test.ts": {
-    "win32": 3,
-    "linux": 6
-  },
-  "apps/server/src/observability/HeapAttribution.test.ts": {
-    "win32": 14,
-    "linux": 49
-  },
-  "apps/server/src/observability/Metrics.test.ts": {
-    "win32": 31,
-    "linux": 67
-  },
-  "apps/server/src/observability/OtlpEndpointCheck.test.ts": {
-    "linux": 155,
-    "win32": 109
-  },
-  "apps/server/src/observability/OtlpExportFailures.test.ts": {
-    "win32": 23,
-    "linux": 64
-  },
-  "apps/server/src/observability/ProviderAuthTrace.test.ts": {
-    "win32": 96,
-    "linux": 151
-  },
-  "apps/server/src/observability/RpcInstrumentation.test.ts": {
-    "win32": 9,
-    "linux": 35
-  },
-  "apps/server/src/orchestration-v2/AccountRouting.test.ts": {
-    "win32": 2548,
-    "linux": 2964
-  },
-  "apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts": {
-    "linux": 82552,
-    "win32": 95656
-  },
-  "apps/server/src/orchestration-v2/Adapters/AcpRegistryAdapterV2.test.ts": {
-    "linux": 21300,
-    "win32": 22256
-  },
-  "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts": {
-    "linux": 52742,
-    "win32": 41058
-  },
-  "apps/server/src/orchestration-v2/Adapters/AutoEffortVerification.test.ts": {
-    "win32": 110,
-    "linux": 241
-  },
-  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": {
-    "win32": 13767,
-    "linux": 243136
-  },
-  "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts": {
-    "linux": 8232,
-    "win32": 1390
-  },
-  "apps/server/src/orchestration-v2/Adapters/ClaudeTaskOutputTail.test.ts": {
-    "win32": 805,
-    "linux": 869
-  },
-  "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.test.ts": {
-    "linux": 20159,
-    "win32": 13260
-  },
-  "apps/server/src/orchestration-v2/Adapters/FxAdapterV2.test.ts": {
-    "win32": 2453,
-    "linux": 2114
-  },
-  "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.test.ts": {
-    "win32": 655,
-    "linux": 592
-  },
-  "apps/server/src/orchestration-v2/Adapters/KiroAdapterV2.test.ts": {
-    "win32": 5367,
-    "linux": 6469
-  },
-  "apps/server/src/orchestration-v2/Adapters/OpenCode2AdapterV2.test.ts": {
-    "linux": 14648,
-    "win32": 3184
-  },
-  "apps/server/src/orchestration-v2/Adapters/ProviderTextDeltaCoalescer.test.ts": {
-    "win32": 10,
-    "linux": 15
-  },
-  "apps/server/src/orchestration-v2/Adapters/claudeWorkflowProgress.test.ts": {
-    "win32": 6,
-    "linux": 36
-  },
-  "apps/server/src/orchestration-v2/AttachmentClaims.test.ts": {
-    "win32": 107,
-    "linux": 117
-  },
-  "apps/server/src/orchestration-v2/AutoDecisionRecord.test.ts": {
-    "win32": 457,
-    "linux": 765
-  },
-  "apps/server/src/orchestration-v2/AutoQuotaShadow.test.ts": {
-    "win32": 1953,
-    "linux": 2588
-  },
-  "apps/server/src/orchestration-v2/AutoWorkflowDemand.test.ts": {
-    "win32": 796,
-    "linux": 1750
-  },
-  "apps/server/src/orchestration-v2/BackgroundWorkStop.integration.test.ts": {
-    "linux": 17694,
-    "win32": 22833
-  },
-  "apps/server/src/orchestration-v2/CheckpointCaptureService.test.ts": {
-    "linux": 15434,
-    "win32": 28732
-  },
-  "apps/server/src/orchestration-v2/CheckpointRestoreSafety.test.ts": {
-    "linux": 223,
-    "win32": 86
-  },
-  "apps/server/src/orchestration-v2/CheckpointRollbackService.taskFolder.test.ts": {
-    "win32": 156642,
-    "linux": 76809
-  },
-  "apps/server/src/orchestration-v2/CheckpointRollbackService.test.ts": {
-    "linux": 5519,
-    "win32": 1683
-  },
-  "apps/server/src/orchestration-v2/CheckpointScopeOwnership.test.ts": {
-    "linux": 873,
-    "win32": 672
-  },
-  "apps/server/src/orchestration-v2/CheckpointService.test.ts": {
-    "win32": 76,
-    "linux": 179
-  },
-  "apps/server/src/orchestration-v2/ClaudeAutomaticDelivery.integration.test.ts": {
-    "linux": 29436,
-    "win32": 39170
-  },
-  "apps/server/src/orchestration-v2/CommandOutputHub.test.ts": {
-    "win32": 1301,
-    "linux": 1550
-  },
-  "apps/server/src/orchestration-v2/CommandPolicy.test.ts": {
-    "linux": 53,
-    "win32": 13
-  },
-  "apps/server/src/orchestration-v2/ContextHandoffBudget.test.ts": {
-    "win32": 294,
-    "linux": 441
-  },
-  "apps/server/src/orchestration-v2/ContextHandoffService.test.ts": {
-    "win32": 45,
-    "linux": 112
-  },
-  "apps/server/src/orchestration-v2/DelegatedChildTerminalRetry.test.ts": {
-    "win32": 27779,
-    "linux": 18175
-  },
-  "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts": {
-    "linux": 14652,
-    "win32": 6348
-  },
-  "apps/server/src/orchestration-v2/DelegatedReviewRounds.test.ts": {
-    "win32": 3982,
-    "linux": 7353
-  },
-  "apps/server/src/orchestration-v2/DelegatedWorkKey.test.ts": {
-    "win32": 18,
-    "linux": 70
-  },
-  "apps/server/src/orchestration-v2/DemandBudget.test.ts": {
-    "win32": 2020,
-    "linux": 5086
-  },
-  "apps/server/src/orchestration-v2/DispatchModeLimit.test.ts": {
-    "linux": 2447,
-    "win32": 940
-  },
-  "apps/server/src/orchestration-v2/EffectWorker.test.ts": {
-    "linux": 171,
-    "win32": 83
-  },
-  "apps/server/src/orchestration-v2/EventSink.test.ts": {
-    "win32": 646,
-    "linux": 1077
-  },
-  "apps/server/src/orchestration-v2/FoundationPersistence.test.ts": {
-    "linux": 18053,
-    "win32": 9279
-  },
-  "apps/server/src/orchestration-v2/GuestShare.test.ts": {
-    "win32": 2100,
-    "linux": 2864
-  },
-  "apps/server/src/orchestration-v2/IdleCompaction.test.ts": {
-    "win32": 31,
-    "linux": 84
-  },
-  "apps/server/src/orchestration-v2/LiveStreamBudget.test.ts": {
-    "win32": 41,
-    "linux": 62
-  },
-  "apps/server/src/orchestration-v2/MemoryAdmissionQueue.test.ts": {
-    "win32": 1941,
-    "linux": 4058
-  },
-  "apps/server/src/orchestration-v2/NativeChildWorkQuery.test.ts": {
-    "win32": 71,
-    "linux": 85
-  },
-  "apps/server/src/orchestration-v2/NetworkRecoveryWorker.test.ts": {
-    "win32": 58,
-    "linux": 83
-  },
-  "apps/server/src/orchestration-v2/NoOpTurns.test.ts": {
-    "win32": 3,
-    "linux": 6
-  },
-  "apps/server/src/orchestration-v2/OpenCode2OrchestratorV2.integration.test.ts": {
-    "linux": 23841,
-    "win32": 25774
-  },
-  "apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts": {
-    "linux": 9548,
-    "win32": 4365
-  },
-  "apps/server/src/orchestration-v2/Orchestrator.migration.test.ts": {
-    "linux": 6,
-    "win32": 3
-  },
-  "apps/server/src/orchestration-v2/Orchestrator.receipt-race.test.ts": {
-    "win32": 942,
-    "linux": 1611
-  },
-  "apps/server/src/orchestration-v2/ParkedWork.test.ts": {
-    "win32": 4686,
-    "linux": 3644
-  },
-  "apps/server/src/orchestration-v2/PhoneClientCompat.test.ts": {
-    "win32": 8,
-    "linux": 20
-  },
-  "apps/server/src/orchestration-v2/PrepaidCreditSpend.test.ts": {
-    "win32": 931,
-    "linux": 709
-  },
-  "apps/server/src/orchestration-v2/ProjectCommands.test.ts": {
-    "win32": 10,
-    "linux": 13
-  },
-  "apps/server/src/orchestration-v2/ProjectSettingsUpgrade.integration.test.ts": {
-    "linux": 3839,
-    "win32": 3160
-  },
-  "apps/server/src/orchestration-v2/ProjectStore.test.ts": {
-    "win32": 658,
-    "linux": 958
-  },
-  "apps/server/src/orchestration-v2/ProjectionControlReads.test.ts": {
-    "linux": 1003,
-    "win32": 1006
-  },
-  "apps/server/src/orchestration-v2/ProjectionMaintenance.test.ts": {
-    "win32": 1375,
-    "linux": 2131
-  },
-  "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts": {
-    "linux": 2586,
-    "win32": 1924
-  },
-  "apps/server/src/orchestration-v2/ProjectionSettlement.test.ts": {
-    "linux": 1307,
-    "win32": 1188
-  },
-  "apps/server/src/orchestration-v2/ProjectionStore.test.ts": {
-    "linux": 24984,
-    "win32": 16838
-  },
-  "apps/server/src/orchestration-v2/ProviderAdapterRegistry.test.ts": {
-    "win32": 20,
-    "linux": 108
-  },
-  "apps/server/src/orchestration-v2/ProviderCommitBatch.test.ts": {
-    "win32": 133,
-    "linux": 273
-  },
-  "apps/server/src/orchestration-v2/ProviderContinuationService.test.ts": {
-    "linux": 69,
-    "win32": 81
-  },
-  "apps/server/src/orchestration-v2/ProviderEventIngestor.test.ts": {
-    "linux": 4731,
-    "win32": 6017
-  },
-  "apps/server/src/orchestration-v2/ProviderEventStoreBarrier.integration.test.ts": {
-    "win32": 2647,
-    "linux": 2019
-  },
-  "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.regression.test.ts": {
-    "linux": 32,
-    "win32": 19
-  },
-  "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts": {
-    "linux": 426,
-    "win32": 129
-  },
-  "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts": {
-    "linux": 9344,
-    "win32": 5753
-  },
-  "apps/server/src/orchestration-v2/ProviderSessionTransitionPolicy.test.ts": {
+  "apps/server/src/codexModelOptions.test.ts": {
     "linux": 4,
     "win32": 3
   },
-  "apps/server/src/orchestration-v2/ProviderSwitchService.test.ts": {
-    "linux": 22,
-    "win32": 18
-  },
-  "apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts": {
-    "linux": 210,
-    "win32": 34
-  },
-  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": {
-    "linux": 140159,
-    "win32": 256179
-  },
-  "apps/server/src/orchestration-v2/PullRequestSyncReactor.test.ts": {
-    "linux": 4990,
-    "win32": 2222
-  },
-  "apps/server/src/orchestration-v2/QueuedRunOrder.test.ts": {
-    "win32": 3,
-    "linux": 9
-  },
-  "apps/server/src/orchestration-v2/RecoveryResumeGuard.test.ts": {
-    "win32": 6209,
-    "linux": 10623
-  },
-  "apps/server/src/orchestration-v2/RemoteDelegatedTask.test.ts": {
-    "win32": 1471,
-    "linux": 3278
-  },
-  "apps/server/src/orchestration-v2/RepoCapWakeQueue.test.ts": {
-    "win32": 23047,
-    "linux": 32790
-  },
-  "apps/server/src/orchestration-v2/ResetCreditRedemption.test.ts": {
-    "win32": 21,
-    "linux": 102
-  },
-  "apps/server/src/orchestration-v2/RestartBackgroundNote.test.ts": {
-    "win32": 14,
-    "linux": 21
-  },
-  "apps/server/src/orchestration-v2/RestartContinuation.test.ts": {
-    "linux": 472,
-    "win32": 167
-  },
-  "apps/server/src/orchestration-v2/RunCompletionReads.test.ts": {
-    "linux": 1085,
-    "win32": 975
-  },
-  "apps/server/src/orchestration-v2/RunExecutionService.test.ts": {
-    "linux": 1054,
-    "win32": 517
-  },
-  "apps/server/src/orchestration-v2/RunFinalizationQueue.test.ts": {
-    "win32": 1043,
-    "linux": 1051
-  },
-  "apps/server/src/orchestration-v2/RunFinalizationService.test.ts": {
-    "linux": 343,
-    "win32": 632
-  },
-  "apps/server/src/orchestration-v2/RunLoopGuard.test.ts": {
-    "win32": 203,
-    "linux": 326
-  },
-  "apps/server/src/orchestration-v2/RunMetrics.test.ts": {
-    "win32": 650,
-    "linux": 984
-  },
-  "apps/server/src/orchestration-v2/RuntimePolicy.test.ts": {
-    "win32": 1012,
-    "linux": 956
-  },
-  "apps/server/src/orchestration-v2/RuntimeRequestService.test.ts": {
-    "linux": 10,
-    "win32": 11
-  },
-  "apps/server/src/orchestration-v2/SecretRequestRecord.test.ts": {
-    "win32": 1145,
-    "linux": 1152
-  },
-  "apps/server/src/orchestration-v2/SelectionRestart.integration.test.ts": {
-    "linux": 36485,
-    "win32": 55291
-  },
-  "apps/server/src/orchestration-v2/ShellStream.test.ts": {
-    "linux": 58,
-    "win32": 27
-  },
-  "apps/server/src/orchestration-v2/SteeringCompletion.integration.test.ts": {
-    "linux": 33194,
-    "win32": 16660
-  },
-  "apps/server/src/orchestration-v2/SubagentProjection.test.ts": {
-    "win32": 941,
-    "linux": 1035
-  },
-  "apps/server/src/orchestration-v2/ThreadDeletion.test.ts": {
-    "linux": 42,
-    "win32": 12
-  },
-  "apps/server/src/orchestration-v2/ThreadFind.test.ts": {
-    "linux": 4172,
-    "win32": 2787
-  },
-  "apps/server/src/orchestration-v2/ThreadFolderService.test.ts": {
-    "win32": 1064,
-    "linux": 962
-  },
-  "apps/server/src/orchestration-v2/ThreadFork.execution.test.ts": {
-    "linux": 7363,
-    "win32": 5466
-  },
-  "apps/server/src/orchestration-v2/ThreadForkService.test.ts": {
-    "win32": 16,
-    "linux": 36
-  },
-  "apps/server/src/orchestration-v2/ThreadIssueService.test.ts": {
-    "win32": 971,
-    "linux": 1054
-  },
-  "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": {
-    "linux": 57234,
-    "win32": 63780
-  },
-  "apps/server/src/orchestration-v2/ThreadLiveEventCoalescer.test.ts": {
-    "win32": 81,
-    "linux": 219
-  },
-  "apps/server/src/orchestration-v2/ThreadManagementService.test.ts": {
-    "linux": 1845,
-    "win32": 956
-  },
-  "apps/server/src/orchestration-v2/ThreadMessageIntake.test.ts": {
-    "linux": 294,
-    "win32": 127
-  },
-  "apps/server/src/orchestration-v2/ThreadPullRequestService.test.ts": {
-    "linux": 1128,
-    "win32": 1095
-  },
-  "apps/server/src/orchestration-v2/ThreadSearch.test.ts": {
-    "linux": 5383,
-    "win32": 2749
-  },
-  "apps/server/src/orchestration-v2/ThreadSettlementService.test.ts": {
-    "linux": 3785,
-    "win32": 1786
-  },
-  "apps/server/src/orchestration-v2/ThreadStop.test.ts": {
-    "linux": 23155,
-    "win32": 20860
-  },
-  "apps/server/src/orchestration-v2/ThreadStream.test.ts": {
-    "win32": 78,
-    "linux": 171
-  },
-  "apps/server/src/orchestration-v2/ThreadTitleRegenerationService.test.ts": {
-    "linux": 7437,
-    "win32": 4339
-  },
-  "apps/server/src/orchestration-v2/ThreadTransportPerformance.test.ts": {
-    "win32": 7,
-    "linux": 11
-  },
-  "apps/server/src/orchestration-v2/TurnItemCompaction.test.ts": {
-    "win32": 1833,
-    "linux": 2327
-  },
-  "apps/server/src/orchestration-v2/TurnItemPositionStore.test.ts": {
-    "linux": 1022,
-    "win32": 919
-  },
-  "apps/server/src/orchestration-v2/TurnStartReads.test.ts": {
-    "linux": 1188,
-    "win32": 719
-  },
-  "apps/server/src/orchestration-v2/UpdateDrainBarrier.test.ts": {
-    "win32": 1828,
-    "linux": 3525
-  },
-  "apps/server/src/orchestration-v2/UsageLimitRecoveryWorker.test.ts": {
-    "win32": 1073,
-    "linux": 2133
-  },
-  "apps/server/src/orchestration-v2/UserFacingErrors.test.ts": {
-    "win32": 24,
-    "linux": 45
-  },
-  "apps/server/src/orchestration-v2/WireProjection.test.ts": {
-    "win32": 31,
-    "linux": 121
-  },
-  "apps/server/src/orchestration-v2/WorktreeBranchSync.test.ts": {
-    "win32": 16,
-    "linux": 26
-  },
-  "apps/server/src/orchestration-v2/assistantStreaming.test.ts": {
-    "win32": 17,
-    "linux": 19
-  },
-  "apps/server/src/orchestration-v2/autoCoordinatorAccount.test.ts": {
-    "win32": 19,
-    "linux": 57
-  },
-  "apps/server/src/orchestration-v2/autoQuotaCapacity.test.ts": {
-    "win32": 29,
-    "linux": 54
-  },
-  "apps/server/src/orchestration-v2/autoQuotaPolicy.test.ts": {
-    "win32": 12,
-    "linux": 31
-  },
-  "apps/server/src/orchestration-v2/autoQuotaReport.test.ts": {
-    "win32": 7,
-    "linux": 7
-  },
-  "apps/server/src/orchestration-v2/autoQuotaRetry.test.ts": {
-    "win32": 1554,
-    "linux": 2788
-  },
-  "apps/server/src/orchestration-v2/autoWorkflowProtection.test.ts": {
-    "win32": 11,
-    "linux": 51
-  },
-  "apps/server/src/orchestration-v2/boundedSnapshotTransport.test.ts": {
-    "linux": 2200,
-    "win32": 1020
-  },
-  "apps/server/src/orchestration-v2/chooseQuotaDestination.test.ts": {
-    "win32": 7652,
-    "linux": 9253
-  },
-  "apps/server/src/orchestration-v2/committedBranches.test.ts": {
-    "win32": 20761,
-    "linux": 8488
-  },
-  "apps/server/src/orchestration-v2/http.test.ts": {
-    "win32": 9042,
-    "linux": 14699
-  },
-  "apps/server/src/orchestration-v2/legacy/LegacyV1Cutover.integration.test.ts": {
-    "linux": 8775,
-    "win32": 5259
-  },
-  "apps/server/src/orchestration-v2/legacy/LegacyV1ThreadImporter.test.ts": {
-    "linux": 11900,
-    "win32": 6436
-  },
-  "apps/server/src/orchestration-v2/missingWorktreeBranch.test.ts": {
-    "win32": 22937,
-    "linux": 8066
-  },
-  "apps/server/src/orchestration-v2/modelSwitch.test.ts": {
-    "win32": 5,
-    "linux": 15
-  },
-  "apps/server/src/orchestration-v2/pullRequestWatch.test.ts": {
-    "win32": 30,
-    "linux": 48
-  },
-  "apps/server/src/orchestration-v2/runOutput.test.ts": {
-    "win32": 10,
-    "linux": 47
-  },
-  "apps/server/src/orchestration-v2/runtimeLayer.test.ts": {
-    "linux": 67591,
-    "win32": 50209
-  },
-  "apps/server/src/orchestration-v2/testkit/AcpRegistryReplayFixtures.integration.test.ts": {
-    "linux": 15328,
-    "win32": 7847
-  },
-  "apps/server/src/orchestration-v2/testkit/ClaudeReplayFixtures.integration.test.ts": {
-    "linux": 73560,
-    "win32": 25708
-  },
-  "apps/server/src/orchestration-v2/testkit/CodexReplayFixtures.integration.test.ts": {
-    "linux": 56784,
-    "win32": 59095
-  },
-  "apps/server/src/orchestration-v2/testkit/CursorReplayFixtures.integration.test.ts": {
-    "linux": 8767,
-    "win32": 6886
-  },
-  "apps/server/src/orchestration-v2/testkit/DetachedCodexAdoption.integration.test.ts": {
-    "linux": 13689
-  },
-  "apps/server/src/orchestration-v2/testkit/FxReplayFixtures.integration.test.ts": {
-    "win32": 8570,
-    "linux": 11927
-  },
-  "apps/server/src/orchestration-v2/testkit/GrokReplayFixtures.integration.test.ts": {
-    "linux": 14118,
-    "win32": 8845
-  },
-  "apps/server/src/orchestration-v2/testkit/KiroReplayFixtures.integration.test.ts": {
-    "win32": 9185,
-    "linux": 13391
-  },
-  "apps/server/src/orchestration-v2/testkit/MuseReplayFixtures.integration.test.ts": {
-    "linux": 14550,
-    "win32": 17419
-  },
-  "apps/server/src/orchestration-v2/testkit/OpenCode2PendingSnapshots.evidence.test.ts": {
-    "win32": 3710,
-    "linux": 5778
-  },
-  "apps/server/src/orchestration-v2/testkit/OpenCodeReplayFixtures.integration.test.ts": {
-    "linux": 16742,
-    "win32": 12536
-  },
-  "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRecovery.integration.test.ts": {
-    "linux": 32927,
-    "win32": 13741
-  },
-  "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRestartBackgroundNote.integration.test.ts": {
-    "linux": 43515,
-    "win32": 7641
-  },
-  "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRestartBeforePrompt.integration.test.ts": {
-    "win32": 4847,
-    "linux": 12980
-  },
-  "apps/server/src/orchestration-v2/testkit/PiReplayFixtures.integration.test.ts": {
-    "linux": 15632,
-    "win32": 14539
-  },
-  "apps/server/src/orchestration-v2/testkit/ProviderReplayHarness.test.ts": {
-    "win32": 25,
-    "linux": 66
-  },
-  "apps/server/src/orchestration-v2/testkit/ProviderSwitch.integration.test.ts": {
-    "linux": 48526,
-    "win32": 20249
-  },
-  "apps/server/src/orchestration-v2/testkit/RejectedLoginFailover.integration.test.ts": {
-    "win32": 6580,
-    "linux": 17012
-  },
-  "apps/server/src/orchestration-v2/testkit/StoppedRunRecovery.integration.test.ts": {
-    "win32": 1537,
-    "linux": 9407
-  },
-  "apps/server/src/orchestration-v2/testkit/ThreadFork.integration.test.ts": {
-    "linux": 26678,
-    "win32": 21304
-  },
-  "apps/server/src/orchestration-v2/testkit/ThreadMergeBack.integration.test.ts": {
-    "linux": 22429,
-    "win32": 21501
-  },
-  "apps/server/src/orchestration-v2/threadHistoryPaging.test.ts": {
-    "win32": 117,
-    "linux": 206
-  },
-  "apps/server/src/orchestration-v2/threadSnapshotBody.test.ts": {
-    "win32": 2374,
-    "linux": 3901
-  },
-  "apps/server/src/orchestration-v2/toolOutputImageBytes.test.ts": {
-    "win32": 19,
-    "linux": 33
-  },
-  "apps/server/src/orchestration-v2/workflowAgentAnswers.test.ts": {
-    "win32": 3,
-    "linux": 5
-  },
-  "apps/server/src/orchestration-v2/workflowAgentTranscript.test.ts": {
-    "win32": 17,
-    "linux": 56
-  },
-  "apps/server/src/orchestration-v2/workflowRefusal.test.ts": {
-    "win32": 6,
-    "linux": 18
-  },
-  "apps/server/src/orchestration-v2/workflowScriptQuery.test.ts": {
-    "linux": 46,
-    "win32": 12
-  },
-  "apps/server/src/os-jank.test.ts": {
-    "win32": 48,
-    "linux": 129
-  },
-  "apps/server/src/outboundHttp.test.ts": {
-    "win32": 67,
-    "linux": 190
-  },
-  "apps/server/src/peer/AdmissionJournal.test.ts": {
-    "win32": 200,
-    "linux": 257
-  },
-  "apps/server/src/peer/AdmissionStartPaths.test.ts": {
-    "win32": 127,
-    "linux": 156
-  },
-  "apps/server/src/peer/ImplementationGates.test.ts": {
-    "win32": 4,
-    "linux": 8
-  },
-  "apps/server/src/peer/LandCommand.test.ts": {
-    "win32": 5,
-    "linux": 4
-  },
-  "apps/server/src/peer/MachinePlacement.test.ts": {
-    "win32": 153,
-    "linux": 544
-  },
-  "apps/server/src/peer/PeerClientPairing.test.ts": {
-    "win32": 1956,
-    "linux": 3153
-  },
-  "apps/server/src/peer/PeerFailure.test.ts": {
-    "win32": 13,
-    "linux": 189
-  },
-  "apps/server/src/peer/PeerForwarding.test.ts": {
-    "win32": 20654,
-    "linux": 32709
-  },
-  "apps/server/src/peer/PeerLinkBack.test.ts": {
-    "win32": 18766,
-    "linux": 24452
-  },
-  "apps/server/src/peer/PeerLinkRequests.test.ts": {
-    "win32": 12052,
-    "linux": 26285
-  },
-  "apps/server/src/peer/PeerLinks.test.ts": {
-    "win32": 6450,
-    "linux": 13248
-  },
-  "apps/server/src/peer/PeerMcpClient.test.ts": {
-    "win32": 2554,
-    "linux": 5527
-  },
-  "apps/server/src/peer/PeerThreadRelay.test.ts": {
-    "win32": 1499,
-    "linux": 2006
-  },
-  "apps/server/src/peer/RemoteDelegation.test.ts": {
-    "win32": 75079,
-    "linux": 105819
-  },
-  "apps/server/src/peer/RepoCapTuner.test.ts": {
-    "win32": 285,
-    "linux": 341
-  },
-  "apps/server/src/peer/RepoCapTuning.test.ts": {
-    "win32": 5,
-    "linux": 13
-  },
-  "apps/server/src/peer/RepoConcurrencyAdmission.test.ts": {
-    "win32": 15124,
-    "linux": 57014
-  },
-  "apps/server/src/peer/ThreadIntent.test.ts": {
-    "win32": 13,
-    "linux": 30
-  },
-  "apps/server/src/persistence/CodeShipMigrations/007_SharedSettingVersionDriver.test.ts": {
-    "win32": 614,
-    "linux": 1463
-  },
-  "apps/server/src/persistence/CodeShipMigrations/011_ScheduledTaskLastRunOccurrence.test.ts": {
-    "win32": 336,
-    "linux": 1158
-  },
-  "apps/server/src/persistence/CodeShipMigrations/012_ScheduledTaskRunFailoverReason.test.ts": {
-    "win32": 429,
-    "linux": 1169
-  },
-  "apps/server/src/persistence/CodeShipMigrations/014_CompactOrchestrationIds.test.ts": {
-    "win32": 947,
-    "linux": 1750
-  },
-  "apps/server/src/persistence/CodeShipMigrations/017_PullRequestReviewGuideLanguages.test.ts": {
-    "win32": 341,
-    "linux": 657
-  },
-  "apps/server/src/persistence/CodeShipMigrations/020_NodePayloadWithoutColumnKeys.test.ts": {
-    "win32": 503,
-    "linux": 929
-  },
-  "apps/server/src/persistence/CodeShipMigrations/023_TurnItemPayloadWithoutColumnKeys.test.ts": {
-    "win32": 495,
-    "linux": 967
-  },
-  "apps/server/src/persistence/CodeShipMigrations/027_MonitoringAnalysesSettleStamp.test.ts": {
-    "win32": 420,
-    "linux": 681
-  },
-  "apps/server/src/persistence/CodeShipMigrations/032_ThreadPreferences.test.ts": {
-    "win32": 414,
-    "linux": 862
-  },
-  "apps/server/src/persistence/CodeShipMigrations/033_ScheduledTaskLastRunId.test.ts": {
-    "win32": 320,
-    "linux": 522
-  },
-  "apps/server/src/persistence/CodeShipMigrations/047_ProviderThreadPinnedSystemInstructions.test.ts": {
-    "win32": 387,
-    "linux": 731
-  },
-  "apps/server/src/persistence/CodeShipMigrations/051_SubagentsDropLaunchedFrom.test.ts": {
-    "win32": 299,
-    "linux": 563
-  },
-  "apps/server/src/persistence/CodeShipMigrations/054_PayloadIndexesJsonValid.test.ts": {
-    "win32": 431,
-    "linux": 633
-  },
-  "apps/server/src/persistence/CodeShipMigrations/060_WorkflowParticipantIndexJsonValid.test.ts": {
-    "win32": 1130,
-    "linux": 1663
-  },
-  "apps/server/src/persistence/CodeShipMigrations/064_LiveWorktreeIndexJsonValid.test.ts": {
-    "win32": 897,
-    "linux": 2011
-  },
-  "apps/server/src/persistence/CodeShipMigrations/072_ClaudeLaunches.test.ts": {
-    "win32": 326,
-    "linux": 784
-  },
-  "apps/server/src/persistence/CodeShipMigrations/074_MonitoringFixChats.test.ts": {
-    "win32": 266,
-    "linux": 667
-  },
-  "apps/server/src/persistence/CodeShipMigrations/076_ResetFalseApiCreditEntrypointExhaustion.test.ts": {
-    "win32": 263,
-    "linux": 627
-  },
-  "apps/server/src/persistence/CodeShipMigrations/077_SubagentRunIndex.test.ts": {
-    "win32": 443,
-    "linux": 508
-  },
-  "apps/server/src/persistence/CodeShipMigrations/078_WorktreeOwnership.test.ts": {
-    "win32": 341,
-    "linux": 994
-  },
-  "apps/server/src/persistence/CodeShipMigrations/081_ThreadPullRequestLinksIndex.test.ts": {
-    "win32": 439,
-    "linux": 626
-  },
-  "apps/server/src/persistence/CodeShipMigrations/088_ThreadWorkIdentity.test.ts": {
-    "win32": 17,
-    "linux": 45
-  },
-  "apps/server/src/persistence/DatabaseMaintenance.test.ts": {
-    "win32": 4581,
-    "linux": 7329
-  },
-  "apps/server/src/persistence/DatabaseStorage.test.ts": {
-    "win32": 1350,
-    "linux": 1917
-  },
-  "apps/server/src/persistence/Errors.test.ts": {
-    "win32": 11,
-    "linux": 44
-  },
-  "apps/server/src/persistence/ManualStepReviews.test.ts": {
-    "win32": 669,
-    "linux": 844
-  },
-  "apps/server/src/persistence/MigrationProgress.test.ts": {
-    "win32": 394,
-    "linux": 918
-  },
-  "apps/server/src/persistence/Migrations.previousRelease.test.ts": {
-    "win32": 425,
-    "linux": 2455
-  },
-  "apps/server/src/persistence/Migrations.test.ts": {
-    "linux": 13277,
-    "win32": 6063
-  },
-  "apps/server/src/persistence/Migrations/016_CanonicalizeModelSelections.test.ts": {
-    "win32": 103,
-    "linux": 211
-  },
-  "apps/server/src/persistence/Migrations/024_BackfillProjectionThreadShellSummary.test.ts": {
-    "linux": 75,
-    "win32": 58
-  },
-  "apps/server/src/persistence/Migrations/025_CleanupInvalidProjectionPendingApprovals.test.ts": {
-    "win32": 46,
-    "linux": 91
-  },
-  "apps/server/src/persistence/Migrations/026_CanonicalizeModelSelectionOptions.test.ts": {
-    "win32": 62,
-    "linux": 149
-  },
-  "apps/server/src/persistence/Migrations/027_028_ProviderInstanceIdColumns.test.ts": {
-    "win32": 64,
-    "linux": 110
-  },
-  "apps/server/src/persistence/Migrations/031_AuthAuthorizationScopes.test.ts": {
-    "win32": 49,
-    "linux": 91
-  },
-  "apps/server/src/persistence/Migrations/046_RepairAutomaticSettlementTimestamps.test.ts": {
-    "win32": 62,
-    "linux": 248
-  },
-  "apps/server/src/persistence/Migrations/049_ProjectionThreadsActiveOrderKey.test.ts": {
-    "linux": 145,
-    "win32": 83
-  },
-  "apps/server/src/persistence/Migrations/050_ProjectionThreadPullRequests.test.ts": {
-    "win32": 108,
-    "linux": 222
-  },
-  "apps/server/src/persistence/Migrations/051_ProjectionThreadMessageContext.test.ts": {
-    "linux": 178,
-    "win32": 88
-  },
-  "apps/server/src/persistence/Migrations/054_ProjectionThreadsAutoSettleDisabledAt.test.ts": {
-    "win32": 91,
-    "linux": 201
-  },
-  "apps/server/src/persistence/Migrations/055_OrchestrationV2.application-event-source.test.ts": {
-    "win32": 429,
-    "linux": 718
-  },
-  "apps/server/src/persistence/Migrations/057_ScheduledTaskWebhooks.test.ts": {
-    "linux": 194,
-    "win32": 90
-  },
-  "apps/server/src/persistence/Migrations/063_DropUnusedV1Projections.test.ts": {
-    "win32": 126,
-    "linux": 183
-  },
-  "apps/server/src/persistence/Migrations/064_CanonicalizeThreadPullRequestLinks.test.ts": {
-    "win32": 327,
-    "linux": 523
-  },
-  "apps/server/src/persistence/Migrations/066_RepairClientSettlementTimestamps.test.ts": {
-    "win32": 233,
-    "linux": 337
-  },
-  "apps/server/src/persistence/Migrations/069_ThreadMessageSearch.test.ts": {
-    "win32": 1527,
-    "linux": 2346
-  },
-  "apps/server/src/persistence/Migrations/075_SubagentDeliveryState.test.ts": {
-    "win32": 100,
-    "linux": 239
-  },
-  "apps/server/src/persistence/Migrations/077_RepairBooleanSettledOverride.test.ts": {
-    "win32": 96,
-    "linux": 359
-  },
-  "apps/server/src/persistence/Migrations/081_ProjectionMessageSearchText.test.ts": {
-    "win32": 357,
-    "linux": 391
-  },
-  "apps/server/src/persistence/Migrations/085_TurnItemCounts.test.ts": {
-    "win32": 448,
-    "linux": 790
-  },
-  "apps/server/src/persistence/Migrations/086_QueuedTurnInputIndex.test.ts": {
-    "win32": 462,
-    "linux": 939
-  },
-  "apps/server/src/persistence/Migrations/087_ProjectionProjectsCustomTitle.test.ts": {
-    "win32": 334,
-    "linux": 637
-  },
-  "apps/server/src/persistence/Migrations/094_TurnItemMessageOrdinalIndex.test.ts": {
-    "win32": 123,
-    "linux": 201
-  },
-  "apps/server/src/persistence/Migrations/095_TurnItemInlineWorkOutput.test.ts": {
-    "win32": 171,
-    "linux": 393
-  },
-  "apps/server/src/persistence/Migrations/096_RepairStaleTitleRegeneration.test.ts": {
-    "win32": 166,
-    "linux": 290
-  },
-  "apps/server/src/persistence/Migrations/102_ThreadItemCounts.test.ts": {
-    "win32": 437,
-    "linux": 633
-  },
-  "apps/server/src/persistence/Migrations/103_IssueTrackerAdditionalScopes.test.ts": {
-    "win32": 439,
-    "linux": 887
-  },
-  "apps/server/src/persistence/Migrations/116_ForkHistoryMembership.test.ts": {
-    "win32": 445,
-    "linux": 630
-  },
-  "apps/server/src/persistence/OrchestrationEventStore.sequence.test.ts": {
-    "win32": 797,
-    "linux": 2074
-  },
-  "apps/server/src/persistence/OrchestrationEventStore.test.ts": {
-    "linux": 1449,
-    "win32": 1370
-  },
-  "apps/server/src/persistence/RepositoryErrorCorrelation.test.ts": {
-    "win32": 933,
-    "linux": 810
-  },
-  "apps/server/src/persistence/Sqlite.test.ts": {
-    "win32": 15469,
-    "linux": 10867
-  },
-  "apps/server/src/persistence/TextGenerationUsage.test.ts": {
-    "win32": 705,
-    "linux": 783
-  },
-  "apps/server/src/persistence/initializeV2Database.test.ts": {
-    "linux": 6118,
-    "win32": 3608
-  },
-  "apps/server/src/persistence/reconcileV2PreviewMigration.test.ts": {
-    "linux": 2167,
-    "win32": 1199
-  },
-  "apps/server/src/policy/ManagedPolicy.test.ts": {
-    "win32": 256,
-    "linux": 431
-  },
-  "apps/server/src/policy/managedLimits.test.ts": {
-    "win32": 30,
-    "linux": 93
-  },
-  "apps/server/src/policy/policyTemplates.test.ts": {
-    "win32": 3,
-    "linux": 9
-  },
-  "apps/server/src/preview/DesktopBrowserChannel.test.ts": {
-    "win32": 65,
-    "linux": 101
-  },
-  "apps/server/src/preview/Manager.test.ts": {
-    "win32": 39,
-    "linux": 173
-  },
-  "apps/server/src/preview/PdfDocumentNavigation.test.ts": {
-    "win32": 4,
-    "linux": 14
-  },
-  "apps/server/src/preview/PortScanner.test.ts": {
-    "win32": 221,
-    "linux": 2031
-  },
-  "apps/server/src/preview/PreviewBrowser.test.ts": {
-    "win32": 173,
-    "linux": 453
-  },
-  "apps/server/src/preview/PreviewBrowserHost.test.ts": {
-    "win32": 21,
-    "linux": 76
-  },
-  "apps/server/src/preview/PreviewTunnel.test.ts": {
-    "win32": 125,
-    "linux": 170
-  },
-  "apps/server/src/preview/ServerBrowser.browser.test.ts": {
-    "win32": 3935,
-    "linux": 10669
-  },
-  "apps/server/src/preview/ServerBrowserContexts.browser.test.ts": {
-    "linux": 1403,
-    "win32": 1709
-  },
-  "apps/server/src/preview/ServerBrowserPage.browser.test.ts": {
-    "linux": 15823,
-    "win32": 8785
-  },
-  "apps/server/src/preview/ServerBrowserStream.test.ts": {
-    "linux": 734,
-    "win32": 142
-  },
-  "apps/server/src/preview/SessionControl.test.ts": {
-    "win32": 11,
-    "linux": 24
-  },
-  "apps/server/src/process/NonBlockingSpawner.test.ts": {
-    "linux": 455
-  },
-  "apps/server/src/process/SpawnWorker.test.ts": {
-    "win32": 3604,
-    "linux": 7391
-  },
-  "apps/server/src/process/WorkerProcessSpawner.test.ts": {
-    "win32": 9939,
-    "linux": 16622
-  },
-  "apps/server/src/process/agentScope.test.ts": {
-    "win32": 398,
-    "linux": 1302
-  },
-  "apps/server/src/process/externalLauncher.test.ts": {
-    "win32": 2822,
-    "linux": 2572
-  },
-  "apps/server/src/process/powerShellScript.test.ts": {
-    "win32": 11
-  },
-  "apps/server/src/process/providerProcesses.test.ts": {
-    "linux": 745
-  },
-  "apps/server/src/process/serverMemory.test.ts": {
-    "win32": 985,
-    "linux": 3
-  },
-  "apps/server/src/process/serverPriority.test.ts": {
-    "win32": 59
-  },
-  "apps/server/src/process/windowsFolderHolders.test.ts": {
-    "win32": 5324
-  },
-  "apps/server/src/process/windowsVerbatimSpawn.test.ts": {
-    "win32": 5,
-    "linux": 13
-  },
-  "apps/server/src/processRunner.test.ts": {
-    "win32": 2225,
-    "linux": 8870
-  },
-  "apps/server/src/project/AgentConversationSync.test.ts": {
-    "win32": 36,
-    "linux": 61
-  },
-  "apps/server/src/project/AgentSessionImporter.test.ts": {
-    "linux": 3888,
-    "win32": 2151
-  },
-  "apps/server/src/project/AgentSessionJson.test.ts": {
-    "win32": 10,
-    "linux": 21
-  },
-  "apps/server/src/project/AgentSessionScanner.test.ts": {
-    "linux": 68799,
-    "win32": 48619
-  },
-  "apps/server/src/project/ManagedProjectFolders.test.ts": {
-    "linux": 5914,
-    "win32": 6829
-  },
-  "apps/server/src/project/ProjectCloneTracker.test.ts": {
-    "linux": 82,
-    "win32": 27
-  },
-  "apps/server/src/project/ProjectEnrichmentService.test.ts": {
-    "win32": 34,
-    "linux": 182
-  },
-  "apps/server/src/project/ProjectFaviconResolver.test.ts": {
-    "win32": 126,
-    "linux": 446
-  },
-  "apps/server/src/project/ProjectMutation.test.ts": {
-    "win32": 10,
-    "linux": 13
-  },
-  "apps/server/src/project/ProjectService.deletion.test.ts": {
-    "linux": 1590,
-    "win32": 1232
-  },
-  "apps/server/src/project/ProjectService.test.ts": {
-    "linux": 3765,
-    "win32": 3069
-  },
-  "apps/server/src/project/ProjectSetupScriptRunner.test.ts": {
-    "win32": 51,
-    "linux": 396
-  },
-  "apps/server/src/project/RepositoryIdentityResolver.test.ts": {
-    "win32": 15617,
-    "linux": 7126
-  },
-  "apps/server/src/project/T3ProjectFileLoader.test.ts": {
-    "win32": 14,
-    "linux": 52
-  },
-  "apps/server/src/project/WorktreeSetupTracker.test.ts": {
-    "linux": 51,
-    "win32": 24
-  },
-  "apps/server/src/project/worktreeContainer.test.ts": {
-    "win32": 4269,
-    "linux": 1534
-  },
-  "apps/server/src/provider/AcpRegistryProbe.test.ts": {
-    "linux": 12575,
-    "win32": 9367
-  },
-  "apps/server/src/provider/AgentContextBudget.test.ts": {
-    "win32": 3576,
-    "linux": 1482
-  },
-  "apps/server/src/provider/AntigravityAuth.test.ts": {
-    "win32": 71,
-    "linux": 150
-  },
-  "apps/server/src/provider/AntigravityInstallation.test.ts": {
-    "win32": 1242,
-    "linux": 16474
-  },
-  "apps/server/src/provider/AntigravityProvider.test.ts": {
-    "win32": 155,
-    "linux": 422
-  },
-  "apps/server/src/provider/ApiCreditBalance.test.ts": {
-    "win32": 991,
-    "linux": 1322
-  },
-  "apps/server/src/provider/ApiCreditCheck.test.ts": {
-    "win32": 43,
-    "linux": 59
-  },
-  "apps/server/src/provider/ApiCreditRecovery.test.ts": {
-    "win32": 1016,
-    "linux": 990
-  },
-  "apps/server/src/provider/ApiCreditUsage.test.ts": {
-    "win32": 3,
-    "linux": 3
-  },
-  "apps/server/src/provider/ClaudeAccountFolders.test.ts": {
-    "win32": 3,
-    "linux": 4
-  },
-  "apps/server/src/provider/ClaudeCapabilitiesProbe.test.ts": {
-    "linux": 26138,
-    "win32": 14853
-  },
-  "apps/server/src/provider/ClaudeCodeModelRoutes.test.ts": {
-    "win32": 10,
-    "linux": 23
-  },
-  "apps/server/src/provider/ClaudeModelCatalog.test.ts": {
+  "apps/server/src/commandRunner/CommandRunner.test.ts": {
+    "win32": 166281,
+    "linux": 108370
+  },
+  "apps/server/src/commandRunner/processIdentity.test.ts": {
     "win32": 8,
-    "linux": 11
-  },
-  "apps/server/src/provider/CodexChatGptAuth.test.ts": {
-    "linux": 8941,
-    "win32": 6970
-  },
-  "apps/server/src/provider/CodexChatGptModels.test.ts": {
-    "win32": 31,
-    "linux": 136
-  },
-  "apps/server/src/provider/CodexChatGptSessionLock.test.ts": {
-    "linux": 346,
-    "win32": 207
-  },
-  "apps/server/src/provider/CodexDeveloperInstructions.test.ts": {
-    "win32": 4,
-    "linux": 4
-  },
-  "apps/server/src/provider/CodexInstallation.test.ts": {
-    "linux": 12728
-  },
-  "apps/server/src/provider/CodexManagedErrors.test.ts": {
-    "win32": 5,
-    "linux": 11
-  },
-  "apps/server/src/provider/CodexManagedRuntime.test.ts": {
-    "win32": 923,
-    "linux": 1781
-  },
-  "apps/server/src/provider/CodexMcp.test.ts": {
-    "win32": 40,
-    "linux": 69
-  },
-  "apps/server/src/provider/CodexMcpElicitation.test.ts": {
-    "win32": 7,
-    "linux": 19
-  },
-  "apps/server/src/provider/CodexPlugins.test.ts": {
-    "win32": 10,
-    "linux": 12
-  },
-  "apps/server/src/provider/CodexProvider.test.ts": {
-    "linux": 233,
-    "win32": 42
-  },
-  "apps/server/src/provider/CodexThreadRevert.test.ts": {
-    "linux": 79,
-    "win32": 28
-  },
-  "apps/server/src/provider/DetectedManualSteps.test.ts": {
-    "win32": 18,
-    "linux": 72
-  },
-  "apps/server/src/provider/Drivers/AntigravityDriver.test.ts": {
-    "linux": 36907,
-    "win32": 1383
-  },
-  "apps/server/src/provider/Drivers/AntigravitySkills.test.ts": {
-    "win32": 555,
-    "linux": 1132
-  },
-  "apps/server/src/provider/Drivers/ClaudeAccountHome.test.ts": {
-    "win32": 84,
-    "linux": 82
-  },
-  "apps/server/src/provider/Drivers/ClaudeAuth.test.ts": {
-    "win32": 56,
-    "linux": 142
-  },
-  "apps/server/src/provider/Drivers/ClaudeExecutable.test.ts": {
-    "win32": 13,
-    "linux": 37
-  },
-  "apps/server/src/provider/Drivers/ClaudeHome.test.ts": {
-    "win32": 2953,
-    "linux": 4073
-  },
-  "apps/server/src/provider/Drivers/ClaudeMaintenance.test.ts": {
-    "win32": 167,
-    "linux": 565
-  },
-  "apps/server/src/provider/Drivers/ClaudeMcp.test.ts": {
-    "win32": 36,
-    "linux": 85
-  },
-  "apps/server/src/provider/Drivers/ClaudeMcpSignInRenewal.test.ts": {
-    "win32": 65,
-    "linux": 82
-  },
-  "apps/server/src/provider/Drivers/ClaudePlugins.test.ts": {
-    "win32": 5,
-    "linux": 220
-  },
-  "apps/server/src/provider/Drivers/ClaudeSettingsCascade.test.ts": {
-    "win32": 10,
-    "linux": 12
-  },
-  "apps/server/src/provider/Drivers/ClaudeSkillDispatch.test.ts": {
-    "win32": 6,
-    "linux": 9
-  },
-  "apps/server/src/provider/Drivers/ClaudeSkills.test.ts": {
-    "win32": 22155,
-    "linux": 54372
-  },
-  "apps/server/src/provider/Drivers/CodexCliAuth.test.ts": {
-    "win32": 51,
-    "linux": 78
-  },
-  "apps/server/src/provider/Drivers/CodexDriver.test.ts": {
-    "linux": 2189,
-    "win32": 668
-  },
-  "apps/server/src/provider/Drivers/CodexHomeLayout.test.ts": {
-    "win32": 3886,
-    "linux": 12117
-  },
-  "apps/server/src/provider/Drivers/antigravityUsageReader.test.ts": {
-    "win32": 2014,
-    "linux": 912
-  },
-  "apps/server/src/provider/Drivers/claudeUsage.test.ts": {
-    "win32": 8,
-    "linux": 15
-  },
-  "apps/server/src/provider/Drivers/codexUsage.test.ts": {
-    "win32": 21,
-    "linux": 58
-  },
-  "apps/server/src/provider/EventNdjsonLogger.test.ts": {
-    "win32": 110,
-    "linux": 163
-  },
-  "apps/server/src/provider/FileLock.test.ts": {
-    "win32": 12,
-    "linux": 60
-  },
-  "apps/server/src/provider/GrokProvider.test.ts": {
-    "linux": 6254,
-    "win32": 3200
-  },
-  "apps/server/src/provider/KiroProvider.test.ts": {
-    "win32": 89,
-    "linux": 174
-  },
-  "apps/server/src/provider/ModelManifest.test.ts": {
-    "linux": 350,
-    "win32": 194
-  },
-  "apps/server/src/provider/OpenCode2Client.events.test.ts": {
-    "win32": 43,
-    "linux": 102
-  },
-  "apps/server/src/provider/ProviderAuthService.test.ts": {
-    "linux": 192,
-    "win32": 51
-  },
-  "apps/server/src/provider/ProviderAutoUpdate.test.ts": {
-    "win32": 28,
-    "linux": 135
-  },
-  "apps/server/src/provider/ProviderCredentialStore.test.ts": {
-    "win32": 10,
-    "linux": 46
-  },
-  "apps/server/src/provider/ProviderInstallationGate.test.ts": {
-    "win32": 9,
     "linux": 22
   },
-  "apps/server/src/provider/ProviderInstanceRegistry.test.ts": {
-    "linux": 141951,
-    "win32": 22490
+  "apps/server/src/desktopUpdate/DesktopAppUpdate.test.ts": {
+    "win32": 55,
+    "linux": 231
   },
-  "apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts": {
-    "linux": 231,
-    "win32": 83
+  "apps/server/src/desktopUpdate/DesktopUpdateMarker.test.ts": {
+    "win32": 21,
+    "linux": 39
   },
-  "apps/server/src/provider/ProviderMcp.test.ts": {
+  "apps/server/src/device/AgentDeviceTarget.test.ts": {
+    "win32": 2430,
+    "linux": 2937
+  },
+  "apps/server/src/device/DeviceActions.test.ts": {
+    "linux": 112,
+    "win32": 20
+  },
+  "apps/server/src/device/DeviceHubProxy.stream.test.ts": {
+    "linux": 97,
+    "win32": 46
+  },
+  "apps/server/src/device/DeviceHubProxy.test.ts": {
+    "win32": 61,
+    "linux": 156
+  },
+  "apps/server/src/device/DeviceMultiHost.test.ts": {
+    "linux": 99,
+    "win32": 35
+  },
+  "apps/server/src/device/DeviceService.test.ts": {
+    "linux": 626,
+    "win32": 382
+  },
+  "apps/server/src/device/DeviceToolchain.test.ts": {
+    "win32": 45,
+    "linux": 43
+  },
+  "apps/server/src/device/EasDeviceHost.test.ts": {
+    "win32": 630,
+    "linux": 651
+  },
+  "apps/server/src/device/ExpoApi.test.ts": {
+    "win32": 39,
+    "linux": 79
+  },
+  "apps/server/src/device/LocalDeviceHost.test.ts": {
+    "win32": 699,
+    "linux": 812
+  },
+  "apps/server/src/device/SimlockDeviceHost.test.ts": {
+    "win32": 228,
+    "linux": 263
+  },
+  "apps/server/src/device/SshDeviceHost.test.ts": {
+    "linux": 527,
+    "win32": 190
+  },
+  "apps/server/src/device/deviceHubNodeArgs.test.ts": {
     "win32": 51,
-    "linux": 107
+    "linux": 85
   },
-  "apps/server/src/provider/ProviderOrchestrationAdapterInfrastructure.test.ts": {
-    "win32": 1488,
-    "linux": 2011
+  "apps/server/src/device/deviceToolMaintenance.test.ts": {
+    "linux": 1189,
+    "win32": 3123
   },
-  "apps/server/src/provider/ProviderPlugins.test.ts": {
+  "apps/server/src/device/easProjectId.test.ts": {
+    "win32": 135,
+    "linux": 199
+  },
+  "apps/server/src/device/localSshDeviceHost.test.ts": {
+    "win32": 39,
+    "linux": 144
+  },
+  "apps/server/src/device/sshDeviceScript.test.ts": {
+    "linux": 2220
+  },
+  "apps/server/src/diagnostics/ProcessDiagnostics.test.ts": {
+    "win32": 17,
+    "linux": 86
+  },
+  "apps/server/src/diagnostics/TraceDiagnostics.test.ts": {
     "win32": 16,
-    "linux": 71
+    "linux": 27
   },
-  "apps/server/src/provider/ProviderRegistry.test.ts": {
-    "linux": 19716,
-    "win32": 17497
-  },
-  "apps/server/src/provider/ProviderSkills.test.ts": {
-    "win32": 646,
-    "linux": 427
-  },
-  "apps/server/src/provider/TurnTokenUsage.test.ts": {
-    "win32": 6,
-    "linux": 7
-  },
-  "apps/server/src/provider/acp/AcpJsonRpcConnection.test.ts": {
-    "linux": 51353,
-    "win32": 36837
-  },
-  "apps/server/src/provider/acp/AcpSessionRuntime.processTree.test.ts": {
-    "linux": 2028,
-    "win32": 1237
-  },
-  "apps/server/src/provider/acp/AntigravityAcpSupport.test.ts": {
-    "win32": 187,
-    "linux": 406
-  },
-  "apps/server/src/provider/acp/AntigravityChildWork.test.ts": {
-    "win32": 8950,
-    "linux": 6653
-  },
-  "apps/server/src/provider/acp/AntigravityClientFiles.test.ts": {
-    "win32": 50,
-    "linux": 101
-  },
-  "apps/server/src/provider/acp/AntigravityEditLocation.test.ts": {
-    "win32": 146,
-    "linux": 267
-  },
-  "apps/server/src/provider/acp/AntigravityProtocol.test.ts": {
-    "win32": 37,
-    "linux": 57
-  },
-  "apps/server/src/provider/acp/AntigravitySessionFiles.test.ts": {
-    "win32": 350,
-    "linux": 216
-  },
-  "apps/server/src/provider/acp/AntigravityTurnOutcome.test.ts": {
-    "win32": 8500,
-    "linux": 4003
-  },
-  "apps/server/src/provider/antigravityAuthSupport.test.ts": {
-    "win32": 1470,
-    "linux": 3976
-  },
-  "apps/server/src/provider/antigravityCallback.test.ts": {
-    "win32": 12,
-    "linux": 14
-  },
-  "apps/server/src/provider/antigravityCliRelease.test.ts": {
-    "win32": 6,
-    "linux": 21
-  },
-  "apps/server/src/provider/antigravityUsageLimits.test.ts": {
-    "win32": 43,
-    "linux": 8785
-  },
-  "apps/server/src/provider/claudeFunding.test.ts": {
-    "win32": 5,
-    "linux": 28
-  },
-  "apps/server/src/provider/claudeLaunchJournal.test.ts": {
-    "win32": 678,
-    "linux": 1328
-  },
-  "apps/server/src/provider/claudeLimitResetTerminal.test.ts": {
-    "win32": 2960,
-    "linux": 1231
-  },
-  "apps/server/src/provider/claudeLimitResetText.test.ts": {
-    "win32": 7,
-    "linux": 26
-  },
-  "apps/server/src/provider/claudeLoginExpiry.test.ts": {
-    "win32": 35,
-    "linux": 67
-  },
-  "apps/server/src/provider/claudeOAuthToken.test.ts": {
-    "win32": 1276,
-    "linux": 1379
-  },
-  "apps/server/src/provider/claudeResetCredits.test.ts": {
-    "win32": 14099,
-    "linux": 5053
-  },
-  "apps/server/src/provider/claudeSignedOut.test.ts": {
-    "win32": 7,
-    "linux": 18
-  },
-  "apps/server/src/provider/claudeUsageLimits.test.ts": {
-    "win32": 15,
-    "linux": 59
-  },
-  "apps/server/src/provider/codexLaunchArgs.test.ts": {
+  "apps/server/src/entrypoint.test.ts": {
     "win32": 6,
     "linux": 8
   },
-  "apps/server/src/provider/codexModelCatalog.test.ts": {
+  "apps/server/src/environment/DirectEndpoints.test.ts": {
+    "win32": 1215,
+    "linux": 1290
+  },
+  "apps/server/src/environment/RemoteOpenTargets.test.ts": {
+    "win32": 23,
+    "linux": 62
+  },
+  "apps/server/src/environment/ServerEnvironment.test.ts": {
+    "linux": 493,
+    "win32": 235
+  },
+  "apps/server/src/environment/ServerEnvironmentLabel.test.ts": {
+    "win32": 14,
+    "linux": 40
+  },
+  "apps/server/src/environment/staleWhileRevalidate.test.ts": {
+    "win32": 17,
+    "linux": 36
+  },
+  "apps/server/src/environmentTheme.test.ts": {
+    "win32": 690,
+    "linux": 6980
+  },
+  "apps/server/src/failures/captureCheck.test.ts": {
+    "win32": 18267,
+    "linux": 4664
+  },
+  "apps/server/src/failures/cli.test.ts": {
+    "win32": 11793,
+    "linux": 6348
+  },
+  "apps/server/src/failures/contracts.test.ts": {
+    "win32": 51,
+    "linux": 104
+  },
+  "apps/server/src/failures/failureCorpus.test.ts": {
+    "win32": 115,
+    "linux": 168
+  },
+  "apps/server/src/failures/ledger.test.ts": {
+    "win32": 1437,
+    "linux": 464
+  },
+  "apps/server/src/failures/receipts.test.ts": {
+    "win32": 19102,
+    "linux": 4595
+  },
+  "apps/server/src/feedback/FeedbackService.test.ts": {
+    "win32": 1634,
+    "linux": 1838
+  },
+  "apps/server/src/feedback/scrubFeedback.test.ts": {
+    "win32": 18,
+    "linux": 47
+  },
+  "apps/server/src/git/GitManager.test.ts": {
+    "linux": 232629,
+    "win32": 844393
+  },
+  "apps/server/src/git/GitWorkflowService.test.ts": {
+    "linux": 30374,
+    "win32": 79864
+  },
+  "apps/server/src/git/linkCreatedPullRequest.test.ts": {
+    "linux": 82,
+    "win32": 11
+  },
+  "apps/server/src/git/repositorySnapshot.test.ts": {
+    "win32": 6,
+    "linux": 20
+  },
+  "apps/server/src/git/sharedCheckoutGuard.test.ts": {
+    "win32": 11,
+    "linux": 25
+  },
+  "apps/server/src/git/supersededHead.test.ts": {
+    "win32": 13985,
+    "linux": 4514
+  },
+  "apps/server/src/guest/GuestShareService.test.ts": {
+    "win32": 6417,
+    "linux": 7270
+  },
+  "apps/server/src/guest/guestAttachments.test.ts": {
+    "win32": 40,
+    "linux": 102
+  },
+  "apps/server/src/guest/guestView.test.ts": {
     "win32": 4,
     "linux": 6
   },
-  "apps/server/src/provider/codexResetCredit.test.ts": {
-    "win32": 10,
-    "linux": 63
+  "apps/server/src/guest/http.test.ts": {
+    "win32": 19,
+    "linux": 132
   },
-  "apps/server/src/provider/codexShellEnvironment.test.ts": {
-    "win32": 28,
-    "linux": 57
+  "apps/server/src/htmlRender/HtmlRender.test.ts": {
+    "win32": 165,
+    "linux": 477
   },
-  "apps/server/src/provider/codexUsageLimits.test.ts": {
-    "win32": 12,
-    "linux": 29
+  "apps/server/src/htmlRender/HtmlRenderLibrary.test.ts": {
+    "win32": 2206,
+    "linux": 2916
   },
-  "apps/server/src/provider/providerAccounts.test.ts": {
-    "win32": 12,
-    "linux": 11
-  },
-  "apps/server/src/provider/providerCompatibility.test.ts": {
-    "linux": 194,
-    "win32": 86
-  },
-  "apps/server/src/provider/providerInstallation.test.ts": {
-    "linux": 137,
-    "win32": 71
-  },
-  "apps/server/src/provider/providerMaintenanceCommandCoordinator.test.ts": {
-    "win32": 135,
-    "linux": 215
-  },
-  "apps/server/src/provider/providerMaintenanceRunner.test.ts": {
-    "linux": 820,
-    "win32": 223
-  },
-  "apps/server/src/provider/providerStatusCache.test.ts": {
-    "win32": 13,
-    "linux": 24
-  },
-  "apps/server/src/provider/resetCreditCoordinator.test.ts": {
-    "win32": 20,
+  "apps/server/src/htmlRender/publicProxy.test.ts": {
+    "win32": 36,
     "linux": 42
   },
+  "apps/server/src/http.test.ts": {
+    "linux": 649,
+    "win32": 310
+  },
+  "apps/server/src/httpResponseErrorGuard.test.ts": {
+    "win32": 83,
+    "linux": 128
+  },
+  "apps/server/src/imageMime.test.ts": {
+    "win32": 6,
+    "linux": 13
+  },
+  "apps/server/src/issue/IssueService.test.ts": {
+    "win32": 41,
+    "linux": 77
+  },
+  "apps/server/src/issue/IssueTrackerConnections.test.ts": {
+    "win32": 709,
+    "linux": 743
+  },
+  "apps/server/src/issue/linkedThreads.test.ts": {
+    "win32": 731,
+    "linux": 751
+  },
+  "apps/server/src/keybindings.test.ts": {
+    "win32": 1020,
+    "linux": 1145
+  },
+  "apps/server/src/keyedGate.test.ts": {
+    "win32": 9,
+    "linux": 14
+  },
+  "apps/server/src/launcherWatch.test.ts": {
+    "win32": 10,
+    "linux": 16
+  },
+  "apps/server/src/mcp/AcpMcpStdioBridge.test.ts": {
+    "win32": 68,
+    "linux": 185
+  },
+  "apps/server/src/mcp/McpDeviceToolkit.test.ts": {
+    "linux": 288,
+    "win32": 185
+  },
+  "apps/server/src/mcp/McpHttpServer.test.ts": {
+    "linux": 4337,
+    "win32": 3266
+  },
+  "apps/server/src/mcp/McpInvocationContext.test.ts": {
+    "win32": 12,
+    "linux": 36
+  },
+  "apps/server/src/mcp/McpSessionRegistry.test.ts": {
+    "linux": 887,
+    "win32": 1054
+  },
+  "apps/server/src/mcp/McpSseConformance.test.ts": {
+    "win32": 282,
+    "linux": 646
+  },
+  "apps/server/src/mcp/McpToolAccess.race.test.ts": {
+    "linux": 1071,
+    "win32": 1125
+  },
+  "apps/server/src/mcp/McpToolAccess.test.ts": {
+    "linux": 1055,
+    "win32": 296
+  },
+  "apps/server/src/mcp/McpWebhookTransport.test.ts": {
+    "win32": 43,
+    "linux": 64
+  },
+  "apps/server/src/mcp/OrchestratorMcpService.activity.test.ts": {
+    "linux": 216,
+    "win32": 142
+  },
+  "apps/server/src/mcp/OrchestratorMcpService.schedules.test.ts": {
+    "win32": 1181,
+    "linux": 952
+  },
+  "apps/server/src/mcp/OrchestratorMcpService.test.ts": {
+    "linux": 11613,
+    "win32": 17697
+  },
+  "apps/server/src/mcp/OrchestratorMcpToolkit.integration.test.ts": {
+    "linux": 11305,
+    "win32": 20501
+  },
+  "apps/server/src/mcp/PreviewAutomationBroker.test.ts": {
+    "linux": 310,
+    "win32": 87
+  },
+  "apps/server/src/mcp/ReviewAssignmentRegistry.test.ts": {
+    "win32": 100,
+    "linux": 158
+  },
+  "apps/server/src/mcp/TaskCancelNativeSubagent.integration.test.ts": {
+    "linux": 50089,
+    "win32": 36525
+  },
+  "apps/server/src/mcp/TaskCancelUsageLimit.integration.test.ts": {
+    "win32": 18254,
+    "linux": 8075
+  },
+  "apps/server/src/mcp/WorktreeMcpService.test.ts": {
+    "linux": 1721,
+    "win32": 4642
+  },
+  "apps/server/src/mcp/advertisedJsonSchema.test.ts": {
+    "win32": 79,
+    "linux": 176
+  },
+  "apps/server/src/mcp/delegatedLaunchRefusal.test.ts": {
+    "win32": 5,
+    "linux": 7
+  },
+  "apps/server/src/mcp/delegatedTaskModes.test.ts": {
+    "win32": 15,
+    "linux": 21
+  },
+  "apps/server/src/mcp/linkOrigin.test.ts": {
+    "win32": 1650,
+    "linux": 2044
+  },
+  "apps/server/src/mcp/orchestratorUsage.test.ts": {
+    "win32": 14,
+    "linux": 25
+  },
+  "apps/server/src/mcp/reviewCarryForward.test.ts": {
+    "win32": 8824,
+    "linux": 1883
+  },
+  "apps/server/src/mcp/reviewRebaseCheck.test.ts": {
+    "win32": 17940,
+    "linux": 3464
+  },
+  "apps/server/src/mcp/settleGate.test.ts": {
+    "win32": 34,
+    "linux": 160
+  },
+  "apps/server/src/mcp/threadAccess.test.ts": {
+    "win32": 11,
+    "linux": 22
+  },
+  "apps/server/src/mcp/toolTextArguments.test.ts": {
+    "win32": 4,
+    "linux": 42
+  },
+  "apps/server/src/mcp/toolkits.testkit.test.ts": {
+    "win32": 17,
+    "linux": 80
+  },
+  "apps/server/src/mcp/toolkits/core.test.ts": {
+    "linux": 5720,
+    "win32": 14697
+  },
+  "apps/server/src/mcp/toolkits/device/handlers.test.ts": {
+    "linux": 18,
+    "win32": 11
+  },
+  "apps/server/src/mcp/toolkits/environment/handlers.test.ts": {
+    "linux": 434,
+    "win32": 323
+  },
+  "apps/server/src/mcp/toolkits/issues/handlers.test.ts": {
+    "win32": 188,
+    "linux": 307
+  },
+  "apps/server/src/mcp/toolkits/orchestrator/tools.test.ts": {
+    "win32": 30,
+    "linux": 65
+  },
+  "apps/server/src/mcp/toolkits/preview/handlers.test.ts": {
+    "linux": 64,
+    "win32": 57
+  },
+  "apps/server/src/mcp/toolkits/preview/tools.test.ts": {
+    "linux": 36,
+    "win32": 13
+  },
+  "apps/server/src/mcp/toolkits/previewControls/handlers.test.ts": {
+    "linux": 178,
+    "win32": 38
+  },
+  "apps/server/src/mcp/toolkits/project/handlers.test.ts": {
+    "linux": 8769,
+    "win32": 14602
+  },
+  "apps/server/src/mcp/toolkits/providerMcp/handlers.test.ts": {
+    "win32": 19,
+    "linux": 73
+  },
+  "apps/server/src/mcp/toolkits/pullRequests/handlers.test.ts": {
+    "linux": 565,
+    "win32": 232
+  },
+  "apps/server/src/mcp/toolkits/terminal/handlers.test.ts": {
+    "win32": 931,
+    "linux": 944
+  },
+  "apps/server/src/mcp/toolkits/theme/handlers.test.ts": {
+    "win32": 16,
+    "linux": 77
+  },
+  "apps/server/src/mcp/toolkits/workflow/handlers.test.ts": {
+    "win32": 45,
+    "linux": 76
+  },
+  "apps/server/src/mcp/toolkits/workflow/tools.test.ts": {
+    "win32": 4,
+    "linux": 17
+  },
+  "apps/server/src/mcp/toolkits/worktree/handlers.test.ts": {
+    "win32": 19479,
+    "linux": 5400
+  },
+  "apps/server/src/mcpApps/McpAppModelContext.test.ts": {
+    "linux": 594,
+    "win32": 386
+  },
+  "apps/server/src/mcpApps/McpAppRequests.test.ts": {
+    "linux": 58,
+    "win32": 15
+  },
+  "apps/server/src/milestones/MilestoneEvents.test.ts": {
+    "win32": 647,
+    "linux": 1331
+  },
+  "apps/server/src/milestones/MilestoneHub.test.ts": {
+    "win32": 38,
+    "linux": 67
+  },
+  "apps/server/src/milestones/OrchestrationMilestones.test.ts": {
+    "win32": 1220,
+    "linux": 943
+  },
+  "apps/server/src/monitoring/IncidentFixes.test.ts": {
+    "win32": 789,
+    "linux": 1057
+  },
+  "apps/server/src/monitoring/MonitoringFixChats.test.ts": {
+    "win32": 1277,
+    "linux": 1423
+  },
+  "apps/server/src/monitoring/MonitoringFixOutcome.test.ts": {
+    "win32": 622,
+    "linux": 902
+  },
+  "apps/server/src/monitoring/MonitoringService.test.ts": {
+    "win32": 1170,
+    "linux": 1653
+  },
+  "apps/server/src/monitoring/ThreadAnalyzer.test.ts": {
+    "win32": 69,
+    "linux": 139
+  },
+  "apps/server/src/observability/ClientConnectionLog.test.ts": {
+    "win32": 18,
+    "linux": 45
+  },
+  "apps/server/src/observability/CrashRecorder.test.ts": {
+    "win32": 4892,
+    "linux": 6090
+  },
+  "apps/server/src/observability/DefectReporter.test.ts": {
+    "linux": 27,
+    "win32": 13
+  },
+  "apps/server/src/observability/EventLoopMonitor.test.ts": {
+    "win32": 3536,
+    "linux": 3576
+  },
+  "apps/server/src/observability/HeapAttribution.test.ts": {
+    "win32": 15,
+    "linux": 65
+  },
+  "apps/server/src/observability/Metrics.test.ts": {
+    "win32": 17,
+    "linux": 64
+  },
+  "apps/server/src/observability/OtlpEndpointCheck.test.ts": {
+    "linux": 135,
+    "win32": 98
+  },
+  "apps/server/src/observability/OtlpExportFailures.test.ts": {
+    "win32": 14,
+    "linux": 19
+  },
+  "apps/server/src/observability/ProviderAuthTrace.test.ts": {
+    "win32": 82,
+    "linux": 104
+  },
+  "apps/server/src/observability/RpcInstrumentation.test.ts": {
+    "win32": 8,
+    "linux": 13
+  },
+  "apps/server/src/observability/securityKill.test.ts": {
+    "win32": 15,
+    "linux": 30
+  },
+  "apps/server/src/orchestration-v2/AccountRouting.test.ts": {
+    "win32": 1815,
+    "linux": 2794
+  },
+  "apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts": {
+    "linux": 73153,
+    "win32": 71118
+  },
+  "apps/server/src/orchestration-v2/Adapters/AcpRegistryAdapterV2.test.ts": {
+    "linux": 14972,
+    "win32": 24483
+  },
+  "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts": {
+    "linux": 39824,
+    "win32": 49318
+  },
+  "apps/server/src/orchestration-v2/Adapters/AutoEffortVerification.test.ts": {
+    "win32": 111,
+    "linux": 112
+  },
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts": {
+    "win32": 14016,
+    "linux": 199849
+  },
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts": {
+    "linux": 7157,
+    "win32": 1635
+  },
+  "apps/server/src/orchestration-v2/Adapters/ClaudeTaskOutputTail.test.ts": {
+    "win32": 795,
+    "linux": 819
+  },
+  "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.test.ts": {
+    "linux": 11366,
+    "win32": 13067
+  },
+  "apps/server/src/orchestration-v2/Adapters/FxAdapterV2.test.ts": {
+    "win32": 2591,
+    "linux": 1519
+  },
+  "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.test.ts": {
+    "win32": 529,
+    "linux": 636
+  },
+  "apps/server/src/orchestration-v2/Adapters/KiroAdapterV2.test.ts": {
+    "win32": 3810,
+    "linux": 2963
+  },
+  "apps/server/src/orchestration-v2/Adapters/OpenCode2AdapterV2.test.ts": {
+    "linux": 7252,
+    "win32": 2826
+  },
+  "apps/server/src/orchestration-v2/Adapters/ProviderTextDeltaCoalescer.test.ts": {
+    "win32": 10,
+    "linux": 16
+  },
+  "apps/server/src/orchestration-v2/Adapters/claudeWorkflowProgress.test.ts": {
+    "win32": 9,
+    "linux": 20
+  },
+  "apps/server/src/orchestration-v2/AttachmentClaims.test.ts": {
+    "win32": 90,
+    "linux": 173
+  },
+  "apps/server/src/orchestration-v2/AutoDecisionRecord.test.ts": {
+    "win32": 1295,
+    "linux": 1684
+  },
+  "apps/server/src/orchestration-v2/AutoQuotaHistory.test.ts": {
+    "win32": 1433,
+    "linux": 1559
+  },
+  "apps/server/src/orchestration-v2/AutoQuotaShadow.test.ts": {
+    "win32": 1507,
+    "linux": 2539
+  },
+  "apps/server/src/orchestration-v2/AutoWorkflowDemand.test.ts": {
+    "win32": 706,
+    "linux": 1092
+  },
+  "apps/server/src/orchestration-v2/BackgroundWorkStop.integration.test.ts": {
+    "linux": 11906,
+    "win32": 28935
+  },
+  "apps/server/src/orchestration-v2/CheckpointCaptureService.test.ts": {
+    "linux": 9603,
+    "win32": 22212
+  },
+  "apps/server/src/orchestration-v2/CheckpointRestoreSafety.test.ts": {
+    "linux": 211,
+    "win32": 121
+  },
+  "apps/server/src/orchestration-v2/CheckpointRollbackService.taskFolder.test.ts": {
+    "win32": 134581,
+    "linux": 69965
+  },
+  "apps/server/src/orchestration-v2/CheckpointRollbackService.test.ts": {
+    "linux": 1682,
+    "win32": 1543
+  },
+  "apps/server/src/orchestration-v2/CheckpointScopeOwnership.test.ts": {
+    "linux": 826,
+    "win32": 1128
+  },
+  "apps/server/src/orchestration-v2/CheckpointService.test.ts": {
+    "win32": 559,
+    "linux": 844
+  },
+  "apps/server/src/orchestration-v2/ClaudeAutomaticDelivery.integration.test.ts": {
+    "linux": 15110,
+    "win32": 34288
+  },
+  "apps/server/src/orchestration-v2/CommandOutputHub.test.ts": {
+    "win32": 1341,
+    "linux": 1334
+  },
+  "apps/server/src/orchestration-v2/CommandPolicy.test.ts": {
+    "linux": 23,
+    "win32": 12
+  },
+  "apps/server/src/orchestration-v2/ContextHandoffBudget.test.ts": {
+    "win32": 295,
+    "linux": 540
+  },
+  "apps/server/src/orchestration-v2/ContextHandoffService.test.ts": {
+    "win32": 40,
+    "linux": 83
+  },
+  "apps/server/src/orchestration-v2/DelegateProgress.test.ts": {
+    "win32": 62,
+    "linux": 129
+  },
+  "apps/server/src/orchestration-v2/DelegatedChildParking.test.ts": {
+    "win32": 9794,
+    "linux": 5764
+  },
+  "apps/server/src/orchestration-v2/DelegatedChildTerminalRetry.test.ts": {
+    "win32": 20498,
+    "linux": 14873
+  },
+  "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts": {
+    "linux": 8356,
+    "win32": 5189
+  },
+  "apps/server/src/orchestration-v2/DelegatedNoProgress.test.ts": {
+    "win32": 59453,
+    "linux": 56846
+  },
+  "apps/server/src/orchestration-v2/DelegatedReviewRounds.test.ts": {
+    "win32": 6132,
+    "linux": 7404
+  },
+  "apps/server/src/orchestration-v2/DelegatedWorkKey.test.ts": {
+    "win32": 21,
+    "linux": 52
+  },
+  "apps/server/src/orchestration-v2/DemandBudget.test.ts": {
+    "win32": 3923,
+    "linux": 3926
+  },
+  "apps/server/src/orchestration-v2/DispatchModeLimit.test.ts": {
+    "linux": 1343,
+    "win32": 1351
+  },
+  "apps/server/src/orchestration-v2/EffectWorker.test.ts": {
+    "linux": 182,
+    "win32": 64
+  },
+  "apps/server/src/orchestration-v2/EventSink.test.ts": {
+    "win32": 741,
+    "linux": 873
+  },
+  "apps/server/src/orchestration-v2/FoundationPersistence.test.ts": {
+    "linux": 12900,
+    "win32": 6882
+  },
+  "apps/server/src/orchestration-v2/GuestShare.test.ts": {
+    "win32": 2085,
+    "linux": 2072
+  },
+  "apps/server/src/orchestration-v2/IdleCompaction.test.ts": {
+    "win32": 34,
+    "linux": 79
+  },
+  "apps/server/src/orchestration-v2/LiveStreamBudget.test.ts": {
+    "win32": 33,
+    "linux": 63
+  },
+  "apps/server/src/orchestration-v2/MemoryAdmissionQueue.test.ts": {
+    "win32": 1575,
+    "linux": 3130
+  },
+  "apps/server/src/orchestration-v2/NativeChildWorkQuery.test.ts": {
+    "win32": 86,
+    "linux": 131
+  },
+  "apps/server/src/orchestration-v2/NetworkRecoveryWorker.test.ts": {
+    "win32": 32,
+    "linux": 206
+  },
+  "apps/server/src/orchestration-v2/NoOpTurns.test.ts": {
+    "win32": 7,
+    "linux": 11
+  },
+  "apps/server/src/orchestration-v2/OpenCode2OrchestratorV2.integration.test.ts": {
+    "linux": 17484,
+    "win32": 34497
+  },
+  "apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts": {
+    "linux": 6018,
+    "win32": 4961
+  },
+  "apps/server/src/orchestration-v2/Orchestrator.migration.test.ts": {
+    "linux": 4,
+    "win32": 3
+  },
+  "apps/server/src/orchestration-v2/Orchestrator.receipt-race.test.ts": {
+    "win32": 1246,
+    "linux": 1089
+  },
+  "apps/server/src/orchestration-v2/ParkedWork.test.ts": {
+    "win32": 79717,
+    "linux": 28430
+  },
+  "apps/server/src/orchestration-v2/PhoneClientCompat.test.ts": {
+    "win32": 10,
+    "linux": 167
+  },
+  "apps/server/src/orchestration-v2/PrepaidCreditSpend.test.ts": {
+    "win32": 716,
+    "linux": 843
+  },
+  "apps/server/src/orchestration-v2/ProjectCommands.test.ts": {
+    "win32": 8,
+    "linux": 20
+  },
+  "apps/server/src/orchestration-v2/ProjectSettingsUpgrade.integration.test.ts": {
+    "linux": 1920,
+    "win32": 2848
+  },
+  "apps/server/src/orchestration-v2/ProjectStore.test.ts": {
+    "win32": 1047,
+    "linux": 884
+  },
+  "apps/server/src/orchestration-v2/ProjectionControlReads.test.ts": {
+    "linux": 837,
+    "win32": 799
+  },
+  "apps/server/src/orchestration-v2/ProjectionMaintenance.test.ts": {
+    "win32": 699,
+    "linux": 3337
+  },
+  "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts": {
+    "linux": 1756,
+    "win32": 1704
+  },
+  "apps/server/src/orchestration-v2/ProjectionSettlement.test.ts": {
+    "linux": 1041,
+    "win32": 1352
+  },
+  "apps/server/src/orchestration-v2/ProjectionStore.test.ts": {
+    "linux": 20133,
+    "win32": 15597
+  },
+  "apps/server/src/orchestration-v2/ProviderAdapterRegistry.test.ts": {
+    "win32": 27,
+    "linux": 66
+  },
+  "apps/server/src/orchestration-v2/ProviderCommitBatch.test.ts": {
+    "win32": 147,
+    "linux": 234
+  },
+  "apps/server/src/orchestration-v2/ProviderContinuationService.test.ts": {
+    "linux": 205,
+    "win32": 57
+  },
+  "apps/server/src/orchestration-v2/ProviderEventIngestor.test.ts": {
+    "linux": 2448,
+    "win32": 4730
+  },
+  "apps/server/src/orchestration-v2/ProviderEventStoreBarrier.integration.test.ts": {
+    "win32": 1619,
+    "linux": 1821
+  },
+  "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.regression.test.ts": {
+    "linux": 57,
+    "win32": 17
+  },
+  "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts": {
+    "linux": 359,
+    "win32": 110
+  },
+  "apps/server/src/orchestration-v2/ProviderSessionManager.test.ts": {
+    "linux": 6600,
+    "win32": 5569
+  },
+  "apps/server/src/orchestration-v2/ProviderSessionTransitionPolicy.test.ts": {
+    "linux": 40,
+    "win32": 4
+  },
+  "apps/server/src/orchestration-v2/ProviderSwitchService.test.ts": {
+    "linux": 28,
+    "win32": 19
+  },
+  "apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts": {
+    "linux": 128,
+    "win32": 29
+  },
+  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts": {
+    "linux": 142229,
+    "win32": 435205
+  },
+  "apps/server/src/orchestration-v2/PullRequestSyncReactor.test.ts": {
+    "linux": 2825,
+    "win32": 1969
+  },
+  "apps/server/src/orchestration-v2/QueuedRunOrder.test.ts": {
+    "win32": 7,
+    "linux": 19
+  },
+  "apps/server/src/orchestration-v2/RecoveryResumeGuard.test.ts": {
+    "win32": 80052,
+    "linux": 42232
+  },
+  "apps/server/src/orchestration-v2/RemoteDelegatedTask.test.ts": {
+    "win32": 1807,
+    "linux": 2813
+  },
+  "apps/server/src/orchestration-v2/RepoCapWakeQueue.test.ts": {
+    "win32": 42822,
+    "linux": 47937
+  },
+  "apps/server/src/orchestration-v2/RepoSlotReservationWaker.test.ts": {
+    "win32": 1542,
+    "linux": 1691
+  },
+  "apps/server/src/orchestration-v2/ResetCreditRedemption.test.ts": {
+    "win32": 22,
+    "linux": 52
+  },
+  "apps/server/src/orchestration-v2/RestartBackgroundNote.test.ts": {
+    "win32": 13,
+    "linux": 41
+  },
+  "apps/server/src/orchestration-v2/RestartContinuation.test.ts": {
+    "linux": 301,
+    "win32": 134
+  },
+  "apps/server/src/orchestration-v2/RunAbort.test.ts": {
+    "win32": 23,
+    "linux": 63
+  },
+  "apps/server/src/orchestration-v2/RunCompletionReads.test.ts": {
+    "linux": 800,
+    "win32": 577
+  },
+  "apps/server/src/orchestration-v2/RunExecutionService.test.ts": {
+    "linux": 856,
+    "win32": 404
+  },
+  "apps/server/src/orchestration-v2/RunFinalizationQueue.test.ts": {
+    "win32": 738,
+    "linux": 803
+  },
+  "apps/server/src/orchestration-v2/RunFinalizationService.test.ts": {
+    "linux": 289,
+    "win32": 796
+  },
+  "apps/server/src/orchestration-v2/RunLoopGuard.test.ts": {
+    "win32": 163,
+    "linux": 260
+  },
+  "apps/server/src/orchestration-v2/RunMetrics.test.ts": {
+    "win32": 760,
+    "linux": 708
+  },
+  "apps/server/src/orchestration-v2/RuntimePolicy.test.ts": {
+    "win32": 1026,
+    "linux": 853
+  },
+  "apps/server/src/orchestration-v2/RuntimeRequestService.test.ts": {
+    "linux": 14,
+    "win32": 9
+  },
+  "apps/server/src/orchestration-v2/SecretRequestRecord.test.ts": {
+    "win32": 938,
+    "linux": 1099
+  },
+  "apps/server/src/orchestration-v2/SelectionRestart.integration.test.ts": {
+    "linux": 19528,
+    "win32": 44107
+  },
+  "apps/server/src/orchestration-v2/ShellStream.test.ts": {
+    "linux": 83,
+    "win32": 33
+  },
+  "apps/server/src/orchestration-v2/SteeringCompletion.integration.test.ts": {
+    "linux": 22808,
+    "win32": 17225
+  },
+  "apps/server/src/orchestration-v2/SubagentProjection.test.ts": {
+    "win32": 425,
+    "linux": 1023
+  },
+  "apps/server/src/orchestration-v2/ThreadDeletion.test.ts": {
+    "linux": 28,
+    "win32": 14
+  },
+  "apps/server/src/orchestration-v2/ThreadFind.test.ts": {
+    "linux": 2482,
+    "win32": 2341
+  },
+  "apps/server/src/orchestration-v2/ThreadFolderService.test.ts": {
+    "win32": 1116,
+    "linux": 858
+  },
+  "apps/server/src/orchestration-v2/ThreadFork.execution.test.ts": {
+    "linux": 3466,
+    "win32": 5232
+  },
+  "apps/server/src/orchestration-v2/ThreadForkService.test.ts": {
+    "win32": 13,
+    "linux": 66
+  },
+  "apps/server/src/orchestration-v2/ThreadIssueService.test.ts": {
+    "win32": 1003,
+    "linux": 915
+  },
+  "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": {
+    "linux": 54750,
+    "win32": 79750
+  },
+  "apps/server/src/orchestration-v2/ThreadLiveEventCoalescer.test.ts": {
+    "win32": 91,
+    "linux": 172
+  },
+  "apps/server/src/orchestration-v2/ThreadManagementService.test.ts": {
+    "linux": 1666,
+    "win32": 1059
+  },
+  "apps/server/src/orchestration-v2/ThreadMessageIntake.test.ts": {
+    "linux": 197,
+    "win32": 130
+  },
+  "apps/server/src/orchestration-v2/ThreadPullRequestService.test.ts": {
+    "linux": 961,
+    "win32": 511
+  },
+  "apps/server/src/orchestration-v2/ThreadSearch.test.ts": {
+    "linux": 3705,
+    "win32": 3045
+  },
+  "apps/server/src/orchestration-v2/ThreadSettlementService.test.ts": {
+    "linux": 2179,
+    "win32": 1178
+  },
+  "apps/server/src/orchestration-v2/ThreadStop.test.ts": {
+    "linux": 13293,
+    "win32": 21323
+  },
+  "apps/server/src/orchestration-v2/ThreadStream.test.ts": {
+    "win32": 58,
+    "linux": 99
+  },
+  "apps/server/src/orchestration-v2/ThreadTitleRegenerationService.test.ts": {
+    "linux": 4381,
+    "win32": 4213
+  },
+  "apps/server/src/orchestration-v2/ThreadTransportPerformance.test.ts": {
+    "win32": 8,
+    "linux": 26
+  },
+  "apps/server/src/orchestration-v2/TurnItemCompaction.test.ts": {
+    "win32": 1888,
+    "linux": 1589
+  },
+  "apps/server/src/orchestration-v2/TurnItemPositionStore.test.ts": {
+    "linux": 945,
+    "win32": 417
+  },
+  "apps/server/src/orchestration-v2/TurnStartReads.test.ts": {
+    "linux": 922,
+    "win32": 1098
+  },
+  "apps/server/src/orchestration-v2/UpdateDrainBarrier.test.ts": {
+    "win32": 2773,
+    "linux": 3399
+  },
+  "apps/server/src/orchestration-v2/UsageLimitRecoveryWorker.test.ts": {
+    "win32": 1262,
+    "linux": 1677
+  },
+  "apps/server/src/orchestration-v2/UserFacingErrors.test.ts": {
+    "win32": 21,
+    "linux": 142
+  },
+  "apps/server/src/orchestration-v2/WireProjection.test.ts": {
+    "win32": 70,
+    "linux": 223
+  },
+  "apps/server/src/orchestration-v2/WorktreeBranchSync.test.ts": {
+    "win32": 17,
+    "linux": 42
+  },
+  "apps/server/src/orchestration-v2/WorktreeSetupRetry.test.ts": {
+    "win32": 2193,
+    "linux": 2628
+  },
+  "apps/server/src/orchestration-v2/assistantStreaming.test.ts": {
+    "win32": 14,
+    "linux": 29
+  },
+  "apps/server/src/orchestration-v2/autoCoordinatorAccount.test.ts": {
+    "win32": 16,
+    "linux": 72
+  },
+  "apps/server/src/orchestration-v2/autoQuotaCapacity.test.ts": {
+    "win32": 50,
+    "linux": 98
+  },
+  "apps/server/src/orchestration-v2/autoQuotaPolicy.test.ts": {
+    "win32": 47,
+    "linux": 143
+  },
+  "apps/server/src/orchestration-v2/autoQuotaReplay.test.ts": {
+    "win32": 12,
+    "linux": 57
+  },
+  "apps/server/src/orchestration-v2/autoQuotaReport.test.ts": {
+    "win32": 7,
+    "linux": 28
+  },
+  "apps/server/src/orchestration-v2/autoQuotaRetry.test.ts": {
+    "win32": 1094,
+    "linux": 1829
+  },
+  "apps/server/src/orchestration-v2/autoWorkflowProtection.test.ts": {
+    "win32": 10,
+    "linux": 14
+  },
+  "apps/server/src/orchestration-v2/boundedSnapshotTransport.test.ts": {
+    "linux": 1477,
+    "win32": 956
+  },
+  "apps/server/src/orchestration-v2/changeRequestCommands.test.ts": {
+    "win32": 2664,
+    "linux": 5994
+  },
+  "apps/server/src/orchestration-v2/chooseQuotaDestination.test.ts": {
+    "win32": 18753,
+    "linux": 18454
+  },
+  "apps/server/src/orchestration-v2/committedBranches.test.ts": {
+    "win32": 42672,
+    "linux": 9713
+  },
+  "apps/server/src/orchestration-v2/http.test.ts": {
+    "win32": 6749,
+    "linux": 10607
+  },
+  "apps/server/src/orchestration-v2/legacy/LegacyV1Cutover.integration.test.ts": {
+    "linux": 3864,
+    "win32": 6099
+  },
+  "apps/server/src/orchestration-v2/legacy/LegacyV1ThreadImporter.test.ts": {
+    "linux": 8715,
+    "win32": 6694
+  },
+  "apps/server/src/orchestration-v2/missingWorktreeBranch.test.ts": {
+    "win32": 41269,
+    "linux": 7095
+  },
+  "apps/server/src/orchestration-v2/modelSwitch.test.ts": {
+    "win32": 5,
+    "linux": 20
+  },
+  "apps/server/src/orchestration-v2/pullRequestWatch.test.ts": {
+    "win32": 18,
+    "linux": 61
+  },
+  "apps/server/src/orchestration-v2/remoteBranches.test.ts": {
+    "win32": 26,
+    "linux": 63
+  },
+  "apps/server/src/orchestration-v2/runOutput.test.ts": {
+    "win32": 14,
+    "linux": 38
+  },
+  "apps/server/src/orchestration-v2/runtimeLayer.test.ts": {
+    "linux": 105723,
+    "win32": 96754
+  },
+  "apps/server/src/orchestration-v2/testkit/AcpRegistryReplayFixtures.integration.test.ts": {
+    "linux": 7250,
+    "win32": 9653
+  },
+  "apps/server/src/orchestration-v2/testkit/ClaudeReplayFixtures.integration.test.ts": {
+    "linux": 54596,
+    "win32": 25235
+  },
+  "apps/server/src/orchestration-v2/testkit/CodexReplayFixtures.integration.test.ts": {
+    "linux": 47172,
+    "win32": 68972
+  },
+  "apps/server/src/orchestration-v2/testkit/CursorReplayFixtures.integration.test.ts": {
+    "linux": 7957,
+    "win32": 4477
+  },
+  "apps/server/src/orchestration-v2/testkit/DetachedCodexAdoption.integration.test.ts": {
+    "linux": 9843
+  },
+  "apps/server/src/orchestration-v2/testkit/FxReplayFixtures.integration.test.ts": {
+    "win32": 6301,
+    "linux": 8400
+  },
+  "apps/server/src/orchestration-v2/testkit/GrokReplayFixtures.integration.test.ts": {
+    "linux": 9088,
+    "win32": 6732
+  },
+  "apps/server/src/orchestration-v2/testkit/KiroReplayFixtures.integration.test.ts": {
+    "win32": 7582,
+    "linux": 9008
+  },
+  "apps/server/src/orchestration-v2/testkit/MuseReplayFixtures.integration.test.ts": {
+    "linux": 9912,
+    "win32": 15016
+  },
+  "apps/server/src/orchestration-v2/testkit/OpenCode2PendingSnapshots.evidence.test.ts": {
+    "win32": 4895,
+    "linux": 3866
+  },
+  "apps/server/src/orchestration-v2/testkit/OpenCodeReplayFixtures.integration.test.ts": {
+    "linux": 12473,
+    "win32": 9347
+  },
+  "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRecovery.integration.test.ts": {
+    "linux": 28164,
+    "win32": 15902
+  },
+  "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRestartBackgroundNote.integration.test.ts": {
+    "linux": 56065,
+    "win32": 6460
+  },
+  "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRestartBeforePrompt.integration.test.ts": {
+    "win32": 6017,
+    "linux": 6583
+  },
+  "apps/server/src/orchestration-v2/testkit/PiReplayFixtures.integration.test.ts": {
+    "linux": 8668,
+    "win32": 17406
+  },
+  "apps/server/src/orchestration-v2/testkit/ProviderReplayHarness.test.ts": {
+    "win32": 26,
+    "linux": 70
+  },
+  "apps/server/src/orchestration-v2/testkit/ProviderSwitch.integration.test.ts": {
+    "linux": 32222,
+    "win32": 17438
+  },
+  "apps/server/src/orchestration-v2/testkit/RejectedLoginFailover.integration.test.ts": {
+    "win32": 7646,
+    "linux": 8716
+  },
+  "apps/server/src/orchestration-v2/testkit/StoppedRunRecovery.integration.test.ts": {
+    "win32": 1633,
+    "linux": 6241
+  },
+  "apps/server/src/orchestration-v2/testkit/ThreadFork.integration.test.ts": {
+    "linux": 21230,
+    "win32": 20143
+  },
+  "apps/server/src/orchestration-v2/testkit/ThreadMergeBack.integration.test.ts": {
+    "linux": 12382,
+    "win32": 20630
+  },
+  "apps/server/src/orchestration-v2/threadHistoryPaging.test.ts": {
+    "win32": 78,
+    "linux": 220
+  },
+  "apps/server/src/orchestration-v2/threadSnapshotBody.test.ts": {
+    "win32": 2912,
+    "linux": 3158
+  },
+  "apps/server/src/orchestration-v2/toolOutputImageBytes.test.ts": {
+    "win32": 256,
+    "linux": 418
+  },
+  "apps/server/src/orchestration-v2/workflowAgentAnswers.test.ts": {
+    "win32": 4,
+    "linux": 12
+  },
+  "apps/server/src/orchestration-v2/workflowAgentTranscript.test.ts": {
+    "win32": 17,
+    "linux": 51
+  },
+  "apps/server/src/orchestration-v2/workflowRefusal.test.ts": {
+    "win32": 9,
+    "linux": 34
+  },
+  "apps/server/src/orchestration-v2/workflowScriptQuery.test.ts": {
+    "linux": 75,
+    "win32": 12
+  },
+  "apps/server/src/os-jank.test.ts": {
+    "win32": 37,
+    "linux": 115
+  },
+  "apps/server/src/outboundHttp.test.ts": {
+    "win32": 90,
+    "linux": 129
+  },
+  "apps/server/src/peer/AdmissionJournal.test.ts": {
+    "win32": 198,
+    "linux": 165
+  },
+  "apps/server/src/peer/AdmissionStartPaths.test.ts": {
+    "win32": 144,
+    "linux": 175
+  },
+  "apps/server/src/peer/ImplementationGates.test.ts": {
+    "win32": 5,
+    "linux": 7
+  },
+  "apps/server/src/peer/LandCommand.test.ts": {
+    "win32": 6,
+    "linux": 17
+  },
+  "apps/server/src/peer/MachinePlacement.test.ts": {
+    "win32": 371,
+    "linux": 581
+  },
+  "apps/server/src/peer/PeerClientPairing.test.ts": {
+    "win32": 1574,
+    "linux": 2126
+  },
+  "apps/server/src/peer/PeerFailure.test.ts": {
+    "win32": 37,
+    "linux": 91
+  },
+  "apps/server/src/peer/PeerForwarding.test.ts": {
+    "win32": 9331,
+    "linux": 10314
+  },
+  "apps/server/src/peer/PeerLinkBack.test.ts": {
+    "win32": 2239,
+    "linux": 3735
+  },
+  "apps/server/src/peer/PeerLinkRequests.test.ts": {
+    "win32": 6022,
+    "linux": 7943
+  },
+  "apps/server/src/peer/PeerLinks.test.ts": {
+    "win32": 6657,
+    "linux": 8643
+  },
+  "apps/server/src/peer/PeerMcpClient.test.ts": {
+    "win32": 2955,
+    "linux": 2989
+  },
+  "apps/server/src/peer/PeerThreadRelay.test.ts": {
+    "win32": 1526,
+    "linux": 1441
+  },
+  "apps/server/src/peer/RemoteDelegation.test.ts": {
+    "win32": 73688,
+    "linux": 102260
+  },
+  "apps/server/src/peer/RepoCapTuner.test.ts": {
+    "win32": 221,
+    "linux": 261
+  },
+  "apps/server/src/peer/RepoCapTuning.test.ts": {
+    "win32": 7,
+    "linux": 16
+  },
+  "apps/server/src/peer/RepoConcurrencyAdmission.test.ts": {
+    "win32": 12775,
+    "linux": 172662
+  },
+  "apps/server/src/peer/RepoSlotReservations.test.ts": {
+    "win32": 799,
+    "linux": 781
+  },
+  "apps/server/src/peer/ThreadIntent.test.ts": {
+    "win32": 91,
+    "linux": 9164
+  },
+  "apps/server/src/persistence/CodeShipMigrations/007_SharedSettingVersionDriver.test.ts": {
+    "win32": 540,
+    "linux": 1311
+  },
+  "apps/server/src/persistence/CodeShipMigrations/011_ScheduledTaskLastRunOccurrence.test.ts": {
+    "win32": 374,
+    "linux": 765
+  },
+  "apps/server/src/persistence/CodeShipMigrations/012_ScheduledTaskRunFailoverReason.test.ts": {
+    "win32": 325,
+    "linux": 689
+  },
+  "apps/server/src/persistence/CodeShipMigrations/014_CompactOrchestrationIds.test.ts": {
+    "win32": 1393,
+    "linux": 1235
+  },
+  "apps/server/src/persistence/CodeShipMigrations/017_PullRequestReviewGuideLanguages.test.ts": {
+    "win32": 495,
+    "linux": 757
+  },
+  "apps/server/src/persistence/CodeShipMigrations/020_NodePayloadWithoutColumnKeys.test.ts": {
+    "win32": 422,
+    "linux": 754
+  },
+  "apps/server/src/persistence/CodeShipMigrations/023_TurnItemPayloadWithoutColumnKeys.test.ts": {
+    "win32": 383,
+    "linux": 881
+  },
+  "apps/server/src/persistence/CodeShipMigrations/027_MonitoringAnalysesSettleStamp.test.ts": {
+    "win32": 372,
+    "linux": 795
+  },
+  "apps/server/src/persistence/CodeShipMigrations/032_ThreadPreferences.test.ts": {
+    "win32": 372,
+    "linux": 605
+  },
+  "apps/server/src/persistence/CodeShipMigrations/033_ScheduledTaskLastRunId.test.ts": {
+    "win32": 484,
+    "linux": 625
+  },
+  "apps/server/src/persistence/CodeShipMigrations/047_ProviderThreadPinnedSystemInstructions.test.ts": {
+    "win32": 382,
+    "linux": 489
+  },
+  "apps/server/src/persistence/CodeShipMigrations/051_SubagentsDropLaunchedFrom.test.ts": {
+    "win32": 299,
+    "linux": 719
+  },
+  "apps/server/src/persistence/CodeShipMigrations/054_PayloadIndexesJsonValid.test.ts": {
+    "win32": 379,
+    "linux": 653
+  },
+  "apps/server/src/persistence/CodeShipMigrations/060_WorkflowParticipantIndexJsonValid.test.ts": {
+    "win32": 1007,
+    "linux": 1307
+  },
+  "apps/server/src/persistence/CodeShipMigrations/064_LiveWorktreeIndexJsonValid.test.ts": {
+    "win32": 1293,
+    "linux": 1559
+  },
+  "apps/server/src/persistence/CodeShipMigrations/072_ClaudeLaunches.test.ts": {
+    "win32": 382,
+    "linux": 736
+  },
+  "apps/server/src/persistence/CodeShipMigrations/074_MonitoringFixChats.test.ts": {
+    "win32": 508,
+    "linux": 627
+  },
+  "apps/server/src/persistence/CodeShipMigrations/076_ResetFalseApiCreditEntrypointExhaustion.test.ts": {
+    "win32": 383,
+    "linux": 618
+  },
+  "apps/server/src/persistence/CodeShipMigrations/077_SubagentRunIndex.test.ts": {
+    "win32": 314,
+    "linux": 932
+  },
+  "apps/server/src/persistence/CodeShipMigrations/078_WorktreeOwnership.test.ts": {
+    "win32": 308,
+    "linux": 760
+  },
+  "apps/server/src/persistence/CodeShipMigrations/081_ThreadPullRequestLinksIndex.test.ts": {
+    "win32": 504,
+    "linux": 628
+  },
+  "apps/server/src/persistence/CodeShipMigrations/082_ApiCreditCheckUsage.test.ts": {
+    "win32": 388,
+    "linux": 794
+  },
+  "apps/server/src/persistence/CodeShipMigrations/088_ThreadWorkIdentity.test.ts": {
+    "win32": 21,
+    "linux": 81
+  },
+  "apps/server/src/persistence/CodeShipMigrations/104_SubagentsDropInheritedIssues.test.ts": {
+    "win32": 530,
+    "linux": 691
+  },
+  "apps/server/src/persistence/DatabaseMaintenance.test.ts": {
+    "win32": 5843,
+    "linux": 10201
+  },
+  "apps/server/src/persistence/DatabaseStorage.test.ts": {
+    "win32": 1250,
+    "linux": 1829
+  },
+  "apps/server/src/persistence/Errors.test.ts": {
+    "win32": 19,
+    "linux": 32
+  },
+  "apps/server/src/persistence/ManualStepReviews.test.ts": {
+    "win32": 1113,
+    "linux": 921
+  },
+  "apps/server/src/persistence/MigrationProgress.test.ts": {
+    "win32": 369,
+    "linux": 583
+  },
+  "apps/server/src/persistence/Migrations.previousRelease.test.ts": {
+    "win32": 254,
+    "linux": 1074
+  },
+  "apps/server/src/persistence/Migrations.test.ts": {
+    "linux": 13421,
+    "win32": 13962
+  },
+  "apps/server/src/persistence/Migrations/016_CanonicalizeModelSelections.test.ts": {
+    "win32": 81,
+    "linux": 156
+  },
+  "apps/server/src/persistence/Migrations/024_BackfillProjectionThreadShellSummary.test.ts": {
+    "linux": 80,
+    "win32": 46
+  },
+  "apps/server/src/persistence/Migrations/025_CleanupInvalidProjectionPendingApprovals.test.ts": {
+    "win32": 60,
+    "linux": 107
+  },
+  "apps/server/src/persistence/Migrations/026_CanonicalizeModelSelectionOptions.test.ts": {
+    "win32": 48,
+    "linux": 193
+  },
+  "apps/server/src/persistence/Migrations/027_028_ProviderInstanceIdColumns.test.ts": {
+    "win32": 63,
+    "linux": 136
+  },
+  "apps/server/src/persistence/Migrations/031_AuthAuthorizationScopes.test.ts": {
+    "win32": 53,
+    "linux": 129
+  },
+  "apps/server/src/persistence/Migrations/046_RepairAutomaticSettlementTimestamps.test.ts": {
+    "win32": 63,
+    "linux": 98
+  },
+  "apps/server/src/persistence/Migrations/049_ProjectionThreadsActiveOrderKey.test.ts": {
+    "linux": 198,
+    "win32": 54
+  },
+  "apps/server/src/persistence/Migrations/050_ProjectionThreadPullRequests.test.ts": {
+    "win32": 108,
+    "linux": 198
+  },
+  "apps/server/src/persistence/Migrations/051_ProjectionThreadMessageContext.test.ts": {
+    "linux": 166,
+    "win32": 66
+  },
+  "apps/server/src/persistence/Migrations/054_ProjectionThreadsAutoSettleDisabledAt.test.ts": {
+    "win32": 70,
+    "linux": 193
+  },
+  "apps/server/src/persistence/Migrations/055_OrchestrationV2.application-event-source.test.ts": {
+    "win32": 495,
+    "linux": 941
+  },
+  "apps/server/src/persistence/Migrations/057_ScheduledTaskWebhooks.test.ts": {
+    "linux": 306,
+    "win32": 91
+  },
+  "apps/server/src/persistence/Migrations/063_DropUnusedV1Projections.test.ts": {
+    "win32": 84,
+    "linux": 206
+  },
+  "apps/server/src/persistence/Migrations/064_CanonicalizeThreadPullRequestLinks.test.ts": {
+    "win32": 265,
+    "linux": 616
+  },
+  "apps/server/src/persistence/Migrations/066_RepairClientSettlementTimestamps.test.ts": {
+    "win32": 172,
+    "linux": 327
+  },
+  "apps/server/src/persistence/Migrations/069_ThreadMessageSearch.test.ts": {
+    "win32": 1767,
+    "linux": 1833
+  },
+  "apps/server/src/persistence/Migrations/075_SubagentDeliveryState.test.ts": {
+    "win32": 110,
+    "linux": 348
+  },
+  "apps/server/src/persistence/Migrations/077_RepairBooleanSettledOverride.test.ts": {
+    "win32": 150,
+    "linux": 189
+  },
+  "apps/server/src/persistence/Migrations/081_ProjectionMessageSearchText.test.ts": {
+    "win32": 217,
+    "linux": 451
+  },
+  "apps/server/src/persistence/Migrations/085_TurnItemCounts.test.ts": {
+    "win32": 494,
+    "linux": 757
+  },
+  "apps/server/src/persistence/Migrations/086_QueuedTurnInputIndex.test.ts": {
+    "win32": 703,
+    "linux": 1260
+  },
+  "apps/server/src/persistence/Migrations/087_ProjectionProjectsCustomTitle.test.ts": {
+    "win32": 390,
+    "linux": 717
+  },
+  "apps/server/src/persistence/Migrations/094_TurnItemMessageOrdinalIndex.test.ts": {
+    "win32": 127,
+    "linux": 249
+  },
+  "apps/server/src/persistence/Migrations/095_TurnItemInlineWorkOutput.test.ts": {
+    "win32": 117,
+    "linux": 318
+  },
+  "apps/server/src/persistence/Migrations/096_RepairStaleTitleRegeneration.test.ts": {
+    "win32": 180,
+    "linux": 457
+  },
+  "apps/server/src/persistence/Migrations/102_ThreadItemCounts.test.ts": {
+    "win32": 389,
+    "linux": 796
+  },
+  "apps/server/src/persistence/Migrations/103_IssueTrackerAdditionalScopes.test.ts": {
+    "win32": 394,
+    "linux": 768
+  },
+  "apps/server/src/persistence/Migrations/116_ForkHistoryMembership.test.ts": {
+    "win32": 500,
+    "linux": 625
+  },
+  "apps/server/src/persistence/OrchestrationEventStore.sequence.test.ts": {
+    "win32": 522,
+    "linux": 955
+  },
+  "apps/server/src/persistence/OrchestrationEventStore.test.ts": {
+    "linux": 1529,
+    "win32": 1281
+  },
+  "apps/server/src/persistence/RepositoryErrorCorrelation.test.ts": {
+    "win32": 771,
+    "linux": 781
+  },
+  "apps/server/src/persistence/Sqlite.test.ts": {
+    "win32": 22055,
+    "linux": 7911
+  },
+  "apps/server/src/persistence/TextGenerationUsage.test.ts": {
+    "win32": 721,
+    "linux": 931
+  },
+  "apps/server/src/persistence/initializeV2Database.test.ts": {
+    "linux": 3072,
+    "win32": 3603
+  },
+  "apps/server/src/persistence/reconcileV2PreviewMigration.test.ts": {
+    "linux": 1838,
+    "win32": 1743
+  },
+  "apps/server/src/policy/ManagedPolicy.test.ts": {
+    "win32": 209,
+    "linux": 488
+  },
+  "apps/server/src/policy/managedLimits.test.ts": {
+    "win32": 46,
+    "linux": 124
+  },
+  "apps/server/src/policy/policyTemplates.test.ts": {
+    "win32": 4,
+    "linux": 7
+  },
+  "apps/server/src/preview/DesktopBrowserChannel.test.ts": {
+    "win32": 52,
+    "linux": 201
+  },
+  "apps/server/src/preview/Manager.test.ts": {
+    "win32": 40,
+    "linux": 87
+  },
+  "apps/server/src/preview/PdfDocumentNavigation.test.ts": {
+    "win32": 4,
+    "linux": 8
+  },
+  "apps/server/src/preview/PortScanner.test.ts": {
+    "win32": 223,
+    "linux": 1031
+  },
+  "apps/server/src/preview/PreviewBrowser.test.ts": {
+    "win32": 122,
+    "linux": 191
+  },
+  "apps/server/src/preview/PreviewBrowserHost.test.ts": {
+    "win32": 18,
+    "linux": 54
+  },
+  "apps/server/src/preview/PreviewTunnel.test.ts": {
+    "win32": 88,
+    "linux": 143
+  },
+  "apps/server/src/preview/ServerBrowser.browser.test.ts": {
+    "win32": 3503,
+    "linux": 4755
+  },
+  "apps/server/src/preview/ServerBrowserContexts.browser.test.ts": {
+    "linux": 1023,
+    "win32": 1275
+  },
+  "apps/server/src/preview/ServerBrowserPage.browser.test.ts": {
+    "linux": 11258,
+    "win32": 8337
+  },
+  "apps/server/src/preview/ServerBrowserStream.test.ts": {
+    "linux": 272,
+    "win32": 157
+  },
+  "apps/server/src/preview/SessionControl.test.ts": {
+    "win32": 13,
+    "linux": 47
+  },
+  "apps/server/src/process/NonBlockingSpawner.test.ts": {
+    "linux": 420
+  },
+  "apps/server/src/process/SpawnWorker.test.ts": {
+    "win32": 4121,
+    "linux": 4951
+  },
+  "apps/server/src/process/WorkerProcessSpawner.test.ts": {
+    "win32": 9922,
+    "linux": 14898
+  },
+  "apps/server/src/process/agentScope.test.ts": {
+    "win32": 398,
+    "linux": 471
+  },
+  "apps/server/src/process/externalLauncher.test.ts": {
+    "win32": 2607,
+    "linux": 1032
+  },
+  "apps/server/src/process/powerShellScript.test.ts": {
+    "win32": 11,
+    "linux": 38
+  },
+  "apps/server/src/process/processTable.test.ts": {
+    "win32": 7,
+    "linux": 12
+  },
+  "apps/server/src/process/providerProcesses.test.ts": {
+    "linux": 524
+  },
+  "apps/server/src/process/serverMemory.test.ts": {
+    "win32": 800,
+    "linux": 5
+  },
+  "apps/server/src/process/serverPriority.test.ts": {
+    "win32": 46
+  },
+  "apps/server/src/process/windowsFolderHolders.test.ts": {
+    "win32": 6522,
+    "linux": 18
+  },
+  "apps/server/src/process/windowsVerbatimSpawn.test.ts": {
+    "win32": 8,
+    "linux": 29
+  },
+  "apps/server/src/processRunner.test.ts": {
+    "win32": 2162,
+    "linux": 7557
+  },
+  "apps/server/src/project/AgentConversationSync.test.ts": {
+    "win32": 32,
+    "linux": 52
+  },
+  "apps/server/src/project/AgentSessionImporter.test.ts": {
+    "linux": 2613,
+    "win32": 2054
+  },
+  "apps/server/src/project/AgentSessionJson.test.ts": {
+    "win32": 11,
+    "linux": 60
+  },
+  "apps/server/src/project/AgentSessionScanner.test.ts": {
+    "linux": 17265,
+    "win32": 12682
+  },
+  "apps/server/src/project/ManagedProjectFolders.test.ts": {
+    "linux": 2961,
+    "win32": 4621
+  },
+  "apps/server/src/project/ProjectCloneTracker.test.ts": {
+    "linux": 146,
+    "win32": 35
+  },
+  "apps/server/src/project/ProjectEnrichmentService.test.ts": {
+    "win32": 32,
+    "linux": 94
+  },
+  "apps/server/src/project/ProjectFaviconResolver.test.ts": {
+    "win32": 205,
+    "linux": 295
+  },
+  "apps/server/src/project/ProjectMutation.test.ts": {
+    "win32": 9,
+    "linux": 64
+  },
+  "apps/server/src/project/ProjectService.deletion.test.ts": {
+    "linux": 1240,
+    "win32": 1053
+  },
+  "apps/server/src/project/ProjectService.test.ts": {
+    "linux": 2199,
+    "win32": 2387
+  },
+  "apps/server/src/project/ProjectSetupScriptRunner.test.ts": {
+    "win32": 90,
+    "linux": 795
+  },
+  "apps/server/src/project/RepositoryIdentityResolver.test.ts": {
+    "win32": 21518,
+    "linux": 4641
+  },
+  "apps/server/src/project/T3ProjectFileLoader.test.ts": {
+    "win32": 14,
+    "linux": 95
+  },
+  "apps/server/src/project/WorktreeSetupTracker.test.ts": {
+    "linux": 43,
+    "win32": 27
+  },
+  "apps/server/src/project/worktreeContainer.test.ts": {
+    "win32": 3610,
+    "linux": 609
+  },
+  "apps/server/src/provider/AcpRegistryProbe.test.ts": {
+    "linux": 12261,
+    "win32": 11734
+  },
+  "apps/server/src/provider/AgentContextBudget.test.ts": {
+    "win32": 3521,
+    "linux": 1143
+  },
+  "apps/server/src/provider/AntigravityAuth.test.ts": {
+    "win32": 58,
+    "linux": 135
+  },
+  "apps/server/src/provider/AntigravityInstallation.test.ts": {
+    "win32": 824,
+    "linux": 4965
+  },
+  "apps/server/src/provider/AntigravityProvider.test.ts": {
+    "win32": 150,
+    "linux": 280
+  },
+  "apps/server/src/provider/ApiCreditBalance.test.ts": {
+    "win32": 1312,
+    "linux": 1459
+  },
+  "apps/server/src/provider/ApiCreditCheck.test.ts": {
+    "win32": 21,
+    "linux": 105
+  },
+  "apps/server/src/provider/ApiCreditRecovery.test.ts": {
+    "win32": 482,
+    "linux": 799
+  },
+  "apps/server/src/provider/ApiCreditStops.test.ts": {
+    "win32": 13,
+    "linux": 37
+  },
+  "apps/server/src/provider/ApiCreditUsage.test.ts": {
+    "win32": 1063,
+    "linux": 726
+  },
+  "apps/server/src/provider/ClaudeAccountFolders.test.ts": {
+    "win32": 3,
+    "linux": 6
+  },
+  "apps/server/src/provider/ClaudeCapabilitiesProbe.test.ts": {
+    "linux": 32028,
+    "win32": 22071
+  },
+  "apps/server/src/provider/ClaudeCodeModelRoutes.test.ts": {
+    "win32": 11,
+    "linux": 66
+  },
+  "apps/server/src/provider/ClaudeModelCatalog.test.ts": {
+    "win32": 9,
+    "linux": 17
+  },
+  "apps/server/src/provider/CodexChatGptAuth.test.ts": {
+    "linux": 6757,
+    "win32": 5588
+  },
+  "apps/server/src/provider/CodexChatGptModels.test.ts": {
+    "win32": 23,
+    "linux": 57
+  },
+  "apps/server/src/provider/CodexChatGptSessionLock.test.ts": {
+    "linux": 331,
+    "win32": 217
+  },
+  "apps/server/src/provider/CodexDeveloperInstructions.test.ts": {
+    "win32": 6,
+    "linux": 7
+  },
+  "apps/server/src/provider/CodexInstallation.test.ts": {
+    "linux": 7000
+  },
+  "apps/server/src/provider/CodexManagedErrors.test.ts": {
+    "win32": 6,
+    "linux": 12
+  },
+  "apps/server/src/provider/CodexManagedRuntime.test.ts": {
+    "win32": 881,
+    "linux": 1243
+  },
+  "apps/server/src/provider/CodexMcp.test.ts": {
+    "win32": 20,
+    "linux": 54
+  },
+  "apps/server/src/provider/CodexMcpElicitation.test.ts": {
+    "win32": 7,
+    "linux": 27
+  },
+  "apps/server/src/provider/CodexPlugins.test.ts": {
+    "win32": 9,
+    "linux": 16
+  },
+  "apps/server/src/provider/CodexProvider.test.ts": {
+    "linux": 886,
+    "win32": 627
+  },
+  "apps/server/src/provider/CodexThreadRevert.test.ts": {
+    "linux": 41,
+    "win32": 22
+  },
+  "apps/server/src/provider/DetectedManualSteps.test.ts": {
+    "win32": 20,
+    "linux": 30
+  },
+  "apps/server/src/provider/Drivers/AntigravityDriver.test.ts": {
+    "linux": 24313,
+    "win32": 1469
+  },
+  "apps/server/src/provider/Drivers/AntigravitySkills.test.ts": {
+    "win32": 520,
+    "linux": 1845
+  },
+  "apps/server/src/provider/Drivers/ClaudeAccountHome.test.ts": {
+    "win32": 80,
+    "linux": 84
+  },
+  "apps/server/src/provider/Drivers/ClaudeAuth.test.ts": {
+    "win32": 44,
+    "linux": 78
+  },
+  "apps/server/src/provider/Drivers/ClaudeExecutable.test.ts": {
+    "win32": 15,
+    "linux": 59
+  },
+  "apps/server/src/provider/Drivers/ClaudeHome.test.ts": {
+    "win32": 2402,
+    "linux": 2813
+  },
+  "apps/server/src/provider/Drivers/ClaudeMaintenance.test.ts": {
+    "win32": 111,
+    "linux": 307
+  },
+  "apps/server/src/provider/Drivers/ClaudeMcp.test.ts": {
+    "win32": 34,
+    "linux": 127
+  },
+  "apps/server/src/provider/Drivers/ClaudeMcpSignInRenewal.test.ts": {
+    "win32": 70,
+    "linux": 70
+  },
+  "apps/server/src/provider/Drivers/ClaudePlugins.test.ts": {
+    "win32": 4,
+    "linux": 113
+  },
+  "apps/server/src/provider/Drivers/ClaudeSettingsCascade.test.ts": {
+    "win32": 10,
+    "linux": 19
+  },
+  "apps/server/src/provider/Drivers/ClaudeSkillDispatch.test.ts": {
+    "win32": 6,
+    "linux": 31
+  },
+  "apps/server/src/provider/Drivers/ClaudeSkills.test.ts": {
+    "win32": 25207,
+    "linux": 32955
+  },
+  "apps/server/src/provider/Drivers/CodexCliAuth.test.ts": {
+    "win32": 28,
+    "linux": 93
+  },
+  "apps/server/src/provider/Drivers/CodexDriver.test.ts": {
+    "linux": 2114,
+    "win32": 1204
+  },
+  "apps/server/src/provider/Drivers/CodexHomeLayout.test.ts": {
+    "win32": 3646,
+    "linux": 3355
+  },
+  "apps/server/src/provider/Drivers/antigravityUsageReader.test.ts": {
+    "win32": 2918,
+    "linux": 1003
+  },
+  "apps/server/src/provider/Drivers/claudeUsage.test.ts": {
+    "win32": 10,
+    "linux": 10
+  },
+  "apps/server/src/provider/Drivers/codexUsage.test.ts": {
+    "win32": 20,
+    "linux": 155
+  },
+  "apps/server/src/provider/EventNdjsonLogger.test.ts": {
+    "win32": 78,
+    "linux": 156
+  },
+  "apps/server/src/provider/FileLock.test.ts": {
+    "win32": 13,
+    "linux": 26
+  },
+  "apps/server/src/provider/GrokProvider.test.ts": {
+    "linux": 5922,
+    "win32": 2841
+  },
+  "apps/server/src/provider/KiroProvider.test.ts": {
+    "win32": 70,
+    "linux": 140
+  },
+  "apps/server/src/provider/ModelManifest.test.ts": {
+    "linux": 291,
+    "win32": 179
+  },
+  "apps/server/src/provider/OpenCode2Client.events.test.ts": {
+    "win32": 32,
+    "linux": 153
+  },
+  "apps/server/src/provider/ProviderAuthService.test.ts": {
+    "linux": 128,
+    "win32": 60
+  },
+  "apps/server/src/provider/ProviderAutoUpdate.test.ts": {
+    "win32": 21,
+    "linux": 33
+  },
+  "apps/server/src/provider/ProviderCredentialStore.test.ts": {
+    "win32": 9,
+    "linux": 14
+  },
+  "apps/server/src/provider/ProviderInstallationGate.test.ts": {
+    "win32": 8,
+    "linux": 28
+  },
+  "apps/server/src/provider/ProviderInstanceRegistry.test.ts": {
+    "linux": 126054,
+    "win32": 19691
+  },
+  "apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts": {
+    "linux": 137,
+    "win32": 67
+  },
+  "apps/server/src/provider/ProviderMcp.test.ts": {
+    "win32": 42,
+    "linux": 96
+  },
+  "apps/server/src/provider/ProviderOrchestrationAdapterInfrastructure.test.ts": {
+    "win32": 1383,
+    "linux": 1469
+  },
+  "apps/server/src/provider/ProviderPlugins.test.ts": {
+    "win32": 14,
+    "linux": 49
+  },
+  "apps/server/src/provider/ProviderRegistry.test.ts": {
+    "linux": 11242,
+    "win32": 23588
+  },
+  "apps/server/src/provider/ProviderSkills.test.ts": {
+    "win32": 545,
+    "linux": 597
+  },
+  "apps/server/src/provider/TurnTokenUsage.test.ts": {
+    "win32": 7,
+    "linux": 8
+  },
+  "apps/server/src/provider/acp/AcpJsonRpcConnection.test.ts": {
+    "linux": 49186,
+    "win32": 32196
+  },
+  "apps/server/src/provider/acp/AcpSessionRuntime.processTree.test.ts": {
+    "linux": 1605,
+    "win32": 1227
+  },
+  "apps/server/src/provider/acp/AntigravityAcpSupport.test.ts": {
+    "win32": 169,
+    "linux": 185
+  },
+  "apps/server/src/provider/acp/AntigravityChildWork.test.ts": {
+    "win32": 12219,
+    "linux": 4028
+  },
+  "apps/server/src/provider/acp/AntigravityClientFiles.test.ts": {
+    "win32": 84,
+    "linux": 178
+  },
+  "apps/server/src/provider/acp/AntigravityEditLocation.test.ts": {
+    "win32": 105,
+    "linux": 276
+  },
+  "apps/server/src/provider/acp/AntigravityProtocol.test.ts": {
+    "win32": 32,
+    "linux": 111
+  },
+  "apps/server/src/provider/acp/AntigravitySessionFiles.test.ts": {
+    "win32": 408,
+    "linux": 211
+  },
+  "apps/server/src/provider/acp/AntigravityTurnOutcome.test.ts": {
+    "win32": 9798,
+    "linux": 2994
+  },
+  "apps/server/src/provider/antigravityAuthSupport.test.ts": {
+    "win32": 1156,
+    "linux": 2078
+  },
+  "apps/server/src/provider/antigravityCallback.test.ts": {
+    "win32": 10,
+    "linux": 35
+  },
+  "apps/server/src/provider/antigravityCliRelease.test.ts": {
+    "win32": 10,
+    "linux": 19
+  },
+  "apps/server/src/provider/antigravityUsageLimits.test.ts": {
+    "win32": 162,
+    "linux": 5388
+  },
+  "apps/server/src/provider/autoProbe.test.ts": {
+    "win32": 10,
+    "linux": 30
+  },
+  "apps/server/src/provider/claudeFunding.test.ts": {
+    "win32": 20,
+    "linux": 30
+  },
+  "apps/server/src/provider/claudeLaunchJournal.test.ts": {
+    "win32": 432,
+    "linux": 1026
+  },
+  "apps/server/src/provider/claudeLimitResetTerminal.test.ts": {
+    "win32": 2863,
+    "linux": 1106
+  },
+  "apps/server/src/provider/claudeLimitResetText.test.ts": {
+    "win32": 7,
+    "linux": 16
+  },
+  "apps/server/src/provider/claudeLoginExpiry.test.ts": {
+    "win32": 42,
+    "linux": 113
+  },
+  "apps/server/src/provider/claudeOAuthToken.test.ts": {
+    "win32": 696,
+    "linux": 1409
+  },
+  "apps/server/src/provider/claudeResetCredits.test.ts": {
+    "win32": 13731,
+    "linux": 3271
+  },
+  "apps/server/src/provider/claudeSignedOut.test.ts": {
+    "win32": 7,
+    "linux": 14
+  },
+  "apps/server/src/provider/claudeUsageLimits.test.ts": {
+    "win32": 16,
+    "linux": 32
+  },
+  "apps/server/src/provider/codexLaunchArgs.test.ts": {
+    "win32": 11,
+    "linux": 20
+  },
+  "apps/server/src/provider/codexModelCatalog.test.ts": {
+    "win32": 5,
+    "linux": 9
+  },
+  "apps/server/src/provider/codexRemotePluginSkills.test.ts": {
+    "win32": 36,
+    "linux": 66
+  },
+  "apps/server/src/provider/codexResetCredit.test.ts": {
+    "win32": 11,
+    "linux": 35
+  },
+  "apps/server/src/provider/codexShellEnvironment.test.ts": {
+    "win32": 32,
+    "linux": 48
+  },
+  "apps/server/src/provider/codexUsageLimits.test.ts": {
+    "win32": 14,
+    "linux": 26
+  },
+  "apps/server/src/provider/providerAccounts.test.ts": {
+    "win32": 9,
+    "linux": 14
+  },
+  "apps/server/src/provider/providerCompatibility.test.ts": {
+    "linux": 121,
+    "win32": 61
+  },
+  "apps/server/src/provider/providerInstallation.test.ts": {
+    "linux": 167,
+    "win32": 64
+  },
+  "apps/server/src/provider/providerMaintenanceCommandCoordinator.test.ts": {
+    "win32": 110,
+    "linux": 216
+  },
+  "apps/server/src/provider/providerMaintenanceRunner.test.ts": {
+    "linux": 781,
+    "win32": 243
+  },
+  "apps/server/src/provider/providerStatusCache.test.ts": {
+    "win32": 11,
+    "linux": 29
+  },
+  "apps/server/src/provider/resetCreditCoordinator.test.ts": {
+    "win32": 22,
+    "linux": 59
+  },
   "apps/server/src/provider/userInputAttachments.cleanup.test.ts": {
-    "win32": 158,
-    "linux": 306
+    "win32": 149,
+    "linux": 325
   },
   "apps/server/src/provider/userInputAttachments.test.ts": {
-    "win32": 34951,
-    "linux": 65494
+    "win32": 34542,
+    "linux": 40171
   },
   "apps/server/src/pullRequest/PullRequestReadCache.test.ts": {
-    "win32": 420,
-    "linux": 1374
+    "win32": 424,
+    "linux": 741
   },
   "apps/server/src/pullRequest/PullRequestReviewGuideService.test.ts": {
-    "linux": 23837,
-    "win32": 51577
+    "linux": 31170,
+    "win32": 44743
   },
   "apps/server/src/pullRequest/PullRequestService.test.ts": {
-    "linux": 7672,
-    "win32": 4731
+    "linux": 5032,
+    "win32": 2917
   },
   "apps/server/src/pullRequest/PullRequestWatchService.test.ts": {
     "win32": 19,
-    "linux": 50
+    "linux": 107
   },
   "apps/server/src/pullRequest/linkedThreads.test.ts": {
-    "win32": 1009,
-    "linux": 909
+    "win32": 970,
+    "linux": 681
   },
   "apps/server/src/pullRequest/pullRequestReviewGuideNormalize.test.ts": {
-    "win32": 6,
-    "linux": 8
+    "win32": 8,
+    "linux": 13
   },
   "apps/server/src/pullRequest/pullRequestReviewPosition.test.ts": {
     "win32": 5,
-    "linux": 11
+    "linux": 8
   },
   "apps/server/src/pullRequest/pullRequestSyncKey.test.ts": {
-    "linux": 9,
-    "win32": 3
+    "linux": 13,
+    "win32": 6
   },
   "apps/server/src/relay/AgentAwarenessRelay.test.ts": {
-    "linux": 1879,
-    "win32": 867
+    "linux": 1433,
+    "win32": 791
   },
   "apps/server/src/resourceTelemetry/CpuAdmission.test.ts": {
-    "win32": 18,
-    "linux": 81
+    "win32": 19,
+    "linux": 84
   },
   "apps/server/src/resourceTelemetry/DesktopTelemetryReceiver.test.ts": {
-    "win32": 1686,
-    "linux": 2051
+    "win32": 1118,
+    "linux": 1421
   },
   "apps/server/src/resourceTelemetry/HostResources.test.ts": {
-    "win32": 52,
-    "linux": 105
+    "win32": 102,
+    "linux": 121
   },
   "apps/server/src/resourceTelemetry/MemoryAdmission.test.ts": {
-    "win32": 98,
-    "linux": 180
+    "win32": 76,
+    "linux": 112
   },
   "apps/server/src/resourceTelemetry/Model.test.ts": {
-    "win32": 11,
-    "linux": 30
+    "win32": 9,
+    "linux": 17
   },
   "apps/server/src/resourceTelemetry/NativeTelemetryClient.test.ts": {
-    "win32": 11,
-    "linux": 23
-  },
-  "apps/server/src/resourceTelemetry/ProcessGroupMetrics.test.ts": {
-    "win32": 16,
-    "linux": 20
-  },
-  "apps/server/src/resourceTelemetry/ResourceMonitorBinary.test.ts": {
-    "win32": 40,
-    "linux": 70
-  },
-  "apps/server/src/resourceTelemetry/ResourceTelemetry.test.ts": {
-    "linux": 121,
-    "win32": 49
-  },
-  "apps/server/src/resourceTelemetry/ResourceTelemetryHistory.test.ts": {
-    "win32": 6,
-    "linux": 10
-  },
-  "apps/server/src/resourceTelemetry/YieldingNiceTime.test.ts": {
-    "win32": 54,
-    "linux": 80
-  },
-  "apps/server/src/resourceTelemetry/YieldingNiceTimeDarwin.test.ts": {
-    "win32": 27
-  },
-  "apps/server/src/review/ReviewService.test.ts": {
-    "win32": 1270,
-    "linux": 2805
-  },
-  "apps/server/src/scheduledTasks/FleetPause.test.ts": {
-    "win32": 760,
-    "linux": 1044
-  },
-  "apps/server/src/scheduledTasks/LaunchJournal.test.ts": {
-    "win32": 24,
-    "linux": 52
-  },
-  "apps/server/src/scheduledTasks/LinkedScheduledTasks.test.ts": {
-    "win32": 922,
-    "linux": 801
-  },
-  "apps/server/src/scheduledTasks/PromptFileReader.test.ts": {
-    "win32": 17895,
-    "linux": 8254
-  },
-  "apps/server/src/scheduledTasks/RunConditionCheck.test.ts": {
-    "win32": 31,
-    "linux": 81
-  },
-  "apps/server/src/scheduledTasks/Schedule.test.ts": {
-    "win32": 26,
+    "win32": 12,
     "linux": 44
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskService.fleetPause.test.ts": {
-    "win32": 1119,
-    "linux": 1441
+  "apps/server/src/resourceTelemetry/ProcessGroupMetrics.test.ts": {
+    "win32": 20,
+    "linux": 64
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskService.interval.test.ts": {
-    "win32": 1307,
-    "linux": 2489
+  "apps/server/src/resourceTelemetry/ResourceMonitorBinary.test.ts": {
+    "win32": 51,
+    "linux": 96
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskService.promptFile.test.ts": {
-    "win32": 1290,
-    "linux": 2068
+  "apps/server/src/resourceTelemetry/ResourceTelemetry.test.ts": {
+    "linux": 74,
+    "win32": 33
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskService.schedule.test.ts": {
-    "linux": 41834,
-    "win32": 27745
+  "apps/server/src/resourceTelemetry/ResourceTelemetryHistory.test.ts": {
+    "win32": 7,
+    "linux": 11
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskService.shared.test.ts": {
-    "win32": 8543,
-    "linux": 10766
+  "apps/server/src/resourceTelemetry/YieldingNiceTime.test.ts": {
+    "win32": 48,
+    "linux": 128
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskService.test.ts": {
-    "linux": 22905,
-    "win32": 9741
+  "apps/server/src/resourceTelemetry/YieldingNiceTimeDarwin.test.ts": {
+    "win32": 22,
+    "linux": 69
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts": {
-    "linux": 9876,
-    "win32": 5047
+  "apps/server/src/review/ReviewService.test.ts": {
+    "win32": 792,
+    "linux": 1020
   },
-  "apps/server/src/scheduledTasks/ScheduledTaskStats.test.ts": {
-    "win32": 678,
+  "apps/server/src/scheduledTasks/FleetPause.test.ts": {
+    "win32": 828,
     "linux": 836
   },
-  "apps/server/src/scheduledTasks/SharedTaskPeerCheck.test.ts": {
-    "win32": 39,
+  "apps/server/src/scheduledTasks/LaunchJournal.test.ts": {
+    "win32": 19,
+    "linux": 64
+  },
+  "apps/server/src/scheduledTasks/LinkedScheduledTasks.test.ts": {
+    "win32": 729,
+    "linux": 638
+  },
+  "apps/server/src/scheduledTasks/PromptFileReader.test.ts": {
+    "win32": 17930,
+    "linux": 3179
+  },
+  "apps/server/src/scheduledTasks/RunConditionCheck.test.ts": {
+    "win32": 32,
+    "linux": 104
+  },
+  "apps/server/src/scheduledTasks/Schedule.test.ts": {
+    "win32": 19,
     "linux": 98
   },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.fleetPause.test.ts": {
+    "win32": 1453,
+    "linux": 1500
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.interval.test.ts": {
+    "win32": 1224,
+    "linux": 1710
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.promptFile.test.ts": {
+    "win32": 1731,
+    "linux": 2586
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.schedule.test.ts": {
+    "linux": 38768,
+    "win32": 23666
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.shared.test.ts": {
+    "win32": 11243,
+    "linux": 11357
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.test.ts": {
+    "linux": 19833,
+    "win32": 13550
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.wakeDestination.test.ts": {
+    "win32": 14080,
+    "linux": 5319
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskService.webhook.test.ts": {
+    "linux": 6575,
+    "win32": 6352
+  },
+  "apps/server/src/scheduledTasks/ScheduledTaskStats.test.ts": {
+    "win32": 553,
+    "linux": 763
+  },
+  "apps/server/src/scheduledTasks/SharedTaskPeerCheck.test.ts": {
+    "win32": 45,
+    "linux": 94
+  },
   "apps/server/src/scheduledTasks/SharedTaskPull.test.ts": {
-    "win32": 26,
-    "linux": 66
+    "win32": 19,
+    "linux": 31
   },
   "apps/server/src/scheduledTasks/webhookFilter.test.ts": {
     "win32": 5,
-    "linux": 5
+    "linux": 7
   },
   "apps/server/src/scheduledTasks/webhookRoute.test.ts": {
-    "linux": 170,
-    "win32": 82
+    "linux": 184,
+    "win32": 75
   },
   "apps/server/src/scheduledTasks/webhookTemplate.test.ts": {
     "win32": 8,
     "linux": 18
   },
   "apps/server/src/scheduledTasks/webhookVerification.test.ts": {
-    "win32": 11,
-    "linux": 37
+    "win32": 13,
+    "linux": 22
   },
   "apps/server/src/scheduling/Scheduler.test.ts": {
-    "win32": 23,
-    "linux": 59
+    "win32": 19,
+    "linux": 48
   },
   "apps/server/src/scopeCloseGuard.test.ts": {
-    "win32": 120,
-    "linux": 104
+    "win32": 90,
+    "linux": 98
   },
   "apps/server/src/scopedTempDirectory.test.ts": {
-    "win32": 172,
-    "linux": 227
+    "win32": 193,
+    "linux": 206
   },
   "apps/server/src/secrets/SecretCheck.test.ts": {
-    "win32": 2159,
-    "linux": 1770
+    "win32": 1425,
+    "linux": 836
   },
   "apps/server/src/secrets/SecretRequests.test.ts": {
-    "linux": 179,
-    "win32": 128
+    "linux": 229,
+    "win32": 102
   },
   "apps/server/src/secrets/secretProviderDefinitions.test.ts": {
     "win32": 3,
-    "linux": 3
+    "linux": 5
   },
   "apps/server/src/server.test.ts": {
-    "win32": 22,
-    "linux": 484
+    "win32": 25,
+    "linux": 428
   },
   "apps/server/src/serverLogger.test.ts": {
-    "win32": 44,
-    "linux": 172
+    "win32": 43,
+    "linux": 105
   },
   "apps/server/src/serverRuntimeStartup.autoPull.test.ts": {
-    "linux": 57,
-    "win32": 23
+    "linux": 66,
+    "win32": 24
   },
   "apps/server/src/serverRuntimeStartup.test.ts": {
-    "linux": 130,
-    "win32": 54
+    "linux": 107,
+    "win32": 61
   },
   "apps/server/src/serverRuntimeState.test.ts": {
-    "linux": 1625,
-    "win32": 2675
+    "linux": 1311,
+    "win32": 2981
   },
   "apps/server/src/serverSettings.test.ts": {
-    "linux": 13147,
-    "win32": 4754
+    "linux": 8022,
+    "win32": 5369
   },
   "apps/server/src/serviceLauncher.test.ts": {
-    "linux": 51414,
-    "win32": 105
+    "linux": 45593,
+    "win32": 111
   },
   "apps/server/src/sessionHost/SessionHost.test.ts": {
-    "win32": 11710,
-    "linux": 12221
+    "win32": 9091,
+    "linux": 8597
   },
   "apps/server/src/sessionHost/SessionHostRecovery.test.ts": {
-    "win32": 21724,
-    "linux": 16323
+    "win32": 18677,
+    "linux": 11501
   },
   "apps/server/src/sharedSettings/SharedSettings.test.ts": {
-    "win32": 1977,
-    "linux": 2821
+    "win32": 1565,
+    "linux": 2294
   },
   "apps/server/src/sharedSettings/SharedSettingsPull.test.ts": {
-    "win32": 23,
-    "linux": 47
+    "win32": 17,
+    "linux": 50
   },
   "apps/server/src/socketHeartbeat.test.ts": {
-    "win32": 11,
-    "linux": 12
+    "win32": 12,
+    "linux": 30
   },
   "apps/server/src/sourceControl/SourceControlDiscovery.test.ts": {
-    "win32": 86,
-    "linux": 1044
+    "win32": 65,
+    "linux": 507
   },
   "apps/server/src/sourceControl/SourceControlProviderRegistry.test.ts": {
-    "linux": 272,
-    "win32": 164
+    "linux": 275,
+    "win32": 119
   },
   "apps/server/src/sourceControl/SourceControlRepositoryService.test.ts": {
-    "win32": 4406,
-    "linux": 1991
+    "win32": 3380,
+    "linux": 995
   },
   "apps/server/src/sourceControl/sourceControlDefinitions.test.ts": {
-    "win32": 9,
-    "linux": 12
+    "win32": 11,
+    "linux": 46
   },
   "apps/server/src/sourceControl/sourceControlHostSecrets.test.ts": {
-    "win32": 10,
-    "linux": 28
+    "win32": 17,
+    "linux": 29
   },
   "apps/server/src/speech/CloudSpeech.test.ts": {
-    "win32": 96,
-    "linux": 268
+    "win32": 67,
+    "linux": 182
   },
   "apps/server/src/speech/SpeechModelStore.test.ts": {
-    "win32": 92,
-    "linux": 215
+    "win32": 138,
+    "linux": 149
   },
   "apps/server/src/speech/SpeechService.test.ts": {
-    "win32": 183,
-    "linux": 794
+    "win32": 152,
+    "linux": 447
   },
   "apps/server/src/speech/audio.test.ts": {
-    "win32": 755,
-    "linux": 895
+    "win32": 463,
+    "linux": 898
   },
   "apps/server/src/speech/http.test.ts": {
-    "win32": 168,
-    "linux": 246
+    "win32": 108,
+    "linux": 208
   },
   "apps/server/src/speech/model.test.ts": {
-    "win32": 3,
-    "linux": 7
+    "win32": 5,
+    "linux": 8
   },
   "apps/server/src/speech/native.test.ts": {
-    "win32": 758,
-    "linux": 1481
+    "win32": 627,
+    "linux": 1219
   },
   "apps/server/src/speech/nativeLanguage.test.ts": {
     "win32": 4,
     "linux": 5
   },
   "apps/server/src/speech/postProcessing.test.ts": {
-    "win32": 15,
-    "linux": 98
+    "win32": 21,
+    "linux": 47
   },
   "apps/server/src/speech/stream.test.ts": {
-    "win32": 69,
-    "linux": 163
+    "win32": 58,
+    "linux": 87
   },
   "apps/server/src/startupAccess.test.ts": {
-    "linux": 206,
-    "win32": 90
+    "linux": 92,
+    "win32": 61
   },
   "apps/server/src/storageCleanup.test.ts": {
-    "linux": 580273,
-    "win32": 943222
+    "linux": 624570,
+    "win32": 1465804
   },
   "apps/server/src/tailscaleServe.test.ts": {
-    "win32": 51,
-    "linux": 202
+    "win32": 37,
+    "linux": 82
   },
   "apps/server/src/telemetry/AnalyticsService.test.ts": {
-    "win32": 549,
-    "linux": 1078
+    "win32": 573,
+    "linux": 557
   },
   "apps/server/src/telemetry/FeatureUsage.test.ts": {
-    "win32": 7,
-    "linux": 21
+    "win32": 8,
+    "linux": 31
   },
   "apps/server/src/telemetry/Identify.test.ts": {
     "win32": 48,
-    "linux": 103
+    "linux": 165
   },
   "apps/server/src/telemetry/ProviderDimensions.test.ts": {
     "win32": 4,
-    "linux": 31
+    "linux": 10
   },
   "apps/server/src/telemetry/ProviderUsageAnalytics.test.ts": {
-    "win32": 22,
-    "linux": 46
+    "win32": 14,
+    "linux": 50
   },
   "apps/server/src/terminal/Manager.clear.test.ts": {
     "win32": 74,
-    "linux": 108
+    "linux": 165
   },
   "apps/server/src/terminal/Manager.startup.test.ts": {
-    "win32": 67,
-    "linux": 261
+    "win32": 55,
+    "linux": 300
   },
   "apps/server/src/terminal/Manager.test.ts": {
-    "linux": 18468,
-    "win32": 9528
+    "linux": 10960,
+    "win32": 9609
   },
   "apps/server/src/terminal/NodePtyAdapter.test.ts": {
-    "win32": 39,
-    "linux": 56
+    "win32": 30,
+    "linux": 78
   },
   "apps/server/src/terminal/OutputProtocol.test.ts": {
-    "linux": 204,
-    "win32": 106
+    "linux": 125,
+    "win32": 80
   },
   "apps/server/src/terminal/nodePtyConsoleList.test.ts": {
-    "win32": 5,
-    "linux": 9
+    "win32": 8,
+    "linux": 16
   },
   "apps/server/src/terminal/nodePtyFlushDataAndCleanUp.test.ts": {
-    "win32": 4,
-    "linux": 17
+    "win32": 6,
+    "linux": 5
+  },
+  "apps/server/src/testUtils/localNetworkOnly.test.ts": {
+    "win32": 1084,
+    "linux": 1738
+  },
+  "apps/server/src/testUtils/syncDiskCalls.test.ts": {
+    "win32": 23,
+    "linux": 56
   },
   "apps/server/src/textGeneration/AntigravityTextGeneration.test.ts": {
-    "linux": 1018,
-    "win32": 649
+    "linux": 703,
+    "win32": 526
   },
   "apps/server/src/textGeneration/ClaudeTextGeneration.test.ts": {
-    "win32": 10152,
-    "linux": 17556
+    "win32": 11329,
+    "linux": 12828
   },
   "apps/server/src/textGeneration/CodexTextGeneration.test.ts": {
-    "linux": 16294,
-    "win32": 9456
+    "linux": 11001,
+    "win32": 9121
   },
   "apps/server/src/textGeneration/GrokTextGeneration.test.ts": {
-    "linux": 495,
-    "win32": 418
+    "linux": 361,
+    "win32": 424
   },
   "apps/server/src/textGeneration/OpenCode2TextGeneration.test.ts": {
-    "linux": 294,
-    "win32": 92
+    "linux": 194,
+    "win32": 89
   },
   "apps/server/src/textGeneration/TextGeneration.test.ts": {
-    "linux": 1553,
-    "win32": 1130
+    "linux": 1765,
+    "win32": 570
   },
   "apps/server/src/textGeneration/TextGenerators.test.ts": {
-    "win32": 72,
-    "linux": 190
+    "win32": 60,
+    "linux": 94
   },
   "apps/server/src/textGeneration/ThreadTitleLinks.test.ts": {
-    "linux": 18,
-    "win32": 8
+    "linux": 54,
+    "win32": 10
   },
   "apps/server/src/textGeneration/TranscriptionPostProcessing.test.ts": {
     "win32": 3,
-    "linux": 7
+    "linux": 17
   },
   "apps/server/src/textGeneration/codexStockMcpArgs.test.ts": {
-    "win32": 8,
+    "win32": 7,
     "linux": 10
   },
   "apps/server/src/textGeneration/packagedCodexMetadata.test.ts": {
-    "win32": 33,
-    "linux": 69
+    "win32": 27,
+    "linux": 45
   },
   "apps/server/src/threadPage/ManualStepChats.test.ts": {
-    "win32": 41,
-    "linux": 297
+    "win32": 52,
+    "linux": 101
   },
   "apps/server/src/threadPage/ManualStepReviews.test.ts": {
-    "win32": 1023,
-    "linux": 1724
+    "win32": 789,
+    "linux": 926
   },
   "apps/server/src/threadPage/ThreadPageCheckAccess.test.ts": {
-    "win32": 170,
-    "linux": 450
+    "win32": 217,
+    "linux": 423
   },
   "apps/server/src/threadPage/ThreadPageManualSteps.test.ts": {
-    "win32": 82,
-    "linux": 191
+    "win32": 89,
+    "linux": 165
   },
   "apps/server/src/threadPage/ThreadPageToken.test.ts": {
-    "win32": 31,
-    "linux": 73
+    "win32": 33,
+    "linux": 47
   },
   "apps/server/src/threadPage/manualSteps.test.ts": {
-    "win32": 8,
-    "linux": 15
+    "win32": 7,
+    "linux": 19
   },
   "apps/server/src/triage/TriageService.test.ts": {
-    "win32": 63,
-    "linux": 160
+    "win32": 65,
+    "linux": 79
   },
   "apps/server/src/triage/triagePrompt.test.ts": {
     "win32": 5,
-    "linux": 7
+    "linux": 8
   },
   "apps/server/src/triage/triageSession.test.ts": {
-    "linux": 224,
-    "win32": 499
+    "linux": 197,
+    "win32": 159
   },
   "apps/server/src/usage/UsageLimitSources.test.ts": {
-    "linux": 253,
-    "win32": 97
+    "linux": 215,
+    "win32": 71
   },
   "apps/server/src/usage/UsageResetRedeemer.test.ts": {
-    "win32": 113,
-    "linux": 496
+    "win32": 167,
+    "linux": 249
   },
   "apps/server/src/usage/UsageService.test.ts": {
-    "linux": 57502,
-    "win32": 27432
+    "linux": 117821,
+    "win32": 32990
   },
   "apps/server/src/usage/cliproxyApi.test.ts": {
-    "linux": 375,
-    "win32": 168
+    "linux": 326,
+    "win32": 117
   },
   "apps/server/src/usage/usageAggregation.test.ts": {
-    "win32": 18,
-    "linux": 31
+    "win32": 16,
+    "linux": 34
   },
   "apps/server/src/usage/usageFileCallGate.test.ts": {
-    "win32": 7
+    "win32": 8,
+    "linux": 10
   },
   "apps/server/src/usage/usagePricing.test.ts": {
-    "win32": 11,
-    "linux": 28
+    "win32": 12,
+    "linux": 18
   },
   "apps/server/src/usage/usageResetRule.test.ts": {
-    "win32": 6,
-    "linux": 16
+    "win32": 9,
+    "linux": 14
   },
   "apps/server/src/usage/usageRetentionIdentity.test.ts": {
-    "win32": 4,
-    "linux": 7
+    "win32": 5,
+    "linux": 16
   },
   "apps/server/src/usage/usageScanCache.test.ts": {
-    "win32": 7652,
-    "linux": 10447
+    "win32": 4937,
+    "linux": 8317
   },
   "apps/server/src/usage/usageTranscriptReader.test.ts": {
-    "win32": 357,
-    "linux": 336
+    "win32": 285,
+    "linux": 512
   },
   "apps/server/src/usage/usageTranscriptStreaming.test.ts": {
-    "linux": 3139,
-    "win32": 1813
+    "linux": 1981,
+    "win32": 1539
   },
   "apps/server/src/utils/subscribeBeforeSnapshot.test.ts": {
-    "win32": 12,
-    "linux": 23
+    "win32": 13,
+    "linux": 26
   },
   "apps/server/src/vcs/GitSpawnBudget.test.ts": {
-    "win32": 66,
-    "linux": 101
+    "win32": 46,
+    "linux": 73
   },
   "apps/server/src/vcs/GitVcsDriver.test.ts": {
-    "linux": 180248,
-    "win32": 497444
+    "linux": 168337,
+    "win32": 481510
   },
   "apps/server/src/vcs/GitVcsDriverCore.commit.test.ts": {
-    "win32": 75720,
-    "linux": 25408
+    "win32": 74628,
+    "linux": 31786
   },
   "apps/server/src/vcs/GitVcsDriverCore.pull.test.ts": {
-    "win32": 26644,
-    "linux": 19595
+    "win32": 29029,
+    "linux": 10549
   },
   "apps/server/src/vcs/GitVcsDriverCore.push.test.ts": {
-    "win32": 165612,
-    "linux": 63445
+    "win32": 161855,
+    "linux": 45742
   },
   "apps/server/src/vcs/GitVcsDriverCore.refs.test.ts": {
-    "win32": 105107,
-    "linux": 54119
+    "win32": 96760,
+    "linux": 36717
   },
   "apps/server/src/vcs/GitVcsDriverCore.review.test.ts": {
-    "win32": 95279,
-    "linux": 30975
+    "win32": 74003,
+    "linux": 16996
   },
   "apps/server/src/vcs/GitVcsDriverCore.status.test.ts": {
-    "win32": 100783,
-    "linux": 45392
+    "win32": 289147,
+    "linux": 76984
   },
   "apps/server/src/vcs/GitVcsDriverCore.test.ts": {
-    "win32": 375033,
-    "linux": 209414
+    "win32": 316843,
+    "linux": 115999
   },
   "apps/server/src/vcs/GitVcsDriverCore.worktrees.test.ts": {
-    "win32": 141787,
-    "linux": 66425
+    "win32": 167698,
+    "linux": 41241
   },
   "apps/server/src/vcs/VcsDriverRegistry.test.ts": {
-    "win32": 48,
-    "linux": 91
+    "win32": 49,
+    "linux": 73
   },
   "apps/server/src/vcs/VcsProcess.test.ts": {
-    "win32": 1685,
-    "linux": 967
+    "win32": 1458,
+    "linux": 981
   },
   "apps/server/src/vcs/VcsProjectConfig.test.ts": {
-    "linux": 81,
-    "win32": 32
+    "linux": 59,
+    "win32": 33
   },
   "apps/server/src/vcs/VcsStatusBroadcaster.test.ts": {
-    "linux": 13284,
-    "win32": 1762
+    "linux": 4485,
+    "win32": 1586
   },
   "apps/server/src/vcs/gitIndexStat.test.ts": {
-    "linux": 1034
+    "linux": 531
+  },
+  "apps/server/src/vcs/landingHistory.test.ts": {
+    "win32": 4699,
+    "linux": 6975
   },
   "apps/server/src/vcs/worktreeCheckoutCache.test.ts": {
-    "win32": 1411,
-    "linux": 22646
+    "win32": 1391,
+    "linux": 14871
   },
   "apps/server/src/visualStudio/VisualStudioDebugger.test.ts": {
-    "win32": 104,
-    "linux": 118
+    "win32": 80,
+    "linux": 179
   },
   "apps/server/src/watchDirectoryReplacements.test.ts": {
-    "win32": 10102,
-    "linux": 10272
+    "win32": 10114,
+    "linux": 10141
   },
   "apps/server/src/workflows/WorkflowAgentLinks.test.ts": {
-    "win32": 30,
-    "linux": 142
+    "win32": 27,
+    "linux": 38
   },
   "apps/server/src/workflows/WorkflowForge.test.ts": {
-    "win32": 13,
-    "linux": 17
+    "win32": 9,
+    "linux": 20
   },
   "apps/server/src/workflows/WorkflowRuntime.test.ts": {
-    "win32": 86085,
-    "linux": 33311
+    "win32": 137032,
+    "linux": 29822
   },
   "apps/server/src/workflows/WorkflowStore.test.ts": {
-    "win32": 48303,
-    "linux": 10946
+    "win32": 61783,
+    "linux": 7829
   },
   "apps/server/src/workflows/Workflows.test.ts": {
-    "win32": 681145,
-    "linux": 187081
+    "win32": 929960,
+    "linux": 138120
   },
   "apps/server/src/workspace/IgnorePatterns.test.ts": {
-    "win32": 70,
-    "linux": 176
+    "win32": 98,
+    "linux": 210
   },
   "apps/server/src/workspace/TaskFolders.test.ts": {
-    "win32": 132635,
-    "linux": 68945
+    "win32": 194274,
+    "linux": 60918
   },
   "apps/server/src/workspace/WorkspaceEntries.test.ts": {
-    "linux": 8750,
-    "win32": 8450
+    "linux": 3446,
+    "win32": 9580
   },
   "apps/server/src/workspace/WorkspaceFileSystem.test.ts": {
-    "win32": 558,
-    "linux": 868
+    "win32": 581,
+    "linux": 482
   },
   "apps/server/src/workspace/WorkspaceFolders.test.ts": {
-    "win32": 978,
-    "linux": 1270
+    "win32": 1415,
+    "linux": 1296
   },
   "apps/server/src/workspace/WorkspaceGuard.test.ts": {
-    "win32": 167,
-    "linux": 52104
+    "win32": 112,
+    "linux": 45842
   },
   "apps/server/src/workspace/WorkspacePaths.test.ts": {
-    "win32": 19,
-    "linux": 52
+    "win32": 14,
+    "linux": 31
   },
   "apps/server/src/workspace/WorkspaceSearchIndex.test.ts": {
-    "win32": 20068,
-    "linux": 30371
+    "win32": 13093,
+    "linux": 21986
   },
   "apps/server/src/workspace/WorktreeOwnershipStore.test.ts": {
-    "win32": 3843,
-    "linux": 4786
+    "win32": 4357,
+    "linux": 3588
   },
   "apps/server/src/workspace/workspaceLease.test.ts": {
-    "win32": 24,
-    "linux": 91
+    "win32": 21,
+    "linux": 34
   },
   "apps/server/src/workspace/worktreeRelease.test.ts": {
-    "win32": 212403,
-    "linux": 82261
+    "win32": 478899,
+    "linux": 208785
   },
   "apps/server/src/ws.test.ts": {
-    "linux": 2888,
-    "win32": 2119
+    "linux": 2231,
+    "win32": 1592
   }
 }

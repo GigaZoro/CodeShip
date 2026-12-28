@@ -42,7 +42,7 @@ import {
 } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
-import { gitConfigEnv } from "./VcsProcess.ts";
+import { Background, gitConfigEnv } from "./VcsProcess.ts";
 import {
   layerServerConfig,
   layerTest,
@@ -144,29 +144,6 @@ describe("Git output collection", () => {
       assert.deepEqual(withCallbacks, expected);
       assert.deepEqual(stdoutLines, ["a\\b\0雪", "last "]);
       assert.deepEqual(stderrLines, ["Receiving é", "Updating 雪", "done"]);
-    }).pipe(
-      Effect.provide(
-        layerServerConfig.pipe(
-          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-        ),
-      ),
-    ),
-  );
-
-  it.effect("drops Apple git's setpgid notice and keeps every other stderr line", () =>
-    Effect.gen(function* () {
-      const driver = yield* makeDriver({
-        stderr:
-          "/Library/Developer/CommandLineTools/usr/bin/git: child setpgid (737 to 737): Operation not permitted\n" +
-          "warning: kept\n" +
-          "git: child setpgid (738 to 738): Operation not permitted",
-      });
-      const result = yield* driver.execute({
-        operation: "test.setpgidNotice",
-        cwd: "/repo",
-        args: ["status"],
-      });
-      assert.equal(result.stderr, "warning: kept\n");
     }).pipe(
       Effect.provide(
         layerServerConfig.pipe(
@@ -1094,7 +1071,7 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       {
         concurrency: "unbounded",
       },
-    ).pipe(Effect.provideService(GitVcsDriver.BackgroundGitWork, true), Effect.forkChild);
+    ).pipe(Effect.provideService(Background, true), Effect.forkChild);
     const foreground = yield* Effect.forEach(Array.from({ length: 4 }), () => run(["foreground"]), {
       concurrency: "unbounded",
     }).pipe(Effect.forkChild);

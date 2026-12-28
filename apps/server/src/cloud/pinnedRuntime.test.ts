@@ -23,6 +23,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { buildNpmLauncher } from "../../../../scripts/build-npm-launcher.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { layerLiftedProcessRunner } from "../testUtils/liftedProcessDeadlines.ts";
 import {
   findPosixLauncher,
   isVersionExecutable,
@@ -68,7 +69,7 @@ const extractingRunner = (fs: FileSystem.FileSystem, path: Path.Path, commands: 
         if (input.command === "sh") {
           return yield* ProcessRunner.ProcessRunner.pipe(
             Effect.flatMap((runner) => runner.run(input)),
-            Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer))),
+            Effect.provide(layerLiftedProcessRunner.pipe(Layer.provide(NodeServices.layer))),
             Effect.orDie,
           );
         }

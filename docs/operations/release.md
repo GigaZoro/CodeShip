@@ -83,7 +83,7 @@ Retries of the same version count once, and a successful release ends the streak
 To repair a release by hand, run **Release (fork) macOS** from the published tag and enter its
 version. For a release that is no longer the latest it asks every image once.
 
-Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. The archive's cache key names the target and recipe, not the runner image, so a build that falls back to the other hosted image reuses it instead of waiting for a second macOS runner. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner.
+Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. The archive's cache key names the target and recipe, not the runner image, so a build that falls back to the other hosted image reuses it instead of waiting for a second macOS runner. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner. When GitHub has no Mac for this workflow, `release-fork-retry.yml` restarts it as soon as it ends, for up to 24 attempts while its commit is main's head, so that a missing runner does not leave main's checks red. The half-hourly schedule does not restart it. A test requires every workflow that a push starts and that names a hosted Mac to be on that watch list.
 
 - **One-time setup.** Forks start with Actions disabled; enable them in the fork's Actions tab.
   Most other workflows ask for upstream's Blacksmith runners, which a fork does not have, so their
@@ -201,7 +201,7 @@ If the server has gone ten minutes without checking capacity, the first miss can
 Further misses never extend the deadline.
 Local status checks the stored links without contacting other machines. It hides parked details when it cannot verify access and discards them when a link is removed, rejected, expired or replaced, or linking is disabled.
 
-Check `orchestrator_capabilities` under `capacity.parkedImplementationSlots` for the machine, repository key, slot count, reported thread IDs and age of the answer in milliseconds. Repository aliases can describe the same slots. A `repo_capacity_full` refusal lists parked holders separately from the active count. The age of the answer tells you when the machine last reported capacity, even if the thread opened days earlier.
+Call `orchestrator_capabilities` with `view: "full"` and check `capacity.parkedImplementationSlots` for the machine, repository key, slot count, reported thread IDs and age of the answer in milliseconds. Repository aliases can describe the same slots. A `repo_capacity_full` refusal lists parked holders separately from the active count. The age of the answer tells you when the machine last reported capacity, even if the thread opened days earlier.
 
 The next successful capacity probe replaces the cached counts. If returning work puts the repository over its limit, the server logs `repo-capacity.peer-return-overshoot` with the active count, limit and excess. Existing work continues and ordinary new starts wait for space.
 

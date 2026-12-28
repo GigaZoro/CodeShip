@@ -1,7 +1,7 @@
 {
-  "agentsMdBytes": 17425,
+  "agentsMdBytes": 17417,
   "claudeSystemAppendBytes": 7518,
   "codexAdditionalContextBytes": 9414,
-  "mcpToolListJsonBytes": 101756,
-  "windowsMcpToolListJsonBytes": 104245
+  "mcpToolListJsonBytes": 102063,
+  "windowsMcpToolListJsonBytes": 104552
 }

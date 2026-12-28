@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Sse from "effect/encoding/Sse";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -162,15 +163,23 @@ export const isPeerRelayFailure = (
     Stream.runLast,
     Effect.map(
       Option.exists((prefix) => {
-        const text = prefix.toString("utf8").trim();
-        if (text.length === 0) return false;
-        const frames = text.startsWith("{")
-          ? [text]
-          : text
-              .split(/\r\n|\r|\n/u)
-              .flatMap((line) =>
-                line.startsWith("data:") ? [line.slice("data:".length).trim()] : [],
-              );
+        const rawText = prefix.toString("utf8");
+        const trimmed = rawText.trim();
+        if (trimmed.length === 0) return false;
+        const frames: Array<string> = [];
+        if (trimmed.startsWith("{")) {
+          frames.push(trimmed);
+        } else {
+          const parser = Sse.makeParser((event) => {
+            if (event._tag === "Event" && event.data.length > 0) frames.push(event.data);
+          });
+          parser.feed(rawText);
+          // This sniffer slices 5xx bodies at EDGE_BODY_PREFIX_BYTES, so a long error frame may
+          // be cut mid-event; flush only that synthetic prefix cut to inspect its opening token.
+          if (prefix.length === EDGE_BODY_PREFIX_BYTES) {
+            parser.feed("\n\n");
+          }
+        }
         return !frames.some(
           (frame) =>
             Option.isSome(decodeCodeShipErrorFrame(frame)) ||

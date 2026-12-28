@@ -45,6 +45,7 @@ import { ProviderDriverError } from "../Errors.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
 import { makeClaudeScopedLimitNames } from "../claudeUsageLimits.ts";
 import * as ClaudeResetCredits from "../claudeResetCredits.ts";
+import { failAutoProbe } from "../autoProbe.ts";
 import { setClaudeSkillOverride } from "./ClaudeSkills.ts";
 import {
   claudeKeychainService,
@@ -575,6 +576,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accountConfigPath,
       claudeEnvironment,
     );
+    const confirmIdentity = ClaudeResetCredits.confirmClaudeAccountIdentity(
+      accountConfigPath,
+      claudeEnvironment,
+    );
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
@@ -878,19 +883,20 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             input.provider.usageLimits?.credentialFingerprint !== credentialFingerprint
           )
             return "unknown" as const;
-          const identity = yield* readIdentity;
+          const identity = yield* confirmIdentity;
           if (
             identity.workspaceId !== input.provider.auth.workspaceId ||
             identity.accountKey !== input.provider.usageLimits?.accountKey
           )
             return "unknown" as const;
           const funding = yield* claudeWorkspaceFunding(effectiveConfig, processEnv, input);
-          const after = yield* readIdentity;
+          const after = yield* confirmIdentity;
           return after.workspaceId === identity.workspaceId &&
             after.accountKey === identity.accountKey
             ? funding
             : ("unknown" as const);
         },
+        Effect.catchCause(failAutoProbe("claude_workspace")),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

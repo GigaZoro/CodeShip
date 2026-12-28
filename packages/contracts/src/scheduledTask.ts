@@ -26,7 +26,7 @@ import {
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
 } from "./orchestrationV2.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
-import { RepoCapExemption } from "./repoCap.ts";
+import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
 import { ScheduledTaskPlacement } from "./settingsPrimitives.ts";
 import { ThreadFolder } from "./threadFolders.ts";
 
@@ -802,6 +802,7 @@ export const ScheduledTask = Schema.Struct({
   fallbackModelSelections: Schema.optional(Schema.Array(ModelSelection)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  intent: Schema.optional(ThreadIntent),
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
   createdAt: IsoDateTime,
@@ -1017,6 +1018,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   }),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  /** Omit to keep the stored intent. New tasks default to implementation. */
+  intent: Schema.optional(ThreadIntent),
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
   group: Schema.optional(Schema.NullOr(ScheduledTaskGroupLabel)).annotate({
@@ -1073,6 +1076,8 @@ export const ScheduledTaskSharedCopy = Schema.Struct({
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  /** An older peer can omit this. Only explicit implementation resets a passive intent. */
+  intent: Schema.optional(ThreadIntent),
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
   createdAt: IsoDateTime,

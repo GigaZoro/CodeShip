@@ -742,7 +742,7 @@ export function GeneralSettingsPanel() {
           {...searchableSetting("sidebar-grouping")}
           devicePreference
           description={t(
-            "Put active threads in a folder for each project. Working threads show in their folder and in Working; Pinned, Snoozed, and Settled stay shared.",
+            "Group active threads by project. Working threads also appear in Working. Pinned, Snoozed, and Settled stay shared. Turn off Group by workstream in the sidebar filter to see project and machine folders.",
           )}
           resetAction={
             sidebarGrouping.project ? (

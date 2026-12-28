@@ -28,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { stringifyJsonSafe } from "../orchestration-v2/TurnItemPayloadColumns.ts";
 import * as Stream from "effect/Stream";
 
 import { replayAndBufferProjectedLiveEvents } from "../orchestration-v2/LiveStreamBudget.ts";
@@ -193,7 +194,14 @@ const decodeV2StoredEventHeader = Schema.decodeUnknownEffect(
   OrchestrationV2StoredEvent.mapFields(({ event: _event, ...fields }) => fields),
 );
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
-const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeJsonFallback = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeJson = (value: unknown) => {
+  try {
+    return Effect.succeed(stringifyJsonSafe(value));
+  } catch {
+    return encodeJsonFallback(value);
+  }
+};
 // Same result as decodeJson; only malformed input pays for the schema's error.
 const parseJson = (json: string) => {
   if (typeof json !== "string") return decodeJson(json);

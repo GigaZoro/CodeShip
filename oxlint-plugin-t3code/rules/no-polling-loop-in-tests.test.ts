@@ -195,6 +195,142 @@ describe("t3code/no-polling-loop-in-tests", () => {
     `,
   );
 
+  rule.valid(
+    "allows a counted walk through virtual time",
+    `
+      import * as Effect from "effect/Effect";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const watch = (minutes: number) =>
+        Effect.gen(function* () {
+          let minute = 0;
+          while (minute < minutes) {
+            minute += 1;
+            yield* TestClock.adjust("1 minute");
+          }
+        });
+    `,
+  );
+
+  rule.valid(
+    "allows moving the clock until a predicate holds when each round awaits its work",
+    `
+      import * as Effect from "effect/Effect";
+      import * as Queue from "effect/Queue";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const untilSettled = (reads: Queue.Queue<number>, settled: () => boolean) =>
+        Effect.gen(function* () {
+          while (!settled()) {
+            yield* TestClock.adjust("1 minute");
+            yield* Queue.take(reads);
+          }
+        });
+    `,
+  );
+
+  rule.invalid(
+    "reports a budgeted loop that only moves the clock until real I/O is done",
+    `
+      import * as Effect from "effect/Effect";
+      import type * as FileSystem from "effect/FileSystem";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const untilRemoved = (fs: FileSystem.FileSystem, file: string) =>
+        Effect.gen(function* () {
+          for (let wait = 0; wait < 1_000 && (yield* fs.exists(file)); wait++) {
+            yield* TestClock.adjust("1 minute");
+          }
+        });
+    `,
+    (output) => {
+      assert.match(output, /TestClock\.adjust/);
+    },
+  );
+
+  rule.invalid(
+    "reports a loop that only sets the clock and breaks on a predicate it reads",
+    `
+      import * as Effect from "effect/Effect";
+      import type * as FileSystem from "effect/FileSystem";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const untilRemoved = (fs: FileSystem.FileSystem, file: string) =>
+        Effect.gen(function* () {
+          for (let wait = 0; wait < 1_000; wait++) {
+            if (!(yield* fs.exists(file))) break;
+            yield* TestClock.setTime(wait * 60_000);
+          }
+        });
+    `,
+  );
+
+  rule.invalid(
+    "reports a clock poll whose counter runs up to a status it reads each round",
+    `
+      import * as Effect from "effect/Effect";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const drainAll = (status: () => Effect.Effect<{ readonly pending: number }>) =>
+        Effect.gen(function* () {
+          for (let tick = 0; tick < (yield* status()).pending; tick++) {
+            yield* TestClock.adjust("1 second");
+          }
+        });
+    `,
+  );
+
+  rule.invalid(
+    "reports a yieldNow poll whose counter runs up to a status it reads each round",
+    `
+      import * as Effect from "effect/Effect";
+
+      export const drainAll = (status: () => Effect.Effect<{ readonly pending: number }>) =>
+        Effect.gen(function* () {
+          for (let tick = 0; tick < (yield* status()).pending; tick++) yield* Effect.yieldNow;
+        });
+    `,
+  );
+
+  rule.invalid(
+    "reports a clock poll that only awaits other work on its way out",
+    `
+      import * as Effect from "effect/Effect";
+      import type * as FileSystem from "effect/FileSystem";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const readOnceWritten = (fs: FileSystem.FileSystem, file: string) =>
+        Effect.gen(function* () {
+          while (true) {
+            if (yield* fs.exists(file)) return yield* fs.readFileString(file);
+            yield* TestClock.adjust("1 minute");
+          }
+        });
+    `,
+  );
+
+  rule.valid(
+    "allows a clock loop paced by work an inner loop awaits before it breaks",
+    `
+      import * as Effect from "effect/Effect";
+      import * as Queue from "effect/Queue";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const untilSettled = (reads: ReadonlyArray<Queue.Queue<number>>, settled: () => boolean) =>
+        Effect.gen(function* () {
+          while (!settled()) {
+            yield* TestClock.adjust("1 minute");
+            for (const read of reads) {
+              if (settled()) {
+                yield* Queue.take(read);
+                break;
+              }
+            }
+          }
+        });
+    `,
+  );
+
   rule.invalid(
     "reports an awaited setTimeout poll",
     `

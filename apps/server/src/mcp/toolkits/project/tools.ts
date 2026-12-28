@@ -275,6 +275,8 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
      * for this head, which `t3_thread_wait` reports; a peer that cannot report it refuses the launch.
      */
     reviewHead: Schema.optional(DelegatedWorktreeCommit),
+    /** Linked senders require the destination to observe this review's setup before release. */
+    requireReviewSetup: Schema.optional(Schema.Literal(true)),
     /** Set by a linked environment that recorded its delegated task before launching it here; ignored otherwise. */
     launchId: Schema.optional(Schema.String.check(Schema.isPattern(REMOTE_DELEGATE_THREAD_ID))),
     /** Set by a linked environment for the `modelSelection` options its delegated task inherited rather than named; ignored otherwise. */
@@ -303,6 +305,10 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     modelSelection: ModelSelection,
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
+    queuedReason: Schema.optional(Schema.String).annotate({
+      description:
+        "A queued thread starts by itself when a repository slot frees. Do not launch it again.",
+    }),
     /** The linked machine a worktree launch that named none was placed on, least loaded. */
     environmentId: Schema.optional(EnvironmentId),
     existingForScopeKey: Schema.optional(Schema.Literal(true)).annotate({

@@ -37,9 +37,12 @@ import {
 import {
   cancelledRosterTaskWork,
   continuationStartRetryDelayMs,
+  latestStartedRun,
   restartCancelledBackgroundWorkNote,
+  restartRetryDelivery,
   restartRetryNoticeId,
 } from "./RestartBackgroundNote.ts";
+import { hasConfirmedProviderStart } from "./QueuedRunOrder.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -794,10 +797,19 @@ it.effect.each([
     // The prompt it sends again tells the agent about the work.
     ", but first sends again a later prompt the provider never accepted",
   ],
+  [
+    "completed",
+    ProjectId.make("restart-project"),
+    backgroundSubagent,
+    false,
+    ", but leaves a later prompt unsent while continuing after an update is off",
+  ],
 ] as const)(
   "cleans up background work of a $0 run in project $1 and wakes it only for awaited work$4",
   ([status, projectId, background, wakes, followUp]) =>
     Effect.gen(function* () {
+      // Awaited work wakes the run unless the setting is off.
+      const continues = wakes || background !== backgroundSubagent;
       const base = makeProjection();
       const projection = {
         ...base,
@@ -829,7 +841,7 @@ it.effect.each([
           Effect.provide(
             Layer.mergeAll(
               ThreadCommandExecutor.layer,
-              ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+              ServerSettings.layerTest({ continueThreadsAfterServerUpdate: continues }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getRecoveryThreadIds: () => Effect.succeed([threadId]),
                 getRuntimeRecoveryProjection: () => Effect.succeed(projection),
@@ -871,18 +883,17 @@ it.effect.each([
         if (trigger === "shutdown") yield* recovery.prepareForShutdown;
         yield* recovery.reconcile(trigger);
         const recorded = [...writes.flatMap((write) => write.effects), ...commits[0]!.effects];
-        assert.deepEqual(
-          recorded.map((effect) => effect.request),
-          wakes
-            ? [
-                {
-                  type: "provider-runtime.continue",
-                  sourceRunId: followUp === "" ? runId : unacceptedFollowUp.id,
-                  processLossCount: trigger === "shutdown" ? 0 : 1,
-                },
-              ]
-            : [],
-        );
+        // Both shutdown steps queue a prompt sent again; the outbox keeps one row per effect id.
+        const queuedTwice = trigger === "shutdown" && followUp !== "";
+        assert.lengthOf(recorded, !wakes ? 0 : queuedTwice ? 2 : 1);
+        assert.equal(new Set(recorded.map((effect) => effect.id)).size, wakes ? 1 : 0);
+        for (const effect of recorded) {
+          assert.deepEqual(effect.request, {
+            type: "provider-runtime.continue",
+            sourceRunId: followUp === "" ? runId : unacceptedFollowUp.id,
+            processLossCount: trigger === "shutdown" ? 0 : 1,
+          });
+        }
         assert.lengthOf(commits, 1);
         const events = commits[0]!.events;
         assert.isTrue(
@@ -893,6 +904,18 @@ it.effect.each([
         const note = events.find((event) => event.type === "run.background-work-cancelled");
         assert.equal(note?.runId, followUp === "" ? runId : unacceptedFollowUp.id);
         assert.deepEqual(note?.payload.restartCancelledBackgroundWork, [background.work]);
+        if (followUp !== "") {
+          const run = events
+            .filter((event) => event.type === "run.updated")
+            .find((event) => event.runId === unacceptedFollowUp.id)?.payload;
+          assert.isDefined(run);
+          assert.equal(run.startedAt, unacceptedFollowUp.startedAt);
+          assert.isTrue(run.restartDeliveryUnconfirmed);
+          assert.isFalse(hasConfirmedProviderStart([run]));
+          assert.equal(latestStartedRun([run], providerThreadId)?.id, run.id);
+          assert.equal(restartRetryDelivery(run, []), "unconfirmed");
+          assert.equal(restartRetryDelivery({ ...run, startedAt: null }, []), "unconfirmed");
+        }
         if (status === "completed")
           assert.isFalse(
             events.some((event) => event.type === "run.updated" && event.runId === runId),
@@ -1727,6 +1750,11 @@ it.each(["preparing", "starting", "running"] as const)(
       providerTurns: [],
     } as unknown as OrchestrationV2ThreadProjection;
     assert.equal(restartResumeRun(cut, now)?.id, runId);
+    const unconfirmed = {
+      ...cut,
+      runs: [{ ...cut.runs[0]!, startedAt: now, restartDeliveryUnconfirmed: true as const }],
+    };
+    assert.equal(restartRetryRun(unconfirmed, now)?.id, runId);
     // An automatic start still waiting for memory keeps its place instead.
     const waiting = {
       ...cut,

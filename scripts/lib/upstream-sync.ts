@@ -10,6 +10,7 @@ import {
   claimSyncLease,
   pushChecked,
   releaseSyncLease,
+  ReviewRefused,
 } from "../../.github/scripts/landing-turn.cjs";
 import { gitPaths, isReferenceRepoPath } from "./cached-tests.ts";
 import { PACKAGE_IMPORT, RELATIVE_REFERENCE, importResolver } from "./import-targets.ts";
@@ -113,6 +114,7 @@ type SyncResult =
       readonly conflicts: ReadonlyArray<string>;
       readonly leaseError?: string;
     }
+  | (ReviewRefused["result"] & { readonly detail: string })
   | { readonly status: "push-failed"; readonly detail: string };
 
 interface SyncStatus {
@@ -340,7 +342,7 @@ function importingFiles(
     "--no-line-number",
     "--no-column",
     "-E",
-    "[\"'`](\\.\\.?/|~/|@t3tools/)",
+    "[\"'`](\\.\\.?/|~/|@t3tools/)|dirname, *[\"'`]",
     commit,
     "--",
     ...IMPORTING_CODE,
@@ -595,9 +597,17 @@ export function checkCommand(worktree: string, env: NodeJS.ProcessEnv) {
     );
   }
   const covers: CheckedCommit = { commit, base: state.base };
+  // A pass of one Windows job's part must not count for the whole sync.
+  const inherited = Object.entries(env).filter(([name]) => !/^T3_WINDOWS_CHECK_/iu.test(name));
   return {
     args: ["run", "check:changed", state.base],
-    env: { ...env, CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS },
+    env: {
+      ...Object.fromEntries(inherited),
+      CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS,
+      ...(state.leased !== undefined
+        ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
+        : {}),
+    },
     covers,
   };
 }
@@ -860,7 +870,7 @@ export async function land(
   if (checked === null || head !== checked) return { status: "unchecked", head, checked };
   const landed = { status: "landed", commit: checked } as const;
   let main = gitOrThrow(worktree, "rev-parse", "origin/main");
-  let failure: string | null = null;
+  let failure: Extract<SyncResult, { status: "push-failed" | "review-failed" }> | null = null;
   if (main === state.base) {
     try {
       // Main refuses a push from anyone who does not hold its landing turn (.github/scripts/landing-turn.cjs).
@@ -871,7 +881,10 @@ export async function land(
       );
     } catch (error) {
       // Origin decides: a push whose reply was lost may have landed, and one git refused may mean main moved.
-      failure = errorText(error);
+      failure =
+        error instanceof ReviewRefused
+          ? { ...error.result, detail: error.message }
+          : { status: "push-failed", detail: errorText(error) };
     }
     gitOrThrow(worktree, "fetch", "-q", "origin");
     if (holdsCandidate(worktree, checked)) return releasing(worktree, landed);
@@ -881,7 +894,7 @@ export async function land(
     // The push stops when its checkout leaves the commit, which says nothing about main.
     head = gitOrThrow(worktree, "rev-parse", "HEAD");
     if (head !== checked) return { status: "unchecked", head, checked };
-    if (main === state.base) return { status: "push-failed", detail: failure };
+    if (main === state.base) return failure;
   }
   if (state.attempts.length >= MAX_MERGES) return hold("merge-limit");
   const merged = mergeMain(worktree, checked, main);

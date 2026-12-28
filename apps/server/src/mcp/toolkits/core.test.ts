@@ -4,6 +4,7 @@ import {
   MessageId,
   NodeId,
   ProjectId,
+  ProviderThreadId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -16,11 +17,18 @@ import {
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpThreadReadResult } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpThreadReadResult,
+} from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ScheduledTask, ScheduledTaskError } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { buildUnavailableProviderSnapshot } from "../../provider/unavailableProviderSnapshot.ts";
+import * as AdmissionJournal from "../../peer/AdmissionJournal.ts";
+import { withIsolatedMachineChecks } from "../../peer/MachinePlacement.testkit.ts";
+import * as HostResources from "../../resourceTelemetry/HostResources.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Real Git processes verify settle-gate checks against temporary repositories.
 import * as NodeChildProcess from "node:child_process";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
@@ -29,7 +37,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -82,6 +92,8 @@ import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import * as CommandRunner from "../../commandRunner/CommandRunner.ts";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
+import * as CheckpointService from "../../orchestration-v2/CheckpointService.ts";
+import * as WorkspaceFolders from "../../workspace/WorkspaceFolders.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
@@ -1135,6 +1147,166 @@ it.effect("a pending question read keeps option previews", () => {
   );
 });
 
+it.effect.each([
+  { slot: "none is free", allowed: false, dispatched: [] },
+  { slot: "one is free", allowed: true, dispatched: ["queue.resume"] },
+])(
+  "t3_queue resumes a Stopped message of an unstarted held launch in a repository slot: $slot",
+  ({ allowed, dispatched: expected }) => {
+    const heldThreadId = ThreadId.make("stopped-queue-thread");
+    const shell = McpToolAccessTestkit.liveThreadShell(heldThreadId, { activeRunId: null });
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const wakes: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      yield* server
+        .callTool({ name: "t3_queue", arguments: { threadId: heldThreadId, action: "resume" } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect([wakes, dispatched.map((command) => command.type)]).toEqual([
+        [heldThreadId],
+        expected,
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            RepoConcurrencyAdmission.layerTest(({ wakeThreadId }) =>
+              Effect.sync(() => {
+                wakes.push(wakeThreadId);
+                return {
+                  allowed,
+                  activeCount: allowed ? 0 : 4,
+                  requestedCount: 1,
+                  limit: 4,
+                  repoKey: null,
+                  breakdown: [],
+                };
+              }),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              ...McpToolAccessTestkit.threadRecordsFromShell((id) =>
+                Effect.succeed(
+                  id === heldThreadId ? shell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              ),
+              // Stop turned the repo-cap hold of its first message into a person's hold.
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(shell),
+                  runs: [
+                    {
+                      id: RunId.make("stopped-run"),
+                      ordinal: 1,
+                      status: "queued",
+                      queueHeld: true,
+                      startedAt: null,
+                      repoCapLaunch: "slot",
+                      userMessageId: "stopped-message",
+                    } as never,
+                  ],
+                  messages: [{ id: "stopped-message", text: "Implement it." } as never],
+                }),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                  return { sequence: 3, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_queue resume on an ordinary previously-started idle implementation thread does not invoke repo concurrency admission",
+  () => {
+    const ordinaryThreadId = ThreadId.make("ordinary-stopped-queue-thread");
+    const shell = McpToolAccessTestkit.liveThreadShell(ordinaryThreadId, { activeRunId: null });
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const wakes: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      yield* server
+        .callTool({ name: "t3_queue", arguments: { threadId: ordinaryThreadId, action: "resume" } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect([wakes, dispatched.map((command) => command.type)]).toEqual([[], ["queue.resume"]]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            RepoConcurrencyAdmission.layerTest(({ wakeThreadId }) =>
+              Effect.sync(() => {
+                wakes.push(wakeThreadId);
+                return {
+                  allowed: false,
+                  activeCount: 4,
+                  requestedCount: 1,
+                  limit: 4,
+                  repoKey: null,
+                  breakdown: [],
+                };
+              }),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              ...McpToolAccessTestkit.threadRecordsFromShell((id) =>
+                Effect.succeed(
+                  id === ordinaryThreadId ? shell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              ),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(shell),
+                  runs: [
+                    {
+                      id: RunId.make("prior-completed-run"),
+                      ordinal: 1,
+                      status: "completed",
+                      startedAt: DateTime.makeUnsafe("2026-12-21T00:00:00.000Z"),
+                      userMessageId: "prior-message",
+                    } as never,
+                    {
+                      id: RunId.make("ordinary-stopped-run"),
+                      ordinal: 2,
+                      status: "queued",
+                      queueHeld: true,
+                      startedAt: null,
+                      userMessageId: "ordinary-stopped-message",
+                    } as never,
+                  ],
+                  messages: [
+                    { id: "prior-message", text: "Earlier work." } as never,
+                    { id: "ordinary-stopped-message", text: "Follow up." } as never,
+                  ],
+                }),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                  return { sequence: 4, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
 it.effect("t3_queue refuses to resume a message waiting for a repository slot", () => {
   const heldThreadId = ThreadId.make("repo-cap-queue-thread");
   const shell = McpToolAccessTestkit.liveThreadShell(heldThreadId, { activeRunId: null });
@@ -1925,14 +2097,16 @@ it.effect(
         Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
 
+      const targetThreadId = ThreadId.make("thread:settle:truth-row");
       const runSettleRow = (options: {
         readonly folder: string;
         readonly tags?: ReadonlyArray<string>;
         readonly receipts?: ReadonlyArray<{ readonly command: string; readonly exitCode: number }>;
+        readonly context?: ProjectionStore.ProjectionCheckpointContext;
+        readonly sideChat?: boolean;
       }) =>
         Effect.gen(function* () {
           let organized = 0;
-          const targetThreadId = ThreadId.make("thread:settle:truth-row");
           const callerScope: McpInvocationContext.McpInvocationScope = {
             ...scope,
             thread: { ...scope.thread!, threadId: targetThreadId },
@@ -1941,6 +2115,7 @@ it.effect(
           const shell: OrchestrationV2ThreadShell = {
             ...baseShell,
             worktreePath: options.folder,
+            lineage: { ...baseShell.lineage, sideChat: options.sideChat },
             ...(options.tags === undefined ? {} : { tags: options.tags }),
           };
           const projection = McpToolAccessTestkit.idleThreadProjection(shell);
@@ -1953,7 +2128,9 @@ it.effect(
             Layer.provide(
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getCheckpointContext: () =>
-                  Effect.succeed({ checkpointScopes: [], checkpoints: [] } as never),
+                  Effect.succeed(
+                    options.context ?? { runs: [], checkpointScopes: [], checkpoints: [] },
+                  ),
               }),
             ),
             Layer.provide(
@@ -2016,8 +2193,68 @@ it.effect(
         organized: 1,
       });
 
+      const checkpoints = Context.get(
+        yield* Layer.build(
+          CheckpointService.layer.pipe(
+            Layer.provide(IdAllocator.layer),
+            Layer.provide(Layer.mock(WorkspaceFolders.WorkspaceFolders)({})),
+            Layer.provide(layerRealCheckpoint),
+          ),
+        ),
+        CheckpointService.CheckpointServiceV2,
+      );
+      const runId = RunId.make("run:mcp-test");
+      const root = yield* checkpoints.prepareRootRunScope({
+        threadId: targetThreadId,
+        runId,
+        rootNodeId: NodeId.make("node:settle:root"),
+        providerThreadId: ProviderThreadId.make("provider-thread:settle"),
+        cwd: checkoutRepo,
+        createdAt: yield* DateTime.now,
+      });
+      const firstTurn = {
+        folder: checkoutRepo,
+        context: {
+          runs: [{ id: runId, ordinal: 1, status: "running" }],
+          checkpointScopes: [root],
+          checkpoints: [],
+        },
+      } as const;
+      const refused = { allowed: false, organized: 0 };
+      expect(yield* runSettleRow(firstTurn)).toMatchObject(refused);
+      yield* checkpoints.captureBaseline({ scope: root, ordinalWithinScope: 0 });
+      const ref = yield* CheckpointService.checkpointRefForScopeOrdinal({
+        scopeId: root.id,
+        ordinalWithinScope: 0,
+      }).pipe(Effect.provide(NodeCrypto.layer));
+      expect(runRealGit(["rev-parse", `${ref}^{tree}`], checkoutRepo)).toBe(
+        runRealGit(["rev-parse", "HEAD^{tree}"], checkoutRepo),
+      );
+      expect(yield* runSettleRow(firstTurn)).toMatchObject({ allowed: true, organized: 1 });
+      expect(yield* runSettleRow({ ...firstTurn, sideChat: true })).toMatchObject(refused);
+      expect(
+        yield* runSettleRow({
+          ...firstTurn,
+          context: { ...firstTurn.context, checkpointScopes: [{ ...root, cwd: seedRepo }] },
+        }),
+      ).toMatchObject(refused);
+      const missing = yield* checkpoints.materializeBaselineCheckpoint({
+        scope: root,
+        ordinalWithinScope: 0,
+        nodeId: root.nodeId,
+        capturedAt: root.createdAt,
+        forceMissing: true,
+      });
+      expect(
+        yield* runSettleRow({
+          ...firstTurn,
+          context: { ...firstTurn.context, checkpoints: [missing] },
+        }),
+      ).toMatchObject(refused);
+
       // 4. Dirty git checkout with uncommitted edit -> refused even with passing receipt.
       yield* fs.writeFileString(path.join(checkoutRepo, "index.ts"), "export const v = 2;\n");
+      expect(yield* runSettleRow(firstTurn)).toMatchObject(refused);
       const dirtyWithReceipt = yield* runSettleRow({
         folder: checkoutRepo,
         receipts: passingTestReceipt,
@@ -2048,6 +2285,9 @@ it.effect(
       // 6. Fast-forward push to origin/main + passing receipt -> settles.
       runRealGit(["push", "origin", "HEAD:main"], checkoutRepo);
       expect(runRealGit(["rev-parse", "refs/heads/main"], originBare)).toBe(featureTip);
+      const changedSinceStart = yield* runSettleRow(firstTurn);
+      expect(changedSinceStart).toMatchObject(refused);
+      expect(changedSinceStart.text).toContain("no check or test ran through t3_command_run");
       expect(yield* runSettleRow(featureRow)).toMatchObject({ allowed: true, organized: 1 });
 
       // 7. Non-git scratch folder with passing receipt -> settles; without receipt -> refused until AB#14477.
@@ -3655,4 +3895,462 @@ it.effect(
       ),
     );
   },
+);
+
+const CAPABILITIES_BUDGET_TIME = "2026-12-25T04:00:00.000Z";
+const DISABLED_ACCOUNTS = [
+  "claudeAgent_disabled_1",
+  "claudeAgent_disabled_2",
+  "codex_disabled_1",
+  "antigravity_disabled_1",
+];
+
+const decodeCapabilitiesResult = Schema.decodeUnknownEffect(OrchestratorMcpCapabilitiesResult);
+const decodeCapabilities = (result: McpSchema.CallToolResult) =>
+  decodeCapabilitiesResult(result.structuredContent);
+const envelopeBytes = (result: McpSchema.CallToolResult) =>
+  Buffer.byteLength(JSON.stringify(result), "utf8");
+
+/** Calls the tool on a machine with eleven accounts and a full admission journal. */
+const withCapabilitiesMachine = <A, E, R>(
+  use: (machine: {
+    readonly call: (
+      args: Record<string, unknown>,
+    ) => Effect.Effect<
+      McpSchema.CallToolResult,
+      Effect.Error<ReturnType<McpServer.McpServer["Service"]["callTool"]>>
+    >;
+    readonly parked: ReadonlyArray<unknown>;
+    readonly reads: {
+      readonly decisions: number;
+      readonly workspaces: number;
+      readonly parked: number;
+      readonly fleetSeats: number;
+    };
+  }) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const GIB = 1024 ** 3;
+    const projectId = ProjectId.make("project:capabilities-budget");
+    const parentThreadId = ThreadId.make("thread:capabilities-budget-parent");
+    const activeImplThreadId = ThreadId.make("thread:capabilities-budget-impl");
+    const repoKey = "github.com/gigazoro/codeship";
+    const providerCheckedAt = "2026-10-28T00:00:00.000Z";
+    const makeProvider = ({
+      instanceId,
+      driver,
+      displayName,
+      enabled = true,
+      models,
+    }: {
+      readonly instanceId: string;
+      readonly driver: string;
+      readonly displayName: string;
+      readonly enabled?: boolean;
+      readonly models: ServerProvider["models"];
+    }): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+      displayName,
+      enabled,
+      installed: true,
+      version: "1.0.0",
+      status: enabled ? "ready" : "disabled",
+      auth: { status: "authenticated" },
+      checkedAt: providerCheckedAt,
+      supportedRuntimeModes: ["approval-required", "full-access"],
+      models,
+      slashCommands: [],
+      skills: [],
+    });
+    const richModels = (prefix: string): ServerProvider["models"] => [
+      {
+        slug: `${prefix}-frontier`,
+        name: `${prefix} Frontier`,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select",
+              options: [
+                { id: "low", label: "Low" },
+                { id: "high", label: "High", isDefault: true },
+                { id: "xhigh", label: "Extra high" },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        slug: `${prefix}-fast`,
+        name: `${prefix} Fast`,
+        isCustom: false,
+        capabilities: null,
+      },
+    ];
+    const unavailableShadow = yield* buildUnavailableProviderSnapshot({
+      driverKind: "forkOnly",
+      instanceId: ProviderInstanceId.make("forkOnly_shadow"),
+      reason: "Driver 'forkOnly' is not registered in this build.",
+      checkedAt: providerCheckedAt,
+    });
+    const providers: ReadonlyArray<ServerProvider> = [
+      makeProvider({
+        instanceId: "claudeAgent",
+        driver: "claudeAgent",
+        displayName: "Claude Primary",
+        models: richModels("claude"),
+      }),
+      makeProvider({
+        instanceId: "claudeAgent_alt",
+        driver: "claudeAgent",
+        displayName: "Claude Alt",
+        models: richModels("claude"),
+      }),
+      makeProvider({
+        instanceId: "codex",
+        driver: "codex",
+        displayName: "Codex Primary",
+        models: richModels("gpt"),
+      }),
+      makeProvider({
+        instanceId: "antigravity",
+        driver: "antigravity",
+        displayName: "Antigravity",
+        models: richModels("gemini"),
+      }),
+      makeProvider({
+        instanceId: "pi",
+        driver: "pi",
+        displayName: "Pi",
+        models: richModels("pi"),
+      }),
+      makeProvider({
+        instanceId: "codex_project_off",
+        driver: "codex",
+        displayName: "Codex Project Off",
+        models: richModels("gpt"),
+      }),
+      makeProvider({
+        instanceId: "claudeAgent_disabled_1",
+        driver: "claudeAgent",
+        displayName: "Claude Disabled 1",
+        enabled: false,
+        models: richModels("claude-placeholder"),
+      }),
+      makeProvider({
+        instanceId: "claudeAgent_disabled_2",
+        driver: "claudeAgent",
+        displayName: "Claude Disabled 2",
+        enabled: false,
+        models: richModels("claude-placeholder"),
+      }),
+      makeProvider({
+        instanceId: "codex_disabled_1",
+        driver: "codex",
+        displayName: "Codex Disabled 1",
+        enabled: false,
+        models: richModels("gpt-placeholder"),
+      }),
+      makeProvider({
+        instanceId: "antigravity_disabled_1",
+        driver: "antigravity",
+        displayName: "Antigravity Disabled 1",
+        enabled: false,
+        models: richModels("gemini-placeholder"),
+      }),
+      unavailableShadow,
+    ];
+    const recentDecisions = Array.from(
+      { length: AdmissionJournal.RECENT_DECISIONS },
+      (_, index) => ({
+        time: `2026-12-25T03:${String(index).padStart(2, "0")}:00.000Z`,
+        decision: index % 2 === 0 ? "admitted" : "held",
+        reason:
+          index % 2 === 0
+            ? "repository_capacity_available"
+            : "repository_implementation_cap_reached",
+        repoKey,
+        threadId: `thread:decision-${String(index).padStart(2, "0")}`,
+        requesterThreadId: parentThreadId,
+        activeLocal: 1,
+        activeFleet: 2,
+        cap: 2,
+        effectiveSeats: 4,
+        reservedForBlockers: 0,
+        peerStates: {
+          "env-peer-alpha": "reachable",
+          "env-peer-beta": "reachable",
+        },
+        detail: `Admission decision ${index} evaluated across local and linked fleet capacity probes.`,
+      }),
+    );
+    const parked = [
+      {
+        environmentId: EnvironmentId.make("env-peer-alpha"),
+        label: "Alpha",
+        repoKey,
+        count: 1,
+        threadIds: [ThreadId.make("thread:parked-alpha")],
+        lastAnswerAgeMs: 600_000,
+      },
+    ];
+    const reads = { decisions: 0, workspaces: 0, parked: 0, fleetSeats: 0 };
+
+    const parentShell = {
+      ...McpToolAccessTestkit.liveThreadShell(parentThreadId),
+      projectId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-frontier",
+      },
+    };
+    const parentProjection = McpToolAccessTestkit.idleThreadProjection(parentShell);
+    const adapterIds = providers
+      .filter((provider) => provider.instanceId !== unavailableShadow.instanceId)
+      .map((provider) => provider.instanceId);
+    const capabilitiesScope: McpInvocationContext.McpInvocationScope = {
+      ...scope,
+      thread: {
+        threadId: parentThreadId,
+        providerSessionId: "mcp-core-session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+    };
+    const layerCapabilities = layerOrchestratorToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(NodeCrypto.layer),
+      Layer.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          getThreadRecords: () => Effect.succeed(parentProjection as never),
+        }),
+      ),
+      Layer.provide(
+        ServerSettings.layerTest({
+          providerInstances: Object.fromEntries(
+            providers.map((provider) => [
+              provider.instanceId,
+              { driver: provider.driver, enabled: provider.enabled },
+            ]),
+          ),
+          projectSettingsOverrides: {
+            [projectId]: {
+              providerInstances: {
+                [ProviderInstanceId.make("codex_project_off")]: { enabled: false },
+              },
+            },
+          },
+        }),
+      ),
+      Layer.provide(MemoryAdmission.layerTest()),
+      Layer.provide(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(providers),
+          refreshUsageIfStale: () => Effect.succeed(providers),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed(adapterIds),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(RepoConcurrencyAdmission.RepoConcurrencyAdmission)({
+          parkedImplementationSlots: Effect.sync(() => {
+            reads.parked += 1;
+            return parked;
+          }),
+          lastObservedFleetSeats: Effect.sync(() => {
+            reads.fleetSeats += 1;
+            return 3;
+          }),
+          recentDecisions: Effect.sync(() => {
+            reads.decisions += 1;
+            return recentDecisions;
+          }),
+        }),
+      ),
+      Layer.provide(
+        Layer.succeed(HostResources.HostResources, {
+          read: Effect.succeed({
+            sampledAt: 1_000,
+            cpuUtilization: 0.25,
+            cpuCount: 8,
+            availableMemoryBytes: 24 * GIB,
+            totalMemoryBytes: 32 * GIB,
+            loadAverage: [2.0, 1.5, 1.0] as const,
+          }),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getActiveTurnWorkspaces: () =>
+            Effect.sync(() => {
+              reads.workspaces += 1;
+              return [{ threadId: activeImplThreadId, projectId, worktreePath: "/wt/impl" }];
+            }),
+          getOpenCommandTasks: Effect.succeed([]),
+          getThread: () =>
+            Effect.succeed({
+              projectId,
+              interactionMode: "default",
+            } as never),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedNone,
+          getWithRepositoryIdentity: () =>
+            Effect.succeedSome({
+              id: projectId,
+              title: "CodeShip",
+              workspaceRoot: "/workspace/codeship",
+              repositoryIdentity: {
+                canonicalKey: repoKey,
+                aliasKeys: [repoKey],
+              },
+            } as never),
+        }),
+      ),
+      Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+      Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+          Layer.mock(SettlementRequests)({}),
+          Layer.mock(PeerLinkBack.PeerLinkBack)({}),
+          Layer.mock(SharedSettings.SharedSettings)({}),
+        ),
+      ),
+      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+      Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+      Layer.provide(
+        Layer.merge(
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+        ),
+      ),
+    );
+
+    yield* TestClock.setTime(Date.parse(CAPABILITIES_BUDGET_TIME));
+    return yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      return yield* use({
+        call: (args) =>
+          server
+            .callTool({ name: "orchestrator_capabilities", arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, capabilitiesScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            ),
+        parked,
+        reads,
+      });
+    }).pipe(Effect.provide(layerCapabilities), withIsolatedMachineChecks);
+  });
+
+it.effect(
+  "the default orchestrator_capabilities answer stays small with a full log (AB#12633)",
+  () =>
+    withCapabilitiesMachine(({ call, reads }) =>
+      Effect.gen(function* () {
+        const answer = yield* call({});
+        const { capacity, generatedAt } = yield* decodeCapabilities(answer);
+        const textPart = answer.content[0];
+
+        // The complete envelope, since a harness may show the model either copy.
+        expect(envelopeBytes(answer)).toBeLessThanOrEqual(12 * 1024);
+        expect(textPart?.type === "text" && textPart.text).toBe(
+          JSON.stringify(answer.structuredContent),
+        );
+        expect(generatedAt).toBe(CAPABILITIES_BUDGET_TIME);
+        expect(capacity).toMatchObject({ cpuCores: 8, lastObservedFleetSeats: 3 });
+        expect(capacity).not.toHaveProperty("recentAdmissionDecisions");
+        expect(capacity).not.toHaveProperty("parkedImplementationSlots");
+        expect(reads).toEqual({ decisions: 0, workspaces: 1, parked: 0, fleetSeats: 1 });
+        expect((yield* call({ view: "fleet_capacity" })).structuredContent).toEqual(
+          answer.structuredContent,
+        );
+      }),
+    ),
+);
+
+it.effect("orchestrator_capabilities view full says why a start waited (AB#12633)", () =>
+  withCapabilitiesMachine(({ call, parked }) =>
+    Effect.gen(function* () {
+      for (const args of [{}, { usage: true }, { search: "fast" }]) {
+        const { capacity } = yield* decodeCapabilities(yield* call({ ...args, view: "full" }));
+        expect(capacity?.recentAdmissionDecisions).toHaveLength(AdmissionJournal.RECENT_DECISIONS);
+        expect(capacity?.parkedImplementationSlots).toEqual(parked);
+        expect(capacity).toMatchObject({ cpuCores: 8, lastObservedFleetSeats: 3 });
+      }
+    }),
+  ),
+);
+
+it.effect(
+  "orchestrator_capabilities view routing neither reads nor sends capacity (AB#12633)",
+  () =>
+    withCapabilitiesMachine(({ call, reads }) =>
+      Effect.gen(function* () {
+        const answer = yield* call({ view: "routing" });
+        const { capacity, providers } = yield* decodeCapabilities(answer);
+
+        expect(envelopeBytes(answer)).toBeLessThanOrEqual(10 * 1024);
+        expect(capacity).toBeUndefined();
+        expect(reads).toEqual({ decisions: 0, workspaces: 0, parked: 0, fleetSeats: 0 });
+        expect(providers).toEqual((yield* decodeCapabilities(yield* call({}))).providers);
+      }),
+    ),
+);
+
+it.effect("orchestrator_capabilities lists a disabled account without its models (AB#12633)", () =>
+  withCapabilitiesMachine(({ call }) =>
+    Effect.gen(function* () {
+      for (const args of [{}, { search: "placeholder" }, { view: "full" }]) {
+        const { providers } = yield* decodeCapabilities(yield* call(args));
+        const stubs = providers.filter((entry) => entry.enabled === false);
+
+        expect(stubs.map((entry) => entry.providerInstanceId)).toEqual(DISABLED_ACCOUNTS);
+        for (const stub of stubs) {
+          expect(stub, stub.providerInstanceId).toEqual({
+            providerInstanceId: stub.providerInstanceId,
+            driverKind: stub.driverKind,
+            displayName: stub.displayName,
+            enabled: false,
+            models: [],
+            canRunChildTask: false,
+            canRunCrossProviderChildTask: false,
+            constraints: ["Provider instance is disabled."],
+          });
+        }
+      }
+      const { providers } = yield* decodeCapabilities(yield* call({}));
+      const projectOff = providers.find(
+        (entry) => entry.providerInstanceId === "codex_project_off",
+      );
+      expect(projectOff).toMatchObject({ constraints: ["Disabled for this project."] });
+      expect(projectOff?.models).not.toEqual([]);
+      const unknownDriver = providers.find(
+        (entry) => entry.providerInstanceId === "forkOnly_shadow",
+      );
+      expect(unknownDriver?.enabled).toBeUndefined();
+      expect(unknownDriver?.constraints).toContain(
+        "Driver 'forkOnly' is not registered in this build.",
+      );
+    }),
+  ),
+);
+
+it.effect("orchestrator_capabilities refuses an unknown view (AB#12633)", () =>
+  withCapabilitiesMachine(({ call }) =>
+    Effect.gen(function* () {
+      expect(yield* call({ view: "invalid" }).pipe(Effect.flip)).toMatchObject({
+        _tag: "InvalidParams",
+      });
+    }),
+  ),
 );

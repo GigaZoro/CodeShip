@@ -773,6 +773,8 @@ export const OrchestratorMcpCreatedThread = Schema.Struct({
   link: Schema.optional(Schema.String),
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpCreatedThreadStatus,
+  /** Why a queued thread has not started: its repository is at its implementation limit. It starts by itself when a slot frees. */
+  queuedReason: Schema.optional(Schema.String),
   title: Schema.String,
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
@@ -1129,6 +1131,13 @@ export const OrchestratorMcpThreadInterruptResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadInterruptResult = typeof OrchestratorMcpThreadInterruptResult.Type;
 
+export const OrchestratorMcpCapabilitiesView = Schema.Literals([
+  "routing",
+  "fleet_capacity",
+  "full",
+]);
+export type OrchestratorMcpCapabilitiesView = typeof OrchestratorMcpCapabilitiesView.Type;
+
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   search: Schema.optional(
@@ -1142,6 +1151,12 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
     Schema.Boolean.annotate({
       description:
         "Add available usage for enabled provider accounts: meters, credits, banked resets. Reads one older than 10 minutes again.",
+    }),
+  ),
+  view: Schema.optional(
+    OrchestratorMcpCapabilitiesView.annotate({
+      description:
+        "Default fleet_capacity: providers and capacity. routing: no capacity. full: also why starts waited (recentAdmissionDecisions, parkedImplementationSlots).",
     }),
   ),
 });
@@ -1179,7 +1194,10 @@ export const OrchestratorMcpResetWaitReason = Schema.Literals([
 ]);
 export type OrchestratorMcpResetWaitReason = typeof OrchestratorMcpResetWaitReason.Type;
 
-/** `reset-too-far`: the plan reset was past the wait. `reset-expiring`: the reset would lapse unused. */
+/**
+ * `reset-too-far`: the plan reset was past the wait. `reset-expiring` comes only from a linked
+ * machine on an older version, which also spent a reset about to lapse.
+ */
 export const OrchestratorMcpResetClaimReason = Schema.Literals(["reset-too-far", "reset-expiring"]);
 export type OrchestratorMcpResetClaimReason = typeof OrchestratorMcpResetClaimReason.Type;
 
@@ -1321,6 +1339,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
+  /** Present and false when the provider instance is disabled. */
+  enabled: Schema.optional(Schema.Boolean),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,
@@ -1444,7 +1464,7 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
     }),
   ),
   lastObservedFleetSeats: Schema.optional(NonNegativeInt),
-  /** Last known slots on silent peers, by repository key. Excluded from active counts. */
+  /** View `full` only. Last known slots on silent peers, by repository key. Excluded from active counts. */
   parkedImplementationSlots: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -1457,7 +1477,7 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
       }),
     ),
   ),
-  /** The newest implementation admission decisions, oldest first: why a start was admitted or held. JSON only: MCP cannot encode `undefined` (AB#10678). */
+  /** View `full` only. The newest implementation admission decisions, oldest first: why a start was admitted or held. JSON only: MCP cannot encode `undefined` (AB#10678). */
   recentAdmissionDecisions: Schema.optional(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   ),
@@ -1495,6 +1515,8 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
 export type OrchestratorMcpMachineCapacity = typeof OrchestratorMcpMachineCapacity.Type;
 
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
+  /** UTC ISO-8601 time when this snapshot was built. */
+  generatedAt: Schema.optional(IsoDateTime),
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),
@@ -1595,7 +1617,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   bindToCurrentThread: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "Post here, else new thread per run. Unset: true in own project, else false; updates keep it.",
+        "Post here. Defaults on only for unshared implementation in this project. Edits keep it.",
     }),
   ),
   freshSession: Schema.optional(
@@ -1635,6 +1657,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   }),
   delegateProviders: Schema.optional(OrchestratorMcpDelegateProviders),
   maxLiveRuns: Schema.optional(OrchestratorMcpMaxLiveRuns),
+  intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
     description:
@@ -1738,6 +1761,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   }),
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
+  intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   liveRuns: Schema.optional(NonNegativeInt).annotate({
@@ -1989,6 +2013,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
   freshSession: Schema.optional(Schema.Boolean),
+  intent: OrchestratorMcpScheduleTaskInput.fields.intent,
   capExemption: OrchestratorMcpScheduleTaskInput.fields.capExemption,
   routingConstraints: OrchestratorMcpScheduleTaskInput.fields.routingConstraints,
 });

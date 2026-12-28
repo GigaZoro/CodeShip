@@ -14,6 +14,7 @@ import {
   appendAutoRouteRefusal,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2AppThread,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2ContextHandoff,
@@ -35,6 +36,7 @@ import {
   abortDisposition,
   GUARD_DRAIN_MS,
   guardCause,
+  guardRequestTimestamp,
   makeAbortContext,
   storedGuardRequest,
   terminalAbortCause,
@@ -718,6 +720,10 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly run: OrchestrationV2Run;
+  /** The run may already have reached its provider on an earlier attempt. */
+  readonly previousStartedAt: OrchestrationV2Run["startedAt"];
+  readonly previousRestartDeliveryUnconfirmed?: true | undefined;
+  readonly isPrePromptStartFailure: (error: unknown) => boolean;
   readonly rootNode: OrchestrationV2ExecutionNode;
   readonly checkpointScope: OrchestrationV2CheckpointScope;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -1002,10 +1008,10 @@ export const layer: Layer.Layer<
             ? undefined
             : {
                 cause,
-                inFlightAtAbort:
-                  cause.kind === "loop_guard" && input.abortContext
-                    ? input.abortContext.countInFlight(input.openToolItems?.values() ?? [])
-                    : Math.max(
+                ...(cause.kind === "loop_guard" && input.abortContext
+                  ? input.abortContext.inFlight(input.openToolItems?.values() ?? [])
+                  : {
+                      inFlightAtAbort: Math.max(
                         input.openToolItems?.size ?? 0,
                         new Set(
                           [...(input.abandonedTurnItems ?? []), ...(input.lostToolCalls ?? [])].map(
@@ -1013,6 +1019,7 @@ export const layer: Layer.Layer<
                           ),
                         ).size,
                       ),
+                    }),
                 ...input.abortContext?.snapshot(),
                 ...abortDisposition(
                   input.run,
@@ -1279,11 +1286,6 @@ export const layer: Layer.Layer<
       },
     );
 
-    // Commands plan from the run they read under this lock; deciding and committing the terminal
-    // under it keeps a provider terminal from landing between such a read and its write.
-    const writeFinalRunEvents = (input: Parameters<typeof commitFinalRunEvents>[0]) =>
-      threadCommands.withLock(input.run.threadId, commitFinalRunEvents(input)).pipe(Effect.flatten);
-
     const captureRunBaseline = Effect.fn("RunExecutionService.captureBaseline")(function* (
       input: RunBaselineInput,
     ) {
@@ -1314,6 +1316,30 @@ export const layer: Layer.Layer<
           Effect.map(Fiber.join),
         ),
       startRootRun: Effect.fn("RunExecutionService.startRootRun")(function* (input) {
+        const writeFinalRunEvents = (
+          final: Parameters<typeof commitFinalRunEvents>[0] & {
+            readonly unstartedBeforePrompt?: boolean;
+          },
+        ) => {
+          const unstartedBeforePrompt =
+            input.adoptRunningTurn === undefined &&
+            final.terminal.status === "failed" &&
+            (final.unstartedBeforePrompt === true ||
+              final.terminal.failure?.code === ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
+          const run = unstartedBeforePrompt
+            ? {
+                ...final.run,
+                startedAt: input.previousStartedAt,
+                ...(input.previousRestartDeliveryUnconfirmed
+                  ? { restartDeliveryUnconfirmed: true as const }
+                  : {}),
+              }
+            : final.run;
+          // A command must not see a provider terminal land between its read and write.
+          return threadCommands
+            .withLock(run.threadId, commitFinalRunEvents({ ...final, run }))
+            .pipe(Effect.flatten);
+        };
         const rootTurnOrigin: ProviderUsageAnalytics.ProviderTurnOrigin = {
           createdBy: input.message.createdBy,
           creationSource: input.message.creationSource,
@@ -1393,6 +1419,7 @@ export const layer: Layer.Layer<
                   }),
                   input.providerTurnOrdinal * 100 + 1,
                 ),
+                unstartedBeforePrompt: true,
                 failureItemPersisted: false,
                 refreshAfterTurn,
                 writeIfRunCurrent: {
@@ -1444,9 +1471,21 @@ export const layer: Layer.Layer<
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
         if (priorDecision) runLoopGuardState.abortedDecision = priorDecision;
         if (adopted !== undefined) {
-          abortContext.turn(adopted.providerTurn);
+          const adoptedTurns = [...(adopted.runProviderTurns ?? [adopted.providerTurn])].toSorted(
+            (left, right) => left.ordinal - right.ordinal,
+          );
+          if (!adoptedTurns.some((turn) => turn.id === adopted.providerTurn.id)) {
+            adoptedTurns.push(adopted.providerTurn);
+          }
+          for (const turn of adoptedTurns) abortContext.turn(turn);
           for (const node of adopted.toolNodes ?? []) abortContext.node(node);
-          for (const item of adopted.turnItems) abortContext.observe(item);
+          const adoptedItems = adopted.runTurnItems ?? adopted.turnItems;
+          for (const item of adoptedItems) abortContext.observe(item);
+          if (priorDecision !== null && priorRequest !== undefined) {
+            abortContext.markGuardInterrupt(adoptedItems, {
+              interruptedSince: guardRequestTimestamp(priorRequest),
+            });
+          }
           seedRunLoopGuardState(runLoopGuardState, {
             attemptId: input.attempt.id,
             rootThreadId: input.run.threadId,
@@ -1553,8 +1592,8 @@ export const layer: Layer.Layer<
         // Stored snapshots, so a terminal T3 writes itself can settle them as stored.
         const openToolTurnItems = yield* Ref.make<ReadonlyMap<TurnItemId, OrchestrationV2TurnItem>>(
           new Map(
-            adopted?.turnItems
-              .filter((item) => abortContext.owns(item) && isOpenToolTurnItem(item))
+            (adopted?.runTurnItems ?? adopted?.turnItems)
+              ?.filter((item) => abortContext.owns(item) && isOpenToolTurnItem(item))
               .map((item) => [item.id, item] as const),
           ),
         );
@@ -1848,6 +1887,7 @@ export const layer: Layer.Layer<
               providerThread,
               providerTurnId,
               requestRuntimeRestart: true,
+              cause: "loop-guard",
             })
             .pipe(
               Effect.catchCauseIf(
@@ -1875,6 +1915,7 @@ export const layer: Layer.Layer<
             const providerThread = yield* Ref.get(latestProviderThread);
             const itemOrdinal = (yield* Ref.get(latestTurnItemOrdinal)) + 1;
             const requestEventId = yield* idAllocator.allocate.event();
+            const openAtGuard = [...(yield* Ref.get(openToolTurnItems)).values()];
             const interruptRequestEvent: OrchestrationV2DomainEvent = {
               id: requestEventId,
               type: "turn-item.updated",
@@ -1893,9 +1934,7 @@ export const layer: Layer.Layer<
                 reason: decision.reason,
                 guardAbort: {
                   cause: guardCause(decision),
-                  inFlightAtAbort: abortContext.countInFlight(
-                    (yield* Ref.get(openToolTurnItems)).values(),
-                  ),
+                  ...abortContext.inFlight(openAtGuard),
                   ...abortContext.snapshot(),
                 },
                 occurredAt: now,
@@ -1931,6 +1970,7 @@ export const layer: Layer.Layer<
               ),
             );
             if (!accepted) return;
+            abortContext.markGuardInterrupt(openAtGuard);
             yield* Ref.set(guardAbortRef, decision);
             yield* Effect.logWarning("orchestration-v2.run-loop-guard.aborted", {
               runId: input.run.id,
@@ -2710,6 +2750,7 @@ export const layer: Layer.Layer<
                             providerThread,
                             providerTurnId: routing.rootProviderTurnId,
                             requestRuntimeRestart: true,
+                            ...(guardAbort !== null ? { cause: "loop-guard" as const } : {}),
                           })
                           .pipe(
                             Effect.as(true),
@@ -3076,14 +3117,16 @@ export const layer: Layer.Layer<
                       const error = Cause.squash(cause);
                       const retry = input.retryRefusedAutoStart;
                       const decision = input.run.autoRoute;
+                      const preSendRejection =
+                        ProviderAdapter.isTurnStartError(error) &&
+                        (error.beforePrompt === true ||
+                          isConfirmedPreSendOptionOrModelRejection(error));
                       const canReroute =
                         decision !== undefined &&
                         !start.ownershipFailed &&
                         input.nativeThreadHasTurns !== true &&
                         retry !== undefined &&
-                        ProviderAdapter.isTurnStartError(error) &&
-                        (error.beforePrompt === true ||
-                          isConfirmedPreSendOptionOrModelRejection(error)) &&
+                        preSendRejection &&
                         // Offline, every account fails the same check; network recovery reruns this one.
                         !isAutoAccountCheckOffline(error) &&
                         error.runId === input.run.id &&
@@ -3105,6 +3148,10 @@ export const layer: Layer.Layer<
                       const failure = start.ownershipFailed
                         ? makeProviderFailure({ cause: error, class: "unknown" })
                         : yield* input.startFailure(error);
+                      const unstartedBeforePrompt =
+                        Exit.isFailure(start.turn) ||
+                        preSendRejection ||
+                        input.isPrePromptStartFailure(error);
                       const [providerThread, latestItemOrdinal, openSubagents] = yield* Effect.all([
                         Ref.get(latestProviderThread),
                         Ref.get(latestTurnItemOrdinal),
@@ -3123,6 +3170,7 @@ export const layer: Layer.Layer<
                         openRunOwnedSubagents: openSubagents,
                         terminal: makeFailedTerminalEvent(failure, latestItemOrdinal + 1),
                         planFailureRecovery: input.planFailureRecovery,
+                        unstartedBeforePrompt,
                         failureItemPersisted: false,
                         refreshAfterTurn,
                       });

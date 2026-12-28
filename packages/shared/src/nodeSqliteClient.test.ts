@@ -1316,6 +1316,17 @@ it.effect("raises the writer autocheckpoint backstop above the paced checkpoint 
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("starts no checkpoint worker for a caller that checkpoints itself", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    const before = checkpointWorkers.length;
+    yield* SqlClient.SqlClient.use((sql) => sql`SELECT 1`).pipe(
+      Effect.provide(SqliteClient.layer({ filename, writerWorker: true, checkpointWorker: false })),
+    );
+    assert.lengthOf(checkpointWorkers, before);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("paces WAL checkpoints by minimum interval while still honoring the frame cap", () =>
   Effect.gen(function* () {
     const { filename, other } = yield* makeTempDatabase;

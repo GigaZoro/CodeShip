@@ -110,6 +110,8 @@ export async function loadMcpBridge(
       },
     },
     AbortSignal,
+    TextDecoder,
+    TextEncoder,
     NodeCrypto,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },

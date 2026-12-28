@@ -10,6 +10,7 @@ import { installWorktreeDependencies } from "../../../../scripts/lib/install-wor
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
   RunId,
@@ -41,6 +42,7 @@ import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -53,6 +55,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -85,7 +88,9 @@ import * as Orchestrator from "./Orchestrator.ts";
 
 const isAutoRouteUnavailableError = Schema.is(Orchestrator.OrchestratorAutoRouteUnavailableError);
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -107,6 +112,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as RepoConcurrencyAdmissionTestkit from "../peer/RepoConcurrencyAdmission.testkit.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const projectId = ProjectId.make("project:launch-test");
@@ -164,6 +170,7 @@ const claudeAdapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 interface HarnessOptions {
+  readonly reviewCheckout?: () => string | null;
   readonly closeTerminal?: TerminalManager.TerminalManager["Service"]["close"];
   readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
   readonly managedFolders?: Layer.Layer<ManagedProjectFolders.ManagedProjectFolders>;
@@ -238,6 +245,13 @@ function makeHarness(options: HarnessOptions = {}) {
   );
   const layerExternalServices = Layer.mergeAll(
     WorktreeSetupTracker.layer,
+    Layer.mock(WorkspaceGuard.WorkspaceGuard)({
+      isLiveWorktree: () =>
+        Effect.sync(() => ({
+          headSha: options.reviewCheckout?.() ?? null,
+          headState: "branch" as const,
+        })),
+    }),
     Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
     Layer.mock(TerminalManager.TerminalManager)({ close: closeTerminal }),
     Layer.mock(CheckpointStore.CheckpointStore)({
@@ -373,17 +387,20 @@ function makeHarness(options: HarnessOptions = {}) {
       ),
     ),
   );
+  const layerWithoutLaunch = Layer.mergeAll(
+    layerRegistry,
+    layerThreadManagement,
+    layerTitleRegeneration,
+    layerOutbox,
+    layerProjections,
+    layerDatabase,
+    layerExternalServices,
+  );
   return {
-    layer: Layer.mergeAll(
-      layerLaunch,
-      layerRegistry,
-      layerThreadManagement,
-      layerTitleRegeneration,
-      layerOutbox,
-      layerProjections,
-      layerDatabase,
-      layerExternalServices,
-    ),
+    layer: Layer.merge(layerLaunch, layerWithoutLaunch),
+    layerOrchestrator,
+    layerLaunch,
+    layerWithoutLaunch,
     createWorktree,
     removeWorktree,
     deleteLocalBranch,
@@ -4433,6 +4450,120 @@ it.effect("remembers a person's cancel when removing the worktree outlasts the s
   }),
 );
 
+// Closing `launchScope` stops the launch service as the server stopping does, and what it stored stays readable.
+const withStoppableLaunches = <A, E>(
+  harness: ReturnType<typeof makeHarness>,
+  test: (context: {
+    readonly launches: ThreadLaunch.ThreadLaunchService["Service"];
+    readonly threads: ThreadManagement.ThreadManagementService["Service"];
+    readonly tracker: WorktreeSetupTracker.WorktreeSetupTracker["Service"];
+    readonly launchScope: Scope.Closeable;
+  }) => Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const memoMap = yield* Layer.makeMemoMap;
+    const kept = yield* Layer.buildWithMemoMap(
+      harness.layerWithoutLaunch,
+      memoMap,
+      yield* Effect.scope,
+    );
+    const launchScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+      Scope.close(scope, Exit.void),
+    );
+    const stoppable = yield* Layer.buildWithMemoMap(harness.layerLaunch, memoMap, launchScope);
+    return yield* test({
+      launches: Context.get(stoppable, ThreadLaunch.ThreadLaunchService),
+      threads: Context.get(kept, ThreadManagement.ThreadManagementService),
+      tracker: Context.get(kept, WorktreeSetupTracker.WorktreeSetupTracker),
+      launchScope,
+    });
+  }).pipe(Effect.scoped);
+
+it.effect.each([
+  { name: "a new worktree", workspace: { type: "worktree", baseRef: "main" } },
+  { name: "a folder", workspace: { type: "existing_worktree", worktreePath: "/repo-folder" } },
+] as const)(
+  "leaves a run preparing when the server stops while it sets up $name, so the next start prepares it",
+  ({ workspace }) =>
+    Effect.gen(function* () {
+      const settingUp = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        dispatch: (command, dispatch) =>
+          command.type === "prepared-run.progress" && command.phase === "setup"
+            ? Deferred.succeed(settingUp, undefined).pipe(Effect.andThen(Effect.never))
+            : dispatch(command),
+      });
+      yield* withStoppableLaunches(harness, ({ launches, threads, launchScope }) =>
+        Effect.gen(function* () {
+          const { threadId } = yield* launches.launch(
+            launchInput({
+              command: "launch:server-stops",
+              thread: "thread:server-stops",
+              message: "Start",
+              workspace,
+            }),
+          );
+          yield* Deferred.await(settingUp);
+
+          yield* Scope.close(launchScope, Exit.void);
+
+          const { runs, turnItems } = yield* threads.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => run.status),
+            ["preparing"],
+          );
+          assert.isFalse(turnItems.some((item) => item.type === "error"));
+        }),
+      );
+    }),
+);
+
+it.effect("keeps a person's cancel when the server stops before the worktree is removed", () =>
+  Effect.gen(function* () {
+    const settingUp = yield* Deferred.make<void>();
+    const removing = yield* Deferred.make<void>();
+    const removed = yield* Deferred.make<void>();
+    const harness = makeHarness({
+      runSetup: () => Deferred.succeed(settingUp, undefined).pipe(Effect.andThen(Effect.never)),
+      git: {
+        removeWorktree: () =>
+          Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(removed))),
+      },
+    });
+    yield* withStoppableLaunches(harness, ({ launches, threads, tracker, launchScope }) =>
+      Effect.gen(function* () {
+        const { threadId } = yield* launches.launch(
+          launchInput({
+            command: "launch:cancel-then-stop",
+            thread: "thread:cancel-then-stop",
+            message: "Start",
+            workspace: { type: "worktree", baseRef: "main" },
+          }),
+        );
+        yield* Deferred.await(settingUp);
+        const cancelling = yield* Effect.forkChild(tracker.cancel(threadId));
+        yield* Deferred.await(removing);
+
+        const stopping = yield* Effect.forkChild(Scope.close(launchScope, Exit.void), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(removed, undefined);
+        yield* Fiber.join(stopping);
+        yield* Fiber.join(cancelling);
+
+        const { runs, turnItems } = yield* threads.getThreadProjection(threadId);
+        assert.equal(runs[0]?.status, "failed");
+        assert.deepEqual(
+          turnItems.flatMap((item) =>
+            item.type === "error" ? [item.failure.cancelledByPerson] : [],
+          ),
+          [true],
+        );
+      }),
+    );
+  }),
+);
+
 // A project whose approved layout command leaves a line in `ran` each time it runs.
 const withLayoutProject = <A, E>(
   test: (context: {
@@ -5441,6 +5572,353 @@ it.effect("attributes worktree branch name generation to the launch run's demand
   }),
 );
 
+const localWorktreeReview = Effect.fn("test.launch.localWorktreeReview")(function* (
+  head: string,
+  waitForMemory = false,
+) {
+  const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const parent = yield* launches.launch(
+    launchInput({
+      command: "launch:parent",
+      thread: "thread:parent",
+      message: "Review changes",
+    }),
+  );
+  const run = (yield* preparationSettled(parent.threadId)).runs[0]!;
+  const commandId = CommandId.make("delegate:review");
+  yield* threads.dispatch({
+    type: "delegated_task.request",
+    commandId,
+    createdBy: "agent",
+    creationSource: "mcp",
+    parentThreadId: parent.threadId,
+    parentRunId: run.id,
+    parentNodeId: run.rootNodeId!,
+    task: "Review the diff.",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    review: { head },
+    reviewEvidence: { subject: { head } },
+    ...(waitForMemory ? { waitForMemory: true as const } : {}),
+    workspaceStrategy: { type: "worktree", baseRef: head, branch: "review" },
+  });
+  const task = (yield* threads.getThreadProjection(parent.threadId)).subagents[0]!;
+  const threadId = task.childThreadId!;
+  const child = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+  assert.equal(child.reviewSetup?.id, commandId);
+  return { threadId, child, commandId };
+});
+
+it.effect("settles a review when the first preparation read fails", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const { threadId, child, commandId } = yield* localWorktreeReview("b".repeat(40));
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    using records = vi.spyOn(threads, "getThreadRecords");
+    records.mockReturnValueOnce(
+      Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId, cause: "read failed" })),
+    );
+    yield* launches.prepareRun({ threadId, runId: child.id, commandId });
+    const failed = yield* threads.getThreadProjection(threadId);
+    assert.equal(failed.runs[0]?.status, "failed");
+    assert.isFalse(failed.runs[0]?.reviewSetup?.ready);
+    assert.isTrue(failed.turnItems.some((item) => item.type === "error"));
+    assert.isEmpty(harness.runSetup.mock.calls);
+    assert.isEmpty(harness.createWorktree.mock.calls);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect.each([
+  "direct delegation",
+  "memory admission",
+  "a disk outage",
+  "a scheduled checkout",
+  "a replacement setup",
+  "a replayed launch",
+] as const)(
+  "records a review failure only for the current setup after storage recovers during %s",
+  (admission) => {
+    const head = "b".repeat(40);
+    const scheduled = admission === "a scheduled checkout";
+    let offline = !scheduled;
+    const harness = makeHarness({
+      hasCommit: () => Effect.succeed(true),
+      git: { resolveCommit: () => Effect.succeed({ commitSha: head }) },
+      createWorktree: () =>
+        Effect.suspend(() => {
+          if (!scheduled) return Effect.never;
+          offline = true;
+          return Effect.fail(
+            new GitCommandError({
+              operation: "GitVcsDriver.createWorktree",
+              command: "git",
+              cwd: project.workspaceRoot,
+              detail: "No space for checkout.",
+              exitCode: 1,
+            }),
+          );
+        }),
+    });
+    return Effect.gen(function* () {
+      const held = admission === "memory admission";
+      const { threadId, child, commandId } = yield* localWorktreeReview(head, held);
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const target = {
+        threadId,
+        runId: child.id,
+        commandId: held ? CommandId.make("admit:review") : commandId,
+      };
+      if (held) yield* threads.dispatch({ type: "run.memory-admit", ...target });
+      const admitted = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(admitted.reviewSetup?.id, target.commandId);
+      const failId = CommandId.make(`${target.commandId}:fail`);
+      const read = projections.getThreadRecords;
+      const write = threads.dispatch;
+      let writes = 0;
+      // The writer can still store a receipt when a projection reader fails.
+      using records = vi.spyOn(projections, "getThreadRecords");
+      records.mockImplementation((id, fields, filter) =>
+        Effect.suspend(() =>
+          offline && id === threadId
+            ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+            : read(id, fields, filter),
+        ),
+      );
+      using dispatch = vi.spyOn(threads, "dispatch");
+      dispatch.mockImplementation((command) =>
+        Effect.suspend(() => {
+          if (command.type === "prepared-run.fail") {
+            writes++;
+            if (offline && admission === "a disk outage") return Effect.die("SQLITE_FULL");
+          }
+          return write(command);
+        }),
+      );
+      yield* launches.prepareRun(target);
+      yield* TestClock.adjust("0 seconds");
+      assert.equal(writes, 1);
+      assert.isUndefined(Option.getOrUndefined(yield* receipts.getByCommandId(failId))?.status);
+      offline = false;
+      const replacement = admission === "a replacement setup";
+      const replay = admission === "a replayed launch";
+      const retry = CommandId.make("retry:review");
+      if (replacement) {
+        // A second caller persisted the failure and retried before the delayed write woke up.
+        yield* write({
+          ...target,
+          type: "prepared-run.fail",
+          commandId: failId,
+          reviewSetupId: target.commandId,
+          failure: {
+            class: "transport_error",
+            message: "Storage offline",
+            code: null,
+            retryable: true,
+          },
+        });
+        yield* write({ ...target, type: "prepared-run.retry", commandId: retry });
+      }
+      if (replay) yield* launches.prepareRun(target);
+      yield* TestClock.adjust("1 second");
+      const current = yield* threads.getThreadProjection(threadId);
+      assert.equal(writes, replacement || replay ? 1 : 2);
+      const receipt = Option.getOrUndefined(yield* receipts.getByCommandId(failId));
+      assert.equal(receipt?.status, replay ? undefined : "accepted");
+      assert.equal(current.runs[0]?.status, replacement || replay ? "preparing" : "failed");
+      assert.equal(current.runs[0]?.reviewSetup?.id, replacement ? retry : target.commandId);
+      assert.isFalse(current.runs[0]?.reviewSetup?.ready);
+      if (!replacement && !replay)
+        assert.isTrue(current.turnItems.some((item) => item.type === "error"));
+      assert.lengthOf(harness.createWorktree.mock.calls, scheduled || replay ? 1 : 0);
+      assert.isEmpty(harness.runSetup.mock.calls);
+      const release = CommandId.make(`${target.commandId}:release`);
+      assert.isEmpty(yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(release));
+    }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerOrchestrator)));
+  },
+);
+
+const linkedLaunchOrigin = (reviewHead?: string) => ({
+  linkOrigin: {
+    sessionId: "mcp-session:linked",
+    label: "Linked laptop",
+    access: "full-access" as const,
+  },
+  delegatedFrom: {
+    environmentId: EnvironmentId.make("environment:linked"),
+    threadId: ThreadId.make("thread:remote-parent"),
+    title: "Remote parent",
+    ...(reviewHead === undefined ? {} : { reviewHead }),
+  },
+});
+
+it.effect.each(["thread shell", "run"] as const)(
+  "settles a newly accepted linked review when reading its %s fails",
+  (read) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:linked-review");
+      const head = "b".repeat(40);
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      using shell = vi.spyOn(threads, "getThreadShell");
+      using records = vi.spyOn(threads, "getThreadRecords");
+      const failure = Effect.fail(
+        new Orchestrator.OrchestratorProjectionError({ threadId, cause: "read failed" }),
+      );
+      if (read === "thread shell") shell.mockReturnValueOnce(failure);
+      else records.mockReturnValueOnce(failure);
+      yield* launches
+        .launch({
+          ...launchInput({
+            command: "command:linked-review",
+            thread: threadId,
+            message: "Review this worktree",
+            workspace: { type: "worktree", baseRef: head, exactCommit: true, branch: "review" },
+          }),
+          ...linkedLaunchOrigin(head),
+        })
+        .pipe(Effect.flip);
+      const failed = yield* threads.getThreadProjection(threadId);
+      assert.equal(failed.runs[0]?.reviewSetup?.head, head);
+      assert.equal(failed.runs[0]?.status, "failed");
+      assert.isFalse(failed.runs[0]?.reviewSetup?.ready);
+      assert.isEmpty(harness.runSetup.mock.calls);
+      assert.isEmpty(harness.createWorktree.mock.calls);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+it.effect("a previously admitted review cannot resume interrupted setup after a restart", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const { threadId, child, commandId } = yield* localWorktreeReview("b".repeat(40));
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const eventSink = yield* EventSink.EventSinkV2;
+    yield* eventSink.write({
+      commandId: CommandId.make("command:old-preparation"),
+      events: [
+        {
+          id: EventId.make("event:old-preparation"),
+          type: "run.updated",
+          threadId,
+          runId: child.id,
+          providerInstanceId: child.providerInstanceId,
+          occurredAt: yield* DateTime.now,
+          payload: { ...child, reviewSetup: { ...child.reviewSetup!, bootId: "previous-server" } },
+        },
+      ],
+    });
+    yield* launches.prepareRun({ threadId, runId: child.id, commandId });
+    const failed = yield* preparationSettled(threadId);
+    assert.equal(failed.runs[0]?.status, "failed");
+    assert.isTrue(
+      failed.turnItems.some(
+        (item) => item.type === "error" && item.failure.message.includes("server restart"),
+      ),
+    );
+    assert.isEmpty(harness.runSetup.mock.calls);
+    assert.isEmpty(harness.createWorktree.mock.calls);
+  }).pipe(Effect.provide(Layer.merge(harness.layerOrchestrator, harness.layer)));
+});
+
+it.effect("only the current setup can release an implicit local worktree review", () =>
+  Effect.gen(function* () {
+    const head = "b".repeat(40);
+    const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "local-review-",
+    });
+    const retried = yield* Deferred.make<void>();
+    const completion = yield* Deferred.make<{ exitCode: number; durationMs: number }>();
+    let starts = 0;
+    const harness = makeHarness({
+      reviewCheckout: () => head,
+      git: { resolveCommit: () => Effect.succeed({ commitSha: head }) },
+      hasCommit: () => Effect.succeed(true),
+      createWorktree: () => Effect.succeed({ worktree: { path: cwd, refName: "review" } }),
+      runSetup: () =>
+        Effect.gen(function* () {
+          const first = ++starts === 1;
+          if (!first) yield* Deferred.succeed(retried, undefined);
+          return {
+            status: "started" as const,
+            async: true,
+            scriptId: "setup",
+            scriptName: "Setup",
+            scriptCommand: "vp install",
+            terminalId: "setup",
+            cwd,
+            completion: first
+              ? Effect.succeed({ exitCode: 1, durationMs: 1 })
+              : Deferred.await(completion),
+          };
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const { threadId, child, commandId } = yield* localWorktreeReview(head);
+      const target = { threadId, runId: child.id };
+      yield* launches.prepareRun({ ...target, commandId });
+      const failed = yield* preparationSettled(threadId);
+      assert.equal(failed.runs[0]?.status, "failed");
+      assert.equal(starts, 1, JSON.stringify(failed.turnItems));
+      const retry = CommandId.make("retry:review");
+      yield* launches.retryPreparation({ ...target, commandId: retry });
+      yield* Deferred.await(retried);
+      const stale = yield* threads
+        .dispatch({
+          ...target,
+          type: "prepared-run.release",
+          commandId: CommandId.make("delegate:review:release"),
+          reviewSetupId: commandId,
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(stale));
+      using records = vi.spyOn(threads, "getThreadRecords");
+      for (const replay of [CommandId.make("unrelated:admission"), retry]) {
+        records.mockReturnValueOnce(
+          Effect.fail(
+            new Orchestrator.OrchestratorProjectionError({ threadId, cause: "late read" }),
+          ),
+        );
+        yield* launches.prepareRun({ ...target, commandId: replay });
+      }
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const refusal = yield* receipts.getByCommandId(CommandId.make("unrelated:admission:fail"));
+      assert.equal(Option.getOrUndefined(refusal)?.status, "rejected");
+      const pending = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(pending.status, "preparing");
+      assert.equal(pending.reviewSetup?.id, retry);
+      assert.isFalse(pending.reviewSetup?.ready);
+      assert.isUndefined(pending.worktreePrepared);
+      const release = CommandId.make("retry:review:release");
+      assert.isEmpty(yield* outbox.listByCommandId(release));
+      yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
+      yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+        Stream.filter((event) => event.commandId === release),
+        Stream.runHead,
+      );
+      const released = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      assert.isTrue(released.worktreePrepared);
+      assert.isTrue(released.reviewSetup?.ready);
+      assert.equal(released.reviewSetup?.id, retry);
+      const effects = yield* outbox.listByCommandId(release);
+      assert.lengthOf(
+        effects.filter(({ request }) => request.type === "provider-turn.start"),
+        1,
+      );
+      assert.equal(starts, 2);
+    }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerOrchestrator)));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([
   "finishes",
   "finishes after progress",
@@ -5450,6 +5928,10 @@ it.effect.each([
   "is cancelled after progress",
   "fails after progress",
   "changes HEAD after progress",
+  "starts without a completion observer",
+  "reports no exit code",
+  "has no setup action",
+  "is denied setup",
   "hangs",
   "leaves a live marker",
   "has a shared deadline",
@@ -5470,6 +5952,7 @@ it.effect.each([
       yield* fs.writeFileString(path.join(cwd, ".t3", setupMarkers.running), `${process.pid}\n`);
     }
     const harness = makeHarness({
+      reviewCheckout: () => checkout,
       git: { resolveCommit: () => Effect.succeed({ commitSha: checkout }) },
       hasCommit: () => Effect.succeed(true),
       createWorktree: ({ newRefName }) =>
@@ -5477,24 +5960,30 @@ it.effect.each([
       runSetup: () =>
         Deferred.succeed(entered, undefined).pipe(
           Effect.as(
-            scenario === "leaves a live marker"
-              ? { status: "no-script" as const }
-              : {
-                  status: "started" as const,
-                  async: true,
-                  scriptId: "setup",
-                  scriptName: "Setup",
-                  scriptCommand: "vp install",
-                  terminalId: "setup",
-                  cwd,
-                  completion: Deferred.await(completion).pipe(
-                    Effect.onInterrupt(() =>
-                      Effect.sync(() => {
-                        actionInterrupted = true;
-                      }),
-                    ),
-                  ),
-                },
+            scenario === "is denied setup"
+              ? { status: "skipped-for-link" as const }
+              : scenario === "leaves a live marker" || scenario === "has no setup action"
+                ? { status: "no-script" as const }
+                : {
+                    status: "started" as const,
+                    async: true,
+                    scriptId: "setup",
+                    scriptName: "Setup",
+                    scriptCommand: "vp install",
+                    terminalId: "setup",
+                    cwd,
+                    ...(scenario === "starts without a completion observer"
+                      ? {}
+                      : {
+                          completion: Deferred.await(completion).pipe(
+                            Effect.onInterrupt(() =>
+                              Effect.sync(() => {
+                                actionInterrupted = true;
+                              }),
+                            ),
+                          ),
+                        }),
+                  },
           ),
         ),
     });
@@ -5510,16 +5999,28 @@ it.effect.each([
             ? { type: "worktree", baseRef: head, exactCommit: true, branch: "review" }
             : { type: "worktree", baseRef: "main", branch: "review" },
         }),
-        linkOrigin: { sessionId: "mcp-session:linked", label: "Linked laptop" },
-        delegatedFrom: {
-          environmentId: EnvironmentId.make("environment:linked"),
-          threadId: ThreadId.make("thread:remote-parent"),
-          title: "Remote parent",
-        },
+        ...linkedLaunchOrigin(pinned ? head : undefined),
       });
       yield* Deferred.await(entered);
       yield* TestClock.adjust("1 second");
       const projection = () => threads.getThreadProjection(launched.threadId);
+      const release = CommandId.make(`${launched.projection.runs[0]?.reviewSetup?.id}:release`);
+      if (
+        scenario === "starts without a completion observer" ||
+        scenario === "has no setup action" ||
+        scenario === "is denied setup"
+      ) {
+        const settled = yield* preparationSettled(launched.threadId);
+        const allowed = scenario === "has no setup action";
+        assert.equal(settled.runs[0]?.status, allowed ? "starting" : "failed");
+        assert.equal(settled.runs[0]?.reviewSetup?.ready, allowed);
+        const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(release);
+        assert.lengthOf(
+          effects.filter(({ request }) => request.type === "provider-turn.start"),
+          allowed ? 1 : 0,
+        );
+        return;
+      }
       if (scenario === "runs unpinned") {
         yield* TestClock.adjust("11 minutes");
         assert.isFalse(actionInterrupted, "timeout interrupted the action's completion observer");
@@ -5556,12 +6057,18 @@ it.effect.each([
         assert.isTrue(actionInterrupted);
       } else if (
         succeeds ||
+        scenario === "reports no exit code" ||
         scenario === "fails after progress" ||
         scenario === "changes HEAD after progress"
       ) {
         if (scenario === "changes HEAD after progress") checkout = "c".repeat(40);
         yield* Deferred.succeed(completion, {
-          exitCode: scenario === "fails after progress" ? 1 : 0,
+          exitCode:
+            scenario === "reports no exit code"
+              ? null
+              : scenario === "fails after progress"
+                ? 1
+                : 0,
           durationMs: 1,
         });
       } else {
@@ -5603,9 +6110,7 @@ it.effect.each([
       }
       const settled = yield* preparationSettled(launched.threadId);
       assert.equal(settled.runs[0]?.status, succeeds ? "starting" : "failed");
-      const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
-        CommandId.make("command:delegated-setup:release"),
-      );
+      const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(release);
       assert.lengthOf(
         effects.filter(({ request }) => request.type === "provider-turn.start"),
         succeeds ? 1 : 0,
@@ -6509,5 +7014,52 @@ it.effect(
       assert.include(lastRename?.avoidBranches ?? [], "cs/polybot-ado-autopilot-run-11");
       assert.notInclude(lastRename?.avoidBranches ?? [], "cs/settled-run-1");
     }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+it.effect(
+  "an agent's launch whose message waits for a repository slot is queued and held, and the repo-cap queue starts it once a slot frees",
+  () => {
+    const harness = makeHarness();
+    const slots = { free: 0 };
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const input = launchInput({
+        command: "command:launch-held-for-repo-cap",
+        thread: "thread:launch-held-for-repo-cap",
+        message: "Build it",
+      });
+      const launched = yield* launches.launch({
+        ...input,
+        createdBy: "agent",
+        creationSource: "mcp",
+        initialMessage: { ...input.initialMessage!, holdForRepoCap: true },
+      });
+      const firstRun = orchestrator
+        .getThreadProjection(launched.threadId)
+        .pipe(Effect.map((projection) => projection.runs[0]));
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const whileFull = (yield* firstRun)?.status;
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      const held = launched.projection.runs[0];
+      assert.deepEqual(
+        { status: held?.status, heldByRepoCap: held?.queueHeldByRepoCap, whileFull },
+        { status: "queued", heldByRepoCap: true, whileFull: "queued" },
+      );
+      assert.notEqual((yield* firstRun)?.status, "queued");
+      assert.equal(slots.free, 0);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          harness.layer,
+          harness.layerOrchestrator,
+          RepoConcurrencyAdmissionTestkit.layerFreeSlots(slots),
+        ),
+      ),
+    );
   },
 );

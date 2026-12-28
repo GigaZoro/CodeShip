@@ -1492,7 +1492,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     {
       mode: "enforce",
       checks: "FAILURE",
-      start: { gateFailure: "main_red", reservedForDrain: undefined },
+      start: { gateFailure: "main_red", reservedForDrain: undefined, held: false },
       journalHealth: "red",
       queriedForStart: ["github.com/gigazoro/codeship"],
       reason: "red checks on main",
@@ -1500,7 +1500,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     {
       mode: "enforce",
       checks: "SUCCESS",
-      start: { gateFailure: "machine_full", reservedForDrain: 1 },
+      start: { gateFailure: "machine_full", reservedForDrain: 1, held: true },
       journalHealth: "green",
       queriedForStart: ["github.com/gigazoro/codeship"],
       reason: "a seat reserved for a scheduled drain",
@@ -1508,7 +1508,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     {
       mode: "enforce",
       checks: "PENDING",
-      start: { gateFailure: "machine_full", reservedForDrain: 1 },
+      start: { gateFailure: "machine_full", reservedForDrain: 1, held: true },
       journalHealth: "unknown",
       queriedForStart: ["github.com/gigazoro/codeship"],
       reason: "a seat reserved for a scheduled drain",
@@ -1516,7 +1516,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     {
       mode: "shadow",
       checks: "FAILURE",
-      start: { gateFailure: "machine_full", reservedForDrain: 1 },
+      start: { gateFailure: "machine_full", reservedForDrain: 1, held: true },
       journalHealth: undefined,
       queriedForStart: [],
       reason: "a seat reserved for a scheduled drain",
@@ -1565,6 +1565,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             start: {
               gateFailure: start.gateFailure,
               reservedForDrain: start.reservedForDrain,
+              held: RepoConcurrencyAdmission.holdsAgentStartAtCap(start),
             },
             journal: {
               gateFailure: startRecord?.gateFailure,

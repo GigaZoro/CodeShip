@@ -1,13 +1,15 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   readToolOutputImage,
   toolOutputImageBlocks,
 } from "@t3tools/shared/toolOutput";
 
+import { classifyMcpAppToolOutput } from "./WireProjection.ts";
+
 const IMAGE_MIME_KEYS = ["mimeType", "mime_type", "media_type", "type"] as const;
 const IMAGE_BODY_KEYS = new Set(["data", "blob", "base64"]);
-const MAX_DEPTH = 32;
 const MIN_BODY_LENGTH = 64;
 const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
 
@@ -44,71 +46,176 @@ function base64DecodedLength(encoded: string): number {
 
 interface StripContext {
   readonly output: unknown;
+  readonly serveBlocks: boolean;
   served: ReadonlyArray<unknown> | undefined;
 }
 
 function isServed(context: StripContext, record: UnknownRecord): boolean {
+  if (!context.serveBlocks) return false;
   context.served ??= toolOutputImageBlocks(context.output);
   if (!context.served.includes(record)) return false;
   const data = readToolOutputImage(record)?.data;
   return data === undefined || data.length <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH;
 }
 
-function strip(
-  value: unknown,
-  key: string | undefined,
-  context: StripContext,
-  depth: number,
-): unknown {
-  if (depth > MAX_DEPTH || typeof value !== "object" || value === null) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    let next: Array<unknown> | undefined;
-    for (let index = 0; index < value.length; index += 1) {
-      const entry = value[index];
-      const stripped = strip(entry, undefined, context, depth + 1);
-      if (stripped !== entry) {
-        next ??= value.slice();
-        next[index] = stripped;
-      }
+type ArrayFrame = {
+  readonly kind: "array";
+  readonly source: ReadonlyArray<unknown>;
+  index: number;
+  next: Array<unknown> | undefined;
+};
+
+type RecordFrame = {
+  readonly kind: "record";
+  readonly source: UnknownRecord;
+  readonly keys: ReadonlyArray<string>;
+  readonly imageBody: boolean;
+  index: number;
+  changed: boolean;
+  overrides: Map<string, unknown> | undefined;
+  removedKeys: Set<string> | undefined;
+  removedBody: string | undefined;
+};
+
+type StripFrame = ArrayFrame | RecordFrame;
+
+function applyChildResult(parent: StripFrame, result: unknown): void {
+  if (parent.kind === "array") {
+    const index = parent.index;
+    if (result !== parent.source[index]) {
+      parent.next ??= parent.source.slice();
+      parent.next[index] = result;
     }
-    return next ?? value;
+    parent.index += 1;
+    return;
   }
-  const record = value as UnknownRecord;
-  if (record.type === "image" && isServed(context, record)) return record;
-  const imageBody = isImageBody(record, key);
-  let next: UnknownRecord | undefined;
-  let removedBody: string | undefined;
-  for (const entryKey in record) {
-    if (!Object.hasOwn(record, entryKey)) continue;
-    const entry = record[entryKey];
-    if (imageBody && IMAGE_BODY_KEYS.has(entryKey) && isBase64Body(entry)) {
-      next ??= { ...record };
-      delete next[entryKey];
-      removedBody = entry;
-      continue;
-    }
-    const stripped = strip(entry, entryKey, context, depth + 1);
-    if (stripped !== entry) {
-      next ??= { ...record };
-      next[entryKey] = stripped;
-    }
+  const key = parent.keys[parent.index]!;
+  if (result !== parent.source[key]) {
+    parent.changed = true;
+    parent.overrides ??= new Map();
+    parent.overrides.set(key, result);
   }
-  if (next !== undefined && removedBody !== undefined) {
-    next.sizeBytes = base64DecodedLength(removedBody);
-  }
-  return next ?? record;
+  parent.index += 1;
 }
 
-/** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served.
- * Read-file previews use viewedImagePath, and context handoffs skip tools. */
+// Explicit-stack traversal avoids call-stack limits so deeply nested (>1,000-level) outputs
+// still strip unserved image bodies while preserving structural sharing and fast-mode objects.
+function strip(root: unknown, context: StripContext): unknown {
+  const ancestors = new Set<object>();
+  const enter = (value: unknown, key: string | undefined): StripFrame | null => {
+    if (typeof value !== "object" || value === null || ancestors.has(value)) {
+      return null;
+    }
+    if (Array.isArray(value)) {
+      ancestors.add(value);
+      return { kind: "array", source: value, index: 0, next: undefined };
+    }
+    const record = value as UnknownRecord;
+    if (record.type === "image" && isServed(context, record)) return null;
+    ancestors.add(record);
+    return {
+      kind: "record",
+      source: record,
+      keys: Object.keys(record),
+      imageBody: isImageBody(record, key),
+      index: 0,
+      changed: false,
+      overrides: undefined,
+      removedKeys: undefined,
+      removedBody: undefined,
+    };
+  };
+
+  const rootFrame = enter(root, undefined);
+  if (rootFrame === null) return root;
+  const stack: Array<StripFrame> = [rootFrame];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.kind === "array") {
+      if (frame.index < frame.source.length) {
+        const child = enter(frame.source[frame.index], undefined);
+        if (child !== null) {
+          stack.push(child);
+          continue;
+        }
+        frame.index += 1;
+        continue;
+      }
+      ancestors.delete(frame.source);
+      stack.pop();
+      const result = frame.next ?? frame.source;
+      if (stack.length === 0) return result;
+      applyChildResult(stack[stack.length - 1]!, result);
+      continue;
+    }
+
+    if (frame.index < frame.keys.length) {
+      const entryKey = frame.keys[frame.index]!;
+      const entry = frame.source[entryKey];
+      if (frame.imageBody && IMAGE_BODY_KEYS.has(entryKey) && isBase64Body(entry)) {
+        frame.changed = true;
+        frame.removedKeys ??= new Set();
+        frame.removedKeys.add(entryKey);
+        frame.removedBody = entry;
+        frame.index += 1;
+        continue;
+      }
+      const child = enter(entry, entryKey);
+      if (child !== null) {
+        stack.push(child);
+        continue;
+      }
+      frame.index += 1;
+      continue;
+    }
+
+    ancestors.delete(frame.source);
+    stack.pop();
+    let result: UnknownRecord = frame.source;
+    if (frame.changed) {
+      // Define own JSON fields (including "__proto__") without deleting keys from a copy.
+      const next = Object.fromEntries(
+        frame.keys
+          .filter((key) => !frame.removedKeys?.has(key))
+          .map(
+            (key) =>
+              [
+                key,
+                frame.overrides?.has(key) ? frame.overrides.get(key) : frame.source[key],
+              ] as const,
+          ),
+      );
+      if (frame.removedBody !== undefined) {
+        next.sizeBytes = base64DecodedLength(frame.removedBody);
+      }
+      result = next;
+    }
+    if (stack.length === 0) return result;
+    applyChildResult(stack[stack.length - 1]!, result);
+  }
+  return root;
+}
+
+/** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served
+ * and canonical MCP App results forwarded to the app host. Read-file previews use viewedImagePath. */
 export function stripUnservedToolOutputImageBytes(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2TurnItem {
   if (item.type !== "dynamic_tool" || typeof item.output !== "object" || item.output === null) {
     return item;
   }
-  const output = strip(item.output, undefined, { output: item.output, served: undefined }, 0);
+  const mcp = classifyMcpAppToolOutput(item.output);
+  if (mcp !== null) {
+    if (mcp.kind === "keep") return item;
+    return {
+      ...item,
+      output: { [MCP_APP_OUTPUT_KEY]: mcp.app, result: mcp.result },
+    };
+  }
+  const output = strip(item.output, {
+    output: item.output,
+    serveBlocks: item.viewedImagePath === undefined,
+    served: undefined,
+  });
   return output === item.output ? item : { ...item, output };
 }

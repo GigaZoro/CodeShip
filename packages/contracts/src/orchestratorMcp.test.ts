@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import {
+  OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpCreateThreadsInput,
   OrchestratorMcpSaveScheduledTaskInput,
@@ -42,6 +43,7 @@ it("decodes a delegated worktree's full commit ID", () => {
 });
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
+const decodeCapabilitiesInput = Schema.decodeUnknownSync(OrchestratorMcpCapabilitiesInput);
 const decodeCapabilitiesResult = Schema.decodeUnknownSync(OrchestratorMcpCapabilitiesResult);
 
 describe("orchestrator MCP contracts", () => {
@@ -105,6 +107,71 @@ describe("orchestrator MCP contracts", () => {
     });
     expect(result.search).toBe("neon");
     expect(result.providers[0]?.models[0]?.options?.[0]?.role).toBe("reasoning");
+  });
+
+  it("decodes orchestrator_capabilities view options and optional generatedAt and disabled stubs", () => {
+    expect(decodeCapabilitiesInput({})).toEqual({});
+    for (const view of ["routing", "fleet_capacity", "full"] as const) {
+      expect(decodeCapabilitiesInput({ view })).toEqual({ view });
+    }
+    for (const view of ["compact", "", 123, null]) {
+      expect(() => decodeCapabilitiesInput({ view })).toThrow();
+    }
+
+    const baseResult = {
+      parentThreadId: null,
+      inheritedProviderInstanceId: null,
+      inheritedModel: null,
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      providers: [
+        {
+          providerInstanceId: "antigravity_disabled",
+          driverKind: "antigravity",
+          displayName: "Antigravity (disabled)",
+          enabled: false,
+          models: [],
+          canRunChildTask: false,
+          canRunCrossProviderChildTask: false,
+          constraints: ["Provider instance is disabled."],
+        },
+      ],
+      features: {
+        appOwnedSubagents: true,
+        asyncPolling: true,
+        cancellation: true,
+        batchThreadCreation: true,
+        threadManagement: true,
+        incrementalThreadRead: true,
+        scheduledTasks: true,
+        maxBatchThreads: 20,
+      },
+    };
+    const withTimestamp = decodeCapabilitiesResult({
+      ...baseResult,
+      generatedAt: "2026-12-25T04:00:00.000Z",
+    });
+    expect(withTimestamp.generatedAt).toBe("2026-12-25T04:00:00.000Z");
+    expect(withTimestamp.providers[0]?.enabled).toBe(false);
+    expect(withTimestamp.providers[0]?.models).toEqual([]);
+
+    // Older linked peers omit both generatedAt and enabled.
+    const olderPeer = decodeCapabilitiesResult({
+      ...baseResult,
+      providers: [
+        {
+          providerInstanceId: "codex",
+          driverKind: "codex",
+          displayName: null,
+          models: [],
+          canRunChildTask: true,
+          canRunCrossProviderChildTask: true,
+          constraints: [],
+        },
+      ],
+    });
+    expect(olderPeer.generatedAt).toBeUndefined();
+    expect(olderPeer.providers[0]?.enabled).toBeUndefined();
   });
 
   it.each([true, undefined])(

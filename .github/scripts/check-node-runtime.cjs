@@ -11,6 +11,7 @@ function checkNodeRuntime() {
     throw new Error("package.json engines.node must pin an exact development Node version.");
   }
   const failures = [];
+  let wrongNodeOnPath = false;
   const env = { ...process.env };
   // Vite+ prepends the running Node's bin directory; restore shim lookup for each package.
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
@@ -59,7 +60,14 @@ function checkNodeRuntime() {
       failures.push(`${dir}: cannot resolve Node: ${result.error?.message ?? result.stderr}`);
     } else if (result.stdout.trim() !== `v${expected}`) {
       failures.push(`${dir}: resolved ${result.stdout.trim()}, expected v${expected}.`);
+      // The shims follow a package's own pin, so there the manifest is at fault, not PATH.
+      if (!declared || declared === expected) wrongNodeOnPath = true;
     }
+  }
+  if (wrongNodeOnPath) {
+    failures.push(
+      'Put the Vite+ shim folder first on PATH: the exact command is under "Windows bash and check:changed" in docs/operations/development.md.',
+    );
   }
   if (failures.length > 0) throw new Error(failures.join("\n"));
   return `Node runtime check: ${directories.length} workspace directories use v${expected}.`;

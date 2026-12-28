@@ -63,6 +63,15 @@ export function usageScopeCoversModel(scope: string, model: string | null | unde
   return scope.split("_").every((word) => words.includes(word));
 }
 
+/** The words a model slug is matched by in a model-scoped hold: `gpt-6.2-astra` is `gpt_6_2_astra`. */
+export function modelHoldScope(model: string): string {
+  return model
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .join("_");
+}
+
 // Claude and ChatGPT subscriptions use a five-hour session window. The server's hold-end index
 // (migration 080) bounds refusal reads by it; a longer hold needs a new index.
 const DEFAULT_USAGE_HOLD_MINS = 5 * 60;
@@ -291,6 +300,23 @@ export function meterReadingShowsRoom(
   );
 }
 
+function windowFamily(driver: ServerProvider["driver"], window: ServerProviderUsageWindow) {
+  return driver === "claudeAgent" ? claudeUsageWindowScope(window.id) : undefined;
+}
+
+/** The scope a refusal by `window` of a turn on `model` covers; undefined for the whole account. */
+export function usageWindowRefusalScope(
+  provider: Pick<ServerProvider, "driver" | "models" | "usageLimits">,
+  window: ServerProviderUsageWindow,
+  model: string | null,
+): string | undefined {
+  if (model === null || usageWindowAppliesToModel(provider, window, null)) return undefined;
+  const scope = usageWindowScope(provider.driver, window);
+  if (typeof scope === "string" && isAntigravityQuotaMeter(scope)) return scope;
+  const family = scope === "model" ? windowFamily(provider.driver, window) : undefined;
+  return family ?? modelHoldScope(model);
+}
+
 /** Whether a rate window covers a canonical model slug. Pass null for account-wide windows. */
 export function usageWindowAppliesToModel(
   provider: Pick<ServerProvider, "driver" | "models" | "usageLimits">,
@@ -310,8 +336,7 @@ export function usageWindowAppliesToModel(
   if (typeof scope === "object") return scope.models.includes(model);
   switch (scope) {
     case "model": {
-      const family =
-        provider.driver === "claudeAgent" ? claudeUsageWindowScope(window.id) : undefined;
+      const family = windowFamily(provider.driver, window);
       if (family !== undefined) return usageScopeCoversModel(family, model);
       return window.model === undefined
         ? window.modelIds !== undefined || window.providerIds !== undefined
@@ -871,6 +896,8 @@ export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceed
  * ChatGPT lifts it. CodeShip records it when a sharing stop arrives with no exhausted window.
  */
 export const CHATGPT_APP_CAP_CODE = "chatgpt_app_cap";
+/** CodeShip stopped an Auto turn itself, on a limit it already knew, without asking the provider. */
+export const AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE = "auto_account_usage_limited";
 /**
  * Short cooldown after an OAuth token-refresh failure during session open (timeout or exchange
  * error) so consecutive launches fail over instead of repeating the outage without signing out.
@@ -2599,6 +2626,17 @@ export const hasCurrentApiCreditConfirmation = (
   credit.billingConfirmedUntil !== undefined &&
   Date.parse(credit.billingConfirmedUntil) > now;
 
+export const isValidApiCreditSpend = (usd: number | null | undefined): usd is number =>
+  typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
+
+/** A balance estimate can be absent. A debit that cannot be accounted for must block spending. */
+export const hasKnownApiCreditSpend = (credit: ServerProviderApiCredit): boolean =>
+  isValidApiCreditSpend(credit.spendUsd) &&
+  !credit.unpricedUsage &&
+  credit.stopKind !== "missing_usage" &&
+  credit.stopKind !== "pricing_unavailable" &&
+  credit.stopKind !== "meter_fault";
+
 export const hasUsableApiCredit = (provider: ServerProvider, now: number): boolean =>
   provider.payPerUse !== undefined &&
   provider.payPerUse.enabled !== false &&
@@ -2607,7 +2645,7 @@ export const hasUsableApiCredit = (provider: ServerProvider, now: number): boole
   provider.payPerUse.chargeStopped !== true &&
   hasCurrentApiCreditConfirmation(provider.payPerUse, now) &&
   provider.payPerUse.grantUsd > 0 &&
-  !provider.payPerUse.unpricedUsage &&
+  hasKnownApiCreditSpend(provider.payPerUse) &&
   provider.payPerUse.stopKind === undefined &&
   provider.payPerUse.balanceState === "available" &&
   Date.parse(provider.payPerUse.cycleEnd) > now;
@@ -2766,8 +2804,7 @@ export type AccountFailoverStatus =
 
 /** When a limited account has room again: its last exhausted window's end, as routing counts it. */
 function limitedUntil(provider: ServerProvider, now: number): string | null | undefined {
-  if (isPayPerUseAccount(provider))
-    return hasUsableApiCredit(provider, now) ? undefined : (provider.payPerUse?.cycleEnd ?? null);
+  // The caller considers only subscription accounts. A grant fault cannot time a plan reset.
   if (hasUsableApiCredit(provider, now)) return undefined;
   const limits = provider.usageLimits;
   let latest: number | undefined;

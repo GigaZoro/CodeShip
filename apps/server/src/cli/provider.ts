@@ -4,7 +4,6 @@ import {
   type ClaudeOAuthTokenInstanceStatus,
 } from "@t3tools/contracts/provider";
 import * as Clock from "effect/Clock";
-import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -20,7 +19,6 @@ import { Command, Flag, GlobalFlag } from "effect/cli";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
-import { resolveBaseDir } from "../os-jank.ts";
 import {
   parseClaudeOAuthTokenExpiresAt,
   validateClaudeOAuthToken,
@@ -29,6 +27,7 @@ import { isServerOwnershipHeld } from "../serverOwnership.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { authLocationFlags, type CliAuthLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as RunningServer from "./runningServer.ts";
+import { resolveStateLocation } from "./stateLocation.ts";
 
 export const PROVIDER_CLI_EXIT_CODES = {
   SERVER_ERROR: 1,
@@ -41,8 +40,6 @@ const REQUEST_TIMEOUT = Duration.seconds(30);
 const MAX_STDIN_BYTES = CLAUDE_OAUTH_TOKEN_MAX_LENGTH + 1024;
 const textDecoder = new TextDecoder();
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const envT3Home = Config.String("T3CODE_HOME").pipe(Config.option);
-const envDevUrl = Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option);
 
 class ProviderCliServerNotRunningError extends Schema.TaggedError<ProviderCliServerNotRunningError>()(
   "ProviderCliServerNotRunningError",
@@ -156,16 +153,7 @@ const readTokenFromStdin = Effect.fn("cli.provider.readTokenFromStdin")(function
 const resolveLiveServerTarget = Effect.fn("cli.provider.resolveLiveServerTarget")(function* (
   flags: CliAuthLocationFlags,
 ) {
-  const envHome = yield* envT3Home;
-  const envDev = yield* envDevUrl;
-  const explicitBaseDir = Option.orElse(flags.baseDir, () => envHome).pipe(
-    Option.filter((value) => value.trim().length > 0),
-  );
-  const baseDir = yield* resolveBaseDir(Option.getOrUndefined(explicitBaseDir));
-  const devUrl = Option.getOrUndefined(Option.orElse(flags.devUrl ?? Option.none(), () => envDev));
-  const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, devUrl, {
-    baseDirIsExplicit: Option.isSome(explicitBaseDir),
-  });
+  const { baseDir, derivedPaths } = yield* resolveStateLocation(flags);
   const runtimeState = yield* readLiveServerRuntimeState(derivedPaths.serverRuntimeStatePath);
   if (
     Option.isNone(runtimeState) ||

@@ -73,14 +73,12 @@ export const reviewCheckoutProblem = Effect.fn("reviewCheckoutProblem")(function
       .pipe(Effect.option);
   const status = yield* read(["status", "--porcelain", "--untracked-files=no"]);
   if (Option.isNone(status) || status.value.exitCode !== 0) {
-    return "Unable to verify tracked changes in the review target checkout.";
+    return "target_status_unverified" as const;
   }
-  if (status.value.stdout !== "") return "The review target has uncommitted tracked changes.";
+  if (status.value.stdout !== "") return "target_dirty" as const;
   const head = yield* read(["rev-parse", "HEAD"]);
   if (Option.isNone(head) || head.value.exitCode !== 0) {
-    return "Unable to verify HEAD in the review target checkout.";
+    return "target_head_unverified" as const;
   }
-  return head.value.stdout.trim() === target.head
-    ? null
-    : `The review target HEAD moved from ${target.head}.`;
+  return head.value.stdout.trim() === target.head ? null : ("target_head_moved" as const);
 });

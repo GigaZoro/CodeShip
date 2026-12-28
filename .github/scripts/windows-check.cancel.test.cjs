@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 
 const {
-  LocalCheckFailed,
+  WindowsRunUnwanted,
   dispatchWindowsCheck,
   waitForWindowsCheck,
 } = require("./windows-check.cjs");
@@ -75,7 +75,7 @@ function github({
 }
 
 /** Aborts `controller` for `reason` once the fake GitHub has answered `count` requests. */
-function abortAfter(fake, controller, count, reason = new LocalCheckFailed()) {
+function abortAfter(fake, controller, count, reason = new WindowsRunUnwanted()) {
   let seen = 0;
   fake.onRequest(() => {
     seen += 1;
@@ -96,7 +96,7 @@ test("an abort after a failed local check cancels the dispatched Windows run onc
   assert.equal(result.status, "aborted");
   assert.equal(result.cancel, "cancelled");
   assert.equal(fake.cancels(), 1);
-  assert.match(logs.join("\n"), /cancelled .*runs\/7/);
+  assert.match(logs.join("\n"), /cancelled .*runs\/7: The local check failed\./);
 });
 
 test("a run GitHub lists only after the abort is looked for a bounded time, then cancelled or given up", async () => {
@@ -106,7 +106,7 @@ test("a run GitHub lists only after the abort is looked for a bounded time, then
   ]) {
     const fake = github({ listed: (listing) => listing >= shownFrom });
     const controller = new AbortController();
-    controller.abort(new LocalCheckFailed());
+    controller.abort(new WindowsRunUnwanted());
     const result = await waitForWindowsCheck({
       ...fake.options,
       signal: controller.signal,
@@ -133,7 +133,7 @@ test("a dispatch the local check fails during is looked up and cancelled", async
       if (init.method === "POST" && url.endsWith("/dispatches")) {
         // GitHub took the dispatch, but the landing stopped waiting for its answer.
         await fetch(url, init);
-        controller.abort(new LocalCheckFailed());
+        controller.abort(new WindowsRunUnwanted());
         throw new DOMException("This operation was aborted", "AbortError");
       }
       return fetch(url, init);
@@ -159,7 +159,7 @@ test("a dispatch GitHub answered with a server error has its run cancelled when 
       return url.endsWith("/dispatches") ? new Response("{}", { status: 500 }) : response;
     },
     sleep: async (ms, signal) => {
-      controller.abort(new LocalCheckFailed());
+      controller.abort(new WindowsRunUnwanted());
       await sleep(ms, signal);
     },
   });
@@ -211,7 +211,7 @@ test("a run another attempt can reuse is never cancelled", async () => {
   for (const { reason, event, branch, run, abortAt = 1, ...rest } of cases) {
     const fake = github({ run: run ?? { ...RUNNING, ...(event ? { event } : {}) } });
     const controller = new AbortController();
-    if (abortAt === 0) controller.abort(reason ?? new LocalCheckFailed());
+    if (abortAt === 0) controller.abort(reason ?? new WindowsRunUnwanted());
     else abortAfter(fake, controller, abortAt, reason);
     const options = { ...fake.options, ...rest };
     if (event) options.event = event;
@@ -254,7 +254,7 @@ test("a run that finished in the read the abort lands during is not cancelled", 
 test("the cancel finds a new dispatch the filtered listing omits among the recent runs", async () => {
   const fake = github({ listed: () => false, recent: true });
   const controller = new AbortController();
-  controller.abort(new LocalCheckFailed());
+  controller.abort(new WindowsRunUnwanted());
   const result = await waitForWindowsCheck({ ...fake.options, signal: controller.signal });
   assert.equal(result.cancel, "cancelled");
   assert.equal(fake.cancels(), 1);
@@ -281,7 +281,7 @@ test("a dispatch GitHub accepts just as the local check fails still has its run 
     fetch: async (url, init = {}) => {
       const response = await fetch(url, init);
       if (init.method === "POST" && url.endsWith("/dispatches")) {
-        controller.abort(new LocalCheckFailed());
+        controller.abort(new WindowsRunUnwanted());
       }
       return response;
     },

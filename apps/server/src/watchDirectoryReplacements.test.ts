@@ -12,8 +12,9 @@ import { vi } from "vite-plus/test";
 
 import { watchDirectoryPath } from "./watchDirectoryReplacements.ts";
 
-// Watches under this root open but report only what a test sends, as a macOS watch can stay
-// silent before it is armed. Their paths resolve to themselves unless linked or missing.
+// Every watch in this file opens but reports only what a test sends. A real macOS watch can stay
+// silent before it is armed, or report a folder that was created before it, which reads as a
+// replacement. Paths under this root resolve to themselves unless linked or missing.
 const silent = vi.hoisted(() => ({
   root: "/silent-watch",
   owns(path: unknown): path is string {
@@ -30,9 +31,8 @@ const silent = vi.hoisted(() => ({
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const watch = (...args: Parameters<typeof actual.watch>) => {
-    const [path, listener] = args;
-    if (!silent.owns(path)) return actual.watch(...args);
-    const report = listener as (event: string, filename: string | null) => void;
+    const path = String(args[0]);
+    const report = args[1] as (event: string, filename: string | null) => void;
     silent.listeners.set(path, report);
     return {
       on: () => undefined,

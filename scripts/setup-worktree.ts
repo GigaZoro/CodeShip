@@ -514,7 +514,7 @@ const setup = async () => {
     if (isWindows && !canRecordProof && priorProof)
       throw new Error("Existing setup proof could not be verified. Keeping it in place.");
     if (context && priorProof) await NodeFSP.unlink(NodePath.join(context.admin, setupProofName));
-    const sealed =
+    const installed =
       context &&
       canRecordProof &&
       verifiedModules.size === 0 &&
@@ -526,7 +526,7 @@ const setup = async () => {
         install,
         deferCleanup,
       ));
-    if (!sealed) {
+    if (!installed) {
       requireActive();
       if (deferredStage !== undefined)
         process.stderr.write(
@@ -541,18 +541,20 @@ const setup = async () => {
     // Once the dependencies are published, only the proof makes them releasable, so nothing that can
     // fail or be cancelled runs between them and the proof.
     const links = await linkEnvFiles(projectRoot, rootDevice);
-    const recorded =
-      sealed ||
-      (isWindows && canRecordProof && context
+    const recorded = installed
+      ? installed.seal
+      : isWindows && canRecordProof && context
         ? await inspectWindowsInPlaceModules(worktree).catch((error) => {
             const reason =
               error instanceof WindowsWorktreeInspectionError
                 ? error.message
-                : "In-place dependencies could not be verified";
+                : error instanceof Error && error.name === "TimeoutError"
+                  ? "In-place dependencies could not be verified in time"
+                  : "In-place dependencies could not be verified";
             process.stderr.write(`${reason}. Keeping the checkout.\n`);
             return null;
           })
-        : null);
+        : null;
     const marker = context && recorded ? NodeCrypto.randomUUID() + "\n" : "";
     if (context && recorded) {
       await writeSetupProof(context.admin, NodePath.join(claim, "proof"), {
@@ -570,7 +572,7 @@ const setup = async () => {
               ).catch(() => undefined),
             }
           : {}),
-        ...(!sealed ? { inPlace: true as const } : {}),
+        ...(!installed ? { inPlace: true as const } : {}),
         links,
       });
     }

@@ -113,6 +113,26 @@ describe("changedWebScenarios", () => {
       '<label><span>{t("Send")}</span>{ready && <Switch checked={b} />}</label>',
     ],
     [
+      "a label beside it names it by its id",
+      '<p><Label htmlFor={`${id}-to`}>{t("Send")}</Label><Input id={`${id}-to`} value={a} /></p>',
+      '<p><Label htmlFor={`${id}-to`}>{t("Send")}</Label><Input id={`${id}-to`} value={b} /></p>',
+    ],
+    [
+      "the field around it names one of two controls by its id",
+      '<Field label={t("Send")} htmlFor={on ? "to" : "cc"}><Input id="cc" value={a} /></Field>',
+      '<Field label={t("Send")} htmlFor={on ? "to" : "cc"}><Input id="cc" value={b} /></Field>',
+    ],
+    [
+      "it takes its name from a heading and a count",
+      '<form><h2 id="title">{t("Send")}</h2><List aria-labelledby="title count" items={a} /></form>',
+      '<form><h2 id="title">{t("Send")}</h2><List aria-labelledby="title count" items={b} /></form>',
+    ],
+    [
+      "a heading names it only while it shows",
+      '<form>{on && <h2 id={to}>{t("Send")}</h2>}<List aria-labelledby={on ? to : undefined} items={a} /></form>',
+      '<form>{on && <h2 id={to}>{t("Send")}</h2>}<List aria-labelledby={on ? to : undefined} items={b} /></form>',
+    ],
+    [
       "only a comma differs",
       '<Button onClick={() => go(a, -b)}>{t("Send")}</Button>',
       '<Button onClick={() => go(a - b)}>{t("Send")}</Button>',
@@ -256,6 +276,37 @@ export const boot = () => run({ command });
       "the text in a label",
       { [SETTINGS]: '<label><span id={a}>Or</span>{t("Send")}</label>;' },
       { [SETTINGS]: '<label><span id={b}>Or</span>{t("Send")}</label>;' },
+    ],
+    [
+      "a field beside another field's label",
+      {
+        [SETTINGS]: '<p><Label htmlFor={to}>{t("Send")}</Label><Input id={from} value={a} /></p>;',
+      },
+      {
+        [SETTINGS]: '<p><Label htmlFor={to}>{t("Send")}</Label><Input id={from} value={b} /></p>;',
+      },
+    ],
+    [
+      "a field without an id beside a label for none",
+      {
+        [SETTINGS]:
+          '<p><Label htmlFor={on ? " to " : ""}>{t("Send")}</Label><Input id="" value={a} /></p>;',
+      },
+      {
+        [SETTINGS]:
+          '<p><Label htmlFor={on ? " to " : ""}>{t("Send")}</Label><Input id="" value={b} /></p>;',
+      },
+    ],
+    [
+      "a field and a label that each have an id only at times",
+      {
+        [SETTINGS]:
+          '<p><Label htmlFor={on ? to : undefined}>{t("Send")}</Label><Input id={on ? from : undefined} value={a} /></p>;',
+      },
+      {
+        [SETTINGS]:
+          '<p><Label htmlFor={on ? to : undefined}>{t("Send")}</Label><Input id={on ? from : undefined} value={b} /></p>;',
+      },
     ],
     [
       "a form or panel around a text component",

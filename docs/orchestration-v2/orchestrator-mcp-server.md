@@ -4,12 +4,20 @@ See [01 · architecture](../internals/01_architecture.md) for the shared archite
 
 ## `orchestrator_capabilities`
 
+- `generatedAt`: UTC ISO-8601 timestamp when the snapshot was built;
 - the inherited provider instance and model;
 - the parent runtime and interaction modes;
-- registered provider instances and advertised models;
+- registered provider instances and advertised models (disabled provider
+  instances remain in `providers[]` as compact model-less stubs with
+  `enabled: false` and `models: []`);
 - whether each provider can run a child task;
 - `limitedUntil` for each account a usage limit stopped: the latest reset it
-  reported; and
+  reported;
+- machine capacity telemetry controlled by the optional `view` parameter:
+  the default (`fleet_capacity`) is what choosing where to start work needs,
+  `routing` leaves `capacity` out, and `full` adds what explains a start that
+  waited: `capacity.recentAdmissionDecisions` and
+  `capacity.parkedImplementationSlots`. An older linked machine refuses `view`; and
 - feature flags for polling, cancellation, batch thread creation, and the
   rebase review after round 3 (`postCapRebaseReview`; absent means not admitted).
 
@@ -66,8 +74,13 @@ first turn waits for setup to succeed at the requested commit. The wait ends
 after 10 minutes without setup output or 30 minutes in total. A timeout fails
 the launch and stops the setup action it started. CodeShip's own setup script
 writes a line at least every minute while it works, so only a setup that stopped
-making progress goes quiet that long. Worktree delegates
-without an explicit commit follow the project's action settings.
+making progress goes quiet that long. Reviews pinned to the asking thread's HEAD
+or a verified target in their own worktree also wait, even for an asynchronous
+action. The destination must observe a successful exit if setup is configured.
+Reviews still queued for an update or memory begin setup when admitted, even
+after a restart. If setup loses permission or a restart interrupts preparation,
+request a fresh review. Other delegates without an explicit commit follow the
+project's action settings.
 
 A delegate with `role: "implementation"`, or `kind: "fix"` without a more specific
 role, must deliver work: a file change, a commit, a landing, or a blocker handed
@@ -136,17 +149,34 @@ thread's HEAD, or a linked-environment review pinned to `worktreeCommit`. The li
 environment judges its reviewer's first turn, since only it sees that thread, and reports
 it when the run ends; the record here names it as `reviewerEnvironmentId`. Such a review fails
 before launch with an update hint when the linked environment runs a T3.CodeShip too old to
-report that turn. For shared isolation, the target must have the expected HEAD and no
+verify setup or report that turn. For shared isolation, the target must have the expected HEAD and no
 uncommitted tracked changes at admission, turn start, and verdict submission. For worktree
 isolation, turn start checks the named target and the reviewer's own pinned checkout, in the
 linked environment too. The reviewer reads the committed tree at the requested HEAD.
+
+If the shared checkout changes, the reviewer reports the refusal in its final message.
+Even a `blocked` verdict would require a verified checkout. When no verdict could be recorded,
+the parent receives the checkout problem in `reviewUnrecorded` and the review record's
+`unrecorded` field. Verify the intended commit and clean checkout before starting a fresh review.
+
 A verdict is recorded
 only when the reviewer's first turn is all that happened in its thread: one run with one attempt,
 the task as its only instruction, unedited, and no question answered or approval commented on. So a
 wake, a resume, a second attempt, or a follow-up or steering message, even one cancelled
 before delivery, invalidates the turn. Each could carry a verdict about another request or
-an unverified checkout. Assignment-isolated reviews and linked ones without
+an unverified checkout. An account that refuses to start before the task is sent does not count as
+an attempt, so the account that takes over still records its verdict. Assignment-isolated reviews and linked ones without
 `worktreeCommit` have no pinned subject and leave no record.
+
+So while such a review is open, its thread refuses messages from agents and people, edits to
+a brief that is still queued, answers to its questions and comments on its approvals. A question can
+be dismissed, and a permission accepted or declined without a comment. To correct, add or answer
+something, cancel the review and start a new one. The wake for a reviewer's question says this too.
+The server still explains its own decline of a step in a scheduled run nobody is watching, because
+that text tells the reviewer not to work around the check; such a review records no verdict.
+No recovery continues it with a second turn either: a review paused on a usage limit stops instead
+of moving to another account, which wakes the chat that asked for it. Sending again a brief that
+a restart cut before it reached the provider stays allowed, since that is still the first turn.
 
 If a server restart interrupts a pinned review, the server ends the task. The completion
 wake explains the interruption and `task_status` returns `reviewUnrecorded`.
@@ -305,8 +335,16 @@ id to pass. Name a new thread parameter by that rule; the contract test in
 
 ## Policy And Idempotency
 
+At the repository limit, an ordinary local agent request through `delegate_task`,
+`t3_thread_launch` with a message or `create_threads` with prompts can return
+`queued` with a `queuedReason`. The server has saved the run and will start it
+when capacity allows. Do not resubmit it. A `repo_capacity_full` refusal with a
+blocker reservation works differently. The server wakes the caller to retry
+when its place is available.
+
 ```text
 capability_denied
+repo_capacity_full
 parent_not_active
 provider_unavailable
 model_unavailable

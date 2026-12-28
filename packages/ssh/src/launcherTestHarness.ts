@@ -65,6 +65,110 @@ function holdLock(path: string) {
   return { [Symbol.dispose]: () => db.close() };
 }
 
+// Every real Node start costs a busy macOS machine a good part of a second, so a poll whose answer cannot have changed
+// gets the first one again. The scripts under test still decide where an update wait begins and where it ends.
+const REMEMBERED_ANSWERS = `
+marker_answer() {
+  MARKER="$1"
+  shift
+  printf 'marker %s\\n' "$NOW" >> "$HOME/events"
+  if [ -e "$MARKER" ] && [ -e "$HOME/marker-window" ]; then
+    read -r SINCE UNTIL < "$HOME/marker-window"
+    if [ "$NOW" -gt "$SINCE" ] && [ "$NOW" -lt "$UNTIL" ]; then
+      printf '%s' "$((UNTIL - NOW))"
+      return
+    fi
+  fi
+  LEFT="$("$@")"
+  [ -n "$LEFT" ] || return 0
+  printf '%s %s\\n' "$NOW" "$((NOW + LEFT))" > "$HOME/marker-window"
+  printf '%s' "$LEFT"
+}
+# The test holds the home's lock for the whole launch or not at all, so one real look answers every poll.
+home_lock_answer() {
+  [ -e "$HOME/home-owned" ] || {
+    OWNED=0
+    "$@" || OWNED=$?
+    printf '%s\\n' "$OWNED" > "$HOME/home-owned"
+  }
+  read -r OWNED < "$HOME/home-owned"
+  return "$OWNED"
+}`;
+
+// Stands in for the remote host's Node: it answers from the fake clock, and only the scripts under test run in real Node.
+const FAKE_NODE = `${REMEMBERED_ANSWERS}
+IFS= read -r NOW < "$HOME/clock"
+case "\${2:-}" in
+  */server-runtime.json)
+    # A started server publishes its runtime record, which the launch waits for.
+    # The fake nohup runs in the background, so wait for it instead of racing it.
+    if [ -e "$HOME/picked-port" ]; then
+      while [ ! -e "$HOME/started-server" ]; do /bin/sleep 0.01; done
+    fi
+    if [ -e "$HOME/started-server" ]; then
+      printf 'record %s\\n' "$NOW" >> "$HOME/events"
+      IFS= read -r SERVER_PID < "$HOME/started-server"
+      printf '%s 5999' "$SERVER_PID"
+      exit 0
+    fi
+    printf 'runtime %s\\n' "$NOW" >> "$HOME/events"
+    if [ "$NOW" -ge "$TEST_READY_AT" ] || [ -e "$2" ]; then printf '%s %s' "$TEST_SERVER_PID" 4888
+    elif [ "$TEST_PUBLISH_AFTER_FIRST_READ" = 1 ]; then
+      mkdir -p "\${2%/*}"
+      printf '{}' > "$2"
+      rm -f "$HOME/.t3/runtime/desktop-update-in-progress"
+      exit 1
+    elif [ -n "$TEST_INITIAL_PORT" ]; then printf '%s %s' "$TEST_SERVER_PID" "$TEST_INITIAL_PORT"
+    else exit 1; fi ;;
+  */port)
+    printf 'start %s\\n' "$NOW" >> "$HOME/events"
+    : > "$HOME/picked-port"
+    printf 5999 ;;
+  [0-9]*)
+    printf 'probe %s %s\\n' "$2" "$NOW" >> "$HOME/events"
+    [ "$2" = 5999 ] || { [ "$2" = 4888 ] && { [ "$NOW" -ge "$TEST_READY_AT" ] || [ -e "$HOME/.t3/userdata/server-runtime.json" ]; }; } ;;
+  */desktop-update-in-progress) marker_answer "$2" "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$@" ;;
+  */.t3) home_lock_answer "$TEST_REAL_NODE" "$@" ;;
+  *) exec "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$@" ;;
+esac`;
+
+// Each fake second is one real poll of the launcher. A busy macOS machine takes about 0.1 s to start a process, so the
+// commands a poll runs are shell functions: as scripts on PATH, a poll started ten processes and a wait outlasted the limit.
+const FAKE_HOST_FUNCTIONS = `
+kill() {
+  if [ "$1" = -0 ]; then command kill "$@"; else
+    printf 'kill %s\\n' "$*" >> "$HOME/events"
+    return 1
+  fi
+}
+sleep() (
+  IFS= read -r NOW < "$HOME/clock"
+  case "$1" in
+    1) NOW=$((NOW + 1000)) ;;
+    0.1) NOW=$((NOW + 100)) ;;
+    *) printf 'the fake sleep does not know %s\\n' "$1" >&2; exit 1 ;;
+  esac
+  if [ -n "$TEST_CLOCK_JUMP" ] && [ ! -e "$HOME/jumped" ]; then
+    NOW="$TEST_CLOCK_JUMP"
+    : > "$HOME/jumped"
+  fi
+  printf '%s\\n' "$NOW" > "$HOME/clock"
+  if [ "$TEST_CLEAR_MARKER" = 1 ] && [ "$NOW" -ge "$TEST_READY_AT" ]; then
+    rm -f "$HOME/.t3/runtime/desktop-update-in-progress"
+  fi
+)
+cat() {
+  # Every poll reads a PID file that only a started server writes.
+  if [ "$#" -eq 1 ] && [ ! -e "$1" ]; then return 1; fi
+  command cat "$@"
+}
+date() (
+  [ "$*" = +%s ] || { printf 'the fake date does not know %s\\n' "$*" >&2; exit 1; }
+  IFS= read -r NOW < "$HOME/clock"
+  printf '%s\\n' "$((NOW / 1000))"
+)
+`;
+
 export function runLauncher(
   script: string,
   options: {
@@ -95,7 +199,7 @@ export function runLauncher(
         markerPath,
         typeof options.marker === "string" ? options.marker : JSON.stringify(options.marker),
       );
-    NodeFS.writeFileSync(NodePath.join(home, "clock"), "0");
+    NodeFS.writeFileSync(NodePath.join(home, "clock"), "0\n");
     NodeFS.writeFileSync(NodePath.join(home, "events"), "");
     const executable = (name: string, body: string) =>
       NodeFS.writeFileSync(NodePath.join(bin, name), `#!/bin/sh\nset -eu\n${body}\n`, {
@@ -108,58 +212,11 @@ const fs = require('node:fs');
 Date.now = () => Number(fs.readFileSync(process.env.HOME + '/clock', 'utf8'));
 `,
     );
+    // The launcher waits for this file, so it appears whole.
     executable(
-      options.archive ? "test-node" : "node",
-      `
-case "\${2:-}" in
-  */server-runtime.json)
-    # A started server publishes its runtime record, which the launch waits for.
-    # The fake nohup runs in the background, so wait for it instead of racing it.
-    if [ -e "$HOME/picked-port" ]; then
-      while [ ! -e "$HOME/started-server" ]; do /bin/sleep 0.01; done
-    fi
-    if [ -e "$HOME/started-server" ]; then
-      printf 'record %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"
-      printf '%s 5999' "$(cat "$HOME/started-server")"
-      exit 0
-    fi
-    NOW="$(cat "$HOME/clock")"
-    printf 'runtime %s\\n' "$NOW" >> "$HOME/events"
-    if [ "$NOW" -ge "$TEST_READY_AT" ] || [ -e "$2" ]; then printf '%s %s' "$TEST_SERVER_PID" 4888
-    elif [ "$TEST_PUBLISH_AFTER_FIRST_READ" = 1 ]; then
-      mkdir -p "\${2%/*}"
-      printf '{}' > "$2"
-      rm -f "$HOME/.t3/runtime/desktop-update-in-progress"
-      exit 1
-    elif [ -n "$TEST_INITIAL_PORT" ]; then printf '%s %s' "$TEST_SERVER_PID" "$TEST_INITIAL_PORT"
-    else exit 1; fi ;;
-  */port)
-    printf 'start %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"
-    touch "$HOME/picked-port"
-    printf 5999 ;;
-  [0-9]*)
-    NOW="$(cat "$HOME/clock")"
-    printf 'probe %s %s\\n' "$2" "$NOW" >> "$HOME/events"
-    [ "$2" = 5999 ] || { [ "$2" = 4888 ] && { [ "$NOW" -ge "$TEST_READY_AT" ] || [ -e "$HOME/.t3/userdata/server-runtime.json" ]; }; } ;;
-  */desktop-update-in-progress)
-    printf 'marker %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"
-    exec "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$@" ;;
-  *) exec "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$@" ;;
-esac`,
+      "nohup",
+      'printf "%s\\n" "$$" > "$HOME/starting-server"\nmv "$HOME/starting-server" "$HOME/started-server"',
     );
-    executable(
-      "sleep",
-      `awk -v seconds="$1" '{ printf "%.0f", $1 + seconds * 1000 }' "$HOME/clock" > "$HOME/clock.next"
-mv "$HOME/clock.next" "$HOME/clock"
-if [ "$TEST_CLEAR_MARKER" = 1 ] && [ "$(cat "$HOME/clock")" -ge "$TEST_READY_AT" ]; then
-  rm -f "$HOME/.t3/runtime/desktop-update-in-progress"
-fi
-if [ -n "$TEST_CLOCK_JUMP" ] && [ ! -e "$HOME/jumped" ]; then
-  printf '%s' "$TEST_CLOCK_JUMP" > "$HOME/clock"
-  touch "$HOME/jumped"
-fi`,
-    );
-    executable("nohup", 'printf "%s" "$$" > "$HOME/started-server"');
     // The test process stands in for a recorded server; report the serve command it would run.
     executable(
       "ps",
@@ -180,6 +237,8 @@ PATH=/usr/bin:/bin exec ps "$@"`,
       NodeFS.writeFileSync(NodePath.join(state, "run-t3.sh"), runner + "\n");
     }
     if (options.archive) {
+      // The runtime is a process of its own, so here the fake Node has to be a script.
+      executable("test-node", FAKE_NODE);
       executable("node", 'printf "unexpected host node invocation\\n" >&2; exit 1');
       const version = NodePath.join(home, ".t3/runtime/versions/1.2.3");
       NodeFS.mkdirSync(version, { recursive: true });
@@ -200,9 +259,11 @@ await Effect.runPromise(Command.runWith(sshHelperCommand, { version: "1.2.3" })(
 set -eu
 if [ "$1" = --version ]; then printf v1.2.3; exit; fi
 [ "$1" = __ssh-helper ]
+IFS= read -r NOW < "$HOME/clock"
+${REMEMBERED_ANSWERS}
 case "$2" in
-  update-remaining) printf 'marker %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"; exec "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$HOME/helper.ts" "$2" "$3" ;;
-  home-owned) exec "$TEST_REAL_NODE" "$HOME/helper.ts" "$2" "$3" ;;
+  update-remaining) marker_answer "$3" "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$HOME/helper.ts" "$2" "$3" ;;
+  home-owned) home_lock_answer "$TEST_REAL_NODE" "$HOME/helper.ts" "$2" "$3" ;;
   runtime-port | pick-port | wait-ready) exec "$HOME/bin/test-node" - "$3" ;;
   *) exit 1 ;;
 esac
@@ -214,13 +275,7 @@ esac
       ? holdLock(NodePath.join(runtime, "service-serving.lock"))
       : undefined;
     const result = NodeChildProcess.spawnSync("/bin/sh", ["-s", "--", "test-target"], {
-      input: `kill() {
-  if [ "$1" = -0 ]; then command kill "$@"; else
-    printf 'kill %s\\n' "$*" >> "$HOME/events"
-    return 1
-  fi
-}
-${script}`,
+      input: `${FAKE_HOST_FUNCTIONS}${options.archive ? "" : `node() (${FAKE_NODE}\n)\n`}${script}`,
       encoding: "utf8",
       timeout: 30_000,
       env: {

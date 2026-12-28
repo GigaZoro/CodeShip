@@ -145,6 +145,8 @@ const catalog: MessageCatalog = {
   "{actionRequired} of {total} awaiting action": "Очікують дії: {actionRequired} із {total}",
   "{additions} additions, {deletions} deletions": "{additions} додано, {deletions} видалено",
   "{address} · found automatically": "{address} · знайдено автоматично",
+  "{agent} force-stopped it at {time}. Commands that were running may be unfinished. Ask whoever manages this computer why.":
+    "{agent} примусово зупинив застосунок: {time}. Команди, що виконувалися, могли не завершитися. Запитайте в адміністратора цього комп’ютера, чому це сталося.",
   "{alias} is ready over an SSH-managed tunnel.": "{alias} готовий через тунель, яким керує SSH.",
   "{amount} on {environment}": "{amount} у {environment}",
   "{app} help": "Довідка {app}",
@@ -2404,6 +2406,8 @@ const catalog: MessageCatalog = {
   "{window} · {remaining}% left": "{window} · залишилося {remaining}%",
   "{workflow} · started {value2}": "{workflow} · розпочато {value2}",
   "{workflows} and {checks} awaiting action": "Очікують дії: {workflows} і {checks}",
+  "{working} working · {reviews} in review · {landing} landing · Oldest chat {age}":
+    "У роботі – {working} · На перевірці – {reviews} · На етапі злиття – {landing} · Найстаріший чат – {age}",
   "* if billed at full API rate": "* за повною тарифною ставкою API",
   "#{number} · {head} to {base}": "#{number} · {head} у {base}",
   "#{number} · {position} of {size}": "#{number} · {position} з {size}",
@@ -2522,8 +2526,8 @@ const catalog: MessageCatalog = {
     "Оренда закінчується після вказаної кількості хвилин, навіть якщо пристрій використовується.",
   "A lease ends after the lease minutes even while in use. Saving restarts this host, which releases its devices.":
     "Оренда закінчується після вказаної кількості хвилин, навіть якщо пристрій використовується. Збереження перезапускає цей хост, що звільняє його пристрої.",
-  "A limit whose plan reset is this close is waited out and keeps its banked reset.":
-    "Ліміт, скидання тарифу якого так близько, перечікується, а накопичене скидання зберігається.",
+  "A limit whose plan reset is this close is waited out and uses no banked reset, even one about to expire.":
+    "Ліміт, скидання тарифу якого так близько, перечікується без використання накопичених скидань, навіть якщо їхній термін дії спливає.",
   "A limited thread avoids accounts near their limit and continues on the healthy account with the most remaining headroom, breaking ties by soonest weekly reset and then this order.":
     "Чат, що досяг ліміту, уникає облікових записів на межі ліміту та продовжується на справному обліковому записі з найбільшим залишком квоти; у разі рівності перевага надається найближчому тижневому скиданню, а далі цьому порядку.",
   "A line or record exceeds the 1 MB preview limit.":
@@ -4406,6 +4410,7 @@ const catalog: MessageCatalog = {
   "Checking for updates…": "Перевірка оновлень…",
   "Checking Full Disk Access.": "Перевірка повного доступу до диска.",
   "Checking git status...": "Перевірка статусу Git...",
+  "Checking labels for up to 32 issues.": "Перевіряємо мітки щонайбільше для 32 завдань.",
   "Checking linked issues": "Перевірка прив’язаних задач",
   "Checking linked pull requests": "Перевірка прив’язаних пул-реквестів",
   "Checking machine resources": "Перевірка ресурсів комп’ютера",
@@ -5928,6 +5933,7 @@ const catalog: MessageCatalog = {
   "Could not load the Office viewer.": "Не вдалося завантажити засіб перегляду Office.",
   "Could not load the Office viewer. Close the file and try again.":
     "Не вдалося завантажити засіб перегляду Office. Закрийте файл і спробуйте ще раз.",
+  "Could not load the release notes.": "Не вдалося завантажити нотатки до випуску.",
   "Could not load the run": "Не вдалося завантажити запуск",
   "Could not load the sign-in terminal. Cancel and retry sign-in.":
     "Не вдалося завантажити термінал входу. Скасуйте й повторіть вхід.",
@@ -7042,6 +7048,7 @@ const catalog: MessageCatalog = {
   "Deleting…": "Видалення…",
   Deliveries: "Доставки",
   "Deliveries · {name}": "Доставки · {name}",
+  "Delivery speed": "Швидкість доставки",
   "Denied settling {title}": "Відхилено завершення: {title}",
   Deny: "Відхилити",
   "Deny settling {title}": "Відхилити завершення: {title}",
@@ -8839,10 +8846,13 @@ const catalog: MessageCatalog = {
   "Greyscale preview": "Попередній перегляд у відтінках сірого",
   "Grok, Composer, and Auto use this allowance.": "Grok, Composer і Auto використовують цей ліміт.",
   Group: "Група",
+  "Group active threads by project. Working threads also appear in Working. Pinned, Snoozed, and Settled stay shared. Turn off Group by workstream in the sidebar filter to see project and machine folders.":
+    "Групуйте активні чати за проєктом. Чати в роботі також видно в розділі «У роботі». Закріплені, відкладені й завершені лишаються спільними. Щоб побачити теки проєктів і комп’ютерів, вимкніть «Групувати за напрямом роботи» у фільтрі бічної панелі.",
   "Group by": "Групувати за",
   "Group by machine": "Групувати за комп’ютером",
   "Group by repository": "Групувати за репозиторієм",
   "Group by repository path": "Групувати за шляхом репозиторію",
+  "Group by workstream": "Групувати за напрямом роботи",
   "Group likely duplicates": "Згрупувати ймовірні дублікати",
   "group projects": "групувати проєкти",
   "group threads": "групувати чати",
@@ -9714,6 +9724,7 @@ const catalog: MessageCatalog = {
   "Labels loading": "Завантаження міток",
   "Labels…": "Мітки…",
   Labs: "Лабораторія",
+  Landing: "Влиття змін",
   Landscape: "Альбомна",
   "Landscape left": "Альбомна ліворуч",
   "Landscape right": "Альбомна праворуч",
@@ -13048,8 +13059,6 @@ const catalog: MessageCatalog = {
   "Pushing...": "Надсилання…",
   "Put active threads in a folder for each machine. Grouped by project too, each machine's folder holds its project folders.":
     "Розкладайте активні чати в теку для кожного комп’ютера. Якщо ще й групувати за проєктом, тека кожного комп’ютера містить теки його проєктів.",
-  "Put active threads in a folder for each project. Working threads show in their folder and in Working; Pinned, Snoozed, and Settled stay shared.":
-    "Розкладайте активні чати в теку для кожного проєкту. Чати в роботі показуються в теці та в розділі «У роботі»; закріплені, відкладені й завершені лишаються спільними.",
   Puzzle: "Пазл",
   Query: "Запит",
   Question: "Питання",
@@ -14849,6 +14858,7 @@ const catalog: MessageCatalog = {
   "Scheduled tasks paused on {name}": "Заплановані завдання призупинено на {name}",
   "Scheduled tasks, delegated tasks, the commands agents run and the emulators they open wait while this machine is short of memory. Chats you start always run.":
     "Заплановані й делеговані завдання, команди, які запускають агенти, та емулятори, які вони відкривають, чекають, поки цій машині бракує пам’яті. Чати, які ви запускаєте, працюють завжди.",
+  "Scheduled work": "Запланована робота",
   "scheduled: {title}": "за розкладом: {title}",
   "Scheduling a task": "Планування завдання",
   Scheme: "Схема",
@@ -15022,6 +15032,9 @@ const catalog: MessageCatalog = {
   Sections: "Розділи",
   "Secure connection to {host}'s tunnel failed":
     "Не вдалося встановити захищене з’єднання з тунелем {host}",
+  "Security software stopped T3.CodeShip on {host}":
+    "Програма безпеки зупинила T3.CodeShip на {host}",
+  "Security software stopped the server": "Програма безпеки зупинила сервер",
   "See each machine's load and threads on the Machines page":
     "Навантаження й чати кожного комп’ютера дивіться на сторінці «Комп’ютери»",
   "See the {policy}.": "Перегляньте {policy}.",
@@ -16373,6 +16386,7 @@ const catalog: MessageCatalog = {
   "Stopped asking for a secret": "Зупинено запит секрету",
   "Stopped asking the user": "Зупинено надсилання запитання користувачеві",
   "Stopped asking to link an environment": "Зупинено запит на прив’язування середовища",
+  "Stopped by {name} at {time}": "Зупинено процесом {name}: {time}",
   "Stopped by hand": "Зупинено вручну",
   "Stopped by usage limits": "Зупинено лімітами використання",
   "Stopped canceling a delegated task": "Зупинено скасування делегованого завдання",
@@ -18921,6 +18935,7 @@ const catalog: MessageCatalog = {
   "Toggle thread details ({shortcut})": "Показати або сховати подробиці чату ({shortcut})",
   "Toggle thread details panel": "Показати або сховати панель подробиць чату",
   Token: "Токен",
+  "Token optimization": "Оптимізація токенів",
   Tokens: "Токени",
   "Tokens by type": "Токени за типом",
   Tokyo: "Токіо",
@@ -19844,6 +19859,7 @@ const catalog: MessageCatalog = {
   Unchanged: "Без змін",
   "Unchanged lines are unavailable in a file with cut lines.":
     "Незмінені рядки недоступні у файлі з обрізаними рядками.",
+  Unclassified: "Без категорії",
   Uncommitted: "Незакомічені",
   "under pace": "відстає від темпу",
   "Under pace": "Нижче темпу",
@@ -21026,8 +21042,8 @@ const catalog: MessageCatalog = {
   When: "Коли",
   "When {app} opens the sign-in page, choose what it may do and approve with your T3 Connect account.":
     "Коли {app} відкриє сторінку входу, виберіть, що йому дозволено, і схваліть через свій обліковий запис T3 Connect.",
-  "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below or the reset would otherwise expire unused.":
-    "Коли ліміт облікового запису Claude або Codex вичерпано, використовуйте один із його накопичених скидань, але лише якщо скидання тарифу далі, ніж вказане нижче очікування, або скидання інакше згорить невикористаним.",
+  "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below.":
+    "Коли ліміт облікового запису Claude або Codex вичерпано, використовуйте один із його накопичених скидань, але лише якщо скидання тарифу далі, ніж вказане нижче очікування.",
   "When a thread hits a usage limit": "Коли чат досягає ліміту використання",
   "When an agent hands work to a child task without naming a model, the task runs on the model set for its role. Unset roles use the thread's own model.":
     "Коли агент передає роботу дочірньому завданню без указання моделі, завдання виконується на моделі, заданій для його ролі. Для незаданих ролей використовується модель самого чату.",

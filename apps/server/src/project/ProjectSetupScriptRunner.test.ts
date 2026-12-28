@@ -67,6 +67,7 @@ const makeHarness = Effect.fn(function* (options: {
   readonly shell?: string | null;
   readonly projectScripts?: ReadonlyArray<ProjectScript>;
   readonly projectFile?: T3ProjectFile;
+  readonly reviewSetupAllowed?: Effect.Effect<boolean>;
   readonly projectOverrideScripts?: ReadonlyArray<ProjectScript>;
 }) {
   const listeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
@@ -159,6 +160,9 @@ const makeHarness = Effect.fn(function* (options: {
     ...(options.setupLockFile ? { setupLockFile: options.setupLockFile } : {}),
     ...(options.setupAttemptToken ? { setupAttemptToken: options.setupAttemptToken } : {}),
     worktreePath: "/repo/.t3/worktrees/feature",
+    ...(options.reviewSetupAllowed === undefined
+      ? {}
+      : { reviewSetupAllowed: options.reviewSetupAllowed }),
     observeCompletion: { onOutputLine: (line) => Queue.offer(outputLines, line) },
     project: {
       id: ProjectId.make("project-1"),
@@ -214,6 +218,39 @@ const repoSetupFile: T3ProjectFile = {
 };
 
 describe("ProjectSetupScriptRunner", () => {
+  it.effect.each([true, false])(
+    "distinguishes denied review setup from no action (declared %s)",
+    (declared) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          projectScripts: [],
+          ...(declared ? { projectFile: repoSetupFile } : {}),
+          reviewSetupAllowed: Effect.succeed(false),
+        });
+        assert.equal((yield* harness.start).status, declared ? "skipped-for-link" : "no-script");
+        assert.isEmpty(harness.opens);
+        assert.equal(harness.closes(), 0);
+      }),
+  );
+  it.effect("rechecks review permission before writing into the setup shell", () =>
+    Effect.gen(function* () {
+      let allowed = true;
+      const harness = yield* makeHarness({ reviewSetupAllowed: Effect.sync(() => allowed) });
+      const result = yield* harness.start;
+      if (result.status !== "started" || !result.completion)
+        return assert.fail("Missing setup observer");
+      allowed = false;
+      yield* harness.emit({
+        ...event,
+        terminalId: result.terminalId,
+        type: "output",
+        data: "% \x1b[?2004h",
+      });
+      assert.isNull((yield* result.completion).exitCode);
+      assert.equal(yield* Queue.size(harness.writes), 0);
+    }),
+  );
+
   it.effect.each(["closed", "cancelled"] as const)(
     "holds disk space after returning until the setup terminal is %s",
     (end) =>

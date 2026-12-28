@@ -7,7 +7,7 @@ import { useState, type MouseEvent } from "react";
 import { cn } from "~/lib/utils";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useServerConfigs } from "~/state/entities";
-import { useLinkedIssueDetail } from "~/state/issues";
+import { useLinkedIssueSummary } from "~/state/issues";
 
 import {
   IssueGlyph,
@@ -37,11 +37,11 @@ function LinkedIssueRow({
   onOpen: (() => void) | undefined;
 }) {
   const configs = useServerConfigs();
-  const detail = useLinkedIssueDetail(threadRef.environmentId, link, mountScope);
+  const summary = useLinkedIssueSummary(threadRef.environmentId, link, mountScope);
   const trackerPresentation = issueTrackerPresentation(link.tracker);
-  const state = detail === null ? null : issueStatePresentation(detail.state);
+  const state = summary === null ? null : issueStatePresentation(summary.state);
   const Icon = state?.Icon ?? IssueGlyph.issue;
-  const title = detail?.title ?? link.title;
+  const title = summary?.title ?? link.title;
   const anchorProps = {
     href: link.url,
     target: "_blank",
@@ -65,14 +65,14 @@ function LinkedIssueRow({
     />
   );
   const comments =
-    detail !== null && detail.commentCount > 0 ? (
+    summary !== null && summary.commentCount > 0 ? (
       <span
         role="img"
-        aria-label={tn(detail.commentCount, "{count} comment", "{count} comments")}
+        aria-label={tn(summary.commentCount, "{count} comment", "{count} comments")}
         className="inline-flex shrink-0 items-center gap-0.5 tabular-nums"
       >
         <MessageSquareIcon aria-hidden className="size-3" />
-        <span aria-hidden>{detail.commentCount}</span>
+        <span aria-hidden>{summary.commentCount}</span>
       </span>
     ) : null;
   const trackerIcon = (
@@ -91,14 +91,14 @@ function LinkedIssueRow({
         status={comments}
         meta={
           <>
-            {detail?.author ? (
-              <PullRequestActorLabel actor={detail.author} tooltip={false} />
+            {summary?.author ? (
+              <PullRequestActorLabel actor={summary.author} tooltip={false} />
             ) : null}
             {trackerIcon}
             <span className="truncate">{link.scope}</span>
           </>
         }
-        updatedAt={detail?.updatedAt ?? link.linkedAt}
+        updatedAt={summary?.updatedAt ?? link.linkedAt}
       />
     </>
   );

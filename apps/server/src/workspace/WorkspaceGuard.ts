@@ -354,7 +354,10 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     }
     if (options.readOnly) return yield* fail("read_only");
     const row = yield* workspaceRow(worktreePath);
-    const lastKnownHeadSha = currentParkedWork(thread)?.sha ?? row?.lastKnownHeadSha ?? null;
+    const lastKnownHeadSha =
+      options.reviewHead ?? currentParkedWork(thread)?.sha ?? row?.lastKnownHeadSha ?? null;
+    const detached =
+      options.reviewHead !== undefined || branch === null || row?.headState === "detached";
     const prior = yield* readBreaker(worktreePath);
     const evidence = recovery
       .recoveryEvidence(project.workspaceRoot, worktreePath, branch)
@@ -378,7 +381,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
         worktreePath,
         branch,
         lastKnownHeadSha,
-        detached: branch === null || row?.headState === "detached",
+        detached,
         refreshIndexInBackground: options.refreshIndexInBackground ?? true,
       })
       .pipe(
@@ -407,7 +410,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     if (recovered !== null) {
       yield* recordHead(thread, worktreePath, {
         headSha: recovered,
-        headState: branch === null || row?.headState === "detached" ? "detached" : "branch",
+        headState: detached ? "detached" : "branch",
       });
     }
     return {
@@ -439,7 +442,8 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     const outcome = yield* Effect.gen(function* () {
       const taskFolder = yield* recovery.findTaskFolder(worktreePath);
       if (taskFolder !== null) {
-        if (branch !== null && !options.readOnly) {
+        // A task folder's branch-based restore can run layout commands on a different commit.
+        if (branch !== null && !options.readOnly && options.reviewHead === undefined) {
           yield* recovery.restoreTaskFolder(
             thread,
             taskFolder,

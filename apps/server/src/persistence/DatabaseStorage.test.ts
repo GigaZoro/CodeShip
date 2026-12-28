@@ -57,10 +57,10 @@ it.effect("a new database returns freed pages online without losing data", () =>
     yield* sql`CREATE TABLE retained (value TEXT)`;
     yield* sql`INSERT INTO retained VALUES ('keep')`;
     yield* sql`CREATE TABLE discarded (value BLOB)`;
-    yield* sql`INSERT INTO discarded VALUES (zeroblob(6291456))`;
+    yield* sql`INSERT INTO discarded VALUES (zeroblob(20971520))`;
     yield* sql`DROP TABLE discarded`;
     const before = yield* freePages;
-    assert.isAbove(before, 1024);
+    assert.isAbove(before, 4096);
     const spans: Array<Tracer.NativeSpan> = [];
     const tracer = Tracer.make({
       span(options) {
@@ -70,13 +70,13 @@ it.effect("a new database returns freed pages online without losing data", () =>
       },
     });
     yield* storage.reclaim.pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
-    assert.equal(before - (yield* freePages), 1024);
+    assert.equal(before - (yield* freePages), 4096);
     assert.lengthOf(spans, 1);
     assert.deepEqual(
       spans.map((span) => span.name),
       ["DatabaseStorage.reclaim"],
     );
-    assert.equal(spans[0]?.attributes.get("db.reclaimed_pages"), 1024);
+    assert.equal(spans[0]?.attributes.get("db.reclaimed_pages"), 4096);
     yield* storage.reclaim;
     assert.equal(yield* freePages, 0);
     assert.deepEqual(yield* sql`SELECT value FROM retained`, [{ value: "keep" }]);
@@ -92,6 +92,8 @@ const compactionLayer = (
         pruneEventStore,
         pruneColdThreadToolOutput: () => Effect.succeed(emptyRetention),
         compactColdThreadHistory: () => Effect.succeed({ threadCount: 0, deletedEventCount: 0 }),
+        stripStoredToolOutputImageBytes: () =>
+          Effect.succeed({ itemCount: 0, eventCount: 0, unreadableItemCount: 0 }),
         purgeDeletedThread: () => Effect.succeed(0),
       }),
     ),
@@ -115,7 +117,7 @@ it.effect("remembers completion only after the paced pass finishes", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* ServerConfig.ServerConfig;
-    const timestampPath = path.join(path.dirname(config.dbPath), "compacted-at-v2");
+    const timestampPath = path.join(path.dirname(config.dbPath), "compacted-at-v3");
     const betweenPagesReached = yield* Deferred.make<void>();
     const completed = yield* Deferred.make<void>();
     const timestampWritten = yield* Deferred.make<void>();
@@ -359,6 +361,103 @@ it.effect(
 );
 
 it.effect(
+  "strips unserved tool image bytes after upgrading from compacted-at-v2 without waiting six hours",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startupTime);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      yield* fs.makeDirectory(path.dirname(config.dbPath), { recursive: true });
+      // The previous version compacted a minute ago under v2, before image backfilling existed.
+      yield* fs.writeFileString(
+        path.join(path.dirname(config.dbPath), "compacted-at-v2"),
+        String(startupTime - minute),
+      );
+      const readBase64 = Buffer.alloc(6_000, 7).toString("base64");
+      const at = DateTime.formatIso(DateTime.makeUnsafe(startupTime - 2 * minute));
+      const payload = JSON.stringify({
+        id: "turn-item:upgrade-read",
+        threadId: "thread:upgrade-read",
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: "Read",
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+        type: "dynamic_tool",
+        toolName: "Read",
+        viewedImagePath: "/workspace/shot.png",
+        input: { file_path: "/workspace/shot.png" },
+        output: {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: readBase64 },
+            },
+          ],
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items (
+            turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json
+          ) VALUES (
+            'turn-item:upgrade-read', 'thread:upgrade-read', 1, 'dynamic_tool', 'completed',
+            ${at}, ${payload}
+          )
+        `;
+        yield* sql`
+          INSERT INTO orchestration_events (
+            event_id, aggregate_kind, stream_id, stream_version, event_type,
+            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+          ) VALUES (
+            'event:upgrade-read', 'thread', 'thread:upgrade-read', 1, 'turn-item.updated',
+            ${at}, 'server', ${payload}, '{}', 2
+          )
+        `;
+        yield* DatabaseStorage.DatabaseStorage;
+
+        yield* TestClock.adjust(5 * minute);
+
+        const [itemRow] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = 'turn-item:upgrade-read'
+        `;
+        const [eventRow] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_events
+          WHERE event_id = 'event:upgrade-read'
+        `;
+        assert.isFalse(itemRow!.payload_json.includes(readBase64));
+        assert.isFalse(eventRow!.payload_json.includes(readBase64));
+        assert.isTrue(yield* fs.exists(path.join(path.dirname(config.dbPath), "compacted-at-v3")));
+      }).pipe(
+        Effect.provide(
+          DatabaseStorage.layer.pipe(
+            Layer.provide(ProjectionMaintenance.layer),
+            Layer.provideMerge(Sqlite.layerMemory),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.provide(
+        testConfig.pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provideMerge(ServerSettings.layerTest()),
+        ),
+      ),
+    ),
+);
+
+it.effect(
   "runs event-store pruning before per-thread passes and traces background dbstat reads",
   () =>
     Effect.gen(function* () {
@@ -399,6 +498,11 @@ it.effect(
               Effect.sync(() => {
                 order.push("pruneColdThreadToolOutput");
                 return emptyRetention;
+              }),
+            stripStoredToolOutputImageBytes: () =>
+              Effect.sync(() => {
+                order.push("stripStoredToolOutputImageBytes");
+                return { itemCount: 0, eventCount: 0, unreadableItemCount: 0 };
               }),
             purgeDeletedThread: () => Effect.succeed(0),
           }),
@@ -450,13 +554,14 @@ it.effect(
         "pruneEventStore",
         "compactColdThreadHistory",
         "pruneColdThreadToolOutput",
+        "stripStoredToolOutputImageBytes",
       ]);
       assert.deepEqual(dbstatInBackground, [true]);
       assert.include(spans, "DatabaseStorage.readFragmentedBytes");
       assert.isUndefined(scannedLog.fragmentationScanSkipped);
 
       // Above the online scan cap, compaction skips the full-file dbstat scan.
-      yield* fs.remove(path.join(path.dirname(config.dbPath), "compacted-at-v2"), { force: true });
+      yield* fs.remove(path.join(path.dirname(config.dbPath), "compacted-at-v3"), { force: true });
       dbstatInBackground.length = 0;
       spans.length = 0;
       const skippedLog = yield* runPass(1);
@@ -464,4 +569,172 @@ it.effect(
       assert.notInclude(spans, "DatabaseStorage.readFragmentedBytes");
       assert.isTrue(skippedLog.fragmentationScanSkipped);
     }).pipe(Effect.provide(testConfig.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect("warns once per day when seven days of database growth would fill the volume", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(startupTime);
+    const sql = yield* SqlClient.SqlClient;
+    const day = 24 * 60 * minute;
+    const gib = 1024 ** 3;
+    const [layout] = yield* sql<{ readonly bytes: number }>`
+      SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
+    `;
+    const bytes = layout!.bytes;
+    // Two samples one day apart showing 2 GiB/day growth, with the next daily sample due in 2 min.
+    yield* sql`
+      INSERT INTO database_size_samples (sampled_at, database_bytes)
+      VALUES (${startupTime - 2 * day + 2 * minute}, ${bytes - 3 * gib}),
+             (${startupTime - day + 2 * minute}, ${bytes - 1 * gib})
+    `;
+
+    let freeBytes = 8 * gib; // 4 days remaining (< 7 days)
+    const warnings: Array<Record<string, unknown>> = [];
+    const captureLogger = Logger.make(({ message }) => {
+      if (
+        Array.isArray(message) &&
+        message[0] === "Database growth could exhaust free disk space within 7 days" &&
+        typeof message[1] === "object" &&
+        message[1] !== null
+      ) {
+        warnings.push(message[1] as Record<string, unknown>);
+      }
+    });
+
+    yield* Effect.gen(function* () {
+      const storage = yield* DatabaseStorage.DatabaseStorage;
+      yield* storage.status.pipe(
+        Stream.filter((status) => status !== null),
+        Stream.runHead,
+      );
+      assert.lengthOf(warnings, 1);
+      assert.equal(warnings[0]?.dailyGrowthBytes, 2 * gib);
+      assert.equal(warnings[0]?.freeDiskBytes, 8 * gib);
+
+      // Crossing the daily sample boundary changes dailyGrowthBytes (2 GiB/day -> ~1.5 GiB/day)
+      // while still projected to exhaust disk within 7 days; cooldown must not re-warn early.
+      yield* TestClock.adjust(2 * minute);
+      const afterSample = yield* storage.status.pipe(
+        Stream.filter((status) => status !== null),
+        Stream.runHead,
+      );
+      const updatedGrowth = Option.getOrThrow(afterSample).dailyGrowthBytes;
+      assert.isNotNull(updatedGrowth);
+      assert.notEqual(updatedGrowth, 2 * gib);
+      assert.isAtLeast(updatedGrowth! * 7, freeBytes);
+      assert.lengthOf(warnings, 1);
+
+      // Still inside the 24-hour monotonic cooldown window.
+      yield* TestClock.adjust(day - 3 * minute);
+      assert.lengthOf(warnings, 1);
+
+      // Once 24 monotonic hours elapse during a continuous breach, warn again with the new rate.
+      yield* TestClock.adjust(minute);
+      assert.lengthOf(warnings, 2);
+      assert.equal(warnings[1]?.dailyGrowthBytes, updatedGrowth);
+
+      // Freeing disk above the 7-day horizon clears the warning latch; dipping back warns again.
+      freeBytes = 30 * gib;
+      yield* TestClock.adjust(minute);
+      assert.lengthOf(warnings, 2);
+      freeBytes = 6 * gib;
+      yield* TestClock.adjust(minute);
+      assert.lengthOf(warnings, 3);
+      assert.equal(warnings[2]?.freeDiskBytes, 6 * gib);
+    }).pipe(
+      Effect.provide(
+        growthLayer.pipe(
+          Layer.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+        ),
+      ),
+      Effect.provideService(DatabaseStorage.FreeDiskBytes, () => Effect.sync(() => freeBytes)),
+    );
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);
+
+it.effect(
+  "warns when disk free-space monitoring fails, keeps publishing status, and recovers",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startupTime);
+      const sql = yield* SqlClient.SqlClient;
+      const day = 24 * 60 * minute;
+      const gib = 1024 ** 3;
+      const [layout] = yield* sql<{ readonly bytes: number }>`
+      SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
+    `;
+      const bytes = layout!.bytes;
+      yield* sql`
+      INSERT INTO database_size_samples (sampled_at, database_bytes)
+      VALUES (${startupTime - 1.5 * day}, ${bytes - 2 * gib}),
+             (${startupTime - 0.5 * day}, ${bytes})
+    `;
+
+      let probeState: { readonly ok: false } | { readonly ok: true; readonly freeBytes: number } = {
+        ok: false,
+      };
+      const failureWarnings: Array<Record<string, unknown>> = [];
+      const exhaustionWarnings: Array<Record<string, unknown>> = [];
+      const captureLogger = Logger.make(({ message }) => {
+        if (!Array.isArray(message) || typeof message[1] !== "object" || message[1] === null)
+          return;
+        if (
+          message[0] ===
+          "Database disk free-space check failed; growth exhaustion alert unavailable"
+        ) {
+          failureWarnings.push(message[1] as Record<string, unknown>);
+        } else if (message[0] === "Database growth could exhaust free disk space within 7 days") {
+          exhaustionWarnings.push(message[1] as Record<string, unknown>);
+        }
+      });
+
+      yield* Effect.gen(function* () {
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        const status = yield* storage.status.pipe(
+          Stream.filter((entry) => entry !== null),
+          Stream.runHead,
+        );
+        assert.equal(Option.getOrThrow(status).dailyGrowthBytes, 2 * gib);
+        assert.lengthOf(failureWarnings, 1);
+        assert.lengthOf(exhaustionWarnings, 0);
+
+        // Deduplicated across per-minute publishes while the failure persists.
+        yield* TestClock.adjust(2 * minute);
+        assert.lengthOf(failureWarnings, 1);
+
+        // Recovery clears the failure latch and immediately triggers exhaustion detection.
+        probeState = { ok: true, freeBytes: 8 * gib };
+        yield* TestClock.adjust(minute);
+        assert.lengthOf(exhaustionWarnings, 1);
+
+        // A subsequent monitoring failure warns again.
+        probeState = { ok: false };
+        yield* TestClock.adjust(minute);
+        assert.lengthOf(failureWarnings, 2);
+      }).pipe(
+        Effect.provide(
+          growthLayer.pipe(
+            Layer.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+          ),
+        ),
+        Effect.provideService(DatabaseStorage.FreeDiskBytes, (directory) =>
+          probeState.ok
+            ? Effect.succeed(probeState.freeBytes)
+            : Effect.fail(
+                new DatabaseMaintenance.DiskSpaceCheckError({
+                  path: directory,
+                  cause: new Error("EACCES"),
+                }),
+              ),
+        ),
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
 );

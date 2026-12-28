@@ -85,6 +85,7 @@ import {
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import {
+  Background,
   DEFAULT_MAX_OUTPUT_BYTES,
   gitConfigEnv,
   isNonRepositoryGitStderr,
@@ -953,11 +954,6 @@ function fitsShape(message: string, parts: ReadonlyArray<string>): boolean {
   const last = parts.at(-1) ?? "";
   return message.length - last.length > end && message.endsWith(last);
 }
-
-// Apple's Command Line Tools git prints this, with or without its path, when a sandbox refuses its
-// process group; the command still succeeds, so callers that refuse any stderr must never see it.
-const APPLE_GIT_SETPGID_NOTICE =
-  /^(?:\/[^\n:]*\/)?git: child setpgid \(\d+ to \d+\): Operation not permitted(?:\r?\n|$)/gm;
 
 /**
  * One line Git printed, for a person or a log: its shape with every value removed, or only its
@@ -2038,9 +2034,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
 
-        const stderrText = stderr.text.replace(APPLE_GIT_SETPGID_NOTICE, "");
         if (!input.allowNonZeroExit && exitCode !== 0) {
-          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderrText });
+          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderr.text });
           return yield* new GitCommandError({
             ...gitCommandContext(commandInput),
             ...facts,
@@ -2051,7 +2046,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return {
           exitCode,
           stdout: stdout.text,
-          stderr: stderrText,
+          stderr: stderr.text,
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
         } satisfies GitVcsDriver.ExecuteGitResult;
@@ -2116,9 +2111,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           GitVcsDriver.DEFAULT_COMMAND_TIMEOUT_MS
           ? execution
           : Effect.gen(function* () {
-              const lane = (yield* GitVcsDriver.BackgroundGitWork)
-                ? backgroundGitProcesses
-                : gitProcesses;
+              const lane = (yield* Background) ? backgroundGitProcesses : gitProcesses;
               return yield* lane.withPermits(1)(execution);
             }),
       Effect.withSpan(input.operation, {

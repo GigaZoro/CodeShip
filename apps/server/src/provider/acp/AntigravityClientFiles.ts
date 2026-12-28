@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import { antigravityManagedPathState } from "./AntigravityProfilePaths.ts";
@@ -186,12 +187,18 @@ export const prepareAntigravityToolFiles = Effect.fn("AntigravityClientFiles.pre
           );
           if (state._tag === "foreign") return yield* toolFileError(instanceId);
           if (state._tag === "absent") continue;
-          const name = (yield* fileSystem.readDirectory(state.path)).find(isToolFile);
-          if (name === undefined) continue;
-          const probe = read({ sessionId, path: path.join(entry.alias, name) }, sessionId);
-          if (!probe) return yield* toolFileError(instanceId);
-          yield* probe;
-          return;
+          for (const name of (yield* fileSystem.readDirectory(state.path)).filter(isToolFile)) {
+            const probe = read({ sessionId, path: path.join(entry.alias, name) }, sessionId);
+            if (!probe) return yield* toolFileError(instanceId);
+            const result = yield* Effect.result(probe);
+            if (Result.isSuccess(result)) return;
+            // Chats on one login share this folder. One that opens now removes the tools it lacks,
+            // so a listed file can be gone. Only a file that is still there must be readable.
+            const file = yield* Effect.promise(() =>
+              antigravityManagedPathState(entry.root, [...entry.parts, name], "file"),
+            );
+            if (file._tag !== "absent") return yield* result.failure;
+          }
         }
       },
       Effect.mapError((error) => {

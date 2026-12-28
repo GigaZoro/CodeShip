@@ -6,7 +6,8 @@ import { calleeName, pathEndsIn, resolveConstValue, resolveStringValue } from ".
 const message =
   "Do not link a whole node_modules folder with a junction. pnpm's links in it are relative, and Windows resolves a relative link reached through a junction from the junction's own folder, so every package is missing there. macOS and Linux do not show it. Make a real node_modules folder and link each package the code needs to its realpathSync.";
 
-const NODE_MODULES = /(?:^|[/\\])node_modules[/\\]*$/u;
+/** A node_modules folder, or one inside it that holds pnpm's links: `.bin`, or a scope's folder. */
+const NODE_MODULES = /(?:^|[/\\])(?:node_modules|\.bin|@[^/\\]+)[/\\]*$/u;
 
 /** Whether a link's type is "junction", or is where a condition holds, as in `windows ? "junction" : "dir"`. */
 const mayBeJunction = (sourceCode: SourceCode, type: unknown): boolean =>

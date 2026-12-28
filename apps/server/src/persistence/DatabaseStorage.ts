@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -22,12 +23,15 @@ import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
 
-// Bound each reclaim pass to one minute of churn.
-const RECLAIM_PAGES_PER_PASS = 1024;
+// Bound each reclaim pass to one minute of churn (~16 MiB/min = ~22.5 GiB/day).
+const RECLAIM_PAGES_PER_PASS = 4096;
+const RECLAIM_BATCH_PAGES = 16;
 const COMPACTION_INTERVAL = Duration.hours(6);
 const SIZE_SAMPLE_INTERVAL_MS = Duration.toMillis(Duration.days(1));
+const SIZE_SAMPLE_INTERVAL_NANOS = BigInt(SIZE_SAMPLE_INTERVAL_MS) * 1_000_000n;
 // Eight daily samples span the past week.
 const SIZE_SAMPLE_WINDOW_MS = SIZE_SAMPLE_INTERVAL_MS * 8;
+const GROWTH_WARNING_HORIZON_DAYS = 7;
 
 export class DatabaseStorage extends Context.Service<
   DatabaseStorage,
@@ -54,6 +58,13 @@ export const OnlineFragmentationScanMaxBytes = Context.Reference<number>(
   { defaultValue: () => 512 * 1024 * 1024 },
 );
 
+/** Reads free bytes on the database volume; overridden in tests. */
+export const FreeDiskBytes = Context.Reference<
+  (directory: string) => Effect.Effect<number, DatabaseMaintenance.DiskSpaceCheckError>
+>("t3/persistence/DatabaseStorage/FreeDiskBytes", {
+  defaultValue: () => DatabaseMaintenance.freeDiskBytes,
+});
+
 const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 const make = Effect.gen(function* () {
@@ -66,6 +77,7 @@ const make = Effect.gen(function* () {
   const statusRef = yield* SubscriptionRef.make<DatabaseStorageStatus | null>(null);
   const restart = yield* ServerRestart;
   const maxFragmentationScanBytes = yield* OnlineFragmentationScanMaxBytes;
+  const readFreeDiskBytes = yield* FreeDiskBytes;
   const reclaimFiles = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
   let reclaimFailure = Option.getOrUndefined(
     yield* fs.readFileString(reclaimFiles.failure).pipe(Effect.option),
@@ -152,9 +164,13 @@ const make = Effect.gen(function* () {
       incrementalVacuum,
     };
   });
+  // Deduplicates the 7-day disk exhaustion and disk-check failure warnings across per-minute status publishes.
+  let lastGrowthWarningAtNanos: bigint | null = null;
+  let lastDiskCheckFailureAtNanos: bigint | null = null;
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
     const { databaseBytes, reclaimableBytes, incrementalVacuum } = yield* readPages;
+    const growth = yield* dailyGrowthBytes(databaseBytes);
     const next: DatabaseStorageStatus = {
       databaseBytes,
       reclaimableBytes,
@@ -163,8 +179,54 @@ const make = Effect.gen(function* () {
       compactCommand,
       canReclaim: restart !== null,
       ...(reclaimFailure === undefined ? {} : { reclaimFailure }),
-      dailyGrowthBytes: yield* dailyGrowthBytes(databaseBytes),
+      dailyGrowthBytes: growth,
     };
+    if (growth !== null && growth > 0) {
+      const freeResult = yield* Effect.result(readFreeDiskBytes(path.dirname(config.dbPath)));
+      const nowNanos = yield* Clock.monotonicTimeNanos;
+      if (Result.isFailure(freeResult)) {
+        const shouldWarnFailure =
+          lastDiskCheckFailureAtNanos === null ||
+          nowNanos - lastDiskCheckFailureAtNanos >= SIZE_SAMPLE_INTERVAL_NANOS;
+        if (shouldWarnFailure) {
+          lastDiskCheckFailureAtNanos = nowNanos;
+          yield* Effect.logWarning(
+            "Database disk free-space check failed; growth exhaustion alert unavailable",
+            {
+              databaseBytes,
+              dailyGrowthBytes: growth,
+              cause: freeResult.failure,
+            },
+          );
+        }
+      } else {
+        lastDiskCheckFailureAtNanos = null;
+        const freeBytes = freeResult.success;
+        if (growth * GROWTH_WARNING_HORIZON_DAYS >= freeBytes) {
+          const shouldWarn =
+            lastGrowthWarningAtNanos === null ||
+            nowNanos - lastGrowthWarningAtNanos >= SIZE_SAMPLE_INTERVAL_NANOS;
+          if (shouldWarn) {
+            lastGrowthWarningAtNanos = nowNanos;
+            yield* Effect.logWarning(
+              "Database growth could exhaust free disk space within 7 days",
+              {
+                databaseBytes,
+                dailyGrowthBytes: growth,
+                projected7DayGrowthBytes: growth * GROWTH_WARNING_HORIZON_DAYS,
+                freeDiskBytes: freeBytes,
+                estimatedDaysRemaining: Number((freeBytes / growth).toFixed(1)),
+              },
+            );
+          }
+        } else {
+          lastGrowthWarningAtNanos = null;
+        }
+      }
+    } else {
+      lastGrowthWarningAtNanos = null;
+      lastDiskCheckFailureAtNanos = null;
+    }
     // Every set reaches each open Storage page; most passes change nothing.
     if (!Equal.equals(yield* SubscriptionRef.get(statusRef), next)) {
       yield* SubscriptionRef.set(statusRef, next);
@@ -174,24 +236,44 @@ const make = Effect.gen(function* () {
   );
 
   const reclaim = Effect.suspend(() => {
-    let page = 0;
+    let reclaimed = 0;
     return Effect.gen(function* () {
       if (!(yield* readLayout).incrementalVacuum) return;
-      // The driver steps once per statement; incremental_vacuum frees one page per step. Yield between pages.
-      for (; page < RECLAIM_PAGES_PER_PASS; page++) {
+      // The driver steps once per statement; incremental_vacuum frees one page per step.
+      // Check freelist_count and yield per small batch to cut PRAGMA overhead without starving writers.
+      while (reclaimed < RECLAIM_PAGES_PER_PASS) {
         const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-        if ((free[0]?.freelist_count ?? 0) === 0) break;
-        yield* sql`PRAGMA incremental_vacuum(1)`;
+        const available = free[0]?.freelist_count ?? 0;
+        if (available === 0) break;
+        const batch = Math.min(RECLAIM_BATCH_PAGES, RECLAIM_PAGES_PER_PASS - reclaimed, available);
+        for (let index = 0; index < batch; index++) {
+          yield* sql`PRAGMA incremental_vacuum(1)`;
+          reclaimed += 1;
+        }
         yield* Effect.yieldNow;
       }
     }).pipe(
-      Effect.ensuring(Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", page))),
+      Effect.ensuring(
+        Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", reclaimed)),
+      ),
       Effect.catch((cause) => Effect.logWarning("Database space reclamation failed", { cause })),
-      // The pass owns the span; tracing each page's two PRAGMAs floods the server trace.
+      // The pass owns the span; tracing each page's PRAGMAs floods the server trace.
       Effect.withTracerEnabled(false),
       Effect.withSpan("DatabaseStorage.reclaim"),
     );
   });
+
+  const stripStoredToolOutputImages = Effect.fn("DatabaseStorage.stripStoredToolOutputImages")(
+    function* (betweenPages: Effect.Effect<void>) {
+      const result = yield* maintenance.stripStoredToolOutputImageBytes({ betweenPages });
+      if (result.itemCount > 0 || result.eventCount > 0 || result.unreadableItemCount > 0) {
+        yield* Effect.logInfo("Stripped unserved image bytes from stored tool outputs", result);
+      }
+    },
+    Effect.catch((cause) =>
+      Effect.logWarning("Stored tool output image stripping failed", { cause }),
+    ),
+  );
 
   const pruneToolOutput = Effect.fn("DatabaseStorage.pruneToolOutput")(
     function* (betweenPages: Effect.Effect<void>) {
@@ -220,8 +302,9 @@ const make = Effect.gen(function* () {
 
   // Even a pass that deletes nothing scans the event store. Persist completion
   // so restarting does not trigger another scan before the six-hour interval.
-  // Versioned: a stamp from before passes purged deleted threads must not delay the first purge.
-  const compactedAtPath = path.join(path.dirname(config.dbPath), "compacted-at-v2");
+  // Versioned: a stamp from before passes purged deleted threads or stripped unserved tool
+  // output image bytes must not delay the first cleanup.
+  const compactedAtPath = path.join(path.dirname(config.dbPath), "compacted-at-v3");
   const compact = Effect.gen(function* () {
     let sliceStarted = yield* Clock.monotonicTimeNanos;
     const betweenPages = Effect.gen(function* () {
@@ -234,6 +317,7 @@ const make = Effect.gen(function* () {
     const result = yield* maintenance.pruneEventStore(betweenPages);
     yield* compactIdleHistory(betweenPages);
     yield* pruneToolOutput(betweenPages);
+    yield* stripStoredToolOutputImages(betweenPages);
     const completedAt = yield* Clock.currentTimeMillis;
     yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
     if (

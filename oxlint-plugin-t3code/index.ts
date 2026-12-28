@@ -29,6 +29,7 @@ import noPlatformEarlyReturnInTests from "./rules/no-platform-early-return-in-te
 import noPollingLoopInTests from "./rules/no-polling-loop-in-tests.ts";
 import noLayoutCommandApprovalWrites from "./rules/no-layout-command-approval-writes.ts";
 import noControlOnlyShortcut from "./rules/no-control-only-shortcut.ts";
+import noRawDisabledState from "./rules/no-raw-disabled-state.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
 import noRawProcessGroupSignal from "./rules/no-raw-process-group-signal.ts";
 import noRawPowerShellScriptWrite from "./rules/no-raw-powershell-script-write.ts";
@@ -59,6 +60,7 @@ import requireCenteredScrollGutter from "./rules/require-centered-scroll-gutter.
 import requireDisposableRender from "./rules/require-disposable-render.ts";
 import requireForceKillUnderDeadline from "./rules/require-force-kill-under-deadline.ts";
 import requireJsonWrappedSubquery from "./rules/require-json-wrapped-subquery.ts";
+import requireLiftedProcessLimitsInLiveTests from "./rules/require-lifted-process-limits-in-live-tests.ts";
 import requireSettledEditorFocus from "./rules/require-settled-editor-focus.ts";
 import requireSuppressionReason from "./rules/require-suppression-reason.ts";
 import noProviderDriverBranching from "./rules/no-provider-driver-branching.ts";
@@ -98,6 +100,7 @@ export default definePlugin({
     "no-polling-loop-in-tests": noPollingLoopInTests,
     "no-layout-command-approval-writes": noLayoutCommandApprovalWrites,
     "no-control-only-shortcut": noControlOnlyShortcut,
+    "no-raw-disabled-state": noRawDisabledState,
     "no-raw-mcp-registration": noRawMcpRegistration,
     "no-raw-process-group-signal": noRawProcessGroupSignal,
     "no-raw-powershell-script-write": noRawPowerShellScriptWrite,
@@ -128,6 +131,7 @@ export default definePlugin({
     "require-disposable-render": requireDisposableRender,
     "require-force-kill-under-deadline": requireForceKillUnderDeadline,
     "require-json-wrapped-subquery": requireJsonWrappedSubquery,
+    "require-lifted-process-limits-in-live-tests": requireLiftedProcessLimitsInLiveTests,
     "require-settled-editor-focus": requireSettledEditorFocus,
     "require-suppression-reason": requireSuppressionReason,
     "no-provider-driver-branching": noProviderDriverBranching,

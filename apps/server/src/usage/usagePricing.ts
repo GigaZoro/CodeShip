@@ -277,10 +277,9 @@ function bedrockBaseModelName(key: string): string {
   return key.startsWith("anthropic.") ? key.slice("anthropic.".length) : key;
 }
 
-// Price Claude's bracketed context variants at the base tier, the only name the rate table knows.
+// Claude Code appends [1m] to select a context tier. Other suffixes need their own price.
 function stripVariantSuffix(key: string): string {
-  const bracket = key.indexOf("[");
-  return bracket === -1 ? key : key.slice(0, bracket);
+  return key.replace(/\[1m\]$/, "");
 }
 
 // Synthetic messages are unbilled; bare family names are generation-ambiguous and remain unpriced.

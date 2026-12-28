@@ -606,7 +606,7 @@ export const layer: Layer.Layer<
           readonly threadId: ThreadId;
           readonly providerThreadId: ProviderThreadId;
           readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
-          readonly cause: "process-ended" | "stopped";
+          readonly cause: "process-ended" | "stopped" | "loop-guard";
         },
       ) {
         if (input.runId === undefined || lost.tasks.length === 0) return [];

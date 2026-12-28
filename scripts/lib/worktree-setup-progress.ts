@@ -7,6 +7,8 @@ export const SETUP_TOTAL_LIMIT_MS = 30 * 60_000;
 export const SETUP_HEARTBEAT_MS = 60_000;
 /** The longest one quiet step of the setup may run. */
 export const SETUP_STEP_LIMIT_MS = 10 * 60_000;
+/** Kept free after the proof, for removing a rejected private copy before the total limit. */
+export const SETUP_PROOF_RESERVE_MS = 10 * 60_000;
 
 let startStep: ((label: string) => void) | undefined;
 
@@ -42,6 +44,22 @@ const cancelled = new AbortController();
 
 /** Ends the quiet steps in progress and every later one, so a stopped setup stops working. */
 export const cancelSetupSteps = (reason: string) => cancelled.abort(new Error(reason));
+
+/** Aborts when the setup is cancelled. */
+export const setupCancelSignal: AbortSignal = cancelled.signal;
+
+/**
+ * Bounds the setup's proof, which a worktree works without: one step at most, and never so long that
+ * the setup reaches its total limit. The time counts from the start of the setup's own process.
+ */
+export const setupProofLimit = (elapsedMs = performance.now()) => {
+  const left = SETUP_TOTAL_LIMIT_MS - SETUP_PROOF_RESERVE_MS - elapsedMs;
+  return left > 0
+    ? AbortSignal.timeout(Math.ceil(Math.min(SETUP_STEP_LIMIT_MS, left)))
+    : AbortSignal.abort(
+        new DOMException("The setup has no time left for its proof.", "TimeoutError"),
+      );
+};
 
 /** Bounds one quiet step of the setup and ends it when the setup is cancelled. */
 export const setupStepSignal = () => {

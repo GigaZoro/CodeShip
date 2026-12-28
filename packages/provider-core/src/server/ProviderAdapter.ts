@@ -134,8 +134,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     awaitedTaskNotice: Schema.optionalKey(OrchestrationV2SystemNotice),
     /** Tasks this update drops because the provider process running them ended before they finished. */
     lostBackgroundTasks: Schema.optional(Schema.Array(OrchestrationV2PendingBackgroundTask)),
-    /** A Stop ended that process, so the chat is told with its next prompt and is not woken. */
-    lostBackgroundTasksCause: Schema.optional(Schema.Literal("stopped")),
+    /** A Stop or loop-guard abort ended that process, so the chat is told with its next prompt and is not woken. */
+    lostBackgroundTasksCause: Schema.optional(Schema.Literals(["stopped", "loop-guard"])),
     /** Set only when the thread's pin or its key changed; it is stored as its own event. */
     pinnedSystemInstructions: Schema.optionalKey(OrchestrationV2PinnedSystemInstructions),
   }),
@@ -871,6 +871,8 @@ export interface ProviderAdapterV2InterruptInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly providerTurnId: ProviderTurnId;
   readonly requestRuntimeRestart?: boolean;
+  /** Distinguishes a server loop-guard abort from a user Stop when reporting lost background work. */
+  readonly cause?: "stopped" | "loop-guard";
 }
 
 export interface ProviderAdapterV2RuntimeRequestResponseInput {

@@ -180,7 +180,7 @@ export const layer = Layer.effect(
           if (balance.grantStopped || balance.unpricedUsage)
             return yield* new ApiCreditRecoveryError({
               instanceId,
-              detail: ApiCreditBalance.API_CREDIT_GRANT_USED_REASON,
+              detail: ApiCreditBalance.grantStopReason(balance),
             });
           const now = DateTime.toEpochMillis(yield* DateTime.now);
           const linkedPlan = providers.find(

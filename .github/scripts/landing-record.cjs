@@ -118,6 +118,7 @@ const STATUS_STEPS = Object.freeze({
   "windows-check-failed": "windows-check",
   conflict: "rebase",
   "finalize-failed": "finalize",
+  "review-failed": "guard",
   "lost-turn": "push",
   "format-failed": "format",
   "release-notes-failed": "release-notes",
@@ -313,6 +314,8 @@ function startLandingRecord({ now, clock, carried }) {
     begin,
     add,
     measure,
+    /** Milliseconds accumulated so far for phase `name` (including carried phases from before a rebase). */
+    phase: (name) => phases[name] ?? 0,
     noteCheckLoad(checkClass, { arm, scoped, psiStart, psiEnd }) {
       if (!["turn", "speculative", "preWait"].includes(checkClass)) return;
       checkLoads[checkClass] = {
@@ -383,6 +386,7 @@ function startLandingRecord({ now, clock, carried }) {
           base,
           head,
           status,
+          ...(fields.reviewedCommit !== undefined ? { reviewedCommit: fields.reviewedCommit } : {}),
           stage,
           releaseConfirmed,
           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),

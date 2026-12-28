@@ -1,27 +1,48 @@
 name: Setup APT mirrors
-description: Configure Ubuntu package downloads with automatic mirror failover.
+description: Use only signed Ubuntu archives with automatic mirror failover.
 runs:
   using: composite
   steps:
     - shell: bash
       run: |
-        # Replace the existing Blacksmith mirror list as well as direct sources.
-        printf '%s\tpriority:%s\n' \
-          https://archive.ubuntu.com/ubuntu 1 \
-          https://mirrors.edge.kernel.org/ubuntu 2 \
-          https://mirror.math.princeton.edu/pub/ubuntu 3 \
-          | sudo tee /etc/apt/blacksmith-ubuntu-mirrors.txt > /dev/null
+        . /etc/os-release
+        suite="${UBUNTU_CODENAME:?Expected an Ubuntu runner}"
 
-        # APT's mirror transport retries each file against the next server.
-        sudo find /etc/apt -maxdepth 2 -type f \( -name '*.list' -o -name '*.sources' \) \
-          -exec sed -i -E \
-          's#https?://(([^/]+\.)?archive|security)\.ubuntu\.com/ubuntu/?#mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt#g' {} +
+        # Arm builds use Ubuntu Ports, which has a separate set of mirrors.
+        arch=$(dpkg --print-architecture)
+        if [[ "$arch" == arm64 ]]; then
+          mirrors=(
+            https://ports.ubuntu.com/ubuntu-ports
+            https://mirrors.mit.edu/ubuntu-ports
+            https://mirrors.ocf.berkeley.edu/ubuntu-ports
+          )
+        else
+          mirrors=(
+            https://archive.ubuntu.com/ubuntu
+            https://mirrors.edge.kernel.org/ubuntu
+            https://mirror.math.princeton.edu/pub/ubuntu
+          )
+        fi
+        for i in "${!mirrors[@]}"; do
+          printf '%s\tpriority:%s\n' "${mirrors[i]}" "$((i + 1))"
+        done | sudo tee /etc/apt/codeship-ubuntu-mirrors.txt > /dev/null
 
-        # The runner image also lists Microsoft's server, which no job here installs from, and
-        # one refusal from it fails the whole `apt-get update` (AB#14178).
-        sudo find /etc/apt/sources.list.d -type f \
-          -exec grep -q 'packages\.microsoft\.com' {} \; -delete
-
-        # Move on to a fallback before an unreachable server exhausts the job.
-        printf '%s\n' 'Acquire::http::Timeout "15";' 'Acquire::https::Timeout "15";' \
-          | sudo tee /etc/apt/apt.conf.d/80-mirror-timeouts > /dev/null
+        # A vendor outage must not block Ubuntu installs. Bypass the runner's
+        # source files, including regional archives and GitHub's apt-mirrors.txt.
+        printf '%s\n' \
+          'Types: deb' \
+          'URIs: mirror+file:/etc/apt/codeship-ubuntu-mirrors.txt' \
+          "Suites: $suite ${suite}-updates ${suite}-security" \
+          'Components: main universe' \
+          'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+          | sudo tee /etc/apt/codeship-ubuntu.sources > /dev/null
+        # APT delays retries for each index before trying the next mirror.
+        # With a refused connection those delays can exhaust CI's five-minute wait.
+        sudo tee /etc/apt/apt.conf.d/99-codeship-ubuntu > /dev/null <<'EOF'
+        Dir::Etc::sourcelist "/etc/apt/codeship-ubuntu.sources";
+        Dir::Etc::sourceparts "-";
+        Acquire::Retries "3";
+        Acquire::Retries::Delay "false";
+        Acquire::http::Timeout "15";
+        Acquire::https::Timeout "15";
+        EOF

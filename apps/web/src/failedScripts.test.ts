@@ -53,14 +53,8 @@ export default {
   cacheDir: "./cache",
   // Without these the page loads two copies of vitest.
   optimizeDeps: {
-    include: [
-      // Only vite-plus finds vitest from here.
-      "vite-plus > vitest",
-      "vite-plus > vitest/internal/browser",
-      // What the setup files import. Vite's scan finds no file on another Windows drive.
-      "vite-plus/test",
-      "vite-plus/test/browser",
-    ],
+    // Only vite-plus finds vitest from here.
+    include: ["vite-plus > vitest", "vite-plus > vitest/internal/browser"],
   },
   // The setup files are outside this folder.
   server: { fs: { strict: false } },
@@ -109,6 +103,8 @@ it("ends before a script has loaded", async () => {
 
 const nested = nestedVitest({
   packageDir: webDir,
+  // On the setup files' drive: Vite's scan reads what they import, but no file on another Windows drive.
+  parentDir: webDir,
   files: {
     "package.json": '{"name":"failed-scripts","type":"module"}',
     "vite.config.mjs": CONFIG,

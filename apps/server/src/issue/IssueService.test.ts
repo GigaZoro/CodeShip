@@ -14,6 +14,7 @@ import {
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import {
+  ISSUE_SUMMARY_BATCH_LIMIT,
   IssueTrackerError,
   type IssueTrackerApi,
   type StandaloneIssueTrackerApi,
@@ -25,6 +26,7 @@ import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as IssueService from "./IssueService.ts";
@@ -474,6 +476,173 @@ describe("IssueService", () => {
       yield* service.detail({ ...ref, refresh: true });
       yield* service.detail(ref);
       expect(reads).toBe(4);
+    }),
+  );
+
+  it.effect("reads the linked issues asked for together in one background read", () =>
+    Effect.gen(function* () {
+      const reads: Array<readonly [ReadonlyArray<string>, boolean]> = [];
+      let details = 0;
+      const service = yield* makeService({
+        projects: [
+          project({ id: "web", repository: "acme/web" }),
+          project({ id: "worktree", repository: "acme/web" }),
+          project({ id: "docs", repository: "acme/docs" }),
+        ],
+        trackers: [
+          fakeTracker({
+            getIssue: (input) => Effect.sync(() => (details++, issue(input.key))),
+            getIssueSummaries: (input) =>
+              Effect.gen(function* () {
+                reads.push([
+                  input.keys.map((key) => `${input.scope}#${key}`),
+                  yield* VcsProcess.Background,
+                ]);
+                // A tracker answers in an order of its own, without what it does not have.
+                return input.keys.flatMap((key) => (key === "404" ? [] : [issue(key)])).reverse();
+              }),
+          }),
+        ],
+      });
+      const ref = { projectId: "web" as ProjectId, tracker: GITHUB, scope: "acme/web" };
+      // One more than a tracker is asked for at a time once the missing one joins them.
+      const keys = Array.from({ length: ISSUE_SUMMARY_BATCH_LIMIT }, (_, index) =>
+        String(index + 1),
+      );
+      const shown = yield* Effect.all(
+        {
+          rows: Effect.forEach(keys, (key) => service.summary({ ...ref, key }), {
+            concurrency: "unbounded",
+          }),
+          // The same issue in another chat, whose project is another checkout of the repository.
+          again: service.summary({ ...ref, projectId: "worktree" as ProjectId, key: "7" }),
+          missing: Effect.flip(service.summary({ ...ref, key: "404" })),
+          docs: service.summary({
+            ...ref,
+            projectId: "docs" as ProjectId,
+            scope: "acme/docs",
+            key: "7",
+          }),
+        },
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      const { rows, again, missing, docs } = yield* Fiber.join(shown);
+
+      expect(rows.map((row) => row.title)).toEqual(keys.map((key) => `Issue ${key}`));
+      expect(rows[6]).toMatchObject({ tracker: "github", host: "github.com", scope: "acme/web" });
+      expect(again.key).toBe("7");
+      expect(docs.scope).toBe("acme/docs");
+      expect(missing).toMatchObject({ _tag: "IssueOperationError", reason: "not-found" });
+      expect(reads).toEqual([
+        [keys.map((key) => `acme/web#${key}`), true],
+        [["acme/web#404"], true],
+        [["acme/docs#7"], true],
+      ]);
+      expect(details).toBe(0);
+
+      yield* service.summary({ ...ref, key: "7" });
+      expect(reads).toHaveLength(3);
+    }),
+  );
+
+  it.effect("shows a linked issue as the last full read or write left it", () =>
+    Effect.gen(function* () {
+      let title = "Before";
+      const reads: string[] = [];
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [
+          fakeTracker({
+            getIssue: (input) =>
+              Effect.sync(() => (reads.push("detail"), { ...issue(input.key), title })),
+            getIssueSummaries: (input) =>
+              Effect.sync(
+                () => (reads.push("summary"), input.keys.map((key) => ({ ...issue(key), title }))),
+              ),
+            setState: () => Effect.sync(() => void (title = "After the write")),
+          }),
+        ],
+      });
+      const ref = { projectId: "web" as ProjectId, tracker: GITHUB, scope: "acme/web", key: "42" };
+      const row = Effect.gen(function* () {
+        const summary = yield* service
+          .summary(ref)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        return (yield* Fiber.join(summary)).title;
+      });
+      expect(yield* row).toBe("Before");
+
+      yield* service.setState({ ...ref, state: "closed" });
+      expect(yield* row).toBe("After the write");
+      expect(reads).toEqual(["summary", "summary"]);
+
+      // The issue opened beside its row is read once for both, refreshed ones included.
+      title = "After a refresh";
+      yield* service.detail({ ...ref, refresh: true });
+      expect(yield* row).toBe("After a refresh");
+      expect(reads).toEqual(["summary", "summary", "detail"]);
+
+      // Neither copy outlives the other: the row never goes back to what it showed before.
+      yield* TestClock.adjust("30 seconds");
+      title = "Later";
+      expect(yield* row).toBe("Later");
+      expect(reads).toEqual(["summary", "summary", "detail", "summary"]);
+    }),
+  );
+
+  it.effect("fails a linked issue's row on its own and asks again next time", () =>
+    Effect.gen(function* () {
+      let reads = 0;
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [
+          fakeTracker({
+            getIssueSummaries: (input) =>
+              reads++ === 0
+                ? Effect.fail(
+                    new IssueTrackerError({
+                      tracker: GITHUB,
+                      operation: "getIssueSummaries",
+                      reason: "timed-out",
+                      detail: "GitHub did not answer in time.",
+                    }),
+                  )
+                : Effect.succeed(input.keys.map((key) => issue(key))),
+          }),
+        ],
+      });
+      const ref = { projectId: "web" as ProjectId, tracker: GITHUB, scope: "acme/web", key: "42" };
+      const failed = yield* service
+        .summary(ref)
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(failed)).toMatchObject({
+        operation: "summary",
+        reason: "timed-out",
+      });
+      const row = yield* service.summary(ref).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(row)).title).toBe("Issue 42");
+    }),
+  );
+
+  it.effect("reads a linked issue in full, once, where the tracker has no shared read", () =>
+    Effect.gen(function* () {
+      let reads = 0;
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [
+          fakeTracker({ getIssue: (input) => Effect.sync(() => (reads++, issue(input.key))) }),
+        ],
+      });
+      const ref = { projectId: "web" as ProjectId, tracker: GITHUB, scope: "acme/web", key: "42" };
+      const [row] = yield* Effect.all([service.summary(ref), service.detail(ref)], {
+        concurrency: "unbounded",
+      });
+      expect(row).toMatchObject({ title: "Issue 42", tracker: "github", scope: "acme/web" });
+      expect(reads).toBe(1);
     }),
   );
 

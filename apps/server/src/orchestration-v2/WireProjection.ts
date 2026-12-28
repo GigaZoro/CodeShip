@@ -16,8 +16,13 @@ import {
   dedupeSubagentBodies,
   dedupeTurnItemBodies,
 } from "@t3tools/shared/orchestrationV2DedupedBodies";
-import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
+import {
+  MCP_APP_OUTPUT_KEY,
+  readMcpAppReference,
+  type McpAppReference,
+} from "@t3tools/shared/mcpApp";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { stringifyJsonSafe } from "./TurnItemPayloadColumns.ts";
 import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
@@ -77,7 +82,10 @@ function summarizeDynamicValue(value: unknown): unknown {
     if (typeof value === "string" && value.length > MAX_DYNAMIC_VALUE_BYTES) {
       serialized = value;
     } else {
-      const json = JSON.stringify(value) ?? String(value);
+      const json =
+        typeof value === "object" && value !== null
+          ? stringifyJsonSafe(value)
+          : (JSON.stringify(value) ?? String(value));
       if (Buffer.byteLength(json, "utf8") <= MAX_DYNAMIC_VALUE_BYTES) {
         return value;
       }
@@ -238,7 +246,10 @@ function boundDynamicValue(value: unknown): unknown {
   if (typeof value === "string") return truncateDetail(value, MAX_ON_DEMAND_BYTES);
   let json: string;
   try {
-    json = JSON.stringify(value) ?? String(value);
+    json =
+      typeof value === "object" && value !== null
+        ? stringifyJsonSafe(value)
+        : (JSON.stringify(value) ?? String(value));
   } catch {
     return "Unserializable tool value";
   }
@@ -247,18 +258,47 @@ function boundDynamicValue(value: unknown): unknown {
     : truncateDetail(json, MAX_ON_DEMAND_BYTES);
 }
 
+function fitTruncatedJsonText(source: string, serializedBytes: (text: string) => number): string {
+  if (serializedBytes(source) <= MAX_ON_DEMAND_BYTES) return source;
+  // JSON escaping can expand quotes or control chars, so binary-search a raw UTF-8 budget.
+  let low = TRUNCATION_MARKER_BYTES;
+  let high = Math.min(MAX_ON_DEMAND_BYTES, Buffer.byteLength(source, "utf8")) - 1;
+  let best = TRANSPORT_TRUNCATION_MARKER;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = truncateDetail(source, mid) ?? "";
+    if (serializedBytes(candidate) <= MAX_ON_DEMAND_BYTES) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
+}
+
+function boundOmittedToolResult(omitted: unknown, bounded: unknown): unknown {
+  if (bounded === omitted || typeof bounded !== "string") return bounded;
+  const images = typeof omitted === "string" ? [] : toolOutputImages(omitted);
+  if (images.length === 0) {
+    return fitTruncatedJsonText(bounded, (text) => Buffer.byteLength(JSON.stringify(text), "utf8"));
+  }
+  const markers = images.map((image) => ({ type: "image" as const, mimeType: image.mimeType }));
+  return [
+    {
+      type: "text",
+      text: fitTruncatedJsonText(bounded, (text) =>
+        Buffer.byteLength(JSON.stringify([{ type: "text", text }, ...markers]), "utf8"),
+      ),
+    },
+    ...markers,
+  ];
+}
+
 /** Preserve ordered image markers in truncated output so clients can load images by index. */
 function boundToolResult(output: unknown): unknown {
   const omitted = omitToolOutputImageData(output);
-  const bounded = boundDynamicValue(omitted);
-  if (typeof bounded !== "string" || typeof omitted === "string") return bounded;
-  const images = toolOutputImages(omitted);
-  return images.length === 0
-    ? bounded
-    : [
-        { type: "text", text: bounded },
-        ...images.map((image) => ({ type: "image", mimeType: image.mimeType })),
-      ];
+  return boundOmittedToolResult(omitted, boundDynamicValue(omitted));
 }
 
 /** Retention stores the wire shape, so a stored omission marker means the full output is gone. */
@@ -291,19 +331,34 @@ export function turnItemDetailResult(
     : { item: projectTurnItemForDetail(item) };
 }
 
-function boundToolOutput(output: unknown): unknown {
-  if (typeof output !== "object" || output === null || !("result" in output)) {
-    return boundToolResult(output);
-  }
+/** Classifies an MCP App tool output so ingest stripping matches on-demand delivery verbatim. */
+export function classifyMcpAppToolOutput(
+  output: unknown,
+):
+  | { readonly kind: "keep"; readonly app: McpAppReference; readonly result: unknown }
+  | { readonly kind: "omitted"; readonly app: McpAppReference; readonly result: unknown }
+  | { readonly kind: "oversized"; readonly app: McpAppReference; readonly result: unknown }
+  | null {
+  if (typeof output !== "object" || output === null || !("result" in output)) return null;
   const app =
     MCP_APP_OUTPUT_KEY in output ? readMcpAppReference(output[MCP_APP_OUTPUT_KEY]) : undefined;
-  if (app === undefined) return boundToolResult(output);
+  if (app === undefined) return null;
+  if (boundDynamicValue(output.result) === output.result) {
+    return { kind: "keep", app, result: output.result };
+  }
+  const omitted = omitToolOutputImageData(output.result);
+  const bounded = boundDynamicValue(omitted);
+  if (bounded === omitted) {
+    return { kind: "omitted", app, result: omitted };
+  }
+  return { kind: "oversized", app, result: boundOmittedToolResult(omitted, bounded) };
+}
+
+function boundToolOutput(output: unknown): unknown {
+  const mcp = classifyMcpAppToolOutput(output);
+  if (mcp === null) return boundToolResult(output);
   // The app receives this result, so its image data stays unless it is too large to send.
-  const fits = boundDynamicValue(output.result) === output.result;
-  return {
-    [MCP_APP_OUTPUT_KEY]: app,
-    result: fits ? output.result : boundToolResult(output.result),
-  };
+  return { [MCP_APP_OUTPUT_KEY]: mcp.app, result: mcp.result };
 }
 
 export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {

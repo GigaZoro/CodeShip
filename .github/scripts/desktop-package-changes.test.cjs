@@ -74,6 +74,7 @@ test("a change away from desktop packaging builds nothing", (t) => {
 test("packaging files, packaging config and patches ask for the build", (t) => {
   const { root, commit, base } = repository(t);
   const files = [
+    ".github/actions/setup-apt-mirrors/action.yml",
     "apps/desktop/resources/installer.nsh",
     "patches/app-builder-lib@26.16.1.patch",
     "patches/dmg-builder@26.16.1.patch",

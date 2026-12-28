@@ -4,7 +4,6 @@
  * reading right before it claims, and `orchestrator_capabilities` publishes what it decides.
  */
 import type {
-  OrchestratorMcpResetClaimReason,
   OrchestratorMcpResetRunReason,
   OrchestratorMcpResetWaitReason,
 } from "@t3tools/contracts/orchestratorMcp";
@@ -17,8 +16,6 @@ import type {
 import type { ServerProvider } from "@t3tools/contracts/server";
 
 const HOUR_MS = 3_600_000;
-// A window younger than this has too little history to read a burn rate from.
-const EARLY_PACE_HOURS = 3;
 
 /** The limit id of each driver's own, unscoped meters; a scoped meter has its own. */
 const ACCOUNT_LIMIT_IDS: Readonly<Record<string, string>> = {
@@ -41,7 +38,7 @@ type UsageResetOutcome =
       readonly limitId: string;
       /** The plan reset of the limit this claim clears, in epoch milliseconds. */
       readonly boundaryMs: number;
-      readonly reason: OrchestratorMcpResetClaimReason;
+      readonly reason: "reset-too-far";
     };
 
 export type UsageResetDecision = UsageResetOutcome & {
@@ -64,7 +61,6 @@ interface Meter {
   readonly model: string | undefined;
   readonly usedPercent: number;
   readonly resetsAtMs: number;
-  readonly windowHours: number;
 }
 
 interface Reset {
@@ -91,7 +87,6 @@ function meterOf(window: ServerProviderUsageWindow): Meter | null {
     model: window.model,
     usedPercent: window.usedPercent,
     resetsAtMs: window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt),
-    windowHours: (window.windowDurationMins ?? 0) / 60,
   };
 }
 
@@ -160,134 +155,31 @@ function planReset(
   return { boundaryMs: Math.max(...resets) };
 }
 
-function elapsedHours(meter: Meter, measuredMs: number): number | undefined {
-  if (!Number.isFinite(meter.resetsAtMs) || !Number.isFinite(measuredMs)) return undefined;
-  if (!(meter.windowHours > 0)) return undefined;
-  const elapsed = (measuredMs - (meter.resetsAtMs - meter.windowHours * HOUR_MS)) / HOUR_MS;
-  return elapsed < 0 || measuredMs >= meter.resetsAtMs ? undefined : elapsed;
-}
-
-// Bounds the forecast; a reset it cannot see the end of is kept rather than claimed on a guess.
-const MAX_FORECAST_EVENTS = 10_000;
-
-/** A meter as the forecast runs it forward. */
-interface Track {
-  readonly meter: Meter;
-  readonly cleared: boolean;
-  /** Percent per hour since the window began; undefined when it cannot be read yet. */
-  readonly rate: number | undefined;
-  readonly windowMs: number;
-  used: number;
-  nextResetMs: number;
-}
-
-/** A spent meter stops its own model's meters; an unscoped one stops the whole account. */
-const stops = (by: Meter, meter: Meter) =>
-  by.model === undefined || modelKey(by) === modelKey(meter);
-
-function track(meter: Meter, cleared: boolean, spent: boolean, measuredMs: number): Track {
-  const windowMs = meter.windowHours * HOUR_MS;
-  // A meter whose reset is unknown or past may have refilled already, so it never holds others.
-  if (!(meter.resetsAtMs > measuredMs)) {
-    const nextResetMs = Number.POSITIVE_INFINITY;
-    return { meter, cleared, rate: undefined, windowMs, used: 0, nextResetMs };
-  }
-  const elapsed = elapsedHours(meter, measuredMs);
-  const rate =
-    elapsed !== undefined && elapsed >= EARLY_PACE_HOURS ? meter.usedPercent / elapsed : undefined;
-  const used = spent ? 100 : meter.usedPercent;
-  return { meter, cleared, rate, windowMs, used, nextResetMs: meter.resetsAtMs };
-}
-
-/**
- * Whether a meter the reset clears runs out again before it expires while the meters it does not
- * clear still let that meter run. Each meter keeps its measured pace, refills at its window's
- * resets and pauses while a spent meter stops it; one whose pace is unread may run out whenever it runs.
- */
-function usableLater(expiresAtMs: number, tracks: ReadonlyArray<Track>, measuredMs: number) {
-  let atMs = measuredMs;
-  for (let event = 0; event < MAX_FORECAST_EVENTS; event++) {
-    const running = tracks.map((t) =>
-      tracks.every((by) => by.used < 100 || !stops(by.meter, t.meter)),
-    );
-    if (tracks.some((t, i) => running[i] && t.cleared && t.rate === undefined)) return true;
-    const outMs = tracks.map((t, i) =>
-      running[i] && t.rate !== undefined && t.rate > 0
-        ? ((100 - t.used) / t.rate) * HOUR_MS
-        : Number.POSITIVE_INFINITY,
-    );
-    const stepMs = Math.min(...outMs, ...tracks.map((t) => t.nextResetMs - atMs));
-    if (!(atMs + stepMs < expiresAtMs)) return false;
-    atMs += stepMs;
-    tracks.forEach((t, i) => {
-      if (running[i] && t.rate !== undefined) {
-        t.used = outMs[i] === stepMs ? 100 : t.used + (t.rate * stepMs) / HOUR_MS;
-      }
-      if (t.nextResetMs <= atMs) {
-        t.used = 0;
-        t.nextResetMs = t.windowMs > 0 ? t.nextResetMs + t.windowMs : Number.POSITIVE_INFINITY;
-      }
-    });
-    const ranOut = tracks.filter((t, i) => outMs[i] === stepMs && t.used >= 100);
-    const usable = (t: Track) =>
-      t.cleared && tracks.every((by) => by.cleared || by.used < 100 || !stops(by.meter, t.meter));
-    if (ranOut.some(usable)) return true;
-  }
-  return true;
-}
-
-/**
- * Whether the reset would lapse unused: no later run-out before it expires could use it. It is
- * claimed at the last run-out before it expires, not one cycle early.
- */
-function expiresUnused(
-  reset: Reset,
-  meters: ReadonlyArray<Meter>,
-  blocking: ReadonlyArray<Meter>,
-  measuredMs: number,
-): boolean {
-  if (reset.expiresAtMs === null) return false;
-  // The blocking meters are spent even when the provider stopped the account short of 100%.
-  const tracks = meters.map((meter) =>
-    track(meter, clearsMeter(reset.kind, meter), blocking.includes(meter), measuredMs),
-  );
-  return !usableLater(reset.expiresAtMs, tracks, measuredMs);
-}
-
 function decideBlocked(input: {
   readonly blocking: ReadonlyArray<Meter>;
-  readonly meters: ReadonlyArray<Meter>;
   readonly resets: ReadonlyArray<Reset>;
   readonly limitId: string;
   readonly nowMs: number;
   readonly maxWaitMs: number;
-  readonly measuredMs: number;
 }): UsageResetOutcome {
   const plan = planReset(input.blocking, input.nowMs);
   // Without the plan reset the wait threshold cannot be applied, so no reset is spent on it.
   if ("untimed" in plan) return { action: "wait", reason: plan.untimed, boundaryMs: null };
   const { boundaryMs } = plan;
-  const tooFar = boundaryMs - input.nowMs > input.maxWaitMs;
-  // A 5-hour limit's plan reset is never far, so a 5-hour reset is claimed only when it would lapse.
-  const farFits = (reset: Reset) => tooFar && reset.kind !== "five_hour";
-  const lapses = (reset: Reset) =>
-    expiresUnused(reset, input.meters, input.blocking, input.measuredMs);
-  const first = earliestExpiry(
-    input.resets.filter(
-      (reset) =>
-        input.blocking.every((meter) => clearsMeter(reset.kind, meter)) &&
-        (farFits(reset) || lapses(reset)),
-    ),
-  );
-  if (first === undefined) {
-    return { action: "wait", reason: tooFar ? "no-reset" : "plan-resets-soon", boundaryMs };
+  // No exception for a banked reset that expires first: one inside the wait may lapse unused.
+  if (boundaryMs - input.nowMs <= input.maxWaitMs) {
+    return { action: "wait", reason: "plan-resets-soon", boundaryMs };
   }
+  const first = earliestExpiry(
+    input.resets.filter((reset) => input.blocking.every((meter) => clearsMeter(reset.kind, meter))),
+  );
+  if (first === undefined) return { action: "wait", reason: "no-reset", boundaryMs };
   return {
     action: "claim",
     kind: first.kind,
     limitId: input.limitId,
     boundaryMs,
-    reason: farFits(first) ? "reset-too-far" : "reset-expiring",
+    reason: "reset-too-far",
   };
 }
 
@@ -313,11 +205,9 @@ export function decideUsageReset(
   const unscoped = meters.filter((meter) => meter.model === undefined);
   const resets = availableResets(limits, options.nowMs);
   const shared = {
-    meters,
     resets,
     nowMs: options.nowMs,
     maxWaitMs: options.maxWaitHours * HOUR_MS,
-    measuredMs,
   };
 
   const blocking = blockingMeters(unscoped, limits.usageAllowed);

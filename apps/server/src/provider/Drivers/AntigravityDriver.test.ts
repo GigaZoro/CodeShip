@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+
 import {
   EnvironmentId,
   MessageId,
@@ -26,6 +28,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
@@ -360,7 +363,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
 });
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
-  prefix: "t3-antigravity-driver-config-",
+  // Short: the session databases below Antigravity's profile must fit Windows MAX_PATH.
+  prefix: "t3-agy-",
 }).pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   Layer.provideMerge(
@@ -1380,6 +1384,67 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       getUserInfoCalls: () => userInfoCalls,
     };
   };
+
+  it.effect("closes the session databases a stopped runtime left open", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const instanceId = ProviderInstanceId.make("agy-session-databases-test");
+      const directories = yield* resolveAntigravityInstanceDirectories(config.stateDir, instanceId);
+      const conversations = path.join(directories.profile, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      /** Leaves a database as a killed runtime does, last written at the test clock's start. */
+      const leaveOpen = Effect.fnUntraced(function* (sessionId: string) {
+        const database = path.join(conversations, `${sessionId}.db`);
+        const live = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(`${database}.live`)),
+          (open) => Effect.sync(() => open.close()),
+        );
+        live.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (text TEXT)");
+        yield* fs.copyFile(`${database}.live`, database);
+        yield* fs.copyFile(`${database}.live-wal`, `${database}-wal`);
+        yield* fs.utimes(`${database}-wal`, 0, 0);
+        return `${database}-wal`;
+      }, Effect.scoped);
+      // A sweep runs on real files and a real SQLite worker, so only its own report says it is done.
+      const reports = yield* Queue.unbounded<unknown>();
+      const closedOne = [
+        "Closed Antigravity session databases a stopped process left open.",
+        expect.objectContaining({ closed: 1 }),
+      ];
+      yield* TestClock.adjust("2 hours");
+      const atStartup = yield* leaveOpen("f1f77bcf-86cd-4994-9cf9-91e5b8c4f2aa");
+
+      yield* AntigravityDriver.create({
+        instanceId,
+        displayName: "Session databases",
+        enabled: false,
+        config: AntigravityDriver.defaultConfig(),
+        environment: [],
+      }).pipe(
+        Effect.provideService(
+          AntigravityInstallation.AntigravityInstallation,
+          yield* makeManagedAntigravityInstallation(yield* fs.makeTempDirectoryScoped()),
+        ),
+        Effect.provide(
+          Logger.layer([Logger.make(({ message }) => Queue.offerUnsafe(reports, message))], {
+            mergeWithExisting: false,
+          }),
+        ),
+      );
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* fs.exists(atStartup)).toBe(true);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* Queue.take(reports)).toEqual(closedOne);
+      expect(yield* fs.exists(atStartup)).toBe(false);
+
+      const later = yield* leaveOpen("0b9d1c52-3f0e-4a57-8c1d-5a2f6e7b8c90");
+      yield* TestClock.adjust("1 hour");
+      expect(yield* Queue.take(reports)).toEqual(closedOne);
+      expect(yield* fs.exists(later)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
 
   it.effect(
     "removes a timed-out usage runtime's temporary directory and allows a manual retry during backoff",

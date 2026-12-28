@@ -17,9 +17,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as AccountRouting from "./AccountRouting.ts";
 import { evaluateRecoveryScarcity } from "./RecoveryResumeGuard.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
+import { NetworkProbe } from "./NetworkProbe.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
+import { layerWithSpend } from "../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
+import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -113,6 +117,23 @@ const autoOpusModels = [
         {
           id: "effort",
           label: "Effort",
+          type: "select" as const,
+          options: [{ id: "xhigh", label: "Extra high" }],
+        },
+      ],
+    },
+  },
+];
+const autoAstraModels = [
+  {
+    slug: "gpt-6.2-astra",
+    name: "GPT-6.2 Astra",
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "reasoningEffort",
+          label: "Reasoning effort",
           type: "select" as const,
           options: [{ id: "xhigh", label: "Extra high" }],
         },
@@ -1406,7 +1427,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
     ],
   });
 
-  const holdsFor = (
+  const routingFor = (
     providers: ReadonlyArray<ServerProvider>,
     refusals: ReadonlyMap<
       ProviderInstanceId,
@@ -1415,8 +1436,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
   ) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(creditAt));
-      const routing = yield* AccountRouting.AccountRouting;
-      return yield* routing.holds;
+      return yield* AccountRouting.AccountRouting;
     }).pipe(
       Effect.provide(
         AccountRouting.layer.pipe(
@@ -1435,6 +1455,89 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
         ),
       ),
     );
+
+  const holdsFor = (...args: Parameters<typeof routingFor>) =>
+    routingFor(...args).pipe(Effect.flatMap((routing) => routing.holds));
+
+  it.effect("routes a stored history fault without a reset even after the meter restarts", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(creditAt));
+      const spend = yield* Ref.make(Number.NaN);
+      yield* Effect.gen(function* () {
+        const meter = yield* ApiCreditBalance.make;
+        const { cycleEnd } = exhaustedCredit(second);
+        yield* meter.configure(primary, { linkedPlanInstanceId: second, grantUsd: 10, cycleEnd });
+        for (const [amount, kind] of [
+          [Number.NaN, "meter_fault"],
+          [9, "grant_reached"],
+          [Number.NaN, "meter_fault"],
+        ] as const) {
+          yield* Ref.set(spend, amount);
+          yield* meter.meter;
+          const restarted = yield* ApiCreditBalance.make;
+          const credit = (yield* restarted.snapshot(primary))!;
+          const routing = yield* routingFor([
+            provider(primary, {
+              billingKind: "payPerUse",
+              auth: { status: "authenticated", type: "apiKey" },
+              payPerUse: credit,
+            }),
+          ]);
+          const limit = yield* routing.launchLimit({
+            projectId,
+            selection: { instanceId: primary, model: opus.model },
+          });
+          assert.deepEqual(limit, {
+            instanceId: primary,
+            limitedUntil: kind === "grant_reached" ? cycleEnd : null,
+          });
+          assert.equal(credit.stopKind, kind);
+          assert.equal(credit.unpricedUsage, kind === "meter_fault");
+        }
+        yield* Ref.set(spend, 0);
+        yield* meter.assertAvailable(primary);
+      }).pipe(
+        Effect.provide(Layer.merge(layerWithSpend(Ref.get(spend)), SqlitePersistence.layerMemory)),
+      );
+    }),
+  );
+
+  it.effect(
+    "never defers a meter repair until cycle end or treats an unknown reset as available",
+    () =>
+      Effect.gen(function* () {
+        for (const stopKind of [
+          "provider_refused",
+          "meter_fault",
+          "missing_usage",
+          "pricing_unavailable",
+          "grant_reached",
+          "charge_reported",
+        ] as const) {
+          const meteringFault = stopKind !== "grant_reached" && stopKind !== "provider_refused";
+          const credit = exhaustedCredit(second, {
+            stopKind,
+            unpricedUsage: meteringFault && stopKind !== "charge_reported",
+            ...(stopKind === "charge_reported" ? { chargeStopped: true } : {}),
+          });
+          const current = provider(primary, {
+            billingKind: "payPerUse",
+            auth: { status: "authenticated", type: "apiKey" },
+            payPerUse: credit,
+          });
+          const routing = yield* routingFor([current]);
+          const limit = yield* routing.launchLimit({
+            projectId,
+            selection: { instanceId: primary, model: opus.model },
+          });
+          assert.deepEqual(
+            limit,
+            { instanceId: primary, limitedUntil: meteringFault ? null : credit.cycleEnd },
+            stopKind,
+          );
+        }
+      }),
+  );
 
   it.effect("requires positive local billing evidence before offering a credit check", () =>
     Effect.gen(function* () {
@@ -1559,6 +1662,15 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
           provider(primary, {
             usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
             payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+          }),
+          // An unpriced refusal cannot be checked even when balanceState says exhausted.
+          provider(third, {
+            usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+            payPerUse: exhaustedCredit(third, {
+              cycleEnd: "2026-12-26T00:00:00.000Z",
+              spendUsd: null,
+              stopKind: "provider_refused",
+            }),
           }),
           // Exhausted plan + grant-stopped API credit -> Check API credit would refuse -> no hold.
           provider(second, {
@@ -3308,6 +3420,11 @@ describe("a thread whose provider has no account with room", () => {
       assert.isNull(stand(codexOut, { funding: "included" }));
     });
 
+    it("shows no limit when the only plan usage left is on an account that must sign in to an MCP server again", () => {
+      const limited = input(codexOut, { funding: "included" });
+      assert.isNull(threadLimitStand({ ...limited, mcpSignInsNeeded: signIns([primary]) }));
+    });
+
     it.each([
       ["account switching is off", { switching: false }, {}],
       ["the chat keeps its provider", {}, { reach: { kind: "own_provider" } }],
@@ -3638,6 +3755,7 @@ describe("a thread whose provider has no account with room", () => {
         model,
         onCredits: false,
         limitedUntilMs: Date.parse(meterReset),
+        refusal: { modelScope: "gemini-default" },
       });
     });
 
@@ -4660,7 +4778,7 @@ describe("verified funding for automatic admission", () => {
                           id === instanceId
                             ? Ref.set(snapshots, [ready, signedOut]).pipe(Effect.as(ready))
                             : primaryCheck === "fails"
-                              ? Effect.fail(new ProviderRegistry.AutoStartAccountUnanswered())
+                              ? Effect.fail(new AutoStartAccountUnanswered())
                               : Effect.never,
                         ),
                       ),
@@ -4689,6 +4807,15 @@ describe("verified funding for automatic admission", () => {
       const cache = new Map<string, ServerProvider["models"]>();
       const probes: string[] = [];
       let revoked = false;
+      const readCatalog = (cwd: string) => {
+        probes.push(cwd);
+        const models =
+          cwd === "/empty"
+            ? []
+            : [cwd === "/project-a" ? native("showcase", !revoked) : native("other", false)];
+        cache.set(cwd, models);
+        return models;
+      };
       const layer = Layer.mergeAll(
         ServerSettings.layerTest({
           ...DEFAULT_SERVER_SETTINGS,
@@ -4704,20 +4831,7 @@ describe("verified funding for automatic admission", () => {
           autoWorkspaceModels: ({ cwd, cachedOnly }) =>
             Effect.sync(() => {
               if (!cwd) return null;
-              if (!cachedOnly) {
-                probes.push(cwd);
-                cache.set(
-                  cwd,
-                  cwd === "/empty"
-                    ? []
-                    : [
-                        cwd === "/project-a"
-                          ? native("showcase", !revoked)
-                          : native("other", false),
-                      ],
-                );
-              }
-              return cache.get(cwd) ?? null;
+              return cachedOnly ? (cache.get(cwd) ?? null) : readCatalog(cwd);
             }),
         }),
       );
@@ -4750,11 +4864,22 @@ describe("verified funding for automatic admission", () => {
           [selection],
         );
         assert.deepEqual(probes, ["/project-a", "/empty", "/project-b"]);
+        let silent = false;
         const recheck = verifyInitializedAutoRoute({
           ...request,
           threadId: ThreadId.make("cold-replay"),
           accounts,
-          registry: { observeAutoStartAccount: () => Effect.succeed(machine) },
+          registry: {
+            observeAutoStartAccount: () => Effect.succeed(machine),
+            observeAutoStartModels: ({ cwd }) =>
+              Effect.suspend(() => {
+                if (silent) return Effect.fail(new AutoStartAccountUnanswered({}));
+                const models = readCatalog(cwd);
+                // Another chat's read of this workspace can drop the cached catalog at any time.
+                cache.clear();
+                return Effect.succeed(models);
+              }),
+          },
           decision: {
             version: 1,
             driver: machine.driver,
@@ -4768,11 +4893,13 @@ describe("verified funding for automatic admission", () => {
             observedAt: null,
             inventory: "unknown",
           },
-        });
+        }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(true)));
         cache.clear();
         assert.isNull(yield* recheck);
         revoked = true;
-        assert.equal((yield* Effect.result(recheck))._tag, "Failure");
+        assert.include(yield* Effect.flip(recheck), { _tag: "AutoQuotaFundingUnverified" });
+        silent = true;
+        assert.include(yield* Effect.flip(recheck), { _tag: "AutoStartAccountUnanswered" });
         assert.deepEqual(probes, [
           "/project-a",
           "/empty",
@@ -5292,6 +5419,29 @@ describe("prepaid Codex credits", () => {
     });
   });
 
+  it("moves a limited chat to plan usage behind an MCP sign-in before it spends credits", () => {
+    const own = ProviderInstanceId.make("codex_own");
+    const base = context(
+      [
+        codexAccount(own, { balance: null }),
+        codexAccount(paid),
+        codexAccount(spare, { weeklyUsed: 30 }),
+      ],
+      [paid],
+    );
+    const target = autoLimitFailoverTarget({
+      ...base,
+      settings: {
+        ...base.settings,
+        providerInstances: { ...base.settings.providerInstances, [own]: { driver: codexDriver } },
+      },
+      mcpSignInsNeeded: signIns([spare]),
+      selection: { instanceId: own, model, quotaAwareAuto: true },
+      ownProviderOnly: false,
+    });
+    assert.equal(target?.instanceId, spare);
+  });
+
   describe("plan usage on any provider before prepaid credits", () => {
     const muse = ProviderDriverKind.make("muse");
     const museMain = ProviderInstanceId.make("muse_main");
@@ -5548,7 +5698,10 @@ describe("prepaid Codex credits", () => {
           (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
         );
         yield* Ref.set(reading, codexAccount(paid, { balance: "22" }));
-        yield* routing.quotaCandidateContext({ ...request, refreshWorkspaceInstanceId: paid });
+        yield* routing.quotaCandidateContext({
+          ...request,
+          starting: { instanceId: paid, models: undefined },
+        });
         assert.deepEqual(yield* ledger, [{ last_balance: 22, spent_credits: 3 }]);
         yield* sql`DELETE FROM prepaid_credit_spend WHERE instance_id = ${paid}`;
         assert.isFalse(
@@ -7274,23 +7427,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     const codexAccount = provider(codexId, {
       auth: { status: "authenticated", funding: "included" },
       driver: ProviderDriverKind.make("codex"),
-      models: [
-        {
-          slug: "gpt-6.2-astra",
-          name: "GPT-6.2 Astra",
-          isCustom: false,
-          capabilities: {
-            optionDescriptors: [
-              {
-                id: "reasoningEffort",
-                label: "Reasoning effort",
-                type: "select",
-                options: [{ id: "xhigh", label: "Extra high" }],
-              },
-            ],
-          },
-        },
-      ],
+      models: autoAstraModels,
       supportedRuntimeModes: ["approval-required"],
       usageLimits: healthyReading,
     });
@@ -7324,6 +7461,49 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       model: "gpt-6.2-astra",
       options: [{ id: "reasoningEffort", value: "xhigh" }],
       quotaAwareAuto: true,
+    });
+  });
+
+  describe("a limited Auto chat beside accounts that must sign in to an MCP server again", () => {
+    const codex = ProviderDriverKind.make("codex");
+    const codexPlan = ProviderInstanceId.make("codex_plan");
+
+    it.each([
+      ["its own provider's when nothing else has room", [second], [codexPlan], second],
+      ["another provider's when nothing else has room", [codexPlan], [second], codexPlan],
+      ["another provider's signed-in account before its own", [second], [], codexPlan],
+    ] as const)("uses %s", (_, needing, limited, expected) => {
+      const plan = (id: ProviderInstanceId, overrides: Partial<ServerProvider> = {}) =>
+        provider(id, {
+          auth: { status: "authenticated", funding: "included" },
+          usageLimits: [primary, ...limited].includes(id) ? limitedReading : healthyReading,
+          ...overrides,
+        });
+      const target = autoLimitFailoverTarget({
+        settings: {
+          ...settings([primary, second, codexPlan]),
+          providerInstances: {
+            [primary]: { driver: claude, enabled: true },
+            [second]: { driver: claude, enabled: true },
+            [codexPlan]: { driver: codex, enabled: true },
+          },
+        },
+        providers: [
+          plan(primary),
+          plan(second),
+          plan(codexPlan, {
+            driver: codex,
+            models: autoAstraModels,
+          }),
+        ],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: signIns(needing),
+        nowMs,
+        projectId,
+        ownProviderOnly: false,
+        selection: { instanceId: primary, model: "claude-opus-5-5", quotaAwareAuto: true },
+      });
+      assert.equal(target?.instanceId, expected);
     });
   });
 
@@ -7722,6 +7902,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         onCredits: false,
         limitedUntilMs: expectedHoldEndMs,
         limitedUntilEstimated: true,
+        refusal: { modelScope: "third-party" },
       },
     );
     assert.deepEqual(

@@ -931,41 +931,6 @@ test("a lander waiting for a checkout slot ends on a conflict with a main that m
   }
 });
 
-test("a lander queued for main's turn ends on a conflict with a main that moved meanwhile", async () => {
-  const { root, origin, git, clone } = setup();
-  try {
-    const lander = clone("lander");
-    const holder = clone("holder");
-    const mover = clone("mover");
-    fs.writeFileSync(path.join(lander, "shared.txt"), "mine\n");
-    git(lander, "add", ".");
-    git(lander, "commit", "-qm", "mine");
-    assert.ok(tryAcquire({ cwd: holder, remote: origin, runId: "holder", machine: ELSEWHERE }));
-    let pushed = false;
-    const result = await land({
-      cwd: lander,
-      remote: origin,
-      check: () => {
-        if (!pushed) {
-          pushed = true;
-          fs.writeFileSync(path.join(mover, "shared.txt"), "theirs\n");
-          git(mover, "add", ".");
-          git(mover, "commit", "-qm", "theirs");
-          git(mover, "push", "-q", "origin", "HEAD:main");
-        }
-        return true;
-      },
-      pollMs: 20,
-      conflictWatchMs: 20,
-    });
-    assert.equal(result.status, "conflict");
-    assert.deepEqual(result.files, ["shared.txt"]);
-    assert.equal(git(lander, "status", "--porcelain"), "");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("temporary landing gates cannot report to the installed failure ledger", () => {
   assert.equal(process.env.T3CODE_HOME, path.join(process.env.XDG_CACHE_HOME, "test-t3-home"));
   const { reportRequiredOutcome } = require("./required-operation.cjs");

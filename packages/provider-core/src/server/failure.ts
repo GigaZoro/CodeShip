@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { redactSensitiveText, stripTerminalEscapes } from "@t3tools/shared/redaction";
+import { modelHoldScope } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -86,6 +87,19 @@ export class AutoAccountCheckOfflineError extends Schema.TaggedError<AutoAccount
   // Worded as a lost connection, so text-only readers (providerErrorClass, Chat Doctor) agree.
   override get message(): string {
     return "Auto could not check the provider account because the network is unreachable from this machine, so the prompt was not sent. Retry once the network is back.";
+  }
+}
+
+/**
+ * Raised before any prompt is sent when one of Auto's checks of the account it chose did not finish.
+ * That says nothing about the account, so a retry can pass; a check that answered "no" is a refusal.
+ */
+export class AutoStartAccountUnanswered extends Schema.TaggedError<AutoStartAccountUnanswered>()(
+  "AutoStartAccountUnanswered",
+  { detail: Schema.optional(Schema.String) },
+) {
+  override get message(): string {
+    return `Auto could not verify the active provider account: ${this.detail ?? "its account check did not finish."}`;
   }
 }
 
@@ -161,15 +175,6 @@ export function isConfirmedPreSendOptionOrModelRejection(cause: unknown): boolea
     current = record.cause;
   }
   return false;
-}
-
-/** The words a model slug is matched by in a model-scoped hold: `gpt-6.2-astra` is `gpt_6_2_astra`. */
-export function modelHoldScope(model: string): string {
-  return model
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-    .join("_");
 }
 
 export const MAX_PROVIDER_FAILURE_MESSAGE_LENGTH = 4_096;

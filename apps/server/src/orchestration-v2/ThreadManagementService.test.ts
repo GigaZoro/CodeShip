@@ -1556,6 +1556,15 @@ it.effect(
     const ranOn = { instanceId: codexSpare, model: "test", quotaAwareAuto: true };
     const queuedId = RunId.make("run:thread-management:needs-auto-route");
     const requested = { instanceId: codexSpare, model: "edited" };
+    const waiting = {
+      id: queuedId,
+      ordinal: 4,
+      status: "queued",
+      queueHeld: true,
+      queueNeedsAutoRoute: true,
+      modelSelection: requested,
+    } as const;
+    let runs: Array<Partial<OrchestrationV2Run>> = [waiting];
     let funded = true;
     const destinations: Array<string | undefined> = [];
     const limits: Array<AutoRoutingConstraints | undefined> = [];
@@ -1572,15 +1581,7 @@ it.effect(
         started: true,
         modelSelection: { ...ranOn, instanceId: codexWork },
         latestRunModelSelection: ranOn,
-        runs: () => [
-          {
-            id: queuedId,
-            status: "queued",
-            queueHeld: true,
-            queueNeedsAutoRoute: true,
-            modelSelection: requested,
-          },
-        ],
+        runs: () => runs,
         autoRouteOwnerRunId: RunId.make("run:thread-management:started"),
         quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
           withAdmission: (effect) => effect,
@@ -1686,6 +1687,16 @@ it.effect(
       expect(dispatched[2]).toMatchObject({
         continuationAutoRoute: { selection: { instanceId: codexWork } },
       });
+      // Older servers can leave an Auto resume ahead of the message that still needs a route.
+      const staleId = RunId.make("run:stale");
+      const stale = {
+        ...waiting,
+        id: staleId,
+        ordinal: 2,
+        manualContinuationOfRunId: RunId.make("run:superseded"),
+      };
+      const latest = { id: RunId.make("run:newer"), status: "interrupted", ordinal: 3 } as const;
+      runs = [stale, latest, waiting];
       for (const type of ["queue.resume", "queued-run.start"] as const) {
         const request = {
           commandId: CommandId.make(`retry:${type}`),
@@ -1715,6 +1726,26 @@ it.effect(
         .pipe(Effect.flip);
       expect(rejected._tag).toBe("OrchestratorAutoRouteUnavailableError");
       expect(dispatched).toHaveLength(5);
+      runs = [stale, latest];
+      for (const type of ["queue.resume", "queued-run.start"] as const) {
+        const request = {
+          commandId: CommandId.make(`stale:${type}`),
+          threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        };
+        const command =
+          type === "queue.resume" ? { type, ...request } : { type, ...request, runId: staleId };
+        yield* threads.dispatch(command);
+        expect(dispatched.at(-1)).toEqual(command);
+      }
+      expect(destinations).toHaveLength(5);
+      funded = true;
+      runs = [latest, { ...waiting, manualContinuationOfRunId: latest.id }];
+      yield* threads.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("retry:current-resume"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+      });
+      expect(dispatched.at(-1)).toMatchObject({ queuedAutoRoute: { runId: queuedId } });
     }).pipe(Effect.provide(layerTest));
   },
 );
@@ -2516,6 +2547,7 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
     const head = "a".repeat(40);
     const subject = { head, path: "/checkout/candidate" };
     let checkoutHead = head;
+    let failedWrite = false;
     const submitted: Array<unknown> = [];
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(
@@ -2529,9 +2561,7 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
           Layer.provide(
             Layer.mock(WorkspaceGuard.WorkspaceGuard)({
               reviewCheckoutProblem: (target) =>
-                Effect.sync(() =>
-                  target.head === checkoutHead ? null : "The review target HEAD moved.",
-                ),
+                Effect.sync(() => (target.head === checkoutHead ? null : "target_head_moved")),
             }),
           ),
           Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
@@ -2557,8 +2587,15 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
                       }) as never,
                 ),
               dispatch: (command) =>
-                Effect.sync(() => {
+                Effect.gen(function* () {
                   submitted.push(command);
+                  if (failedWrite) {
+                    return yield* new Orchestrator.OrchestratorDispatchError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      cause: "Run restarted while its result was checked.",
+                    });
+                  }
                   return { sequence: 1, storedEvents: [] } as never;
                 }),
             }),
@@ -2569,18 +2606,24 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
       ),
     );
     checkoutHead = "b".repeat(40);
-    const result = yield* service
-      .submitRunOutput({
-        threadId,
-        commandId: CommandId.make("command:shared-review-moved"),
-        json: JSON.stringify({ verdict: "approved", head }),
-      })
-      .pipe(Effect.result);
-    expect(result).toMatchObject({
-      _tag: "Failure",
-      failure: { problem: "The review target HEAD moved." },
-    });
-    expect(submitted).toEqual([]);
+    const submit = () =>
+      service
+        .submitRunOutput({
+          threadId,
+          commandId: CommandId.make("command:shared-review-moved"),
+          json: JSON.stringify({ verdict: "approved", head }),
+        })
+        .pipe(Effect.flip);
+    const refusal = yield* submit();
+    expect(refusal.message).toContain(`The review target HEAD moved from ${head}.`);
+    expect(refusal.message).toContain("No verdict can be recorded");
+    expect(refusal.message).toContain("Do not retry");
+    expect(refusal.message).toContain("Report the reason in your final message");
+    expect(submitted).toMatchObject([
+      { type: "run.review.refuse", runId, head, reason: "target_head_moved" },
+    ]);
+    failedWrite = true;
+    expect((yield* submit()).message).toBe(refusal.message);
   }),
 );
 

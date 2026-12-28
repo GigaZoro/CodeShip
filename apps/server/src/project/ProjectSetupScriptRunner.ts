@@ -99,6 +99,8 @@ export interface ProjectSetupScriptRunnerInput {
     readonly workspaceRoot: string;
     readonly scripts: ReadonlyArray<ProjectScript>;
   };
+  /** Resolve the configured action even when the caller cannot run it. No action needs no permission. */
+  readonly reviewSetupAllowed?: Effect.Effect<boolean>;
   readonly observeCompletion?: {
     readonly onOutputLine?: (line: string) => Effect.Effect<void>;
   };
@@ -496,8 +498,8 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    if (thread?.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin))
-      return { status: "skipped-for-link" } as const;
+    const fenced = thread?.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin);
+    if (fenced && !input.reviewSetupAllowed) return { status: "skipped-for-link" } as const;
     const suppliedProject = input.project;
     const projectById =
       suppliedProject ??
@@ -575,6 +577,9 @@ export const make = Effect.gen(function* () {
         status: "no-script",
       } as const;
     }
+    const permitted = input.reviewSetupAllowed;
+    if (fenced || (permitted && !(yield* permitted)))
+      return { status: "skipped-for-link" } as const;
     if (trigger === "setup") {
       const shortage = yield* checkWorkspaceDisk([], input.worktreePath);
       if (shortage) {
@@ -588,8 +593,8 @@ export const make = Effect.gen(function* () {
 
     // Earlier settle shells may still run foreground programs; do not type resumed settles into them.
     const terminalId =
-      trigger === "settle"
-        ? `settle-${script.id}-${(yield* random.uuidV4()).slice(0, 8)}`
+      trigger === "settle" || permitted
+        ? `${trigger}-${script.id}-${(yield* random.uuidV4()).slice(0, 8)}`
         : `setup-${script.id}`;
     if (
       input.beforeDispatch &&
@@ -602,7 +607,7 @@ export const make = Effect.gen(function* () {
       });
     }
     // A surviving setup shell may still hold a deleted worktree directory or run an earlier setup.
-    if (trigger === "setup") {
+    if (trigger === "setup" && !permitted) {
       const stopped = yield* terminalManager
         .closeAndConfirmStopped({ threadId: input.threadId, terminalId })
         .pipe(
@@ -750,6 +755,11 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((shell) =>
         Effect.gen(function* () {
           if (shell === "exited" || commandLine === null) return;
+          if (permitted && !(yield* permitted)) {
+            yield* observed?.abandon ?? Effect.void;
+            yield* terminalManager.closeIdle({ threadId: input.threadId, terminalId });
+            return;
+          }
           if (
             input.beforeWrite &&
             !(yield* input.beforeWrite(pid, {

@@ -1263,7 +1263,11 @@ const make = Effect.gen(function* () {
                 // Also required, so a peer that cannot report the reviewer's turn starts nothing.
                 ...(verdictSchema === undefined || commit === undefined
                   ? {}
-                  : { outputSchema: verdictSchema, reviewHead: commit }),
+                  : {
+                      outputSchema: verdictSchema,
+                      reviewHead: commit,
+                      requireReviewSetup: true as const,
+                    }),
                 message:
                   commit === undefined || reviewSubject !== undefined
                     ? task

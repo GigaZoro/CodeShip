@@ -2015,7 +2015,7 @@ layer("ProviderEventIngestorV2", (it) => {
         ordinal: number,
         toolName: string,
         output: unknown,
-      ): OrchestrationV2TurnItem => ({
+      ): Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }> => ({
         id: TurnItemId.make(id),
         threadId: threadEvent.threadId,
         runId: null,
@@ -2039,7 +2039,22 @@ layer("ProviderEventIngestorV2", (it) => {
         type: "image",
         file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
       });
-      const screenshot = toolItem("turn-item:screenshot", 2, "mcp__t3-code__device_screenshot", {
+      const claudeWrappedRead: OrchestrationV2TurnItem = {
+        ...toolItem("turn-item:claude-read-image", 2, "Read", {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: readBase64 },
+            },
+          ],
+          structuredContent: {
+            type: "image",
+            file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
+          },
+        }),
+        viewedImagePath: "/tmp/shot.png",
+      };
+      const screenshot = toolItem("turn-item:screenshot", 3, "mcp__t3-code__device_screenshot", {
         content: [
           {
             type: "image",
@@ -2049,7 +2064,7 @@ layer("ProviderEventIngestorV2", (it) => {
       });
 
       yield* eventSink.write({ events: [threadEvent] });
-      for (const turnItem of [read, screenshot]) {
+      for (const turnItem of [read, claudeWrappedRead, screenshot]) {
         yield* ingestor.ingestNormalized({
           providerSessionId,
           providerInstanceId: modelSelection.instanceId,
@@ -2066,6 +2081,10 @@ layer("ProviderEventIngestorV2", (it) => {
         threadId: threadEvent.threadId,
         itemId: read.id,
       });
+      const projectedClaudeRead = yield* projectionStore.getTurnItem({
+        threadId: threadEvent.threadId,
+        itemId: claudeWrappedRead.id,
+      });
       const projectedScreenshot = yield* projectionStore.getTurnItem({
         threadId: threadEvent.threadId,
         itemId: screenshot.id,
@@ -2077,6 +2096,38 @@ layer("ProviderEventIngestorV2", (it) => {
         type: "image",
         file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
       });
+      assert.deepEqual(
+        projectedClaudeRead?.type === "dynamic_tool" ? projectedClaudeRead.output : null,
+        {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", sizeBytes: 30_000 },
+            },
+          ],
+          structuredContent: {
+            type: "image",
+            file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
+          },
+        },
+      );
+      const sql = yield* SqlClient.SqlClient;
+      const claudeEventRows = yield* sql<{ readonly bytes: number }>`
+        SELECT octet_length(payload_json) AS bytes
+        FROM orchestration_events
+        WHERE stream_id = ${threadEvent.threadId}
+          AND event_type = 'turn-item.updated'
+          AND json_extract(payload_json, '$.id') = ${claudeWrappedRead.id}
+      `;
+      const claudeProjectionRows = yield* sql<{ readonly bytes: number }>`
+        SELECT octet_length(payload_json) AS bytes
+        FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${claudeWrappedRead.id}
+      `;
+      assert.equal(claudeEventRows.length, 1);
+      assert.isBelow(claudeEventRows[0]!.bytes, 4_096);
+      assert.equal(claudeProjectionRows.length, 1);
+      assert.isBelow(claudeProjectionRows[0]!.bytes, 4_096);
       assert.deepEqual(
         toolOutputImages(
           projectedScreenshot?.type === "dynamic_tool" ? projectedScreenshot.output : null,
@@ -3165,12 +3216,50 @@ it.effect.each([
 );
 
 it.effect.each([
-  { ending: "ended on its own after its turn", status: "completed", cause: undefined, wakes: true },
-  { ending: "was closed by a Stop", status: "completed", cause: "stopped", wakes: false },
-  { ending: "ended on its own during its turn", status: "running", cause: undefined, wakes: false },
+  {
+    ending: "ended on its own after its turn",
+    status: "completed",
+    cause: undefined,
+    wakes: true,
+    expectedTitle: "Agent process ended",
+    expectedLead: "The agent process ended",
+  },
+  {
+    ending: "was closed by a Stop",
+    status: "completed",
+    cause: "stopped",
+    wakes: false,
+    expectedTitle: "Chat stopped",
+    expectedLead: "Stopping the chat ended the agent process",
+  },
+  {
+    ending: "was closed by the loop guard",
+    status: "completed",
+    cause: "loop-guard",
+    wakes: false,
+    expectedTitle: "Stopped by loop guard",
+    expectedLead: "CodeShip's loop guard ended the agent process",
+  },
+  {
+    ending: "was closed by a user Stop even after an earlier guard abort on the run",
+    status: "interrupted",
+    cause: "stopped",
+    wakes: false,
+    hasLoopGuardAbort: true,
+    expectedTitle: "Chat stopped",
+    expectedLead: "Stopping the chat ended the agent process",
+  },
+  {
+    ending: "ended on its own during its turn",
+    status: "running",
+    cause: undefined,
+    wakes: false,
+    expectedTitle: "Agent process ended",
+    expectedLead: "The agent process ended",
+  },
 ] as const)(
   "records the background task lost with a process that $ending, and wakes only a settled run nobody stopped",
-  ({ status, cause, wakes }) =>
+  ({ status, cause, wakes, expectedTitle, expectedLead, ...extra }) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -3208,6 +3297,20 @@ it.effect.each([
               rootNodeId: NodeId.make("node:lost-work"),
               activeAttemptId: RunAttemptId.make("attempt:lost-work"),
               status,
+              ...("hasLoopGuardAbort" in extra && extra.hasLoopGuardAbort
+                ? {
+                    abort: {
+                      cause: {
+                        kind: "loop_guard" as const,
+                        code: "tool_call_cap_exceeded" as const,
+                        role: "scheduled" as const,
+                        observedCount: 151,
+                        limit: 150,
+                      },
+                      inFlightAtAbort: 0,
+                    },
+                  }
+                : {}),
               requestedAt: now,
               startedAt: now,
               completedAt: status === "running" ? null : now,
@@ -3259,11 +3362,11 @@ it.effect.each([
       assert.deepEqual(projection.runs[0]?.restartCancelledBackgroundWork, [
         { kind: "task", label: "sleep 600 (id task-1)", id: "task-1" },
       ]);
-      assert.equal(
-        projection.turnItems.find((item) => item.id === backgroundWorkStoppedNoticeId(lostRunId))
-          ?.title,
-        cause === "stopped" ? "Chat stopped" : "Agent process ended",
+      const notice = projection.turnItems.find(
+        (item) => item.id === backgroundWorkStoppedNoticeId(lostRunId),
       );
+      assert.equal(notice?.title, expectedTitle);
+      assert.include(notice?.type === "system_notice" ? notice.message : "", expectedLead);
       const queuedWakes = yield* sql`
         SELECT effect_id FROM orchestration_v2_effect_outbox
         WHERE effect_id = ${EffectOutbox.restartContinuationEffectId(lostRunId)}

@@ -28,6 +28,9 @@ const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRU
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
+const DEFAULT_MAX_SSE_EVENT_SIZE = 10 * 1024 * 1024;
+const DEFAULT_MAX_MCP_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_ERROR_SNIPPET_BYTES = 4_096;
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
 
@@ -35,11 +38,46 @@ type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-ac
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
+type JsonRpcRequestId = number | string;
+
 type JsonRpcResponse = {
-  readonly id?: number | string;
+  readonly jsonrpc?: string;
+  readonly id?: JsonRpcRequestId;
   readonly result?: JsonValue;
   readonly error?: { readonly message?: string };
 };
+
+type McpResponseDecodeFailureReason =
+  | "truncated_sse_event"
+  | "malformed_json"
+  | "missing_response"
+  | "response_too_large"
+  | "event_too_large"
+  | "stream_error";
+
+type McpResponseDecodeOptions = {
+  readonly maxEventSize?: number;
+  readonly maxTotalBytes?: number;
+};
+
+class McpResponseDecodeError extends Error {
+  readonly reason: McpResponseDecodeFailureReason;
+  readonly retryable: boolean;
+  readonly maxBytes: number | undefined;
+
+  constructor(
+    reason: McpResponseDecodeFailureReason,
+    retryable: boolean,
+    message: string,
+    maxBytes?: number,
+  ) {
+    super(message);
+    this.name = "McpResponseDecodeError";
+    this.reason = reason;
+    this.retryable = retryable;
+    this.maxBytes = maxBytes;
+  }
+}
 
 type McpTool = {
   readonly name: string;
@@ -79,19 +117,470 @@ function toolInputSummary(input: unknown): string {
     " more characters not shown (sha256 " + hash + ")";
 }
 
-function parseSseOrJson(body: string, contentType: string): JsonRpcResponse {
-  if (contentType.includes("text/event-stream")) {
-    for (const line of body.split("\\n")) {
-      const trimmed = line.startsWith("data:") ? line.slice(5).trim() : "";
-      if (trimmed.length === 0) continue;
-      const parsed = JSON.parse(trimmed) as JsonRpcResponse;
-      if (parsed.id !== undefined || parsed.result !== undefined || parsed.error !== undefined) {
-        return parsed;
+function isEventStreamContentType(contentType: string): boolean {
+  return (contentType.split(";", 1)[0] ?? "").trim().toLowerCase() === "text/event-stream";
+}
+
+function isMatchingJsonRpcResponse(
+  value: unknown,
+  expectedId: JsonRpcRequestId,
+): value is JsonRpcResponse {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    record.jsonrpc === "2.0" &&
+    record.id === expectedId &&
+    !("method" in record) &&
+    ("result" in record) !== ("error" in record)
+  );
+}
+
+function parseJsonRpcPayload(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new McpResponseDecodeError("malformed_json", true, "MCP response contained malformed JSON.");
+  }
+}
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function findLineSliceEnd(chunk: Uint8Array, offset: number): number {
+  for (let index = offset; index < chunk.byteLength; index += 1) {
+    const byte = chunk[index]!;
+    if (byte === 10 || byte === 13) return index + 1;
+  }
+  return chunk.byteLength;
+}
+
+function createInlineSseParser(maxEventSize: number) {
+  let isFirstChunk = true;
+  let pending: string[] = [];
+  let pendingLength = 0;
+  let discardTrailingNewline = false;
+  let blockHasEventField = false;
+  let dataParts: string[] = [];
+  let eventDataBytes = 0;
+  let hasDataLine = false;
+
+  // Per-pending-line UTF-8 data byte tracker (matches packages/shared/src/mcpResponsePayloads.ts).
+  let lineKind: "start" | "data_after_colon" | "data" | "other" = "start";
+  let linePrefix = "";
+  let pendingDataBytes = 0;
+  let pendingHighSurrogate = false;
+
+  const eventTooLarge = () =>
+    new McpResponseDecodeError(
+      "event_too_large",
+      false,
+      \`MCP SSE event exceeded the maximum allowed event size (\${maxEventSize}).\`,
+      maxEventSize,
+    );
+
+  const resetPendingLineState = () => {
+    lineKind = "start";
+    linePrefix = "";
+    pendingDataBytes = 0;
+    pendingHighSurrogate = false;
+  };
+
+  const trackPendingSlice = (slice: string) => {
+    let cursor = 0;
+    const end = slice.length;
+    if (lineKind === "start") {
+      if (linePrefix.length === 0 && end > 0 && slice.charCodeAt(0) === 58) {
+        lineKind = "other";
+        return;
+      }
+      const needed = 5 - linePrefix.length;
+      const take = Math.min(needed, end - cursor);
+      linePrefix += slice.slice(cursor, cursor + take);
+      cursor += take;
+      if (linePrefix.length === 5) {
+        lineKind = linePrefix === "data:" ? "data_after_colon" : "other";
       }
     }
-    throw new Error("MCP SSE response had no JSON-RPC payload.");
+    if (lineKind === "data_after_colon" && cursor < end) {
+      if (slice.charCodeAt(cursor) === 32) {
+        cursor += 1;
+      }
+      lineKind = "data";
+    }
+    if (lineKind === "data" && cursor < end) {
+      for (let index = cursor; index < end; index += 1) {
+        const code = slice.charCodeAt(index);
+        if (pendingHighSurrogate) {
+          pendingHighSurrogate = false;
+          if (code >= 0xdc00 && code <= 0xdfff) {
+            pendingDataBytes += 1;
+            continue;
+          }
+        }
+        if (code < 0x80) {
+          pendingDataBytes += 1;
+        } else if (code < 0x800) {
+          pendingDataBytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+          pendingHighSurrogate = true;
+          pendingDataBytes += 3;
+        } else {
+          pendingDataBytes += 3;
+        }
+      }
+      if ((hasDataLine ? eventDataBytes + 1 : 0) + pendingDataBytes > maxEventSize) {
+        throw eventTooLarge();
+      }
+    }
+  };
+
+  const parseLine = (line: string, emitted: string[]) => {
+    if (line.length === 0) {
+      blockHasEventField = false;
+      const parts = dataParts;
+      dataParts = [];
+      eventDataBytes = 0;
+      hasDataLine = false;
+      if (parts.length > 0) {
+        const value = parts.join("\\n");
+        if (value.length > 0) {
+          if (utf8ByteLength(value) > maxEventSize) throw eventTooLarge();
+          emitted.push(value);
+        }
+      }
+      return;
+    }
+    if (line.charCodeAt(0) === 58) return;
+    blockHasEventField = true;
+    const colon = line.indexOf(":");
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value =
+      colon < 0 ? "" : line.slice(line.charCodeAt(colon + 1) === 32 ? colon + 2 : colon + 1);
+    if (field === "data") {
+      const nextBytes = (hasDataLine ? eventDataBytes + 1 : 0) + utf8ByteLength(value);
+      if (nextBytes > maxEventSize) throw eventTooLarge();
+      eventDataBytes = nextBytes;
+      hasDataLine = true;
+      dataParts.push(value);
+    }
+  };
+
+  const feed = (chunk: string): string[] => {
+    if (chunk.length === 0) return [];
+    let text = isFirstChunk ? stripSingleLeadingBom(chunk) : chunk;
+    isFirstChunk = false;
+
+    const emitted: string[] = [];
+    const length = text.length;
+    let position = 0;
+
+    while (position < length) {
+      if (discardTrailingNewline) {
+        discardTrailingNewline = false;
+        if (text.charCodeAt(position) === 10) {
+          position += 1;
+          continue;
+        }
+      }
+
+      let lineEnd = position;
+      while (lineEnd < length) {
+        const code = text.charCodeAt(lineEnd);
+        if (code === 13 || code === 10) break;
+        lineEnd += 1;
+      }
+
+      if (lineEnd === length) {
+        const piece = text.slice(position);
+        pending.push(piece);
+        pendingLength += piece.length;
+        trackPendingSlice(piece);
+        break;
+      }
+
+      discardTrailingNewline = text.charCodeAt(lineEnd) === 13;
+      let line = text.slice(position, lineEnd);
+      if (pending.length > 0) {
+        pending.push(line);
+        line = pending.join("");
+        pending = [];
+        pendingLength = 0;
+      }
+      resetPendingLineState();
+      parseLine(line, emitted);
+      position = lineEnd + 1;
+    }
+
+    return emitted;
+  };
+
+  const hasUncommittedBytes = (): boolean => pendingLength > 0 || blockHasEventField;
+
+  return { feed, hasUncommittedBytes };
+}
+
+type InlineSseStepResult =
+  | { readonly kind: "event"; readonly data: string; readonly nextOffset: number }
+  | { readonly kind: "done" };
+
+function createInlineSseByteProcessor(options?: McpResponseDecodeOptions) {
+  const maxEventSize = options?.maxEventSize ?? DEFAULT_MAX_SSE_EVENT_SIZE;
+  const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES;
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const parser = createInlineSseParser(maxEventSize);
+  let totalBytes = 0;
+  let discardLfByte = false;
+
+  const responseTooLarge = () =>
+    new McpResponseDecodeError(
+      "response_too_large",
+      false,
+      \`MCP response exceeded the maximum allowed total bytes (\${maxTotalBytes}).\`,
+      maxTotalBytes,
+    );
+
+  const step = (chunk: Uint8Array, startOffset: number): InlineSseStepResult => {
+    let offset = startOffset;
+    while (offset < chunk.byteLength) {
+      const remaining = maxTotalBytes - totalBytes;
+      if (remaining <= 0) throw responseTooLarge();
+
+      let sliceEnd: number;
+      if (discardLfByte) {
+        discardLfByte = false;
+        sliceEnd = chunk[offset] === 10 ? offset + 1 : findLineSliceEnd(chunk, offset);
+      } else {
+        sliceEnd = findLineSliceEnd(chunk, offset);
+      }
+
+      if (sliceEnd - offset > remaining) {
+        sliceEnd = offset + remaining;
+      }
+
+      const slice = chunk.subarray(offset, sliceEnd);
+      totalBytes += slice.byteLength;
+      offset = sliceEnd;
+      if (slice[slice.byteLength - 1] === 13) {
+        discardLfByte = true;
+      }
+
+      const text = decoder.decode(slice, { stream: true });
+      if (text.length === 0) continue;
+
+      const emitted = parser.feed(text);
+      if (emitted.length > 0) {
+        return { kind: "event", data: emitted[0]!, nextOffset: offset };
+      }
+    }
+    return { kind: "done" };
+  };
+
+  const finish = (): boolean => {
+    const tail = decoder.decode();
+    if (tail.length > 0) parser.feed(tail);
+    return parser.hasUncommittedBytes();
+  };
+
+  return { step, finish };
+}
+
+function stripSingleLeadingBom(text: string): string {
+  return text.startsWith("\\uFEFF") ? text.slice(1) : text;
+}
+
+function parseJsonExchangeBody(body: string, expectedId: JsonRpcRequestId): JsonRpcResponse {
+  const normalized = stripSingleLeadingBom(body);
+  if (normalized.trim().length === 0) {
+    throw new McpResponseDecodeError(
+      "missing_response",
+      true,
+      "MCP response did not contain a matching JSON-RPC response.",
+    );
   }
-  return JSON.parse(body) as JsonRpcResponse;
+  const parsed = parseJsonRpcPayload(normalized);
+  for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
+    if (isMatchingJsonRpcResponse(entry, expectedId)) return entry;
+  }
+  throw new McpResponseDecodeError(
+    "missing_response",
+    true,
+    "MCP response did not contain a matching JSON-RPC response.",
+  );
+}
+
+function parseSseOrJson(
+  body: string,
+  contentType: string,
+  expectedId: JsonRpcRequestId,
+  options?: McpResponseDecodeOptions,
+): JsonRpcResponse {
+  const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES;
+  if (isEventStreamContentType(contentType)) {
+    const bytes = new TextEncoder().encode(body);
+    const processor = createInlineSseByteProcessor(options);
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      const result = processor.step(bytes, offset);
+      if (result.kind === "done") break;
+      offset = result.nextOffset;
+      const parsed = parseJsonRpcPayload(result.data);
+      for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
+        if (isMatchingJsonRpcResponse(entry, expectedId)) return entry;
+      }
+    }
+    if (processor.finish()) {
+      throw new McpResponseDecodeError(
+        "truncated_sse_event",
+        true,
+        "MCP SSE response ended with an uncommitted event before a matching JSON-RPC response arrived.",
+      );
+    }
+    throw new McpResponseDecodeError(
+      "missing_response",
+      true,
+      "MCP response did not contain a matching JSON-RPC response.",
+    );
+  }
+  if (utf8ByteLength(body) > maxTotalBytes) {
+    throw new McpResponseDecodeError(
+      "response_too_large",
+      false,
+      \`MCP response exceeded the maximum allowed total bytes (\${maxTotalBytes}).\`,
+      maxTotalBytes,
+    );
+  }
+  return parseJsonExchangeBody(body, expectedId);
+}
+
+async function readErrorSnippet(response: Response): Promise<string> {
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = "";
+  try {
+    while (totalBytes < MAX_ERROR_SNIPPET_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = MAX_ERROR_SNIPPET_BYTES - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      totalBytes += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+async function readNextChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  try {
+    return await reader.read();
+  } catch (cause) {
+    const error = new McpResponseDecodeError(
+      "stream_error",
+      true,
+      "Failed to read the MCP response body.",
+    );
+    (error as Error & { cause?: unknown }).cause = cause;
+    throw error;
+  }
+}
+
+async function readMcpResponse(
+  response: Response,
+  expectedId: JsonRpcRequestId,
+  options?: McpResponseDecodeOptions,
+): Promise<JsonRpcResponse> {
+  if (response.status === 202 || response.status === 204 || response.body === null) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new McpResponseDecodeError(
+      "missing_response",
+      true,
+      "MCP response did not contain a matching JSON-RPC response.",
+    );
+  }
+  const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES;
+  const contentType = response.headers.get("content-type") ?? "";
+  const reader = response.body.getReader();
+  let totalBytes = 0;
+  try {
+    if (isEventStreamContentType(contentType)) {
+      const processor = createInlineSseByteProcessor(options);
+      while (true) {
+        const { done, value } = await readNextChunk(reader);
+        if (done) break;
+        if (value.byteLength === 0) continue;
+        let offset = 0;
+        while (offset < value.byteLength) {
+          const result = processor.step(value, offset);
+          if (result.kind === "done") break;
+          offset = result.nextOffset;
+          const parsed = parseJsonRpcPayload(result.data);
+          for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
+            if (isMatchingJsonRpcResponse(entry, expectedId)) return entry;
+          }
+        }
+      }
+      if (processor.finish()) {
+        throw new McpResponseDecodeError(
+          "truncated_sse_event",
+          true,
+          "MCP SSE response ended with an uncommitted event before a matching JSON-RPC response arrived.",
+        );
+      }
+      throw new McpResponseDecodeError(
+        "missing_response",
+        true,
+        "MCP response did not contain a matching JSON-RPC response.",
+      );
+    }
+
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    let body = "";
+    while (true) {
+      const { done, value } = await readNextChunk(reader);
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxTotalBytes) {
+        throw new McpResponseDecodeError(
+          "response_too_large",
+          false,
+          \`MCP response exceeded the maximum allowed total bytes (\${maxTotalBytes}).\`,
+          maxTotalBytes,
+        );
+      }
+      if (value.byteLength > 0) body += decoder.decode(value, { stream: true });
+    }
+    body += decoder.decode();
+    return parseJsonExchangeBody(body, expectedId);
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 }
 
 function jsonSchemaToTypebox(schema: Record<string, unknown> | undefined) {
@@ -198,12 +687,11 @@ function createMcpClient(endpoint: string, token: string) {
     });
     const nextSession = response.headers.get("mcp-session-id");
     if (nextSession) sessionId = nextSession;
-    const body = await response.text();
     if (!response.ok) {
+      const body = await readErrorSnippet(response);
       throw new Error(\`MCP \${method} failed (\${response.status}): \${body.slice(0, 400)}\`);
     }
-    if (body.length === 0) return undefined;
-    const parsed = parseSseOrJson(body, response.headers.get("content-type") ?? "");
+    const parsed = await readMcpResponse(response, id);
     if (parsed.error) {
       throw new Error(parsed.error.message ?? \`MCP \${method} returned an error\`);
     }
@@ -211,12 +699,13 @@ function createMcpClient(endpoint: string, token: string) {
   };
 
   const notify = async (method: string, params?: unknown, signal?: AbortSignal) => {
-    await fetch(endpoint, {
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: headers(),
       body: JSON.stringify({ jsonrpc: "2.0", method, params }),
       signal,
     });
+    await response.body?.cancel().catch(() => undefined);
   };
 
   return {

@@ -2,14 +2,21 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import { isSqlError } from "effect/sql/SqlError";
 
 import { protoFields } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+
+const LOG_SUFFIX = "-wal";
 
 const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 const decodeSessionMetadata = Schema.decodeEffect(
@@ -190,6 +197,93 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
     });
   },
   Effect.catch(() => Effect.logWarning("Could not remove temporary Antigravity session files.")),
+);
+
+/** Longer than a running session goes without writing, so its own writes are never held up. */
+const SESSION_LOG_IDLE = Duration.hours(1);
+
+/** Fails with a lock timeout, and changes nothing, while any process has the database open. */
+const moveLogIntoDatabase = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`PRAGMA busy_timeout = 0`;
+  // Reading first opens the log's index file, which the close then removes with the log.
+  yield* sql`SELECT count(*) FROM sqlite_schema`;
+  // Whoever has the database open holds a shared lock on it, so only an unused one takes this.
+  yield* sql`PRAGMA locking_mode = EXCLUSIVE`;
+  yield* sql.withTransaction(Effect.void);
+  yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+});
+
+/**
+ * The runtime ends by a signal, so SQLite never closes its session databases and each keeps a log
+ * of up to 32 MB. Opening and closing one removes its log. A database some process still has open
+ * waits for a later sweep. The file date stays: the usage reader counts undated usage on that day.
+ */
+export const closeAntigravitySessionDatabases = Effect.fn("closeAntigravitySessionDatabases")(
+  function* (profileDirectory: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const conversations = ["antigravity-acp", "conversations"];
+    const root = yield* Effect.promise(() => antigravityProfileRoot(profileDirectory));
+    if (root === undefined) return;
+    const directory = yield* Effect.promise(() =>
+      antigravityManagedPath(root, conversations, "directory"),
+    );
+    if (directory === undefined) return;
+    const now = yield* Clock.currentTimeMillis;
+    let closed = 0;
+    let freedBytes = 0;
+    const failures: Array<unknown> = [];
+    for (const name of yield* fs.readDirectory(directory.path)) {
+      if (!name.endsWith(LOG_SUFFIX)) continue;
+      const databaseName = name.slice(0, -LOG_SUFFIX.length);
+      const [log, database] = yield* Effect.promise(() =>
+        Promise.all([
+          antigravityManagedPath(root, [...conversations, name], "file"),
+          antigravityManagedPath(root, [...conversations, databaseName], "file"),
+        ]),
+      );
+      if (log === undefined || database === undefined) continue;
+      if (now - log.info.mtimeMs < Duration.toMillis(SESSION_LOG_IDLE)) continue;
+      // A session deleted since it was listed must stay deleted, so this never creates a database.
+      const existing = NodeURL.pathToFileURL(database.path);
+      existing.searchParams.set("mode", "rw");
+      yield* moveLogIntoDatabase.pipe(
+        Effect.provide(
+          NodeSqliteClient.layer({
+            filename: existing.href,
+            writerWorker: true,
+            checkpointWorker: false,
+          }),
+        ),
+        // After the close: Windows dates a file again when a handle that wrote to it closes.
+        Effect.andThen(fs.utimes(database.path, database.info.atime, database.info.mtime)),
+        Effect.map(() => {
+          closed++;
+          freedBytes += log.info.size;
+        }),
+        Effect.catch((error) =>
+          isSqlError(error) && error.reason._tag === "LockTimeoutError"
+            ? Effect.void
+            : Effect.sync(() => failures.push(error)),
+        ),
+      );
+    }
+    if (closed > 0) {
+      yield* Effect.logInfo("Closed Antigravity session databases a stopped process left open.", {
+        closed,
+        freedBytes,
+      });
+    }
+    if (failures.length > 0) {
+      yield* Effect.logWarning("Could not close some Antigravity session databases.", {
+        failed: failures.length,
+        firstCause: failures[0],
+      });
+    }
+  },
+  Effect.catch((error) =>
+    Effect.logWarning("Could not read Antigravity's session databases.", error),
+  ),
 );
 
 const warnRuntimeTempLeftovers = Effect.logWarning(

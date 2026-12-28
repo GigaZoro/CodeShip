@@ -1,6 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off -- resets the proxy of Node's own HTTP clients.
+import * as NodeHttp from "node:http";
 import * as NodeModule from "node:module";
 
+import { afterAll, beforeEach } from "vite-plus/test";
+
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import { refuseOutsideConnections, takeRefusedConnections } from "./localNetworkOnly.ts";
 import { TEST_MACHINE_SEATS } from "./machineSeats.ts";
 
 // Agents inside a managed T3 service inherit its home and launcher context; CI has neither.
@@ -39,3 +44,38 @@ fsPromises.statfs = (async (...args: Parameters<typeof readStats>) => {
   });
 }) as typeof readStats;
 NodeModule.syncBuiltinESMExports();
+
+// A live run (packages/shared/src/testing/providerEnv.ts) keeps the network and its proxy.
+if (process.env.T3CODE_TEST_KEEP_PROVIDER_ENV !== "1") {
+  // Through a proxy on this machine a request for the internet would look local.
+  for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]) {
+    delete process.env[name];
+    delete process.env[name.toLowerCase()];
+  }
+  // With NODE_USE_ENV_PROXY=1 Node's own clients took the proxy when the process started. Node has no
+  // way to drop it, but an exception for every host does the same. @types/node lacks both members.
+  const http = NodeHttp as typeof NodeHttp & {
+    readonly globalAgent: { readonly options: { readonly proxyEnv?: unknown } };
+    readonly setGlobalProxyFromEnv: (env: Readonly<Record<string, string>>) => void;
+  };
+  if (http.globalAgent.options.proxyEnv !== undefined) {
+    const unused = "http://127.0.0.1";
+    http.setGlobalProxyFromEnv({ HTTP_PROXY: unused, HTTPS_PROXY: unused, NO_PROXY: "*" });
+  }
+  refuseOutsideConnections();
+  // The code under test may take a refused connection for "offline" and go on, so the test fails here.
+  const failOnRefused = (opener: string) => {
+    const addresses = takeRefusedConnections();
+    if (addresses.length === 0) return;
+    throw new Error(
+      `${opener} tried to reach ${[...new Set(addresses)].join(", ")}. Give the code under` +
+        " test its own answer instead, for example a NetworkProbe or an HttpClient layer.",
+    );
+  };
+  beforeEach(({ onTestFinished }) => {
+    failOnRefused("Something before this server test");
+    // The first one registered runs last, after the test's own hooks and cleanup.
+    onTestFinished(() => failOnRefused("A server test"));
+  });
+  afterAll(() => failOnRefused("Something after the last server test"));
+}

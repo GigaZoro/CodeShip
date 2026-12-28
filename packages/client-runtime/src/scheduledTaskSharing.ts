@@ -114,6 +114,7 @@ function sharedCopyOf(task: ScheduledTask): ScheduledTaskSharedCopy | null {
     ...(task.runCondition === undefined ? {} : { runCondition: task.runCondition }),
     ...(task.delegateProviders === undefined ? {} : { delegateProviders: task.delegateProviders }),
     ...(task.maxLiveRuns === undefined ? {} : { maxLiveRuns: task.maxLiveRuns }),
+    ...(task.intent === undefined ? {} : { intent: task.intent }),
     ...(task.capExemption === undefined ? {} : { capExemption: task.capExemption }),
     ...(task.routingConstraints === undefined
       ? {}
@@ -170,24 +171,21 @@ export function planSharedScheduledTaskSync(
       candidateRevision(candidate),
       candidateRevision(current),
     );
-    const suppliesFallbacks =
-      candidate.kind === "copy" &&
-      current.kind === "copy" &&
-      candidate.copy.fallbackModelSelections !== undefined &&
-      current.copy.fallbackModelSelections === undefined;
-    const drainComparison =
-      candidate.kind === "copy" && current.kind === "copy"
-        ? Number(candidate.copy.capExemption === "drain") -
-          Number(current.copy.capExemption === "drain")
-        : 0;
-    if (
-      order > 0 ||
-      (order === 0 &&
-        (candidate.kind === "deletion" ||
-          drainComparison > 0 ||
-          (drainComparison === 0 && suppliesFallbacks)))
-    ) {
+    if (order > 0 || (order === 0 && candidate.kind === "deletion")) {
       winners.set(id, candidate);
+    } else if (order === 0 && candidate.kind === "copy" && current.kind === "copy") {
+      // Older relays can omit different fields of the same revision.
+      const { intent, fallbackModelSelections, capExemption } = candidate.copy;
+      winners.set(id, {
+        kind: "copy",
+        copy: {
+          ...current.copy,
+          ...(current.copy.intent === undefined && intent !== undefined && { intent }),
+          ...(current.copy.fallbackModelSelections === undefined &&
+            fallbackModelSelections !== undefined && { fallbackModelSelections }),
+          ...(capExemption === "drain" && { capExemption }),
+        },
+      });
     }
   };
   for (const snapshot of snapshots) {
@@ -216,6 +214,7 @@ export function planSharedScheduledTaskSync(
           : compareScheduledTaskSharedRevisions(localRevision, winnerRevision);
       const behind = revisionOrder < 0;
       let completesFallbacks = false;
+      let completesIntent = false;
       let completesDrainExemption = false;
       let input: ScheduledTaskApplySharedInput | null = null;
       if (winner.kind === "deletion") {
@@ -228,6 +227,12 @@ export function planSharedScheduledTaskSync(
           local !== undefined &&
           local.fallbackModelSelections === undefined &&
           winner.copy.fallbackModelSelections !== undefined;
+        completesIntent =
+          !excluded &&
+          revisionOrder === 0 &&
+          local !== undefined &&
+          local.intent === undefined &&
+          winner.copy.intent !== undefined;
         const { capExemption, ...copy } = winner.copy;
         const exemption = scheduledTaskCapExemptionForPeer(
           capExemption,
@@ -240,7 +245,9 @@ export function planSharedScheduledTaskSync(
           local.capExemption !== "drain" &&
           exemption.capExemption === "drain";
         if (
-          excluded ? local !== undefined : behind || completesFallbacks || completesDrainExemption
+          excluded
+            ? local !== undefined
+            : behind || completesFallbacks || completesIntent || completesDrainExemption
         ) {
           input = { type: "upsert", task: { ...copy, ...exemption } };
         }
@@ -250,8 +257,8 @@ export function planSharedScheduledTaskSync(
         environmentId: snapshot.environmentId,
         subject: taskId,
         input,
-        // An upsert without fallbacks may have already finished for this revision.
-        key: `${snapshot.environmentId}:${taskId}:${winnerRevision.at}:${winnerRevision.environmentId}${completesFallbacks ? ":fallbacks" : ""}${completesDrainExemption ? ":drain" : ""}`,
+        // A partial upsert may have already finished for this revision.
+        key: `${snapshot.environmentId}:${taskId}:${winnerRevision.at}:${winnerRevision.environmentId}${completesFallbacks ? ":fallbacks" : ""}${completesIntent ? ":intent" : ""}${completesDrainExemption ? ":drain" : ""}`,
       });
     }
   }

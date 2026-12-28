@@ -26,6 +26,7 @@ import { FetchHttpClient } from "effect/http";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { layerLiftedProcessRunner } from "../testUtils/liftedProcessDeadlines.ts";
 import * as PortScanner from "./PortScanner.ts";
 
 vi.mock("@t3tools/shared/processGroup", { spy: true });
@@ -1325,7 +1326,7 @@ effectIt.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       Effect.provide(
         PortScanner.layer.pipe(
           Layer.provide(layerForeground),
-          Layer.provide(ProcessRunner.layer),
+          Layer.provide(layerLiftedProcessRunner),
           Layer.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer)),
         ),
       ),

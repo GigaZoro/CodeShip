@@ -19,20 +19,31 @@ const vitePlusTestDefaults = {
   NODE_PACKAGE_MANAGER: "vite-plus",
 };
 
+/** Tests that need the machine's own bash: on macOS the file tracker runs every bash and sh as
+ * Vite+'s bundled Oils osh, which refuses bash's own flags such as --noprofile. */
+export const machineBashTests = [
+  "apps/server/src/peer/ThreadIntent.test.ts",
+  "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
+  "packages/ssh/src/tunnel.test.ts",
+  "scripts/release-desktop-workflow.test.ts",
+  "scripts/scenarios/start-app.test.ts",
+];
+
 // On macOS file tracking replaces Bash and resolves PATH before applying a child's
 // working directory. It also runs /bin/ls and other system tools as Vite+'s bundled
 // coreutils, which refuse BSD flags such as ls -O. These suites rely on native shells,
 // job control, exec lookup, or the BSD tools that check a released worktree's backup.
 export const darwinNativeProcessTests = [
+  ...machineBashTests,
   "apps/server/src/cli/thread.test.ts",
   "apps/server/src/cli/triage.test.ts",
   "apps/server/src/commandRunner/CommandRunner.test.ts",
   "apps/server/src/git/GitManager.test.ts",
   "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
+  "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts",
   "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
   "apps/server/src/preview/PortScanner.test.ts",
   "apps/server/src/process/WorkerProcessSpawner.test.ts",
-  "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
   "apps/server/src/server.test.ts",
   "apps/server/src/storageCleanup.test.ts",
   "apps/server/src/vcs/GitVcsDriverCore.worktrees.test.ts",
@@ -41,7 +52,6 @@ export const darwinNativeProcessTests = [
   "apps/server/src/ws.test.ts",
   "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
   "packages/shared/src/processGroup.test.ts",
-  "scripts/release-desktop-workflow.test.ts",
 ];
 
 // On Linux Vite+'s fspy file tracker intercepts execvp and stops with ENOENT on a missing
@@ -549,6 +559,9 @@ export const nameKey = (name: string) =>
  * builds or tests the files in them. */
 export const isReferenceRepoPath = (file: string) => nameKey(file).startsWith(".repos/");
 
+/** Whether `file` is a test this repository runs, by its name. */
+export const isTestFile = (file: string) => TEST_FILE.test(file) && !isReferenceRepoPath(file);
+
 function packageArgument(root: string, directory: string, file: string): string {
   return quoteArgument("./" + relativeTestPath(directory, NodePath.join(root, file)));
 }
@@ -833,6 +846,7 @@ export function cachedTestTasks(
   if (!Array.isArray(priority) || !priority.every((file) => typeof file === "string")) {
     throw new Error("Invalid priority test files");
   }
+  const requireAll = changed && "requireAll" in request && request.requireAll === true;
   const skip = new Set(completed);
   const files: Array<string> = [];
   for (const file of request.files) {
@@ -872,9 +886,12 @@ export function cachedTestTasks(
       NodePath.join(normalizedRoot, "scripts/lib/run-cached-test-group.ts"),
     );
     // check:changed runs the tests beside a change as `vp test run --passWithNoTests` would, so a
-    // test the package's config leaves out passes there, while test:cached refuses one.
-    const program = `${nodeCommand} ${quoteArgument(runner)}${changed ? " --allow-excluded" : ""}`;
-    const allowEmpty = changed && !command.split(/\s+/).includes("--passWithNoTests");
+    // test the package's config leaves out passes there, while test:cached and a job whose caller
+    // named its files refuse one.
+    const mode = changed ? (requireAll ? " --require-all" : " --allow-excluded") : "";
+    const program = `${nodeCommand} ${quoteArgument(runner)}${mode}`;
+    const allowEmpty =
+      changed && !requireAll && !command.split(/\s+/).includes("--passWithNoTests");
     const options = `${command.slice("vp test run".length)}${allowEmpty ? " --passWithNoTests" : ""}`;
     const argument = (file: string) => packageArgument(normalizedRoot, directory, file);
     const groups = groupPackageTestFiles(

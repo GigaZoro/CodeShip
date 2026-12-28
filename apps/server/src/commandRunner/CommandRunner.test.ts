@@ -90,6 +90,7 @@ import { seedLiveParent } from "../orchestration-v2/testkit/LiveParentThread.ts"
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as CrashRecorder from "../observability/CrashRecorder.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
@@ -3549,6 +3550,51 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       },
     );
 
+    it.effect.each([
+      ["a security agent killed", "command-lost-security", true],
+      ["something else ended", "command-lost-unnamed", false],
+    ] as const)("says what is known of a command lost with a server %s", ([, name, killed]) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(name);
+        const reaped = yield* childReaps;
+        const started = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: LOSING_COMMAND })),
+        );
+        const kill = {
+          agent: "sentineld_helper",
+          at: DateTime.formatIso(yield* DateTime.now),
+        };
+        // The agent kills what the server started after the server, up to many minutes later.
+        go(chat);
+        yield* reaped((yield* commandRow(started.taskId))!.pid!);
+        const recorder = yield* CrashRecorder.CrashRecorder;
+        yield* withServer(() => nextWake(chat.threadId)).pipe(
+          Effect.provideService(CrashRecorder.CrashRecorder, {
+            ...recorder,
+            securityKillSince: (at) =>
+              Effect.succeed(killed && Date.parse(at) <= Date.parse(kill.at) ? kill : undefined),
+          }),
+        );
+
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        const result = task?.result ?? "";
+        assert.equal((yield* commandRow(started.taskId))?.status, "lost");
+        assert.include(result, started.logPath);
+        if (!killed) {
+          assert.equal(task?.status, "failed");
+          assert.match(result, /^Ended after at most .* without an exit status: it was killed/);
+          return;
+        }
+        // It may have finished, so it is not called failed.
+        assert.equal(task?.status, "interrupted");
+        assert.include(
+          result,
+          `Result unknown: security software (sentineld_helper) force-stopped CodeShip at ${kill.at}`,
+        );
+        assert.include(result, "check what it changed before you run it again");
+      }),
+    );
+
     // As if an unrelated group took the number of the command's once that ended, and left members.
     it.effect("signals no group after the command's own ended with its wrapper", () =>
       Effect.gen(function* () {
@@ -4872,11 +4918,17 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         }),
     );
     it.effect.each([
-      ["the group its ended wrapper's pid names", "command-rebooted-orphaned", true],
-      ["a process of unknown start under its wrapper's pid", "command-rebooted-reused", false],
+      ["the group its ended wrapper's pid names", "command-rebooted-orphaned", true, false],
+      [
+        "a process of unknown start under its wrapper's pid",
+        "command-rebooted-reused",
+        false,
+        false,
+      ],
+      ["that process though its deadline passed too", "command-rebooted-overdue", false, true],
     ] as const)(
       "reports a command from before a reboot as lost and leaves alone %s",
-      ([, name, wrapperGone]) =>
+      ([, name, wrapperGone, overdue]) =>
         Effect.gen(function* () {
           const chat = yield* liveChat(name);
           const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
@@ -4902,6 +4954,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           UPDATE command_runs SET started_at = '2000-01-01T00:00:00.000Z', process_identity = NULL
           WHERE task_id = ${started.taskId}
         `;
+          if (overdue) yield* passDeadline(started.taskId);
           yield* withServer(() => nextWake(chat.threadId));
           const row = yield* commandRow(started.taskId);
           assert.equal(row?.status, "lost");
@@ -5736,6 +5789,15 @@ const windowsFixture = Effect.gen(function* () {
   return { ...fixture, state: fixture, layer };
 });
 
+/** How long a server holds the timeout of a command it adopts near or past its deadline. */
+const IDENTITY_HOLD_MS = 120_000;
+
+/** Waits until a server reads a command file of this name. */
+const nextRead = (fixture: { readonly reads: Queue.Dequeue<string> }, name: string) =>
+  Queue.take(fixture.reads).pipe(
+    Effect.repeat({ until: (file) => NodePath.basename(file) === name }),
+  );
+
 it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it) => {
   it.effect(
     "does not blame executable policy for an unrelated nonzero Windows launcher result",
@@ -6382,7 +6444,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         yield* withServer(() =>
           Effect.gen(function* () {
             yield* Queue.take(fixture.probes);
-            if (reason === "deadline") fixture.state.now += 60_000;
+            if (reason === "deadline") fixture.state.now += IDENTITY_HOLD_MS;
             else
               yield* Orchestrator.OrchestratorV2.pipe(
                 Effect.flatMap((orchestrator) =>
@@ -7390,7 +7452,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         yield* withServer(() =>
           Effect.gen(function* () {
             yield* Queue.take(fixture.probes);
-            if (reason === "deadline") fixture.state.now += 60_000;
+            if (reason === "deadline") fixture.state.now += IDENTITY_HOLD_MS;
             else
               yield* Orchestrator.OrchestratorV2.pipe(
                 Effect.flatMap((orchestrator) =>
@@ -7784,7 +7846,29 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
     }),
   );
 
-  it.effect("enforces a deadline while the identity probe is unavailable", () =>
+  it.effect("enforces the deadline of a command it started without a probe", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-deadline-started");
+      const fixture = yield* windowsFixture;
+      const taskId = yield* withServer((runner) =>
+        Effect.gen(function* () {
+          const run = yield* runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: "echo timed", timeoutMinutes: 1 }),
+          );
+          fixture.state.unavailable = true;
+          fixture.state.now += 60_000;
+          yield* nextWake(chat.threadId);
+          return run.taskId;
+        }),
+      ).pipe(Effect.provide(fixture.layer));
+      assert.equal((yield* commandRow(taskId))?.status, "timed_out");
+      assert.equal(fixture.state.probeCalls, 0);
+      assert.isFalse(fixture.processes.get(2147483000)!.alive);
+    }),
+  );
+
+  it.effect("holds an overdue command after a restart for one probe's time at most", () =>
     Effect.gen(function* () {
       const chat = yield* liveChat("launch-deadline-probe");
       const fixture = yield* windowsFixture;
@@ -7796,10 +7880,17 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       const delivered = yield* Deferred.make<void>();
       yield* withServer(() =>
         Effect.gen(function* () {
+          yield* Queue.take(fixture.probes);
+          fixture.state.now += IDENTITY_HOLD_MS - 1;
+          // The first probe after these may have begun before the clock moved; the next one did not.
+          yield* Queue.clear(fixture.probes);
+          yield* Queue.take(fixture.probes);
+          yield* Queue.take(fixture.probes);
+          assert.equal((yield* commandRow(result.taskId))?.status, "running");
+          fixture.state.now += 1;
           yield* nextWake(chat.threadId);
           yield* Deferred.await(delivered);
           assert.equal((yield* commandRow(result.taskId))?.status, "timed_out");
-          assert.equal(fixture.state.probeCalls, 0);
           assert.isFalse(fixture.processes.get(2147483000)!.alive);
         }),
       ).pipe(
@@ -7810,6 +7901,148 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         Effect.provide(fixture.layer),
       );
     }),
+  );
+
+  it.effect.each(["gone", "pid-reused"] as const)(
+    "reports a command that ended while no server ran as lost, though its deadline passed too: %s",
+    (reason) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`launch-overdue-${reason}`);
+        const fixture = yield* windowsFixture;
+        const { taskId } = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo cut", timeoutMinutes: 1 })),
+        ).pipe(Effect.provide(fixture.layer));
+        const entry = fixture.processes.get(2147483000)!;
+        if (reason === "gone") entry.alive = false;
+        else entry.identity += 5_000;
+        fixture.state.now += 3_600_000;
+        yield* withServer(() => nextWake(chat.threadId)).pipe(Effect.provide(fixture.layer));
+        const row = yield* commandRow(taskId);
+        assert.equal(row?.status, "lost");
+        assert.equal(row?.lost_reason, reason);
+        assert.match(
+          (yield* taskOf(chat.threadId, taskId))?.result ?? "",
+          /^Ended after at most 1h without an exit status/,
+        );
+        assert.equal(fixture.state.kills, 0);
+        assert.equal(entry.alive, reason === "pid-reused");
+        const sql = yield* SqlClient.SqlClient;
+        // Placed in a wave or waiting for one, so the losses log counts it.
+        assert.lengthOf(
+          yield* sql`SELECT task_id FROM command_runs WHERE task_id = ${taskId}
+            AND (loss_unplaced = 1 OR loss_wave_id IS NOT NULL)`,
+          1,
+        );
+      }),
+  );
+
+  it.effect("stops a command that still runs past its deadline when a server starts", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-overdue-running");
+      const fixture = yield* windowsFixture;
+      const { taskId } = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo long", timeoutMinutes: 1 })),
+      ).pipe(Effect.provide(fixture.layer));
+      fixture.state.now += 3_600_000;
+      const entry = fixture.processes.get(2147483000)!;
+      const release = yield* Deferred.make<void>();
+      fixture.state.beforeProbe = Deferred.await(release);
+      yield* withServer(() =>
+        Effect.gen(function* () {
+          yield* Queue.take(fixture.probes);
+          assert.equal((yield* commandRow(taskId))?.status, "running");
+          assert.isTrue(entry.alive);
+          yield* Deferred.succeed(release, undefined);
+          yield* nextWake(chat.threadId);
+        }),
+      ).pipe(Effect.provide(fixture.layer));
+      assert.equal((yield* commandRow(taskId))?.status, "timed_out");
+      assert.match(
+        (yield* taskOf(chat.threadId, taskId))?.result ?? "",
+        /^Timed out and was stopped after 1h\./,
+      );
+      assert.isFalse(entry.alive);
+    }),
+  );
+
+  it.effect("keeps the result of an overdue command that finishes during its identity check", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-overdue-finishing");
+      const fixture = yield* windowsFixture;
+      const { taskId, logPath } = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo late", timeoutMinutes: 1 })),
+      ).pipe(Effect.provide(fixture.layer));
+      fixture.state.now += 3_600_000;
+      fixture.state.beforeProbe = Effect.sync(() =>
+        NodeFS.writeFileSync(NodePath.join(NodePath.dirname(logPath), "exit-status"), "0"),
+      );
+      yield* withServer(() => nextWake(chat.threadId)).pipe(Effect.provide(fixture.layer));
+      const row = yield* commandRow(taskId);
+      assert.equal(row?.status, "exited");
+      assert.equal(row?.exit_code, 0);
+      assert.equal((yield* taskOf(chat.threadId, taskId))?.status, "completed");
+      assert.isAbove(fixture.state.probeCalls, 0);
+      assert.equal(fixture.state.kills, 0);
+    }),
+  );
+
+  it.effect("reports a dead command as lost when its deadline passes before its first check", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-overdue-adopting");
+      const fixture = yield* windowsFixture;
+      const { taskId } = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo cut", timeoutMinutes: 1 })),
+      ).pipe(Effect.provide(fixture.layer));
+      fixture.processes.get(2147483000)!.alive = false;
+      fixture.state.now += 59_999;
+      fixture.state.failRead = "exit-status";
+      yield* Queue.clear(fixture.reads);
+      yield* withServer(() =>
+        Effect.gen(function* () {
+          yield* nextRead(fixture, "exit-status");
+          fixture.state.failRead = "";
+          fixture.state.now += 1;
+          yield* nextWake(chat.threadId);
+        }),
+      ).pipe(Effect.provide(fixture.layer));
+      const row = yield* commandRow(taskId);
+      assert.equal(row?.status, "lost");
+      assert.equal(row?.lost_reason, "gone");
+    }),
+  );
+
+  it.effect.each(["pid-reused", "rebooted"] as const)(
+    "ends an overdue command known to be gone (%s) though its exit status stays unreadable",
+    (reason) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`launch-overdue-unreadable-${reason}`);
+        const fixture = yield* windowsFixture;
+        const { taskId } = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo cut", timeoutMinutes: 1 })),
+        ).pipe(Effect.provide(fixture.layer));
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE command_runs SET lost_reason = ${reason} WHERE task_id = ${taskId}`;
+        fixture.state.now += 3_600_000;
+        fixture.state.failRead = "exit-status";
+        yield* Queue.clear(fixture.reads);
+        const delivered = yield* Deferred.make<void>();
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            yield* nextRead(fixture, "exit-status");
+            assert.equal((yield* commandRow(taskId))?.status, "running");
+            fixture.state.now += IDENTITY_HOLD_MS;
+            yield* Deferred.await(delivered);
+          }),
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, observeDelivery(taskId, delivered)),
+          Effect.provide(fixture.layer),
+        );
+        const row = yield* commandRow(taskId);
+        assert.equal(row?.status, "timed_out");
+        assert.include(row?.exit_status_error ?? "", "PermissionDenied");
+        assert.equal(fixture.state.kills, 0);
+        assert.isTrue(fixture.processes.get(2147483000)!.alive);
+      }),
   );
 
   it.effect("allows new launches while a restart identity probe is held", () =>
@@ -8352,13 +8585,22 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
           ),
         ).pipe(Effect.provide(fixture.layer));
         fixture.state.failRead = "exit-status";
+        yield* Queue.clear(fixture.reads);
         const delivered = yield* Deferred.make<void>();
         if (ending === "deadline") fixture.state.now += 60_000;
         else {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           yield* orchestrator.dispatch(cancellationOf(chat.threadId, result.taskId));
         }
-        yield* withServer(() => Deferred.await(delivered)).pipe(
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            if (ending === "deadline") {
+              yield* nextRead(fixture, "exit-status");
+              fixture.state.now += IDENTITY_HOLD_MS;
+            }
+            yield* Deferred.await(delivered);
+          }),
+        ).pipe(
           Effect.provideService(
             Statement.CurrentTransformer,
             observeDelivery(result.taskId, delivered),

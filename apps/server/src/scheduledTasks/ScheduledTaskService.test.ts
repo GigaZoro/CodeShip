@@ -70,7 +70,7 @@ const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
 const threadShell = (
   projectId: ProjectId,
-  state: { archivedAt?: string | null; deletedAt?: string | null } = {},
+  state: { archivedAt?: string | null; deletedAt?: string | null; tags?: readonly string[] } = {},
 ) => ({ projectId, archivedAt: null, deletedAt: null, ...state }) as never;
 
 const insertRow = (
@@ -1030,14 +1030,20 @@ it.effect("a paused one-time task run by hand before its time is kept", () =>
   ),
 );
 
-it.effect("a bound run follows its thread when promotion moves it mid-send", () =>
+const boundIntents = [undefined, "implementation", "research"] as const;
+it.effect.each(boundIntents)("a bound run follows a project move (%s)", (intent) =>
   Effect.gen(function* () {
     const scratch = ProjectId.make("project:scratch");
     const promoted = ProjectId.make("project:promoted");
     const sends = yield* Ref.make<Array<{ projectId: ProjectId; commandId: string }>>([]);
-    // Saving reads it first. Then the rebind lands, and the promotion commits between the shell
-    // read and the retry.
-    const shellProjects = yield* Ref.make([promoted, scratch, promoted]);
+    // Saving reads it first. The intent check and first retry see the scratch project
+    // before promotion commits.
+    const shellProjects = yield* Ref.make([
+      promoted,
+      ...(intent === undefined ? [] : [scratch]),
+      scratch,
+      promoted,
+    ]);
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -1063,7 +1069,10 @@ it.effect("a bound run follows its thread when promotion moves it mid-send", () 
                 ),
               ),
             getThreadShell: () =>
-              Ref.modify(shellProjects, ([next, ...rest]) => [threadShell(next ?? promoted), rest]),
+              Ref.modify(shellProjects, ([next, ...rest]) => [
+                threadShell(next ?? promoted, { tags: intent === "research" ? [intent] : [] }),
+                rest,
+              ]),
           }),
           layerSharedTaskDependencies(),
           Layer.mock(SecretRequests.SecretRequests)({}),
@@ -1082,6 +1091,7 @@ it.effect("a bound run follows its thread when promotion moves it mid-send", () 
       const { task } = yield* service.upsert(
         {
           id: ScheduledTaskId.make("task:promoted-during-run"),
+          intent,
           title: "Check in",
           prompt: "Check progress",
           enabled: true,
@@ -1399,7 +1409,7 @@ it.effect("a task that follows the default runs the scheduled tasks model and ke
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a fresh-session task launches one thread, then starts each later run fresh in it", () =>
+it.effect.each(["default", "plan"] as const)("reuses a fresh-session thread in %s mode", (mode) =>
   Effect.gen(function* () {
     const launches = yield* Ref.make(0);
     const sends = yield* Ref.make<Array<{ threadId: ThreadId; freshContext?: boolean }>>([]);
@@ -1423,6 +1433,7 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
                 deletedAt: null,
                 archivedAt: null,
                 projectId: ProjectId.make("project:test"),
+                interactionMode: mode,
               } as never),
             sendToThread: (input) =>
               Ref.update(sends, (all) => [
@@ -1455,7 +1466,8 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
-        interactionMode: "default",
+        interactionMode: mode,
+        ...(mode === "plan" ? { intent: "implementation" as const } : {}),
       } as const;
       yield* service.upsert(
         { ...input, threadMode: "fresh_session" },
@@ -2022,6 +2034,7 @@ interface ChatRuns {
   >;
   /** The places in `statuses` of the runs that only compact the chat. */
   readonly compactions?: ReadonlyArray<number>;
+  readonly refusedAtIndex?: number;
   /** The provider still works in the background on something a turn started. */
   readonly background?: true;
   readonly continuationPending: boolean;
@@ -2132,6 +2145,7 @@ const withRunConditions = <A, E>(
                   statuses,
                   requests = [],
                   compactions = [],
+                  refusedAtIndex,
                   background,
                   deleted,
                   quiet,
@@ -2202,7 +2216,10 @@ const withRunConditions = <A, E>(
                     ordinal: index + 1,
                     status,
                     // "cancelled" here is a queued run nobody needs any more.
-                    startedAt: status === "queued" || status === "cancelled" ? null : now,
+                    startedAt:
+                      status === "queued" || status === "cancelled" || index === refusedAtIndex
+                        ? null
+                        : now,
                     userMessageId: `message:chat:${index}`,
                     demandId: demandAt(index),
                     ...(requests[index] === "resume"
@@ -3010,6 +3027,14 @@ it.effect.each([
     skips: true,
   },
   {
+    name: "had a refused wake and goes on because a person asked it to",
+    statuses: ["completed", "failed", "running"],
+    requests: ["task", "task", "person"],
+    refusedAtIndex: 1,
+    continuationPending: false,
+    skips: true,
+  },
+  {
     name: "finished, dropped a wake it no longer needed and now works on a person's new request",
     statuses: ["completed", "cancelled", "running"],
     requests: ["task", "task", "person"],
@@ -3259,16 +3284,16 @@ it.effect.each([
   },
 );
 
-it.effect(
-  "a task whose live-run limit is 2 starts a second chat, skips a third and counts an ended chat that resumes",
-  () =>
+it.effect.each([undefined, "review"] as const)(
+  "a task whose live-run limit is 2 starts a second chat, skips a third and counts an ended chat that resumes (intent %s)",
+  (intent) =>
     withRunConditions(
       () => Effect.succeed(FOUND_WORK),
       ({ service, poll, launches, chatRuns, threadRuns, whenTask }) =>
         Effect.gen(function* () {
           yield* Ref.set(chatRuns, { statuses: ["running"], continuationPending: false });
           yield* service.upsert(
-            conditionTask({ runCondition: null, maxLiveRuns: 2 }),
+            conditionTask({ runCondition: null, maxLiveRuns: 2, intent }),
             ScheduledTaskService.CHANGED_IN_APP,
           );
           const fireNext = Effect.gen(function* () {

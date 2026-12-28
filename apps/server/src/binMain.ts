@@ -10,6 +10,11 @@ export async function runCliCommand() {
     await runSessionHostBroker(process.argv.slice(3));
     return;
   }
+  // The fleet relay runs these on every poll with a deadline of seconds, while the server is busy or stopped.
+  if (command === "failure-receipts" || command === "report-failure") {
+    const { runLedgerFastPath } = await import("./failures/ledgerFastPath.ts");
+    if (runLedgerFastPath(command, process.argv.slice(3))) return;
+  }
   // Install the socket guard before importing code that can open outbound connections.
   const { ignoreMacosTypeOfServiceEinval } = await import("./outboundHttp.ts");
   ignoreMacosTypeOfServiceEinval();

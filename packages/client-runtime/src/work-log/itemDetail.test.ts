@@ -23,7 +23,9 @@ describe("isJsonToolText", () => {
   });
 });
 
-function toolItem(output: unknown): OrchestrationV2TurnItem {
+function toolItem(
+  output: unknown,
+): Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }> {
   return {
     id: TurnItemId.make("images"),
     threadId: ThreadId.make("thread"),
@@ -79,6 +81,26 @@ describe("tool image output parsing", () => {
       ).toBe("File contents");
     },
   );
+  it("omits tool-output-image assets when viewedImagePath already previews the file", () => {
+    const item: OrchestrationV2TurnItem = {
+      ...toolItem({
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", sizeBytes: 3_000 },
+          },
+        ],
+        structuredContent: {
+          type: "image",
+          file: { type: "image/png", originalSize: 3_000, sizeBytes: 3_000 },
+        },
+      }),
+      toolName: "Read",
+      viewedImagePath: "/tmp/shot.png",
+    };
+    expect(turnItemOutputImages(item)).toEqual([]);
+  });
+
   it.each(["array", "content", "structured"] as const)(
     "keeps markers for images beyond the served positions in %s output",
     (shape) => {

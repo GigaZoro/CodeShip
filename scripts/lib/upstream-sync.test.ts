@@ -197,6 +197,29 @@ function fastForward(worktree: string, result: Awaited<ReturnType<typeof land>>)
   return result.commit;
 }
 
+function managedSync() {
+  const repo = fixture({ seed: { "machine-config.json": "{}" } });
+  const home = NodePath.dirname(repo.sync);
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  writeFiles(home, {
+    ".agents/tools/review-receipt.mjs": `import fs from "node:fs";
+      export function findCoveringApproval(cwd, { base, head, item }) {
+        const receipt = JSON.parse(fs.readFileSync(new URL("../../review.json", import.meta.url)));
+        return { receipt, covered: item === null && receipt?.base === base && receipt.reviewed_commit === head };
+      }`,
+    "review.json": "null",
+  });
+  repo.addUpstreamCommits("Upstream cites AB#123");
+  begin(repo.sync, START);
+  passCheck(repo.sync);
+  const approve = () => {
+    const receipt = { base: repo.originMain(), reviewed_commit: repo.head(), verdict: "approved" };
+    writeFiles(home, { "review.json": JSON.stringify(receipt) });
+  };
+  return { ...repo, approve };
+}
+
 describe("upstream sync", () => {
   it("does nothing when main already has upstream", () => {
     const repo = fixture({ upToDate: true });
@@ -210,6 +233,38 @@ describe("upstream sync", () => {
     passCheck(repo.sync);
     expect(await land(repo.sync, later(60))).toEqual({ status: "landed", commit: repo.head() });
     expect(repo.originMain()).toBe(repo.head());
+  });
+
+  it("reports missing approval for a managed sync and lands the reviewed merge", async () => {
+    const repo = managedSync();
+    const base = repo.originMain();
+    expect(await land(repo.sync, later(60))).toMatchObject({
+      status: "review-failed",
+      base,
+      commit: repo.head(),
+    });
+    expect(repo.originMain()).toBe(base);
+    repo.approve();
+    expect(await land(repo.sync, later(65))).toEqual({ status: "landed", commit: repo.head() });
+    expect(repo.originMain()).toBe(repo.head());
+  });
+
+  it("requires new approval for a managed sync after verify merges main", async () => {
+    const repo = managedSync();
+    repo.approve();
+    repo.advanceMain({ "elsewhere.txt": "new\n" });
+    const base = repo.originMain();
+    const commit = fastForward(repo.sync, await land(repo.sync, later(60)));
+    passCheck(repo.sync);
+    expect(await land(repo.sync, later(70))).toMatchObject({
+      status: "review-failed",
+      base,
+      commit,
+    });
+    expect(repo.originMain()).toBe(base);
+    repo.approve();
+    expect(await land(repo.sync, later(75))).toEqual({ status: "landed", commit });
+    expect(repo.originMain()).toBe(commit);
   });
 
   it("names the files upstream conflicts on as the checkout spells them", () => {
@@ -528,6 +583,35 @@ describe("upstream sync", () => {
     });
   });
 
+  it("sets CHECK_CHANGED_SLOT_PRIORITY=1 for a leased sync check and honors an explicit caller override", () => {
+    const repo = fixture({ upstream: { "shared.txt": "upstream\n" } });
+    commitFiles(repo.sync, { "shared.txt": "ours\n" }, "ours");
+    const frozen = repo.originMain();
+    expect(begin(repo.sync, START)).toMatchObject({
+      status: "conflicts",
+      conflicts: ["shared.txt"],
+    });
+    commitFiles(repo.sync, { "shared.txt": "resolved\n" }, "resolve conflict");
+    expect(checkCommand(repo.sync, {})).toEqual({
+      args: ["run", "check:changed", frozen],
+      env: { CHECK_CHANGED_TIMEOUT: "3600", CHECK_CHANGED_SLOT_PRIORITY: "1" },
+      covers: { commit: repo.head(), base: frozen },
+    });
+    expect(checkCommand(repo.sync, { CHECK_CHANGED_SLOT_PRIORITY: "0" })).toEqual({
+      args: ["run", "check:changed", frozen],
+      env: { CHECK_CHANGED_TIMEOUT: "3600", CHECK_CHANGED_SLOT_PRIORITY: "0" },
+      covers: { commit: repo.head(), base: frozen },
+    });
+  });
+
+  // With either one the check would run part of the sync, and its pass would cover all of it.
+  it("drops an inherited Windows part from the sync check", () => {
+    const repo = fixture();
+    begin(repo.sync, START);
+    const inherited = { T3_Windows_Check_Part: "tests", T3_WINDOWS_CHECK_TESTS: "a.test.ts" };
+    expect(checkCommand(repo.sync, inherited).env).toEqual(checkCommand(repo.sync, {}).env);
+  });
+
   it("holds once three hours have passed, even when it could land", async () => {
     const repo = fixture();
     const frozen = repo.originMain();
@@ -697,6 +781,7 @@ describe("upstream sync lease", () => {
     const importers = {
       "apps/web/src/relative.ts": 'import { view } from "./lib/view";\n',
       "apps/web/src/aliased.ts": 'import { view } from "~/lib/view";\n',
+      "apps/web/src/started.cjs": 'fork(path.join(__dirname, "lib/view.ts"));\n',
       "apps/server/src/packaged.ts": 'export {\n  thing,\n} from "@t3tools/shared/thing";\n',
     };
     const repo = fixture({

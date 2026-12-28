@@ -8,6 +8,7 @@ const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./g
 
 const PACKAGING_FILES = [
   ".github/actions/build-js-bundle/action.yml",
+  ".github/actions/setup-apt-mirrors/action.yml",
   ".github/scripts/desktop-package-changes.cjs",
   ".github/workflows/desktop-package-fork.yml",
   ".github/workflows/release-desktop.yml",

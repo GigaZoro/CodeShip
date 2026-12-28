@@ -5,22 +5,20 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import * as HostProcess from "../HostProcess.ts";
-import { layerHeldProcessGroups } from "../processGroup.ts";
+import { WindowsJobStartTimeout } from "../windowsJobSpawner.ts";
 import { endingWindowsTrees } from "../windowsProcessTree.ts";
 
 /**
  * A run takes 2 to 9 s. While one Mac stalled every process for some minutes, runs took up to 57 s.
  */
 const TEST_TIMEOUT_MS = 180_000;
-/** For Vitest to close its browser, which leads a process group of its own. */
-const STOP_GRACE = "5 seconds";
 
 interface NestedVitestResult {
   readonly folder: string;
@@ -35,6 +33,8 @@ interface NestedVitestOptions {
   /** Fixture files by name, with the run's Vite config. */
   readonly files: Readonly<Record<string, string>>;
   readonly args?: ReadonlyArray<string>;
+  /** Where the fixtures' folder is made: the system's temp folder, or a folder of the checkout. */
+  readonly parentDir?: string;
 }
 
 /**
@@ -42,7 +42,12 @@ interface NestedVitestOptions {
  * sets their time limit, and `run` from a test, not a hook: only a test's signal ends the run and says
  * what its processes were doing (`timeoutReport.ts`). The other tests then fail with the same reason.
  */
-export const nestedVitest = ({ packageDir, files, args = [] }: NestedVitestOptions) => {
+export const nestedVitest = ({
+  packageDir,
+  files,
+  args = [],
+  parentDir = NodeOS.tmpdir(),
+}: NestedVitestOptions) => {
   vi.setConfig({ testTimeout: TEST_TIMEOUT_MS });
   const ended = new AbortController();
   let folder: string | undefined;
@@ -50,7 +55,8 @@ export const nestedVitest = ({ packageDir, files, args = [] }: NestedVitestOptio
 
   const start = async (testSignal: AbortSignal): Promise<NestedVitestResult> => {
     const root = NodeFS.realpathSync(
-      NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-nested-vitest-")),
+      // A name the repository's .gitignore covers.
+      NodeFS.mkdtempSync(NodePath.join(parentDir, ".vitest-nested-")),
     );
     folder = root;
     for (const [name, content] of Object.entries(files)) {
@@ -76,8 +82,17 @@ export const nestedVitest = ({ packageDir, files, args = [] }: NestedVitestOptio
           process.execPath,
           // Vitest's own choice of reporter differs under an agent and in a GitHub job, where it
           // would add the fixtures' failures to the job's summary.
-          [NodePath.join(vitePlus, "bin/vp"), "test", "run", "--reporter=default", ...args],
-          { cwd: root, extendEnv: true, stdin: "ignore", forceKillAfter: STOP_GRACE },
+          [
+            NodePath.join(import.meta.dirname, "nestedVitestRun.ts"),
+            root,
+            NodePath.join(vitePlus, "bin/vp"),
+            "test",
+            "run",
+            "--reporter=default",
+            ...args,
+          ],
+          // The open stdin tells that process this one is alive.
+          { extendEnv: true, stdin: "pipe" },
         ),
       );
       const read = (name: "stdout" | "stderr") =>
@@ -95,7 +110,8 @@ export const nestedVitest = ({ packageDir, files, args = [] }: NestedVitestOptio
       return status;
     }).pipe(
       Effect.scoped,
-      Effect.provide(layerHeldProcessGroups.pipe(Layer.provideMerge(NodeServices.layer))),
+      Effect.provideService(WindowsJobStartTimeout, Duration.infinity),
+      Effect.provide(NodeServices.layer),
     );
     try {
       return {

@@ -1,39 +1,20 @@
-import type { EnvironmentId, ServerCrashIncident } from "@t3tools/contracts";
-import { formatBytes } from "@t3tools/shared/formatBytes";
+import type { EnvironmentId } from "@t3tools/contracts";
 
 import { t } from "~/i18n";
 
+import { useClientSettings } from "../../hooks/useSettings";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { RelativeTime } from "../RelativeTime";
-import { crashIncidentTitle } from "./CrashDiagnostics.logic";
+import { crashIncidentDetail, crashIncidentTitle } from "./CrashDiagnostics.logic";
 import { DiagnosticsRefreshButton } from "./DiagnosticsRefreshButton";
-import { formatDiagnosticsDuration } from "./DiagnosticsSettings.logic";
 import { SettingsSection } from "./settingsLayout";
 
 const INCIDENT_LIMIT = 5;
 
-function incidentDetail(incident: ServerCrashIncident) {
-  const { signal, exitCode, stalledAtExit, durationMs, anonBytes, fileBytes, slabBytes } = incident;
-  return [
-    signal === undefined ? null : t("Ended by {signal}", { signal }),
-    signal === undefined && exitCode !== undefined && incident.reason === "crash"
-      ? t("Exited with code {code}", { code: exitCode })
-      : null,
-    stalledAtExit ? t("Was frozen when it stopped") : null,
-    incident.type === "scope_exit" && durationMs !== undefined
-      ? t("Ran for {duration}", { duration: formatDiagnosticsDuration(durationMs) })
-      : null,
-    anonBytes === undefined ? null : t("Processes held {bytes}", { bytes: formatBytes(anonBytes) }),
-    fileBytes === undefined ? null : t("File cache {bytes}", { bytes: formatBytes(fileBytes) }),
-    slabBytes === undefined ? null : t("Kernel cache {bytes}", { bytes: formatBytes(slabBytes) }),
-  ]
-    .filter((part) => part !== null)
-    .join(" · ");
-}
-
 /** The newest events that can explain a server crash, hang or dropped connection. */
 export function CrashDiagnostics({ environmentId }: { environmentId: EnvironmentId | null }) {
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const { data, error, isPending, refresh } = useEnvironmentQuery(
     environmentId === null
       ? null
@@ -66,7 +47,7 @@ export function CrashDiagnostics({ environmentId }: { environmentId: Environment
       {incidentRows.length > 0 ? (
         <ul className="divide-y divide-border/60">
           {incidentRows.map(({ incident, key }) => {
-            const detail = incidentDetail(incident);
+            const detail = crashIncidentDetail(incident, timestampFormat);
             return (
               <li
                 key={key}

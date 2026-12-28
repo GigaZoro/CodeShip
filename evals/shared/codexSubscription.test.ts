@@ -54,7 +54,7 @@ it("uses codex's default home when CODEX_HOME is empty", async () => {
   );
 });
 
-it("gives codex the folder it names when no shell expanded the ~ in CODEX_HOME", async () => {
+it("gives codex the folder it names, and says why, when no shell expanded the ~ in CODEX_HOME", async () => {
   vi.stubEnv("CODEX_HOME", "~/.codex");
   NodeFS.writeFileSync(
     NodePath.join(directory, "app-server"),
@@ -62,7 +62,7 @@ it("gives codex the folder it names when no shell expanded the ~ in CODEX_HOME",
   );
   const home = NodePath.resolve("~/.codex");
   await expect(connect()).rejects.toThrow(
-    `The Codex login in ${home} cannot be used: that folder does not exist.`,
+    `The Codex login in ${home} cannot be used: codex does not expand the ~ in CODEX_HOME. Set it to the full path of the home.`,
   );
   expect(NodeFS.readFileSync(NodePath.join(directory, "home"), "utf8")).toBe(home);
 });

@@ -74,9 +74,8 @@ export const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequest
 );
 
 /**
- * Runs `use` in a repository slot. At a full cap it runs `use("user_requested")` instead when the
- * caller's turn `runId` is a person's request, and fails with the cap otherwise. A blocker start
- * either way uses up the caller's own reservation in the project.
+ * At a full cap a person's request bypasses the limit and an agent's first run can wait.
+ * A blocker start uses up the caller's own reservation in the project.
  */
 export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoSlotOrUserRequest")(
   function* <A, E, R>(
@@ -97,14 +96,14 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
       readonly createsWorktree?: boolean;
       readonly caller: ShellOrigin | undefined;
       readonly runId: RunId | null;
+      readonly hold?: (reason: string) => Effect.Effect<A, E, R>;
       readonly use: (
         bypass: "user_requested" | undefined,
         decision?: RepoConcurrencyAdmission.RepoConcurrencyDecision,
       ) => Effect.Effect<A, E, R>;
     } & RepoConcurrencyAdmission.RepoConcurrencyPriorityFields,
   ): Effect.fn.Return<A, E | OrchestratorMcpFailure, R> {
-    // Only the admission's own refusal falls back; a cap failure from inside `use` is its own.
-    let admitted = false;
+    if (Option.isNone(input.admission)) return yield* input.use(undefined);
     const priorityFields: RepoConcurrencyAdmission.RepoConcurrencyPriorityFields =
       input.priority === "blocker"
         ? { priority: "blocker", scopeKey: input.scopeKey }
@@ -120,46 +119,50 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
       input.priority === "blocker" && input.caller !== undefined
         ? yield* isUserRequestedLaunch(input.projections, input.caller, input.runId)
         : undefined;
-    return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-      admission: input.admission,
-      projectId: input.projectId,
-      ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
-      ...(input.delegatingThreadId === undefined
-        ? {}
-        : { delegatingThreadId: input.delegatingThreadId }),
-      ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
-      ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
-      ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
-      ...(input.createsWorktree ? { createsWorktree: true } : {}),
-      ...requester,
-      ...(precheckedUserRequested === true ? { reserveOnRefusal: false } : {}),
-      use: (decision) => {
-        admitted = true;
-        return input.use(undefined, decision);
+    const reserved = yield* input.admission.value.withReservation(
+      {
+        projectId: input.projectId,
+        ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+        ...(input.delegatingThreadId === undefined
+          ? {}
+          : { delegatingThreadId: input.delegatingThreadId }),
+        ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
+        ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
+        ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
+        ...(input.createsWorktree ? { createsWorktree: true } : {}),
+        ...requester,
+        ...(precheckedUserRequested === true ? { reserveOnRefusal: false } : {}),
       },
-    }).pipe(
-      Effect.catchIf(
-        (error): error is OrchestratorMcpFailure =>
-          !admitted && RepoConcurrencyAdmission.isRepoCapacityFull(error),
-        (full) =>
-          Effect.gen(function* () {
-            const requested =
-              precheckedUserRequested ??
-              (input.caller !== undefined &&
-                (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId)));
-            if (!requested) return yield* full;
-            return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-              admission: input.admission,
-              projectId: input.projectId,
-              ...(input.requestedCount === undefined
-                ? {}
-                : { requestedCount: input.requestedCount }),
-              exempt: true,
-              ...requester,
-              use: () => input.use("user_requested"),
-            });
-          }),
-      ),
+      (decision) => input.use(undefined, decision),
+    );
+    if (reserved.admitted) return reserved.value;
+    const full = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(reserved.decision, {
+      canHoldPlace: input.caller !== undefined && input.wakeThreadId === undefined,
+    });
+    if (full.code !== "repo_capacity_full") return yield* full;
+    const requested =
+      precheckedUserRequested ??
+      (input.caller !== undefined &&
+        (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId)));
+    if (requested) {
+      return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+        admission: input.admission,
+        projectId: input.projectId,
+        ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+        exempt: true,
+        ...requester,
+        use: () => input.use("user_requested"),
+      });
+    }
+    // A blocker has its own reservation and wake. Enqueuing a second start would compete with it.
+    if (
+      input.hold === undefined ||
+      input.priority === "blocker" ||
+      !RepoConcurrencyAdmission.holdsAgentStartAtCap(reserved.decision)
+    )
+      return yield* full;
+    return yield* input.hold(
+      RepoConcurrencyAdmission.formatRepoCapHeldStartReason(reserved.decision),
     );
   },
 );

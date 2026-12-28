@@ -119,10 +119,6 @@ test(
 
     await finishImageCompression(browser);
     await app.screenshot("draft-after-stopping-question");
-    await expect(
-      browser.locator(
-        '[data-chat-composer-form="true"] button[aria-label="Preview screenshot.png"]:enabled',
-      ),
-    ).toBeVisible();
+    await expect(composer.getByRole("button", "Preview screenshot.png")).toBeEnabled();
   },
 );

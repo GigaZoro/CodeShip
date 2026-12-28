@@ -1466,6 +1466,11 @@ jobs:
       - uses: ./.github/actions/setup-apt-mirrors
         if: inputs.launch_check && inputs.platform == 'linux'
 
+      # This job runs on a fresh machine with no indexes for the configured mirrors.
+      - name: Refresh Linux packages for the launch check
+        if: inputs.launch_check && inputs.platform == 'linux'
+        run: sudo apt-get update
+
       # A build can package fine and still not open (a missing module in the
       # backend or the bundle). This launches the signed app from the shipped
       # AppImage or DMG on a runner with no signing secrets.

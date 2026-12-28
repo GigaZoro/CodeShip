@@ -22,6 +22,7 @@ import {
   OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ReviewSubject,
+  OrchestrationV2ReviewTargetProblem,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
@@ -123,6 +124,9 @@ import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.t
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderSkills from "../provider/ProviderSkills.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { bootId } from "../environment/ServerEnvironment.ts";
+import { setupRestoredReview, verifyReviewCheckout } from "../project/pinnedWorktreeSetup.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { WorktreeRecreateError } from "../workspace/WorkspaceGuardService.ts";
 import {
@@ -130,7 +134,10 @@ import {
   isCodexWorkspaceRoutingFailure,
 } from "../provider/CodexWorkspaceRouting.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
-import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -153,8 +160,10 @@ import {
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
+import { reviewTargetRefusal } from "./reviewRecord.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { NetworkProbe } from "./NetworkProbe.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { loadAbortToolNodes } from "./RunAbort.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -175,10 +184,12 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
   conversationProviderThreadIds,
   isRestartNoteContinuation,
+  pendingLoopGuardAbort,
   pendingRestartCancelledBackgroundWork,
   promptBackgroundWorkNote,
   RESTART_RESEND_NOTE,
   restartRetryNotices,
+  runAbortNextTurnNote,
   cohortWasStopped,
   pendingStoppedDelegatedTasks,
   stoppedDelegatedTasksNote,
@@ -238,17 +249,15 @@ class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoB
 
 class ReviewCheckoutError extends Schema.TaggedError<ReviewCheckoutError>()("ReviewCheckoutError", {
   required: Schema.String,
-  found: Schema.NullOr(Schema.String),
 }) {
   override get message(): string {
-    const found = this.found === null ? "has no checkout of its own" : `is at ${this.found}`;
-    return `This review is pinned to commit ${this.required}, but the reviewer ${found}.`;
+    return `No checkout is available for this review at ${this.required}.`;
   }
 }
 
 class ExplicitReviewCheckoutError extends Schema.TaggedError<ExplicitReviewCheckoutError>()(
   "ExplicitReviewCheckoutError",
-  { problem: Schema.String },
+  { problem: Schema.String, reason: Schema.optional(OrchestrationV2ReviewTargetProblem) },
 ) {
   override get message(): string {
     return this.problem;
@@ -407,6 +416,7 @@ function unsettledStoppedProviderTurn(
 }
 
 export const isProviderTurnStartError = Schema.is(ProviderTurnStartError);
+const isExplicitReviewCheckoutError = Schema.is(ExplicitReviewCheckoutError);
 const isRecoveredWorktreeSetupError = Schema.is(RecoveredWorktreeSetupError);
 const isProviderStartStepTimeoutError = Schema.is(ProviderStartStepTimeoutError);
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
@@ -480,6 +490,7 @@ const SETUP_REFUSAL_TAGS = [
   "ContextHandoffBudgetError",
   "ContextHandoffBackgroundWorkError",
   "ReviewAssignmentRefusedError",
+  "PinnedSetupError",
 ] as const;
 
 function causedBy(error: unknown, matches: (cause: object) => boolean): boolean {
@@ -495,7 +506,7 @@ function causedBy(error: unknown, matches: (cause: object) => boolean): boolean 
  * The provider refused the start before the prompt reached it, by its own report. A Claude query
  * that ends before the turn attaches (such as a rejected resume point) never received it either.
  */
-const refusedBeforePrompt = (error: unknown): boolean =>
+export const refusedBeforePrompt = (error: unknown): boolean =>
   causedBy(
     error,
     (cause) =>
@@ -901,6 +912,7 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const mcpSessions = yield* Effect.serviceOption(McpProviderSessions);
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const networkProbe = yield* NetworkProbe;
     const instances = yield* Effect.serviceOption(ProviderInstanceRegistry);
     const manualProof = Effect.fn("ProviderTurnStartService.manualProof")(function* (
       run: OrchestrationV2Run,
@@ -976,6 +988,7 @@ export const layer: Layer.Layer<
           readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
           readonly itemProviderThreadId: OrchestrationV2Run["providerThreadId"];
           readonly item:
+            | null
             | Pick<
                 Extract<OrchestrationV2TurnItem, { type: "error" }>,
                 "type" | "title" | "failure"
@@ -991,30 +1004,33 @@ export const layer: Layer.Layer<
         const { now, status } = input;
         const nodeId = rootNode?.id ?? run.rootNodeId;
         const started = input.startedAt === undefined ? {} : { startedAt: input.startedAt };
-        const item: OrchestrationV2TurnItem = {
-          id: idAllocator.derive.runSignalTurnItem({ runId: run.id, signal: input.signal }),
-          threadId: projection.thread.id,
-          runId: run.id,
-          nodeId,
-          providerThreadId: input.itemProviderThreadId,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal:
-            Math.max(
-              0,
-              ...projection.turnItems
-                .filter((candidate) => candidate.runId === run.id)
-                .map((candidate) => candidate.ordinal),
-            ) + 1,
-          status,
-          startedAt: now,
-          completedAt: now,
-          updatedAt: now,
-          ...input.item,
-        };
+        const item: OrchestrationV2TurnItem | null =
+          input.item === null
+            ? null
+            : {
+                id: idAllocator.derive.runSignalTurnItem({ runId: run.id, signal: input.signal }),
+                threadId: projection.thread.id,
+                runId: run.id,
+                nodeId,
+                providerThreadId: input.itemProviderThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal:
+                  Math.max(
+                    0,
+                    ...projection.turnItems
+                      .filter((candidate) => candidate.runId === run.id)
+                      .map((candidate) => candidate.ordinal),
+                  ) + 1,
+                status,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                ...input.item,
+              };
         const eventPayloads = [
-          { type: "turn-item.updated", payload: item },
+          ...(item === null ? [] : [{ type: "turn-item.updated" as const, payload: item }]),
           { type: "run.updated", payload: { ...run, status, ...started, completedAt: now } },
           ...(attempt === undefined
             ? []
@@ -1050,7 +1066,7 @@ export const layer: Layer.Layer<
           }),
         );
         const recovery =
-          item.type === "error" && status === "failed"
+          item?.type === "error" && status === "failed"
             ? yield* planRoutingRecovery(projection.thread, run, item.failure, now)
             : undefined;
         const written = yield* eventSink.writeIfRunCurrent({
@@ -2188,6 +2204,27 @@ export const layer: Layer.Layer<
           cause: `Run ${runId} is missing its execution projection state.`,
         });
       }
+      // A pending start may have been admitted before the queue checked for superseded resumes.
+      // The starting run itself already counts as executed.
+      if (
+        run.manualContinuationOfRunId !== undefined &&
+        attempt.reason === "initial" &&
+        projection.runs.some((source) => source.id === run.manualContinuationOfRunId) &&
+        latestExecutedRun(projection.runs.filter((other) => other.id !== run.id))?.id !==
+          run.manualContinuationOfRunId
+      ) {
+        return yield* settleUnstartedRun(
+          { projection, run, attempt, rootNode },
+          {
+            signal: "superseded-resume",
+            status: "cancelled",
+            now: yield* DateTime.now,
+            providerInstanceId: run.providerInstanceId,
+            itemProviderThreadId: run.providerThreadId,
+            item: null,
+          },
+        );
+      }
       if (
         carriedSideChatHandoffs.length > 0 &&
         run.freshContext === true &&
@@ -2508,6 +2545,46 @@ export const layer: Layer.Layer<
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
       const { worktreePath, branch } = projection.thread;
+      const { lineage, forkedFrom, delegatedFrom } = projection.thread;
+      const parentTask =
+        lineage.relationshipToParent === "subagent" &&
+        lineage.parentThreadId !== null &&
+        forkedFrom?.type === "node"
+          ? { threadId: lineage.parentThreadId, id: run.delegatedTaskId ?? forkedFrom.nodeId }
+          : undefined;
+      // A review delegated here from a linked environment names its pinned commit itself.
+      const linkedReviewHead = delegatedFrom?.reviewHead;
+      const subject: OrchestrationV2ReviewSubject | undefined =
+        run.ordinal !== 1 || run.outputSchema === undefined
+          ? undefined
+          : linkedReviewHead !== undefined
+            ? { head: linkedReviewHead }
+            : parentTask === undefined
+              ? undefined
+              : (yield* projectionStore.getThreadRecords(parentTask.threadId, ["subagents"], {
+                  subagentIds: [parentTask.id],
+                })).subagents.find((task) => task.id === parentTask.id)?.review?.subject;
+
+      const reviewSetup = run.reviewSetup;
+      const needsReviewSetup =
+        subject !== undefined && (subject.path === undefined || subject.pinnedWorktree);
+      if (
+        (reviewSetup || needsReviewSetup) &&
+        (!reviewSetup?.ready ||
+          reviewSetup.head !== subject?.head ||
+          reviewSetup.bootId !== bootId ||
+          !worktreePath)
+      ) {
+        const error = new WorktreeSetupTracker.PinnedSetupError({
+          message: "No current setup result for this review checkout. Start a fresh review.",
+        });
+        yield* settleStartFailure({
+          signal: "worktree-setup-failure",
+          title: "Review setup could not be verified",
+          error,
+        });
+        return;
+      }
       const runPlainWorktreeSetup = (recreated: {
         readonly project: NonNullable<
           Parameters<
@@ -2519,6 +2596,28 @@ export const layer: Layer.Layer<
         worktreeSetup: Effect.gen(function* () {
           const setupResult = yield* Effect.result(
             Effect.gen(function* () {
+              if (reviewSetup) {
+                const askerId = message.senderThreadId ?? projection.thread.id;
+                const reviewSetupAllowed = TaskFolders.projectCommandsForRequester(
+                  projection.thread.linkOrigin,
+                  projectionStore.getThreadShell(askerId),
+                  serverSettings.managedPolicy?.limits?.maxRuntimeMode,
+                ).pipe(Effect.map((policy) => policy === "permitted"));
+                return yield* setupRestoredReview(
+                  setupTracker,
+                  setupScripts,
+                  workspaceGuard,
+                  {
+                    threadId: projection.thread.id,
+                    project: recreated.project,
+                    worktreePath: recreated.worktreePath,
+                    head: reviewSetup.head,
+                    reviewSetupAllowed,
+                  },
+                  path,
+                  fileSystem,
+                );
+              }
               const setup = yield* setupScripts.runForThread({
                 threadId: projection.thread.id,
                 projectId: recreated.project.id,
@@ -2679,6 +2778,7 @@ export const layer: Layer.Layer<
         const guarded = yield* Effect.result(
           workspaceGuard.ensure(projection.thread, {
             entryPoint: "turn-start",
+            reviewHead: reviewSetup?.head,
             readOnly,
             explicitRetry,
           }),
@@ -2690,6 +2790,17 @@ export const layer: Layer.Layer<
         if (guarded.success._tag === "recovered") {
           plainRecreated = guarded.success;
         } else if (guarded.success._tag === "reserved") {
+          // A release receipt owns a different restoration plan, including its own hooks and setup.
+          if (reviewSetup) {
+            yield* failRecovery(
+              new WorkspaceGuard.WorkspaceMissingDiagnostic({
+                reason: "release_held",
+                worktreePath,
+                branch,
+              }),
+            );
+            return;
+          }
           const recreateResult = yield* Effect.result(
             recreateMissingWorktree({
               thread: projection.thread,
@@ -2799,30 +2910,9 @@ export const layer: Layer.Layer<
         return runPlainWorktreeSetup(recreated);
       }
       // Every start passes here, whatever prepared, released or recreated the checkout.
-      const { lineage, forkedFrom, delegatedFrom } = projection.thread;
-      const parentTask =
-        lineage.relationshipToParent === "subagent" &&
-        lineage.parentThreadId !== null &&
-        forkedFrom?.type === "node"
-          ? { threadId: lineage.parentThreadId, id: run.delegatedTaskId ?? forkedFrom.nodeId }
-          : undefined;
-      // A review delegated here from a linked environment names its pinned commit itself.
-      const linkedReviewHead = delegatedFrom?.reviewHead;
-      if (
-        run.outputSchema !== undefined &&
-        (linkedReviewHead !== undefined || parentTask !== undefined)
-      ) {
+      if (subject !== undefined) {
         const verified = yield* Effect.result(
           Effect.gen(function* () {
-            const subject: OrchestrationV2ReviewSubject | undefined =
-              linkedReviewHead !== undefined
-                ? { head: linkedReviewHead }
-                : parentTask === undefined
-                  ? undefined
-                  : (yield* projectionStore.getThreadRecords(parentTask.threadId, ["subagents"], {
-                      subagentIds: [parentTask.id],
-                    })).subagents.find((task) => task.id === parentTask.id)?.review?.subject;
-            if (subject === undefined) return;
             const required = subject.head;
             if (subject.path !== undefined) {
               if (!subject.pinnedWorktree) {
@@ -2830,7 +2920,12 @@ export const layer: Layer.Layer<
                   path: subject.path,
                   head: required,
                 });
-                if (problem !== null) return yield* new ExplicitReviewCheckoutError({ problem });
+                if (problem !== null) {
+                  return yield* new ExplicitReviewCheckoutError({
+                    reason: problem,
+                    problem: reviewTargetRefusal(problem, required, "coordinator"),
+                  });
+                }
                 return;
               }
               const target = yield* gitWorkflow.resolveCommit({
@@ -2844,17 +2939,19 @@ export const layer: Layer.Layer<
               }
             }
             const cwd = projection.thread.worktreePath;
-            const found =
-              cwd === null
-                ? null
-                : (yield* gitWorkflow.resolveCommit({ cwd, revision: "HEAD" })).commitSha;
-            if (found !== required) return yield* new ReviewCheckoutError({ required, found });
+            if (cwd === null) return yield* new ReviewCheckoutError({ required });
+            const project = yield* projects.getById(projection.thread.projectId);
+            if (Option.isNone(project)) return yield* new ReviewCheckoutError({ required });
+            yield* verifyReviewCheckout(workspaceGuard, project.value.workspaceRoot, cwd, required);
           }),
         );
         if (verified._tag === "Failure") {
           if (retriesLater(verified.failure)) return yield* verified.failure;
           yield* settleStartFailure({
-            signal: "review-checkout-mismatch",
+            signal:
+              (isExplicitReviewCheckoutError(verified.failure)
+                ? verified.failure.reason
+                : undefined) ?? "review-checkout-mismatch",
             title: "Review checkout is not at the pinned commit",
             error: verified.failure,
             message: verified.failure.message,
@@ -2910,11 +3007,15 @@ export const layer: Layer.Layer<
           // The run already ended without stopping its provider — a failed start, an
           // ignored Stop, or an interrupt that never confirmed. Recover that exact
           // turn before reusing its native conversation.
+          const abandonedRun = abandonedTurns.at(-1)?.run;
           const recovered = yield* Effect.result(
             liveSession.value.interruptTurn({
               providerThread,
               providerTurnId: abandonedTurn.id,
               requestRuntimeRestart: true,
+              ...(abandonedRun?.abort?.cause.kind === "loop_guard"
+                ? { cause: "loop-guard" as const }
+                : {}),
             }),
           );
           if (recovered._tag === "Failure") {
@@ -3862,12 +3963,46 @@ export const layer: Layer.Layer<
         const { runs: currentRuns } = yield* projectionStore.getThreadRecords(input.threadId, [
           "runs",
         ]);
+        const conversation = conversationProviderThreadIds(
+          providerThread,
+          projection.providerThreads,
+        );
+        let deferredNoteMessageIdSet: ReadonlySet<string> | undefined;
+        const deferredNoteMessageIds = () =>
+          (deferredNoteMessageIdSet ??= new Set(
+            projection.messages
+              .filter(
+                (candidate) =>
+                  isSlashCommandMessage(candidate) ||
+                  isCompactionCommandMessage(candidate) ||
+                  (goalDriver && parseGoalCommand(candidate) !== null),
+              )
+              .map((candidate) => candidate.id),
+          ));
+        const providerBufferedWake =
+          sessionWasLive && message.createdBy === "agent" && message.creationSource === "provider";
+        const skipLoopGuardNote = slashCommand || providerBufferedWake;
+        const guardAbortSource = skipLoopGuardNote
+          ? undefined
+          : pendingLoopGuardAbort({
+              runs: currentRuns,
+              providerTurns: projection.providerTurns,
+              compactionMessageIds: deferredNoteMessageIds,
+              run,
+              attempts: projection.attempts,
+              conversation,
+              handoffSourceProviderThreadIds: new Set(
+                handoffs.flatMap((handoff) => handoff.fromProviderThreadIds),
+              ),
+            });
+        const guardAbortNote =
+          guardAbortSource === undefined ? "" : (runAbortNextTurnNote(guardAbortSource) ?? "");
         // Text a continuation carries beyond the bare resume prompt, such as the ids of delegated
         // tasks its cut turn started, reaches the agent only when the turn is sent as a prompt.
         const noteContinuation =
           (run.restartContinuationOfRunId !== undefined &&
-            message.text !== CONTINUE_PROMPT &&
-            !isCompactionCommandMessage(message)) ||
+            (guardAbortNote !== "" ||
+              (message.text !== CONTINUE_PROMPT && !isCompactionCommandMessage(message)))) ||
           isRestartNoteContinuation(
             run,
             currentRuns,
@@ -3877,32 +4012,17 @@ export const layer: Layer.Layer<
         // A wake may drain output its session buffered instead of sending this text, and a
         // continuation without a note may resume natively: neither is sure to tell the agent.
         const sendsNoPrompt =
-          (sessionWasLive &&
-            message.createdBy === "agent" &&
-            message.creationSource === "provider") ||
+          providerBufferedWake ||
           (run.restartContinuationOfRunId !== undefined && !noteContinuation);
         const owedBackgroundWork = sendsNoPrompt
           ? []
           : pendingRestartCancelledBackgroundWork({
               runs: currentRuns,
               providerTurns: projection.providerTurns,
-              compactionMessageIds: () =>
-                new Set(
-                  projection.messages
-                    .filter(
-                      (candidate) =>
-                        isSlashCommandMessage(candidate) ||
-                        isCompactionCommandMessage(candidate) ||
-                        (goalDriver && parseGoalCommand(candidate) !== null),
-                    )
-                    .map((candidate) => candidate.id),
-                ),
+              compactionMessageIds: deferredNoteMessageIds,
               run,
               attempts: projection.attempts,
-              conversation: conversationProviderThreadIds(
-                providerThread,
-                projection.providerThreads,
-              ),
+              conversation,
             });
         const backgroundWorkNote = promptBackgroundWorkNote(
           owedBackgroundWork,
@@ -3940,6 +4060,7 @@ export const layer: Layer.Layer<
         recoveryNotices.delete(projection.thread.id);
         const restartNote = [
           recoveryNotice ?? "",
+          guardAbortNote,
           backgroundWorkNote.text,
           stoppedTasks.length === 0 ? "" : stoppedDelegatedTasksNote(stoppedTasks),
           restartRetryNotices(run.id, projection.turnItems).at(-1)?.delivery === "unconfirmed"
@@ -5040,6 +5161,7 @@ export const layer: Layer.Layer<
           loadedProviderThread,
           userText,
           slashCommand,
+          skipLoopGuardNote,
           goalCommand,
           noteContinuation,
           backgroundWorkNote,
@@ -5075,6 +5197,7 @@ export const layer: Layer.Layer<
           loadedProviderThread,
           userText,
           slashCommand,
+          skipLoopGuardNote,
           noteContinuation,
           backgroundWorkNote,
           restartNote,
@@ -5153,8 +5276,9 @@ export const layer: Layer.Layer<
           createdAt: activeProviderThread.createdAt,
           updatedAt: now,
         };
+        const { restartDeliveryUnconfirmed: _unconfirmed, ...startingRun } = activeRun;
         const runningRun: OrchestrationV2Run = {
-          ...activeRun,
+          ...startingRun,
           providerThreadId: runningProviderThread.id,
           status: "running",
           startedAt: activeRun.startedAt ?? now,
@@ -5162,7 +5286,11 @@ export const layer: Layer.Layer<
         // A login can change while the native session opens. Only matching cached
         // observations can attribute this attempt. Never inherit proof from a retry.
         const afterOpen = beforeOpen ? yield* manualProof(runningRun, activeAttempt) : null;
-        const { quotaCalibrationBinding: _oldProof, ...pendingAttempt } = activeAttempt;
+        const {
+          quotaCalibrationBinding: _oldProof,
+          loopGuardNoteSkipped: _oldLoopGuardNoteSkipped,
+          ...pendingAttempt
+        } = activeAttempt;
         const runningAttempt: OrchestrationV2RunAttempt = {
           ...pendingAttempt,
           ...(afterOpen &&
@@ -5178,6 +5306,7 @@ export const layer: Layer.Layer<
             : { nativeThreadId: runningProviderThread.nativeThreadRef.nativeId }),
           // Recorded with the start: only a completed turn of this attempt proves the agent read it.
           backgroundWorkNote: backgroundWorkNote.told,
+          ...(skipLoopGuardNote ? { loopGuardNoteSkipped: true as const } : {}),
           status: "running",
           startedAt: now,
           startedModes: {
@@ -5565,6 +5694,8 @@ export const layer: Layer.Layer<
                               registry: providerRegistry.value,
                             }),
                           ),
+                          // The adapter runs this check, so its own context would supply the default probe.
+                          Effect.provideService(NetworkProbe, networkProbe),
                         )
                     ).pipe(
                       Effect.mapError((cause) =>
@@ -5659,6 +5790,9 @@ export const layer: Layer.Layer<
         session,
         prepareTurn,
         run: runningRun,
+        previousStartedAt: activeRun.startedAt,
+        previousRestartDeliveryUnconfirmed: activeRun.restartDeliveryUnconfirmed,
+        isPrePromptStartFailure: refusedBeforePrompt,
         rootNode: runningRootNode,
         checkpointScope,
         providerThread: runningProviderThread,
@@ -5766,10 +5900,18 @@ export const layer: Layer.Layer<
         if (providerTurn?.nativeTurnRef == null) {
           return yield* notAdoptable(`Run ${run.id} has no running provider turn to take over.`);
         }
+        const runProviderTurns = projection.providerTurns.filter(
+          (turn) => turn.runAttemptId === attempt.id && turn.providerThreadId === providerThread.id,
+        );
         const turnItems = projection.turnItems.filter(
           (item) => item.providerTurnId === providerTurn.id,
         );
-        const toolNodes = yield* loadAbortToolNodes(projectionStore, run, providerTurn, turnItems);
+        const toolNodes = yield* loadAbortToolNodes(
+          projectionStore,
+          run,
+          runProviderTurns,
+          projection.turnItems,
+        );
         const providerSessionId = providerThread.providerSessionId;
         const runtimePolicyResolved = yield* runtimePolicy
           .resolve({ thread: projection.thread, modelSelection: run.modelSelection, run })
@@ -5845,6 +5987,8 @@ export const layer: Layer.Layer<
             providerSessionId,
             session,
             run,
+            previousStartedAt: run.startedAt,
+            isPrePromptStartFailure: refusedBeforePrompt,
             rootNode,
             checkpointScope,
             providerThread,
@@ -5884,10 +6028,7 @@ export const layer: Layer.Layer<
               toolNodes,
               turnItems,
               runtimeRequests: pendingRequests,
-              runProviderTurns: projection.providerTurns.filter(
-                (turn) =>
-                  turn.runAttemptId === attempt.id && turn.providerThreadId === providerThread.id,
-              ),
+              runProviderTurns,
               runTurnItems: projection.turnItems,
             },
           })

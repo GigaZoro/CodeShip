@@ -251,7 +251,7 @@ function ScopedUsageResetRedeemerSettings() {
         serverScoped
         settingKeys={["redeemUsageResets"]}
         description={t(
-          "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below or the reset would otherwise expire unused.",
+          "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below.",
         )}
         control={
           <ScopedSwitch
@@ -270,7 +270,7 @@ function ScopedUsageResetRedeemerSettings() {
           serverScoped
           settingKeys={["maxPlanResetWaitHours"]}
           description={t(
-            "A limit whose plan reset is this close is waited out and keeps its banked reset.",
+            "A limit whose plan reset is this close is waited out and uses no banked reset, even one about to expire.",
           )}
           control={
             <WholeNumberInput

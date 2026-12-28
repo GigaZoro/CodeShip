@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
+import snapshot from "./anthropicRates.json" with { type: "json" };
 import { cursorRateModel } from "@t3tools/provider-cursor/server/accountUsage";
 import type { UsageSpeed } from "@t3tools/provider-core/server/usage";
 import {
@@ -33,6 +34,26 @@ describe("usage pricing", () => {
     totals,
     reportedCostUsd,
     speed,
+  });
+
+  it("retains complete first-party prices, including dated ids, fast mode, long contexts and one-hour cache writes", () => {
+    const table = parseRateTable(snapshot.models);
+    expect([...table.keys()]).toEqual(Object.keys(snapshot.models));
+    expect(
+      Object.values(snapshot.models).every((entry) => entry.litellm_provider === "anthropic"),
+    ).toBe(true);
+    expect(lookupRate(table, "claude-haiku-4-5-20251001")?.cacheCreation1hCostPerToken).toBe(2e-6);
+    expect(lookupRate(table, "claude-haiku-4-5-20990101")).toBeNull();
+    expect(lookupRate(table, "claude-haiku-5-5[future]")).toBeNull();
+    expect(lookupRate(table, "claude-haiku-5-5[1m]-20990101")).toBeNull();
+    expect(lookupRate(table, "claude-haiku-5-5[1M]")).toEqual(
+      lookupRate(table, "claude-haiku-5-5"),
+    );
+    const opus = lookupRate(table, "claude-opus-5-5")!;
+    expect(opus.fast?.inputCostPerToken).toBe(2 * opus.inputCostPerToken);
+    const haiku = lookupRate(table, "claude-haiku-5-5")!;
+    expect(haiku.contextTiers[0]?.thresholdTokens).toBe(100_000);
+    expect(haiku.contextTiers[0]?.rate.cacheCreation1hCostPerToken).toBe(1e-6);
   });
 
   it("uses custom token rates ahead of public and provider-reported costs", () => {

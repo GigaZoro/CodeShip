@@ -182,6 +182,8 @@
     },
     "packages/shared": {
       "includeEntryExports": true,
+      // nestedVitest.ts starts it as its own process.
+      "entry": ["src/testing/nestedVitestRun.ts"],
       // Loaded directly by .github/scripts/process-tree.cjs outside the --workspace exports scope.
       "ignoreIssues": { "src/windowsProcessTreeScript.ts": ["exports"] },
     },
