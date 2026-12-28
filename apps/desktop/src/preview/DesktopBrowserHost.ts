@@ -132,6 +132,11 @@ interface GuestActivity {
   opener: GuestOpener;
   /** Who used it last; null while nobody has. */
   usedBy: GuestUser | null;
+  /**
+   * Input on its way to the page, which has to hear first that its file requests go to the server.
+   * It is nobody's use until it gets there, as it may never do.
+   */
+  readonly arriving: Set<symbol>;
   /** The server tab it shows, which it stays while devtools hold its debugger. */
   tabKey: DesktopBrowserTabKey | null;
   /** Input the page may still be busy with; until it is not, a press it reports can be this one. */
@@ -332,11 +337,15 @@ export class DesktopBrowserHost extends Context.Service<
     readonly setShown: (key: DesktopBrowserTabKey, shown: boolean | undefined) => void;
     /** Whether the client draws the guest at full detail while it is captured. */
     readonly setCaptureDrawn: (key: DesktopBrowserTabKey, drawn: boolean | undefined) => void;
-    /** Says who opened a guest, and which server tab it shows, if any. */
+    /**
+     * Says who opened a guest, and which server tab it shows, if any. One that takes the place of
+     * another in its tab, such as a crashed one, still follows whoever used that one last.
+     */
     readonly claimGuest: (
       source: Electron.WebContents,
       opener: GuestOpener,
       tabKey?: DesktopBrowserTabKey,
+      replaced?: Electron.WebContents,
     ) => void;
     /** Undefined for a page that is no browser tab's. */
     readonly guestOpener: (source: Electron.WebContents) => GuestOpener | undefined;
@@ -427,6 +436,7 @@ export const make = Effect.gen(function* () {
       source,
       opener: "person",
       usedBy: null,
+      arriving: new Set(),
       tabKey: null,
       relayedInput: new Set(),
       sendingInput: false,
@@ -469,6 +479,8 @@ export const make = Effect.gen(function* () {
   /** Every use is told here: who used the page last decides where file requests go and what is heard. */
   const used = (activity: GuestActivity, by: GuestUser, newPage = false) => {
     activity.usedBy = by;
+    // What is still on its way asks again before it gets there.
+    activity.arriving.clear();
     syncFileRequests(activity);
     if (by === "viewer") return;
     runFork(PubSub.publish(acts, { source: activity.source, by, newPage }));
@@ -584,16 +596,16 @@ export const make = Effect.gen(function* () {
   };
   /**
    * A page opens a file picker up to seconds after the press that led to it, and only Chromium
-   * knows when. So this window shows one only while the person at it leads the page. Otherwise the
-   * server takes the request, for the agent or a viewer to answer. One that left answers none, and
-   * the page then waits until the person here leads it.
+   * knows when. So this window shows one only while the person at it leads the page and no relay is
+   * about to give it input. Otherwise the server takes the request, for the agent or a viewer to
+   * answer. One that left answers none, and the page then waits until the person here leads it.
    */
   const syncFileRequests = (activity: GuestActivity) => {
     const requests = [...fileRequests.values()].find(
       ({ debuggee }) => debuggee.webContents === activity.source,
     );
     if (!requests || requests.sessions.size === 0) return;
-    const taken = leaderOf(activity) !== "person";
+    const taken = activity.arriving.size > 0 || leaderOf(activity) !== "person";
     if (taken === requests.taken) return;
     requests.taken = taken;
     const change = Promise.all(
@@ -1051,20 +1063,17 @@ export const make = Effect.gen(function* () {
       method: string,
       params: Record<string, unknown>,
       sessionId: string | undefined,
-      {
-        owner,
-        by,
-        acted,
-      }: Pick<RelayedInput, "by"> & {
-        readonly owner: string | undefined;
-        readonly acted: () => void;
-      },
+      { owner, by }: Pick<RelayedInput, "by"> & { readonly owner: string | undefined },
     ) => {
+      const arrival = Symbol(method);
       const ready = async () => {
         for (;;) {
           if (!connected(owner)) throw new Error("The preview connection that sent this closed.");
           if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
-          acted();
+          if (by !== null) {
+            activity.arriving.add(arrival);
+            syncFileRequests(activity);
+          }
           if (tab.fileRequests.change === null) return;
           await tab.fileRequests.change;
         }
@@ -1072,6 +1081,9 @@ export const make = Effect.gen(function* () {
       const deliver: InputDelivery = async (dispatch) => {
         // Asked again: all of it can change while the input waits its turn.
         await ready();
+        // Only now is it someone's act: until here a closed connection could still stop it.
+        activity.relayedAt = performance.now();
+        if (by !== null) used(activity, by);
         if (method === "Input.dispatchKeyEvent" && KEY_PRESS.has(params["type"])) {
           activity.personShortcuts.delete(chordOf(params["key"], params["modifiers"]));
         }
@@ -1109,19 +1121,23 @@ export const make = Effect.gen(function* () {
           throw cause;
         }
       };
-      // The page's focus decides how typed input goes there, so it is read after this wait.
-      if (method.startsWith("Input.")) await ready();
-      const result = await sendPageCommand(
-        webContents,
-        debuggee,
-        method,
-        params,
-        sessionId,
-        routeMouse,
-        deliver,
-      );
-      if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
-      return result;
+      try {
+        // The page's focus decides how typed input goes there, so it is read after this wait.
+        if (method.startsWith("Input.")) await ready();
+        const result = await sendPageCommand(
+          webContents,
+          debuggee,
+          method,
+          params,
+          sessionId,
+          routeMouse,
+          deliver,
+        );
+        if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
+        return result;
+      } finally {
+        if (activity.arriving.delete(arrival)) syncFileRequests(activity);
+      }
     };
     /** Viewers and recordings stream; the agent's own sessions never do. */
     const streamingOwners = new Set<string>();
@@ -1159,15 +1175,9 @@ export const make = Effect.gen(function* () {
             return listenForFileRequests(tab.fileRequests, sessionId, params["enabled"] === true);
           }
           // Scripts and navigations are the server's own too: `agentStep` tells which are the agent's.
-          const acts = method.startsWith("Input.");
           const fromAgent = owner === undefined || !streamingOwners.has(owner);
           const by = fromAgent ? "agent" : POINTER_TRAVEL.has(params["type"]) ? null : "viewer";
-          const acted = () => {
-            activity.relayedAt = performance.now();
-            if (by !== null) used(activity, by);
-          };
           if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
-          if (acts) acted();
           // Waits for focus emulation; insertText and other non-CDP input would not queue behind it.
           const forward = (current?: () => boolean) => {
             const change = tab.focusChange;
@@ -1175,7 +1185,7 @@ export const make = Effect.gen(function* () {
             const sendUnlessStale = () =>
               stale()
                 ? Promise.reject(new Error("The page this screenshot was for has moved on."))
-                : send(method, params, sessionId, { owner, by, acted });
+                : send(method, params, sessionId, { owner, by });
             const run = () =>
               current === undefined || stale()
                 ? sendUnlessStale()
@@ -1514,10 +1524,13 @@ export const make = Effect.gen(function* () {
     source: Electron.WebContents,
     opener: GuestOpener,
     tabKey: DesktopBrowserTabKey | null = null,
+    replaced: Electron.WebContents | null = null,
   ) => {
     const activity = activityOf(source);
     activity.opener = opener;
     activity.tabKey = tabKey;
+    // It goes on with the page of the one it replaces, unless someone used it before it was claimed.
+    activity.usedBy ??= (replaced && guests.get(replaced)?.usedBy) ?? null;
     // Its first page can have asked already.
     reportPersonAnswers(source);
     syncFileRequests(activity);

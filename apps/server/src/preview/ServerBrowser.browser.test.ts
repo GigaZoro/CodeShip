@@ -857,6 +857,10 @@ it.effect.each([
         const send = cdp.send.getMockImplementation()!;
         cdp.send.mockImplementation((method, input) => {
           if (method === "Page.reload") leaves(method);
+          // A page that is still busy gets a second to answer this first.
+          if ((input as { expression?: string } | undefined)?.expression === "0") {
+            desktopActs.push("page answers");
+          }
           return send(method, input);
         });
       }
@@ -866,7 +870,24 @@ it.effect.each([
       else yield* manager.adjust({ threadId: scope.thread.threadId, tabId, hardReload: true });
       yield* Effect.promise(() => left.promise);
 
-      expect(desktopActs).toEqual(["viewer acts", act]);
+      expect(desktopActs).toEqual(["page answers", "viewer acts", act]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { what: "an address it cannot open", message: { type: "navigate", url: "mailto:a@example.com" } },
+  { what: "Back on the first page", message: { type: "history", delta: -1 } },
+  { what: "Forward on the last page", message: { type: "history", delta: 1 } },
+  { what: "a choice from a menu that is gone", message: { type: "selectMenu", id: "1", index: 0 } },
+])("tells the desktop nothing of what a viewer asks that does nothing: $what", ({ message }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { viewer } = yield* openDesktopViewer;
+      yield* viewer.input({ type: "takeControl" });
+      desktopActs.length = 0;
+      yield* Effect.exit(viewer.input(message));
+      expect(desktopActs).toEqual([]);
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -3873,11 +3894,13 @@ it.effect("tells the desktop that a viewer picks files before the page gets them
       const { tabId, viewer, context } = yield* openDesktopViewer;
       yield* viewer.input({ type: "takeControl" });
       context.page.setChooserFiles.mockImplementation(async () => void desktopActs.push("files"));
-      const pick = (files: ReadonlyArray<string>) =>
+      const giveBack = viewer.input({ type: "releaseControl" });
+      const pick = (files: ReadonlyArray<string>, meanwhile = Effect.void) =>
         Effect.gen(function* () {
           context.page.openFileChooser();
           let offered = yield* Queue.take(viewer.output);
           while (offered._tag !== "fileChooser") offered = yield* Queue.take(viewer.output);
+          yield* meanwhile;
           desktopActs.length = 0;
           return yield* browser.answerFileChooser({
             threadId: scope.thread.threadId,
@@ -3894,9 +3917,14 @@ it.effect("tells the desktop that a viewer picks files before the page gets them
       expect(desktopActs).toEqual([]);
 
       // The viewer gave the page back meanwhile, and the picker with it.
-      onViewerActed = viewer.input({ type: "releaseControl" });
-      expect(yield* pick(["b.csv"])).toBe(false);
-      expect(desktopActs).toEqual(["viewer acts"]);
+      expect(yield* pick(["b.csv"], giveBack)).toBe(false);
+      expect(desktopActs).toEqual([]);
+
+      // Once the desktop heard of the files, nothing keeps them from the page.
+      yield* viewer.input({ type: "takeControl" });
+      onViewerActed = giveBack;
+      expect(yield* pick(["c.csv"])).toBe(true);
+      expect(desktopActs).toEqual(["viewer acts", "files"]);
     }),
   ).pipe(Effect.provide(layer)),
 );

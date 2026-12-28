@@ -323,6 +323,20 @@ const makeDebuggee = (
 // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
 const settle = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
 
+/** Ends the session of the viewer below; the server and its other sessions stay. */
+const viewerLeaves = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
+  host.handleCommandLine(
+    encodeJson({
+      type: "cdp",
+      ...key,
+      message: encodeJson({
+        id: 1_001,
+        method: "Target.detachFromTarget",
+        params: { sessionId: "t3-preview-page-1" },
+      }),
+    }),
+  );
+
 /** A person's viewer, which streams the page; returns how it sends input. */
 const connectViewer = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   Effect.gen(function* () {
@@ -2070,6 +2084,7 @@ describe("DesktopBrowserHost", () => {
       yield* command(host, 1, "DOM.getDocument");
       expect(host.personLedPage(debuggee.tab.webContents)).toBe(true);
       yield* command(host, 2, "Input.dispatchMouseEvent");
+      yield* settle;
       expect(host.personLedPage(debuggee.tab.webContents)).toBe(false);
     }),
   );
@@ -2187,7 +2202,10 @@ describe("DesktopBrowserHost", () => {
   /** An open page whose server listens for its file requests, as Playwright does. */
   const uploadPage = (
     opener: DesktopBrowserHost.GuestOpener,
-    options: Parameters<typeof makeDebuggee>[0] = {},
+    {
+      annotating,
+      ...options
+    }: Parameters<typeof makeDebuggee>[0] & { readonly annotating?: () => boolean } = {},
   ) =>
     Effect.gen(function* () {
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
@@ -2195,7 +2213,7 @@ describe("DesktopBrowserHost", () => {
       const host = yield* makeDrawnHost;
       const debuggee = makeDebuggee(options);
       host.claimGuest(debuggee.tab.webContents, opener);
-      host.attach(key, debuggee.tab);
+      host.attach(key, { ...debuggee.tab, ...(annotating && { annotating }) });
       const listen = (sessionId: string, enabled = true) =>
         host
           .handleCommandLine(
@@ -2548,17 +2566,7 @@ describe("DesktopBrowserHost", () => {
       yield* viewer(4, "Input.dispatchMouseEvent", "mousePressed");
       yield* settle;
       expect(debuggee.sent.at(-1)).toBe(3);
-      yield* host.handleCommandLine(
-        encodeJson({
-          type: "cdp",
-          ...key,
-          message: encodeJson({
-            id: 5,
-            method: "Target.detachFromTarget",
-            params: { sessionId: "t3-preview-page-1" },
-          }),
-        }),
-      );
+      yield* viewerLeaves(host);
 
       yield* later(1_000);
       host.personActed(source);
@@ -2573,6 +2581,108 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
       expect(debuggee.sent.at(-1)).toBe(6);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { last: "agent", presses: "viewer", stop: "its sender leaves" },
+    { last: "agent", presses: "viewer", stop: "the person annotates" },
+    { last: "person", presses: "viewer", stop: "its sender leaves" },
+    { last: "person", presses: "viewer", stop: "the person annotates" },
+    { last: "person", presses: "agent", stop: "its sender leaves" },
+    { last: "person", presses: "agent", stop: "the person annotates" },
+  ] as const)(
+    "leaves a page to the $last when a press of the $presses waits until $stop",
+    ({ last, presses, stop }) =>
+      Effect.gen(function* () {
+        let annotating = false;
+        const { host, debuggee, source, asks, later } = yield* uploadPage(last, {
+          annotating: () => annotating,
+        });
+        const viewer = yield* connectViewer(host);
+        yield* settle;
+        debuggee.release();
+        yield* settle;
+        yield* command(host, 3, "Input.dispatchMouseEvent");
+        yield* settle;
+        yield* later(1_000);
+        if (last === "person") host.personActed(source);
+
+        // It waits its turn behind the first, and never gets it.
+        yield* presses === "viewer"
+          ? viewer(4, "Input.dispatchMouseEvent", "mousePressed")
+          : command(host, 4, "Input.dispatchMouseEvent");
+        yield* settle;
+        if (stop === "the person annotates") annotating = true;
+        else if (presses === "viewer") yield* viewerLeaves(host);
+        else yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+        debuggee.release();
+        yield* later(60_000);
+
+        expect(debuggee.sent).not.toContain(4);
+        expect(host.agentLedPage(source)).toBe(last === "agent");
+        expect(host.personLedPage(source)).toBe(last === "person");
+        expect(asks()).toBe(last === "person" ? "person" : "server");
+        const { answers, dialog } = pageDialog();
+        host.pageDialogOpened(source, dialog);
+        expect(answers.includes("shown")).toBe(last === "person");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("gives a person's page its file pickers back when the press it waits for is gone", () =>
+    Effect.gen(function* () {
+      let slow = false;
+      const { host, debuggee, source, asks, later } = yield* uploadPage("person", {
+        holdFileRequests: () => slow,
+      });
+      const viewer = yield* connectViewer(host);
+      yield* settle;
+      debuggee.release();
+      yield* settle;
+
+      // The page hears that the server gets its requests now, before the press may reach it.
+      slow = true;
+      yield* viewer(3, "Input.dispatchMouseEvent", "mousePressed");
+      yield* settle;
+      expect(asks()).toBe("server");
+      expect(host.personLedPage(source)).toBe(true);
+
+      yield* viewerLeaves(host);
+      debuggee.settleFileRequests();
+      yield* settle;
+      debuggee.settleFileRequests();
+      yield* later(60_000);
+      expect(debuggee.sent).not.toContain(3);
+      expect(asks()).toBe("person");
+      expect(host.personLedPage(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { opener: "person", last: "agent" },
+    { opener: "person", last: "viewer" },
+    { opener: "agent", last: "person" },
+    { opener: "agent", last: "viewer" },
+  ] as const)(
+    "leaves the $opener's page to the $last who used it last when a new guest takes its place",
+    ({ opener, last }) =>
+      Effect.gen(function* () {
+        const { host, debuggee, source, later } = yield* uploadPage(opener);
+        if (last === "agent") yield* agentActs(host);
+        else if (last === "person") host.personActed(source);
+        else yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+        debuggee.destroy();
+
+        yield* later(60_000);
+        const next = makeDebuggee().tab.webContents;
+        host.claimGuest(next, opener, key, source);
+        expect(host.agentLedPage(next)).toBe(last === "agent");
+        expect(host.personLedPage(next)).toBe(last === "person");
+
+        // Another tab starts from whoever opened it.
+        const other = makeDebuggee().tab.webContents;
+        host.claimGuest(other, opener);
+        expect(host.agentLedPage(other)).toBe(opener === "agent");
+      }).pipe(Effect.scoped),
   );
 
   it.effect.each(["new page", "late answer"] as const)(
@@ -3139,7 +3249,11 @@ describe("DesktopBrowserHost", () => {
       yield* listenToPage(host);
       const open = Effect.gen(function* () {
         now.mockReturnValue(performance.now() + 60_000);
+        // The last press is over, so this one gets its turn.
+        debuggee.release();
+        yield* settle;
         yield* command(host, 1, "Input.dispatchMouseEvent");
+        yield* settle;
         debuggee.emit("Page.javascriptDialogOpening", { type: "confirm" });
         const held = pageDialog();
         host.pageDialogOpened(source, held.dialog);
@@ -3533,11 +3647,14 @@ describe("DesktopBrowserHost", () => {
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
       const host = yield* DesktopBrowserHost.make;
       const debuggee = makeDebuggee();
+      const source = Object.assign(debuggee.tab.webContents, { focusedFrame: {} });
       host.attach(key, debuggee.tab);
       const viewer = yield* connectViewer(host);
-      const led = () => host.agentLedPage(debuggee.tab.webContents);
+      const led = () => host.agentLedPage(source);
+      const answered = Effect.andThen(settle, Effect.sync(debuggee.release));
 
       yield* command(host, 3, "DOM.getDocument");
+      yield* answered;
       expect(led()).toBe(false);
 
       for (const [method, type] of [
@@ -3550,9 +3667,13 @@ describe("DesktopBrowserHost", () => {
         expect(led()).toBe(true);
         // The viewer's pointer only passes over the page the agent drives.
         yield* viewer(5, "Input.dispatchMouseEvent", "mouseMoved");
+        yield* answered;
         yield* viewer(6, "Input.dispatchMouseEvent", "mouseWheel");
+        yield* answered;
         expect(led()).toBe(true);
         yield* viewer(7, method, type);
+        yield* answered;
+        expect(debuggee.sent.at(-1)).toBe(7);
         expect(led()).toBe(false);
       }
     }).pipe(Effect.scoped),

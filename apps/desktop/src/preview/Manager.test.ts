@@ -2683,10 +2683,81 @@ describe("PreviewManager", () => {
       yield* manager.createTab("tab_1", { agentOpened: true });
       expect(yield* openGuest(42, true)).toEqual([false]);
 
-      // The page after a crash follows the tab's agent again, until the person sends it on.
+      // After a crash the page comes back in a new guest, and is still theirs.
       fromId.mockReturnValue(null);
-      expect(yield* openGuest(43, false)).toEqual([true]);
+      expect(yield* openGuest(43, false)).toEqual([false]);
     }).pipe(Effect.provide(managerLayer())),
+  );
+
+  effectIt.effect.each([
+    { opener: "person", last: "agent" },
+    { opener: "agent", last: "person" },
+  ] as const)(
+    "leaves the $opener's tab to the $last who used it last when its page crashes",
+    ({ opener, last }) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+        const manager = yield* PreviewManager.PreviewManager;
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        const openTab = manager.createTab("tab_1", { agentOpened: opener === "agent", serverTab });
+        const openGuest = (id: number) =>
+          Effect.gen(function* () {
+            const guest = makeEmittingGuest(id);
+            fromId.mockReturnValue(guest.wc);
+            yield* manager.prepareWebview(guest.wc, "https://example.com/");
+            yield* manager.registerWebview("tab_1", id);
+            yield* settle;
+            return guest;
+          });
+        /** Whether a page that asks something puts Electron's box over the person's work. */
+        const asksPerson = (guest: ReturnType<typeof makeEmittingGuest>) => {
+          guest.showBox.mockClear();
+          guest.events.emit("-run-dialog", { messageText: "Leave?" }, vi.fn());
+          const asked = guest.showBox.mock.calls.length > 0;
+          guest.events.emit("-cancel-dialogs");
+          return asked;
+        };
+
+        yield* openTab;
+        const first = yield* openGuest(42);
+        first.commit("https://example.com/");
+        if (last === "agent") {
+          yield* host.handleCommandLine(
+            JSON.stringify({ type: "agentStep", ...serverTab, active: true }),
+          );
+          first.commit("https://example.com/next");
+          yield* host.handleCommandLine(
+            JSON.stringify({ type: "agentStep", ...serverTab, active: false }),
+          );
+        } else {
+          first.events.emit(
+            "before-mouse-event",
+            { preventDefault: vi.fn() },
+            { type: "mouseDown", button: "left" },
+          );
+        }
+        yield* settle;
+        expect(asksPerson(first)).toBe(last === "person");
+        const muted = first.setAudioMuted.mock.lastCall?.[0];
+
+        now.mockReturnValue(1_060_000);
+        fromId.mockReturnValue(null);
+        first.events.emit("destroyed");
+        const second = yield* openGuest(43);
+        second.commit("https://example.com/next");
+        yield* settle;
+        expect(host.agentLedPage(second.wc)).toBe(last === "agent");
+        expect(asksPerson(second)).toBe(last === "person");
+        expect(second.setAudioMuted.mock.lastCall?.[0]).toBe(muted);
+
+        // A tab opened anew under the same name is its opener's again.
+        yield* manager.closeTab("tab_1");
+        yield* openTab;
+        const reopened = yield* openGuest(44);
+        expect(asksPerson(reopened)).toBe(opener === "person");
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
   effectIt.effect("leaves a guest on the page its tab was sent to", () =>
