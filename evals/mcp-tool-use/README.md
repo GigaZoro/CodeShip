@@ -217,7 +217,9 @@ Put the worker's entire assignment in `expect.auto.worker.task` and ask the coor
 
 The worker's context must match the case. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models.
 
-For managed launches the grader follows each task and child through `task_status` replies. A queued or starting task needs later evidence that it started. The provider's reported `executedModel` takes precedence over the selected model. A later reply can establish which model ran, but a worker's first confirmed completion must still precede the review request. Reading that same completion again leaves the order unchanged.
+For managed launches the grader follows each task and child through `task_status` replies. A queued or starting task needs later evidence that it started. Every reported `executedModel` must satisfy the worker's model and tier requirements, including across resumed attempts. If the provider never reports an execution model, the grader checks every selected model instead. Every reported reviewer selection and execution must match the requested pin.
+
+The worker's last known status when the review request began must be `completed`. A later completion cannot justify an early review. Resuming the worker after review begins leaves that ordering intact. Delivery checks use the final status.
 
 The simulator does not run live Auto routing. Without `target.model` it uses the parent model for an unspecified or inherited destination. For a different provider it uses the first model in the fixture, falling back to the parent model. Supply explicit mock results to test a routed tier or a model substitution. A missing or encrypted assignment cannot establish what the coordinator forwarded.
 
