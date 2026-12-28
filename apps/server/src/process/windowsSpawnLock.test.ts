@@ -8,17 +8,26 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import * as SpawnWorker from "./SpawnWorker.ts";
-import { freeWindowsSpawnLock, joinWindowsSpawnLock, lockedSource } from "./windowsSpawnLock.ts";
+import {
+  __testing,
+  freeWindowsSpawnLock,
+  joinWindowsSpawnLock,
+  lockedSource,
+} from "./windowsSpawnLock.ts";
 import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
 
 const quiet = { stdin: "ignore", stdout: "ignore", stderr: "ignore" } as const;
 const node = (script: string, options?: ChildProcess.CommandOptions) =>
   ChildProcess.make(process.execPath, ["-e", script], options);
+const untilStdin = "process.stdin.once('data', () => process.exit(0))";
 
 const agents = SpawnWorker.layer.pipe(
   Layer.provide(NodeServices.layer),
@@ -37,48 +46,110 @@ const startOnServerThread = (script: string) =>
     (child) => Effect.sync(() => child.kill()),
   );
 
-/** A thread in the middle of a process start that takes `holdMs`; returns once it has the lock. */
-const startElsewhere = (holdMs: number) =>
+/** Another thread with the lock, ended with the scope. Answers with the messages it posts, in order. */
+const startThread = (source: string, data: object = {}) =>
+  Effect.gen(function* () {
+    const messages = yield* Queue.unbounded<unknown>();
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const worker = new NodeWorkerThreads.Worker(source, {
+          eval: true,
+          workerData: { lock: joinWindowsSpawnLock(), ...data },
+        });
+        worker.on("message", (message) => Queue.offerUnsafe(messages, message));
+        return { worker, threadId: worker.threadId };
+      }),
+      ({ worker, threadId }) =>
+        Effect.promise(async () => {
+          await worker.terminate();
+          freeWindowsSpawnLock(threadId);
+        }),
+    );
+    return Queue.take(messages);
+  });
+
+/**
+ * A thread inside a process start, which lasts until the test ends it or, unless it is `stuck`,
+ * until the server's own thread waits for it. The thread wants to start another right after it.
+ */
+const startElsewhere = (options: { readonly stuck: boolean } = { stuck: false }) =>
   Effect.gen(function* () {
     const over = new Int32Array(new SharedArrayBuffer(4));
-    const worker = new NodeWorkerThreads.Worker(
+    const message = yield* startThread(
       `${lockedSource}
-       const { parentPort, workerData: { over, holdMs } } = require("node:worker_threads");
-       locked(() => {
-         parentPort.postMessage("starting");
-         Atomics.wait(over, 0, 0, holdMs);
+       const { parentPort, workerData: { over, stuck } } = require("node:worker_threads");
+       parentPort.on("message", () => {});
+       const serverWaits = () => Atomics.load(lock, ${__testing.SERVER_NEXT}) === 1;
+       whenAlone(() => {
+         parentPort.postMessage("started");
+         while (Atomics.load(over, 0) === 0 && (stuck || !serverWaits())) Atomics.wait(over, 0, 0, 5);
+         // Long enough that a server which does not wait has started its process by now.
+         if (serverWaits()) Atomics.wait(over, 0, 0, 300);
          Atomics.store(over, 0, 1);
-       });`,
-      { eval: true, workerData: { lock: joinWindowsSpawnLock(), over, holdMs } },
+       });
+       whenAlone(() => parentPort.postMessage(serverWaits() ? "before the server" : "after the server"));`,
+      { over, ...options },
     );
-    const { threadId } = worker;
-    const end = Effect.promise(async () => {
-      await worker.terminate();
-      freeWindowsSpawnLock(threadId);
-    });
-    yield* Effect.addFinalizer(() => end);
-    yield* Effect.promise(() => new Promise((resolve) => worker.once("message", resolve)));
-    return { isOver: () => Atomics.load(over, 0) === 1, end };
+    assert.equal(yield* message, "started");
+    return {
+      isOver: () => Atomics.load(over, 0) === 1,
+      end: () => void Atomics.store(over, 0, 1),
+      nextStart: message,
+    };
   });
+
+/** Waits until some thread is inside a process start. */
+const anyStart = Effect.flatten(
+  startThread(
+    `const { parentPort, workerData: { lock } } = require("node:worker_threads");
+     const nap = new Int32Array(new SharedArrayBuffer(4));
+     while (Atomics.load(lock, ${__testing.OWNER}) === 0) Atomics.wait(nap, 0, 0, 5);
+     parentPort.postMessage("started");`,
+  ),
+);
 
 describe("windowsSpawnLock", () => {
   it.live.each([
-    { starter: "a git or other command", start: Effect.provide(node("", quiet), commands) },
-    { starter: "an agent", start: Effect.provide(node("", quiet), agents) },
-    { starter: "the server's own thread", start: startOnServerThread("") },
-  ])("$starter starts after the start in progress on another thread", ({ start }) =>
-    Effect.gen(function* () {
-      const other = yield* startElsewhere(500);
+    { starter: "a git or other command", spawner: commands },
+    { starter: "an agent", spawner: agents },
+  ])(
+    "$starter waits for a start on another thread while its worker serves running children",
+    ({ spawner }) =>
+      Effect.gen(function* () {
+        const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const running = yield* spawn(node(untilStdin, { stdout: "ignore", stderr: "ignore" }));
+        const other = yield* startElsewhere();
+        const waiting = yield* Effect.forkScoped(spawn(node("", quiet)), {
+          startImmediately: true,
+        });
+        // Runs before the interrupt of that fiber, which a blocked worker would never answer.
+        yield* Effect.addFinalizer(() => Effect.sync(other.end));
 
-      yield* start;
+        yield* Stream.run(Stream.make(new Uint8Array(1)), running.stdin);
+        assert.equal(yield* running.exitCode, 0);
+        assert.isUndefined(waiting.pollUnsafe());
+
+        other.end();
+        const started = yield* Fiber.join(waiting);
+        assert.equal(yield* started.exitCode, 0);
+      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+  );
+
+  it.live("the server's own thread waits only for the start in progress", () =>
+    Effect.gen(function* () {
+      const other = yield* startElsewhere();
+
+      yield* startOnServerThread("");
 
       assert.isTrue(other.isOver());
+      assert.equal(yield* other.nextStart, "after the server");
     }).pipe(Effect.scoped),
   );
 
-  it.live("the server's own thread stops waiting for a start that takes too long", () =>
+  it.live("the server's own thread goes on without a thread that died inside a start", () =>
     Effect.gen(function* () {
-      const other = yield* startElsewhere(10_000);
+      yield* __testing.ownerLimit(50);
+      const other = yield* startElsewhere({ stuck: true });
 
       const child = yield* startOnServerThread("");
 
@@ -87,23 +158,23 @@ describe("windowsSpawnLock", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.live("a command starts after the command worker died in the middle of a start", () =>
+  it.live("a command starts after the command worker died inside a start", () =>
     Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       yield* Effect.gen(function* () {
         yield* WorkerProcessSpawner.__testing.slowStarts(60_000);
-        yield* node("", quiet).pipe(Effect.timeoutOption("1 second"));
+        yield* Effect.forkScoped(spawner.spawn(node("", quiet)), { startImmediately: true });
+        yield* anyStart;
         yield* WorkerProcessSpawner.__testing.stopWorker;
       }).pipe(Effect.scoped);
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
       const output = yield* spawner.string(node("process.stdout.write('ok')"));
 
       assert.equal(output, "ok");
-    }).pipe(Effect.scoped, Effect.provide(commands)),
+    }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
   );
 
   describe.runIf(isWindowsHost)("beside a git or other command", () => {
-    const untilStdin = "process.stdin.once('data', () => process.exit(0))";
     const startAgent = Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       yield* spawner.spawn(node(untilStdin, { ...quiet, stdin: { stream: Stream.never } }));
@@ -136,7 +207,7 @@ describe("windowsSpawnLock", () => {
           ).pipe(Effect.scoped);
           assert.equal(output, "ok");
         }
-      }).pipe(Effect.scoped, Effect.provide(agents)),
+      }).pipe(Effect.scoped, Effect.provide([agents, layerLiftedProcessDeadlines])),
     );
   });
 });

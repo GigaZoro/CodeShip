@@ -90,11 +90,13 @@ const isAlive = (entry) => {
 };
 const stopTree = ({ job }, done) => {
   if (!job || !job.child) return done(new Error("Windows process ownership is missing"));
-  try {
-    locked(() => execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
-      done(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
-    }));
-  } catch (error) { done(error); }
+  whenAlone(() => {
+    try {
+      execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
+        done(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
+      });
+    } catch (error) { done(error); }
+  });
 };
 const signalGroup = (entry, signal, done) => {
   const fallback = () =>
@@ -191,6 +193,7 @@ const relayOutput = (entry, fd) => {
 };
 
 const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stallMs, jobHost }) => {
+  if (stallMs > 0) Atomics.wait(nap, 0, 0, stallMs);
   let child;
   const job = jobHost ? { host: jobHost, name: "Global\\\\CodeShip.Job." + require("node:crypto").randomUUID() } : undefined;
   const ownershipFd = options.stdio.length;
@@ -202,12 +205,9 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
     else targetArgs = ["-c", content];
   }
   try {
-    child = locked(() => {
-      if (stallMs > 0) Atomics.wait(nap, 0, 0, stallMs);
-      return job
-        ? spawn(job.host, [raw ? "owned-raw" : "owned", job.name, String(ownershipFd), target, ...targetArgs], { ...options, shell: false, stdio: [...options.stdio, "pipe", "pipe"] })
-        : spawn(command, args, options);
-    });
+    child = job
+      ? spawn(job.host, [raw ? "owned-raw" : "owned", job.name, String(ownershipFd), target, ...targetArgs], { ...options, shell: false, stdio: [...options.stdio, "pipe", "pipe"] })
+      : spawn(command, args, options);
   } catch (error) {
     post({ type: "spawnFailed", id, error: describe(job ? hostSpawnError(job.host, error) : error) });
     return;
@@ -369,12 +369,15 @@ const turn = () => {
   turnScheduled = false;
   while (syncs.length > 0 && syncs[0].sentAt <= lastTurnEnd) post({ type: "synced", seq: syncs.shift().seq });
   const [next] = queued.values();
-  if (next !== undefined) {
-    queued.delete(next.id);
-    start(next);
-  }
+  // A start that waits for the lock stays queued, so its caller can still abandon it.
+  const waits =
+    next !== undefined &&
+    !startAlone(() => {
+      queued.delete(next.id);
+      start(next);
+    }, scheduleTurn);
   lastTurnEnd = process.hrtime.bigint();
-  if (queued.size > 0 || syncs.length > 0) scheduleTurn();
+  if ((queued.size > 0 && !waits) || syncs.length > 0) scheduleTurn();
 };
 
 parentPort.on("message", (message) => {

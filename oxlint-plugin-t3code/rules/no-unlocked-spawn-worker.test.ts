@@ -14,7 +14,7 @@ describe("t3code/no-unlocked-spawn-worker", () => {
         const { parentPort } = require("node:worker_threads");
         const { spawn } = require("node:child_process");
         \${lockedSource}
-        parentPort.on("message", ({ command }) => locked(() => spawn(command)));
+        parentPort.on("message", ({ command }) => whenAlone(() => spawn(command)));
       \`;
       export const reader = \`
         const { parentPort } = require("node:worker_threads");

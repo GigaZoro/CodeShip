@@ -91,44 +91,57 @@ const serialize = (error) => {
   }
   return out;
 };
-parentPort.on("message", (request) => {
+const start = (request) => {
+  const { id } = request;
+  // Read here, so a wait for the lock does not widen the window that identifies the child.
+  const createdFrom = Date.now();
+  let child;
+  try {
+    child = spawn(request.command, request.args, request.options);
+  } catch (error) {
+    // The caller hears this as a failed launch, which ends with a close like any other.
+    post({ type: "error", id, error: serialize(error) });
+    post({ type: "close", id });
+    return;
+  }
+  const createdTo = Date.now();
+  children.set(id, child);
+  child.on("spawn", () => post({ type: "spawn", id, pid: child.pid, createdFrom, createdTo }));
+  child.on("error", (error) => post({ type: "error", id, error: serialize(error) }));
+  child.on("exit", (code, signal) => post({ type: "exit", id, code, signal, endedAt: Date.now() }));
+  // Output can still arrive after exit; close follows the last of it.
+  child.on("close", () => {
+    children.delete(id);
+    post({ type: "close", id });
+  });
+  child.stdio?.forEach((stream, fd) => {
+    if (!stream) return;
+    stream.on("error", (error) => post({ type: "stream-error", id, fd, error: serialize(error) }));
+    if (fd === 0) return;
+    // Cloning a Buffer copies its whole backing store; copy the bytes once and transfer them.
+    stream.on("data", (chunk) => {
+      const data = new Uint8Array(chunk);
+      post({ type: "data", id, fd, data }, [data.buffer]);
+    });
+    stream.on("end", () => post({ type: "eof", id, fd }));
+  });
+};
+// Requests for a child whose start waits for the lock, in order.
+const waiting = new Map();
+const receive = (request) => {
   const { id } = request;
   if (request.type === "spawn") {
-    let launch;
-    try {
-      launch = locked(() => {
-        // Waiting for the lock must not widen the creation window used to identify the child.
-        const createdFrom = Date.now();
-        const child = spawn(request.command, request.args, request.options);
-        return { child, createdFrom, createdTo: Date.now() };
-      });
-    } catch (error) {
-      // The caller hears this as a failed launch, which ends with a close like any other.
-      post({ type: "error", id, error: serialize(error) });
-      post({ type: "close", id });
-      return;
-    }
-    const { child, createdFrom, createdTo } = launch;
-    children.set(id, child);
-    child.on("spawn", () => post({ type: "spawn", id, pid: child.pid, createdFrom, createdTo }));
-    child.on("error", (error) => post({ type: "error", id, error: serialize(error) }));
-    child.on("exit", (code, signal) => post({ type: "exit", id, code, signal, endedAt: Date.now() }));
-    // Output can still arrive after exit; close follows the last of it.
-    child.on("close", () => {
-      children.delete(id);
-      post({ type: "close", id });
+    waiting.set(id, []);
+    whenAlone(() => {
+      start(request);
+      const requests = waiting.get(id);
+      waiting.delete(id);
+      requests.forEach(receive);
     });
-    child.stdio?.forEach((stream, fd) => {
-      if (!stream) return;
-      stream.on("error", (error) => post({ type: "stream-error", id, fd, error: serialize(error) }));
-      if (fd === 0) return;
-      // Cloning a Buffer copies its whole backing store; copy the bytes once and transfer them.
-      stream.on("data", (chunk) => {
-        const data = new Uint8Array(chunk);
-        post({ type: "data", id, fd, data }, [data.buffer]);
-      });
-      stream.on("end", () => post({ type: "eof", id, fd }));
-    });
+    return;
+  }
+  if (waiting.has(id)) {
+    waiting.get(id).push(request);
     return;
   }
   const child = children.get(id);
@@ -167,7 +180,8 @@ parentPort.on("message", (request) => {
       } catch {}
       return;
   }
-});
+};
+parentPort.on("message", receive);
 `;
 
 const toError = (serialized: SerializedError) =>
