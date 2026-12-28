@@ -442,8 +442,35 @@ export type RepositoryHooksPolicy =
   | { readonly _tag: "none" }
   | { readonly _tag: "approved-push"; readonly digest: string | null };
 
-export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/RepositoryHooks", {
-  defaultValue: () => ({ _tag: "all" }),
+/**
+ * What a live policy can answer. Not "approved-push": the driver prepares those hooks after it asked, and the answer
+ * could change meanwhile.
+ */
+export type LiveRepositoryHooksPolicy = Exclude<
+  RepositoryHooksPolicy,
+  { readonly _tag: "approved-push" }
+>;
+
+/**
+ * The policy of a caller whose answer can change while its work waits, such as a thread a person
+ * takes out of Full access: `now` is asked again as each Git command starts. Callers with the same
+ * `requester` may share queued work.
+ */
+export interface LiveRepositoryHooks {
+  readonly _tag: "live";
+  readonly requester: string;
+  readonly now: Effect.Effect<LiveRepositoryHooksPolicy>;
+}
+
+export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy | LiveRepositoryHooks>(
+  "t3/vcs/RepositoryHooks",
+  { defaultValue: () => ({ _tag: "all" }) },
+);
+
+/** The calling work's policy at this moment; an answer held across a wait can be out of date. */
+export const repositoryHooksNow: Effect.Effect<RepositoryHooksPolicy> = Effect.gen(function* () {
+  const policy = yield* RepositoryHooks;
+  return policy._tag === "live" ? yield* policy.now : policy;
 });
 
 /** Commands with a deadline up to this long share the driver's process lanes. */
@@ -458,11 +485,6 @@ export const DefaultCommandTimeout = Context.Reference<Duration.Duration>(
   "t3/vcs/DefaultCommandTimeout",
   { defaultValue: () => Duration.millis(DEFAULT_COMMAND_TIMEOUT_MS) },
 );
-
-/** Set by background discovery so its Git commands run in their own small lane, not the user's. */
-export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGitWork", {
-  defaultValue: () => false,
-});
 
 /**
  * Optional hook run before a Git command starts, outside spawn error conversion so test guards can

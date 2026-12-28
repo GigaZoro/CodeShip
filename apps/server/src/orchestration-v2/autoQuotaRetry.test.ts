@@ -429,6 +429,11 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         ]);
         assert.deepEqual(routed.autoRoute, replacement);
         assert.equal(after.thread.providerInstanceId, status === "starting" ? second : first);
+        // Mobile sends the chat's own selection back, and only the mark keeps that on Auto.
+        assert.deepEqual(
+          after.thread.modelSelection,
+          status === "starting" ? { ...replacement.selection, quotaAwareAuto: true } : selection,
+        );
         assert.equal(after.thread.title, "Renamed during provider start");
         assert.deepEqual(
           after.attempts.map((entry) => entry.status),

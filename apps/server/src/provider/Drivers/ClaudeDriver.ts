@@ -46,6 +46,7 @@ import { ProviderDriverError } from "../Errors.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
 import { makeClaudeScopedLimitNames } from "../claudeUsageLimits.ts";
 import * as ClaudeResetCredits from "../claudeResetCredits.ts";
+import { failAutoProbe } from "../autoProbe.ts";
 import { setClaudeSkillOverride } from "./ClaudeSkills.ts";
 import {
   claudeKeychainService,
@@ -518,6 +519,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           cwd,
         ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
       stateDir,
+      effectiveConfig.customModels,
     );
     // Retain reports until the registry subscribes; end its listener on teardown.
     const workspaceRescans = yield* Queue.unbounded<string, Cause.Done>();
@@ -582,12 +584,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
 
     // The account comes from Claude's sign-in file, which T3 reads only with usage access.
-    const readIdentity = usageAccess.pipe(
-      Effect.flatMap((allowed) =>
-        allowed
-          ? ClaudeResetCredits.readClaudeAccountIdentity(accountConfigPath, claudeEnvironment)
-          : Effect.succeed<ClaudeResetCredits.ClaudeAccountIdentity>({}),
-      ),
+    const withUsageAccess = <E, R>(
+      read: Effect.Effect<ClaudeResetCredits.ClaudeAccountIdentity, E, R>,
+    ) =>
+      usageAccess.pipe(
+        Effect.flatMap((allowed) =>
+          allowed ? read : Effect.succeed<ClaudeResetCredits.ClaudeAccountIdentity>({}),
+        ),
+      );
+    const readIdentity = withUsageAccess(
+      ClaudeResetCredits.readClaudeAccountIdentity(accountConfigPath, claudeEnvironment),
+    );
+    const confirmIdentity = withUsageAccess(
+      ClaudeResetCredits.confirmClaudeAccountIdentity(accountConfigPath, claudeEnvironment),
     );
     // Per-instance capabilities cache: keyed on binary + resolved HOME so
     // account-specific probes never share auth metadata across instances.
@@ -899,19 +908,20 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             input.provider.usageLimits?.credentialFingerprint !== credentialFingerprint
           )
             return "unknown" as const;
-          const identity = yield* readIdentity;
+          const identity = yield* confirmIdentity;
           if (
             identity.workspaceId !== input.provider.auth.workspaceId ||
             identity.accountKey !== input.provider.usageLimits?.accountKey
           )
             return "unknown" as const;
           const funding = yield* claudeWorkspaceFunding(effectiveConfig, processEnv, input);
-          const after = yield* readIdentity;
+          const after = yield* confirmIdentity;
           return after.workspaceId === identity.workspaceId &&
             after.accountKey === identity.accountKey
             ? funding
             : ("unknown" as const);
         },
+        Effect.catchCause(failAutoProbe("claude_workspace")),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

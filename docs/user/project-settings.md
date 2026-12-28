@@ -470,6 +470,21 @@ instead, so that machine can run it elsewhere.
 - A shared task set to **One machine** leaves a time it skips this way to the
   next machine in its order.
 
+## Schedule research without taking an implementation slot
+
+For work that won't land code, ask the agent to set `intent` to `research`,
+`review`, `plan`, `design` or `brainstorm` with `schedule_task`. The chat can
+start when the repository's implementation slots are full. Disk, memory,
+account usage and live-run limits still apply.
+
+The chat can settle with a clean worktree without a verification receipt.
+CodeShip refuses landing and `check:changed` commands through `t3_command_run`
+in these chats. Intent doesn't change the agent's filesystem permissions.
+
+Check the setting with `list_scheduled_tasks`. To switch back, set `intent`
+to `implementation`, the default. Use `bindToCurrentThread: false` to start
+new chats when the existing chat has a different intent.
+
 ## Limit how many runs work at once
 
 A task that starts a new chat for each run skips a scheduled time while as many

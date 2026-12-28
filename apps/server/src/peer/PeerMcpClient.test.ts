@@ -570,6 +570,74 @@ it.effect("tells a peer without a tool, such as an older version, from a failed 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+// The tool server writes a key set to undefined as null, so a plain read refused the whole answer.
+it.effect("reads an answer and a refusal whose optional parts the peer left undefined", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const dependencies = [
+        McpInvocationContext.McpInvocationContext,
+        ThreadManagement.ThreadManagementService,
+      ];
+      const Capacity = Schema.Struct({
+        capacity: Schema.Struct({
+          limit: Schema.Number,
+          lastObservedFleetSeats: Schema.optional(Schema.Number),
+        }),
+      });
+      const partial = Toolkit.make(
+        Tool.make("capacity", {
+          description: "Answers with an optional part it does not know.",
+          success: Capacity,
+          failure: OrchestratorMcpFailure,
+          dependencies,
+        }),
+        Tool.make("refuse", {
+          description: "Refuses with an optional part it does not know.",
+          success: Capacity,
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+          dependencies,
+        }),
+      );
+      const handlers = McpToolAccess.toLayer(partial, {
+        capacity: McpToolAccess.reads(() =>
+          Effect.succeed({ capacity: { limit: 3, lastObservedFleetSeats: undefined } }),
+        ),
+        refuse: McpToolAccess.reads(() =>
+          Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "repo_capacity_full",
+              message: "Every seat is taken.",
+              tool: undefined,
+              executed: "no",
+            }),
+          ),
+        ),
+      });
+      const box = descriptorOf("environment-box", "Box");
+      const b = yield* servePeer(box, McpHttpServer.toolkitRegistration(partial, handlers));
+      const context = yield* Layer.build(
+        layerLinkingEnvironment(descriptorOf("environment-a", "A")),
+      );
+      yield* linkTo(Context.get(context, PeerLinks.PeerLinks), b);
+      const call = (tool: string) =>
+        Context.get(context, PeerMcpClient.PeerMcpClient).call({
+          environmentId: box.environmentId,
+          tool,
+          arguments: {},
+          limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+          success: Capacity,
+        });
+      expect(yield* call("capacity")).toEqual({ capacity: { limit: 3 } });
+      expect(yield* Effect.flip(call("refuse"))).toMatchObject({
+        code: "repo_capacity_full",
+        message: "Every seat is taken.",
+        executed: "no",
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 // The link keeps the message, so Settings → Linked environments shows which machine to update.
 it.effect.each([
   {

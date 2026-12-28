@@ -114,6 +114,7 @@ import {
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
+  sendFailureDescription,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
@@ -1732,10 +1733,32 @@ export function useComposerSend(input: ComposerSendInput) {
         clearBackgroundDraftSubmissionByRef(scopeThreadRef(environmentId, threadIdForSend));
       }
       const currentDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
-      const failureTitle = isAtomCommandInterrupted(failure)
+      const interrupted = isAtomCommandInterrupted(failure);
+      const failureTitle = interrupted
         ? t(msg("Message may not have been sent"))
         : t(msg("Message not sent"));
-      if (currentDraft && composerDraftHasUserContent(currentDraft)) {
+      const failureReason = interrupted
+        ? null
+        : (thrownErrorMessage(squashAtomCommandFailure(failure), t) ??
+          t(msg("Failed to send message.")));
+      // Same-titled notices of a chat merge, which would drop an earlier message's reason.
+      const noticeId = `message-not-sent:${messageIdForSend}`;
+      const threadClosed = currentRouteThreadKeyRef.current !== routeThreadKey;
+      const closedThreadTitle = threadClosed && !draftId ? threadDisplayTitle(activeThread) : null;
+      const draftClosed = Boolean(draftId) && (threadClosed || backgroundDraftOpened);
+      const openDraft = {
+        children: t("Open draft"),
+        onClick: () => {
+          void (draftId
+            ? navigate({ to: "/draft/$draftId", params: { draftId } })
+            : navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(scopeThreadRef(environmentId, threadIdForSend)),
+              }));
+        },
+      };
+      const keptNewDraft = currentDraft !== null && composerDraftHasUserContent(currentDraft);
+      if (keptNewDraft) {
         if (turnUsesAttachmentUploads && composerAttachmentsSnapshot.length > 0) {
           const kept = new Set([...currentDraft.images, ...currentDraft.files].map(({ id }) => id));
           releaseDraftAttachments(composerAttachmentsSnapshot.filter(({ id }) => !kept.has(id)));
@@ -1743,17 +1766,26 @@ export function useComposerSend(input: ComposerSendInput) {
         // A draft typed meanwhile keeps the composer, so the failed text stays reachable here.
         const failedText = sendSnapshot.draftText;
         const hasText = failedText.trim().length > 0;
+        const openClosedDraft = threadClosed || draftClosed ? openDraft : undefined;
         // An image-only message has nothing to copy, but its failure still needs a notice.
         toastManager.add(
           stackedThreadToast({
+            id: noticeId,
             type: "error",
             title: failureTitle,
-            description: hasText
-              ? t(msg("Your new draft was kept. Copy the failed message to send it again."))
-              : t(msg("Your new draft was kept.")),
+            description: sendFailureDescription({
+              reason: failureReason,
+              guidance: hasText
+                ? t(msg("Your new draft was kept. Copy the failed message to send it again."))
+                : t(msg("Your new draft was kept.")),
+              closedThreadTitle,
+            }),
             // The toast holds the only trace of the failed message, so it stays until dismissed.
             timeout: 0,
-            data: { hideCopyButton: true },
+            data: {
+              hideCopyButton: true,
+              ...(hasText && openClosedDraft ? { secondaryActionProps: openClosedDraft } : {}),
+            },
             ...(hasText
               ? {
                   actionProps: {
@@ -1769,12 +1801,14 @@ export function useComposerSend(input: ComposerSendInput) {
                     },
                   },
                 }
-              : {}),
+              : openClosedDraft
+                ? { actionProps: openClosedDraft }
+                : {}),
           }),
         );
       } else {
         const retryComposerImages = restoreComposerDraft(composerDraftTarget, sendSnapshot);
-        if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        if (!threadClosed) {
           promptRef.current = sendSnapshot.draftText;
           composerImagesRef.current = retryComposerImages;
           composerFilesRef.current = composerFilesSnapshot;
@@ -1790,47 +1824,30 @@ export function useComposerSend(input: ComposerSendInput) {
         } else if (!draftId) {
           toastManager.add(
             stackedThreadToast({
+              id: noticeId,
               type: "error",
               title: failureTitle,
-              data: { source: "user-action" },
-              description: threadDisplayTitle(activeThread),
-              actionProps: {
-                children: t("Open draft"),
-                onClick: () => {
-                  void navigate({
-                    to: "/$environmentId/$threadId",
-                    params: buildThreadRouteParams(scopeThreadRef(environmentId, threadIdForSend)),
-                  });
-                },
-              },
+              data: { source: "user-action", noticeThreadKey: routeThreadKey },
+              description: sendFailureDescription({ reason: failureReason, closedThreadTitle }),
+              actionProps: openDraft,
             }),
           );
         }
       }
-      if (!isAtomCommandInterrupted(failure)) {
-        const error = squashAtomCommandFailure(failure);
-        setThreadError(
-          threadIdForSend,
-          thrownErrorMessage(error, t) ?? t(msg("Failed to send message.")),
-        );
-        if (
-          draftId &&
-          (backgroundDraftOpened || currentRouteThreadKeyRef.current !== routeThreadKey)
-        ) {
+      if (failureReason !== null) {
+        setThreadError(threadIdForSend, failureReason);
+        if (draftClosed && !keptNewDraft) {
           toastManager.add(
             stackedThreadToast({
+              id: noticeId,
               type: "error",
               title:
                 submissionIntent === "background"
                   ? t(msg("Background task failed"))
                   : t(msg("Could not start thread")),
-              description: thrownErrorMessage(error, t) ?? t(msg("Failed to send message.")),
-              actionProps: {
-                children: t("Open draft"),
-                onClick: () => {
-                  void navigate({ to: "/draft/$draftId", params: { draftId } });
-                },
-              },
+              description: failureReason,
+              data: { noticeThreadKey: routeThreadKey },
+              actionProps: openDraft,
             }),
           );
         }

@@ -65,6 +65,7 @@ export function HostedBrowserWebview(props: {
   readonly profileId: string | undefined;
   readonly zoomFactor: number;
   readonly serverDriven?: boolean;
+  readonly agentOpened?: boolean;
   readonly serverRendering?: {
     readonly colorScheme: DesktopPreviewColorScheme;
     readonly zoomFactor: number;
@@ -80,6 +81,7 @@ export function HostedBrowserWebview(props: {
     zoomFactor,
     profileId,
     serverDriven = false,
+    agentOpened = false,
     serverRendering,
   } = props;
   const clientSettingsHydrated = useClientSettingsHydrated();
@@ -120,13 +122,14 @@ export function HostedBrowserWebview(props: {
     const lease = acquireDesktopTab(
       runtimeTabId,
       serverDriven ? { threadId: threadRef.threadId, tabId } : undefined,
+      agentOpened,
     );
     tabLeaseRef.current = lease;
     return () => {
       if (tabLeaseRef.current === lease) tabLeaseRef.current = null;
       lease.release();
     };
-  }, [clientSettingsHydrated, runtimeTabId, serverDriven, tabId, threadRef.threadId]);
+  }, [agentOpened, clientSettingsHydrated, runtimeTabId, serverDriven, tabId, threadRef.threadId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies the server color scheme to the desktop preview tab through the desktop bridge
   useEffect(() => {
@@ -162,6 +165,8 @@ export function HostedBrowserWebview(props: {
     if (!clientSettingsHydrated || !webview || !config || !bridge) return;
     let disposed = false;
     let recoveryTimeout: ReturnType<typeof setTimeout> | null = null;
+    // Whether the waiting recovery has no other reason than a registration that failed.
+    let recoversRegistration = false;
     let registeredWebContentsId: number | null = null;
     const register = () => {
       const lease = tabLeaseRef.current;
@@ -169,26 +174,56 @@ export function HostedBrowserWebview(props: {
       void (async () => {
         try {
           // Tab creation and webview attachment use separate effects; wait to avoid PreviewTabNotFoundError.
-          await lease.ready;
+          await lease.ready();
           if (disposed || webviewRef.current !== webview) return;
-          const webContentsId = webview.getWebContentsId();
-          if (Number.isInteger(webContentsId) && webContentsId > 0) {
-            await bridge.registerWebview(runtimeTabId, webContentsId);
-            registeredWebContentsId = webContentsId;
-            withDesktopTab(runtimeTabId, () => bridge.setShown(runtimeTabId, reportedShown()));
+          let webContentsId: number;
+          try {
+            webContentsId = webview.getWebContentsId();
+          } catch {
+            // Not attached yet; did-attach registers it.
+            return;
           }
-        } catch {}
+          if (!Number.isInteger(webContentsId) || webContentsId <= 0) return;
+          await bridge.registerWebview(runtimeTabId, webContentsId);
+          registeredWebContentsId = webContentsId;
+          if (recoversRegistration) cancelRecovery();
+          withDesktopTab(runtimeTabId, () => bridge.setShown(runtimeTabId, reportedShown()));
+        } catch (error) {
+          if (disposed) return;
+          console.error("Failed to register the browser tab's webview", error);
+          // The desktop loads a guest's first page once it is registered. This guest stays blank
+          // and fires no other dom-ready to try again on, so a new one takes its place.
+          if (registeredWebContentsId === null) recoverUnregisteredGuest();
+        }
       })();
     };
-    const recoverGuest = () => {
+    const cancelRecovery = () => {
+      if (recoveryTimeout !== null) clearTimeout(recoveryTimeout);
+      recoveryTimeout = null;
+      recoversRegistration = false;
+    };
+    const recoverGuest = (onceExhausted: "stop" | "wait") => {
       if (disposed || recoveryTimeout !== null) return;
-      const recovery = planWebviewCrashRecovery(crashRecoveryRef.current, Date.now());
+      const recovery = planWebviewCrashRecovery(
+        crashRecoveryRef.current,
+        performance.now(),
+        onceExhausted,
+      );
       if (!recovery) return;
       crashRecoveryRef.current = recovery.state;
       recoveryTimeout = setTimeout(() => {
-        recoveryTimeout = null;
+        cancelRecovery();
         if (!disposed) remountCrashedWebview();
       }, recovery.delayMs);
+    };
+    const recoverUnregisteredGuest = () => {
+      if (recoveryTimeout === null) recoversRegistration = true;
+      recoverGuest("wait");
+    };
+    const recoverCrashedGuest = () => {
+      // A registration cannot bring back a page that crashed.
+      recoversRegistration = false;
+      recoverGuest("stop");
     };
     // Guest clicks never reach this document, so replay a pointerdown to dismiss host popups.
     // The guest preload reports each press, since the guest does not always take focus.
@@ -208,21 +243,21 @@ export function HostedBrowserWebview(props: {
       if (changedTabId !== runtimeTabId || registeredWebContentsId === null) return;
       if (state.webContentsId !== null) return;
       registeredWebContentsId = null;
-      recoverGuest();
+      recoverCrashedGuest();
     });
     webview.addEventListener("did-attach", register);
     webview.addEventListener("dom-ready", register);
-    webview.addEventListener("render-process-gone", recoverGuest);
+    webview.addEventListener("render-process-gone", recoverCrashedGuest);
     webview.addEventListener("focus", dismissHostPopups);
     webview.addEventListener("ipc-message", guestPointerDown);
     register();
     return () => {
       disposed = true;
-      if (recoveryTimeout !== null) clearTimeout(recoveryTimeout);
+      cancelRecovery();
       unsubscribeState();
       webview.removeEventListener("did-attach", register);
       webview.removeEventListener("dom-ready", register);
-      webview.removeEventListener("render-process-gone", recoverGuest);
+      webview.removeEventListener("render-process-gone", recoverCrashedGuest);
       webview.removeEventListener("focus", dismissHostPopups);
       webview.removeEventListener("ipc-message", guestPointerDown);
     };

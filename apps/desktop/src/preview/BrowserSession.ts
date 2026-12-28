@@ -19,6 +19,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
+import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 
 const PREVIEW_PARTITION_PREFIX = "persist:t3code-preview-";
 /** Ephemeral partitions omit persist: but retain a product prefix so the webview gate recognizes them. */
@@ -208,11 +209,13 @@ const mediaBlockedMessage = (devices: ReadonlyArray<MediaDevice>): string =>
 const ensureSystemMediaAccess = async (
   platform: NodeJS.Platform,
   devices: ReadonlyArray<MediaDevice>,
+  mayAsk: boolean,
 ): Promise<ReadonlyArray<MediaDevice>> => {
   if (platform !== "darwin") return [];
   const statuses = devices.map((device) => systemPreferences.getMediaAccessStatus(device));
   const refused = devices.filter(
-    (_device, index) => statuses[index] !== "granted" && statuses[index] !== "not-determined",
+    (_device, index) =>
+      statuses[index] !== "granted" && !(mayAsk && statuses[index] === "not-determined"),
   );
   if (refused.length > 0) return refused;
   const results = await Promise.all(
@@ -355,14 +358,36 @@ export const make = Effect.gen(function* BrowserSessionMake() {
   const crypto = yield* Digest.Digest;
   const electronApp = yield* ElectronApp.ElectronApp;
   const electronDialog = yield* ElectronDialog.ElectronDialog;
+  const browserHost = yield* DesktopBrowserHost.DesktopBrowserHost;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
+  /**
+   * An agent's page may not put a question before the person: they are at something else, and
+   * can use the tab themselves to be asked.
+   */
+  const agentLeads = (page: WebContents | null): page is WebContents =>
+    page !== null && !page.isDestroyed() && browserHost.agentLedPage(page);
+  const logUnasked = (page: WebContents, question: "permission" | "certificate") =>
+    runFork(
+      Effect.logInfo("A question from an agent's page was answered with no.", {
+        webContentsId: page.id,
+        question,
+      }),
+    );
+  const mayAskPerson = (
+    page: WebContents | null,
+    question: "permission" | "certificate",
+  ): boolean => {
+    if (!agentLeads(page)) return true;
+    logUnasked(page, question);
+    return false;
+  };
   // One prompt at a time, so a page cannot stack dialogs by looping a deep link.
   let permissionPromptOpen = false;
   let mediaRecoveryOpen = false;
-  /** Settles with `undefined` when the user gave no answer: another prompt was open or the dialog failed. */
+  /** Settles with `undefined` when the user gave no answer: they were not asked or the dialog failed. */
   const promptPermission = (
     requester: WebContents | null,
     prompt: {
@@ -372,7 +397,11 @@ export const make = Effect.gen(function* BrowserSessionMake() {
     },
     callback: (answer: boolean | undefined) => void,
   ): void => {
-    if (permissionPromptOpen || requester?.isDestroyed()) {
+    if (
+      permissionPromptOpen ||
+      requester?.isDestroyed() ||
+      !mayAskPerson(requester, "permission")
+    ) {
       callback(undefined);
       return;
     }
@@ -635,7 +664,7 @@ export const make = Effect.gen(function* BrowserSessionMake() {
         return;
       }
       // Only a page navigation asks; a subresource the user has not accepted stays blocked.
-      if (!isMainFrame) {
+      if (!isMainFrame || !mayAskPerson(contents, "certificate")) {
         callback(false);
         return;
       }
@@ -786,14 +815,16 @@ export const make = Effect.gen(function* BrowserSessionMake() {
                 callback(false);
                 return;
               }
-              void ensureSystemMediaAccess(platform, devices).then(
+              const unasked = agentLeads(requester) ? requester : null;
+              void ensureSystemMediaAccess(platform, devices, unasked === null).then(
                 (blocked) => {
                   const systemGranted = blocked.length === 0;
                   if (isStale()) {
                     callback(false);
                     return;
                   }
-                  if (!systemGranted && !mediaRecoveryOpen) {
+                  if (!systemGranted && unasked !== null) logUnasked(unasked, "permission");
+                  else if (!systemGranted && !mediaRecoveryOpen) {
                     mediaRecoveryOpen = true;
                     runFork(
                       electronDialog

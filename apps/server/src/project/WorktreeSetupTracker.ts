@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type {
   ProjectSetupScriptRunner,
@@ -387,6 +388,10 @@ export const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(WorktreeSetupTracker, make);
 
+export class PinnedSetupError extends Schema.TaggedError<PinnedSetupError>()("PinnedSetupError", {
+  message: Schema.String,
+}) {}
+
 export const runTrackedSetupScript = Effect.fn("WorktreeSetupTracker.runScript")(function* (
   tracker: WorktreeSetupTracker["Service"],
   runner: ProjectSetupScriptRunner["Service"],
@@ -410,6 +415,10 @@ export const runTrackedSetupScript = Effect.fn("WorktreeSetupTracker.runScript")
         }
       : {}),
   });
+  if (setup.status === "skipped-for-link" && input.reviewSetupAllowed)
+    return yield* new PinnedSetupError({
+      message: "Project setup is not permitted for this review.",
+    });
   if (setup.status !== "started") {
     yield* tracker.stageStatus(threadId, "setup-script", "skipped");
     return null;
@@ -422,7 +431,7 @@ export const runTrackedSetupScript = Effect.fn("WorktreeSetupTracker.runScript")
       terminalId: setup.terminalId,
     },
   }));
-  if (!setup.completion) yield* tracker.stageStatus(threadId, "setup-script", "done");
+  if (!setup.completion && !observe) yield* tracker.stageStatus(threadId, "setup-script", "done");
   return {
     ...setup,
     lastOutputNanos: Ref.get(lastOutput),

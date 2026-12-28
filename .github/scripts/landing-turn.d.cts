@@ -1,3 +1,11 @@
+export class ReviewRefused extends Error {
+  readonly result: {
+    readonly status: "review-failed";
+    readonly base: string;
+    readonly commit: string;
+    readonly reviewedCommit: string | null;
+  };
+}
 export function pushChecked(options: {
   cwd: string;
   remote: string;
@@ -24,3 +32,6 @@ export function releaseSyncLease(options: {
   upstream: string;
   run: string;
 }): boolean;
+export const testing: {
+  withoutManagedCheckEnv(source?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+};

@@ -167,6 +167,9 @@ const browserTestProject = {
     browser: {
       enabled: true,
       headless: true,
+      // The page connects once Vite has pre-bundled the dependencies above: over 70 s on a loaded PC. A run
+      // that gives up sooner (the default is 60 s) throws the bundle away, so every later run starts cold too.
+      connectTimeout: 240_000,
       // Chromium otherwise takes the machine's locale, so a count reads "1 000" where tests expect "1,000".
       provider: playwright({ contextOptions: { locale: "en-US", ...BROWSER_MEDIA_BASELINE } }),
       instances: [{ browser: "chromium" }],

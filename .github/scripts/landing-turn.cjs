@@ -9,6 +9,7 @@ const { isIP } = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
+const { pathToFileURL } = require("node:url");
 const zlib = require("node:zlib");
 const {
   CHECKOUTS_FOLDER,
@@ -42,7 +43,7 @@ const { checkReleaseNotes, readNotesAt } = require("./release-notes.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const {
-  LocalCheckFailed,
+  WindowsRunUnwanted,
   dispatchWindowsCheck,
   prePushWindowsCheckPlan,
   resolveGitHubToken,
@@ -234,9 +235,16 @@ function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure, trim
   return { ok, timedOut, status, stdout: trimOutput ? stdout.trim() : stdout, stderr: message };
 }
 
-function git(cwd, args, { allowFailure = false, timeoutMs, input, trimOutput, ...options } = {}) {
+function git(
+  cwd,
+  args,
+  { allowFailure = false, timeoutMs, input, trimOutput, localRead = false, ...options } = {},
+) {
+  // The overlap scan can read hundreds of worktrees. Local reads without helpers or transports
+  // need only a direct kill, avoiding two extra Node processes per diff.
+  if (localRead) options.env = { ...options.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
   const [argv, spawnOptions] = gitCommand(cwd, args, options);
-  const bounded = timeoutMs !== undefined;
+  const bounded = timeoutMs !== undefined && !localRead;
   const result = spawnSync(
     bounded ? process.execPath : "git",
     bounded ? [BOUNDED_GIT, String(timeoutMs), ...argv] : argv,
@@ -245,7 +253,8 @@ function git(cwd, args, { allowFailure = false, timeoutMs, input, trimOutput, ..
       input,
       encoding: "utf8",
       maxBuffer: GIT_OUTPUT_MAX_BYTES,
-      timeout: bounded ? timeoutMs + STOP_GRACE_MS : undefined,
+      timeout: bounded ? timeoutMs + STOP_GRACE_MS : timeoutMs,
+      ...(localRead && { killSignal: "SIGKILL" }),
     },
   );
   const timedOut =
@@ -1083,6 +1092,124 @@ function endsWithTurn(running, lost, graceMs) {
   return promise;
 }
 
+// The published base decides whether this is a managed checkout. Dropping the item from the
+// message (or deleting the manifest in the candidate) cannot turn off review in CodeShip.
+function reviewItems(cwd, base, head) {
+  if (!OBJECT_ID.test(base ?? "") || !OBJECT_ID.test(head ?? "")) {
+    throw new Error("Cannot verify approval without the main and candidate commit ids.");
+  }
+  // Only the local stack's subjects name its Tasks. Bodies and imported history can cite unrelated work.
+  const subjects = git(cwd, [
+    "log",
+    "--first-parent",
+    "--format=%s",
+    "--no-notes",
+    `${base}..${head}`,
+    "--",
+  ]).stdout;
+  const items = new Set(subjects.toUpperCase().match(/\bAB#\d+\b/g));
+  if (
+    !items.size &&
+    git(cwd, ["ls-tree", "--full-tree", "--name-only", base, "--", "machine-config.json"]).stdout
+  ) {
+    items.add(null);
+  }
+  return items;
+}
+
+// The verifier can also compare two edits on the same base. Only a move forward on main
+// can carry approval here, and a previous carry is not itself an independent review.
+function reviewApplies(cwd, base, head, coverage, verifier) {
+  const { receipt, proof } = coverage;
+  const origin = receipt.carried_from ?? receipt;
+  if (origin.reviewed_commit === head) return true;
+  if (
+    origin.base === base ||
+    !git(cwd, ["merge-base", "--is-ancestor", origin.base, base], { allowFailure: true }).ok
+  )
+    return false;
+  const replay = receipt.carried_from
+    ? verifier.proveIdenticalRebase(cwd, {
+        oldBase: origin.base,
+        oldHead: origin.reviewed_commit,
+        newBase: base,
+        newHead: head,
+      })
+    : proof;
+  return replay?.identical === true;
+}
+
+function recordCarry(cwd, base, head, receipt, verifier) {
+  const { item, reviewer, tier, round, reviewed_commit } = receipt;
+  if (reviewed_commit === head) return;
+  verifier.appendApprovalReceipt(
+    {
+      item,
+      reviewer,
+      tier,
+      round,
+      base,
+      reviewed_commit: head,
+      verdict: "approved",
+      carried_from: receipt.carried_from ?? {
+        reviewed_commit,
+        base: receipt.base,
+        reviewer,
+        round,
+      },
+    },
+    { worktree: cwd },
+  );
+}
+
+async function reviewForPush(cwd, base, head) {
+  const items = reviewItems(cwd, base, head);
+  if (!items.size) return null;
+  const file = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
+  const verifier = await import(pathToFileURL(file).href);
+  let reviewedCommit = null;
+  // A stack gets one approval of the entire range. A Task's intermediate head never suffices.
+  for (const item of items) {
+    const coverage = verifier.findCoveringApproval(cwd, { base, head, item });
+    const { receipt } = coverage;
+    const subject = receipt ?? coverage.nearest?.receipt ?? coverage.landed?.receipt;
+    reviewedCommit ??= subject?.carried_from?.reviewed_commit ?? subject?.reviewed_commit ?? null;
+    if (!coverage.covered || receipt?.verdict !== "approved" || (item && receipt.item !== item))
+      continue;
+    if (!reviewApplies(cwd, base, head, coverage, verifier)) continue;
+    return {
+      reviewedCommit: receipt.carried_from?.reviewed_commit ?? receipt.reviewed_commit,
+      landed: () => recordCarry(cwd, base, head, receipt, verifier),
+    };
+  }
+  const scope = [...items].join(", ");
+  return {
+    reviewedCommit,
+    reason: scope ? `no covering approval for ${scope}` : "no covering approval",
+  };
+}
+
+class ReviewRefused extends Error {
+  static prefix(base, commit) {
+    return `No independent approval for ${base}..${commit} `;
+  }
+
+  constructor(base, commit, reviewedCommit, reason) {
+    super(
+      `${ReviewRefused.prefix(base, commit)}(reviewed ${reviewedCommit ?? "none"}): ${reason}. Record a covering approval with review-receipt.mjs on the landing host.`,
+    );
+    this.result = { status: "review-failed", commit, base, reviewedCommit };
+  }
+}
+
+async function requireReview(cwd, base, head) {
+  const review = await reviewForPush(cwd, base, head).catch((error) => {
+    throw new ReviewRefused(base, head, null, error.message);
+  });
+  if (review?.reason) throw new ReviewRefused(base, head, review.reviewedCommit, review.reason);
+  return review;
+}
+
 /**
  * Holds main's landing turn while `run(turn, signal, pushMain, publishCandidate, progress)` runs, renewing up to the
  * turn's end. `signal` aborts on turn loss; `pushMain` moves main with the lease; `publishCandidate` publishes the
@@ -1290,7 +1417,7 @@ async function runWithTurn(
     // holder whose lease another lander took, however late the holder would learn of it. No renewal may move the lease
     // under the push, so the push starts on a fresh lease and is stopped before that lease runs out. A call's limit counts
     // the machine's sleep, so a push that ran out of it with less time awake runs again, on a renewed lease.
-    const pushMain = async (branch, commit) => {
+    const pushUnderLease = async (branch, commit, base, review) => {
       progress("push");
       cancel();
       let sent = false;
@@ -1343,7 +1470,18 @@ async function runWithTurn(
             continue;
           }
           if (!pushed.timedOut || awakeClock() - started >= leftMs) {
-            failure = new Error(`git push failed: ${pushMessage}`);
+            failure =
+              review &&
+              pushMessage
+                .split("\n")
+                .some((line) => line.startsWith(ReviewRefused.prefix(base, commit)))
+                ? new ReviewRefused(
+                    base,
+                    commit,
+                    review.reviewedCommit,
+                    "the pre-push hook refused approval",
+                  )
+                : new Error(`git push failed: ${pushMessage}`);
             break;
           }
         }
@@ -1370,6 +1508,20 @@ async function runWithTurn(
       if (failure) throw failure;
       lose("another lander took the lease before the push.");
       return false;
+    };
+    const pushMain = async (branch, commit, base = remoteRef(options, `refs/heads/${branch}`)) => {
+      progress("verify");
+      const review = await requireReview(options.cwd, base, commit);
+      if (review) options.onReview?.(review.reviewedCommit);
+      const pushed = await pushUnderLease(branch, commit, base, review);
+      if (pushed && review) {
+        try {
+          review.landed();
+        } catch (error) {
+          warnLanding(`record the approval carried to ${commit}`, error);
+        }
+      }
+      return pushed;
     };
     // A take confirmed late, after a lost answer, has already spent part of its lease.
     if (Date.parse(data.expires_at) - now() < LEASE_TTL_MS - LEASE_RENEW_MS) renewHeld();
@@ -2265,46 +2417,77 @@ function unmergedFiles(cwd) {
 // The rebase sums the budget file itself, so a textual conflict in it does not stop a landing.
 const SELF_MERGED_FILES = new Set(["apps/server/src/provider/agentContextBudget.json"]);
 
+// A scan shares one budget across all its git calls, however many branches or migrations it sees.
+const GIT_PROBE_MS = 30_000;
+const PROBE_UNAVAILABLE = Object.freeze({ kind: "unknown", reason: "probe_unavailable" });
+
+function gitProbe(cwd, { localRead = false } = {}) {
+  const deadline = performance.now() + GIT_PROBE_MS;
+  return (args, options) => {
+    const timeoutMs = Math.ceil(deadline - performance.now());
+    if (timeoutMs <= 0) throw new Error("Git probe timed out.");
+    return git(cwd, args, { ...options, localRead, timeoutMs });
+  };
+}
+
 /**
  * Whether the rebase onto `base` renumbers its way past a Migrations.ts conflict. With several commits changing the
  * file only the rebase can tell, pick by pick, so they count as renumbered rather than end a wait that may well land.
  */
-function renumbersOnto(cwd, base) {
-  const fork = git(cwd, ["merge-base", "HEAD", base], { allowFailure: true });
-  if (!fork.ok) return true;
+function renumbersOnto(probe, base) {
+  const fork = probe(["merge-base", "HEAD", base]);
   const range = `${fork.stdout}..HEAD`;
-  const commits = git(cwd, ["rev-list", "--count", range, "--", MIGRATIONS_FILE]).stdout;
+  const commits = probe(["rev-list", "--count", range, "--", MIGRATIONS_FILE]).stdout;
   if (commits !== "1") return true;
   // A commit main already took under another id, as a landed parent branch's, is one the rebase skips.
   const unapplied = ["--cherry-pick", "--right-only", "--no-merges", `${base}...HEAD`];
-  if (git(cwd, ["rev-list", "--count", ...unapplied, "--", MIGRATIONS_FILE]).stdout === "0") {
+  if (probe(["rev-list", "--count", ...unapplied, "--", MIGRATIONS_FILE]).stdout === "0") {
     return true;
   }
-  const stages = [fork.stdout, base, "HEAD"].map((rev) =>
-    git(cwd, ["show", `${rev}:${MIGRATIONS_FILE}`], { allowFailure: true }),
-  );
+  const stages = [];
+  for (const rev of [fork.stdout, base, "HEAD"]) {
+    const stage = probe(["show", `${rev}:${MIGRATIONS_FILE}`], { allowFailure: true });
+    if (!stage.ok) {
+      // Exit 128 can mean either a deleted registry or an object git could not read.
+      if (stage.status === 128 && !probe(["ls-tree", rev, "--", MIGRATIONS_FILE]).stdout) {
+        return false;
+      }
+      throw new Error("Could not read the migration registry.");
+    }
+    stages.push(stage);
+  }
   return appendedMigrations(stages) !== null;
 }
 
 /**
- * The files HEAD and `base` change in conflicting ways, which stop a rebase onto `base`; empty when it would go through.
- * Reads the merge without touching the worktree, so a lander can ask it while it waits for its turn.
+ * Git can report a conflict the rebase resolves itself. Only the remaining files should end a wait.
+ * @returns {{kind: "clean"} | {kind: "conflict", files: string[]} | {kind: "unknown", reason: "probe_unavailable"}}
  */
 function conflictsWith(cwd, base) {
-  const merged = git(cwd, ["merge-tree", "--write-tree", "--name-only", "-z", "HEAD", base], {
-    allowFailure: true,
-    trimOutput: false,
-  });
-  if (merged.ok) return [];
-  // -z: the tree id, the conflicted names, an empty field, then the informational messages.
-  const [, ...fields] = merged.stdout.split("\0");
-  const end = fields.indexOf("");
-  const names = (end < 0 ? fields : fields.slice(0, end)).filter(Boolean);
-  const real = names.filter(
-    (name) =>
-      !SELF_MERGED_FILES.has(name) && !(name === MIGRATIONS_FILE && renumbersOnto(cwd, base)),
-  );
-  return real.slice(0, CONFLICT_FILES_MAX);
+  const probe = gitProbe(cwd);
+  let files = [];
+  try {
+    const merged = probe(["merge-tree", "--write-tree", "--name-only", "-z", "HEAD", base], {
+      allowFailure: true,
+      trimOutput: false,
+    });
+    if (merged.ok) return { kind: "clean" };
+    if (merged.timedOut || merged.status !== 1) return PROBE_UNAVAILABLE;
+    // Missing refs and a failed bounded-git launcher can also exit 1, without a conflict report.
+    const end = merged.stdout.indexOf("\0\0");
+    if (end < 0) return PROBE_UNAVAILABLE;
+    const [tree, ...names] = merged.stdout.slice(0, end).split("\0");
+    if (!OBJECT_ID.test(tree)) return PROBE_UNAVAILABLE;
+    files = names.filter((name) => !SELF_MERGED_FILES.has(name));
+    if (files.includes(MIGRATIONS_FILE) && renumbersOnto(probe, base)) {
+      files = files.filter((name) => name !== MIGRATIONS_FILE);
+    }
+  } catch {
+    // A failed renumbering check leaves any other conflicts certain.
+    files = files.filter((name) => name !== MIGRATIONS_FILE);
+    if (files.length === 0) return PROBE_UNAVAILABLE;
+  }
+  return { kind: "conflict", files: files.slice(0, CONFLICT_FILES_MAX) };
 }
 
 /**
@@ -2424,25 +2607,39 @@ async function rebaseOnto(
  * two designs collide at landing.
  */
 function overlappingWorktrees({ cwd, base, report = () => {} }) {
-  const local = { allowFailure: true, env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } };
-  const changed = (ref) => {
-    const result = git(
-      cwd,
-      ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", `${base}...${ref}`],
-      local,
-    );
-    if (!result.ok) {
-      report("Could not compare all local changes for overlap.");
-      return [];
+  const probe = gitProbe(cwd, { localRead: true });
+  let warned = false;
+  const read = (args) => {
+    try {
+      return probe(args).stdout;
+    } catch {
+      if (!warned)
+        report(
+          `landing: ${PROBE_UNAVAILABLE.reason} (git ${args[0]}). Worktree overlap results may be incomplete.`,
+        );
+      warned = true;
+      return "";
     }
-    return result.stdout.split("\n").filter(Boolean);
   };
+  const changed = (ref) =>
+    read([
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--name-only",
+      `${base}...${ref}`,
+    ])
+      .split("\n")
+      .filter(Boolean);
   const seen = new Set();
   const mine = new Set(changed("HEAD"));
   if (mine.size === 0) return [];
-  const self = path.resolve(git(cwd, ["rev-parse", "--show-toplevel"]).stdout);
+  const top = read(["rev-parse", "--show-toplevel"]);
+  if (!top) return [];
+  const self = path.resolve(top);
   const overlaps = [];
-  for (const block of git(cwd, ["worktree", "list", "--porcelain"]).stdout.split("\n\n")) {
+  for (const block of read(["worktree", "list", "--porcelain"]).split("\n\n")) {
     const fields = Object.fromEntries(
       block.split("\n").map((line) => {
         const space = line.indexOf(" ");
@@ -2465,19 +2662,14 @@ function overlappingWorktrees({ cwd, base, report = () => {} }) {
       });
     }
   }
-  const saved = git(
-    cwd,
-    [
-      "for-each-ref",
-      `--no-merged=${base}`,
-      "--count=257",
-      "--format=%(refname) %(objectname) %(symref)",
-      "refs/archive/t3-saved/",
-    ],
-    local,
-  );
-  const pins = saved.stdout.split("\n");
-  if (!saved.ok || pins.length > 256) report("Could not inspect every saved branch for overlap.");
+  const pins = read([
+    "for-each-ref",
+    `--no-merged=${base}`,
+    "--count=257",
+    "--format=%(refname) %(objectname) %(symref)",
+    "refs/archive/t3-saved/",
+  ]).split("\n");
+  if (pins.length > 256) report("Could not inspect every saved branch for overlap.");
   for (const pin of pins.slice(0, 256)) {
     const [ref, head, symbolic] = pin.split(" ");
     if (
@@ -3937,6 +4129,7 @@ async function runManagedWindowsCheck({
   remote,
   commit,
   base,
+  tests,
   signal,
   mainCallMs = MAIN_CALL_MS,
   after = runAfter,
@@ -4003,13 +4196,14 @@ async function runManagedWindowsCheck({
       };
     }
     if (custom) {
-      return await windowsCheck({ commit, base, ref, signal });
+      return await windowsCheck({ commit, base, ref, signal, ...(tests && { tests }) });
     }
     return await dispatchWindowsCheck({
       repository,
       ref,
       commit,
       base,
+      tests,
       token,
       signal,
       log: report,
@@ -4385,6 +4579,12 @@ async function runLanding(
   // A relaunch after a rebase may follow an older lander's rebase, which kept no record.
   if (rebased) recordRemoteRebase(rebased.head);
 
+  const reviewFailure = (error) => {
+    if (!(error instanceof ReviewRefused)) throw error;
+    report(error.message);
+    record.note({ reviewedCommit: error.result.reviewedCommit });
+    return error.result;
+  };
   const attemptLanding = async (attemptRebased) => {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -4426,6 +4626,14 @@ async function runLanding(
     if (unformatted) return unformatted;
     const notesFailure = releaseNotesFailure(cwd, checked, tip, report);
     if (notesFailure) return notesFailure;
+    // A finalizer can supply the receipt under the turn. Always check again at publication.
+    if (!finalize) {
+      try {
+        await requireReview(cwd, checked, tip);
+      } catch (error) {
+        return reviewFailure(error);
+      }
+    }
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -4647,7 +4855,7 @@ async function runLanding(
           preSlot.release();
         }
         if (!preWaitPassed && !localSignal.aborted) {
-          if (preWinController) preWinController.abort(new LocalCheckFailed());
+          if (preWinController) preWinController.abort(new WindowsRunUnwanted());
           return { status: "check-failed" };
         }
         if (preWinPromise) {
@@ -4905,6 +5113,7 @@ async function runLanding(
     const watchForConflict = () => {
       const controller = new AbortController();
       let lastCheckedBranchSha = checked;
+      let unavailableBase;
       const looking = (async () => {
         while (!controller.signal.aborted && !conflictFound && !syncFound) {
           await sleepAbortable(conflictWatchMs, controller.signal);
@@ -4925,27 +5134,26 @@ async function runLanding(
               onConflictLook();
               return;
             }
-            if (
-              readOk &&
-              branchSha &&
-              branchSha !== lastCheckedBranchSha &&
-              !holds(cwd, branchSha)
-            ) {
+            if (readOk && branchSha && branchSha !== lastCheckedBranchSha) {
               const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), {
                 ...mainCall,
                 signal: controller.signal,
               });
               if (controller.signal.aborted) return;
-              if (holds(cwd, latestBase)) {
+              const probe = conflictsWith(cwd, latestBase);
+              if (probe.kind === "unknown") {
+                if (unavailableBase !== latestBase) {
+                  report(
+                    `landing: ${probe.reason}. Could not check for conflicts with ${branch}. Will retry while waiting.`,
+                  );
+                  unavailableBase = latestBase;
+                }
+              } else {
                 lastCheckedBranchSha = latestBase;
-                onConflictLook();
-                continue;
-              }
-              const files = conflictsWith(cwd, latestBase);
-              lastCheckedBranchSha = latestBase;
-              if (files.length > 0 && !controller.signal.aborted) {
-                record.note({ base: latestBase, conflictFiles: files });
-                conflictFound = { status: "conflict", files };
+                if (probe.kind === "conflict" && probe.files.length > 0) {
+                  record.note({ base: latestBase, conflictFiles: probe.files });
+                  conflictFound = { status: "conflict", files: probe.files };
+                }
               }
             }
             onConflictLook();
@@ -4965,6 +5173,7 @@ async function runLanding(
     let result;
     let releaseConfirmed;
     let abandoned = false;
+    let reviewedCommit;
     try {
       ({ result, releaseConfirmed } = await runWithTurn(
         {
@@ -4978,6 +5187,10 @@ async function runLanding(
           onWaitState,
           checkAbort: () => endedStarter() ?? checkHeadDrift() ?? conflictFound ?? syncFound,
           ...rest,
+          onReview: (subject) => {
+            reviewedCommit = subject;
+            record.note({ reviewedCommit });
+          },
         },
         async (turn, signal, pushMain, publishCandidate, progress) => {
           waited();
@@ -5255,7 +5468,7 @@ async function runLanding(
                 }
                 if (!turnLocalSignal.aborted) {
                   if (!passed) {
-                    turnWinController?.abort(new LocalCheckFailed());
+                    turnWinController?.abort(new WindowsRunUnwanted());
                     return { status: "check-failed" };
                   }
                   const drift = await verifyUnchanged(tip, base);
@@ -5291,8 +5504,19 @@ async function runLanding(
               const heldAtPush = await checkSyncLeaseAsync(base, { signal });
               if (signal.aborted) return lostTurn();
               if (heldAtPush) return heldAtPush;
-              if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
-              return { status: "landed", commit: tip };
+              const moved = movedFrom(tip);
+              if (moved) return moved;
+              try {
+                if (!(await record.time("push", () => pushMain(branch, tip, base))))
+                  return lostTurn();
+              } catch (error) {
+                return reviewFailure(error);
+              }
+              return {
+                status: "landed",
+                commit: tip,
+                ...(reviewedCommit ? { reviewedCommit } : {}),
+              };
             } finally {
               progress("ending");
               await stopSyncWatchTurn();
@@ -5599,8 +5823,7 @@ async function runTreeCommand(
 }
 
 /**
- * Shallow copy of `source` omitting managed check env vars (`CHECK_CHANGED_METRICS_FILE`, `CHECK_CHANGED_TEST_STEP_MAX`,
- * `CHECK_CHANGED_PROMOTION_FILE`, `T3_LANDING_TURN`, `T3_LANDING_ACTIVE_TOKEN`) under any case variant so outer
+ * Shallow copy of `source` without the settings a landing gives its own check, under any case variant, so outer
  * values never leak or collide on case-insensitive Windows envs.
  */
 function withoutManagedCheckEnv(source = process.env) {
@@ -5611,6 +5834,9 @@ function withoutManagedCheckEnv(source = process.env) {
     TEST_STEP_MAX_ENV,
     TURN_ENV,
     ACTIVE_TOKEN_ENV,
+    // With them the check runs one Windows job's part, whose pass the landing would count for the whole change.
+    "T3_WINDOWS_CHECK_PART",
+    "T3_WINDOWS_CHECK_TESTS",
     // A check or finalize command that lands a fixture must not write this landing's cleanup record.
     REMOTE_WORKER_ENV,
     REMOTE_RUN_DIR_ENV,
@@ -6479,6 +6705,7 @@ function buildRemoteCleanupCommand(runName) {
 
 const REMOTE_TERMINAL_STATUSES = new Set([
   "landed",
+  "review-failed",
   "check-failed",
   "conflict",
   "finalize-failed",
@@ -6510,9 +6737,13 @@ function isValidRemoteLandingResult(parsed) {
   if (parsed.releaseConfirmed !== undefined && typeof parsed.releaseConfirmed !== "boolean") {
     return false;
   }
-  if (parsed.status === "landed" && !OBJECT_ID.test(parsed.commit ?? "")) {
+  if (
+    (parsed.status === "landed" || parsed.status === "review-failed") &&
+    !OBJECT_ID.test(parsed.commit ?? "")
+  ) {
     return false;
   }
+  if (parsed.reviewedCommit != null && !OBJECT_ID.test(parsed.reviewedCommit)) return false;
   return true;
 }
 
@@ -7279,7 +7510,9 @@ async function landRemote({
       });
       if (earlier) {
         record.note({ remote: true, stage: earlier.alreadyOnMain ? "already-on-main" : "remote" });
-        if (earlier.status === "landed") record.note({ head: earlier.commit });
+        if (earlier.status === "landed" || earlier.status === "review-failed") {
+          record.note({ head: earlier.commit, reviewedCommit: earlier.reviewedCommit });
+        }
         status = earlier.status;
         return earlier;
       }
@@ -7352,23 +7585,21 @@ async function landRemote({
         );
       }
       try {
-        const { stdout: localBase } = git(
-          cwd,
-          ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
-          { allowFailure: true },
+        const { stdout: localBase } = gitProbe(cwd, { localRead: true })([
+          "rev-parse",
+          "--verify",
+          `refs/remotes/${remote}/${branch}^{commit}`,
+        ]);
+        const overlap = formatOverlaps(
+          overlappingWorktrees({
+            cwd,
+            base: localBase,
+            report: (text) => process.stderr.write(`${text}\n`),
+          }),
         );
-        if (localBase) {
-          const overlap = formatOverlaps(
-            overlappingWorktrees({
-              cwd,
-              base: localBase,
-              report: (text) => process.stderr.write(`${text}\n`),
-            }),
-          );
-          if (overlap) process.stderr.write(`${overlap}\n`);
-        }
+        if (overlap) process.stderr.write(`${overlap}\n`);
       } catch (error) {
-        warnLanding("list overlapping worktrees before offloading", error);
+        warnLanding("list overlapping worktrees before offloading (probe_unavailable)", error);
       }
       record.note({ remote: true, stage: "remote" });
       const runId = randomUUID();
@@ -7529,6 +7760,9 @@ async function landRemote({
         if (parsed) {
           const finalResult = { ...parsed, remote: selected.host };
           status = finalResult.status;
+          if (status === "review-failed" || status === "landed") {
+            record.note({ head: finalResult.commit, reviewedCommit: finalResult.reviewedCommit });
+          }
           // The landing host's record names the failing step; this one carries it too, through the result line.
           if (status === "check-failed") {
             record.note({
@@ -7544,7 +7778,6 @@ async function landRemote({
             });
           }
           if (finalResult.status === "landed") {
-            record.note({ head: finalResult.commit });
             record.note({ releaseConfirmed: finalResult.releaseConfirmed ?? true });
             if (finalResult.releaseConfirmed !== false) {
               await syncLocalAfterRemoteLand({
@@ -7921,6 +8154,9 @@ async function main(
         return { localSha, remoteRef, remoteSha };
       });
     verifyPush({ cwd, remote: rest[0], updates });
+    for (const { localSha, remoteRef, remoteSha } of updates) {
+      if (remoteRef === "refs/heads/main") await requireReview(cwd, remoteSha, localSha);
+    }
     return 0;
   }
   if (command === "push") {
@@ -8015,20 +8251,23 @@ module.exports = {
   keepAwake,
   withTurn,
   pushChecked,
+  ReviewRefused,
   verifyPush,
   land,
   landRemote,
   overlappingWorktrees,
+  STOP_SIGNALS,
+  runManagedWindowsCheck,
   main,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
+    conflictsWith,
     dropTransientRef,
     watchStarter,
     fetchMain,
     rebaseOnto,
     refreshRebasedDependencies,
     tryAcquire,
-    runManagedWindowsCheck,
     acquire,
     acquireAsync,
     deleteLease,

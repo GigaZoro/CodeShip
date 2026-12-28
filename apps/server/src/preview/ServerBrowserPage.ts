@@ -89,14 +89,19 @@ export const toOperationError = (
   });
 };
 
+/** The steps Playwright logged below a failure's first line, without their bullets. */
+const callLog = (cause: Error) =>
+  // Playwright dims call-log lines with ANSI escapes when colour is on.
+  NodeUtil.stripVTControlCharacters(cause.message)
+    .split("\n")
+    .slice(1)
+    .map((line) => line.trim().replace(/^- /u, ""));
+
 /** Playwright puts why an element was not actionable in its call log, below the first line. */
 const withActionabilityReason = (message: string, cause: Error) => {
-  // Playwright dims call-log lines with ANSI escapes when colour is on.
-  const reason = NodeUtil.stripVTControlCharacters(cause.message)
-    .split("\n")
-    .map((line) => line.trim())
-    .findLast((line) => line.startsWith("- element is "))
-    ?.slice(2);
+  const reason = callLog(cause).findLast(
+    (line) => line.startsWith("element is ") || line === "did not find some options",
+  );
   return reason === undefined ? message : `${message} Playwright last saw: ${reason}.`;
 };
 
@@ -824,26 +829,44 @@ export const click = async (
   try {
     return await clickTarget(page, locator, input, remaining, pointer);
   } catch (cause) {
-    throw locator === null ? cause : await namedTargetTimeout(locator, input, cause);
+    throw await namedTargetTimeout(locator, input, cause, "click");
   }
+};
+
+/** How a step that timed out reads when it did nothing, and when it may have acted. */
+const TIMED_OUT_STEPS = {
+  click: { nothing: "nothing was clicked", maybe: "The click may have happened" },
+  type: { nothing: "no text was typed", maybe: "The field may have changed" },
+  hover: { nothing: "nothing was hovered", maybe: "The pointer may have moved" },
+  select: { nothing: "nothing was selected", maybe: "The choice may have changed" },
+  upload: { nothing: "no file was uploaded", maybe: "The upload may have happened" },
+} as const;
+
+const quotedTarget = (text: string | undefined) => {
+  const quoted = JSON.stringify(text);
+  return quoted.length > MAX_TARGET_CHARS ? `${quoted.slice(0, MAX_TARGET_CHARS)}...` : quoted;
 };
 
 /**
  * Playwright's timeout names neither the target nor why it waited. Counting only after the
  * wait failed keeps auto-wait intact, but the count describes the page after the timeout, not
- * what the click did: Playwright can dispatch the click and then time out waiting for the
- * navigation it started.
+ * what the step did: Playwright can dispatch a click and then time out waiting for the
+ * navigation it started. Its call log says whether it ever found the target.
  */
 const namedTargetTimeout = async (
-  locator: Locator,
+  locator: Locator | null,
   input: { readonly locator?: string | undefined; readonly selector?: string | undefined },
   cause: unknown,
+  step: keyof typeof TIMED_OUT_STEPS,
 ) => {
-  if (!(cause instanceof Error && cause.name === "TimeoutError")) return cause;
-  const selector = JSON.stringify(input.locator ?? input.selector);
+  if (locator === null || !(cause instanceof Error && cause.name === "TimeoutError")) return cause;
+  const { nothing, maybe } = TIMED_OUT_STEPS[step];
+  const log = callLog(cause);
+  const neverFound =
+    log.some((line) => line.startsWith("waiting for ")) &&
+    !log.some((line) => line.startsWith("locator resolved to "));
   // The warning leads and the target is capped, so a reply cut short still carries the warning.
-  const target =
-    selector.length > MAX_TARGET_CHARS ? `${selector.slice(0, MAX_TARGET_CHARS)}...` : selector;
+  const target = quotedTarget(input.locator ?? input.selector);
   // The host's reply must still beat the broker's short grace after the operation timeout.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const matches = await Promise.race([
@@ -854,10 +877,14 @@ const namedTargetTimeout = async (
   ]).finally(() => clearTimeout(timer));
   const reason =
     matches === undefined
-      ? `The click may have happened; check the page before retrying. Whether ${target} still matches an element is unknown.`
-      : matches === 0
-        ? `The click may have happened and removed its target or navigated; check the page before retrying. No element matches ${target} after the timeout; take a fresh snapshot and use its locator.`
-        : `The click may have happened; check the page before retrying. ${target} still matches an element after the timeout.`;
+      ? `${maybe}; check the page before retrying. Whether ${target} still matches an element is unknown.`
+      : matches > 0
+        ? `${maybe}; check the page before retrying. ${target} still matches an element after the timeout.`
+        : !neverFound
+          ? `${maybe} and removed its target or navigated; check the page before retrying. No element matches ${target} after the timeout; take a fresh snapshot and use its locator.`
+          : step === "upload"
+            ? `No element matched ${target}, so ${nothing}. A page may add its file input only when its upload control is clicked: click that control, then upload without a locator.`
+            : `No element matched ${target}, so ${nothing}. Take a fresh snapshot and use its locator.`;
   const message = withActionabilityReason(reason, cause);
   return new ServerBrowserOperationError({
     tag: "PreviewAutomationTimeoutError",
@@ -1001,11 +1028,19 @@ const typeKeys = async (page: Page, text: string, timeoutMs: number, deadline: n
 };
 
 export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
+  const locator = targetLocator(page, input);
+  try {
+    await typeInto(page, locator, input);
+  } catch (cause) {
+    throw await namedTargetTimeout(locator, input, cause, "type");
+  }
+};
+
+const typeInto = async (page: Page, locator: Locator | null, input: PreviewAutomationTypeInput) => {
   // One deadline across steps keeps the reply inside the broker's grace; Playwright reads 0 as none.
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   const remaining = () => Math.max(1, deadline - Date.now());
-  const locator = targetLocator(page, input);
   if (locator !== null && input.clear) {
     // Pickers and sliders take a value such as 2026-01-31 only from fill, and some reject an empty one.
     const timeout = remaining();
@@ -1044,12 +1079,13 @@ export const hover = async (
   const deadline = Date.now() + (input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const remaining = () => Math.max(1, deadline - Date.now());
   const locator = targetLocator(page, input);
-  await pointer(await targetPoint(page, locator, input, remaining), "move");
-  if (locator === null) {
-    await page.mouse.move(input.x ?? 0, input.y ?? 0);
-    return;
+  try {
+    await pointer(await targetPoint(page, locator, input, remaining), "move");
+    if (locator === null) await page.mouse.move(input.x ?? 0, input.y ?? 0);
+    else await locator.hover({ timeout: remaining() });
+  } catch (cause) {
+    throw await namedTargetTimeout(locator, input, cause, "hover");
   }
-  await locator.hover({ timeout: remaining() });
 };
 
 export const select = async (
@@ -1057,6 +1093,17 @@ export const select = async (
   input: PreviewAutomationSelectInput,
 ): Promise<PreviewAutomationSelectResult> => {
   const locator = targetLocator(page, input)!;
+  try {
+    return await selectIn(locator, input);
+  } catch (cause) {
+    throw await namedTargetTimeout(locator, input, cause, "select");
+  }
+};
+
+const selectIn = async (
+  locator: Locator,
+  input: PreviewAutomationSelectInput,
+): Promise<PreviewAutomationSelectResult> => {
   const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const options = await locator.evaluate(
     (element) =>
@@ -1112,7 +1159,12 @@ export const drag = async (
 export const setInputFiles = async (page: Page, input: PreviewAutomationUploadInput) => {
   const locator = targetLocator(page, input);
   if (locator === null) return false;
-  await locator.setInputFiles([...input.paths], { timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS });
+  const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  try {
+    await locator.setInputFiles([...input.paths], { timeout });
+  } catch (cause) {
+    throw await namedTargetTimeout(locator, input, cause, "upload");
+  }
   return true;
 };
 
@@ -1164,10 +1216,13 @@ export const evaluate = async (
       timedOut = true;
       // Stops a busy script; an awaited promise is abandoned and settles unread.
       void cdp.send("Runtime.terminateExecution").catch(constVoid);
+      const reason =
+        "The script was stopped; what it already changed on the page stays. Do less in one call, or raise timeoutMs up to 60000.";
       reject(
         new ServerBrowserOperationError({
           tag: "PreviewAutomationTimeoutError",
-          message: `Evaluation did not finish within ${timeoutMs}ms and was stopped.`,
+          message: reason,
+          detail: { timeoutMs, reason },
         }),
       );
     }, timeoutMs);
@@ -1215,36 +1270,56 @@ export const waitFor = async (page: Page, input: PreviewAutomationWaitForInput) 
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const locator = targetLocator(page, input);
   const { text, urlIncludes } = input;
-  const checks: Array<() => Promise<boolean>> = [];
-  if (locator !== null) checks.push(async () => (await locator.count()) > 0);
-  if (text !== undefined) {
-    // A navigation can destroy the context mid-check; that counts as not yet.
-    checks.push(() =>
-      page
-        .evaluate(`(document.body?.innerText ?? "").includes(${JSON.stringify(text)})`)
-        .then((found) => found === true)
-        .catch(() => false),
-    );
-  }
-  if (urlIncludes !== undefined) checks.push(async () => page.url().includes(urlIncludes));
+  const conditions: Array<{ name: string; check: () => Promise<boolean>; held: boolean }> = [];
+  if (locator !== null)
+    conditions.push({
+      name: `an element matches ${quotedTarget(input.locator ?? input.selector)}`,
+      check: async () => (await locator.count()) > 0,
+      held: false,
+    });
+  if (text !== undefined)
+    conditions.push({
+      name: `the page shows ${quotedTarget(text)} (case counts)`,
+      // A navigation can destroy the context mid-check; that counts as not yet.
+      check: () =>
+        page
+          .evaluate(`(document.body?.innerText ?? "").includes(${JSON.stringify(text)})`)
+          .then((found) => found === true)
+          .catch(() => false),
+      held: false,
+    });
+  if (urlIncludes !== undefined)
+    conditions.push({
+      name: `the URL contains ${quotedTarget(urlIncludes)}`,
+      check: async () => page.url().includes(urlIncludes),
+      held: false,
+    });
   // `count()` and `evaluate()` take no timeout; a stalled check would hold the tab's control queue.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () =>
-        reject(
-          new ServerBrowserOperationError({
-            tag: "PreviewAutomationTimeoutError",
-            message: `Waited ${timeoutMs}ms without every condition holding.`,
-          }),
-        ),
-      timeoutMs,
-    );
+    timer = setTimeout(() => {
+      const unmet = conditions.filter(({ held }) => !held).map(({ name }) => name);
+      const reason = `Still not true: ${unmet.join("; ")}. Take a snapshot to see what the page shows.`;
+      reject(
+        new ServerBrowserOperationError({
+          tag: "PreviewAutomationTimeoutError",
+          message: reason,
+          detail: { timeoutMs, reason },
+        }),
+      );
+    }, timeoutMs);
   });
   try {
     for (;;) {
-      const results = await Promise.race([Promise.all(checks.map((check) => check())), expired]);
-      if (results.every(Boolean)) return;
+      const round = Promise.all(
+        conditions.map(async (condition) => {
+          // A check that never answers is what the wait ends on, whatever it said before.
+          condition.held = false;
+          condition.held = await condition.check();
+        }),
+      );
+      await Promise.race([round, expired]);
+      if (conditions.every(({ held }) => held)) return;
       if (page.isClosed()) throw tabClosed();
       await Promise.race([new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS)), expired]);
     }

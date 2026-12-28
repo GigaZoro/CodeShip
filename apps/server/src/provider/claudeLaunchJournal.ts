@@ -1,11 +1,7 @@
 import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { ClaudeLaunch } from "../usage/claudeSpendAttribution.ts";
-
-// Longer than two billing cycles, so a session that still has usage to attribute keeps its rows.
-const RETENTION_MS = Duration.toMillis(Duration.days(70));
+import { CLAUDE_LAUNCH_RETENTION_MS, type ClaudeLaunch } from "../usage/claudeSpendAttribution.ts";
 
 /** Which account ran each Claude session, and when: API credit spend is attributed from it. */
 export const makeClaudeLaunchJournal = Effect.gen(function* () {
@@ -18,7 +14,7 @@ export const makeClaudeLaunchJournal = Effect.gen(function* () {
       launch: Omit<ClaudeLaunch, "startedAtMs" | "endedAtMs">,
     ) {
       const now = yield* Clock.currentTimeMillis;
-      yield* sql`DELETE FROM claude_launches WHERE ended_at_ms < ${now - RETENTION_MS}`;
+      yield* sql`DELETE FROM claude_launches WHERE ended_at_ms < ${now - CLAUDE_LAUNCH_RETENTION_MS}`;
       const rows = yield* sql<{ id: number }>`INSERT INTO claude_launches
         (session_id, instance_id, linked_plan_instance_id, history_dir, started_at_ms)
         VALUES (${launch.sessionId}, ${launch.instanceId}, ${launch.linkedPlanInstanceId},

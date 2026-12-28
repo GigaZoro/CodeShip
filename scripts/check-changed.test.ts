@@ -31,6 +31,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
+import { testing as landingTurn } from "../.github/scripts/landing-turn.cjs";
+
 import {
   argumentBatches,
   adjacentTests,
@@ -44,6 +46,7 @@ import {
   dependencyChangeFiles,
   directTests,
   docReaderTests,
+  extractCheckedTests,
   extractSlowPassingTests,
   formatErasedTypeOnlyMessage,
   formatSlowPassingTestsSummary,
@@ -57,6 +60,7 @@ import {
   keepModuleCache,
   makeScopedTempDir,
   movesRenderBudget,
+  RUN_SCOPED_ENV,
   runSpawner,
   runSteps,
   noticingSleep,
@@ -85,10 +89,13 @@ import {
   changedTestRequestEnv,
   hostUncachedTests,
   machineBashTests,
+  TEST_FILES_MARKER,
 } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
+import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { recordPass, workingTree } from "../.github/scripts/check-changed-receipt.cjs";
+import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -189,8 +196,6 @@ const holdSharedWriteLock = (database: string) =>
 // only after it returns, the file's timeout covers the most runs a case makes.
 const CHECK_RUN_MS = 180_000;
 const MAX_CHECK_RUNS = 4;
-// The root vite.config.ts's testTimeout, which cases that make no whole run keep.
-const PROJECT_TEST_MS = isWindowsHost ? 180_000 : 60_000;
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Cases run whole check:changed processes to completion one after another, not a hidden wait.
 vi.setConfig({ testTimeout: MAX_CHECK_RUNS * CHECK_RUN_MS });
 let caseTimeoutMs = 0;
@@ -229,7 +234,7 @@ it("countCheckRun_moreRunsThanTheTimeoutCovers_failsBeforeTheRun", () => {
 });
 
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Restores the project's limit for the cases here, which make no whole check run.
-describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
+describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   it.each([
     ["apps/web/src/components/chat/TimelineWorkGroupRows.tsx", true],
     ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", true],
@@ -425,7 +430,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         const fiber = yield* runSteps(
           [
             step("light 1", 1),
-            // Wants more than the budget, so it starts on what is free instead of waiting for all of it.
+            // Wants more than the budget, so it waits for the steps ahead of it and takes every slot.
             step("heavy", 3, { workers: 5 }),
             step("pair", 1, { workers: 2 }),
             step("light 2", 1),
@@ -444,8 +449,8 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         assert.strictEqual(maxActive, 3);
         assert.deepStrictEqual(slotsGiven, {
           "light 1": 1,
-          heavy: 2,
-          pair: 1,
+          heavy: 3,
+          pair: 2,
           "light 2": 1,
           "test 1": 1,
           "test 2": 1,
@@ -453,11 +458,11 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         // A step waiting for a slot is never overtaken by one later in the list.
         assert.deepStrictEqual(startedAt, {
           "light 1": 0,
-          heavy: 0,
-          pair: 1,
-          "light 2": 2,
-          "test 1": 3,
-          "test 2": 4,
+          heavy: 1,
+          pair: 4,
+          "light 2": 4,
+          "test 1": 5,
+          "test 2": 6,
         });
         assert.strictEqual(maxSerial, 1);
       }),
@@ -1179,6 +1184,41 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("removes a replaced test cache once no run can still use it", () =>
+    Effect.gen(function* () {
+      const partitions = NodePath.join(yield* slotDirectory, "tests");
+      const hour = 60 * 60 * 1000;
+      const now = Date.UTC(2026, 0, 10);
+      yield* TestClock.setTime(now);
+      for (const [entry, age] of [
+        ["install.8", 14 * hour],
+        ["install.9", 12 * hour],
+        ["install.10", 14 * hour],
+        ["other.1", 14 * hour],
+        ["other.2", 48 * hour],
+      ] as const) {
+        const version = NodePath.join(partitions, entry, "v18");
+        NodeFS.mkdirSync(version, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(version, "cache.db"), "x".repeat(16));
+        const used = (now - age) / 1000;
+        NodeFS.utimesSync(NodePath.join(partitions, entry), used, used);
+      }
+      yield* testCachePartition(partitions, "install", 32);
+      const kept = NodeFS.readdirSync(partitions).toSorted();
+      const used = (now - 14 * hour) / 1000;
+      NodeFS.utimesSync(NodePath.join(partitions, "install.10"), used, used);
+      yield* testCachePartition(partitions, "install", 16);
+      const keptAfterRollover = NodeFS.readdirSync(partitions).toSorted();
+      assert.deepStrictEqual(
+        [kept, keptAfterRollover],
+        [
+          ["install.10", "install.9", "other.2"],
+          ["install.11", "install.9", "other.2"],
+        ],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("starts the install's next test cache once its newest reaches the size limit", () =>
     Effect.gen(function* () {
       const partitions = NodePath.join(yield* slotDirectory, "tests");
@@ -1542,6 +1582,50 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
             ["failing-static", "FAIL"],
           ],
         );
+      }),
+  );
+
+  // A step keeps the slots it starts with, so one that starts while its own run's static checks hold the
+  // rest runs a suite of an hour on one slot.
+  it.effect.each([
+    { machine: "without a check policy", policy: {}, heldByOthers: 0, slots: 4 },
+    { machine: "with a check policy", policy: { maxWorkers: 9 }, heldByOthers: 0, slots: 4 },
+    { machine: "without a check policy", policy: {}, heldByOthers: 3, slots: 1 },
+    { machine: "with a check policy", policy: { maxWorkers: 9 }, heldByOthers: 3, slots: 1 },
+  ])(
+    "gives the test step $slots of 4 slots $machine when other runs hold $heldByOthers",
+    ({ policy, heldByOthers, slots }) =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const options = { concurrency: 4, timeoutSeconds: 600, slotDirectory: directory };
+        const step = (name: string, seconds: number, onStart?: (slots: number) => void) => ({
+          name,
+          run: (held: number) =>
+            Effect.sync(() => onStart?.(held)).pipe(
+              Effect.andThen(Effect.sleep(`${seconds} seconds`)),
+              Effect.as({ ok: true, output: "" }),
+            ),
+        });
+        const others = yield* runSteps(
+          Array.from({ length: heldByOthers }, (_, index) => step(`other ${index}`, 300)),
+          options,
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        const given: Array<number> = [];
+        const run = yield* runSteps(
+          [
+            ...Array.from({ length: 10 }, (_, index) => step(`static ${index}`, index + 1)),
+            { ...step("tests", 1, (held) => given.push(held)), workers: 49, serial: true },
+          ],
+          { ...options, ...policy },
+        ).pipe(Effect.forkChild);
+        for (let second = 0; second < 100; second++) yield* TestClock.adjust("1 second");
+        const results = yield* Fiber.join(run);
+        yield* TestClock.adjust("300 seconds");
+        yield* Fiber.join(others);
+
+        assert.deepStrictEqual(new Set(results.map((result) => result.outcome)), new Set(["pass"]));
+        assert.deepStrictEqual(given, [slots]);
       }),
   );
 
@@ -2373,6 +2457,38 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     ]);
   });
 
+  it("counts a selected file only by its least covered result, so printed text never adds coverage", () => {
+    const marker = (results: Record<string, string>) =>
+      `${TEST_FILES_MARKER}${JSON.stringify(results)}`;
+    const output = [
+      "group one",
+      marker({ "a.test.ts": "passed", "host.test.ts": "skipped", "excluded.test.ts": "excluded" }),
+      // What a test could print: results its own group contradicts, and a file outside the run.
+      marker({ "excluded.test.ts": "passed", "host.test.ts": "passed", "other.test.ts": "passed" }),
+      marker({ "a.test.ts": "unknown" }),
+      " ✓ unreported.test.ts (1 test) 1ms",
+      "end",
+    ].join("\n");
+
+    assert.deepStrictEqual(
+      extractCheckedTests(output, [
+        "unreported.test.ts",
+        "host.test.ts",
+        "excluded.test.ts",
+        "a.test.ts",
+      ]),
+      {
+        checkedTests: { passed: ["a.test.ts"], skipped: ["host.test.ts"] },
+        cleanedOutput: [
+          "group one",
+          marker({ "a.test.ts": "unknown" }),
+          " ✓ unreported.test.ts (1 test) 1ms",
+          "end",
+        ].join("\n"),
+      },
+    );
+  });
+
   it.effect("does not count a Mac's sleep against a step's timeout", () =>
     Effect.gen(function* () {
       // A timer of a Mac that sleeps: it fires once, however long past its time the Mac woke.
@@ -3160,36 +3276,21 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
       }),
   );
 
-  it("bounds the test step by an explicit timeout and caps its per-file growth otherwise", () => {
-    assert.strictEqual(testStepTimeoutSeconds(3, 900, false), 900);
-    assert.strictEqual(testStepTimeoutSeconds(20, 900, false), 2400);
-    assert.strictEqual(testStepTimeoutSeconds(34, 900, false), 3600);
-    assert.strictEqual(testStepTimeoutSeconds(5000, 900, false), 3600);
-    assert.strictEqual(testStepTimeoutSeconds(5000, 600, true), 600);
+  it("limits a test step by the timeout, else the caller's budget, else what a landing gives it", () => {
+    const none = Option.none<number>();
+    // landing-turn.hardening.test.cjs holds a landing to the same constant.
+    assert.strictEqual(testStepTimeoutSeconds(none, none), TURN_MAX_MS / 1000);
+    assert.strictEqual(testStepTimeoutSeconds(none, Option.some(1200)), 1200);
+    assert.strictEqual(testStepTimeoutSeconds(Option.some(600), Option.some(1200)), 600);
+    assert.strictEqual(testStepTimeoutSeconds(Option.some(600), none), 600);
   });
 
-  it("gives a landing's test steps its whole budget, before its turn as under it", () => {
-    // What a landing passes before its turn: CHECK_CHANGED_TEST_STEP_MAX, no timeout, no T3_LANDING_TURN.
-    const preTurn = Option.some(10_800);
-    assert.strictEqual(testStepTimeoutSeconds(4, 900, false, preTurn), 10_800);
-    assert.strictEqual(testStepTimeoutSeconds(34, 900, false, preTurn), 10_800);
-    assert.strictEqual(testStepTimeoutSeconds(4, 900, false, Option.some(1200)), 1200);
-    assert.strictEqual(testStepTimeoutSeconds(4, 600, true, preTurn), 600);
-    // The React Compiler step: no per-file growth, so 900 s outside a landing and the budget inside one.
-    assert.strictEqual(testStepTimeoutSeconds(0, 900, false), 900);
-    assert.strictEqual(testStepTimeoutSeconds(0, 900, false, preTurn), 10_800);
-  });
-
-  it("gives each node --test batch the test step's time limit for its file count", () => {
+  it("gives each node --test batch the test step's time limit", () => {
     const files = Array.from(
       { length: 36 },
       (_, index) => `.github/scripts/case-${index}.test.cjs`,
     );
-    const steps = nodeTestSteps(
-      files,
-      (count) => testStepTimeoutSeconds(count, 900, false),
-      () => () => Effect.never,
-    );
+    const steps = nodeTestSteps(files, 10_800, () => () => Effect.never);
     assert.deepStrictEqual(
       steps.map(({ name, workers, serial, timeoutSeconds }) => ({
         name,
@@ -3197,7 +3298,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         serial,
         timeoutSeconds,
       })),
-      [{ name: "node --test (36 files)", workers: 36, serial: true, timeoutSeconds: 3600 }],
+      [{ name: "node --test (36 files)", workers: 36, serial: true, timeoutSeconds: 10_800 }],
     );
   });
 
@@ -3629,15 +3730,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         const withoutControlEnv = envs.map((env) =>
           Object.fromEntries(
             Object.entries(env ?? {}).filter(
-              ([key]) =>
-                ![
-                  "CHECK_CHANGED_METRICS_FILE",
-                  "CHECK_CHANGED_FAIL_FAST",
-                  "CHECK_CHANGED_PROMOTION_FILE",
-                  "CHECK_CHANGED_SLOT_BUDGET",
-                  "CHECK_CHANGED_SLOT_PRIORITY",
-                  "T3_WINDOWS_CHECK_PART",
-                ].includes(key.toUpperCase()),
+              ([key]) => !RUN_SCOPED_ENV.includes(key.toUpperCase()),
             ),
           ),
         );
@@ -4348,6 +4441,46 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
   });
 
   it.each([
+    ["scripts/worktree-release-suites.test.ts", "apps/server/src/added.test.ts"],
+    ["scripts/worktree-release-suites.test.ts", "apps/web/src/added.spec.tsx"],
+    ["scripts/worktree-release-suites.test.ts", ".github/scripts/added.test.mjs"],
+    ["scripts/worktree-release-suites.test.ts", "scripts/.test.ts"],
+    ["scripts/worktree-release-suites.test.ts", "scripts/..hidden/added.test.ts"],
+    ["scripts/worktree-release-suites.test.ts", "scripts/**/added.test.ts"],
+    ["scripts/testkit-names.test.ts", "scripts/added.testkit.ts"],
+    ["scripts/testkit-names.test.ts", ".github/scripts/added.TESTKIT.cjs"],
+    ["scripts/testkit-names.test.ts", "scripts/.testkit.ts"],
+    ["scripts/testkit-names.test.ts", "scripts/..hidden/addedTestKit.ts"],
+  ])("selects %s when a file it lists, %s, is added or deleted", (reader, changed) => {
+    const select = (files: ReadonlyArray<string>) =>
+      testsReaching({
+        changed: [changed],
+        files: new Set(files),
+        packages: [],
+        read: () => "",
+      }).filter((test) => test !== changed);
+    assert.deepStrictEqual([select([reader, changed]), select([reader])], [[reader], [reader]]);
+  });
+
+  it.each([
+    ["scripts/worktree-release-suites.test.ts", "apps/server/src/added.ts"],
+    ["scripts/worktree-release-suites.test.ts", ".repos/vendor/added.test.ts"],
+    ["scripts/testkit-names.test.ts", "scripts/added.testkit.md"],
+    ["scripts/testkit-names.test.ts", "scripts/added.testkit.test.ts"],
+    ["scripts/testkit-names.test.ts", ".repos/vendor/added.testkit.ts"],
+  ])("does not select %s for %s, which it does not list", (reader, changed) => {
+    assert.notInclude(
+      testsReaching({
+        changed: [changed],
+        files: new Set([reader, changed]),
+        packages: [],
+        read: () => "",
+      }),
+      reader,
+    );
+  });
+
+  it.each([
     "apps/mobile/src/fixtures/package.json",
     ".repos/vendor/package.json",
     ".REPOS/vendor/package.json",
@@ -4441,7 +4574,7 @@ const fixtureConfig = {
 // job running these tests, such as a landing's test step limit, so its steps run the same for
 // whoever runs them and never write into that job's reports. Windows reads environment names in any
 // case, so they are left out whatever their case.
-const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_CI_|T3_LANDING_TURN)/iu;
+const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_CI_|T3_LANDING_TURN|T3_WINDOWS_CHECK_)/iu;
 const withoutCallerSettings = (from: Readonly<Record<string, string>>) =>
   Object.fromEntries(Object.entries(from).filter(([name]) => !CALLER_SETTINGS.test(name)));
 
@@ -5262,8 +5395,14 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     import { fileURLToPath, pathToFileURL } from 'node:url';
     const args = process.argv.slice(2);
     // Windows gives a finished step's pid to the next process at once, so a pid-named record could be replaced.
-    const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:CHECK_CHANGED_|T3_LANDING_TURN)/i.test(name)));
+    const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => ${CALLER_SETTINGS}.test(name)));
     fs.writeFileSync(path.join(process.env.RECORDS, randomUUID() + '.json'), JSON.stringify({ args, cwd: process.cwd(), settings, workers: process.env.T3CODE_TEST_MAX_WORKERS }), { flag: 'wx' });
+    const moveHead = () => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', 'commit', '--allow-empty', '-m', 'move HEAD']);
+    // The node:test step ends before the Vitest step starts, and the render budget step starts after it ended.
+    if (process.env.MOVE_HEAD === 'around the tests') {
+      if (args.slice(0, 3).join(' ') === 'exec node --test') moveHead();
+      if (args.slice(0, 3).join(' ') === 'exec node scripts/render-metrics.ts') execFileSync('git', ['reset', '--soft', 'HEAD~1']);
+    }
     const edit = args[0] === process.env.EDIT_STEP || args.includes(process.env.EDIT_STEP);
     if (edit && !args.includes('test-cache')) {
       fs.mkdirSync(path.dirname(process.env.EDIT_FILE), { recursive: true });
@@ -5274,9 +5413,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       if (process.env.TEST_STEP_LOADS) {
         await (await import(pathToFileURL(path.resolve(process.env.TEST_STEP_LOADS)).href)).default;
       }
-      if (process.env.MOVE_HEAD) {
-        execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', 'commit', '--allow-empty', '-m', 'move HEAD']);
-      }
+      if (process.env.MOVE_HEAD === 'during the tests') moveHead();
       const result = spawnSync(process.execPath, [fileURLToPath(import.meta.resolve('vite-plus/bin')), ...args], {
         stdio: 'inherit',
       });
@@ -5314,7 +5451,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   `,
   );
   // Select the Windows launcher without changing the Effect runtime's host platform, and read the
-  // host's capabilities from a file outside the checkout that a test can change.
+  // host's capabilities from a file outside the checkout that a test can change. Most changes select
+  // a test that lists the checkout, whose empty stand-in here would join the run.
+  const standIn = "export {};\n";
   const host = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-check-host-"));
   const capabilities = NodePath.join(host, "capabilities.json");
   NodeFS.writeFileSync(capabilities, JSON.stringify({ symlinks: true, ipv6Loopback: true }));
@@ -5322,7 +5461,11 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/check-changed.ts",
     NodeFS.readFileSync(NodePath.join(import.meta.dirname, "check-changed.ts"), "utf8")
       .replace("vitePlusCommand(args, platform)", 'vitePlusCommand(args, "win32")')
-      .replace('"@t3tools/shared/testing/hostCapabilityProbe"', '"./fixture-host.ts"'),
+      .replace('"@t3tools/shared/testing/hostCapabilityProbe"', '"./fixture-host.ts"')
+      .replace(
+        "input.files.has(test) &&",
+        `input.files.has(test) && input.read(test) !== ${JSON.stringify(standIn)} &&`,
+      ),
   );
   write(
     "scripts/fixture-host.ts",
@@ -5349,7 +5492,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   };
   for (const name of linkedPackages) linkPackage(NodePath.join(root, "node_modules"), name);
   for (const file of new Set([...uncachedTests, ...hostUncachedTests])) {
-    write(file, "export {};\n");
+    write(file, standIn);
   }
   const git = (...args: Array<string>) =>
     NodeChildProcess.execFileSync("git", args, { cwd: root, stdio: "pipe", env });
@@ -5569,13 +5712,15 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   };
 }
 
-// Its caller's check:changed and landing-turn settings, in either case, reach no step.
+// Its caller's check:changed, landing-turn and Windows job settings, in either case, reach no step.
 it("checks changed source paths through the Windows launcher with a fixed step budget", () => {
   using project = launcherFixture({
     check_changed_concurrency: "1",
     CHECK_CHANGED_BASE: "origin/main",
     t3_landing_turn: "turn",
     T3_LANDING_TURN_MAIN: "main",
+    t3_windows_check_part: "tests",
+    T3_WINDOWS_CHECK_TESTS: "scripts/check-changed.test.ts",
   });
   project.write(project.source, "export const value = 2;\n");
   project.write(".repos/vendor/index.ts", "export const vendored = 1;\n");
@@ -5640,10 +5785,14 @@ it("routes a manifest-only change to the repository command guard through the la
     JSON.stringify({ name: "example", scripts: { verify: "node ./verify.ts" } }),
   );
 
-  const result = project.run();
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  expect(result.stdout).toContain("pass  test (1 files)");
-  expect(NodeFS.existsSync(ran)).toBe(true);
+  // No cache input covers the listing the guard reads, so an unchanged checkout runs it again.
+  for (const attempt of ["first", "repeated"]) {
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("pass  test (1 files)");
+    expect(NodeFS.existsSync(ran), `${attempt} run`).toBe(true);
+    NodeFS.rmSync(ran);
+  }
 });
 
 it("finds sibling tests once each, in any case or Unicode form Git spells them", () => {
@@ -5956,6 +6105,127 @@ it("keeps different --concurrency invocations inside one host-sized slot pool fr
     .filter((name) => /^slot-\d+\.sqlite$/.test(name))
     .toSorted();
   expect(slotFiles).toEqual(["slot-0.sqlite", "slot-1.sqlite", "slot-2.sqlite", "slot-3.sqlite"]);
+});
+
+const windowsTests = (...files: Array<string>) => ({
+  T3_WINDOWS_CHECK_PART: "tests",
+  T3_WINDOWS_CHECK_TESTS: files.join("\n"),
+  RUN_NODE_TESTS: "1",
+});
+const failingTest = `import { it } from "vite-plus/test";\nit("fails", () => {\n  throw new Error("ran");\n});\n`;
+
+it("runs every test file a Windows job names, past a failure, and nothing else", () => {
+  using project = launcherFixture();
+  const metricsFile = NodePath.join(project.root, ".git", "named-tests-metrics.json");
+  project.write(project.source, "export const value = 2;\n");
+  project.write(
+    "packages/example/named.test.ts",
+    `import { it } from "vite-plus/test";\nit("passes", () => {});\n`,
+  );
+  project.write("packages/example/unnamed.test.ts", failingTest);
+  // Vite+ withholds the list from its groups by itself, but a node --test step inherits this command's environment.
+  project.write(
+    ".github/scripts/named.test.cjs",
+    `const { test } = require("node:test");
+     test("fails first", () => { throw new Error("boom"); });
+     test("never sees the list", () => {
+       require("node:assert/strict").equal(process.env.T3_WINDOWS_CHECK_TESTS, undefined);
+     });`,
+  );
+  const result = project.run("", "", project.source, ["--concurrency", "1"], {
+    ...windowsTests(".github/scripts/named.test.cjs", "packages/example/named.test.ts"),
+    CHECK_CHANGED_METRICS_FILE: metricsFile,
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  const summary = result.stdout.slice(result.stdout.indexOf("check:changed summary"));
+  expect(summary.match(/^ {2}(?:pass|FAIL|STOPPED|TIMEOUT) .*(?= {2})/gm)).toEqual([
+    "  FAIL  node --test (1 files)",
+    "  pass  test (1 files)",
+  ]);
+  expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8"))).toMatchObject({
+    checkMode: "full",
+    failedSteps: [
+      { failedTests: [{ file: ".github/scripts/named.test.cjs", name: "fails first" }] },
+    ],
+  });
+});
+
+it("fails a Windows job whose named test file its package leaves out, and runs the others", () => {
+  using project = launcherFixture();
+  project.write(
+    "packages/example/vite.config.mjs",
+    `export default { test: { include: ["**/*.test.ts"], exclude: ["left-out.test.ts"] } };\n`,
+  );
+  project.write("packages/example/left-out.test.ts", failingTest);
+  project.write(
+    "packages/example/kept.test.ts",
+    `import { it } from "vite-plus/test";\nit("kept ran", () => { console.log("kept test ran"); });\n`,
+  );
+  project.commit("tests");
+  const result = project.run("", "", project.source, [], {
+    ...windowsTests("packages/example/kept.test.ts", "packages/example/left-out.test.ts"),
+    GITHUB_ACTIONS: "true",
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("kept test ran");
+  // The command that asked for the job reads its failures from GitHub's annotations.
+  expect(result.stdout).toMatch(
+    /^::error::Vitest did not discover: packages\/example\/left-out\.test\.ts\b/m,
+  );
+});
+
+it("runs an unchanged test file a Windows job names, and records no push pass for it", () => {
+  using project = launcherFixture();
+  project.write(
+    "packages/example/named.test.ts",
+    `import { it } from "vite-plus/test";\nit("passes", () => {});\n`,
+  );
+  project.commit("a test");
+  const named = windowsTests("packages/example/named.test.ts", "packages/example/named.test.ts");
+  const result = project.run("", "", project.source, [], named);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("pass  test (1 files)");
+  expect(result.stdout).not.toContain("push gate");
+});
+
+it.each([
+  ["a file the commit does not hold", "packages/example/missing.test.ts"],
+  ["a file that is no test", "packages/example/package.json"],
+  ["no file", ""],
+])("fails a Windows job that names %s", (_case, name) => {
+  using project = launcherFixture();
+  project.write(project.source, "export const value = 2;\n");
+  const result = project.run("", "", project.source, [], windowsTests(name));
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stderr).toContain("T3_WINDOWS_CHECK_TESTS");
+  expect(result.stderr).toContain(name);
+  expect(result.stdout).not.toContain("check:changed summary");
+});
+
+// A landing counts its check's pass as the whole change's.
+it.each([
+  ["tests", { CHECK_CHANGED_FAIL_FAST: "1" }],
+  ["checks", { CHECK_CHANGED_FAIL_FAST: "1" }],
+  ["1/8", { T3_LANDING_TURN: "turn" }],
+])("refuses to run only the Windows part %s for a landing", (part, landing) => {
+  using project = launcherFixture();
+  project.write("packages/example/named.test.ts", failingTest);
+  const result = project.run("", "", project.source, [], {
+    ...windowsTests("packages/example/named.test.ts"),
+    T3_WINDOWS_CHECK_PART: part,
+    ...landing,
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stderr).toContain("T3_WINDOWS_CHECK_PART");
+  expect(result.stdout).not.toContain("check:changed summary");
+});
+
+it("has a landing drop every setting of the run that starts it, apart from its share of the machine", () => {
+  const inherited = Object.fromEntries(RUN_SCOPED_ENV.map((name) => [name, "1"]));
+  expect(Object.keys(landingTurn.withoutManagedCheckEnv(inherited))).toEqual([
+    "CHECK_CHANGED_SLOT_BUDGET",
+    "CHECK_CHANGED_SLOT_PRIORITY",
+  ]);
 });
 
 it("fails a run whose files changed while its checks ran", () => {
@@ -7011,7 +7281,7 @@ it("discards test results recorded while HEAD moved, and replays them at a commi
   using project = launcherFixture();
   project.write("fixture.test.ts", `import { it } from "vite-plus/test"; it("passes", () => {});`);
 
-  const first = project.run("", "", project.source, [], { MOVE_HEAD: "1" });
+  const first = project.run("", "", project.source, [], { MOVE_HEAD: "during the tests" });
   expect(first.status, first.stdout + first.stderr).toBe(1);
   expect(first.stdout).toContain("FAIL  test (1 files)");
   expect(summaryOf(first.stdout)).toContain("HEAD, which moved from");
@@ -7531,6 +7801,92 @@ it("surfaces slow passing tests in check:changed summary across cached runs and 
     "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
   );
   expect(testCacheReplay.stdout).not.toContain(SLOW_TEST_MARKER);
+});
+
+it("keeps in the pass receipt what became of each test file, whatever a test prints, when the run or its groups are replayed", () => {
+  using project = launcherFixture();
+  const config = "vite.config.mjs";
+  project.write(
+    config,
+    NodeFS.readFileSync(NodePath.join(project.root, config), "utf8").replace(
+      'include: ["**/*.test.ts"],',
+      'include: ["**/*.test.ts"], exclude: ["**/node_modules/**", "**/excluded.test.ts"],',
+    ),
+  );
+  project.commit("exclude a test file");
+  // A nested run that ends the enclosing one's report, then launches and passes a file that never ran.
+  const nested = [
+    " Test Files  1 passed (1)",
+    "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './excluded.test.ts' -- ◉ cache hit, replaying",
+    " RUN  v5.1.1 /elsewhere",
+    " ✓ excluded.test.ts (1 test) 1ms",
+    `${TEST_FILES_MARKER}${JSON.stringify({ "excluded.test.ts": "passed", "unselected.test.ts": "passed" })}`,
+    " Test Files  1 passed (1)",
+  ].join("\n");
+  project.write(
+    "fixture.test.ts",
+    `import { it } from "vite-plus/test";
+    it("prints a nested run", () => { console.log(${JSON.stringify(nested)}); });`,
+  );
+  project.write(
+    "host.test.ts",
+    'import { it } from "vite-plus/test"; it.skip("runs on another host", () => {});',
+  );
+  project.write("excluded.test.ts", 'throw new Error("the config leaves this file out");');
+
+  const receipts = NodePath.join(project.root, ".git/t3-check-changed/passed");
+  const takeReceipts = () =>
+    NodeFS.readdirSync(receipts).map((name) => {
+      const file = NodePath.join(receipts, name);
+      const text = NodeFS.readFileSync(file, "utf8");
+      NodeFS.rmSync(file);
+      return JSON.parse(text);
+    });
+  const expected = [
+    {
+      commit: project.git("rev-parse", "HEAD").toString().trim(),
+      passed: ["fixture.test.ts"],
+      skipped: ["host.test.ts"],
+    },
+  ];
+
+  const first = project.run();
+  expect(first.status, first.stdout + first.stderr).toBe(0);
+  expect(first.stdout).toContain("pass  test (3 files)");
+  expect(first.stdout).not.toContain(TEST_FILES_MARKER);
+  expect(takeReceipts()).toEqual(expected);
+
+  const reusedPass = project.run();
+  expect(reusedPass.stdout).toContain("Checks passed with the previous run's summary.");
+  expect(takeReceipts()).toEqual(expected);
+
+  NodeFS.rmSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json"));
+  const replayedGroups = project.run();
+  const cacheHits = ({ stdout }: { stdout: string }) => stdout.split("cache hit, replaying").length;
+  expect(cacheHits(replayedGroups)).toBeGreaterThan(cacheHits(first));
+  expect(replayedGroups.stdout).not.toContain("Checks passed with the previous run's summary.");
+  expect(takeReceipts()).toEqual(expected);
+});
+
+it("records the test files of a pass for the commit their tests ran at, not the one HEAD is back at when the run ends", () => {
+  using project = launcherFixture();
+  project.write("fixture.test.ts", 'import { it } from "vite-plus/test"; it("passes", () => {});');
+  project.write(".github/scripts/first.test.cjs", "");
+  project.write("scripts/render-metrics.ts", "export {};\n");
+  const head = project.git("rev-parse", "HEAD").toString().trim();
+
+  const result = project.run("", "", project.source, [], { MOVE_HEAD: "around the tests" });
+
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(project.git("rev-parse", "HEAD").toString().trim()).toBe(head);
+  const ranAt = project.git("rev-parse", "HEAD@{1}").toString().trim();
+  expect(ranAt).not.toBe(head);
+  const receipts = NodePath.join(project.root, ".git/t3-check-changed/passed");
+  expect(
+    NodeFS.readdirSync(receipts).map((name) =>
+      JSON.parse(NodeFS.readFileSync(NodePath.join(receipts, name), "utf8")),
+    ),
+  ).toEqual([{ commit: ranAt, passed: ["fixture.test.ts"], skipped: [] }]);
 });
 
 it("narrows runtime importer fan-out for provably erased type-only edits while retaining typecheck, colocated/source-reading tests, push gate receipt, and fail-open behavior", () => {

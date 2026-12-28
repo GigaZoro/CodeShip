@@ -61,6 +61,7 @@ import {
   PRIMARY_PASTE_DISABLED_ARGUMENT,
 } from "../preview/GuestProtocol.ts";
 import * as DesktopBrowserHost from "../preview/DesktopBrowserHost.ts";
+import { firstPage, joinViewer, relay, settle } from "../preview/DesktopBrowserHost.testing.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
 
@@ -268,6 +269,11 @@ function layerTest(input: {
   readonly onCopyText?: (text: string) => Effect.Effect<void>;
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
+  readonly reloadedGuests?: Array<Electron.WebContents>;
+  readonly preparedWebviews?: Array<{
+    readonly webContents: Electron.WebContents;
+    readonly firstUrl: string | undefined;
+  }>;
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
   readonly focusedWindow?: Electron.BrowserWindow;
   readonly fallbackWindow?: Electron.BrowserWindow;
@@ -278,6 +284,7 @@ function layerTest(input: {
   }>;
   readonly primaryPasteEnabled?: boolean;
   readonly previewPasskeyBridgeEnabled?: boolean;
+  readonly browserHost?: DesktopBrowserHost.DesktopBrowserHost["Service"];
 }) {
   let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
@@ -384,7 +391,9 @@ function layerTest(input: {
         Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, {
           enabled: input.primaryPasteEnabled ?? true,
         }),
-        DesktopBrowserHost.layer,
+        input.browserHost === undefined
+          ? DesktopBrowserHost.layer
+          : Layer.succeed(DesktopBrowserHost.DesktopBrowserHost, input.browserHost),
         Layer.mock(PreviewPasskeys.PreviewPasskeys)({
           bridgeEnabled: input.previewPasskeyBridgeEnabled ?? false,
           installSessionHandlers: () => {},
@@ -393,7 +402,13 @@ function layerTest(input: {
         Layer.mock(PreviewManager.PreviewManager)({
           getBrowserSession: () => Effect.succeed({} as Electron.Session),
           setMainWindow: input.setPreviewMainWindow ?? (() => Effect.void),
-          prepareWebview: () => Effect.void,
+          prepareWebview: (webContents, firstUrl) =>
+            Effect.sync(() => {
+              input.preparedWebviews?.push({ webContents, firstUrl });
+            }),
+          // Only this counts the page as the person's from then on.
+          reloadGuest: (webContents) =>
+            Effect.sync(() => void input.reloadedGuests?.push(webContents)),
           isBrowserPartition: (partition) => partition.startsWith("persist:t3code-preview-"),
           getBrowserPartition: () => Effect.succeed("persist:t3code-preview-test"),
           reapplyZoom: () =>
@@ -406,6 +421,23 @@ function layerTest(input: {
     Layer.merge(DesktopState.layer),
   );
 }
+
+const rightClick = (
+  page: ReturnType<typeof makeFakeBrowserWindow>,
+  params: { readonly linkURL?: string; readonly frame?: object } = {},
+) => {
+  const contextMenu = page.webContentsListeners.get("context-menu");
+  assert.isDefined(contextMenu, "context-menu listener was not registered");
+  const event = { preventDefault: vi.fn() };
+  contextMenu?.(event, {
+    misspelledWord: "",
+    linkURL: "",
+    mediaType: "none",
+    editFlags: { canCut: false, canCopy: true, canPaste: false, canSelectAll: true },
+    ...params,
+  });
+  return event;
+};
 
 const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | null)[]) =>
   Effect.gen(function* () {
@@ -920,6 +952,11 @@ describe("DesktopWindow", () => {
       const createCount = yield* Ref.make(0);
       const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
       const menus = yield* Queue.unbounded<ElectronMenu.ElectronMenuTemplateInput>();
+      const reloadedGuests: Array<Electron.WebContents> = [];
+      const browserHost = yield* DesktopBrowserHost.make;
+      for (const page of [guest, otherGuest, popup]) {
+        browserHost.claimGuest(page.window.webContents, "person");
+      }
 
       yield* Effect.gen(function* () {
         const desktopWindow = yield* DesktopWindow.DesktopWindow;
@@ -935,17 +972,7 @@ describe("DesktopWindow", () => {
 
         const pages = [main, guest, otherGuest, popup];
         for (const page of pages) {
-          const contextMenu = page.webContentsListeners.get("context-menu");
-          if (!contextMenu) return yield* Effect.die("context-menu listener was not registered");
-          contextMenu(
-            { preventDefault: vi.fn() },
-            {
-              misspelledWord: "",
-              linkURL: "",
-              mediaType: "none",
-              editFlags: { canCut: false, canCopy: true, canPaste: false, canSelectAll: true },
-            },
-          );
+          rightClick(page);
           const menu = yield* Queue.take(menus);
           assert.deepEqual(
             menu.template.filter((item) => item.role).map((item) => [item.role, item.enabled]),
@@ -964,14 +991,10 @@ describe("DesktopWindow", () => {
           if (!reload?.click) return yield* Effect.die("browser context menu has no Reload action");
           assert.isUndefined(reload.accelerator);
           reload.click({} as Electron.MenuItem, main.window, {} as KeyboardEvent);
-          assert.equal(page.reload.mock.calls.length, 1);
-          for (const otherPage of pages) {
-            if (otherPage !== page) assert.equal(otherPage.reload.mock.calls.length, 0);
-          }
+          assert.deepEqual(reloadedGuests.splice(0), [page.window.webContents]);
           vi.mocked(page.window.webContents.isDestroyed).mockReturnValue(true);
           reload.click({} as Electron.MenuItem, main.window, {} as KeyboardEvent);
-          assert.equal(page.reload.mock.calls.length, 1);
-          page.reload.mockClear();
+          assert.deepEqual(reloadedGuests, []);
         }
       }).pipe(
         Effect.provide(
@@ -979,11 +1002,129 @@ describe("DesktopWindow", () => {
             window: main.window,
             createCount,
             mainWindow,
+            reloadedGuests,
+            browserHost,
             onPopupTemplate: (menu) => Queue.offer(menus, menu).pipe(Effect.asVoid),
           }),
         ),
       );
     }),
+  );
+
+  it.effect.each([
+    ["an agent", "answers"],
+    ["someone on another device", "answers"],
+    ["an agent", "loses its answer"],
+  ] as const)(
+    "opens no menu here when %s right-clicks in a browser page that %s late",
+    ([sender, ending]) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const main = makeFakeBrowserWindow();
+        const guest = makeFakeBrowserWindow();
+        const popup = makeFakeBrowserWindow();
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const menus: Array<ElectronMenu.ElectronMenuTemplateInput> = [];
+        const browserHost = yield* DesktopBrowserHost.make;
+        const page = guest.window.webContents;
+        const key = { threadId: "thread-1", tabId: "tab-1" };
+        const pressed = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<unknown>();
+        const pageDone = Promise.withResolvers<unknown>();
+        const busy = {
+          frameToken: "BUSY",
+          processId: 1,
+          executeJavaScript: () => pageDone.promise,
+        };
+        const idle = {
+          frameToken: "IDLE",
+          processId: 2,
+          executeJavaScript: () => Promise.resolve(0),
+        };
+        // The busy frame's own handler of the press adds it.
+        const added = { frameToken: "ADDED", processId: 1 };
+        Object.assign(page, { mainFrame: { framesInSubtree: [busy, idle] } });
+        browserHost.claimGuest(page, "person", key);
+        browserHost.claimGuest(popup.window.webContents, "agent");
+        browserHost.attach(key, {
+          webContents: page,
+          debugger: {
+            on: vi.fn(),
+            off: vi.fn(),
+            sendCommand: (method: string) => {
+              if (method !== "Input.dispatchMouseEvent") {
+                return Promise.resolve({ targetInfo: { targetId: "GUEST" } });
+              }
+              pressed.resolve();
+              return answer.promise;
+            },
+          } as never,
+        });
+        const opened = () => ({
+          menus: menus.length,
+          focused: [guest, popup].map(
+            ({ window }) => vi.mocked(window.webContents.focus).mock.calls.length,
+          ),
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          main.webContentsListeners.get("did-attach-webview")?.({}, page);
+          guest.webContentsListeners.get("did-create-window")?.(popup.window);
+
+          const press = {
+            id: 3,
+            method: "Input.dispatchMouseEvent",
+            params: { type: "mousePressed", x: 1, y: 1, button: "right", clickCount: 1 },
+          };
+          yield* sender === "an agent"
+            ? relay(browserHost, firstPage(key), { ...press, sessionId: "t3-preview-page" })
+            : Effect.flatMap(joinViewer(browserHost, firstPage(key)), (send) => send(press));
+          yield* Effect.promise(() => pressed.promise);
+          assert.equal(rightClick(guest).preventDefault.mock.calls.length, 1);
+          assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
+
+          // The page is still busy with that press when the person reloads it.
+          if (ending === "loses its answer") answer.reject(new Error("target closed"));
+          yield* settle;
+          now.mockReturnValue(1_060_000);
+          browserHost.personActed(page);
+          rightClick(guest, { frame: busy });
+          rightClick(guest, { frame: added });
+          assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
+          // A frame that is done with the press opens the person's menu, whatever hangs beside it.
+          const inIdleFrame = ending === "loses its answer" ? 1 : 0;
+          if (inIdleFrame) rightClick(guest, { frame: idle });
+          assert.deepEqual(opened(), { menus: inIdleFrame, focused: [inIdleFrame, 0] });
+          answer.resolve({});
+          pageDone.resolve(0);
+          yield* settle;
+          rightClick(guest, { frame: busy });
+          assert.deepEqual(opened(), { menus: inIdleFrame, focused: [inIdleFrame, 0] });
+
+          // No relay reaches a pop-up, so a right-click there is the person's.
+          rightClick(popup);
+          assert.deepEqual(opened(), { menus: inIdleFrame + 1, focused: [inIdleFrame, 1] });
+
+          now.mockReturnValue(1_065_001);
+          browserHost.windowInput(page);
+          rightClick(guest, { frame: busy });
+          assert.deepEqual(opened(), { menus: inIdleFrame + 2, focused: [inIdleFrame + 1, 1] });
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              window: main.window,
+              createCount,
+              mainWindow,
+              browserHost,
+              onPopupTemplate: (menu) => Effect.sync(() => void menus.push(menu)),
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
   );
 
   it.effect("recreates main for Settings when only an unregistered popup survives", () =>
@@ -1715,6 +1856,45 @@ describe("DesktopWindow", () => {
       }),
   );
 
+  it.effect("attaches a guest blank and hands its first page to the preview manager", () =>
+    Effect.gen(function* () {
+      const main = makeFakeBrowserWindow();
+      const preparedWebviews: Array<{
+        webContents: Electron.WebContents;
+        firstUrl: string | undefined;
+      }> = [];
+      const layer = layerTest({
+        window: main.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        preparedWebviews,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        const willAttach = main.webContentsListeners.get("will-attach-webview");
+        const didAttach = main.webContentsListeners.get("did-attach-webview");
+        if (!willAttach || !didAttach) return yield* Effect.die("webview listeners are missing");
+
+        const opened = ["https://example.com/clip", "https://example.com/report"].map((src) => {
+          const params = { partition: "persist:t3code-preview-test", src };
+          willAttach({ preventDefault: () => {} }, {}, params);
+          // A guest that keeps its URL loads it before anyone knows whose tab it is.
+          assert.equal(params.src, "");
+          const { webContents } = makeFakeBrowserWindow().window;
+          didAttach({}, webContents);
+          return { webContents, firstUrl: src };
+        });
+        assert.equal(preparedWebviews.length, opened.length);
+        for (const [index, { webContents, firstUrl }] of opened.entries()) {
+          assert.strictEqual(preparedWebviews[index]?.webContents, webContents);
+          assert.equal(preparedWebviews[index]?.firstUrl, firstUrl);
+        }
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("opens safe off-origin renderer navigations in the system browser", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
@@ -1840,20 +2020,7 @@ describe("DesktopWindow", () => {
         const desktopWindow = yield* DesktopWindow.DesktopWindow;
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
 
-        const contextMenu = fakeWindow.webContentsListeners.get("context-menu");
-        if (!contextMenu) {
-          return yield* Effect.die("context-menu listener was not registered");
-        }
-        contextMenu(
-          { preventDefault: vi.fn() },
-          {
-            linkURL: "mailto:restaurant%40example.com?subject=Hi",
-            misspelledWord: "",
-            dictionarySuggestions: [],
-            mediaType: "none",
-            editFlags: { canCut: false, canCopy: false, canPaste: false, canSelectAll: true },
-          },
-        );
+        rightClick(fakeWindow, { linkURL: "mailto:restaurant%40example.com?subject=Hi" });
 
         const { template } = yield* Deferred.await(popup);
         const copyEmail = template.find((item) => item.label === "Copy Email Address");

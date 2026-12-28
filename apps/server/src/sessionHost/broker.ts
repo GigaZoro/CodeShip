@@ -56,6 +56,8 @@ interface BufferedFrameEntry {
 const START_ESTIMATE_LOWER_SLACK_MS = 10_000;
 const START_ESTIMATE_UPPER_SLACK_MS = 250;
 
+const SELF_PS_TIMEOUT_MS = 2_000;
+
 /** When this process started, estimated from its uptime, as the window a later reading must fall in. */
 const selfStartWindow = () => {
   const startedAtMs = Math.round(Date.now() - process.uptime() * 1_000);
@@ -65,7 +67,11 @@ const selfStartWindow = () => {
   );
 };
 
-export function readSelfProcessIdentity(platform: NodeJS.Platform): string | null {
+/** With `psTimeoutMs` 0 the `ps` read has no time limit, so a slow one never gives the estimate. */
+export function readSelfProcessIdentity(
+  platform: NodeJS.Platform,
+  psTimeoutMs = SELF_PS_TIMEOUT_MS,
+): string | null {
   if (platform === "linux") {
     try {
       const stat = NodeFS.readFileSync("/proc/self/stat", "utf8");
@@ -83,7 +89,7 @@ export function readSelfProcessIdentity(platform: NodeJS.Platform): string | nul
         {
           env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
           encoding: "utf8",
-          timeout: 2_000,
+          timeout: psTimeoutMs,
           stdio: ["ignore", "pipe", "ignore"],
         },
       );

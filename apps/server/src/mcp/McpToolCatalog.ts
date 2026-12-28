@@ -162,13 +162,39 @@ export class McpToolCatalog extends Context.Service<McpToolCatalog, Effect.Succe
 
 export const layer = Layer.effect(McpToolCatalog, make);
 
+interface ToolListInvocation {
+  readonly requestContext: Pick<McpSchema.McpRequestContext["Service"], "clientInfo">;
+}
+
 interface ToolListCore {
   readonly tools: {
     readonly list: (
-      invocation: unknown,
+      invocation: ToolListInvocation,
     ) => Effect.Effect<ReadonlyArray<McpSchema.Tool>, { readonly _tag: "RequestRejected" }>;
   };
 }
+
+/** The name Codex gives in `initialize`. It alone writes output schemas into its model's prompt. */
+const CODEX_MCP_CLIENT = "codex-mcp-client";
+
+/**
+ * The pinned tools with the output schemas of the server that answers now. Clients check each
+ * answer against the listed schema and report a mismatch as a failed call, although the tool did
+ * its work, and an update may change what a tool answers. Models do not see the schema, so
+ * replacing it keeps their cached prompt. A tool this server does not serve stays as pinned.
+ */
+const withServedAnswers = (
+  pinned: ReadonlyArray<McpSchema.Tool>,
+  served: ReadonlyArray<McpSchema.Tool>,
+): ReadonlyArray<McpSchema.Tool> => {
+  const byName = new Map(served.map((tool) => [tool.name, tool]));
+  return pinned.map((tool) => {
+    const current = byName.get(tool.name);
+    return current === undefined
+      ? tool
+      : McpSchema.Tool.make({ ...tool, outputSchema: current.outputSchema });
+  });
+};
 
 /** Apply the pin at the protocol's shared catalog boundary, before each adapter encodes the list. */
 export const withThreadCatalog = <
@@ -186,7 +212,7 @@ export const withThreadCatalog = <
         ...core,
         tools: {
           ...core.tools,
-          list: Effect.fn("McpToolCatalog.list")(function* (invocation: unknown) {
+          list: Effect.fn("McpToolCatalog.list")(function* (invocation: ToolListInvocation) {
             const scope = Option.getOrUndefined(
               yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
             );
@@ -209,9 +235,14 @@ export const withThreadCatalog = <
                   }).pipe(Effect.andThen(Effect.fail(catalogUnavailable()))),
                 ),
               );
-            const { tools, direct } =
+            const served = yield* Effect.cached(core.tools.list(invocation));
+            const { tools: pinned, direct } =
               (yield* stored(catalog.read(threadScope))) ??
-              (yield* stored(catalog.pin(threadScope, yield* core.tools.list(invocation))));
+              (yield* stored(catalog.pin(threadScope, yield* served)));
+            const tools =
+              invocation.requestContext.clientInfo?.name === CODEX_MCP_CLIENT
+                ? pinned
+                : withServedAnswers(pinned, yield* served);
             if (mode === undefined) {
               return tools.filter((tool) => tool.name !== TOOL_SEARCH && tool.name !== TOOL_CALL);
             }
@@ -219,9 +250,7 @@ export const withThreadCatalog = <
               const listed = tools.filter((tool) => isProxyDirectTool(tool.name));
               if (listed.some((tool) => tool.name === TOOL_CALL)) return listed;
               // A pin from before tool_call existed lacks it, and a proxying client reaches every other tool through it.
-              const toolCall = (yield* core.tools.list(invocation)).find(
-                (tool) => tool.name === TOOL_CALL,
-              );
+              const toolCall = (yield* served).find((tool) => tool.name === TOOL_CALL);
               return toolCall === undefined ? listed : sortByName([...listed, toolCall]);
             }
             const loaded = yield* stored(catalog.loaded(threadId));

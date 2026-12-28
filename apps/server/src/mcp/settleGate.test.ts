@@ -1,8 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Reads the tracked ship skill beside the repo root.
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
+import { OrchestratorMcpSaveScheduledTaskInput } from "@t3tools/contracts/orchestratorMcp";
+import { passiveIntentOf } from "@t3tools/contracts/repoCap";
+import * as Schema from "effect/Schema";
 
+import { isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import { settleRefusals } from "./settleGate.ts";
+
+const decodeSchedule = Schema.decodeSync(OrchestratorMcpSaveScheduledTaskInput);
 
 const passed = {
   command: "vp run check:changed",
@@ -383,6 +389,26 @@ describe("settleRefusals", () => {
         ],
       }),
     ).toEqual([]);
+  });
+
+  it("lets a scheduled research thread settle without receipts only when clean", () => {
+    const task = decodeSchedule({
+      scheduledTaskId: "task:research",
+      intent: "research",
+    });
+    const tag = passiveIntentOf(task.intent);
+    const codeOutcome = !isNonImplementationThread({
+      interactionMode: "default",
+      tags: tag === undefined ? [] : [tag],
+    });
+    expect(settleRefusals({ codeOutcome, unmergedWork: landed, receipts: [] })).toEqual([]);
+    expect(
+      settleRefusals({
+        codeOutcome,
+        unmergedWork: { ...landed, changedFileCount: 1 },
+        receipts: [],
+      }),
+    ).toHaveLength(1);
   });
 
   it("asks a no-code outcome for no receipts, but still refuses unmerged work", () => {

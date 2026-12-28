@@ -36,6 +36,7 @@ import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSett
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
 import { useConnectedEnvironmentIds, usePrimaryEnvironmentId } from "../state/environments";
+import { useWorkstreamLabels } from "../state/issues";
 import { useManualSteps } from "../state/manualSteps";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
 import { environmentThreadDetails } from "../state/threads";
@@ -45,7 +46,7 @@ import { useThreadSelectionStore } from "../threadSelectionStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
-import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+import { SIDEBAR_WORKSTREAMS_KEY, THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import {
   resolveThreadSidebarMinimumWidth,
   THREAD_SIDEBAR_NAV_RAIL_WIDTH,
@@ -61,6 +62,7 @@ vi.mock(import("../state/olderSettledShelf"), async (original) => {
 });
 vi.mock("../state/entities", { spy: true });
 vi.mock("../state/environments", { spy: true });
+vi.mock("../state/issues", { spy: true });
 vi.mock("../state/manualSteps", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
@@ -113,6 +115,7 @@ function project(id: string): Project {
 describe("sidebar header new thread", () => {
   it.each([
     { mode: "ungrouped", count: 2, shift: false, picker: true },
+    { mode: "workstreams", count: 2, shift: false, picker: true },
     // Project folders already show where a new thread lands.
     { mode: "project-grouped", count: 2, shift: false, picker: false },
     { mode: "project-grouped", count: 2, shift: true, picker: false },
@@ -123,8 +126,12 @@ describe("sidebar header new thread", () => {
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
-      sidebarGroupByProject: scenario.mode === "project-grouped",
+      sidebarGroupByProject: scenario.mode !== "ungrouped",
     });
+    if (scenario.mode === "workstreams") {
+      localStorage.setItem(SIDEBAR_WORKSTREAMS_KEY, "true");
+      stack.defer(() => localStorage.removeItem(SIDEBAR_WORKSTREAMS_KEY));
+    }
     const projects = [project("active"), project("idle")].slice(0, scenario.count);
     const currentProjectRef = {
       environmentId: projects[0]!.environmentId,
@@ -1455,6 +1462,111 @@ it.each([
 );
 
 describe("sidebar filter menu", () => {
+  it("shows the label limit even when every chat has a fallback stream", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    stack.defer(() => localStorage.removeItem(SIDEBAR_WORKSTREAMS_KEY));
+    stack.defer(() => vi.mocked(useWorkstreamLabels).mockReset());
+    vi.mocked(useWorkstreamLabels).mockReturnValue({ labels: new Map(), limited: true });
+    const owner = project("active");
+    vi.mocked(useProjects).mockReturnValue([owner]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      { ...threadShell(owner.id, 78), kind: "landing" },
+    ]);
+    await using screen = await renderSidebarColumn({ width: 320, height: 800 });
+    await userEvent.click(
+      screen.getByRole("combobox", { name: /^Filter (and group threads|threads by project)/ }),
+    );
+    await userEvent.click(page.getByRole("switch", { name: "Group by workstream" }));
+    await userEvent.keyboard("{Escape}");
+    await expect.element(screen.getByRole("button", { name: /^Landing\b/ })).toBeVisible();
+    expect(screen.getByText("Unclassified", { exact: true }).query()).toBeNull();
+    expect(screen.getByText("Checking labels for up to 32 issues.").query()).not.toBeNull();
+  });
+
+  it("groups only unfiled active families by workstream and returns to the original view", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    stack.defer(() => localStorage.removeItem(SIDEBAR_WORKSTREAMS_KEY));
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      sidebarGroupByProject: false,
+      sidebarNestChildChats: true,
+    });
+    const owner = project("active");
+    const parent = { ...threadShell(owner.id, 78), kind: "landing" as const };
+    const child = { ...threadShell(owner.id, 79), launchedFrom: { threadId: parent.id } };
+    const orphan = {
+      ...threadShell(owner.id, 82),
+      launchedFrom: { threadId: ThreadId.make("unloaded") },
+    };
+    stack.defer(() => vi.mocked(useServerConfigs).mockReset());
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          owner.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: false,
+            environment: { capabilities: { threadFolders: true, issues: true } },
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    vi.mocked(useProjects).mockReturnValue([owner]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      parent,
+      child,
+      { ...threadShell(owner.id, 80), folder: "My work", kind: "landing" },
+      {
+        ...threadShell(owner.id, 81),
+        settledAt: "2026-01-01T00:00:00.000Z",
+        settledOverride: "settled",
+      },
+      orphan,
+    ]);
+    await using screen = await renderSidebarColumn({ width: 320, height: 800 });
+    const filter = screen.getByRole("combobox", {
+      name: /^Filter (and group threads|threads by project)/,
+    });
+    const toggle = async () => {
+      await userEvent.click(filter);
+      await userEvent.click(page.getByRole("switch", { name: "Group by workstream" }));
+      await userEvent.keyboard("{Escape}");
+    };
+    await toggle();
+    const landing = screen.getByRole("button", { name: /^Landing\b/ });
+    await expect.element(landing).toBeVisible();
+    // A child's labels cannot classify its family or spend the root's limited lookup budget.
+    const targets = () => vi.mocked(useWorkstreamLabels).mock.lastCall?.[0].map((row) => row.id);
+    expect(targets()).toEqual(expect.arrayContaining([parent.id, orphan.id]));
+    expect(targets()).toHaveLength(2);
+    await expect.element(screen.getByText("Unclassified", { exact: true })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: /^Thread 82/ })).toBeVisible();
+    await userEvent.click(landing);
+    await expect
+      .element(screen.getByRole("button", { name: /^Thread 78/ }))
+      .not.toBeInTheDocument();
+    await expect.element(screen.getByText("My work", { exact: true })).toBeVisible();
+    await userEvent.click(landing);
+    await userEvent.click(screen.getByRole("button", { name: /Show child chats.*1 agent/ }));
+    await expect.element(screen.getByRole("button", { name: /^Thread 79/ })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: /Hide child chats/ }));
+    await toggle();
+    await expect.element(landing).not.toBeInTheDocument();
+    expect(targets()).toEqual([]);
+    await expect.element(screen.getByRole("button", { name: /^Thread 78/ })).toBeVisible();
+    await expect.element(screen.getByText("My work", { exact: true })).toBeVisible();
+  });
+
   it("opens the archived threads page without the command palette", async () => {
     const activeProject = project("active");
     vi.mocked(useProjects).mockReturnValue([activeProject]);

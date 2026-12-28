@@ -1,6 +1,11 @@
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
+import * as Duration from "effect/Duration";
+
+// Longer than two billing cycles. Outside this interval an absent launch proves nothing.
+export const CLAUDE_LAUNCH_RETENTION_MS = Duration.toMillis(Duration.days(70));
+
 /** One Claude session a CodeShip process ran. Every account's launches are journaled. */
 export interface ClaudeLaunch {
   readonly sessionId: string;

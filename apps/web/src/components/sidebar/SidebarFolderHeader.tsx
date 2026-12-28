@@ -14,7 +14,16 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
 import type { ThreadFolderEntry } from "@t3tools/client-runtime/thread-folders";
-import { ChevronDownIcon, FolderIcon, FolderOpenIcon, SquarePenIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  LayersIcon,
+  SquarePenIcon,
+} from "lucide-react";
+import type { ChatWorkstream } from "@t3tools/client-runtime/chat-workstreams";
+import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { memo, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
@@ -215,6 +224,52 @@ export const SidebarMachineFolderHeader = memo(function SidebarMachineFolderHead
   );
 });
 
+/** A derived group has no folder actions. It never writes to the user's folder list. */
+export const SidebarWorkstreamHeader = memo(function SidebarWorkstreamHeader(props: {
+  stream: ChatWorkstream;
+  folderKey: string;
+  collapsed: boolean;
+  hiddenThreads: readonly EnvironmentThreadShell[];
+  onToggle: (folderKey: string, siblings: boolean) => void;
+}) {
+  const { stream, folderKey } = props;
+  const oldest = formatRelativeTimeLabel(stream.oldest, useNowMinuteMs());
+  const summary = t(
+    "{working} working · {reviews} in review · {landing} landing · Oldest chat {age}",
+    {
+      working: stream.working,
+      reviews: stream.reviews,
+      landing: stream.landing,
+      age: oldest,
+    },
+  );
+  return (
+    <SidebarFolderHeader
+      rowId={sidebarFolderRowId(folderKey)}
+      icon={<LayersIcon aria-hidden className="size-4 shrink-0 text-sidebar-muted-foreground" />}
+      label={stream.label}
+      status={
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <span className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground" />
+            }
+          >
+            {stream.threads.length}
+            <span className="sr-only"> {summary}</span>
+          </TooltipTrigger>
+          <TooltipPopup>{summary}</TooltipPopup>
+        </Tooltip>
+      }
+      collapsed={props.collapsed}
+      hiddenThreads={props.hiddenThreads}
+      onToggle={(siblings) => props.onToggle(folderKey, siblings)}
+      newThread={null}
+      showHiddenCount={false}
+    />
+  );
+});
+
 /** A folder the user filed chats in; it has no new-thread button, since a chat joins it by moving. */
 export const SidebarUserFolderHeader = memo(function SidebarUserFolderHeader(props: {
   entry: ThreadFolderEntry;
@@ -256,6 +311,7 @@ function SidebarFolderHeader(props: {
   icon: ReactNode;
   label: string;
   status?: ReactNode;
+  showHiddenCount?: boolean;
   newThread: { readonly label: string; readonly onClick: () => void } | null;
   collapsed: boolean;
   hiddenThreads: readonly EnvironmentThreadShell[];
@@ -268,7 +324,7 @@ function SidebarFolderHeader(props: {
   const { onContextMenu, onDragStart, newThread } = props;
   const { rowId, parentRowId, collapsed, hiddenThreads } = props;
   const closedCount = hiddenThreads.length;
-  const hasCount = collapsed && closedCount > 0;
+  const hasCount = collapsed && closedCount > 0 && props.showHiddenCount !== false;
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const dot = collapsed
     ? resolveSidebarFolderDot(

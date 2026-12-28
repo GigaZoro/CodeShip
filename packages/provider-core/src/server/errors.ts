@@ -26,21 +26,3 @@ export class ProviderCredentialError extends Schema.TaggedError<ProviderCredenti
     return `Could not ${this.operation} stored provider credentials.`;
   }
 }
-
-/** The check ended without an answer. That says nothing about the account, so a retry can pass. */
-export class WorkspaceFundingUnanswered extends Schema.TaggedError<WorkspaceFundingUnanswered>()(
-  "WorkspaceFundingUnanswered",
-  {
-    probe: Schema.Literals([
-      "claude_workspace",
-      "codex_workspace",
-      "codex_client",
-      "codex_managed",
-    ]),
-    reason: Schema.Literals(["timeout", "defect", "probe_failed"]),
-  },
-) {
-  override get message(): string {
-    return `The ${this.probe} funding check gave no answer (${this.reason}).`;
-  }
-}

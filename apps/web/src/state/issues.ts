@@ -7,8 +7,10 @@ import {
   type MergedIssueList,
 } from "@t3tools/client-runtime/state/issues";
 import { useAtomValue } from "@effect/atom-react";
+import { workstreamIssueTargets } from "@t3tools/client-runtime/chat-workstreams";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, IssueState, ThreadIssueLink } from "@t3tools/contracts";
+import type { EnvironmentId, IssueRef, IssueState, ThreadIssueLink } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -28,51 +30,69 @@ const linkedIssueRef = ({ projectId, tracker, host, scope, key }: ThreadIssueLin
   key,
 });
 
-export function useLinkedIssueDetail(
+/** Null until the tracker answers, and always for a server that has no summary read. */
+export function useLinkedIssueSummary(
   environmentId: EnvironmentId,
-  link: ThreadIssueLink | undefined,
-  mountScope?: "sidebar" | "thread-details" | "linked-items" | "sidebar-tooltip",
+  link: ThreadIssueLink,
+  mountScope: "thread-details" | "linked-items" | "sidebar-tooltip",
 ) {
   const configs = useServerConfigs();
   return useEnvironmentQuery(
-    link && configs.get(environmentId)?.environment.capabilities.issues === true
-      ? issueEnvironment.detail({ environmentId, input: linkedIssueRef(link) }, mountScope)
+    configs.get(environmentId)?.environment.capabilities.issueSummaries === true
+      ? issueEnvironment.summary({ environmentId, input: linkedIssueRef(link) }, mountScope)
       : null,
   ).data;
 }
 
 const emptySidebarIssueState = Atom.make<IssueState | null>(null);
 
+/** Reuse the badge's cached summary. A missing or unreadable link must never hide a chat. */
+export function useWorkstreamLabels(threads: readonly EnvironmentThreadShell[]) {
+  const configs = useServerConfigs();
+  const { targets, limited } = workstreamIssueTargets(
+    threads.filter(
+      (thread) =>
+        configs.get(thread.environmentId)?.environment.capabilities.issueSummaries === true,
+    ),
+  );
+  const labels = useAtomValue(issueEnvironment.workstreamLabels(targets));
+  return { labels, limited };
+}
+
+/** Kept by content: a sidebar row renders far more often than its links change. */
+const sidebarIssueState = Atom.family((key: string) => {
+  const { environmentId, inputs } = JSON.parse(key) as {
+    readonly environmentId: EnvironmentId;
+    readonly inputs: ReadonlyArray<IssueRef>;
+  };
+  return Atom.make((get): IssueState | null => {
+    const states = inputs.map(
+      (input) =>
+        selectEnvironmentQueryData(
+          get(issueEnvironment.summary({ environmentId, input }, "sidebar")),
+        )?.state,
+    );
+    const open = states.find((state) => state?.category === "open");
+    if (open !== undefined) return open;
+    if (states.includes(undefined)) return null;
+    return (
+      states.find((state) => state?.closeReason && state.closeReason !== "completed") ??
+      states[0] ??
+      null
+    );
+  }).pipe(Atom.withLabel(`issues:sidebar-state:${key}`));
+});
+
 export function useSidebarLinkedIssueState(
   environmentId: EnvironmentId,
   links: ReadonlyArray<ThreadIssueLink> | undefined,
 ) {
   const configs = useServerConfigs();
-  const aggregate =
-    links?.length && configs.get(environmentId)?.environment.capabilities.issues === true
-      ? Atom.make((get): IssueState | null => {
-          const states = links.map(
-            (link) =>
-              selectEnvironmentQueryData(
-                get(
-                  issueEnvironment.detail(
-                    { environmentId, input: linkedIssueRef(link) },
-                    "sidebar",
-                  ),
-                ),
-              )?.state,
-          );
-          const open = states.find((state) => state?.category === "open");
-          if (open !== undefined) return open;
-          if (states.includes(undefined)) return null;
-          return (
-            states.find((state) => state?.closeReason && state.closeReason !== "completed") ??
-            states[0] ??
-            null
-          );
-        })
-      : emptySidebarIssueState;
-  return useAtomValue(aggregate);
+  return useAtomValue(
+    links?.length && configs.get(environmentId)?.environment.capabilities.issueSummaries === true
+      ? sidebarIssueState(JSON.stringify({ environmentId, inputs: links.map(linkedIssueRef) }))
+      : emptySidebarIssueState,
+  );
 }
 
 const mergedIssueLists = createMergedIssueListAtoms(issueEnvironment, formatEnvironmentQueryError);

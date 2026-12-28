@@ -27,12 +27,20 @@ import * as NodeNet from "node:net";
 import * as ServerConfig from "../config.ts";
 import { writeAllToFileDescriptor } from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 
+/** Its main process answers at once unless it hangs. */
+const HEARD_WAIT_MS = 5_000;
+
 const decodeEvent = Schema.decodeUnknownEffect(DesktopBrowserEvent);
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(DesktopBrowserCommand));
 
 export interface DesktopTabKey {
   readonly threadId: string;
   readonly tabId: string;
+}
+
+/** The page the desktop has attached for a tab. Another one that replaces it is another key. */
+export interface DesktopPageKey extends DesktopTabKey {
+  readonly attachment: number;
 }
 
 const keyOf = ({ threadId, tabId }: DesktopTabKey) => `${threadId}\u0000${tabId}`;
@@ -65,13 +73,44 @@ export class DesktopBrowserChannel extends Context.Service<
     readonly awaitShown: (key: DesktopTabKey, timeout: Duration.Input) => Effect.Effect<boolean>;
     /** A load failure the desktop saw, possibly before the server connected to the tab. */
     readonly loadFailure: (key: DesktopTabKey) => PreviewAutomationLoadError | undefined;
-    readonly endpoint: (key: DesktopTabKey) => Effect.Effect<string, never, Scope.Scope>;
-    readonly pointer: (
+    /**
+     * Whether the desktop asks the person there about a dialog of the tab's, so no agent may
+     * answer it or close the tab. The box outlives the tab's connection, as devtools end that.
+     */
+    readonly personAnswers: (key: DesktopTabKey) => boolean;
+    /**
+     * Where Playwright reaches the page the tab has now. What goes to that page by another way than
+     * its `url` names `page`. Once the page is gone, nothing for it is sent any more.
+     */
+    readonly endpoint: (
       key: DesktopTabKey,
+    ) => Effect.Effect<{ readonly url: string; readonly page: DesktopPageKey }, never, Scope.Scope>;
+    readonly pointer: (
+      page: DesktopPageKey,
       pointer: { readonly phase: "move" | "click"; readonly x: number; readonly y: number },
     ) => Effect.Effect<void>;
     /** Never fails. A failed write means a broken channel; the next backend starts with no turns. */
     readonly turn: (threadId: string, active: boolean) => Effect.Effect<void>;
+    /**
+     * An agent's step on the page starts or ends: what is sent to the page between the two is the
+     * agent's, and every other use of the page is the server's own. True once the desktop is told.
+     * Past `untilMs` on `performance.now()` no step starts any more: false, with no end to tell.
+     */
+    readonly agentStep: (
+      page: DesktopPageKey,
+      active: boolean,
+      untilMs?: number,
+    ) => Effect.Effect<boolean>;
+    /**
+     * Says whose the next thing on the page is, where the relayed commands do not. True once the
+     * page follows them. False if the tab has another page or none, or the desktop does not answer
+     * in time. Once `performance.now()` is past `untilMs`, nothing of it is sent any more.
+     */
+    readonly acted: (
+      page: DesktopPageKey,
+      by: "agent" | "viewer",
+      untilMs?: number,
+    ) => Effect.Effect<boolean>;
   }
 >()("t3/preview/DesktopBrowserChannel") {}
 
@@ -102,11 +141,18 @@ const noDesktop = DesktopBrowserChannel.of({
   pointer: Effect.fn("DesktopBrowserChannel.pointer")(function () {
     return Effect.void;
   }),
+  agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function () {
+    return Effect.succeed(false);
+  }),
+  acted: Effect.fn("DesktopBrowserChannel.acted")(function () {
+    return Effect.succeed(false);
+  }),
   isShown: () => false,
   awaitShown: Effect.fn("DesktopBrowserChannel.awaitShown")(function () {
     return Effect.succeed(false);
   }),
   loadFailure: () => undefined,
+  personAnswers: () => false,
 });
 
 const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function* (
@@ -117,40 +163,65 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     key: DesktopTabKey;
     change: "attached" | "detached" | "declined";
   }>();
-  const attachedTabs = new Map<string, DesktopTabKey>();
+  const attachedTabs = new Map<string, DesktopPageKey>();
   // Missing reports protect desktop tabs until the renderer explicitly marks them hidden.
   const shownTabs = new Map<string, boolean>();
   const shownReports = yield* PubSub.unbounded<string>();
   const loadFailures = new Map<string, PreviewAutomationLoadError>();
+  /** Tabs with a dialog that the person at the desktop is asked about. */
+  const personTabs = new Set<string>();
+  /** What the desktop is told of who acts, by id, while someone still waits for its answer. */
+  const unheard = new Map<
+    number,
+    { readonly tab: string; readonly heard: Deferred.Deferred<boolean>; readonly untilMs: number }
+  >();
+  /** The notice, while its answer is still of use. A timer can fire late, so ask the clock. */
+  const awaited = (id: number) => {
+    const notice = unheard.get(id);
+    return notice && performance.now() < notice.untilMs ? notice : undefined;
+  };
+  let lastNotice = 0;
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
   const closed = yield* Deferred.make<void>();
 
-  const command = (message: DesktopBrowserCommandType) =>
-    writeLock.withPermits(1)(
-      encodeCommand(message).pipe(
-        Effect.flatMap((line) => pipes.write(`${line}\n`)),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("desktop browser command failed", { cause }),
-        ),
-      ),
+  /** Gives whether the line was written: not for a page that is gone. Its caller holds `writeLock`. */
+  const writeCommand = (message: DesktopBrowserCommandType) =>
+    Effect.suspend(() =>
+      "attachment" in message && attachedTabs.get(keyOf(message))?.attachment !== message.attachment
+        ? Effect.succeed(false)
+        : encodeCommand(message).pipe(
+            Effect.flatMap((line) => pipes.write(`${line}\n`)),
+            Effect.as(true),
+            Effect.catchCause((cause) =>
+              Effect.as(Effect.logWarning("desktop browser command failed", { cause }), false),
+            ),
+          ),
     );
 
-  const detach = (id: string, key: DesktopTabKey) => {
+  const command = (message: DesktopBrowserCommandType) =>
+    writeCommand(message).pipe(Effect.asVoid, writeLock.withPermits(1));
+
+  const detach = Effect.fnUntraced(function* (id: string, key: DesktopTabKey) {
     attachedTabs.delete(id);
     shownTabs.delete(id);
     loadFailures.delete(id);
     const queue = inbound.get(id);
-    return (queue ? Queue.shutdown(queue) : Effect.void).pipe(
-      Effect.andThen(PubSub.publish(changes, { key, change: "detached" as const })),
-    );
-  };
+    if (queue) yield* Queue.shutdown(queue);
+    for (const [notice, { tab, heard }] of unheard) {
+      if (tab !== id) continue;
+      unheard.delete(notice);
+      yield* Deferred.succeed(heard, false);
+    }
+    yield* PubSub.publish(changes, { key, change: "detached" as const });
+  });
 
   // With the pipe gone no tab can attach or keep relaying, so the server runs them headless.
   const close = Effect.gen(function* () {
     for (const [id, key] of attachedTabs) yield* detach(id, key);
     shownTabs.clear();
     loadFailures.clear();
+    personTabs.clear();
     yield* Deferred.succeed(closed, undefined);
     yield* Effect.logWarning("desktop browser channel closed; agent tabs now run headless");
   });
@@ -169,7 +240,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
           return queue ? Queue.offer(queue, event.message).pipe(Effect.asVoid) : Effect.void;
         }
         case "attached":
-          attachedTabs.set(id, key);
+          attachedTabs.set(id, { ...key, attachment: event.attachment });
           return PubSub.publish(changes, { key, change: event.type });
         case "loadFailed":
           loadFailures.set(id, {
@@ -183,6 +254,14 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
         case "shown":
           shownTabs.set(id, event.shown);
           return event.shown ? PubSub.publish(shownReports, id) : Effect.void;
+        case "personAnswers":
+          if (event.active) personTabs.add(id);
+          else personTabs.delete(id);
+          return Effect.void;
+        case "heard": {
+          const notice = awaited(event.id);
+          return notice ? Deferred.succeed(notice.heard, true) : Effect.void;
+        }
         case "declined":
           return PubSub.publish(changes, { key, change: event.type });
       }
@@ -217,7 +296,8 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     const queue = yield* Queue.unbounded<string>();
     inbound.set(id, queue);
     // A detach before this registration shut down no queue, so check again.
-    if (!attachedTabs.has(id)) {
+    const page = attachedTabs.get(id);
+    if (!page) {
       inbound.delete(id);
       return yield* Effect.die("The desktop tab detached before the server connected.");
     }
@@ -225,7 +305,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       Effect.gen(function* () {
         if (inbound.get(id) === queue) inbound.delete(id);
         yield* Queue.shutdown(queue);
-        yield* command({ type: "release", ...key });
+        yield* command({ type: "release", ...page });
       }),
     );
     // The relay serves one Playwright connection; a second would see the first's sessions.
@@ -251,7 +331,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
                 (frame) =>
                   command({
                     type: "cdp",
-                    ...key,
+                    ...page,
                     message: typeof frame === "string" ? frame : decoder.decode(frame),
                   }),
                 { discard: true },
@@ -265,7 +345,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       .pipe(Effect.forkScoped);
     const address = server.address;
     if (address._tag !== "InetAddressV4") return yield* Effect.die("Unexpected relay address.");
-    return `ws://127.0.0.1:${address.port}/${secret}`;
+    return { url: `ws://127.0.0.1:${address.port}/${secret}`, page };
   });
 
   const isShown = (key: DesktopTabKey) => shownTabs.get(keyOf(key)) ?? true;
@@ -324,12 +404,43 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       );
     }),
     loadFailure: (key) => loadFailures.get(keyOf(key)),
+    personAnswers: (key) => personTabs.has(keyOf(key)),
     endpoint,
     turn: Effect.fn("DesktopBrowserChannel.turn")(function (threadId, active) {
       return command({ type: "turn", threadId, active });
     }),
-    pointer: Effect.fn("DesktopBrowserChannel.pointer")(function (key, pointer) {
-      return command({ type: "pointer", ...key, ...pointer });
+    pointer: Effect.fn("DesktopBrowserChannel.pointer")(function (page, pointer) {
+      return command({ type: "pointer", ...page, ...pointer });
+    }),
+    agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function* (
+      page,
+      active,
+      untilMs = Infinity,
+    ) {
+      // Asked once the pipe is free: what a wait gave up on meanwhile must not reach the desktop.
+      if (performance.now() >= untilMs) return false;
+      if (!(yield* writeCommand({ type: "agentStep", ...page, active }))) return false;
+      if (!active || performance.now() < untilMs) return true;
+      // A full pipe held up this very line. Nothing that waits behind it may count as the agent's.
+      yield* writeCommand({ type: "agentStep", ...page, active: false });
+      return false;
+    }, writeLock.withPermits(1)),
+    acted: Effect.fn("DesktopBrowserChannel.acted")(function* (page, by, untilMs = Infinity) {
+      const id = ++lastNotice;
+      const heard = Deferred.makeUnsafe<boolean>();
+      unheard.set(id, { tab: keyOf(page), heard, untilMs });
+      // On the channel's scope: a wait that ends must not cut a line that is half written.
+      return yield* Effect.suspend(() =>
+        awaited(id) ? writeCommand({ type: "acted", ...page, by, id }) : Effect.succeed(false),
+      ).pipe(
+        writeLock.withPermits(1),
+        Effect.andThen((sent) => (sent ? Effect.void : Deferred.succeed(heard, false))),
+        Effect.forkIn(channelScope, { startImmediately: true }),
+        Effect.andThen(Deferred.await(heard)),
+        Effect.timeoutOption(Math.min(HEARD_WAIT_MS, Math.max(0, untilMs - performance.now()))),
+        Effect.map(Option.getOrElse(() => false)),
+        Effect.ensuring(Effect.sync(() => unheard.delete(id))),
+      );
     }),
   });
 });

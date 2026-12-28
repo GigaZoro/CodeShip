@@ -773,6 +773,8 @@ export const OrchestratorMcpCreatedThread = Schema.Struct({
   link: Schema.optional(Schema.String),
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpCreatedThreadStatus,
+  /** Why a queued thread has not started: its repository is at its implementation limit. It starts by itself when a slot frees. */
+  queuedReason: Schema.optional(Schema.String),
   title: Schema.String,
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
@@ -1617,7 +1619,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   bindToCurrentThread: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "Post here, else new thread per run. Unset: true in own project, else false; updates keep it.",
+        "Post here. Defaults on only for unshared implementation in this project. Edits keep it.",
     }),
   ),
   freshSession: Schema.optional(
@@ -1657,6 +1659,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   }),
   delegateProviders: Schema.optional(OrchestratorMcpDelegateProviders),
   maxLiveRuns: Schema.optional(OrchestratorMcpMaxLiveRuns),
+  intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
     description:
@@ -1760,6 +1763,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   }),
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
+  intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   liveRuns: Schema.optional(NonNegativeInt).annotate({
@@ -2011,6 +2015,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
   freshSession: Schema.optional(Schema.Boolean),
+  intent: OrchestratorMcpScheduleTaskInput.fields.intent,
   capExemption: OrchestratorMcpScheduleTaskInput.fields.capExemption,
   routingConstraints: OrchestratorMcpScheduleTaskInput.fields.routingConstraints,
 });

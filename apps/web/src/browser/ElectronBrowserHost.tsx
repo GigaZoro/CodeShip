@@ -95,7 +95,12 @@ function startAnnotationThemeSync(preview: DesktopPreviewBridge): () => void {
   };
 }
 
-function openLinkInPreview({ tabId, url, background }: DesktopPreviewOpenLinkEvent): void {
+function openLinkInPreview({
+  tabId,
+  url,
+  background,
+  agentOpened,
+}: DesktopPreviewOpenLinkEvent): void {
   const source = hostedBrowserSessions(
     readActivePreviewSessions(),
     appAtomRegistry.get(primaryEnvironmentIdAtom),
@@ -108,6 +113,7 @@ function openLinkInPreview({ tabId, url, background }: DesktopPreviewOpenLinkEve
     profileId: source.snapshot.profileId,
     openerTabId: source.snapshot.tabId,
     background,
+    agentOpened,
   });
 }
 
@@ -155,6 +161,7 @@ export function ElectronBrowserHost() {
             profileId={snapshot.profileId}
             zoomFactor={zoomFactor}
             serverDriven={snapshot.runtime === "server"}
+            agentOpened={snapshot.agentOpened ?? snapshot.automationOwner !== undefined}
             {...(snapshot.runtime === "server"
               ? {
                   serverRendering: {

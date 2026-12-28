@@ -589,6 +589,14 @@ export const ServerProcessDiagnosticsResult = Schema.Struct({
 });
 export type ServerProcessDiagnosticsResult = typeof ServerProcessDiagnosticsResult.Type;
 
+/** A security agent force-stopped the server, as macOS's system log names it. */
+export const ServerSecurityKill = Schema.Struct({
+  /** The agent's process name, such as "sentineld_helper". */
+  agent: Schema.String,
+  at: Schema.String,
+});
+export type ServerSecurityKill = typeof ServerSecurityKill.Type;
+
 /** One thing the server recorded that can explain a crash or a hang. */
 export const ServerCrashIncident = Schema.Struct({
   at: Schema.String,
@@ -604,6 +612,8 @@ export const ServerCrashIncident = Schema.Struct({
   signal: Schema.optional(Schema.String),
   exitCode: Schema.optional(Schema.Number),
   stalledAtExit: Schema.optional(Schema.Boolean),
+  /** What ended the previous run, on the start after it. macOS only. */
+  securityKill: Schema.optional(ServerSecurityKill),
   /** The version started, the kind of scope, or how the sockets closed. */
   subject: Schema.optional(Schema.String),
   durationMs: Schema.optional(Schema.Number),

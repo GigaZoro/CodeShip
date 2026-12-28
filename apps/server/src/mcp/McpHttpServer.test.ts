@@ -3010,6 +3010,182 @@ it.effect(
     ),
 );
 
+// AB#19439: a chat's list was pinned before an answer could say `shell: null`. Its client checked
+// the new answer against the old schema and reported a command that had started as failed.
+it.effect(
+  "a pinned list describes the answers of the server that gives them, except to Codex",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope => ({
+          environmentId,
+          requestNamespace: token,
+          thread: {
+            threadId: ThreadId.make(`thread-${token}`),
+            providerSessionId: token,
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        });
+        const command = <Success extends Schema.Struct<{ shell: Schema.Top }>>(
+          description: string,
+          success: Success,
+        ) =>
+          Tool.make("command_run", {
+            description,
+            success,
+            failure: OrchestratorMcpFailure,
+            dependencies: [
+              McpInvocationContext.McpInvocationContext,
+              ThreadManagementService.ThreadManagementService,
+            ],
+            failureMode: "return",
+          });
+        const retired = Tool.make("retired_tool", {
+          description: "Served by the older version only.",
+          success: Schema.Struct({ done: Schema.Boolean }),
+          failure: OrchestratorMcpFailure,
+          dependencies: [
+            McpInvocationContext.McpInvocationContext,
+            ThreadManagementService.ThreadManagementService,
+          ],
+          failureMode: "return",
+        });
+        const older = Toolkit.make(
+          command("Starts a command.", Schema.Struct({ shell: Schema.Literals(["bash", "zsh"]) })),
+          retired,
+        );
+        const newer = Toolkit.make(
+          command(
+            "Starts a command, or queues it.",
+            Schema.Struct({ shell: Schema.NullOr(Schema.Literals(["bash", "zsh"])) }),
+          ),
+        );
+        const serve = Effect.fnUntraced(function* <E, R>(registration: Layer.Layer<never, E, R>) {
+          const serverLayer = McpHttpServer.layerMcpTransport(registration).pipe(
+            Layer.provide(Layer.fresh(McpToolCatalog.layer)),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+            Layer.provide(
+              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                resolve: (token) => Effect.succeed(scopeFor(token)),
+              }),
+            ),
+          );
+          const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+          yield* HttpRouter.serve(serverLayer, {
+            disableListenLog: true,
+            disableLogger: true,
+          }).pipe(Layer.build, Effect.provideContext(http));
+          return Context.get(http, HttpClient.HttpClient);
+        });
+        const answer = (shell: "bash" | null) =>
+          McpToolAccess.reads(() => Effect.succeed({ shell }));
+        const before = yield* serve(
+          McpHttpServer.toolkitRegistration(
+            older,
+            McpToolAccess.toLayer(older, {
+              command_run: McpToolAccess.reads(() => Effect.succeed({ shell: "bash" as const })),
+              retired_tool: McpToolAccess.reads(() => Effect.succeed({ done: true })),
+            }),
+          ),
+        );
+        const after = yield* serve(
+          McpHttpServer.toolkitRegistration(
+            newer,
+            McpToolAccess.toLayer(newer, { command_run: answer(null) }),
+          ),
+        );
+        interface Listed {
+          readonly name: string;
+          readonly description: string;
+          readonly inputSchema: unknown;
+          readonly outputSchema?: { readonly properties: { readonly shell?: unknown } };
+        }
+        const connect = Effect.fnUntraced(function* (
+          http: HttpClient.HttpClient,
+          token: string,
+          clientName: string,
+        ) {
+          const headers = {
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${token}`,
+          };
+          const initialize = yield* http.post("/mcp", {
+            headers,
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                  clientInfo: { name: clientName, version: "1.0.0" },
+                },
+              }),
+              "application/json",
+            ),
+          });
+          return Effect.fnUntraced(function* (method: string, params: object) {
+            const response = yield* http.post("/mcp", {
+              headers: {
+                ...headers,
+                "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                "mcp-protocol-version": "2025-06-18",
+              },
+              body: HttpBody.text(
+                JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                "application/json",
+              ),
+            });
+            const line = (yield* response.text)
+              .split("\n")
+              .find((text) => text.startsWith("data: ") || text.startsWith("{"));
+            return (JSON.parse(line!.replace(/^data: /u, "")) as { readonly result: unknown })
+              .result;
+          });
+        });
+        const list = Effect.fnUntraced(function* (
+          http: HttpClient.HttpClient,
+          token: string,
+          clientName: string,
+        ) {
+          const rpc = yield* connect(http, token, clientName);
+          return ((yield* rpc("tools/list", {})) as { readonly tools: ReadonlyArray<Listed> })
+            .tools;
+        });
+
+        const pinned = yield* list(before, "claude", "claude-code");
+        expect(pinned.map((tool) => tool.name)).toEqual(["command_run", "retired_tool"]);
+        const resumed = yield* list(after, "claude", "claude-code");
+        const [current] = yield* list(after, "newChat", "claude-code");
+        expect(
+          resumed[0]?.outputSchema,
+          "the client checks each answer against this schema, so it must be the running server's",
+        ).toEqual(current?.outputSchema);
+        expect(resumed[0]?.outputSchema).not.toEqual(pinned[0]?.outputSchema);
+        // What the model reads stays as the chat first saw it, a tool this version dropped included.
+        const withoutAnswers = (tools: ReadonlyArray<Listed>) =>
+          tools.map(({ outputSchema: _answers, ...prompt }) => prompt);
+        expect(withoutAnswers(resumed)).toEqual(withoutAnswers(pinned));
+        expect(resumed[1]).toEqual(pinned[1]);
+        const call = yield* connect(after, "claude", "claude-code");
+        expect(yield* call("tools/call", { name: "command_run", arguments: {} })).toMatchObject({
+          structuredContent: { shell: null },
+        });
+
+        // Codex writes answer schemas into its prompt and checks no answer against them.
+        const codexPinned = yield* list(before, "codex", "codex-mcp-client");
+        expect(yield* list(after, "codex", "codex-mcp-client")).toEqual(codexPinned);
+      }),
+    ).pipe(
+      Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer)),
+    ),
+);
+
 it.effect(
   "keeps the review assignment's read tool and credentials off /mcp, and ordinary ones off its route",
   () => {

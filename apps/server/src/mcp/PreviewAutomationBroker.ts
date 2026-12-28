@@ -43,7 +43,8 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
-const HOST_RESPONSE_GRACE_MS = 1_000;
+/** How long past a request's own time its caller still waits for the answer to arrive. */
+export const HOST_RESPONSE_GRACE_MS = 1_000;
 /** Covers the server browser's re-registration after its request stream ends. */
 export const HOST_REGISTRATION_WAIT_MS = 5_000;
 /** A first open on the preferred browser may install Chromium; no other preview call waits longer. */

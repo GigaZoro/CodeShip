@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as NodeEvents from "node:events";
 import { beforeEach, vi } from "vite-plus/test";
 
@@ -72,6 +73,8 @@ vi.mock("electron", () => ({
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as BrowserSession from "./BrowserSession.ts";
+import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
+import { agentStep, firstPage } from "./DesktopBrowserHost.testing.ts";
 
 const { showMessageBox, showErrorBox } = vi.hoisted(() => ({
   showMessageBox: vi.fn<
@@ -93,12 +96,14 @@ const layerDialog = Layer.succeed(ElectronDialog.ElectronDialog, {
   showErrorBox: (title, content) => Effect.sync(() => showErrorBox(title, content)),
 });
 const layer = BrowserSession.layer.pipe(
+  Layer.provideMerge(DesktopBrowserHost.layer),
   Layer.provide(
     Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerDialog, ElectronApp.layer),
   ),
 );
 
 const layerDarwin = BrowserSession.layer.pipe(
+  Layer.provideMerge(DesktopBrowserHost.layer),
   Layer.provide(
     Layer.mergeAll(
       NodeServices.layer,
@@ -118,6 +123,13 @@ const selfSignedCertificate = {
   validExpiry: 1_807_056_000,
 } as Electron.Certificate;
 
+const makeGuest = (browserSession: unknown) =>
+  Object.assign(new NodeEvents.EventEmitter(), {
+    session: browserSession,
+    hostWebContents: null,
+    isDestroyed: () => false,
+  });
+
 /** Raises Electron's `certificate-error` for a preview guest in `browserSession`. */
 const certificateError = (
   browserSession: unknown,
@@ -125,15 +137,12 @@ const certificateError = (
     readonly url: string;
     readonly certificate?: Electron.Certificate;
     readonly isMainFrame?: boolean;
+    readonly guest?: ReturnType<typeof makeGuest>;
   },
 ) => {
   const listener = appListeners.get("certificate-error");
   assert.isDefined(listener, "preview sessions should handle certificate errors");
-  const guest = Object.assign(new NodeEvents.EventEmitter(), {
-    session: browserSession,
-    hostWebContents: null,
-    isDestroyed: () => false,
-  });
+  const guest = input.guest ?? makeGuest(browserSession);
   const event = { preventDefault: vi.fn() };
   const decision = Deferred.makeUnsafe<boolean>();
   const callback = vi.fn((trusted: boolean) => {
@@ -619,6 +628,141 @@ describe("BrowserSession", () => {
       getMediaAccessStatus.mockReturnValue("granted");
       assert.isTrue(checkHandler(null, "media", "https://second.test", { mediaType: "audio" }));
     }).pipe(Effect.provide(layerDarwin)),
+  );
+
+  it.effect("asks nothing for a page an agent leads until the person uses it", () => {
+    const unasked: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => {
+      if (String(message).includes("answered with no")) unasked.push(message);
+    });
+    return Effect.gen(function* () {
+      const browserSessions = yield* BrowserSession.BrowserSession;
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const partition = yield* browserSessions.getPartition("scope-a");
+      yield* browserSessions.getSession("scope-a");
+      const browserSession = sessions.get(partition);
+      const requestHandler = browserSession?.setPermissionRequestHandler.mock.calls[0]?.[0];
+      assert.isFunction(requestHandler);
+      const guest = makeGuest(browserSession);
+      const page = guest as unknown as Electron.WebContents;
+      host.claimGuest(page, "agent");
+      const request = (
+        permission: string,
+        details: object,
+        requester: Electron.WebContents | null = page,
+      ) =>
+        Effect.callback<boolean>((resume) => {
+          requestHandler(
+            requester,
+            permission,
+            (granted: boolean) => resume(Effect.succeed(granted)),
+            { requestingUrl: "https://page.test/", isMainFrame: true, ...details },
+          );
+        });
+      const camera = { mediaTypes: ["video"] };
+      const deepLink = { externalURL: "slack://open?team=T1" };
+      const url = "https://localhost:18443/";
+
+      showMessageBox.mockReset();
+      showMessageBox.mockReturnValue(0);
+      askForMediaAccess.mockReset();
+      askForMediaAccess.mockResolvedValue(true);
+      getMediaAccessStatus.mockReset();
+      getMediaAccessStatus.mockReturnValue("granted");
+
+      assert.isFalse(yield* request("geolocation", {}));
+      assert.isFalse(yield* request("openExternal", deepLink));
+      assert.isFalse(yield* certificateError(browserSession, { url, guest }).trusted);
+      assert.strictEqual(showMessageBox.mock.calls.length, 0);
+      assert.strictEqual(unasked.length, 3);
+
+      // The person allowed this site's camera in a tab of theirs, which macOS can still ask about.
+      assert.isTrue(yield* request("media", camera, null));
+      showMessageBox.mockClear();
+      assert.isTrue(yield* request("media", camera));
+      assert.strictEqual(unasked.length, 3, "a granted request was not answered with no");
+      for (const status of ["not-determined", "denied"]) {
+        getMediaAccessStatus.mockReturnValue(status);
+        assert.isFalse(yield* request("media", camera), status);
+      }
+      assert.strictEqual(askForMediaAccess.mock.calls.length, 0);
+      assert.strictEqual(showMessageBox.mock.calls.length, 0);
+      assert.strictEqual(unasked.length, 5);
+
+      // No answer was kept for them, so a page they turn to asks.
+      host.personActed(page);
+      getMediaAccessStatus.mockReturnValue("not-determined");
+      assert.isTrue(yield* request("media", camera));
+      assert.strictEqual(askForMediaAccess.mock.calls.length, 1);
+      assert.isTrue(yield* request("geolocation", {}));
+      assert.isTrue(yield* request("openExternal", deepLink));
+      showMessageBox.mockImplementation(trustCertificateButton);
+      assert.isTrue(yield* certificateError(browserSession, { url, guest }).trusted);
+      assert.strictEqual(showMessageBox.mock.calls.length, 3);
+      assert.strictEqual(unasked.length, 5);
+    }).pipe(
+      // The session logs with what it was built with, so the logger has to be there by then.
+      Effect.provide(
+        layerDarwin.pipe(Layer.provideMerge(Logger.layer([logger], { mergeWithExisting: false }))),
+      ),
+    );
+  });
+
+  it.effect("asks nothing in a person's tab the agent used last, however long ago", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const browserSessions = yield* BrowserSession.BrowserSession;
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const partition = yield* browserSessions.getPartition("scope-a");
+      yield* browserSessions.getSession("scope-a");
+      const browserSession = sessions.get(partition);
+      const requestHandler = browserSession?.setPermissionRequestHandler.mock.calls[0]?.[0];
+      assert.isFunction(requestHandler);
+      const guest = Object.assign(makeGuest(browserSession), { isLoadingMainFrame: () => false });
+      const page = guest as unknown as Electron.WebContents;
+      const guestDebugger = Object.assign(new NodeEvents.EventEmitter(), {
+        sendCommand: vi.fn(async () => ({})),
+      });
+      const key = { threadId: "thread-1", tabId: "tab-1" };
+      host.claimGuest(page, "person", key);
+      host.attach(key, {
+        webContents: page,
+        debugger: guestDebugger as unknown as Electron.Debugger,
+      });
+      const url = "https://localhost:18443/";
+      const ask = (permission: string, details: object) =>
+        Effect.callback<boolean>((resume) => {
+          requestHandler(page, permission, (granted: boolean) => resume(Effect.succeed(granted)), {
+            requestingUrl: "https://page.test/",
+            isMainFrame: true,
+            ...details,
+          });
+        });
+      const answers = Effect.all({
+        certificate: Effect.suspend(() => certificateError(browserSession, { url, guest }).trusted),
+        location: ask("geolocation", {}),
+        app: ask("openExternal", { externalURL: "slack://open?team=T1" }),
+      });
+      showMessageBox.mockReset();
+      showMessageBox.mockImplementation((options) =>
+        options.buttons?.some((label) => label.startsWith("Trust"))
+          ? trustCertificateButton(options)
+          : 0,
+      );
+
+      host.personActed(page);
+      for (const active of [true, false]) yield* agentStep(host, firstPage(key), active);
+      now.mockReturnValue(1_060_000);
+      const no = { certificate: false, location: false, app: false };
+      assert.deepStrictEqual(yield* answers, no);
+      assert.strictEqual(showMessageBox.mock.calls.length, 0);
+
+      host.personActed(page);
+      const yes = { certificate: true, location: true, app: true };
+      assert.deepStrictEqual(yield* answers, yes);
+      assert.strictEqual(showMessageBox.mock.calls.length, 3);
+    }).pipe(Effect.provide(layer), Effect.scoped),
   );
 
   it.effect("names both devices when macOS blocks both", () =>

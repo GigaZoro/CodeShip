@@ -14,15 +14,14 @@ import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 import { localVitePlusCommand } from "./check-changed-command.ts";
 import {
   gitPaths,
-  isReferenceRepoPath,
+  isTestFile,
   matchesTestPath,
-  missingVitePlusTestEnv,
   readRunSummary,
   relativeTestPath,
-  TEST_FILE,
   testPathResolver,
 } from "./lib/cached-tests.ts";
 import { shardedTestFiles, validateShard } from "./lib/sharded-tests.ts";
+import { withVitestDiscoveryEnv } from "./lib/vitest-discovery-env.ts";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
 export function parseCachedTestArguments(args: ReadonlyArray<string>) {
@@ -69,24 +68,11 @@ if (import.meta.main) {
   let candidates: string[];
   if (values.shard) {
     // Only discovery runs in this Node process. The task launcher supplies its own runtime defaults.
-    const discoveryEnv = {
-      ...Object.fromEntries(missingVitePlusTestEnv()),
-      TEST: "true",
-      VITEST: "true",
-      NODE_ENV: process.env.NODE_ENV ?? "test",
-    };
-    const previous = Object.keys(discoveryEnv).map((name) => [name, process.env[name]] as const);
-    Object.assign(process.env, discoveryEnv);
-    try {
-      candidates = (await shardedTestFiles(NodePath.resolve(positionals[0]!), values.shard)).map(
-        (file) => relativeTestPath(root, file),
-      );
-    } finally {
-      for (const [name, value] of previous) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-    }
+    candidates = await withVitestDiscoveryEnv(async () =>
+      (await shardedTestFiles(NodePath.resolve(positionals[0]!), values.shard!)).map((file) =>
+        relativeTestPath(root, file),
+      ),
+    );
   } else {
     candidates = gitPaths(
       NodeChildProcess.execFileSync(
@@ -102,10 +88,7 @@ if (import.meta.main) {
   const filters = positionals.map(resolveEntered);
   const selected = new Set<string>();
   for (const candidate of candidates) {
-    const file =
-      TEST_FILE.test(candidate) && !isReferenceRepoPath(candidate)
-        ? canonicalPath(candidate)
-        : undefined;
+    const file = isTestFile(candidate) ? canonicalPath(candidate) : undefined;
     if (file !== undefined && matchesTestPath(file, filters)) {
       selected.add(file);
     } else if (values.shard) {

@@ -261,6 +261,48 @@ it.layer(layer)("PreviewManager", (it) => {
       });
 
       expect(popup.automationOwner).toBe("agent-1");
+      expect(popup.agentOpened).toBeUndefined();
+    }),
+  );
+
+  it.effect("remembers that a person led to a tab in an agent's own page", () =>
+    Effect.gen(function* () {
+      const threadId = freshThreadId();
+      const manager = yield* PreviewManager.PreviewManager;
+      const opener = yield* manager.open({
+        threadId,
+        url: "http://localhost:8765/links.html",
+        runtime: "server",
+        automationOwner: "agent-1",
+      });
+
+      const link = yield* manager.open({
+        threadId,
+        url: "https://example.org/",
+        runtime: "server",
+        openerTabId: opener.tabId,
+        agentOpened: false,
+      });
+
+      expect(link).toMatchObject({ automationOwner: "agent-1", agentOpened: false });
+      const { sessions } = yield* manager.list({ threadId });
+      expect(sessions.find(({ tabId }) => tabId === link.tabId)?.agentOpened).toBe(false);
+    }),
+  );
+
+  it.effect("remembers that an agent led to a tab in a person's own page", () =>
+    Effect.gen(function* () {
+      const threadId = freshThreadId();
+      const manager = yield* PreviewManager.PreviewManager;
+      const url = "https://example.org/";
+      const led = yield* manager.open({ threadId, url, runtime: "server", agentOpened: true });
+      const own = yield* manager.open({ threadId, url, runtime: "server" });
+
+      expect(led.agentOpened).toBe(true);
+      expect(led.automationOwner).toBeUndefined();
+      expect(own.agentOpened).toBeUndefined();
+      const { sessions } = yield* manager.list({ threadId });
+      expect(sessions.find(({ tabId }) => tabId === led.tabId)?.agentOpened).toBe(true);
     }),
   );
 

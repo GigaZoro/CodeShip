@@ -1408,7 +1408,7 @@ it.effect(
           parentThreadId,
           parentRunId: parentRun.id,
           parentNodeId: parentRun.rootNodeId!,
-          task: "Review the changes",
+          task: "Review the changes for AB#3",
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
@@ -1422,6 +1422,8 @@ it.effect(
       assert.deepEqual(updatedParent.subagents[0]!.modelSelection, modelSelection);
       const childThreadId = updatedParent.subagents[0]!.childThreadId!;
       const child = yield* projections.getThreadProjection(childThreadId);
+      assert.equal(child.thread.title, "Review the changes for AB#3");
+      assert.equal(child.thread.workKey, "AB#3");
       assert.isNull(child.thread.linkedPullRequest);
       assert.deepEqual(child.thread.pullRequests, []);
       assert.equal(child.thread.branch, parent.thread.branch);

@@ -42,7 +42,7 @@ import {
 } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
-import { gitConfigEnv } from "./VcsProcess.ts";
+import { Background, gitConfigEnv } from "./VcsProcess.ts";
 import {
   layerServerConfig,
   layerTest,
@@ -66,6 +66,7 @@ import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 
 import * as Tracer from "effect/Tracer";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as ServerConfig from "../config.ts";
 import { autoPullProjects } from "../serverRuntimeStartup.ts";
@@ -144,29 +145,6 @@ describe("Git output collection", () => {
       assert.deepEqual(withCallbacks, expected);
       assert.deepEqual(stdoutLines, ["a\\b\0雪", "last "]);
       assert.deepEqual(stderrLines, ["Receiving é", "Updating 雪", "done"]);
-    }).pipe(
-      Effect.provide(
-        layerServerConfig.pipe(
-          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-        ),
-      ),
-    ),
-  );
-
-  it.effect("drops Apple git's setpgid notice and keeps every other stderr line", () =>
-    Effect.gen(function* () {
-      const driver = yield* makeDriver({
-        stderr:
-          "/Library/Developer/CommandLineTools/usr/bin/git: child setpgid (737 to 737): Operation not permitted\n" +
-          "warning: kept\n" +
-          "git: child setpgid (738 to 738): Operation not permitted",
-      });
-      const result = yield* driver.execute({
-        operation: "test.setpgidNotice",
-        cwd: "/repo",
-        args: ["status"],
-      });
-      assert.equal(result.stderr, "warning: kept\n");
     }).pipe(
       Effect.provide(
         layerServerConfig.pipe(
@@ -1094,7 +1072,7 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       {
         concurrency: "unbounded",
       },
-    ).pipe(Effect.provideService(GitVcsDriver.BackgroundGitWork, true), Effect.forkChild);
+    ).pipe(Effect.provideService(Background, true), Effect.forkChild);
     const foreground = yield* Effect.forEach(Array.from({ length: 4 }), () => run(["foreground"]), {
       concurrency: "unbounded",
     }).pipe(Effect.forkChild);
@@ -5730,6 +5708,56 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.isTrue(NodeFS.existsSync(late));
         assert.equal(repo.hooksRun(), "pre-push\n");
       }),
+    );
+
+    it.effect.each(["darwin", "win32"] as const)(
+      "runs no hooks for a caller who lost them while Git was looked up on %s",
+      (platform) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const started: Array<ChildProcess.StandardCommand["args"]> = [];
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(HostProcess.Platform, platform),
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) =>
+                Effect.sync(() => {
+                  if (ChildProcess.isStandardCommand(command)) started.push(command.args);
+                  return makeSuccessfulHandle("");
+                }),
+              ),
+            ),
+          );
+          let policy: "all" | "none" = "all";
+          const args = ["worktree", "add", "../topic"];
+          const addWorktree = driver
+            .execute({ operation: "GitVcsDriverTest.addWorktree", cwd, args })
+            .pipe(
+              Effect.provideService(HostProcess.Platform, platform),
+              Effect.provideService(GitVcsDriver.RepositoryHooks, {
+                _tag: "live",
+                requester: "thread",
+                now: Effect.sync(() => ({ _tag: policy })),
+              }),
+            );
+          const gitFile = platform === "win32" ? "C:\\Git\\cmd\\git.exe" : "/opt/git/bin/git";
+          const lookUpGit = (whileLookingUp: () => void) =>
+            Effect.provideService(SpawnExecutableResolution, async () => {
+              whileLookingUp();
+              return gitFile;
+            });
+
+          yield* addWorktree.pipe(lookUpGit(() => {}));
+          assert.deepEqual(started, [args]);
+          started.length = 0;
+
+          yield* addWorktree.pipe(
+            lookUpGit(() => {
+              policy = "none";
+            }),
+          );
+          assert.deepEqual(started.at(-1), ["-c", "core.hooksPath=/dev/null", ...args]);
+        }),
     );
 
     /** `repoToPush` with a `pre-push` hook, and its approved push by a driver over `services`. */

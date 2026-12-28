@@ -665,6 +665,8 @@ export interface DesktopPreviewOpenLinkEvent {
   tabId: string;
   url: string;
   background: boolean;
+  /** The agent led the page to the link, not the person. */
+  agentOpened: boolean;
 }
 
 export interface DesktopPreviewFindResultEvent {
@@ -991,12 +993,15 @@ export const DesktopPreviewCreateTabInputSchema = Schema.Struct({
   serverTab: Schema.optional(
     Schema.Struct({ threadId: TrimmedNonEmptyString, tabId: TrimmedNonEmptyString }),
   ),
+  agentOpened: Schema.optional(Schema.Boolean),
 });
 
 export interface DesktopPreviewTabDefaults {
   readonly zoomFactor?: number | undefined;
   readonly colorScheme?: DesktopPreviewColorScheme | undefined;
   readonly serverTab?: { readonly threadId: string; readonly tabId: string } | undefined;
+  /** An agent opened the tab, so it stays out of the person's way until they act in it. */
+  readonly agentOpened?: boolean | undefined;
 }
 
 export const DesktopPreviewRegisterWebviewInputSchema = Schema.Struct({

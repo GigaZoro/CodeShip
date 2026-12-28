@@ -5,7 +5,9 @@ import type {
   PreviewStreamInput,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { cdp, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
 
 import { act, fakeTimers, render } from "../../test/render";
 
@@ -220,14 +222,15 @@ describe("ServerBrowserSurface history", () => {
       mocks.painted?.();
       handlers.onViewport({ width: 400, height: 300 });
     });
-    const { left, top } = canvas.getBoundingClientRect();
+    // The picture keeps its shape, so the canvas has empty bands at its edges.
+    const { left, top, width, height } = canvas.getBoundingClientRect();
     const press = (type: "pointerdown" | "pointerup", button: number) =>
       canvas.dispatchEvent(
         new PointerEvent(type, {
           button,
           buttons: type === "pointerdown" ? 1 << button : 0,
-          clientX: left + 10,
-          clientY: top + 10,
+          clientX: left + width / 2,
+          clientY: top + height / 2,
           pointerType: "mouse",
           bubbles: true,
         }),
@@ -242,6 +245,103 @@ describe("ServerBrowserSurface history", () => {
 
     press("pointerdown", 0);
     expect(mouseInputs()).not.toEqual([]);
+  });
+});
+
+describe("ServerBrowserSurface dialogs", () => {
+  // The page asks the same thing each time, so only the id tells its dialogs apart.
+  const ask = (id: string | null) =>
+    act(() =>
+      mocks.createClient.mock.calls.at(-1)![1].onControl?.({
+        canOperate: true,
+        controller: "you",
+        generation: 1,
+        dialog:
+          id === null ? null : { id, type: "prompt", message: "Name?", defaultValue: "Guest" },
+      }),
+    );
+  const answers = () => mocks.sent.filter((input) => input.type === "dialog");
+
+  it("answers the dialog on screen, and starts a new one with its own text", async () => {
+    setup();
+    const { screen, canvas } = await renderSurface("you");
+    await using _screen = screen;
+    const pageSize = () => {
+      const { width, height } = canvas.parentElement!.getBoundingClientRect();
+      return { width, height };
+    };
+    const sizeBefore = pageSize();
+
+    await ask("first");
+    // A page that grows reconnects its stream, which takes the dialog away.
+    expect(pageSize()).toEqual(sizeBefore);
+    await screen.getByLabelText("Dialog response").fill("Alice");
+    await ask("first");
+    await screen.getByRole("button", { name: "Accept" }).click();
+    expect(answers()).toEqual([
+      { type: "dialog", accept: true, dialogId: "first", promptText: "Alice" },
+    ]);
+
+    await ask("second");
+    await expect.element(screen.getByLabelText("Dialog response")).toHaveValue("Guest");
+    await screen.getByRole("button", { name: "Dismiss" }).click();
+    expect(answers().at(-1)).toEqual({ type: "dialog", accept: false, dialogId: "second" });
+  });
+
+  it("gives a press begun on one request to no other that takes its place", async () => {
+    setup();
+    const { screen } = await renderSurface("you");
+    await using _screen = screen;
+    const chooseFiles = (chooser: string) =>
+      act(() =>
+        mocks.createClient.mock.calls.at(-1)![1].onFileChooser?.({
+          multiple: false,
+          accept: "",
+          uploadUrl: `https://preview.test/upload?chooser=${chooser}`,
+          credentials: false,
+        }),
+      );
+    const mouse = async (type: "mousePressed" | "mouseReleased", name: string) => {
+      const button = screen.getByRole("button", { name }).element().getBoundingClientRect();
+      const frame = window.frameElement?.getBoundingClientRect();
+      await cdp().send("Input.dispatchMouseEvent", {
+        type,
+        x: button.x + button.width / 2 + (frame?.x ?? 0),
+        y: button.y + button.height / 2 + (frame?.y ?? 0),
+        button: "left",
+        buttons: type === "mouseReleased" ? 0 : 1,
+        clickCount: 1,
+      });
+    };
+
+    await ask("first");
+    await mouse("mousePressed", "Accept");
+    await ask("second");
+    await mouse("mouseReleased", "Accept");
+    expect(answers()).toEqual([]);
+    await mouse("mousePressed", "Accept");
+    await mouse("mouseReleased", "Accept");
+    expect(answers()).toEqual([
+      { type: "dialog", accept: true, dialogId: "second", promptText: "Guest" },
+    ]);
+
+    // The dialog would cover the file request.
+    await ask(null);
+    const sendsFiles = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response());
+    try {
+      await chooseFiles("first");
+      await mouse("mousePressed", "Cancel");
+      await chooseFiles("second");
+      await mouse("mouseReleased", "Cancel");
+      expect(sendsFiles).not.toHaveBeenCalled();
+      await mouse("mousePressed", "Cancel");
+      await mouse("mouseReleased", "Cancel");
+      expect(sendsFiles.mock.calls.map(([url]) => url)).toEqual([
+        "https://preview.test/upload?chooser=second",
+      ]);
+    } finally {
+      sendsFiles.mockRestore();
+    }
   });
 });
 

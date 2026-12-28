@@ -623,6 +623,27 @@ test("windows-check-fork.yml supports workflow_dispatch with ref and base while 
   );
 });
 
+test("windows-check-fork.yml runs named tests in one job without a desktop package, else every part", () => {
+  const workflow = fs.readFileSync(
+    path.join(__dirname, "..", "workflows", "windows-check-fork.yml"),
+    "utf8",
+  );
+  assert.match(workflow, /\n {6}tests:\n(?: {8}.*\n)* {8}default: ""\n/);
+  assert.match(workflow, /\n {4}name: Desktop package\n {4}if: \$\{\{ !inputs\.tests \}\}\n/);
+  const [, named, all] = /part: \$\{\{ fromJSON\(inputs\.tests && '(.*?)' \|\| '(.*?)'\) \}\}/.exec(
+    workflow,
+  );
+  assert.deepEqual(JSON.parse(named), ["tests"]);
+  assert.deepEqual(JSON.parse(all), ["checks", ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `${n}/8`)]);
+  // The names reach PowerShell as an environment variable: a file name can hold script.
+  assert.deepEqual(workflow.match(/^.*\$\{\{[^}]*inputs\.tests[^}]*\}\}.*$/gm), [
+    "run-name: Windows ${{ inputs.tests && 'edited tests' || 'landing shards' }} ${{ github.sha }}",
+    "    if: ${{ !inputs.tests }}",
+    `        part: \${{ fromJSON(inputs.tests && '${named}' || '${all}') }}`,
+    "          T3_WINDOWS_CHECK_TESTS: ${{ inputs.tests }}",
+  ]);
+});
+
 test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matching branch run, and returns failure diagnostics", async () => {
   const base = "1".repeat(40);
   const branch = "landing-win-check/test-run";
@@ -706,11 +727,13 @@ test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matchin
     throw new Error(`unexpected request: ${init.method ?? "GET"} ${url}`);
   };
   let nowMs = 0;
+  const tests = ["scripts/foo.test.ts", "scripts/bar.test.ts"];
   const result = await dispatchWindowsCheck({
     repository: "example/app",
     ref: `refs/heads/${branch}`,
     commit: COMMIT,
     base,
+    tests,
     token: "test-token",
     fetch,
     sleep: async (ms) => {
@@ -721,7 +744,10 @@ test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matchin
   });
   assert.equal(requests[0].method, "POST");
   assert.equal(requests[0].auth, "Bearer test-token");
-  assert.deepEqual(requests[0].body, { ref: branch, inputs: { ref: COMMIT, base } });
+  assert.deepEqual(requests[0].body, {
+    ref: branch,
+    inputs: { ref: COMMIT, base, tests: "scripts/foo.test.ts\nscripts/bar.test.ts" },
+  });
   assert.deepEqual(result, {
     status: "failed",
     url: RUN_URL,
@@ -737,13 +763,15 @@ test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matchin
  * A fake GitHub for one landing's dispatches: `dispatches` are its answers in order, the last one repeated. Each is a
  * status, or an Error for an answer that got lost, and `created` says after which dispatch GitHub has the run.
  * `listings` are the statuses of the run listings in order, 200 once they are used up. `seconds` lists when each
- * dispatch was sent.
+ * dispatch was sent, and `bodies` what it sent.
  */
 function dispatching({ dispatches, created, listings = [] }) {
   let elapsed = 0;
   const seconds = [];
+  const bodies = [];
   return {
     seconds,
+    bodies,
     elapsed: () => elapsed / 1000,
     options: {
       repository: "example/app",
@@ -760,6 +788,7 @@ function dispatching({ dispatches, created, listings = [] }) {
         const { pathname } = new URL(url);
         if (init.method === "POST" && pathname.endsWith("/dispatches")) {
           seconds.push(elapsed / 1000);
+          bodies.push(JSON.parse(init.body));
           const answer = dispatches[Math.min(seconds.length, dispatches.length) - 1];
           if (answer instanceof Error) throw answer;
           return answer === 204
@@ -796,6 +825,13 @@ test("a dispatch GitHub fails to serve is sent again, but not while its run may 
     const result = await dispatchWindowsCheck(fake.options);
     assert.deepEqual(result, { status: "passed", url: RUN_URL }, name);
     assert.deepEqual(fake.seconds, seconds, name);
+    // A landing names no test files. GitHub refuses an input the commit's workflow does not declare.
+    const body = { ref: DISPATCH_BRANCH, inputs: { ref: COMMIT, base: "1".repeat(40) } };
+    assert.deepEqual(
+      fake.bodies,
+      seconds.map(() => body),
+      name,
+    );
   }
 });
 

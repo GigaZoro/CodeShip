@@ -6,6 +6,7 @@ import {
   unstartedWindowsFile,
   effectiveTestTimeoutMs,
   formatSlowTestMarker,
+  formatTestFilesMarker,
   SLOW_TEST_MARKER,
 } from "./run-cached-test-group.ts";
 
@@ -122,6 +123,26 @@ describe("run-cached-test-group slow passing test reporting", () => {
     const markerLine = formatSlowTestMarker(entry);
     assert.strictEqual(markerLine, `__T3_SLOW_TEST__=${JSON.stringify(entry)}`);
   });
+});
+
+it("reports each requested file once: passed in any project, else skipped, else excluded", () => {
+  assert.strictEqual(
+    formatTestFilesMarker(
+      ["a.test.ts", "both.test.ts", "host.test.ts", "excluded.test.ts"],
+      [
+        { file: "both.test.ts", passed: true },
+        { file: "both.test.ts", passed: false },
+        { file: "host.test.ts", passed: false },
+        { file: "a.test.ts", passed: true },
+      ],
+    ),
+    `__T3_TEST_FILES__=${JSON.stringify({
+      "a.test.ts": "passed",
+      "both.test.ts": "passed",
+      "host.test.ts": "skipped",
+      "excluded.test.ts": "excluded",
+    })}`,
+  );
 });
 
 it("retries only the single uncollected spec whose Windows pool timed out starting", () => {

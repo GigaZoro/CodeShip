@@ -5,6 +5,8 @@ import { vi } from "vite-plus/test";
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   EnvironmentId,
+  IssueOperationError,
+  IssueTrackerKind,
   type FilesystemBrowseEntry,
   type IssueListInput,
   type IssueListResult,
@@ -356,6 +358,56 @@ it.effect("does not re-read a file patch read while its preview was revalidating
     yield* readEnvironmentQuery(registry, preview);
     yield* readEnvironmentQuery(registry, patch);
     expect(patchReads).toBe(2);
+  }),
+);
+
+it.effect("shares the sidebar read for workstream labels when the linked issue title changes", () =>
+  Effect.gen(function* () {
+    const environmentId = QUERY_ENVIRONMENT.environmentId;
+    const input = {
+      projectId: ProjectId.make("repo"),
+      tracker: IssueTrackerKind.make("azure-devops"),
+      host: "dev.azure.com",
+      scope: "org/project",
+      key: "123",
+    };
+    const read = vi.fn((ref: typeof input) =>
+      ref.key === "404"
+        ? Effect.fail(
+            new IssueOperationError({
+              operation: "summary",
+              reason: "not-found",
+              detail: "Issue unavailable",
+            }),
+          )
+        : Effect.succeed({ ...ref, labels: [{ name: "Delivery-Speed" }] }),
+    );
+    const rpcSession = {
+      client: { [WS_METHODS.issuesSummary]: read },
+    } as unknown as RpcSession.RpcSession;
+    const { runtime } = yield* makeEnvironmentQueryHarness(Effect.void, { rpcSession });
+    const issues = createIssueEnvironmentAtoms(runtime);
+    const labels = (title: string) =>
+      issues.workstreamLabels(new Map([["linked", { environmentId, link: { ...input, title } }]]));
+    const badge = issues.summary({ environmentId, input }, "sidebar");
+    const registry = yield* mountEnvironmentQuery(badge);
+    yield* readEnvironmentQuery(registry, badge);
+    const original = labels("Original");
+    expect(registry.get(original).get("linked")).toEqual(["Delivery-Speed"]);
+    expect(labels("Updated")).toBe(original);
+    expect(read).toHaveBeenCalledExactlyOnceWith(input);
+    const missing = { ...input, key: "404" };
+    const partial = issues.workstreamLabels(
+      new Map([
+        ["linked", { environmentId, link: input }],
+        ["missing", { environmentId, link: missing }],
+      ]),
+    );
+    registry.mount(partial);
+    const absent = issues.summary({ environmentId, input: missing }, "sidebar");
+    const result = yield* Effect.exit(readEnvironmentQuery(registry, absent));
+    expect(Exit.isFailure(result)).toBe(true);
+    expect([...registry.get(partial)]).toEqual([["linked", ["Delivery-Speed"]]]);
   }),
 );
 

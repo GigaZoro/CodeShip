@@ -61,6 +61,9 @@ function writeTextFile(
   });
 }
 
+/** Bounds a hung git, not a slow one: a busy machine took over 10 s to check out a small worktree. */
+const GIT_TIMEOUT_MS = 60_000;
+
 const git = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
     const process = yield* VcsProcess.VcsProcess;
@@ -70,7 +73,7 @@ const git = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) 
       cwd,
       args,
       ...(env ? { env } : {}),
-      timeoutMs: 10_000,
+      timeoutMs: GIT_TIMEOUT_MS,
     });
     return result.stdout.trim();
   });

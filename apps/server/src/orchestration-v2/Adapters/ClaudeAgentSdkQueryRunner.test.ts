@@ -18,6 +18,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
@@ -222,6 +223,27 @@ const realQueryRunner = layerQueryRunner.pipe(
   ),
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
+
+/** The real runner, running `onListing` before each read of the process table. */
+const queryRunnerListing = (onListing: Effect.Effect<unknown>) =>
+  layerQueryRunner.pipe(
+    Layer.provide(
+      Layer.effect(
+        ChildProcessSpawner.ChildProcessSpawner,
+        Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          return ChildProcessSpawner.make((command) =>
+            command._tag === "StandardCommand" && command.command === "ps"
+              ? Effect.andThen(onListing, spawner.spawn(command))
+              : spawner.spawn(command),
+          );
+        }),
+      ).pipe(Layer.provide(NodeServices.layer)),
+    ),
+    Layer.provide(PortScanner.layerTest),
+    Layer.provide(Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined })),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
 
 const resumedMcpQueryInput = {
   threadId: ThreadId.make("thread-restart-registration"),
@@ -867,6 +889,19 @@ function fakeClaudeCli(script: string): string {
   return cli;
 }
 
+/**
+ * Waits for the job that holds the FIFO `pipe` open to start, and gives the wait for its end. A job
+ * ended before it opened the FIFO leaves the reader's own open pending for ever, so no test may end
+ * a job, or let the CLI go, before the first wait is over.
+ */
+const watchJob = (pipe: string) => {
+  const reader = NodeFS.createReadStream(pipe);
+  const started = new Promise<void>((resolve) => reader.once("open", () => resolve()));
+  const ended = new Promise<void>((resolve) => reader.once("close", () => resolve()));
+  reader.resume();
+  return Effect.promise(() => started).pipe(Effect.as(Effect.promise(() => ended)));
+};
+
 const openFakeCli = (cli: string, env?: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
     const runner = yield* ClaudeAgentSdkQueryRunner;
@@ -911,10 +946,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         }),
       );
       assertHoldMode(cli, env, held);
-      const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
-      const leftoverStarted = new Promise<void>((resolve) => alive.once("open", () => resolve()));
-      const leftoverStopped = new Promise<void>((resolve) => alive.once("close", () => resolve()));
-      alive.resume();
+      const leftoverStarted = watchJob(NodePath.join(dir, "alive"));
 
       const stopped = yield* Deferred.make<string>();
       const session = yield* openFakeCli(cli, env).pipe(
@@ -931,9 +963,9 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           ),
         ),
       );
-      yield* Effect.promise(() => leftoverStarted);
+      const leftoverEnded = yield* leftoverStarted;
       yield* session.close;
-      yield* Effect.promise(() => leftoverStopped);
+      yield* leftoverEnded;
       assert.strictEqual(yield* Deferred.await(stopped), "t3code-claude-test.scope");
     }),
   );
@@ -1008,19 +1040,16 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           NodeFS.rmSync(dir, { recursive: true, force: true });
         }),
       );
-      const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
-      const leftoverStarted = new Promise<void>((resolve) => alive.once("open", () => resolve()));
-      const leftoverStopped = new Promise<void>((resolve) => alive.once("close", () => resolve()));
-      alive.resume();
+      const leftoverStarted = watchJob(NodePath.join(dir, "alive"));
 
       const session = yield* openFakeCli(cli).pipe(Effect.provide(realQueryRunner));
-      yield* Effect.promise(() => leftoverStarted);
+      const leftoverEnded = yield* leftoverStarted;
       yield* session.close;
-      yield* Effect.promise(() => leftoverStopped);
+      yield* leftoverEnded;
     }),
   );
 
-  // Live clock: the job is found by polling while the CLI runs, and the CLI exits on its own.
+  // Live clock: only the polling while the CLI runs can find the job, as the CLI exits on its own.
   it.live("stops a job the CLI started in its own process group when the CLI exits", () =>
     Effect.gen(function* () {
       const cli = fakeClaudeCli(
@@ -1028,11 +1057,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           'dir=$(dirname "$0")',
           `perl -e 'setpgrp(0, 0); exec @ARGV' sleep 600 > "$dir/alive" &`,
           'echo $! > "$dir/leftover.pid"',
-          "sleep 3",
+          'read -r _ < "$dir/exit"',
         ].join("\n"),
       );
       const dir = NodePath.dirname(cli);
       NodeChildProcess.execFileSync("mkfifo", [NodePath.join(dir, "alive")]);
+      NodeChildProcess.execFileSync("mkfifo", [NodePath.join(dir, "exit")]);
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           try {
@@ -1041,12 +1071,19 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           NodeFS.rmSync(dir, { recursive: true, force: true });
         }),
       );
-      const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
-      const leftoverStopped = new Promise<void>((resolve) => alive.once("close", () => resolve()));
-      alive.resume();
+      const leftoverStarted = watchJob(NodePath.join(dir, "alive"));
+      const listings = yield* Queue.unbounded<void>();
 
-      yield* openFakeCli(cli).pipe(Effect.provide(realQueryRunner));
-      yield* Effect.promise(() => leftoverStopped);
+      yield* openFakeCli(cli).pipe(
+        Effect.provide(queryRunnerListing(Queue.offer(listings, undefined))),
+      );
+      const leftoverEnded = yield* leftoverStarted;
+      // Listings run one at a time, so the second to begin from here shows the first has recorded the job.
+      yield* Queue.clear(listings);
+      yield* Queue.take(listings);
+      yield* Queue.take(listings);
+      yield* Effect.promise(() => NodeFS.promises.writeFile(NodePath.join(dir, "exit"), "\n"));
+      yield* leftoverEnded;
     }),
   );
 
@@ -1272,32 +1309,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           NodeFS.rmSync(dir, { recursive: true, force: true });
         }),
       );
-      const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
-      const leftoverStopped = new Promise<void>((resolve) => alive.once("close", () => resolve()));
-      alive.resume();
+      const leftoverStarted = watchJob(NodePath.join(dir, "alive"));
       let listings = 0;
-      const countingSpawner = Layer.effect(
-        ChildProcessSpawner.ChildProcessSpawner,
-        Effect.gen(function* () {
-          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-          return ChildProcessSpawner.make((command) => {
-            if (command._tag === "StandardCommand" && command.command === "ps") listings += 1;
-            return spawner.spawn(command);
-          });
-        }),
-      ).pipe(Layer.provide(NodeServices.layer));
 
       const session = yield* openFakeCli(cli).pipe(
-        Effect.provide(
-          layerQueryRunner.pipe(
-            Layer.provide(countingSpawner),
-            Layer.provide(PortScanner.layerTest),
-            Layer.provide(
-              Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined }),
-            ),
-            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-          ),
-        ),
+        Effect.provide(queryRunnerListing(Effect.sync(() => (listings += 1)))),
       );
       const turnEnded = yield* Deferred.make<void>();
       yield* session.messages.pipe(
@@ -1317,9 +1333,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       yield* Deferred.await(turnEnded);
       const listingsAtTurnEnd = listings;
       yield* TestClock.adjust("1 minute");
+      const leftoverEnded = yield* leftoverStarted;
       // The CLI exits on its own, so only the turn-end read can have recorded the job.
       yield* Effect.promise(() => NodeFS.promises.writeFile(NodePath.join(dir, "exit"), "\n"));
-      yield* Effect.promise(() => leftoverStopped);
+      yield* leftoverEnded;
       assert.equal(listings, listingsAtTurnEnd + 1);
     }),
   );
@@ -1438,16 +1455,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           NodeFS.rmSync(dir, { recursive: true, force: true });
         }),
       );
-      const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
-      const turnStarted = new Promise<void>((resolve) => alive.once("open", () => resolve()));
-      const turnStopped = new Promise<void>((resolve) => alive.once("close", () => resolve()));
       const cliExited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-      alive.resume();
-      yield* Effect.promise(() => turnStarted);
+      const turnEnded = yield* watchJob(NodePath.join(dir, "alive"));
 
       // A dying server's descriptors close; the kernel would do this for it.
       for (const pipe of child.stdio) pipe?.destroy();
-      yield* Effect.promise(() => turnStopped);
+      yield* turnEnded;
       yield* Effect.promise(() => cliExited);
     }),
   );

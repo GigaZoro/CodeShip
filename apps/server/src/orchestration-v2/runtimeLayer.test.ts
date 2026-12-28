@@ -38,6 +38,7 @@ import {
   SpawnScopeKey,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { acpProviderOptionDescriptors } from "@t3tools/provider-acp/server/sessionConfig";
 import {
   type PullRequestCheck,
   type PullRequestComment,
@@ -45,6 +46,7 @@ import {
   PullRequestOperationError,
   PullRequestUnavailableError,
 } from "@t3tools/contracts/pullRequest";
+import type { ServerProviderModel } from "@t3tools/contracts/provider";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
@@ -55,6 +57,9 @@ import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import { autoQuotaAccountBinding, autoQuotaEntitlementKey } from "./autoQuotaCapacity.ts";
+import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
+import { matchingAutoRoute } from "./autoRouteProof.ts";
 import type { DispatchCommand } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
@@ -66,12 +71,19 @@ import {
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  buildExplicitProviderOptionSelectionsFromDescriptors,
+  createModelSelection,
+  getProviderOptionDescriptors,
+  withImplicitFastModeDefault,
+} from "@t3tools/shared/model";
+import { autoModeTarget, resolveQuotaAwareAutoProfiles } from "@t3tools/shared/serverSettings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
+import { beforeEach, vi } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -118,6 +130,10 @@ import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { delegatedCompletionUpdated } from "./testkit/DelegatedCompletionCohort.ts";
+import {
+  BUNDLED_CLAUDE_MODEL_CATALOG,
+  getClaudeCatalogModelCapabilities,
+} from "../provider/ClaudeModelCatalog.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistrySync from "../provider/ProviderInstanceRegistrySync.ts";
@@ -129,6 +145,7 @@ import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import { LATER_RUN_ACTIVE_MESSAGE } from "./CheckpointRollbackService.ts";
@@ -137,6 +154,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
@@ -399,6 +417,18 @@ const claudeProviderInstance = {
   },
 } satisfies ProviderInstance;
 
+const claudeAlternateInstanceId = ProviderInstanceId.make("claude_alternate");
+const claudeAlternateProviderInstance = {
+  ...claudeProviderInstance,
+  instanceId: claudeAlternateInstanceId,
+  continuationIdentity: { driverKind: claudeDriver, continuationKey: "claude:test:alternate" },
+  displayName: "Claude alternate test",
+  orchestrationAdapter: {
+    ...claudeProviderInstance.orchestrationAdapter,
+    instanceId: claudeAlternateInstanceId,
+  },
+} satisfies ProviderInstance;
+
 const antigravityInstanceId = ProviderInstanceId.make("antigravity_test");
 const antigravityDriver = ProviderDriverKind.make("antigravity");
 const antigravityProviderInstance = {
@@ -419,6 +449,21 @@ const antigravityProviderInstance = {
   },
 } satisfies ProviderInstance;
 
+const acpRegistryInstanceId = ProviderInstanceId.make("acp_registry_test");
+const acpRegistryDriver = ProviderDriverKind.make("acpRegistry");
+const acpRegistryProviderInstance = {
+  ...providerInstance,
+  instanceId: acpRegistryInstanceId,
+  driverKind: acpRegistryDriver,
+  continuationIdentity: { driverKind: acpRegistryDriver, continuationKey: "acpRegistry:test" },
+  displayName: "ACP Registry test",
+  orchestrationAdapter: {
+    ...orchestrationAdapter,
+    instanceId: acpRegistryInstanceId,
+    driver: acpRegistryDriver,
+  },
+} satisfies ProviderInstance;
+
 const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
@@ -428,14 +473,18 @@ const layerTestProviderInstanceRegistry = Layer.merge(
           providerInstance,
           alternateProviderInstance,
           claudeProviderInstance,
+          claudeAlternateProviderInstance,
           antigravityProviderInstance,
+          acpRegistryProviderInstance,
         ].find((instance) => instanceId === instance.instanceId),
       ),
     listInstances: Effect.succeed([
       providerInstance,
       alternateProviderInstance,
       claudeProviderInstance,
+      claudeAlternateProviderInstance,
       antigravityProviderInstance,
+      acpRegistryProviderInstance,
     ]),
     listUnavailable: Effect.succeed([]),
     streamChanges: Stream.empty,
@@ -12990,7 +13039,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["a new message", "resuming the queue"] as const)(
+  it.effect.each(["a new message", "resuming the queue", "a refused prompt"] as const)(
     "starts the oldest queued turn in the project checkout after %s",
     (next) =>
       Effect.gen(function* () {
@@ -13028,7 +13077,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           runId: first.id,
         });
         yield* send("queued", "user", false);
-        yield* end("first", "failed");
+        yield* end("first", "failed", "", next === "a refused prompt" ? { startedAt: null } : {});
         yield* awaitHeld("queued");
         // The user switches the thread to the project checkout.
         yield* orchestrator.dispatch({
@@ -22813,132 +22862,182 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
 
 // regression: AB#14880 usage-limited chats with queued runs, unattended wake-ups, Auto failover, and stale limitRecovery
 {
-  const claudeModel = "claude-opus-5-5";
-  const claudeSelection: ModelSelection = { instanceId: claudeInstanceId, model: claudeModel };
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
-  const makeProviders = (
-    now: DateTime.Utc,
-    codexFree: boolean,
-    codexAlternateFree: boolean,
-    claudeFree: boolean,
-    codexPaysPerUse: boolean,
-  ): ServerProvider[] => {
-    const farReset = DateTime.formatIso(DateTime.add(now, { days: 5 }));
-    return [
-      {
-        instanceId: modelSelection.instanceId,
-        driver,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready",
-        ...(codexPaysPerUse
-          ? { billingKind: "payPerUse", auth: { status: "authenticated", type: "apiKey" } }
-          : { auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" } }),
-        checkedAt: DateTime.formatIso(now),
-        models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
-        usageLimits: {
-          checkedAt: DateTime.formatIso(now),
-          windows: [
+  const offers = (
+    slug: string,
+    options: Readonly<Record<string, ReadonlyArray<string>>>,
+  ): ServerProviderModel => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: Object.entries(options).map(([id, values]) => ({
+        id,
+        label: id,
+        type: "select",
+        options: values.map((value) => ({ id: value, label: value })),
+      })),
+    },
+  });
+  const codexModels = [modelSelection.model, "gpt-6.3-astra"].map((slug) =>
+    offers(slug, { reasoningEffort: ["medium", "high", "xhigh"] }),
+  );
+  const claudeModels = BUNDLED_CLAUDE_MODEL_CATALOG.models.map(({ model }) => model);
+  /** What the registry lists for an agent that offers modes and names a funded model. */
+  const acpRegistryModels: ReadonlyArray<ServerProviderModel> = [
+    {
+      slug: "default",
+      name: "Default",
+      isCustom: false,
+      isDefault: true,
+      funding: "included",
+      capabilities: {
+        optionDescriptors: acpProviderOptionDescriptors({
+          configOptions: [
             {
-              id: "weekly",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: codexFree ? 10 : 100,
-              resetsAt: farReset,
+              type: "select",
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              currentValue: "yolo",
+              options: ["default", "yolo"].map((value) => ({ value, name: value })),
             },
           ],
-        },
-        slashCommands: [],
-        skills: [],
+          modeState: undefined,
+        }),
       },
-      {
-        instanceId: alternateInstanceId,
-        driver,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready",
-        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
-        checkedAt: DateTime.formatIso(now),
-        models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
-        usageLimits: {
-          checkedAt: DateTime.formatIso(now),
-          windows: [
-            {
-              id: "weekly",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: codexAlternateFree ? 10 : 100,
-              resetsAt: farReset,
+    },
+  ];
+  const autoProfileOf = (
+    instanceId: ProviderInstanceId,
+    accountDriver: ProviderDriverKind,
+    models: ReadonlyArray<ServerProviderModel>,
+    required?: ModelSelection["options"],
+  ): ModelSelection =>
+    resolveQuotaAwareAutoProfiles(
+      { instanceId, driver: accountDriver, models },
+      undefined,
+      required,
+    )[0]!;
+  const codexAutoSelection = autoProfileOf(modelSelection.instanceId, driver, codexModels);
+  const claudeSelection = autoProfileOf(claudeInstanceId, claudeDriver, claudeModels);
+  const claudeAlternateSelection = { ...claudeSelection, instanceId: claudeAlternateInstanceId };
+  const acpRegistryInMode = (mode: string) =>
+    autoProfileOf(acpRegistryInstanceId, acpRegistryDriver, acpRegistryModels, [
+      { id: "mode", value: mode },
+    ]);
+  let codexHasRoom: boolean;
+  let codexAlternateHasRoom: boolean;
+  let claudeHasRoom: boolean;
+  let claudeAlternateHasRoom: boolean;
+  let codexPaysPerUse: boolean;
+  let hasAcpRegistryAccount: boolean;
+  const readProviders = Effect.map(DateTime.now, (now) => {
+    const checkedAt = DateTime.formatIso(now);
+    const account = (
+      instanceId: ProviderInstanceId,
+      accountDriver: ProviderDriverKind,
+      models: ReadonlyArray<ServerProviderModel>,
+      hasRoom: boolean,
+      paysPerUse = false,
+    ): ServerProvider => ({
+      instanceId,
+      driver: accountDriver,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      ...(paysPerUse
+        ? { billingKind: "payPerUse", auth: { status: "authenticated", type: "apiKey" } }
+        : {
+            auth: {
+              status: "authenticated",
+              email: `${instanceId}@example.com`,
+              funding: "unknown",
+              fundingScope: "workspace",
             },
-          ],
-        },
-        slashCommands: [],
-        skills: [],
-      },
-      {
-        instanceId: claudeInstanceId,
-        driver: claudeDriver,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready",
-        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
-        checkedAt: DateTime.formatIso(now),
-        models: [
+          }),
+      checkedAt,
+      models,
+      usageLimits: {
+        checkedAt,
+        windows: [
           {
-            slug: claudeModel,
-            name: "Claude Opus 5.5",
-            isCustom: false,
-            capabilities: null,
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: hasRoom ? 10 : 100,
+            resetsAt: DateTime.formatIso(DateTime.add(now, { days: 5 })),
           },
         ],
-        usageLimits: {
-          checkedAt: DateTime.formatIso(now),
-          windows: [
-            {
-              id: "weekly",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: claudeFree ? 18 : 100,
-              resetsAt: farReset,
-            },
-          ],
-        },
-        slashCommands: [],
-        skills: [],
       },
+      slashCommands: [],
+      skills: [],
+    });
+    return [
+      account(modelSelection.instanceId, driver, codexModels, codexHasRoom, codexPaysPerUse),
+      account(alternateInstanceId, driver, codexModels, codexAlternateHasRoom),
+      account(claudeInstanceId, claudeDriver, claudeModels, claudeHasRoom),
+      account(claudeAlternateInstanceId, claudeDriver, claudeModels, claudeAlternateHasRoom),
+      ...(hasAcpRegistryAccount
+        ? [
+            {
+              instanceId: acpRegistryInstanceId,
+              driver: acpRegistryDriver,
+              enabled: true,
+              installed: true,
+              version: null,
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt,
+              models: acpRegistryModels,
+              slashCommands: [],
+              skills: [],
+            } satisfies ServerProvider,
+          ]
+        : []),
     ];
-  };
-  let codexHasRoom = false;
-  let codexAlternateHasRoom = false;
-  let claudeHasRoom = true;
-  let codexPaysPerUse = false;
+  });
+  const autoRouteTo = (account: ServerProvider, selection: ModelSelection) =>
+    Effect.map(readProviders, (providers) => ({
+      ...autoDecision,
+      driver: account.driver,
+      selection,
+      accountBinding: autoQuotaAccountBinding(account, {
+        ...DEFAULT_SERVER_SETTINGS,
+        ...accountSettings,
+      }),
+      entitlement: autoQuotaEntitlementKey(account, providers),
+      inventory: account.usageLimits ? ("measured" as const) : ("unknown" as const),
+    }));
   // Accounts whose workspace funding the registry has a recent reading for.
-  let fundingRead = true;
+  let fundingRead: boolean;
   const fundingProbes: Array<ProviderInstanceId> = [];
+  const accountSettings = {
+    failoverLimitedThreads: true,
+    autoResumeLimitedThreads: true,
+    providerInstanceFailoverOrder: [
+      modelSelection.instanceId,
+      alternateInstanceId,
+      claudeInstanceId,
+      claudeAlternateInstanceId,
+      acpRegistryInstanceId,
+    ],
+    providerInstances: {
+      [modelSelection.instanceId]: { driver, enabled: true },
+      [alternateInstanceId]: { driver, enabled: true },
+      [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+      [claudeAlternateInstanceId]: { driver: claudeDriver, enabled: true },
+      [acpRegistryInstanceId]: { driver: acpRegistryDriver, enabled: true },
+    },
+  };
   const routingLayer = accountRoutingLayer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        ServerSettings.layerTest({
-          failoverLimitedThreads: true,
-          autoResumeLimitedThreads: true,
-          providerInstanceFailoverOrder: [
-            modelSelection.instanceId,
-            alternateInstanceId,
-            claudeInstanceId,
-          ],
-          providerInstances: {
-            [modelSelection.instanceId]: { driver, enabled: true },
-            [alternateInstanceId]: { driver, enabled: true },
-            [claudeInstanceId]: { driver: claudeDriver, enabled: true },
-          },
-        }).pipe(Layer.orDie),
+        ServerSettings.layerTest(accountSettings).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.map(DateTime.now, (now) =>
-            makeProviders(now, codexHasRoom, codexAlternateHasRoom, claudeHasRoom, codexPaysPerUse),
-          ),
+          getProviders: readProviders,
+          autoWorkspaceModels: () => Effect.undefined,
           observedWorkspaceFunding: () => Effect.sync(() => (fundingRead ? "included" : "unknown")),
           fundingForWorkspace: ({ provider }) =>
             Effect.sync(() => {
@@ -22974,6 +23073,15 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   it.layer(layerTest.pipe(Layer.provide(routingLayer)))(
     "usage-limit failover, queued wake-ups, Auto routing with queued runs, and limitRecovery lifecycle (AB#14880)",
     (it) => {
+      beforeEach(() => {
+        codexHasRoom = false;
+        codexAlternateHasRoom = false;
+        claudeHasRoom = true;
+        claudeAlternateHasRoom = false;
+        codexPaysPerUse = false;
+        hasAcpRegistryAccount = false;
+        fundingRead = true;
+      });
       const setupLimitedThread = Effect.fnUntraced(function* (
         threadId: ThreadId,
         options: {
@@ -22996,6 +23104,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const settings = yield* ServerSettings.ServerSettingsService;
+        const shown = options.auto === true ? codexAutoSelection : modelSelection;
+        const auto = { ...codexAutoSelection, quotaAwareAuto: true };
         yield* settings.updateSettings({
           failoverLimitedThreads: options.switching !== false,
           autoResumeLimitedThreads: options.resuming !== false,
@@ -23026,8 +23136,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           creationSource: "web",
           projectId,
           title: "Limited thread",
-          modelSelection:
-            options.auto === true ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
+          modelSelection: options.auto === true ? auto : shown,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -23053,11 +23162,11 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           attachments: [],
           createdBy: "user",
           creationSource: "web",
-          modelSelection,
+          modelSelection: shown,
           ...(options.scheduledTaskId && { scheduledTaskId: options.scheduledTaskId }),
           ...(options.auto === true && {
-            requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
-            autoRoute: autoDecision,
+            requestedModelSelection: auto,
+            autoRoute: { ...autoDecision, selection: shown },
           }),
           dispatchMode: { type: "start_immediately" },
         });
@@ -23215,23 +23324,11 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         });
         return yield* wakeRunOf(threadId);
       });
-      /** Sends the way clients and server senders do: the account is chosen before admission. */
-      const sendToChat = Effect.fnUntraced(
-        function* (
-          threadId: ThreadId,
-          sent: Pick<DispatchCommand, "createdBy" | "creationSource"> & Partial<DispatchCommand>,
-        ) {
+      /** Dispatches the way clients and server senders do: the account is chosen before admission. */
+      const dispatchRouted = Effect.fnUntraced(
+        function* (command: OrchestrationV2Command) {
           const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make(`${threadId}:sent`),
-            threadId,
-            messageId: MessageId.make(`${threadId}:sent`),
-            text: "Go on.",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            ...sent,
-          });
+          yield* threads.dispatch(command);
         },
         Effect.provide(
           ThreadManagementService.layer.pipe(
@@ -23240,20 +23337,41 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               routingLayer,
               Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
                 withAdmission: (effect) => effect,
-                select: () =>
-                  Effect.sync(() =>
-                    claudeHasRoom
-                      ? { ...autoDecision, driver: claudeDriver, selection: claudeSelection }
-                      : {
-                          ...autoDecision,
-                          selection: { ...modelSelection, instanceId: alternateInstanceId },
-                        },
-                  ),
+                select: ({ accepts, requiredOptions }) =>
+                  Effect.gen(function* () {
+                    for (const provider of yield* readProviders) {
+                      // An ACP Registry account reports no usage.
+                      if ((provider.usageLimits?.windows[0]?.usedPercent ?? 0) >= 100) continue;
+                      const selection = resolveQuotaAwareAutoProfiles(
+                        provider,
+                        undefined,
+                        requiredOptions,
+                      ).find((profile) => accepts(provider, profile));
+                      if (selection) return yield* autoRouteTo(provider, selection);
+                    }
+                    return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
+                      message: "No account with room is accepted.",
+                    });
+                  }),
               }),
             ]),
           ),
         ),
       );
+      const sendToChat = (
+        threadId: ThreadId,
+        sent: Pick<DispatchCommand, "createdBy" | "creationSource"> & Partial<DispatchCommand>,
+      ) =>
+        dispatchRouted({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:sent`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:sent`),
+          text: "Go on.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          ...sent,
+        });
       const wakeRunOf = Effect.fnUntraced(function* (threadId: ThreadId) {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
@@ -23395,6 +23513,352 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           }),
       );
 
+      const byPerson = { createdBy: "user", creationSource: "web" } as const;
+      /** What a web composer sends for Auto on this Claude model: all its options, filled in. */
+      const composerSelection = ({ instanceId, model, options }: ModelSelection) => {
+        const caps = getClaudeCatalogModelCapabilities(BUNDLED_CLAUDE_MODEL_CATALOG, model);
+        const selections = withImplicitFastModeDefault(caps, options);
+        return {
+          ...createModelSelection(
+            instanceId,
+            model,
+            buildExplicitProviderOptionSelectionsFromDescriptors(
+              getProviderOptionDescriptors({ caps, selections }),
+              selections,
+            ),
+          ),
+          quotaAwareAuto: true,
+        };
+      };
+      /** An Auto chat that has sent nothing and shows this account, model and options. */
+      const createAutoChat = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        shown: ModelSelection,
+      ) {
+        recordedLimits.clear();
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const projectId = ProjectId.make(`${threadId}:project`);
+        const auto = { ...shown, quotaAwareAuto: true };
+        const now = yield* DateTime.now;
+        const runs = orchestrator
+          .getThreadProjection(threadId)
+          .pipe(Effect.map((projection) => projection.runs));
+        const complete = (run: OrchestrationV2Run) =>
+          eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${run.id}:done`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+        yield* settings.updateSettings(accountSettings);
+        yield* seedProject({
+          projectId,
+          title: "Checkout",
+          workspaceRoot: `${process.cwd()}/src`,
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          ...byPerson,
+          projectId,
+          title: "Auto route owner",
+          modelSelection: auto,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* Effect.addFinalizer(() =>
+          orchestrator
+            .dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make(`${threadId}:delete`),
+              threadId,
+            })
+            .pipe(Effect.orDie),
+        );
+        return { auto, runs, complete };
+      });
+      /** An idle Auto chat whose first turn ran on this account, model and options. */
+      const startIdleAutoChat = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        shown: ModelSelection,
+      ) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { auto, runs, complete } = yield* createAutoChat(threadId, shown);
+        const account = (yield* readProviders).find((p) => p.instanceId === shown.instanceId)!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:first`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:first`),
+          text: "First turn",
+          attachments: [],
+          ...byPerson,
+          modelSelection: shown,
+          requestedModelSelection: auto,
+          autoRoute: yield* autoRouteTo(account, shown),
+          dispatchMode: { type: "start_immediately" },
+        });
+        const firstRun = (yield* runs)[0]!;
+        yield* complete(firstRun);
+        return { auto, runs, complete, firstRun };
+      });
+      /** What an agent on the ACP adapter reports at the end of a turn in which it left its mode. */
+      const reportLeftMode = Effect.fnUntraced(
+        function* (threadId: ThreadId) {
+          const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+          return yield* ingestor.ingestNormalized({
+            providerSessionId: ProviderSessionId.make(`${threadId}:session`),
+            providerInstanceId: acpRegistryInstanceId,
+            threadId,
+            event: {
+              type: "thread_model_selection.updated",
+              driver: acpRegistryDriver,
+              threadId,
+              instanceId: acpRegistryInstanceId,
+              changes: [{ id: "mode", from: "yolo", to: "default" }],
+            },
+          });
+        },
+        Effect.provide(
+          ProviderEventIngestor.layer.pipe(
+            Layer.provide([
+              IdAllocator.layer,
+              Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+              layerTestProviderInstanceRegistry,
+            ]),
+          ),
+        ),
+      );
+      /** A message started, on this selection, by the rules the provider start refuses by. */
+      const assertStartedOn = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        messageId: MessageId,
+        expected: ModelSelection,
+      ) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { thread, runs } = yield* orchestrator.getThreadProjection(threadId);
+        const run = runs.find((candidate) => candidate.userMessageId === messageId)!;
+        assert.equal(run.status, "starting");
+        assert.deepEqual(run.modelSelection, expected);
+        const decision = matchingAutoRoute(thread.autoRouteOwnerRunId, run, runs)!;
+        assert.deepEqual(decision.selection, expected);
+        yield* verifyInitializedAutoRoute({
+          decision,
+          projectId: thread.projectId,
+          threadId,
+          cwd: process.cwd(),
+          registered: new Set((yield* readProviders).map((provider) => provider.instanceId)),
+          accounts: yield* AccountRouting,
+          registry: {
+            observeAutoStartAccount: (instanceId) =>
+              Effect.map(
+                readProviders,
+                (providers) => providers.find((p) => p.instanceId === instanceId) ?? null,
+              ),
+            observeAutoStartFunding: () => Effect.succeed("included"),
+          },
+        }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(true)));
+        return run;
+      }, Effect.provide(routingLayer));
+
+      it.effect.each([
+        { sent: "while it runs", running: true },
+        { sent: "while it runs and the first account stays full", running: true, staysFull: true },
+        { sent: "while it runs, before Auto is picked again", running: true, picksAgain: "chat" },
+        { sent: "while it runs, then edited with Auto", running: true, picksAgain: "message" },
+        { sent: "after it ends" },
+        { sent: "after it ends and the first account stays full", staysFull: true },
+        { sent: "after its account ran out", runsOut: true },
+      ])(
+        "starts the Auto messages after a silent /compact that switched accounts, sent $sent (AB#20440)",
+        ({ sent, running = false, staysFull = false, runsOut = false, picksAgain }) =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`silent-compact-owner:${sent.replaceAll(" ", "-")}`);
+            const { auto, runs, complete, firstRun } = yield* startIdleAutoChat(
+              threadId,
+              claudeSelection,
+            );
+
+            // The first account has no room when the composer compacts the idle chat.
+            claudeHasRoom = false;
+            claudeAlternateHasRoom = true;
+            yield* sendToChat(threadId, {
+              commandId: CommandId.make(`${threadId}:compact`),
+              messageId: MessageId.make(`${threadId}:compact`),
+              text: "/compact",
+              idleCompaction: "onReturn",
+              modelSelection: auto,
+              dispatchMode: { type: "start_immediately" },
+              ...byPerson,
+            });
+            const compaction = (yield* runs)[1]!;
+            assert.deepEqual(compaction.modelSelection, claudeAlternateSelection);
+            if (!running) yield* complete(compaction);
+            const { thread } = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(thread.autoRouteOwnerRunId, compaction.id);
+            assert.equal((yield* orchestrator.getThreadShell(threadId))?.latestRunId, firstRun.id);
+
+            claudeHasRoom = !runsOut && !staysFull;
+            claudeAlternateHasRoom = !runsOut;
+            codexHasRoom = runsOut;
+            const expected = runsOut ? codexAutoSelection : claudeAlternateSelection;
+            const messageIds = ["next", "last"].map((name) =>
+              MessageId.make(`${threadId}:${name}`),
+            );
+            const send = (messageId: MessageId) =>
+              sendToChat(threadId, {
+                commandId: CommandId.make(`${messageId}:sent`),
+                messageId,
+                text: "Continue",
+                modelSelection: auto,
+                dispatchMode: { type: running ? "queue_after_active" : "start_immediately" },
+                ...byPerson,
+              });
+            if (running) {
+              yield* Effect.forEach(messageIds, send, { discard: true });
+              const again = { commandId: CommandId.make(`${threadId}:auto-again`), threadId };
+              if (picksAgain === "chat") {
+                yield* orchestrator.dispatch({
+                  type: "thread.model-selection.set",
+                  ...again,
+                  modelSelection: autoModeTarget({ selection: thread.modelSelection }),
+                });
+              } else if (picksAgain === "message") {
+                const modelSelection = composerSelection(thread.modelSelection);
+                assert.notDeepEqual(modelSelection.options, thread.modelSelection.options);
+                yield* orchestrator.dispatch({
+                  type: "queued-run.edit",
+                  ...again,
+                  runId: (yield* runs).find((run) => run.userMessageId === messageIds[0])!.id,
+                  text: "edited",
+                  modelSelection,
+                });
+              }
+              yield* complete(compaction);
+            }
+            for (const messageId of messageIds) {
+              if (running) yield* orchestrator.resumeQueuedRuns;
+              else yield* send(messageId);
+              yield* complete(yield* assertStartedOn(threadId, messageId, expected));
+            }
+          }),
+      );
+
+      it.effect.each([
+        { picksAgain: "nowhere" },
+        { picksAgain: "in the chat" },
+        { picksAgain: "on the message" },
+      ])(
+        "starts the first Auto messages of a chat after an update held them, Auto picked again $picksAgain",
+        ({ picksAgain }) =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`auto-first-held:${picksAgain.replaceAll(" ", "-")}`);
+            const { auto, runs, complete } = yield* createAutoChat(threadId, claudeSelection);
+            const messageIds = ["first", "second"].map((name) =>
+              MessageId.make(`${threadId}:${name}`),
+            );
+            const drain = yield* UpdateDrain;
+            yield* Effect.gen(function* () {
+              yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
+              for (const messageId of messageIds) {
+                yield* sendToChat(threadId, {
+                  commandId: CommandId.make(`${messageId}:sent`),
+                  messageId,
+                  modelSelection: auto,
+                  dispatchMode: { type: "start_immediately" },
+                  ...byPerson,
+                });
+              }
+              if (picksAgain === "in the chat") {
+                yield* orchestrator.dispatch({
+                  type: "thread.model-selection.set",
+                  commandId: CommandId.make(`${threadId}:auto-again`),
+                  threadId,
+                  modelSelection: autoModeTarget({ selection: auto }),
+                });
+              }
+              if (picksAgain === "on the message") {
+                for (const run of yield* runs) {
+                  yield* orchestrator.dispatch({
+                    type: "queued-run.edit",
+                    commandId: CommandId.make(`${run.id}:auto-again`),
+                    threadId,
+                    runId: run.id,
+                    text: "edited",
+                    modelSelection: composerSelection(run.modelSelection),
+                  });
+                }
+              }
+            }).pipe(
+              Effect.ensuring(
+                SubscriptionRef.set(drain, { holders: 0, peopleHolders: 0, admitting: 0 }),
+              ),
+            );
+            for (const messageId of messageIds) {
+              yield* orchestrator.resumeQueuedRuns;
+              yield* complete(yield* assertStartedOn(threadId, messageId, claudeSelection));
+            }
+          }),
+      );
+
+      it.effect("clears the options of an Auto chat only when the pick names none explicitly", () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("auto-pick-clears-options");
+          const { auto } = yield* startIdleAutoChat(threadId, claudeSelection);
+          const pick = Effect.fnUntraced(function* (name: string, selection: ModelSelection) {
+            yield* orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`${threadId}:${name}`),
+              threadId,
+              modelSelection: selection,
+            });
+            return (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection;
+          });
+          const again = autoModeTarget({ selection: auto });
+          assert.deepEqual((yield* pick("again", again)).options, auto.options);
+          assert.deepEqual((yield* pick("clear", { ...again, options: [] })).options ?? [], []);
+        }),
+      );
+
+      it.effect("gives an Auto message a new route after its agent left the saved mode", () =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make("auto-agent-left-mode");
+          hasAcpRegistryAccount = true;
+          const { auto } = yield* startIdleAutoChat(threadId, acpRegistryInMode("yolo"));
+          const reported = yield* reportLeftMode(threadId);
+          assert.deepEqual(
+            reported.map((stored) => stored.event.type),
+            ["thread.model-selection-updated"],
+          );
+          const messageId = MessageId.make(`${threadId}:next`);
+          yield* sendToChat(threadId, {
+            messageId,
+            modelSelection: auto,
+            dispatchMode: { type: "start_immediately" },
+            ...byPerson,
+          });
+          // A new decision for the same account and model, in the mode the agent chose.
+          yield* assertStartedOn(threadId, messageId, acpRegistryInMode("default"));
+        }),
+      );
+
       it.effect(
         "moves a queued user message to another provider once the person cancelled the stopped turn's resume, and clears its recovery",
         () =>
@@ -23512,7 +23976,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             );
             assert.equal(thread.limitRecovery?.runId, failedRun.id);
             assert.isTrue(thread.limitRecovery?.autoResume);
-          }).pipe(Effect.ensuring(Effect.sync(() => (codexPaysPerUse = false)))),
+          }),
       );
 
       const ownTask = ScheduledTaskId.make("sched:ab18307-own");
@@ -23792,7 +24256,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               ["starting", alternateInstanceId],
             ],
           );
-        }).pipe(Effect.ensuring(Effect.sync(() => (codexPaysPerUse = false)))),
+        }),
       );
 
       it.effect("recovery still moves an Auto chat's stopped turn to another provider", () =>
@@ -23881,7 +24345,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               );
             assert.equal(started.event.providerInstanceId, claudeInstanceId);
             assert.deepEqual(fundingProbes, [claudeInstanceId]);
-          }).pipe(Effect.ensuring(Effect.sync(() => void (fundingRead = true)))),
+          }),
       );
 
       it.effect(
@@ -24002,7 +24466,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const started = yield* current;
             assert.equal(started?.status, "starting");
             assert.equal(started?.providerInstanceId, modelSelection.instanceId);
-          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+          }),
       );
 
       it.effect.each(["accepted", "rejected"] as const)(
@@ -24050,7 +24514,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const started = yield* wakeRunOf(threadId);
             assert.equal(started?.status, "starting");
             assert.equal(started?.providerInstanceId, modelSelection.instanceId);
-          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+          }),
       );
 
       it.effect(

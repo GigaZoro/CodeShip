@@ -7,6 +7,7 @@ const path = require("node:path");
 
 const {
   alternateObjectDirectory,
+  checkedTests,
   recordPass,
   requirePass,
   sweepStaleTempDirs,
@@ -272,6 +273,39 @@ test("a pass covers the push only when it compared against the commit main is at
 
     recordPass(work, tree, main);
     requirePass(work, head, main);
+  }));
+
+test("a pass keeps the test files it ran for its own commit and base, the latest pass replacing them, beside the push gate's answer", () =>
+  withRoot((root) => {
+    const { work, git, write, commit, base } = fixture(root);
+    write("app.txt", "two\n");
+    const head = commit("app.txt");
+    const tree = git("rev-parse", "HEAD^{tree}");
+    const first = { passed: ["a.test.ts"], skipped: ["b.test.ts"] };
+    const second = { passed: ["研究.test.ts"], skipped: [] };
+
+    assert.equal(checkedTests(work, head, base), undefined);
+    recordPass(work, tree, base, { commit: head, ...first });
+    assert.deepEqual(checkedTests(work, head, base), first);
+    assert.equal(checkedTests(work, head, head), undefined);
+    assert.equal(checkedTests(work, base, base), undefined);
+    recordPass(work, tree, base, { commit: head, ...second });
+    assert.deepEqual(checkedTests(work, head, base), second);
+    requirePass(work, head, base);
+    // Another commit with the same files: one push gate answer for both, and only its own test files.
+    git("-c", "core.hooksPath=", "commit", "-q", "--allow-empty", "-m", "same tree");
+    const twin = git("rev-parse", "HEAD");
+    assert.equal(git("rev-parse", "HEAD^{tree}"), tree);
+    assert.equal(checkedTests(work, twin, base), undefined);
+    recordPass(work, tree, base, { commit: twin, ...first });
+    assert.deepEqual(checkedTests(work, twin, base), first);
+    assert.equal(checkedTests(work, head, base), undefined);
+    requirePass(work, head, base);
+    requirePass(work, twin, base);
+    // An older check:changed records its pass without them.
+    recordPass(work, tree, base);
+    assert.equal(checkedTests(work, head, base), undefined);
+    requirePass(work, head, base);
   }));
 
 test("covers refuses a commit no pass of its tree against its own base covers, naming check:changed and no push", () =>

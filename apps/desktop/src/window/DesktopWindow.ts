@@ -662,6 +662,7 @@ export const make = Effect.gen(function* () {
       yield* electronWindow.destroyAll;
       return Option.none();
     }
+    let firstUrl: string | undefined;
     window.webContents.on("will-attach-webview", (event, webPreferences, params) => {
       if (
         typeof params.partition !== "string" ||
@@ -692,6 +693,9 @@ export const make = Effect.gen(function* () {
           PRIMARY_PASTE_DISABLED_ARGUMENT,
         ];
       }
+      // The guest attaches blank, in this same tick, and the preview manager opens its page.
+      firstUrl = params.src;
+      params.src = "";
     });
 
     const contextMenuContents = new WeakSet<Electron.WebContents>();
@@ -705,6 +709,9 @@ export const make = Effect.gen(function* () {
       contents.on("context-menu", (event, params) => {
         event.preventDefault();
         if (contents.isDestroyed() || ownerWindow.isDestroyed()) return;
+        // An agent, or someone on another device, right-clicks here too: that must neither open a
+        // menu on this screen nor take its focus.
+        if (isBrowserContents && browserHost.mayBeRelayed(contents, params.frame)) return;
         // Right-clicking a guest may leave native editing roles targeting the host renderer.
         contents.focus();
 
@@ -715,7 +722,8 @@ export const make = Effect.gen(function* () {
             {
               label: t("Reload"),
               click: () => {
-                if (!contents.isDestroyed()) contents.reload();
+                if (contents.isDestroyed()) return;
+                void runPromise(previewManager.reloadGuest(contents).pipe(Effect.ignore));
               },
             },
             { type: "separator" },
@@ -815,7 +823,7 @@ export const make = Effect.gen(function* () {
     installContextMenu(window, window.webContents);
     window.webContents.on("did-attach-webview", (_event, contents) => {
       installContextMenu(window, contents, true);
-      void runPromise(previewManager.prepareWebview(contents));
+      void runPromise(previewManager.prepareWebview(contents, firstUrl));
     });
 
     // Popups from every frame in this window arrive here without a caller, so only web links

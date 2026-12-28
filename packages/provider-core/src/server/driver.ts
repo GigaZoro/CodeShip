@@ -40,7 +40,8 @@ import type * as Stream from "effect/Stream";
 
 import type * as ProviderAdapter from "./ProviderAdapter.ts";
 import type { ProviderAuthController } from "./auth.ts";
-import type { ProviderDriverError, WorkspaceFundingUnanswered } from "./errors.ts";
+import type { ProviderDriverError } from "./errors.ts";
+import type { AutoStartAccountUnanswered } from "./failure.ts";
 import type { ManagedServerProvider } from "./snapshot.ts";
 import type { ProviderTextGeneration } from "./textGeneration.ts";
 import type { ProviderUsageReader } from "./usage.ts";
@@ -104,16 +105,21 @@ export interface ProviderInstance {
   /** Checks the key held by the driver without exposing it to status consumers. */
   readonly apiCreditBillingConfirmed?: Effect.Effect<boolean>;
   /**
-   * Workspace-funded Auto turns also verify the payer on their active native session.
-   * "unknown" is an answer that does not confirm the payer; a check that got none fails.
+   * Workspace-funded Auto turns also verify the payer on their active native session. "unknown" is
+   * an answer that refuses the account, so a read that did not finish fails instead.
    */
   readonly fundingForWorkspace?: (input: {
     readonly cwd: string;
     readonly model: string;
     readonly provider: ServerProvider;
-  }) => Effect.Effect<NonNullable<ServerProvider["auth"]["funding"]>, WorkspaceFundingUnanswered>;
-  /** Confirms the active credential itself owns this fingerprint, independently of cached quota telemetry. */
-  readonly confirmCredentialOwner?: (fingerprint: string) => Effect.Effect<boolean>;
+  }) => Effect.Effect<NonNullable<ServerProvider["auth"]["funding"]>, AutoStartAccountUnanswered>;
+  /**
+   * Confirms the active credential itself owns this fingerprint, independently of cached quota
+   * telemetry. Fails when the owner could not be read, since `false` means another login.
+   */
+  readonly confirmCredentialOwner?: (
+    fingerprint: string,
+  ) => Effect.Effect<boolean, AutoStartAccountUnanswered>;
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;

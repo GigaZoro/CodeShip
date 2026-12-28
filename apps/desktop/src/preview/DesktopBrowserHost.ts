@@ -6,13 +6,16 @@ import {
   DesktopBrowserCommand,
   DesktopBrowserEvent,
   type DesktopBrowserEvent as DesktopBrowserEventType,
+  type DesktopDialogOpening,
   type PreviewAutomationLoadError,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
+import { constVoid } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -21,7 +24,10 @@ import * as Stream from "effect/Stream";
 
 import { createCdpRelayConnection, type CdpRelayConnection } from "./CdpRelay.ts";
 import {
+  FRAME_GONE_MESSAGE,
   type FrameDetachWatch,
+  type InputDelivery,
+  MODIFIER_BITS,
   type PointerRoute,
   routeKeysToFrame,
   routeMouseToFrame,
@@ -31,11 +37,23 @@ import {
 const encodeEvent = Schema.encodeSync(Schema.fromJsonString(DesktopBrowserEvent));
 const decodeCommand = Schema.decodeUnknownOption(Schema.fromJsonString(DesktopBrowserCommand));
 const lineEncoder = new TextEncoder();
-const AGENT_INPUT_COMMAND =
-  /"method":"(?:Input\.|Page\.navigate"|Runtime\.(?:evaluate|callFunctionOn)")/;
-/** The same commands as above, by method, for the relay's sends. */
-const AGENT_INPUT_METHOD = /^(?:Input\.|Page\.navigate$|Runtime\.(?:evaluate|callFunctionOn)$)/;
-const AGENT_INPUT_WINDOW_MS = 5_000;
+/** Relayed commands that keep the page focused while the agent's turn lasts. */
+const PAGE_USE_METHOD =
+  /^(?:Input\.|Page\.navigate$|DOM\.setFileInputFiles$|Runtime\.(?:evaluate|callFunctionOn)$)/;
+/** A recording's own, which can come while an agent's step runs and is no part of it. */
+const SCREENCAST_METHOD = /^Page\.st(?:art|op)Screencast$/;
+/** The page can tell of a press this long after a relay sent it, or after it was done with it. */
+const RELAYED_INPUT_WINDOW_MS = 5_000;
+const FILE_REQUESTS_METHOD = "Page.setInterceptFileChooserDialog";
+/** Chromium drops the reply of a frame that leaves, and one that hangs must not hold up the page. */
+const FRAME_ANSWER_WAIT = "1 second";
+const KEY_PRESS = new Set<unknown>(["keyDown", "rawKeyDown"]);
+/** What a relay sends for the window to hear a press or release of each type. */
+const SENT_AS = {
+  mouseDown: "mousePressed",
+  mouseUp: "mouseReleased",
+  touchStart: "touchStart",
+} as const;
 /** A viewer's pointer travelling over the stream activates nothing on the page. */
 const POINTER_TRAVEL = new Set<unknown>(["mouseMoved", "mouseWheel"]);
 const ANNOTATING_MESSAGE = msg(
@@ -68,12 +86,119 @@ export interface DesktopBrowserTabDebugger {
   readonly annotating?: () => boolean;
 }
 
+/** Who opened a guest's tab. */
+export type GuestOpener = "agent" | "person";
+
+/** Who uses a guest: the agent, the person at this window, or a person at a viewer. */
+type GuestUser = GuestOpener | "viewer";
+
+/** A press or release that the window hears of; a mouse one names its button. */
+export interface HeardInput {
+  readonly type: keyof typeof SENT_AS;
+  readonly button?: string | undefined;
+}
+
+/** A page's alert(), confirm() or prompt(), which holds the page until it is answered. */
+export interface PageDialog {
+  /** Asks the person at this window, in Electron's own box. */
+  readonly show: () => void;
+  /** Answers it as Cancel does, unless the person was asked. */
+  readonly dismiss: () => void;
+  /** Takes the box away once the dialog was answered elsewhere. */
+  readonly withdraw: () => void;
+}
+
+/** A key press by what it types and the modifiers it is held with. */
+export type Shortcut = Pick<Electron.Input, "key" | (typeof MODIFIER_BITS)[number][1]>;
+
+/** Input a relay sent to the page, from that moment until the page is done with it or replaced. */
+interface RelayedInput {
+  /** Whose act it is; null when it is none, as a viewer's pointer that only travels. */
+  readonly by: GuestUser | null;
+  readonly params: Record<string, unknown>;
+  /** How often the window still tells of it: once, or once for each finger of a touch. */
+  unheard: number;
+  /** Ends the wait for an answer that a replaced page never gives. */
+  readonly pageLeft: () => void;
+  /** Whether its answer may still come, which tells that the page is done with it. */
+  awaited: boolean;
+  /**
+   * The frames that have not told that they are done with it, with the document each showed when
+   * asked. Undefined until then, while any frame may be busy with it.
+   */
+  heldBy?: Map<Electron.WebFrameMain, FrameDocument>;
+}
+
+/** What one frame shows, and the process that runs it. */
+type FrameDocument = Pick<Electron.WebFrameMain, "frameToken" | "processId">;
+
+/** Who opened one guest and who used it last. */
+interface GuestActivity {
+  readonly source: Electron.WebContents;
+  opener: GuestOpener;
+  /** Who used it last; null while nobody has. */
+  usedBy: GuestUser | null;
+  /**
+   * Input on its way to the page, which has to hear first that its file requests go to the server.
+   * It is nobody's use until it gets there, as it may never do.
+   */
+  readonly arriving: Set<symbol>;
+  /** The server tab it shows, which it stays while devtools hold its debugger. */
+  tabKey: DesktopBrowserTabKey | null;
+  /** Input the page may still be busy with; until it is not, a press it reports can be this one. */
+  readonly relayedInput: Set<RelayedInput>;
+  /** Whether a relay hands the page input right now, which the window hears of as it happens. */
+  sendingInput: boolean;
+  /**
+   * How often the person pressed each shortcut that the page may use first, since a relay last did.
+   * The page says later that it left one unused, but not whose press that was.
+   */
+  readonly personShortcuts: Map<string, number>;
+  /** The page's open dialog, which waits for the agent until the person at this window is asked. */
+  dialog: { readonly page: PageDialog; readonly personAsked: boolean } | null;
+  /** When a relay last gave the page input, for the agent or a viewer, or the page was done with it. */
+  relayedAt: number;
+}
+
+/**
+ * One step of the agent's. It is one use of the page, from the first command the page gets: later
+ * ones, such as asking again whether a button can be clicked, take nothing back from a person who
+ * acts there meanwhile. Its input does, as each press is a use of its own.
+ */
+interface AgentStep {
+  used: boolean;
+}
+
+/** Who just acted in a guest: the agent, or the person at this window. */
+export interface GuestAct {
+  readonly source: Electron.WebContents;
+  readonly by: GuestOpener;
+  /** Whether it put a new page in the guest, so nobody listens to anything there yet. */
+  readonly newPage: boolean;
+}
+
+/** One name for a shortcut the window hears, the page reports or a relay sends. */
+const chordOf = (key: unknown, modifiers: unknown) =>
+  `${Number(modifiers ?? 0)} ${String(key).toLowerCase()}`;
+const chordOfShortcut = (shortcut: Shortcut) =>
+  chordOf(
+    shortcut.key,
+    MODIFIER_BITS.reduce((bits, [bit, name]) => (shortcut[name] ? bits | bit : bits), 0),
+  );
+
+/**
+ * Whom what the page does follows: whoever used it last, or opened it while nobody has. It has no
+ * time limit, as nothing tells how long a server, a frame or a script takes with what they did.
+ */
+const leaderOf = ({ usedBy, opener }: GuestActivity): GuestUser => usedBy ?? opener;
+
 const keyOf = ({ threadId, tabId }: DesktopBrowserTabKey) => `${threadId}\u0000${tabId}`;
 
 const trackFrameSession = (
   tab: {
     readonly frameSessions: Map<string, string>;
     readonly frameDetachListeners: Map<string, Set<() => void>>;
+    readonly fileRequests: FileRequests;
   },
   method: string,
   params: unknown,
@@ -92,22 +217,22 @@ const trackFrameSession = (
       if (frameSession === sessionId) tab.frameSessions.delete(frameId);
     }
     if (sessionId === undefined) return;
+    tab.fileRequests.sessions.delete(sessionId);
     const listeners = tab.frameDetachListeners.get(sessionId);
     tab.frameDetachListeners.delete(sessionId);
     for (const listener of listeners ?? []) listener();
   }
 };
 
+/** Whether a session is the page's own or that of a frame that is still in it. */
+const sessionStands = (
+  { frameSessions }: { readonly frameSessions: ReadonlyMap<string, string> },
+  sessionId: string | undefined,
+) => sessionId === undefined || [...frameSessions.values()].includes(sessionId);
+
 const watchFrameDetach =
-  (tab: {
-    readonly frameSessions: Map<string, string>;
-    readonly frameDetachListeners: Map<string, Set<() => void>>;
-  }): FrameDetachWatch =>
+  (tab: { readonly frameDetachListeners: Map<string, Set<() => void>> }): FrameDetachWatch =>
   (sessionId, listener) => {
-    if (![...tab.frameSessions.values()].includes(sessionId)) {
-      listener();
-      return () => {};
-    }
     const listeners = tab.frameDetachListeners.get(sessionId) ?? new Set();
     tab.frameDetachListeners.set(sessionId, listeners);
     listeners.add(listener);
@@ -119,8 +244,24 @@ const watchFrameDetach =
     };
   };
 
+/**
+ * Where one page's file requests go. It lasts as long as the page's debugger, not as the server's
+ * connection: a page the server lost still does what the agent started.
+ */
+interface FileRequests {
+  readonly debuggee: DesktopBrowserTabDebugger;
+  /** Where the server listens for them: its frames' sessions, undefined for the page's own. */
+  readonly sessions: Set<string | undefined>;
+  /** Whether they go to the server rather than open a picker in this window. */
+  taken: boolean;
+  /** Set while that changes in the page, which input sent meanwhile could overtake. */
+  change: Promise<void> | null;
+}
+
 interface AttachedTab {
   readonly key: DesktopBrowserTabKey;
+  /** Tells this page of the tab from the ones before and after it, to the server too. */
+  readonly attachment: number;
   readonly debuggee: DesktopBrowserTabDebugger;
   relay: CdpRelayConnection | null;
   screenshotTurn: object | null;
@@ -132,12 +273,12 @@ interface AttachedTab {
   }>;
   downloadDirectory: string | null;
   pendingDownloadGuid: string | null;
-  agentInputAt: number;
+  readonly fileRequests: FileRequests;
+  /** Names the page's open dialog to the server; null while the debugger reports none. */
+  dialogId: string | null;
   driven: boolean;
   /** Ends this tab's `keepRendering` hold, taken while it is driven. */
   releaseRendering: (() => void) | null;
-  /** When the agent last drove the page with no person's input through a viewer since. */
-  agentLedAt: number;
   focusChange: Promise<void> | null;
   focusUses: number;
   /** Each pending command, by the extra session waiting on it; the main connection's have none. */
@@ -160,6 +301,8 @@ interface AttachedTab {
    * turn's start can reach us after its first command, so this holds focus once it does.
    */
   agentUsed: boolean;
+  /** The agent's step that sends now. What it sent stays its own, however late the page gets it. */
+  agentStep: AgentStep | null;
   focusReleasing: boolean;
   /** Each session sharing the guest's one Chromium screencast; it stops with the last of them. */
   readonly screencasts: Map<
@@ -212,8 +355,49 @@ export class DesktopBrowserHost extends Context.Service<
     readonly setShown: (key: DesktopBrowserTabKey, shown: boolean | undefined) => void;
     /** Whether the client draws the guest at full detail while it is captured. */
     readonly setCaptureDrawn: (key: DesktopBrowserTabKey, drawn: boolean | undefined) => void;
-    readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
-    /** Whether what the page does now follows the agent's input, not a viewer's. */
+    /**
+     * Says who opened a guest, and which server tab it shows, if any. One that takes the place of
+     * another in its tab, such as a crashed one, still follows whoever used that one last.
+     */
+    readonly claimGuest: (
+      source: Electron.WebContents,
+      opener: GuestOpener,
+      tabKey?: DesktopBrowserTabKey,
+      replaced?: Electron.WebContents,
+    ) => void;
+    /** Undefined for a page that is no browser tab's. */
+    readonly guestOpener: (source: Electron.WebContents) => GuestOpener | undefined;
+    /** The page tells of a press, key or drop, perhaps long after the agent's own input caused it. */
+    readonly pageInput: (source: Electron.WebContents) => void;
+    /**
+     * Whether a press that a frame of the page tells of now may be one that a relay sent it,
+     * however long ago. Null stands for a frame that left since.
+     */
+    readonly mayBeRelayed: (
+      source: Electron.WebContents,
+      frame: Electron.WebFrameMain | null,
+    ) => boolean;
+    /** The window heard the person press or type in the page, as they did. */
+    readonly windowInput: (source: Electron.WebContents) => void;
+    /** The person used the tab's controls or turned to its window, which no agent does. */
+    readonly personActed: (source: Electron.WebContents) => void;
+    /** Whether the key the window hears of right now came from a relay, not from the person. */
+    readonly keyRelayed: (source: Electron.WebContents) => boolean;
+    /** Whether a relay sent what the window hears of right now; asked once for each it hears. */
+    readonly takeRelayedInput: (source: Electron.WebContents, heard: HeardInput) => boolean;
+    /** The person pressed a shortcut that the page may use before the app does. */
+    readonly shortcutPressed: (source: Electron.WebContents, shortcut: Shortcut) => void;
+    /** The page left a shortcut unused: whether the app may act on it, once for each press of the person's. */
+    readonly takeUnusedShortcut: (source: Electron.WebContents, shortcut: Shortcut) => boolean;
+    /** Shows a page's dialog to the person, leaves it for the agent, or answers it. */
+    readonly pageDialogOpened: (source: Electron.WebContents, page: PageDialog) => void;
+    /** The page's dialog was answered in this window, by the person or by Electron for them. */
+    readonly pageDialogAnswered: (source: Electron.WebContents, byPerson: boolean) => void;
+    /** The page dropped the dialog it had open, if any. */
+    readonly pageDialogClosed: (source: Electron.WebContents) => void;
+    /** Whether the person at this window used the page last, or opened it and nobody has used it. */
+    readonly personLedPage: (source: Electron.WebContents) => boolean;
+    /** Whether the agent used the page last, or opened it and nobody has used it. */
     readonly agentLedPage: (source: Electron.WebContents) => boolean;
     readonly placeDownload: (source: Electron.WebContents, item: Electron.DownloadItem) => boolean;
     readonly pointers: Stream.Stream<{
@@ -222,6 +406,8 @@ export class DesktopBrowserHost extends Context.Service<
       readonly x: number;
       readonly y: number;
     }>;
+    /** Each act of the agent's and of the person at this window, in the order they came. */
+    readonly acts: Stream.Stream<GuestAct>;
     /** Whether a guest needs its frames painted while the panel hides it. */
     readonly painting: Stream.Stream<{
       readonly key: DesktopBrowserTabKey;
@@ -246,8 +432,143 @@ export const make = Effect.gen(function* () {
     readonly key: DesktopBrowserTabKey;
     readonly active: boolean;
   }>();
+  const acts = yield* PubSub.unbounded<GuestAct>();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const tabs = new Map<string, AttachedTab>();
+  let attachments = 0;
+  /** By tab key, and kept past the tab when only its server is gone. */
+  const fileRequests = new Map<string, FileRequests>();
+  /** Counts the dialogs the debuggers reported, for their ids. */
+  let dialogs = 0;
+  // Kept apart from attachment: a guest acts before its debugger attaches and while DevTools
+  // holds it, and a reattached one must not forget who acted.
+  const guests = new WeakMap<Electron.WebContents, GuestActivity>();
+  /** Tabs whose person is asked about a dialog here, and the guest that asks. */
+  const personAnswers = new Map<
+    string,
+    { readonly key: DesktopBrowserTabKey; readonly source: Electron.WebContents }
+  >();
+  const activityOf = (source: Electron.WebContents) => {
+    const known = guests.get(source);
+    if (known) return known;
+    const activity: GuestActivity = {
+      source,
+      opener: "person",
+      usedBy: null,
+      arriving: new Set(),
+      tabKey: null,
+      relayedInput: new Set(),
+      sendingInput: false,
+      personShortcuts: new Map(),
+      dialog: null,
+      relayedAt: Number.NEGATIVE_INFINITY,
+    };
+    guests.set(source, activity);
+    // Heard on the page itself: DevTools can take the debugger while a navigation runs, and an
+    // oversized event can end the server's connection.
+    source.on("did-navigate", () => {
+      agentGoesOn(activity, true);
+      // The old page may never answer input that led here, and what the new one does follows it.
+      for (const { pageLeft } of activity.relayedInput) pageLeft();
+    });
+    source.on("destroyed", () => setDialog(source, null));
+    return activity;
+  };
+  /** The document a frame shows; null once the frame crashed or was removed, when Electron throws. */
+  const documentOf = (frame: Electron.WebFrameMain): FrameDocument | null => {
+    try {
+      return { frameToken: frame.frameToken, processId: frame.processId };
+    } catch {
+      return null;
+    }
+  };
+  /** The documents that may still be busy with input: neither done with it, nor gone. */
+  const busyWith = (heldBy: NonNullable<RelayedInput["heldBy"]>) =>
+    [...heldBy]
+      .filter(([frame, { frameToken }]) => documentOf(frame)?.frameToken === frameToken)
+      .map(([, shown]) => shown);
+  const letGo = ({ awaited, heldBy }: RelayedInput) =>
+    !awaited && heldBy !== undefined && busyWith(heldBy).length === 0;
+  /** The input the page may still be busy with. */
+  const inputHeld = ({ relayedInput }: GuestActivity) => {
+    // Nothing tells of a frame that crashed or left with it.
+    for (const input of relayedInput) if (letGo(input)) relayedInput.delete(input);
+    return [...relayedInput];
+  };
+  /** Every use is told here: who used the page last decides where file requests go and what is heard. */
+  const used = (activity: GuestActivity, by: GuestUser, newPage = false) => {
+    activity.usedBy = by;
+    // What is still on its way asks again before it gets there.
+    activity.arriving.clear();
+    syncFileRequests(activity);
+    if (by === "viewer") return;
+    runFork(PubSub.publish(acts, { source: activity.source, by, newPage }));
+  };
+  /** What the agent did had its effect in the page, which is nobody's act once someone took it over. */
+  const agentGoesOn = (activity: GuestActivity, newPage = false) => {
+    if (leaderOf(activity) === "agent") used(activity, "agent", newPage);
+  };
+  const inputAnswered = (activity: GuestActivity, input: RelayedInput) => {
+    if (!activity.relayedInput.delete(input)) return;
+    activity.relayedAt = performance.now();
+    if (input.by === "agent") agentGoesOn(activity);
+  };
+  /** Has each frame tell when it is done with the input: only then does it run a script. */
+  const askFrames = (activity: GuestActivity, input: RelayedInput) => {
+    const { source } = activity;
+    const heldBy = new Map<Electron.WebFrameMain, FrameDocument>();
+    input.heldBy = heldBy;
+    if (!source.isDestroyed() && documentOf(source.mainFrame) !== null) {
+      for (const frame of source.mainFrame.framesInSubtree) {
+        const shown = documentOf(frame);
+        if (shown !== null) heldBy.set(frame, shown);
+      }
+    }
+    const settle = () => {
+      if (letGo(input)) inputAnswered(activity, input);
+    };
+    settle();
+    for (const frame of heldBy.keys()) {
+      const done = () => {
+        heldBy.delete(frame);
+        if (activity.relayedInput.has(input)) activity.relayedAt = performance.now();
+        settle();
+      };
+      // Refused by a frame that is gone, or that may run no script and so was never busy.
+      frame.executeJavaScript("0").then(done, done);
+    }
+  };
+  /**
+   * An answer is lost with the session it was awaited on, such as a departed server's, while the
+   * page goes on with the input.
+   */
+  const answerLost = (activity: GuestActivity, input: RelayedInput) => {
+    input.awaited = false;
+    askFrames(activity, input);
+  };
+  /** Tells the server whether a person is asked in the guest's tab, once it is known to be one. */
+  const reportPersonAnswers = (source: Electron.WebContents) => {
+    const { tabKey, dialog } = activityOf(source);
+    if (tabKey === null) return;
+    const id = keyOf(tabKey);
+    const active = dialog?.personAsked === true;
+    // A guest that another one replaced in the tab no longer speaks for it.
+    if (active === (personAnswers.get(id)?.source === source)) return;
+    if (active) personAnswers.set(id, { key: tabKey, source });
+    else personAnswers.delete(id);
+    emit({ type: "personAnswers", ...tabKey, active });
+  };
+  const setDialog = (source: Electron.WebContents, dialog: GuestActivity["dialog"]) => {
+    activityOf(source).dialog = dialog;
+    reportPersonAnswers(source);
+  };
+  /** Cancels a dialog that waits for the agent, which would hold the page forever. */
+  const cancelHeldDialog = (source: Electron.WebContents) => {
+    const { dialog } = activityOf(source);
+    if (!dialog || dialog.personAsked) return;
+    setDialog(source, null);
+    dialog.page.dismiss();
+  };
   /** Threads whose agent turn runs, by the server's account. */
   const agentTurns = new Set<string>();
   /** `keepRendering` holds, by webContents id. */
@@ -268,6 +589,69 @@ export const make = Effect.gen(function* () {
     null;
   const emit = (event: DesktopBrowserEventType) => runFork(PubSub.publish(outbox, event));
 
+  const tabOf = (source: Electron.WebContents) =>
+    [...tabs.values()].find((tab) => tab.debuggee.webContents === source);
+  const elapsed = (duration: Duration.Input) =>
+    new Promise<void>((resolve) => {
+      runFork(Effect.sleep(duration).pipe(Effect.andThen(Effect.sync(resolve))));
+    });
+  /** Tells one session where the page's file requests go; settles once it heard. */
+  const tellFileRequests = (requests: FileRequests, sessionId: string | undefined) => {
+    const told = requests.debuggee.debugger
+      .sendCommand(
+        FILE_REQUESTS_METHOD,
+        { enabled: requests.taken && requests.sessions.has(sessionId) },
+        sessionId,
+      )
+      .then(
+        () => undefined,
+        (cause: unknown) => {
+          // A frame can leave at any time, and asks for nothing then.
+          if (sessionId !== undefined) return;
+          runFork(Effect.logWarning("A preview page's file requests did not change.", { cause }));
+        },
+      );
+    return sessionId === undefined ? told : Promise.race([told, elapsed(FRAME_ANSWER_WAIT)]);
+  };
+  /**
+   * A page opens a file picker up to seconds after the press that led to it, and only Chromium
+   * knows when. So this window shows one only while the person at it leads the page and no relay is
+   * about to give it input. Otherwise the server takes the request, for the agent or a viewer to
+   * answer. One that left answers none, and the page then waits until the person here leads it.
+   */
+  const syncFileRequests = (activity: GuestActivity) => {
+    const requests = [...fileRequests.values()].find(
+      ({ debuggee }) => debuggee.webContents === activity.source,
+    );
+    if (!requests || requests.sessions.size === 0) return;
+    const taken = activity.arriving.size > 0 || leaderOf(activity) !== "person";
+    if (taken === requests.taken) return;
+    requests.taken = taken;
+    const change = Promise.all(
+      [...requests.sessions].map((sessionId) => tellFileRequests(requests, sessionId)),
+    ).then(() => {
+      if (requests.change === change) requests.change = null;
+    });
+    requests.change = change;
+  };
+  /** The server listens for one session's file requests, or stops. */
+  const listenForFileRequests = (
+    requests: FileRequests,
+    sessionId: string | undefined,
+    enabled: boolean,
+  ) => {
+    if (enabled) requests.sessions.add(sessionId);
+    else requests.sessions.delete(sessionId);
+    syncFileRequests(activityOf(requests.debuggee.webContents));
+    return tellFileRequests(requests, sessionId).then(() => ({}));
+  };
+
+  /** From here on only a person answers it: in this window's box, or at a viewer. */
+  const askPerson = (source: Electron.WebContents, page: PageDialog) => {
+    setDialog(source, { page, personAsked: true });
+    page.show();
+  };
+
   const nextScreenshot = (tab: AttachedTab) => {
     tab.screenshotTurn = null;
     tab.waitingScreenshots.shift()?.start();
@@ -283,13 +667,11 @@ export const make = Effect.gen(function* () {
    */
   const takeScreenshot = (
     tab: AttachedTab,
-    relay: CdpRelayConnection,
-    ownerLive: () => boolean,
+    live: () => boolean,
     /** Sends only while `current` holds; holds focus only while `held`. */
     capture: (current: () => boolean, held: boolean) => Promise<unknown>,
   ) =>
     new Promise<unknown>((resolve, reject) => {
-      const live = () => tab.relay === relay && ownerLive();
       const waiting = {
         start: () => {
           if (!live()) {
@@ -581,8 +963,8 @@ export const make = Effect.gen(function* () {
   /**
    * Chrome undoes what a client set when it disconnects, but the relay shares the manager's
    * debugger session, so a relay that ends undoes by hand what would stall the page or the
-   * person without a client: children paused on start, intercepted requests and file pickers,
-   * and its screencast.
+   * person without a client: children paused on start, intercepted requests and its screencast.
+   * The page's file requests stay with whoever leads it.
    */
   const resetDebuggee = (tab: AttachedTab, method: string, params: Record<string, unknown>) => {
     tab.debuggee.debugger.sendCommand(method, params).catch((cause: unknown) => {
@@ -597,9 +979,10 @@ export const make = Effect.gen(function* () {
       waitForDebuggerOnStart: false,
       flatten: true,
     });
+    const { sessions } = tab.fileRequests;
+    for (const sessionId of sessions) if (sessionId !== undefined) sessions.delete(sessionId);
     // Requests paused for interception continue once it ends.
     resetDebuggee(tab, "Fetch.disable", {});
-    resetDebuggee(tab, "Page.setInterceptFileChooserDialog", { enabled: false });
     // A server that denied downloads would otherwise keep the person's downloads blocked.
     resetDebuggee(tab, "Page.setDownloadBehavior", { behavior: "default" });
     if (tab.screencasts.size > 0) resetDebuggee(tab, "Page.stopScreencast", {});
@@ -613,6 +996,8 @@ export const make = Effect.gen(function* () {
     tab.downloadDirectory = null;
     tab.pendingDownloadGuid = null;
     tab.agentUsed = false;
+    tab.agentStep = null;
+    cancelHeldDialog(tab.debuggee.webContents);
     dropFocusHolds(tab);
   };
 
@@ -657,9 +1042,31 @@ export const make = Effect.gen(function* () {
     }
   };
 
+  /**
+   * The one place where a dialog of the page's is answered over the relay. Chromium closes it
+   * within this call, so nobody can be asked about it, or answer it, in between.
+   */
+  const answerDialog = (
+    tab: AttachedTab,
+    { dialogId, viewer, ...answer }: Record<string, unknown>,
+    sessionId: string | undefined,
+  ) => {
+    // Playwright dismisses a dialog that nothing listens for yet, and knows no id for it.
+    if (tab.dialogId === null || (dialogId !== undefined && dialogId !== tab.dialogId)) {
+      return Promise.reject(new Error("This dialog is no longer open."));
+    }
+    const activity = activityOf(tab.debuggee.webContents);
+    if (viewer !== true && activity.dialog?.personAsked) {
+      return Promise.reject(new Error("A person answers this dialog."));
+    }
+    used(activity, viewer === true ? "viewer" : "agent");
+    return tab.debuggee.debugger.sendCommand("Page.handleJavaScriptDialog", answer, sessionId);
+  };
+
   const relayFor = (tab: AttachedTab) => {
     if (tab.relay) return tab.relay;
     const { webContents, debugger: debuggee, cookiesCleared } = tab.debuggee;
+    const activity = activityOf(webContents);
     const routeHidden = routeMouseToFrame(debuggee, tab.frameSessions, watchFrameDetach(tab));
     const routeKeys = routeKeysToFrame(debuggee, tab.frameSessions, watchFrameDetach(tab));
     // Read when the pointer queue reaches the event: a guest the window shows routes its own input.
@@ -669,28 +1076,109 @@ export const make = Effect.gen(function* () {
     // person's at this window, so relayed input waits until they finish.
     const annotated = (method: string) =>
       method.startsWith("Input.") && tab.debuggee.annotating?.() === true;
-    const send = async (method: string, params: Record<string, unknown>, sessionId?: string) => {
-      // Asked again at each dispatch: an annotation can start while the input waits its turn.
-      const refuseAnnotated = () => {
-        if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
+    /** Whether the session that sent something still stands, and the connection it came over. */
+    const connected = (owner: string | undefined) =>
+      tab.relay === relay && (owner === undefined || relay.sessionKind(owner) !== undefined);
+    const send = async (
+      method: string,
+      params: Record<string, unknown>,
+      sessionId: string | undefined,
+      {
+        owner,
+        by,
+        step,
+      }: Pick<RelayedInput, "by"> & {
+        readonly owner: string | undefined;
+        readonly step: AgentStep | null;
+      },
+    ) => {
+      const arrival = Symbol(method);
+      /** Only now is it someone's act: until here something could still stop it. */
+      const reachesPage = () => {
+        if (step !== null) step.used = true;
+        if (by !== null) used(activity, by);
       };
-      refuseAnnotated();
-      const result = await sendPageCommand(
-        webContents,
-        debuggee,
-        method,
-        params,
-        sessionId,
-        routeMouse,
-        refuseAnnotated,
-        routeKeys,
-      );
-      if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
-      return result;
+      /** Runs `act` once nothing stops the input, and at once then, so that nothing still can. */
+      const whenReady = async <A>(act: () => A, frame = sessionId) => {
+        for (;;) {
+          if (!connected(owner)) throw new Error("The preview connection that sent this closed.");
+          if (!sessionStands(tab, frame)) throw new Error(t(FRAME_GONE_MESSAGE));
+          if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
+          if (by !== null) {
+            activity.arriving.add(arrival);
+            syncFileRequests(activity);
+          }
+          if (tab.fileRequests.change === null) return act();
+          await tab.fileRequests.change;
+        }
+      };
+      const handedOver = async (dispatch: () => Promise<unknown>) => {
+        activity.relayedAt = performance.now();
+        reachesPage();
+        if (method === "Input.dispatchKeyEvent" && KEY_PRESS.has(params["type"])) {
+          activity.personShortcuts.delete(chordOf(params["key"], params["modifiers"]));
+        }
+        const { promise: left, resolve: leave } = Promise.withResolvers<unknown>();
+        const input: RelayedInput = {
+          by,
+          params,
+          unheard: Array.isArray(params["touchPoints"]) ? params["touchPoints"].length : 1,
+          awaited: true,
+          pageLeft: () => {
+            inputAnswered(activity, input);
+            leave({});
+          },
+        };
+        // A busy page handles input long after it was sent.
+        activity.relayedInput.add(input);
+        // While one frame hangs with it, the others are the person's to use.
+        void elapsed(FRAME_ANSWER_WAIT).then(() => {
+          if (input.awaited && activity.relayedInput.has(input)) askFrames(activity, input);
+        });
+        const handOver = () => {
+          activity.sendingInput = true;
+          try {
+            return dispatch();
+          } finally {
+            activity.sendingInput = false;
+          }
+        };
+        try {
+          const answer = await Promise.race([handOver(), left]);
+          inputAnswered(activity, input);
+          return answer;
+        } catch (cause) {
+          answerLost(activity, input);
+          throw cause;
+        }
+      };
+      // Asked again: all of it can change while the input waits its turn.
+      const deliver: InputDelivery = (dispatch, frame) =>
+        whenReady(() => handedOver(dispatch), frame);
+      try {
+        if (method.startsWith("Input.")) {
+          // The page's focus decides how typed input goes there, so it is read after this wait.
+          await whenReady(constVoid);
+        } else if (step?.used === false && sessionStands(tab, sessionId)) {
+          // The server runs scripts and navigates for itself too: only a step's are the agent's.
+          reachesPage();
+        }
+        const result = await sendPageCommand(
+          webContents,
+          debuggee,
+          method,
+          params,
+          sessionId,
+          routeMouse,
+          deliver,
+          routeKeys,
+        );
+        if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
+        return result;
+      } finally {
+        if (activity.arriving.delete(arrival)) syncFileRequests(activity);
+      }
     };
-    const detachedOwners = new Set<string>();
-    /** Viewers and recordings stream; the agent's own sessions never do. */
-    const streamingOwners = new Set<string>();
     const relay: CdpRelayConnection = createCdpRelayConnection(
       {
         send: (method, params, sessionId, owner) => {
@@ -703,7 +1191,6 @@ export const make = Effect.gen(function* () {
             stream.pending += 1;
             stream.params = params;
             tab.screencasts.set(owner, stream);
-            if (owner !== undefined) streamingOwners.add(owner);
             params = mergeScreencastParams(
               [...tab.screencasts.values()].map((entry) => entry.params),
             );
@@ -720,15 +1207,18 @@ export const make = Effect.gen(function* () {
             }
           }
           if (annotated(method)) return Promise.reject(new Error(t(ANNOTATING_MESSAGE)));
-          // A person's input through a viewer, or Playwright's own housekeeping, is not the agent's.
-          if (AGENT_INPUT_METHOD.test(method)) {
-            if (owner === undefined || !streamingOwners.has(owner)) {
-              tab.agentUsed = true;
-              tab.agentLedAt = performance.now();
-            } else if (method.startsWith("Input.") && !POINTER_TRAVEL.has(params["type"])) {
-              tab.agentLedAt = Number.NEGATIVE_INFINITY;
-            }
+          if (method === "Page.handleJavaScriptDialog") return answerDialog(tab, params, sessionId);
+          if (method === FILE_REQUESTS_METHOD) {
+            return listenForFileRequests(tab.fileRequests, sessionId, params["enabled"] === true);
           }
+          const fromAgent = owner === undefined || relay.sessionKind(owner) === "page";
+          const by = fromAgent ? "agent" : POINTER_TRAVEL.has(params["type"]) ? null : "viewer";
+          if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
+          // The step can end, or another take the page over, while its command waits.
+          const step = fromAgent && !SCREENCAST_METHOD.test(method) ? tab.agentStep : null;
+          // Taking the focus runs the page's own handlers ahead of the command it is for, which
+          // counts again once the page gets it: a person can act there while it waits.
+          if (step?.used === false && !tab.driven) used(activity, "agent");
           // Waits for focus emulation; insertText and other non-CDP input would not queue behind it.
           const forward = (current?: () => boolean) => {
             const change = tab.focusChange;
@@ -736,7 +1226,7 @@ export const make = Effect.gen(function* () {
             const sendUnlessStale = () =>
               stale()
                 ? Promise.reject(new Error("The page this screenshot was for has moved on."))
-                : send(method, params, sessionId);
+                : send(method, params, sessionId, { owner, by, step });
             const run = () =>
               current === undefined || stale()
                 ? sendUnlessStale()
@@ -746,8 +1236,7 @@ export const make = Effect.gen(function* () {
           return method === "Page.captureScreenshot"
             ? takeScreenshot(
                 tab,
-                relay,
-                () => owner === undefined || !detachedOwners.has(owner),
+                () => connected(owner),
                 (current, held) =>
                   held ? holdFocus(tab, owner, () => forward(current)) : forward(current),
               )
@@ -783,10 +1272,7 @@ export const make = Effect.gen(function* () {
                 )
               : holdFocus(tab, owner, forward);
         },
-        sessionDetached: (owner) => {
-          detachedOwners.add(owner);
-          dropSessionHolds(tab, owner);
-        },
+        sessionDetached: (owner) => dropSessionHolds(tab, owner),
         receivesScreencast: (owner) => tab.screencasts.has(owner),
         ackScreencastFrame: (frameId) =>
           void debuggee
@@ -815,7 +1301,7 @@ export const make = Effect.gen(function* () {
         if (tab.relay !== relay || tabs.get(keyOf(tab.key)) !== tab) return;
         releaseDebuggee(tab);
         setDriven(tab, false);
-        detach(tab.key);
+        loseServer(tab.key);
       },
     );
     tab.relay = relay;
@@ -833,7 +1319,8 @@ export const make = Effect.gen(function* () {
     return true;
   };
 
-  const detach = (key: DesktopBrowserTabKey) => {
+  /** Ends what the server does in a tab, whose page and debugger can go on without it. */
+  const loseServer = (key: DesktopBrowserTabKey) => {
     const id = keyOf(key);
     const tab = tabs.get(id);
     if (!tab) return;
@@ -841,6 +1328,7 @@ export const make = Effect.gen(function* () {
     const announced = tab.stopWaiting === null;
     tab.stopWaiting?.();
     tab.relay = null;
+    cancelHeldDialog(tab.debuggee.webContents);
     tab.debuggee.debugger.off("message", tab.onMessage);
     tab.debuggee.webContents.off("did-navigate", tab.onNewDocument);
     syncRendering(tab);
@@ -854,22 +1342,38 @@ export const make = Effect.gen(function* () {
     if (announced) emit({ type: "detached", ...key });
   };
 
+  const detach = (key: DesktopBrowserTabKey) => {
+    // The page's debugger goes too, and takes along what it was told.
+    fileRequests.delete(keyOf(key));
+    loseServer(key);
+  };
+
+  const attachedEvent = ({ key: { threadId, tabId }, attachment }: AttachedTab) =>
+    ({ type: "attached", threadId, tabId, attachment }) as const;
+
   const attach = (key: DesktopBrowserTabKey, debuggee: DesktopBrowserTabDebugger) => {
     const id = keyOf(key);
     if (tabs.get(id)?.debuggee.webContents === debuggee.webContents) return;
-    detach(key);
+    loseServer(key);
+    const known = fileRequests.get(id);
+    const requests: FileRequests =
+      known?.debuggee.webContents === debuggee.webContents
+        ? known
+        : { debuggee, sessions: new Set(), taken: false, change: null };
+    fileRequests.set(id, requests);
     const tab: AttachedTab = {
       key,
+      attachment: ++attachments,
       debuggee,
       relay: null,
       screenshotTurn: null,
       waitingScreenshots: [],
       downloadDirectory: null,
       pendingDownloadGuid: null,
-      agentInputAt: Number.NEGATIVE_INFINITY,
+      fileRequests: requests,
+      dialogId: null,
       driven: false,
       releaseRendering: null,
-      agentLedAt: Number.NEGATIVE_INFINITY,
       focusChange: null,
       focusUses: 0,
       focusPending: new Map(),
@@ -881,12 +1385,21 @@ export const make = Effect.gen(function* () {
       frameStalled: false,
       painting: false,
       agentUsed: false,
+      agentStep: null,
       focusReleasing: false,
       screencasts: new Map(),
       onMessage: (_event, method, params, sessionId) => {
         if (method === "Page.downloadWillBegin") {
           const guid = (params as { guid?: unknown } | undefined)?.guid;
           tab.pendingDownloadGuid = typeof guid === "string" ? guid : null;
+        } else if (method === "Page.javascriptDialogOpening") {
+          tab.dialogId = String(++dialogs);
+          params = { ...(params as object), dialogId: tab.dialogId } satisfies DesktopDialogOpening;
+        } else if (method === "Page.javascriptDialogClosed") {
+          tab.dialogId = null;
+          const closed = activityOf(debuggee.webContents).dialog;
+          setDialog(debuggee.webContents, null);
+          closed?.page.withdraw();
         }
         trackFrameSession(tab, method, params);
         tab.relay?.event(method, params, sessionId);
@@ -902,10 +1415,11 @@ export const make = Effect.gen(function* () {
       stopWaiting: null,
     };
     tabs.set(id, tab);
+    activityOf(debuggee.webContents);
     debuggee.debugger.on("message", tab.onMessage);
     debuggee.webContents.on("did-navigate", tab.onNewDocument);
     const announce = () => {
-      emit({ type: "attached", ...key });
+      emit(attachedEvent(tab));
       const shown = shownTabs.get(id);
       if (shown !== undefined) emit({ type: "shown", ...key, shown });
       if (endWait(id)) syncAwaitedRendering();
@@ -1026,7 +1540,8 @@ export const make = Effect.gen(function* () {
         return;
       }
       const tab = tabs.get(keyOf(command.value));
-      if (!tab) return;
+      // The server can still write for a page before it hears of the one that replaced it.
+      if (tab?.attachment !== command.value.attachment) return;
       if (command.value.type === "pointer") {
         const { threadId, tabId, phase, x, y } = command.value;
         runFork(PubSub.publish(pointers, { key: { threadId, tabId }, phase, x, y }));
@@ -1036,18 +1551,148 @@ export const make = Effect.gen(function* () {
         dropRelay(tab);
         return;
       }
-      if (AGENT_INPUT_COMMAND.test(command.value.message)) tab.agentInputAt = performance.now();
+      if (command.value.type === "agentStep") {
+        // The server can still refuse the step: it is a use once it sends the page something.
+        tab.agentStep = command.value.active ? { used: false } : null;
+        if (!command.value.active) agentGoesOn(activityOf(tab.debuggee.webContents));
+        return;
+      }
+      if (command.value.type === "acted") {
+        const { threadId, tabId, by, id } = command.value;
+        // What the server sends from now on is the viewer's, even before the step it stops ends.
+        if (by === "viewer") tab.agentStep = null;
+        // The use the step counts as, for its commands that still wait too.
+        else if (tab.agentStep !== null) tab.agentStep.used = true;
+        used(activityOf(tab.debuggee.webContents), by);
+        emit({ type: "heard", threadId, tabId, id });
+        return;
+      }
       relayFor(tab).receive(command.value.message);
     });
 
-  const humanStartedDownload = (source: Electron.WebContents) => {
-    const tab = [...tabs.values()].find((candidate) => candidate.debuggee.webContents === source);
-    return tab !== undefined && performance.now() - tab.agentInputAt > AGENT_INPUT_WINDOW_MS;
+  const claimGuest = (
+    source: Electron.WebContents,
+    opener: GuestOpener,
+    tabKey: DesktopBrowserTabKey | null = null,
+    replaced: Electron.WebContents | null = null,
+  ) => {
+    const activity = activityOf(source);
+    activity.opener = opener;
+    activity.tabKey = tabKey;
+    // It goes on with the page of the one it replaces, unless someone used it before it was claimed.
+    activity.usedBy ??= (replaced && guests.get(replaced)?.usedBy) ?? null;
+    // Its first page can have asked already.
+    reportPersonAnswers(source);
+    syncFileRequests(activity);
+  };
+
+  // Whoever acted since says nothing of the press: a busy page can hold it that long.
+  const mayBeRelayed = (source: Electron.WebContents, frame: Electron.WebFrameMain | null) => {
+    const activity = guests.get(source);
+    if (activity === undefined) return false;
+    if (performance.now() - activity.relayedAt <= RELAYED_INPUT_WINDOW_MS) return true;
+    const shown = frame === null ? null : documentOf(frame);
+    // One thread runs all frames of a process: one that the input's handler just added there can
+    // take the rest of it, and none there can take the person's while another is busy.
+    return inputHeld(activity).some(
+      ({ heldBy }) =>
+        heldBy === undefined ||
+        shown === null ||
+        busyWith(heldBy).some(({ processId }) => processId === shown.processId),
+    );
+  };
+
+  const pageInput = (source: Electron.WebContents) => {
+    const activity = guests.get(source);
+    // Only the page's own document tells of its input, not the frames in it.
+    if (activity !== undefined && !mayBeRelayed(source, source.mainFrame)) used(activity, "person");
+  };
+
+  const windowInput = (source: Electron.WebContents) => {
+    const activity = guests.get(source);
+    if (activity === undefined) return;
+    used(activity, "person");
+    if (activity.dialog && !activity.dialog.personAsked) askPerson(source, activity.dialog.page);
+  };
+
+  const personActed = (source: Electron.WebContents) => {
+    used(activityOf(source), "person");
+    // A page that waits for its answer neither reloads nor leaves.
+    cancelHeldDialog(source);
+  };
+
+  // The window never hears of a key sent over the debugger, and of one typed into an unfocused page
+  // while it is typed.
+  const keyRelayed = (source: Electron.WebContents) => guests.get(source)?.sendingInput === true;
+
+  // The window hears of a press as it is sent, or for one in a frame soon after, but always before
+  // the page answers it.
+  const takeRelayedInput = (source: Electron.WebContents, { type, button }: HeardInput) => {
+    const activity = guests.get(source);
+    const input = (activity ? inputHeld(activity) : []).find(
+      ({ params, unheard }) =>
+        unheard > 0 &&
+        params["type"] === SENT_AS[type] &&
+        (button === undefined || (params["button"] ?? "none") === button),
+    );
+    if (input) input.unheard -= 1;
+    return input !== undefined;
+  };
+
+  const shortcutPressed = (source: Electron.WebContents, shortcut: Shortcut) => {
+    const { personShortcuts } = activityOf(source);
+    const chord = chordOfShortcut(shortcut);
+    personShortcuts.set(chord, (personShortcuts.get(chord) ?? 0) + 1);
+  };
+
+  const takeUnusedShortcut = (source: Electron.WebContents, shortcut: Shortcut) => {
+    const { personShortcuts } = activityOf(source);
+    const chord = chordOfShortcut(shortcut);
+    const presses = personShortcuts.get(chord) ?? 0;
+    if (presses > 0) personShortcuts.set(chord, presses - 1);
+    return presses > 0;
+  };
+
+  const personLedPage = (source: Electron.WebContents) => {
+    const activity = guests.get(source);
+    return activity !== undefined && leaderOf(activity) === "person";
   };
 
   const agentLedPage = (source: Electron.WebContents) => {
-    const tab = [...tabs.values()].find((candidate) => candidate.debuggee.webContents === source);
-    return tab !== undefined && performance.now() - tab.agentLedAt <= AGENT_INPUT_WINDOW_MS;
+    const activity = guests.get(source);
+    return activity !== undefined && leaderOf(activity) === "agent";
+  };
+
+  const pageDialogOpened = (source: Electron.WebContents, page: PageDialog) => {
+    if (!agentLedPage(source)) return askPerson(source, page);
+    const tab = tabOf(source);
+    if (tab && tab.dialogId !== null && tab.relay?.hearsDialogs()) {
+      setDialog(source, { page, personAsked: false });
+      return;
+    }
+    runFork(
+      Effect.logInfo("A page dialog in an agent's tab was answered with Cancel.", {
+        webContentsId: source.id,
+      }),
+    );
+    page.dismiss();
+  };
+
+  const pageDialogAnswered = (source: Electron.WebContents, byPerson: boolean) => {
+    if (byPerson) used(activityOf(source), "person");
+    // While devtools hold the debugger, or nothing listens over it, only this says that it ended.
+    setDialog(source, null);
+    const tab = tabOf(source);
+    if (tab) tab.dialogId = null;
+  };
+
+  const pageDialogClosed = (source: Electron.WebContents) => {
+    setDialog(source, null);
+    const tab = tabOf(source);
+    if (!tab || tab.dialogId === null) return;
+    // A renderer that dies takes its dialog along, and the debugger never says that it closed.
+    tab.dialogId = null;
+    tab.relay?.event("Page.javascriptDialogClosed", { result: false, userInput: "" }, "");
   };
 
   /** Counts backends that subscribed, so one that leaves after its successor came keeps out of its way. */
@@ -1070,16 +1715,19 @@ export const make = Effect.gen(function* () {
     }),
   );
 
-  const announceAll = Effect.suspend(() => {
+  const announceAll = Effect.gen(function* () {
     forgetBackend();
-    return Effect.forEach(
+    for (const { key } of personAnswers.values()) {
+      yield* PubSub.publish(outbox, { type: "personAnswers", ...key, active: true });
+    }
+    yield* Effect.forEach(
       [...tabs.values()],
       (tab) => {
         dropRelay(tab);
         // Announced once its first page is up.
         if (tab.stopWaiting !== null) return Effect.void;
         const shown = shownTabs.get(keyOf(tab.key));
-        return PubSub.publish(outbox, { type: "attached", ...tab.key }).pipe(
+        return PubSub.publish(outbox, attachedEvent(tab)).pipe(
           Effect.andThen(
             shown !== undefined
               ? PubSub.publish(outbox, { type: "shown", ...tab.key, shown })
@@ -1094,6 +1742,7 @@ export const make = Effect.gen(function* () {
   return DesktopBrowserHost.of({
     pointers: Stream.fromPubSub(pointers),
     painting: Stream.fromPubSub(painting),
+    acts: Stream.fromPubSub(acts),
     // Subscribes before announcing, so no attach falls between the two.
     events: Stream.unwrap(
       Effect.gen(function* () {
@@ -1116,7 +1765,20 @@ export const make = Effect.gen(function* () {
     setShown,
     setCaptureDrawn,
     placeDownload,
-    humanStartedDownload,
+    claimGuest,
+    guestOpener: (source) => guests.get(source)?.opener,
+    pageInput,
+    mayBeRelayed,
+    windowInput,
+    personActed,
+    pageDialogOpened,
+    pageDialogAnswered,
+    pageDialogClosed,
+    keyRelayed,
+    takeRelayedInput,
+    shortcutPressed,
+    takeUnusedShortcut,
+    personLedPage,
     keepRendering,
     agentLedPage,
     setMainWindow,

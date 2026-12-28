@@ -31,6 +31,7 @@ import * as Stream from "effect/Stream";
 import type * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as UpdateDrain from "../cloud/updateDrain.ts";
+import { bootId } from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -571,6 +572,94 @@ it.effect(
       const after = (yield* childRun("Waits for memory")).run;
       assert.equal(waiting.run.queueHeldByUpdateDrain, undefined);
       assert.isTrue(orchestrationV2RunAwaitsMemory(after));
+    }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect.each(["drain", "memory"] as const)(
+  "a review waiting for %s across a restart begins setup under the new server",
+  (hold) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const parent = yield* seedLiveParent("review-restart");
+      const lease = yield* acquireDrain(drain);
+      const head = "b".repeat(40);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make("command:held-review"),
+        parentThreadId: parent.threadId,
+        parentRunId: parent.runId,
+        parentNodeId: parent.rootNodeId,
+        task: "Review the change",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        ...(hold === "memory" ? { waitForMemory: true as const } : {}),
+        workspaceStrategy: { type: "worktree", baseRef: head },
+        review: { head },
+        reviewEvidence: { subject: { head } },
+      });
+      const [task] = (yield* orchestrator.getThreadProjection(parent.threadId)).subagents;
+      const threadId = task!.childThreadId!;
+      const [held] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isDefined(held?.reviewSetup);
+      assert.isTrue(
+        hold === "memory" ? orchestrationV2RunAwaitsMemory(held!) : held?.queueHeldByUpdateDrain,
+      );
+      const runId = held!.id;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:old-boot"),
+        events: [
+          {
+            id: EventId.make("event:old-boot"),
+            type: "run.updated",
+            threadId,
+            runId,
+            providerInstanceId: instanceId,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...held!,
+              reviewSetup: { ...held!.reviewSetup!, bootId: "previous-server" },
+            },
+          },
+        ],
+      });
+      const promoted = yield* eventSink.stream({ threadId, eventType: "run.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === runId &&
+            event.payload.status === "preparing" &&
+            !orchestrationV2RunAwaitsMemory(event.payload),
+        ),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* releaseDrain(lease);
+      if (hold === "memory")
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make("command:admit-review"),
+          threadId,
+          runId,
+        });
+      yield* Fiber.join(promoted);
+      const [admitted] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.equal(admitted?.reviewSetup?.head, head);
+      assert.equal(admitted?.reviewSetup?.bootId, bootId);
+      assert.isFalse(admitted?.reviewSetup?.ready);
+      yield* orchestrator.dispatch({
+        type: "prepared-run.progress",
+        commandId: CommandId.make("command:review-progress"),
+        threadId,
+        runId,
+        phase: "setup",
+        reviewSetupId: admitted!.reviewSetup!.id,
+      });
     }).pipe(Effect.provide(makeLayerTest())),
 );
 

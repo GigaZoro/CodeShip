@@ -243,11 +243,13 @@ the thread and reports them to the parent in `task_status` and `t3_thread_read` 
 resumed or unsettled.
 
 A chat whose latest commit exists only on this machine stays active and keeps its repository slot.
-Push the branch, under any name, and the next hourly check parks it. The chat also stays active when
-a remote cannot be read, the pointer cannot be saved or the handoff command fails, or when something
-else uses the worktree while parking is under way, such as terminal input, a branch switch or a
-turn. Parking leaves the chat's idle terminals open. Chats that span several repositories are not
-parked yet. Change the delay, or turn parking off, under **Settings → Threads → Auto-settle**.
+So does a chat that wrote to other branches, in any repository, while one of them has work that no
+remote holds. Push the branch, under any name, and the next hourly check parks the chat. It also
+stays active when a remote cannot be read, the pointer cannot be saved or the handoff command fails,
+or when something else uses the worktree while parking is under way, such as terminal input, a
+branch switch or a turn. Parking leaves the chat's idle terminals open. Chats that span several
+repositories are not parked yet. Change the delay, or turn parking off, under **Settings → Threads →
+Auto-settle**.
 
 If you configure a tracker command with `sidebarAutoParkHandoffCommand`, use
 `T3_PARK_IDEMPOTENCY_KEY` to find or create one tracker item per handoff. CodeShip
@@ -509,6 +511,23 @@ choice.
 While this is on, the active list is ordered by when each thread last came back to you, so you
 cannot drag or move threads within it. Your saved order returns when you turn it off.
 
+### Group active chats by workstream
+
+On web and desktop, open the filter next to the sidebar search and turn on **Group by workstream**.
+Your own folders stay first. Unfiled active chats follow in groups such as **Delivery speed**,
+**Token optimization** and **Landing**. Expand a group to open a chat. With nesting on, a family
+stays together under its root chat. The Working shelf still gives you a shortcut to running chats.
+
+To name a stream, add a label such as `Workstream: Release engineering` to the linked issue.
+That label takes priority over a recognized theme such as `Delivery-Speed`, then a lane such as
+`Lane G`. The view checks up to 32 distinct linked issues. With nesting on, only family roots
+use those lookups. When the sidebar shows the limit, narrow the list with the sidebar
+filters to check fewer issues. If a label is unavailable, the
+chat's launch details can still identify landing and scheduled work. Conflicting labels and chats
+without a clear stream stay in **Unclassified**.
+
+Turn the switch off to return to your previous grouping. This view never moves or settles chats.
+
 ### Group threads by project or machine
 
 On web and desktop, open the filter button next to the sidebar search and pick **Group by**
@@ -724,11 +743,12 @@ the branches a thread committed to or pushed in the commands it ran; a
 repository it only read holds nothing. Such a branch keeps the thread active
 until its commits or the same changes reach that repository's default branch,
 until a pull request ends at the branch's latest commit (open, closed, or merged
-into the default branch), or until you delete the branch. It is checked again
-every hour. When the repository cannot be read, the thread stays active until a
-later check succeeds. Repositories without a remote are not checked, and neither
-is Git run inside a script or a background command, which leaves no record of
-the branch.
+into the default branch), or until you delete the branch. Parking an idle thread
+asks for less: any branch on a remote that holds the latest commit is enough,
+since you can continue from there. The branch is checked again every hour. When
+the repository cannot be read, the thread stays active until a later check
+succeeds. Repositories without a remote are not checked, and neither is Git run
+inside a script or a background command, which leaves no record of the branch.
 
 You can settle or snooze a thread while its environment is offline. The thread shows
 **Pending** (**Waiting to sync** on mobile), and the change is sent when the environment

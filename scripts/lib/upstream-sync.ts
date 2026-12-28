@@ -2,7 +2,11 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { requirePass } from "../../.github/scripts/check-changed-receipt.cjs";
+import {
+  checkedTests,
+  requirePass,
+  type CheckedTests,
+} from "../../.github/scripts/check-changed-receipt.cjs";
 import { markedFiles } from "../../.github/scripts/git-history.cjs";
 import { FRAGMENTS_DIR, foldReleaseNotes } from "../../.github/scripts/release-notes.cjs";
 // Loaded with this script, so a checkout that moves while `land` runs cannot swap the push it runs.
@@ -10,6 +14,7 @@ import {
   claimSyncLease,
   pushChecked,
   releaseSyncLease,
+  ReviewRefused,
 } from "../../.github/scripts/landing-turn.cjs";
 import { gitPaths, isReferenceRepoPath } from "./cached-tests.ts";
 import { PACKAGE_IMPORT, RELATIVE_REFERENCE, importResolver } from "./import-targets.ts";
@@ -19,6 +24,14 @@ import {
   runGit,
   type UpstreamScenarioDrift,
 } from "./scenario-labels.ts";
+import {
+  DEFAULT_SUITE_TIMEOUT_SECONDS,
+  SERVER_SUITE_TIMEOUT_SECONDS,
+  classifyPackageSuiteCoverage,
+  discoverPackageSuites,
+  normalizePackageDirectory,
+  type PackageSuiteCoverage,
+} from "./upstream-sync-suites.ts";
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -44,10 +57,29 @@ interface MergeAttempt {
   readonly merge?: string;
 }
 
-/** What a pass of step 7a covered: the commit, and the base its check:changed ran against. */
+/** What a pass of step 7a covered. */
 interface CheckedCommit {
   readonly commit: string;
   readonly base: string;
+}
+
+/**
+ * With the test files the pass ran, absent when it recorded none. Kept here because every worktree shares the pass's
+ * receipt: a check of another commit with the same tree and base replaces it.
+ */
+interface CheckedPass extends CheckedCommit {
+  readonly tests?: CheckedTests | undefined;
+}
+
+export interface SuitePlan {
+  readonly commit: string;
+  readonly base: string;
+  readonly recordValid: boolean;
+  readonly invalidReason?: string;
+  readonly packages: ReadonlyArray<PackageSuiteCoverage>;
+  readonly toRun: ReadonlyArray<string>;
+  readonly args: ReadonlyArray<string>;
+  readonly env: NodeJS.ProcessEnv;
 }
 
 interface SyncState {
@@ -60,7 +92,7 @@ interface SyncState {
   readonly upstream: string;
   readonly attempts: ReadonlyArray<MergeAttempt>;
   /** Step 7a's last pass. `land` pushes that commit alone, and only while its base is still the run's. */
-  readonly checked?: CheckedCommit;
+  readonly checked?: CheckedPass;
   /** What the run's sync lease keeps other pushes to main off: absent without one, and once released. */
   readonly leased?: ReadonlyArray<string>;
   /** Conflicted files with more importers than SYNC_LEASE_IMPORTER_CAP, whose importers the lease leaves out. */
@@ -113,6 +145,7 @@ type SyncResult =
       readonly conflicts: ReadonlyArray<string>;
       readonly leaseError?: string;
     }
+  | (ReviewRefused["result"] & { readonly detail: string })
   | { readonly status: "push-failed"; readonly detail: string };
 
 interface SyncStatus {
@@ -575,6 +608,22 @@ export function status(worktree: string, now: Date): SyncStatus {
   };
 }
 
+function checkStepEnv(
+  state: SyncState,
+  env: NodeJS.ProcessEnv,
+  defaultTimeoutSeconds: string,
+): NodeJS.ProcessEnv {
+  // A pass of one Windows job's part must not count for the whole sync.
+  const inherited = Object.entries(env).filter(([name]) => !/^T3_WINDOWS_CHECK_/iu.test(name));
+  return {
+    ...Object.fromEntries(inherited),
+    CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? defaultTimeoutSeconds,
+    ...(state.leased !== undefined
+      ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
+      : {}),
+  };
+}
+
 /**
  * The check:changed command for step 7a, and what its pass covers. The base comes from the run's
  * state file, so no chat types a narrower range that skips files only the upstream merge changed.
@@ -597,13 +646,7 @@ export function checkCommand(worktree: string, env: NodeJS.ProcessEnv) {
   const covers: CheckedCommit = { commit, base: state.base };
   return {
     args: ["run", "check:changed", state.base],
-    env: {
-      ...env,
-      CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS,
-      ...(state.leased !== undefined
-        ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
-        : {}),
-    },
+    env: checkStepEnv(state, env, CHECK_TIMEOUT_SECONDS),
     covers,
   };
 }
@@ -725,7 +768,94 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
       { cause: error },
     );
   }
-  writeState(worktree, { ...readState(worktree), checked: covers });
+  const tests = checkedTests(worktree, covers.commit, covers.base);
+  writeState(worktree, { ...readState(worktree), checked: { ...covers, tests } });
+}
+
+function checkedCoverageInvalidReason(state: SyncState, commit: string): string | undefined {
+  if (state.checked === undefined) {
+    return "No recorded step 7a check pass.";
+  }
+  if (state.checked.base !== state.base) {
+    return `Recorded step 7a pass covered base ${state.checked.base.slice(0, 12)}, not current base ${state.base.slice(0, 12)}.`;
+  }
+  if (state.checked.commit !== commit) {
+    return `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
+  }
+  if (state.checked.tests === undefined) {
+    return "The recorded step 7a pass lists no test files.";
+  }
+  return undefined;
+}
+
+/**
+ * Compares the test files of step 7a's recorded pass against each requested package's tracked
+ * and configured test files. Skips packages covered in full at the same commit and base, separates
+ * host-skipped and config-excluded files, and builds the `check:changed --suites` invocation for
+ * any package with uncovered tests (or when the 7a record is missing or stale).
+ */
+export async function planSuites(
+  worktree: string,
+  directories: ReadonlyArray<string>,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    readonly discoverConfiguredTests?: (
+      worktree: string,
+      directory: string,
+    ) => Promise<ReadonlyArray<string>> | ReadonlyArray<string>;
+  },
+): Promise<SuitePlan> {
+  if (directories.length === 0) {
+    throw new Error("suites requires at least one package directory.");
+  }
+  const uniqueDirs = [
+    ...new Set(directories.map((dir) => normalizePackageDirectory(dir, worktree))),
+  ];
+  const stateBefore = readState(worktree);
+  const commitBefore = cleanHead(worktree);
+
+  const discovered = await discoverPackageSuites({
+    worktree,
+    directories: uniqueDirs,
+    ...(options?.discoverConfiguredTests
+      ? { discoverConfiguredTests: options.discoverConfiguredTests }
+      : {}),
+  });
+
+  // Revalidate clean HEAD, sync base, and recorded step 7a coverage after async Vitest discovery
+  // and classify all coverage fields against this single final validated snapshot.
+  const stateAfter = readState(worktree);
+  const commitAfter = cleanHead(worktree);
+  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter);
+  if (
+    invalidReason === undefined &&
+    (commitAfter !== commitBefore || stateAfter.base !== stateBefore.base)
+  ) {
+    invalidReason = `Checkout or sync base changed during suite discovery (${commitBefore.slice(0, 12)} -> ${commitAfter.slice(0, 12)}).`;
+  }
+  const recordValid = invalidReason === undefined;
+  const packages = classifyPackageSuiteCoverage(discovered, {
+    checkedTests: stateAfter.checked?.tests,
+    recordValid,
+  });
+
+  const toRun = packages.filter((entry) => !entry.covered).map((entry) => entry.directory);
+  const defaultTimeout = toRun.includes("apps/server")
+    ? SERVER_SUITE_TIMEOUT_SECONDS
+    : DEFAULT_SUITE_TIMEOUT_SECONDS;
+  return {
+    commit: commitAfter,
+    base: stateAfter.base,
+    recordValid,
+    ...(invalidReason === undefined ? {} : { invalidReason }),
+    packages,
+    toRun,
+    args:
+      toRun.length > 0
+        ? ["run", "check:changed", ...toRun.flatMap((directory) => ["--suites", directory])]
+        : [],
+    env: checkStepEnv(stateAfter, env, defaultTimeout),
+  };
 }
 
 /** A commit's lockfile, or empty text when that commit has none. */
@@ -926,7 +1056,7 @@ export async function land(
   if (checked === null || head !== checked) return { status: "unchecked", head, checked };
   const landed = { status: "landed", commit: checked } as const;
   let main = gitOrThrow(worktree, "rev-parse", "origin/main");
-  let failure: string | null = null;
+  let failure: Extract<SyncResult, { status: "push-failed" | "review-failed" }> | null = null;
   if (main === state.base) {
     try {
       // Main refuses a push from anyone who does not hold its landing turn (.github/scripts/landing-turn.cjs).
@@ -937,7 +1067,10 @@ export async function land(
       );
     } catch (error) {
       // Origin decides: a push whose reply was lost may have landed, and one git refused may mean main moved.
-      failure = errorText(error);
+      failure =
+        error instanceof ReviewRefused
+          ? { ...error.result, detail: error.message }
+          : { status: "push-failed", detail: errorText(error) };
     }
     gitOrThrow(worktree, "fetch", "-q", "origin");
     if (holdsCandidate(worktree, checked)) return releasing(worktree, landed);
@@ -947,7 +1080,7 @@ export async function land(
     // The push stops when its checkout leaves the commit, which says nothing about main.
     head = gitOrThrow(worktree, "rev-parse", "HEAD");
     if (head !== checked) return { status: "unchecked", head, checked };
-    if (main === state.base) return { status: "push-failed", detail: failure };
+    if (main === state.base) return failure;
   }
   if (state.attempts.length >= MAX_MERGES) return hold("merge-limit");
   const merged = mergeMain(worktree, checked, main);

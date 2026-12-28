@@ -6,7 +6,7 @@ import {
   isMissingGitCwdError,
   parseDefaultBranchFromRemoteHeadRef,
 } from "../vcs/GitVcsDriverCore.ts";
-import { isBranchName, refreshRemoteBranch } from "./remoteBranches.ts";
+import { findRemoteCopy, isBranchName, refreshRemoteBranch } from "./remoteBranches.ts";
 
 /** A shell command a chat ran and what it printed. */
 export interface RecordedCommand {
@@ -124,14 +124,19 @@ interface Dependencies {
   readonly accountedTips: Set<string>;
   /** Folders one check lists at most, of each kind, so a sweep's git spawns stay bounded. */
   readonly maxFolders: { readonly named: number; readonly searched: number };
+  /**
+   * Tips one check looks for on a remote at most, where a branch holding the tip accounts for it
+   * too. 0 when only landed work counts, as for settling a chat as finished.
+   */
+  readonly maxRemoteLooks: number;
 }
 
 export interface CommittedBranchCheck {
   /**
-   * The first of these branches with work its repository's default branch lacks and no pull
-   * request accounts for, named folders first. "deferred" when a named folder was not read, by
-   * failure or the folder cap, so the answer may still change. Searched folders are read while
-   * the check has room, and only a branch found there counts.
+   * The first branch, named folders first, with work that its default branch lacks and no pull
+   * request (or remote, up to `maxRemoteLooks`) accounts for. "deferred" when a named folder was
+   * not read, by failure or the folder cap, so the answer may still change. Searched folders are
+   * read while the check has room, and only a branch found there counts.
    */
   readonly findUnlanded: (input: {
     readonly branches: ReadonlySet<string>;
@@ -151,10 +156,15 @@ export function makeCommittedBranchCheck({
   branchPullRequest,
   accountedTips,
   maxFolders,
+  maxRemoteLooks,
 }: Dependencies): CommittedBranchCheck {
   const listings = new Map<string, Effect.Effect<ListingResult>>();
   const fetches = new Map<string, Effect.Effect<boolean>>();
   const listed = { named: 0, searched: 0 };
+  // Kept out of accountedTips, which checks that need landed work share, and only for this check,
+  // since a remote branch can be deleted. Local and remote-tracking refs often repeat a tip.
+  const tipsOnRemote = new Set<string>();
+  let remoteLooks = 0;
   const memo = <A>(
     cache: Map<string, Effect.Effect<A>>,
     folder: string,
@@ -234,26 +244,43 @@ export function makeCommittedBranchCheck({
       Effect.orElseSucceed(() => false),
     );
 
-  // As for a chat's own worktree, a pull request at the tip accounts for the branch: an open one
-  // ships it and a closed one set it aside on purpose.
-  const accountedFor = Effect.fnUntraced(
+  const isOnRemote = Effect.fnUntraced(function* (folder: string, branch: string, tip: string) {
+    if (remoteLooks >= maxRemoteLooks) return false;
+    remoteLooks += 1;
+    const copy = yield* findRemoteCopy(driver, { cwd: folder, commit: tip, branch });
+    if (copy.status !== "found") return false;
+    tipsOnRemote.add(tip);
+    return true;
+  });
+
+  // As for a chat's own worktree, a pull request at the tip delivers the branch: an open one ships
+  // it and a closed one set it aside on purpose. null: nothing accounts for the tip.
+  const accountFor = Effect.fnUntraced(
     function* (folder: string, listing: Listing, branch: string, tip: string) {
-      if (!(yield* lacksWork(folder, listing, tip))) return true;
+      // Read here first, so landed work spends no look and is remembered for every later check.
+      const unlanded = yield* lacksWork(folder, listing, tip).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (unlanded === false) return "delivered" as const;
+      if (yield* isOnRemote(folder, branch, tip)) return "copied" as const;
+      if (unlanded === null) return null;
       // The default branch may be behind its remote, so the work may have landed since.
       if (
         (yield* memo(fetches, folder, fetchDefaultBranch(folder, listing))) &&
         !(yield* lacksWork(folder, listing, tip))
       ) {
-        return true;
+        return "delivered" as const;
       }
       const pullRequest = yield* branchPullRequest(
         { cwd: folder, branch },
         { freshGitState: true },
       );
-      if (pullRequest?.headSha !== tip) return false;
-      return pullRequest.state !== "merged" || pullRequest.baseRef === listing.defaultBranch;
+      if (pullRequest?.headSha !== tip) return null;
+      return pullRequest.state !== "merged" || pullRequest.baseRef === listing.defaultBranch
+        ? ("delivered" as const)
+        : null;
     },
-    Effect.orElseSucceed(() => false),
+    Effect.orElseSucceed(() => null),
   );
 
   const findUnlanded: CommittedBranchCheck["findUnlanded"] = Effect.fnUntraced(function* ({
@@ -279,15 +306,14 @@ export function makeCommittedBranchCheck({
       if (listing === null || listing === "failed") continue;
       for (const { branch, tip } of matches(listing, branches, kind)) {
         const key = `${folder}\0${tip}`;
-        if (accountedTips.has(key)) continue;
-        if (yield* accountedFor(folder, listing, branch, tip)) {
-          accountedTips.add(key);
-          if (accountedTips.size > ACCOUNTED_TIPS_REMEMBERED) {
-            accountedTips.delete(accountedTips.values().next().value!);
-          }
-          continue;
+        if (accountedTips.has(key) || tipsOnRemote.has(tip)) continue;
+        const account = yield* accountFor(folder, listing, branch, tip);
+        if (account === null) return { folder, branch, tip };
+        if (account === "copied") continue;
+        accountedTips.add(key);
+        if (accountedTips.size > ACCOUNTED_TIPS_REMEMBERED) {
+          accountedTips.delete(accountedTips.values().next().value!);
         }
-        return { folder, branch, tip };
       }
     }
     return deferred ? "deferred" : null;

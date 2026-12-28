@@ -21,6 +21,8 @@ export interface PreviewStreamControl {
   readonly controller: "agent" | "you" | "another-viewer" | "unclaimed";
   readonly generation: number;
   readonly dialog: null | {
+    /** Absent from an older server. */
+    readonly id?: string;
     readonly type: string;
     readonly message: string;
     readonly defaultValue: string;
@@ -47,6 +49,7 @@ export const previewStreamControlLabel = (
 const isPreviewStreamDialog = (value: unknown): value is PreviewStreamControl["dialog"] =>
   value === null ||
   (typeof value === "object" &&
+    (!("id" in value) || typeof value.id === "string") &&
     "type" in value &&
     typeof value.type === "string" &&
     "message" in value &&
@@ -63,6 +66,8 @@ export type PreviewStreamInput =
       readonly type: "dialog";
       readonly accept: boolean;
       readonly promptText?: string;
+      /** The dialog that was on screen, so that a late answer reaches no later one. */
+      readonly dialogId?: string | undefined;
       readonly authChallengeId?: string | undefined;
       readonly username?: string;
       readonly password?: string;

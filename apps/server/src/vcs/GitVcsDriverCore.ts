@@ -83,6 +83,7 @@ import {
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import {
+  Background,
   DEFAULT_MAX_OUTPUT_BYTES,
   gitConfigEnv,
   isNonRepositoryGitStderr,
@@ -949,11 +950,6 @@ function fitsShape(message: string, parts: ReadonlyArray<string>): boolean {
   const last = parts.at(-1) ?? "";
   return message.length - last.length > end && message.endsWith(last);
 }
-
-// Apple's Command Line Tools git prints this, with or without its path, when a sandbox refuses its
-// process group; the command still succeeds, so callers that refuse any stderr must never see it.
-const APPLE_GIT_SETPGID_NOTICE =
-  /^(?:\/[^\n:]*\/)?git: child setpgid \(\d+ to \d+\): Operation not permitted(?:\r?\n|$)/gm;
 
 /**
  * One line Git printed, for a person or a log: its shape with every value removed, or only its
@@ -1849,7 +1845,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * the approved ones fails the command instead of running.
    */
   const hookLimits = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
-    const policy = yield* GitVcsDriver.RepositoryHooks;
+    const policy = yield* GitVcsDriver.repositoryHooksNow;
     if (policy._tag === "all") return undefined;
     const none = (configured: ReadonlyArray<ConfiguredHook>) => ({
       hooksPath: "/dev/null",
@@ -1934,6 +1930,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...trace2Monitor.env,
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
+        const resolved = yield* resolveSpawnCommand("git", [], {
+          cwd: commandInput.cwd,
+          env: serverEnv,
+        });
+        // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
+        const executable = resolved.batchEnv ? "git" : resolved.command;
+        // The caller can lose its hooks during any wait, so this is the last one before the spawn.
         const limits = yield* hookLimits(input);
         // Git reads these from the environment since 2.31, well before it had configured hooks.
         const env = { ...serverEnv };
@@ -1946,18 +1949,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ? commandInput.args
             : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
         const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
-        const resolved = yield* resolveSpawnCommand("git", [], {
-          cwd: commandInput.cwd,
-          env: spawnEnv,
-        });
         const spawnError = (cause: unknown) =>
           new GitCommandError({
             ...gitCommandContext(commandInput),
             detail: "Failed to spawn Git process.",
             cause,
           });
-        // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
-        const executable = resolved.batchEnv ? "git" : resolved.command;
         const child = yield* commandSpawner
           .spawn(
             ChildProcess.make(executable, spawnArgs, {
@@ -2029,9 +2026,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
 
-        const stderrText = stderr.text.replace(APPLE_GIT_SETPGID_NOTICE, "");
         if (!input.allowNonZeroExit && exitCode !== 0) {
-          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderrText });
+          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderr.text });
           return yield* new GitCommandError({
             ...gitCommandContext(commandInput),
             ...facts,
@@ -2042,7 +2038,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return {
           exitCode,
           stdout: stdout.text,
-          stderr: stderrText,
+          stderr: stderr.text,
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
         } satisfies GitVcsDriver.ExecuteGitResult;
@@ -2107,9 +2103,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           GitVcsDriver.DEFAULT_COMMAND_TIMEOUT_MS
           ? execution
           : Effect.gen(function* () {
-              const lane = (yield* GitVcsDriver.BackgroundGitWork)
-                ? backgroundGitProcesses
-                : gitProcesses;
+              const lane = (yield* Background) ? backgroundGitProcesses : gitProcesses;
               return yield* lane.withPermits(1)(execution);
             }),
       Effect.withSpan(input.operation, {

@@ -186,7 +186,9 @@ it.effect.each(["message", "thread"])(
           INNER JOIN orchestration_v2_projection_messages AS messages ON messages.rowid = search.rowid
           ORDER BY messages.message_id
         `.pipe(Effect.map((rows) => rows.map((row) => row.messageId)));
-      assert.deepEqual(yield* indexed(), ["valid"]);
+      // A thread record SQLite cannot read may be a subagent's, so its messages stay out of search.
+      const searchable = (id: string) => (corrupt === "thread" ? [] : [id]);
+      assert.deepEqual(yield* indexed(), searchable("valid"));
 
       yield* sql`
         INSERT INTO orchestration_v2_projection_messages (
@@ -194,7 +196,7 @@ it.effect.each(["message", "thread"])(
         )
         VALUES ('corrupt-inserted', 'thread-1', 'assistant', 0, ${timestamp}, ${timestamp}, '{not json')
       `;
-      assert.deepEqual(yield* indexed(), ["valid"]);
+      assert.deepEqual(yield* indexed(), searchable("valid"));
 
       const repairedId = corrupt === "message" ? "corrupt" : "corrupt-inserted";
       yield* sql`
@@ -207,6 +209,12 @@ it.effect.each(["message", "thread"])(
         SET payload_json = '{not json'
         WHERE message_id = 'valid'
       `;
+      assert.deepEqual(yield* indexed(), searchable(repairedId));
+
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads SET payload_json = '{}' WHERE thread_id = 'thread-1'
+      `;
+      yield* rebuildMessageSearch(sql);
       assert.deepEqual(yield* indexed(), [repairedId]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

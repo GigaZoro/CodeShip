@@ -76,6 +76,11 @@ export const PreviewSessionSnapshot = Schema.Struct({
   /** The server runs this tab in headless Chromium, so the desktop streams it like other clients. */
   headless: Schema.optional(Schema.Boolean),
   automationOwner: Schema.optional(Schema.String),
+  /**
+   * Whether an agent or a person followed the link that opened the tab. Either can do so in the
+   * other's page, so its owner tells only for a tab no link opened.
+   */
+  agentOpened: Schema.optional(Schema.Boolean),
   reveal: Schema.optional(Schema.Boolean),
   revealRequest: Schema.optional(Schema.Struct({ id: Schema.String, force: Schema.Boolean })),
   updatedAt: Schema.String,
@@ -92,6 +97,7 @@ export const PreviewOpenInput = Schema.Struct({
   zoomFactor: Schema.optional(PreviewZoomFactor),
   reveal: Schema.optional(Schema.Boolean),
   openerTabId: Schema.optional(PreviewTabId),
+  agentOpened: Schema.optional(Schema.Boolean),
 });
 export type PreviewOpenInput = typeof PreviewOpenInput.Type;
 

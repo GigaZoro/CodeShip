@@ -86,8 +86,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
   });
   const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
   const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
-  const { sendInFlight: sendInFlightRef, uncertainSubmissions: uncertainSubmissionsRef } =
-    draftSendState(routeThreadKey);
+  const { sendInFlight: sendInFlightRef, uncertainLaunches } = draftSendState(routeThreadKey);
 
   return async ({
     threadId,
@@ -170,7 +169,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
               context?.records.map((record) => record.contextId) ?? [],
             ]),
             model: target.selection.model,
-            uncertainSubmissions: uncertainSubmissionsRef.current,
+            uncertainLaunches,
             start: (targetThreadId) => {
               return startThreadTurn({
                 environmentId,
@@ -271,6 +270,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       } else if (clearedDraft) {
         const recoveryToastId = toastManager.add(
           stackedThreadToast({
+            // Same-titled notices merge, which would drop the only way back to an earlier prompt.
+            id: `background-prompt-not-sent:${routeThreadKey}:${createdAt}`,
             type: "error",
             title: t("A background prompt could not be sent"),
             description: t(

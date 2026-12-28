@@ -81,20 +81,22 @@ export interface ClaudeAccountIdentity {
 }
 
 /** An injected token replaces the saved login, even when both use the same config folder. */
-export const readClaudeOauthAccount = (accountConfigPath: string, environment: NodeJS.ProcessEnv) =>
+const confirmClaudeOauthAccount = (accountConfigPath: string, environment: NodeJS.ProcessEnv) =>
   environment.CLAUDE_CODE_OAUTH_TOKEN?.trim() || environment.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
     ? Effect.undefined
-    : readJson(Config, accountConfigPath).pipe(
-        Effect.map((config) => config.oauthAccount),
-        Effect.orElseSucceed(() => undefined),
-      );
+    : readJson(Config, accountConfigPath).pipe(Effect.map((config) => config.oauthAccount));
 
-/** The signed-in account `.claude.json` names; empty when it names none or cannot be read. */
-export const readClaudeAccountIdentity = (
+export const readClaudeOauthAccount = (accountConfigPath: string, environment: NodeJS.ProcessEnv) =>
+  confirmClaudeOauthAccount(accountConfigPath, environment).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+
+/** The signed-in account `.claude.json` names, empty when it names none. Fails when unreadable. */
+export const confirmClaudeAccountIdentity = (
   accountConfigPath: string,
   environment: NodeJS.ProcessEnv,
 ) =>
-  readClaudeOauthAccount(accountConfigPath, environment).pipe(
+  confirmClaudeOauthAccount(accountConfigPath, environment).pipe(
     Effect.map((account): ClaudeAccountIdentity => {
       const workspaceId = account?.organizationUuid?.trim();
       const accountKey = usageAccountKey(
@@ -105,6 +107,15 @@ export const readClaudeAccountIdentity = (
         ...(accountKey ? { accountKey } : {}),
       };
     }),
+  );
+
+/** `confirmClaudeAccountIdentity` for a best guess: no account when `.claude.json` is unreadable. */
+export const readClaudeAccountIdentity = (
+  accountConfigPath: string,
+  environment: NodeJS.ProcessEnv,
+) =>
+  confirmClaudeAccountIdentity(accountConfigPath, environment).pipe(
+    Effect.orElseSucceed((): ClaudeAccountIdentity => ({})),
   );
 
 export const claudeAccountConfigPath = Effect.fn("claudeAccountConfigPath")(function* (

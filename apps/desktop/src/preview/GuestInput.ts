@@ -70,7 +70,8 @@ const NAMED_KEYS = new Set([
   "ScrollLock",
   "PrintScreen",
 ]);
-const MODIFIER_BITS = [
+/** The modifiers of CDP input, by Electron's name for each. */
+export const MODIFIER_BITS = [
   [1, "alt"],
   [2, "control"],
   [4, "meta"],
@@ -157,7 +158,7 @@ const sendPointerPress = async (
   }
 };
 
-/** Calls `listener` once the frame session detaches, at once if it already has; returns a stop. */
+/** Calls `listener` once the frame session, which still stands, detaches; returns a stop. */
 export type FrameDetachWatch = (sessionId: string, listener: () => void) => () => void;
 
 interface FrameRoute {
@@ -169,7 +170,7 @@ interface FrameRoute {
 /** Moves a page point into the cross-site frame under it, if one has a session; null when none does. */
 export type PointerRoute = (params: Record<string, unknown>) => Promise<FrameRoute | null>;
 
-const FRAME_GONE_MESSAGE = msg(
+export const FRAME_GONE_MESSAGE = msg(
   "The frame went away before it took this input. Check the page before retrying.",
 );
 
@@ -260,12 +261,7 @@ const locateFocusedFrame = async (
 /** Chromium can drop the reply to input on a frame that detaches before acknowledging it. */
 const sendToFrame = (debuggee: Electron.Debugger, method: string, route: FrameRoute) =>
   new Promise<unknown>((resolve, reject) => {
-    let gone = false;
-    const stop = route.onDetach(route.sessionId, () => {
-      gone = true;
-      reject(new Error(t(FRAME_GONE_MESSAGE)));
-    });
-    if (gone) return;
+    const stop = route.onDetach(route.sessionId, () => reject(new Error(t(FRAME_GONE_MESSAGE))));
     debuggee.sendCommand(method, route.params, route.sessionId).then(resolve, reject).finally(stop);
   });
 
@@ -324,6 +320,14 @@ const locateFrame = async (
   return sessionId === undefined ? null : { params: { ...params, x, y }, sessionId };
 };
 
+/**
+ * Runs one dispatch of input to the page: `dispatch` hands it over at once, so nothing can stop it
+ * any more, and settles as the page answers. A delivery can wait first, reject to drop the input,
+ * or end before a page that never answers. `frame` is the session of the frame the input was routed
+ * to, which can have left since.
+ */
+export type InputDelivery = (dispatch: () => Promise<unknown>, frame?: string) => Promise<unknown>;
+
 const pointerCommands = new WeakMap<Electron.WebContents, Promise<unknown>>();
 
 /** Focus capture crosses processes; later pointer events must not overtake the press. */
@@ -334,19 +338,21 @@ const sendPointerCommand = async (
   params: Record<string, unknown>,
   sessionId: string | undefined,
   route: PointerRoute | undefined,
-  beforeDispatch: (() => void) | undefined,
+  deliver: InputDelivery,
 ) => {
   const previous = pointerCommands.get(webContents) ?? Promise.resolve();
   const current = previous
     .catch(() => {})
     .then(async () => {
       const routed = route && sessionId === undefined ? await route(params) : null;
-      const dispatch = () => {
-        beforeDispatch?.();
-        return routed
-          ? sendToFrame(debuggee, method, routed)
-          : debuggee.sendCommand(method, params, sessionId);
-      };
+      const dispatch = () =>
+        deliver(
+          () =>
+            routed
+              ? sendToFrame(debuggee, method, routed)
+              : debuggee.sendCommand(method, params, sessionId),
+          routed?.sessionId,
+        );
       return params["type"] === "mousePressed" || params["type"] === "touchStart"
         ? sendPointerPress(webContents, dispatch)
         : dispatch();
@@ -360,8 +366,8 @@ const sendPointerCommand = async (
 };
 
 /**
- * Sends one command to the guest's page, keeping reloads and input inside it. Input that waits
- * before it reaches the guest calls `beforeDispatch` once the wait ends, which throws to drop it.
+ * Sends one command to the guest's page, keeping reloads and input inside it. Input goes there
+ * through `deliver`, once its turn comes.
  */
 export const sendPageCommand = async (
   webContents: Electron.WebContents,
@@ -370,7 +376,7 @@ export const sendPageCommand = async (
   params: Record<string, unknown>,
   sessionId?: string,
   routeMouse?: PointerRoute,
-  beforeDispatch?: () => void,
+  deliver: InputDelivery = (dispatch) => dispatch(),
   routeKeys?: KeyRoute,
 ): Promise<unknown> => {
   if (method === "Input.dispatchMouseEvent") {
@@ -381,21 +387,14 @@ export const sendPageCommand = async (
       params,
       sessionId,
       routeMouse,
-      beforeDispatch,
+      deliver,
     );
   }
   if (method === "Input.dispatchTouchEvent") {
-    return sendPointerCommand(
-      webContents,
-      debuggee,
-      method,
-      params,
-      sessionId,
-      undefined,
-      beforeDispatch,
-    );
+    return sendPointerCommand(webContents, debuggee, method, params, sessionId, undefined, deliver);
   }
-  if (sessionId !== undefined) return debuggee.sendCommand(method, params, sessionId);
+  const send = () => debuggee.sendCommand(method, params, sessionId);
+  if (sessionId !== undefined) return method.startsWith("Input.") ? deliver(send) : send();
   // Electron's debugger routes Page.reload on a webview to its embedder window.
   if (method === "Page.reload") {
     if (params["ignoreCache"] === true) webContents.reloadIgnoringCache();
@@ -406,29 +405,33 @@ export const sendPageCommand = async (
     webContents.stop();
     return {};
   }
-  if (!FOCUS_ROUTED_INPUT.has(method) || webContents.focusedFrame) {
-    return debuggee.sendCommand(method, params);
-  }
+  if (!method.startsWith("Input.")) return send();
+  if (!FOCUS_ROUTED_INPUT.has(method) || webContents.focusedFrame) return deliver(send);
   if ((await evaluate(debuggee, `${FOCUSED_DOCUMENT} !== null`)) !== true) {
     const routed = routeKeys ? await routeKeys(params) : null;
     if (!routed) throw new Error(CROSS_SITE_FOCUS_MESSAGE);
-    beforeDispatch?.();
-    return sendToFrame(debuggee, method, routed);
+    return deliver(() => sendToFrame(debuggee, method, routed), routed.sessionId);
   }
-  beforeDispatch?.();
   switch (method) {
     case "Input.insertText":
-      await webContents.insertText(typeof params["text"] === "string" ? params["text"] : "");
-      return {};
+      return deliver(async () => {
+        await webContents.insertText(typeof params["text"] === "string" ? params["text"] : "");
+        return {};
+      });
     case "Input.dispatchKeyEvent": {
-      for (const event of toKeyboardInputEvents(params)) webContents.sendInputEvent(event);
+      const events = toKeyboardInputEvents(params);
       const commands = editingCommands(params) ?? [];
-      // Runs after the page handles the keys, so the reply also waits for them.
-      await evaluate(
-        debuggee,
-        `(() => { const doc = ${FOCUSED_DOCUMENT}; for (const name of ${JSON.stringify(commands)}) doc?.execCommand(name); return 0; })()`,
-      );
-      return {};
+      // Such as a dead key, which Electron has no name for: the page gets nothing.
+      if (events.length === 0 && commands.length === 0) return {};
+      return deliver(async () => {
+        for (const event of events) webContents.sendInputEvent(event);
+        // Runs after the page handles the keys, so the reply also waits for them.
+        await evaluate(
+          debuggee,
+          `(() => { const doc = ${FOCUSED_DOCUMENT}; for (const name of ${JSON.stringify(commands)}) doc?.execCommand(name); return 0; })()`,
+        );
+        return {};
+      });
     }
     default:
       throw new Error(`${method} needs the preview to have focus.`);

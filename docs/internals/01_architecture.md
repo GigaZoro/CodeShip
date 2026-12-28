@@ -151,5 +151,8 @@ first, then parks only when the tracker command took the handoff or
 [remoteBranches](../../apps/server/src/orchestration-v2/remoteBranches.ts) finds the tip on a branch
 its remote advertises now; a tracking ref alone may name a branch deleted since. A commit that is only
 local and a remote that cannot be read both hold the park, and neither path writes to a remote.
+The chat's other branches need the same copy and get no pin, since the copy is their recovery point.
+That makes them safe, not finished: settling as finished still needs each one landed or covered by a
+pull request, so what a park accepts never enters the accounted tips the settle check shares.
 
 See [CodeShip orchestrator tools](../orchestration-v2/orchestrator-mcp-server.md).

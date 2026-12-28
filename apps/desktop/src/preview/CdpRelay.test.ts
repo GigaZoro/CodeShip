@@ -1,3 +1,4 @@
+import { DESKTOP_VIEWER_METHOD } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -50,6 +51,82 @@ describe("CDP relay", () => {
       id: 2,
       error: expect.objectContaining({ message: expect.stringContaining("createTarget") }),
     });
+  });
+
+  // Playwright subscribes to a page's dialogs only after it read the page's frames.
+  it("hears dialogs once its client knows the page and its frames", async () => {
+    const targetId = Promise.withResolvers<string>();
+    const frames = [Promise.reject(new Error("Not ready")), Promise.resolve({ frameTree: {} })];
+    frames[0]!.catch(() => {});
+    const send = vi.fn((method: string) =>
+      method === "Page.getFrameTree" ? frames.shift()! : Promise.resolve({}),
+    );
+    const relay = makeRelay({ ...makeTarget(send), targetId: () => targetId.promise }, () => {});
+    const frameTree = (id: number, sessionId: string) =>
+      relay.receive(JSON.stringify({ id, method: "Page.getFrameTree", sessionId }));
+
+    relay.receive(JSON.stringify({ id: 1, method: "Target.setAutoAttach", params: {} }));
+    expect(relay.hearsDialogs()).toBe(false);
+    targetId.resolve("GUEST-TARGET");
+    await settle();
+    expect(relay.hearsDialogs()).toBe(false);
+
+    frameTree(2, "t3-preview-page");
+    await settle();
+    expect(relay.hearsDialogs()).toBe(false);
+    frameTree(3, "t3-preview-page");
+    expect(relay.hearsDialogs()).toBe(false);
+    await settle();
+    expect(relay.hearsDialogs()).toBe(true);
+  });
+
+  it("counts only its main client's look at the frames as hearing dialogs", async () => {
+    const written: Array<Record<string, unknown>> = [];
+    const send = vi.fn(async () => ({ frameTree: {} }));
+    const relay = makeRelay(makeTarget(send), (raw) => written.push(JSON.parse(raw)));
+    relay.receive(JSON.stringify({ id: 1, method: "Target.setAutoAttach", params: {} }));
+    relay.receive(
+      JSON.stringify({
+        id: 2,
+        method: "Target.attachToTarget",
+        params: { targetId: "GUEST-TARGET" },
+      }),
+    );
+    await settle();
+    const { sessionId } = written.find((message) => message["id"] === 2)!["result"] as {
+      sessionId: string;
+    };
+    for (const session of [sessionId, "iframe-session"]) {
+      relay.receive(JSON.stringify({ id: 3, method: "Page.getFrameTree", sessionId: session }));
+    }
+    await settle();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(relay.hearsDialogs()).toBe(false);
+  });
+
+  it("announces the page to a client that asks again after a failed try", async () => {
+    const targetId = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error("Target closed"))
+      .mockResolvedValue("GUEST-TARGET");
+    const written: Array<Record<string, unknown>> = [];
+    const relay = makeRelay({ ...makeTarget(vi.fn()), targetId }, (raw) =>
+      written.push(JSON.parse(raw)),
+    );
+    const attach = async (id: number) => {
+      relay.receive(JSON.stringify({ id, method: "Target.setAutoAttach", params: {} }));
+      await settle();
+      relay.event("Page.loadEventFired", {}, "");
+    };
+
+    await attach(1);
+    expect(written).toEqual([{ id: 1, error: { code: -32000, message: "Target closed" } }]);
+    await attach(2);
+    expect(written.slice(1).map(({ id, method }) => id ?? method)).toEqual([
+      2,
+      "Target.attachedToTarget",
+      "Page.loadEventFired",
+    ]);
   });
 
   it("forwards page commands to the tab and lets a slow one finish last", async () => {
@@ -233,6 +310,45 @@ describe("CDP relay extra sessions", () => {
     // Other events still reach a session while its frame is unacknowledged.
     relay.event("Page.loadEventFired", { timestamp: 1 }, undefined);
     expect(delivered().map(([session]) => session)).toEqual(["t3-preview-page", extra]);
+  });
+
+  it("knows a viewer's session from when it says so until it ends", async () => {
+    const send = vi.fn<CdpRelayTarget["send"]>(async () => ({}));
+    const written: Array<Record<string, unknown>> = [];
+    const relay = makeRelay(makeTarget(send), (raw) => written.push(JSON.parse(raw)));
+    const viewer = "t3-preview-page-1";
+    relay.receive(JSON.stringify({ id: 1, method: "Target.setAutoAttach", params: {} }));
+    relay.receive(
+      JSON.stringify({
+        id: 2,
+        method: "Target.attachToTarget",
+        params: { targetId: "GUEST-TARGET" },
+      }),
+    );
+    await settle();
+    expect(relay.sessionKind(viewer)).toBe("page");
+
+    relay.receive(JSON.stringify({ id: 3, method: DESKTOP_VIEWER_METHOD, sessionId: viewer }));
+    await settle();
+    expect(relay.sessionKind(viewer)).toBe("viewer");
+    expect(written.at(-1)).toEqual({ id: 3, result: {}, sessionId: viewer });
+    // The page has no such command.
+    expect(send).not.toHaveBeenCalled();
+    // It still gets what every page session gets.
+    written.length = 0;
+    relay.event("Page.loadEventFired", { timestamp: 1 }, undefined);
+    relay.event("Page.screencastFrame", { data: "x", sessionId: 1 }, undefined);
+    expect(written.map((message) => [message["method"], message["sessionId"]])).toEqual([
+      ["Page.loadEventFired", "t3-preview-page"],
+      ["Page.loadEventFired", viewer],
+      ["Page.screencastFrame", "t3-preview-page"],
+      ["Page.screencastFrame", viewer],
+    ]);
+
+    relay.receive(
+      JSON.stringify({ id: 4, method: "Target.detachFromTarget", params: { sessionId: viewer } }),
+    );
+    expect(relay.sessionKind(viewer)).toBeUndefined();
   });
 });
 

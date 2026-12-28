@@ -25,6 +25,7 @@ import {
 import {
   appendAutoRouteRefusal,
   AutoRouteDecision,
+  launchWork,
   latestProviderTurnForAttempt,
   MAX_AUTO_ROUTE_REFUSALS,
   OrchestrationV2CheckpointFileSummary,
@@ -48,6 +49,33 @@ import {
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
+
+it("uses a unique work reference only when a launch has neither an explicit nor an inherited identity", () => {
+  const launch = { title: "Verify ab#17 (AB#17)", kind: "review", round: 2 } as const;
+  expect(launchWork(launch)).toEqual({ workKey: "AB#17", kind: "review", round: 2 });
+  const parent = { workKey: "process:weekly" };
+  expect(launchWork(launch, parent).workKey).toBe(parent.workKey);
+  expect(launchWork({ title: "Verify AB#12." }).workKey).toBe("AB#12");
+  const issues = ["1", "2"].map((key) => ({ tracker: "azure-devops", key }));
+  expect(launchWork({ ...launch, issues }, parent).workKey).toBe(parent.workKey);
+  expect(launchWork({ ...launch, issues, workKey: "AB#5" }, parent).workKey).toBe("AB#5");
+  expect(launchWork({ ...launch, workKey: "adhoc:analysis" }, parent).workKey).toBe(
+    "adhoc:analysis",
+  );
+  for (const title of [
+    undefined,
+    "AB#1 + AB#2",
+    "AB#0",
+    "TAB#3",
+    "#123",
+    "AB#5x",
+    "AB#1413...",
+    "AB#1413… fork",
+    "AB#12345678901234567",
+  ]) {
+    expect(launchWork({ title })).toEqual({});
+  }
+});
 
 it("preserves catalog evidence across a failure round trip and leaves older refusals unknown", () => {
   const wire = Schema.fromJsonString(OrchestrationV2ProviderFailure);

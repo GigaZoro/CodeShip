@@ -342,13 +342,19 @@ for the same data directory, for example by a desktop app connecting over SSH,
 is refused until the repair ends. Use `--base-dir` for a different data
 directory.
 
-The repair's time grows with the size of the whole database, not only the
-space it reclaims, and can exceed an hour on a large database or a slow disk;
-`t3 doctor` shows each step as it runs. It rebuilds the database through a
-temporary copy, so it needs free space of about twice the data still in use
-(the database size minus the reclaimable space): once in the system temporary
-directory (on Linux and macOS, `TMPDIR`, or `/var/tmp` when it is not set) and
-once next to the database for its write-ahead log.
+When automatic shrinking (`auto_vacuum = INCREMENTAL`) is already enabled, the
+repair decides after cleanup finishes: if page fragmentation after cleanup stays
+below 1 GiB, it returns freed pages in place without rewriting the database file
+or needing a full temporary copy; if page fragmentation after cleanup reaches
+1 GiB, or when enabling automatic shrinking for the first time, it runs a full
+`VACUUM` and rebuilds the search index. When a full `VACUUM` runs, its time
+grows with the size of the whole database, can exceed an hour on a large
+database or a slow disk, and needs free space of about twice the data still in
+use (the database size minus the reclaimable space): once in the system
+temporary directory (on Linux and macOS, `TMPDIR`, or `/var/tmp` when it is not
+set) and once next to the database for its write-ahead log. `t3 doctor` reports
+whether a full rewrite is guaranteed, possible after cleanup, or avoided up
+front and shows each step as it runs.
 
 If you upgraded from a version before 0.1.0, its database (`state.sqlite`) is
 still kept next to the current one so you can roll back. `t3 doctor` offers to

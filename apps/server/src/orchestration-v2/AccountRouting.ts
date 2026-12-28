@@ -73,6 +73,7 @@ import {
   compareAccountUsagePriority,
   apiCreditExpiresAt,
   hasCurrentApiCreditConfirmation,
+  hasKnownApiCreditSpend,
   hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
@@ -88,6 +89,7 @@ import {
   usageObservationFresh,
   usageWindowLimitEnd,
   usageWindowAppliesToModel,
+  usageWindowRefusalScope,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
@@ -185,10 +187,17 @@ const APP_CAP_RETRY_MS = 60 * 60_000;
 const limitEndIso = (end: number) =>
   Number.isFinite(end) ? DateTime.formatIso(DateTime.makeUnsafe(end)) : null;
 
+/** The model a limit covers, unless the whole account, and whether it is a failed login renewal. */
+export type LimitRefusal = Pick<
+  ProjectionStore.RecordedUsageLimit,
+  "modelScope" | "authRefreshFailure"
+>;
+
 /** When a limit stops holding, and whether that time is a guess rather than one the provider read. */
 interface LimitEnd {
   readonly end: number;
   readonly estimated: boolean;
+  readonly refusal?: LimitRefusal;
 }
 
 /** When a refusal stops holding: its future reset, else the bounded hold from the refusal. */
@@ -249,7 +258,18 @@ export function refusalEnds(
     )
       return [];
     const end = recordedUsageLimitEnd(provider, refusal);
-    return end.end > nowMs ? [end] : [];
+    if (!(end.end > nowMs)) return [];
+    const { modelScope, authRefreshFailure } = refusal;
+    if (modelScope === undefined && authRefreshFailure === undefined) return [end];
+    return [
+      {
+        ...end,
+        refusal: {
+          ...(modelScope === undefined ? {} : { modelScope }),
+          ...(authRefreshFailure === undefined ? {} : { authRefreshFailure }),
+        },
+      },
+    ];
   });
 }
 
@@ -296,9 +316,11 @@ function runsOnCredits(provider: ServerProvider, input: LimitInput, model: strin
 function usedUpWindowEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
   const window = exhaustedUsageWindow(provider, input.nowMs, model);
   if (window === undefined || provider.usageLimits === undefined) return null;
+  const modelScope = usageWindowRefusalScope(provider, window, model);
   return {
     end: usageWindowLimitEnd(provider.usageLimits, window),
-    estimated: window.resetsAt === undefined,
+    estimated: !Number.isFinite(Date.parse(window.resetsAt ?? "")),
+    ...(modelScope ? { refusal: { modelScope } } : {}),
   };
 }
 
@@ -383,7 +405,17 @@ function accountLimitDetail(
   const refreshCooldown = authRefreshCooldownDetail(provider, input);
   if (isPayPerUseAccount(provider)) {
     if (hasUsableApiCredit(provider, input.nowMs)) return refreshCooldown;
-    const cycleEnd = Date.parse(provider.payPerUse?.cycleEnd ?? "");
+    const credit = provider.payPerUse;
+    // Only exhaustion has a cycle reset. An incomplete meter can recover on the next
+    // reading, and no date releases a charge stop.
+    const cycleEnd =
+      credit &&
+      hasKnownApiCreditSpend(credit) &&
+      !credit.chargeStopped &&
+      credit.stopKind !== "charge_reported" &&
+      (credit.balanceState === "exhausted" || credit.grantStopped)
+        ? Date.parse(credit.cycleEnd)
+        : Infinity;
     const payEnd: LimitEnd = {
       end: cycleEnd > input.nowMs ? cycleEnd : Infinity,
       estimated: false,
@@ -501,7 +533,7 @@ function apiCreditCheckableHold(
     credit.grantStopped === true ||
     credit.chargeStopped === true ||
     !hasCurrentApiCreditConfirmation(credit, nowMs) ||
-    credit.unpricedUsage ||
+    !hasKnownApiCreditSpend(credit) ||
     (credit.stopKind !== undefined && credit.stopKind !== "provider_refused") ||
     !(credit.grantUsd > 0)
   )
@@ -736,12 +768,19 @@ export function automaticAccountEligibility(
   if (isPayPerUseAccount(provider)) return { kind: "metered" } as const;
   if (funding === "metered") return { kind: "metered" } as const;
   const { limit, onCredits, usageAllowed } = usageStanding(provider, input, model);
-  // A scoped reset cannot lift a separate account refusal whose end is unknown.
+  // Neither a login cooldown nor a guessed hold establishes when the account reopens.
   const recovery =
-    usageAllowed || knownLimitEnd(usageLimitDetail(provider, input)) !== null
+    usageAllowed || knownLimitEnd(usageLimitDetail(provider, input))?.estimated === false
       ? knownLimitEnd(limit)
       : null;
   const limited = limit !== null || !usageAllowed;
+  const standing = {
+    model,
+    onCredits,
+    limitedUntilMs: recovery?.end ?? null,
+    ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
+    ...(recovery?.refusal ? { refusal: recovery.refusal } : {}),
+  };
   if (funding !== "included") {
     // An unprobed workspace-scoped account that is already out of usage reports `usage_limited`
     // (preserving reset wake-ups and truthful stop evidence) without spawning a workspace probe.
@@ -752,23 +791,11 @@ export function automaticAccountEligibility(
       limited &&
       !isExplicitWorkspaceFundingReading(provider, model, input)
     ) {
-      return {
-        kind: "usage_limited",
-        model,
-        onCredits,
-        limitedUntilMs: recovery?.end ?? null,
-        ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
-      } as const;
+      return { kind: "usage_limited", ...standing } as const;
     }
     return { kind: "funding_unverified" } as const;
   }
-  return {
-    kind: !limited ? "eligible" : "usage_limited",
-    model,
-    onCredits,
-    limitedUntilMs: recovery?.end ?? null,
-    ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
-  } as const;
+  return { kind: !limited ? "eligible" : "usage_limited", ...standing } as const;
 }
 
 /** The model this subscription account would run for `model` now, or null when it cannot take the turn. */
@@ -836,8 +863,14 @@ export interface AutoQuotaCandidateRequest {
   readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly includeTierAlternatives?: boolean;
   readonly seats: readonly ProviderWorkflowParticipant[];
-  /** A pending first prompt re-probes its own destination while using cached observations for peers. */
-  readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
+  /**
+   * The account a pending first prompt starts on, with the catalog the registry just observed for
+   * it. Its credits are counted now, while `cachedOnly` still serves its peers.
+   */
+  readonly starting?: {
+    readonly instanceId: ProviderInstanceId;
+    readonly models: ServerProvider["models"] | null | undefined;
+  };
   /** An excluded fallback cannot cover a stale negative snapshot on another provider. */
   readonly refreshUnavailable?: boolean;
   readonly retrying?: boolean;
@@ -3781,20 +3814,18 @@ export const layer = Layer.effect(
         const workspaceCatalogs = Effect.fn("AccountRouting.workspaceCatalogs")(function* (
           rows: ReadonlyArray<ServerProvider>,
           cachedOnly: boolean,
-          refresh?: ProviderInstanceId,
         ) {
           const read = providerRegistry.autoWorkspaceModels;
-          const cwd = input.cwd;
+          const { cwd, starting } = input;
           if (!read) return rows;
           return yield* Effect.forEach(
             rows,
             (provider) =>
               local(provider)
-                ? read({
-                    provider,
-                    cwd,
-                    cachedOnly: cachedOnly && provider.instanceId !== refresh,
-                  }).pipe(
+                ? (provider.instanceId === starting?.instanceId
+                    ? Effect.succeed(starting.models)
+                    : read({ provider, cwd, cachedOnly })
+                  ).pipe(
                     Effect.map((models) => {
                       if (models === undefined) return provider;
                       if (models === null || models.some((model) => model.funding === "unknown"))
@@ -3837,11 +3868,7 @@ export const layer = Layer.effect(
             snapshots = yield* providerRegistry.getProviders;
           }
         }
-        const initial = yield* workspaceCatalogs(
-          snapshots,
-          input.cachedOnly === true,
-          input.refreshWorkspaceInstanceId,
-        );
+        const initial = yield* workspaceCatalogs(snapshots, input.cachedOnly === true);
         const availableById = new Map(
           initial.map((provider) => [provider.instanceId, catalog(provider).models]),
         );
@@ -4010,7 +4037,7 @@ export const layer = Layer.effect(
           settings,
           providers,
           input.requesterThreadId,
-          input.cachedOnly && input.refreshWorkspaceInstanceId === undefined ? nowMs : undefined,
+          input.cachedOnly && input.starting === undefined ? nowMs : undefined,
         );
         return {
           providers,

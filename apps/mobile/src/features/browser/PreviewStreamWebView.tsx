@@ -457,8 +457,12 @@ function PreviewStreamDocumentView({
           </View>
         ) : null}
       </View>
+      {/* Each request has its own controls: a press begun on one must not answer the next. */}
       {!compact && fileChooser && control?.controller === "you" ? (
-        <View className="absolute inset-x-3 top-16 gap-3 rounded-xl border border-secondary-border bg-secondary p-4">
+        <View
+          key={fileChooser.uploadUrl}
+          className="absolute inset-x-3 top-16 gap-3 rounded-xl border border-secondary-border bg-secondary p-4"
+        >
           <AppText className="text-sm text-secondary-foreground">
             {fileChooser.multiple ? t("The page asks for files.") : t("The page asks for a file.")}
           </AppText>
@@ -507,7 +511,10 @@ function PreviewStreamDocumentView({
         </Sheet>
       ) : null}
       {!compact && control?.dialog ? (
-        <View className="absolute inset-x-3 top-16 gap-3 rounded-xl border border-secondary-border bg-secondary p-4">
+        <View
+          key={control.dialog.id}
+          className="absolute inset-x-3 top-16 gap-3 rounded-xl border border-secondary-border bg-secondary p-4"
+        >
           <AppText className="text-sm text-secondary-foreground">{control.dialog.message}</AppText>
           {control.controller === "you" ? (
             <>
@@ -556,6 +563,7 @@ function PreviewStreamDocumentView({
                     command({
                       type: "dialog",
                       accept: false,
+                      dialogId: control.dialog?.id,
                       authChallengeId: control.dialog?.authChallengeId,
                     })
                   }
@@ -567,6 +575,7 @@ function PreviewStreamDocumentView({
                     command({
                       type: "dialog",
                       accept: true,
+                      dialogId: control.dialog?.id,
                       ...(control.dialog?.type === "prompt" ? { promptText } : {}),
                       ...(control.dialog?.type === "auth"
                         ? {

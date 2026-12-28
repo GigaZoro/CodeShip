@@ -98,7 +98,11 @@ import {
   type ThreadPullRequestSnapshot,
 } from "@t3tools/contracts/threadPullRequest";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
-import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
+import {
+  provenTaskResultReadsSql,
+  undecidedWaitResultSql,
+  waitResultReceiptsSql,
+} from "./taskResultReadEvidence.ts";
 import { FREE_REVIEW_INTERRUPTIONS } from "./reviewRecord.ts";
 import {
   applyThreadPullRequestLinkUpdate,
@@ -109,7 +113,11 @@ import {
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
 } from "@t3tools/provider-core/server/failure";
 import { nodePayloadSql, stripNodePayloadColumns } from "./NodePayloadColumns.ts";
-import { TURN_ITEM_PAYLOAD_REMOVE_PATHS, turnItemPayloadSql } from "./TurnItemPayloadColumns.ts";
+import {
+  stringifyJsonSafe,
+  TURN_ITEM_PAYLOAD_REMOVE_PATHS,
+  turnItemPayloadSql,
+} from "./TurnItemPayloadColumns.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
@@ -158,6 +166,7 @@ import type * as Statement from "effect/sql/Statement";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
   CHATGPT_APP_CAP_CODE,
 } from "@t3tools/shared/usageLimits";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
@@ -298,7 +307,8 @@ export type ProjectionRecoveryKind =
   | "restart-continuations"
   | "subagent-results"
   | "delegated-completions"
-  | "unread-steers";
+  | "unread-steers"
+  | "undecided-wait-results";
 
 /** A scheduled run's saved fallbacks, which bound where a usage limit may move it. */
 export interface ScheduledRunFallbacks {
@@ -883,6 +893,18 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /** A thread's undecided settled_only results of ended runs, oldest first, each with the parent's receipt if any. */
+  readonly getUndecidedWaitResults: (threadId: ThreadId) => Effect.Effect<
+    ReadonlyArray<{
+      readonly taskId: NodeId;
+      readonly receipt: {
+        readonly runId: RunId;
+        readonly at: DateTime.Utc;
+        readonly sourceChildRunId: RunId;
+      } | null;
+    }>,
+    ProjectionStoreV2Error
+  >;
   readonly firstProvenTaskResultRead: (task: OrchestrationV2Subagent) => Effect.Effect<
     {
       readonly runId: RunId;
@@ -2268,9 +2290,19 @@ const encodeMessagePayload = Schema.encodeEffect(
 const encodePlanPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
 );
-export const encodeTurnItemPayload = Schema.encodeEffect(
+const encodeTurnItemPayloadObject = Schema.encodeEffect(OrchestrationV2TurnItemJsonSchema);
+const encodeTurnItemPayloadFallback = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
 );
+export const encodeTurnItemPayload = (item: OrchestrationV2TurnItem) =>
+  encodeTurnItemPayloadObject(item).pipe(
+    Effect.flatMap((encoded) =>
+      Effect.try({
+        try: () => stringifyJsonSafe(encoded),
+        catch: () => item,
+      }).pipe(Effect.catch((bad) => encodeTurnItemPayloadFallback(bad))),
+    ),
+  );
 // The codec every *Json payload schema uses for timestamps, so index columns match payload_json.
 const encodePayloadTimestamp = Schema.encodeEffect(Schema.DateTimeUtcFromString);
 const encodeCheckpointScopePayload = Schema.encodeEffect(
@@ -4489,6 +4521,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 payload_json = excluded.payload_json,
                 inline_work_output = excluded.inline_work_output
             `;
+              if (
+                event.payload.type === "command_execution" ||
+                event.payload.type === "dynamic_tool"
+              ) {
+                yield* sql`
+                  DELETE FROM orchestration_v2_thread_output_retention
+                  WHERE thread_id = ${event.payload.threadId}
+                `;
+              }
               if (itemPayload.type === "error" || itemPayload.status === "failed") {
                 yield* freezeTurnIdentities(sql, {
                   item: itemPayload.id,
@@ -7217,6 +7258,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ) AS priority
             FROM limited
             WHERE provider_instance_id IS NOT NULL
+              -- CodeShip's own stop on a limit it already knew is no new evidence of that limit:
+              -- counted, each background turn would extend a hold with no reset.
+              AND code IS NOT ${AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE}
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_usage_limit_lifts lift
                 WHERE lift.provider_instance_id = limited.provider_instance_id
@@ -7483,6 +7527,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND CASE WHEN json_valid(item.payload_json)
                     THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
                     ELSE 0 END
+              `;
+            case "undecided-wait-results":
+              return sql`
+                SELECT t.thread_id FROM orchestration_v2_projection_subagents AS t
+                JOIN orchestration_v2_projection_runs AS spawner
+                  ON spawner.run_id = t.run_id AND spawner.thread_id = t.thread_id
+                WHERE ${sql.literal(undecidedWaitResultSql)}
               `;
             case "delegated-completions":
               return sql`
@@ -8068,6 +8119,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       AND item.status IN ('pending', 'running', 'waiting')
                       AND item.run_id IS NOT NULL
                   )
+                  -- Keep an unstarted held launch visible until the thread's provider first runs.
+                  OR CASE
+                    WHEN run.status IN ('cancelled', 'failed', 'interrupted')
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_runs AS started
+                        WHERE started.thread_id = ${threadId}
+                          AND started.status IN ('completed', 'running', 'waiting')
+                      )
+                    THEN (
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.repoCapLaunch') IS NOT NULL
+                        ELSE 0 END
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_runs AS started
+                        WHERE started.thread_id = ${threadId}
+                          AND started.status NOT IN ('completed', 'running', 'waiting')
+                          AND CASE WHEN json_valid(started.payload_json)
+                            THEN json_type(started.payload_json, '$.startedAt') != 'null'
+                              AND json_extract(started.payload_json, '$.restartDeliveryUnconfirmed') IS NOT 1
+                            ELSE 0 END
+                      )
+                    )
+                    ELSE 0 END
                 )
               ORDER BY run.ordinal ASC
             `,
@@ -9389,6 +9463,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         count: number;
       }>`SELECT COUNT(*) AS count FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId}`.pipe(
         Effect.map((rows) => rows[0]?.count ?? 0),
+        Effect.mapError(controlReadError(threadId)),
+      );
+    const getUndecidedWaitResults: ProjectionStoreV2Shape["getUndecidedWaitResults"] = (threadId) =>
+      sql<{ taskId: NodeId; reader: RunId | null; at: string | null; child: RunId | null }>`
+        SELECT taskId, json_extract(receipt, '$.reader') AS reader, json_extract(receipt, '$.at') AS at,
+          json_extract(receipt, '$.child') AS child
+        FROM (
+          SELECT t.subagent_id AS taskId, t.completed_at AS completedAt,
+            (SELECT json_object('reader', reader, 'at', at, 'child', source_child_run_id)
+              FROM (${sql.literal(waitResultReceiptsSql)})
+              ORDER BY at, reader LIMIT 1) AS receipt
+          FROM orchestration_v2_projection_subagents AS t
+          JOIN orchestration_v2_projection_runs AS spawner
+            ON spawner.run_id = t.run_id AND spawner.thread_id = t.thread_id
+          WHERE t.thread_id = ${threadId} AND ${sql.literal(undecidedWaitResultSql)}
+        )
+        ORDER BY completedAt, taskId
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            taskId: row.taskId,
+            receipt:
+              row.reader === null || row.at === null || row.child === null
+                ? null
+                : {
+                    runId: row.reader,
+                    at: DateTime.makeUnsafe(row.at),
+                    sourceChildRunId: row.child,
+                  },
+          })),
+        ),
         Effect.mapError(controlReadError(threadId)),
       );
     const firstProvenTaskResultRead: ProjectionStoreV2Shape["firstProvenTaskResultRead"] = (task) =>
@@ -13464,7 +13569,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               -- A run that never started left the worktree as it was.
               AND r.status <> 'queued'
               AND NOT (
-                r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL
+                r.status = 'cancelled'
+                AND CASE WHEN json_valid(r.payload_json)
+                  THEN (
+                    json_extract(r.payload_json, '$.startedAt') IS NULL
+                    OR json_extract(r.payload_json, '$.restartDeliveryUnconfirmed') IS 1
+                  )
+                  ELSE 0 END
               )
             ORDER BY r.ordinal DESC
             LIMIT 1
@@ -13498,9 +13609,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                           SELECT 1 FROM orchestration_v2_projection_runs r
                           WHERE r.thread_id = child.thread_id
                             AND (r.status IN ('preparing', 'starting', 'running', 'waiting')
-                              OR (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1))
+                              OR (r.status = 'queued' AND CASE WHEN json_valid(r.payload_json)
+                                THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                                ELSE 1 END))
                         )
                       )
+                      -- While awaitsRepoCapLaunch holds, counting the parent for this child
+                      -- could take the only seat the child needs to start.
+                      OR CASE
+                        WHEN NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND r.status IN ('completed', 'preparing', 'starting', 'running', 'waiting', 'rolled_back')
+                        )
+                        THEN (
+                          EXISTS (
+                            SELECT 1 FROM orchestration_v2_projection_runs r
+                            WHERE r.thread_id = child.thread_id
+                              AND r.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                              AND CASE WHEN json_valid(r.payload_json)
+                                THEN json_extract(r.payload_json, '$.repoCapLaunch') IS NOT NULL
+                                ELSE 0 END
+                          )
+                          AND NOT EXISTS (
+                            SELECT 1 FROM orchestration_v2_projection_runs r
+                            WHERE r.thread_id = child.thread_id
+                              AND r.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                              AND CASE WHEN json_valid(r.payload_json)
+                                THEN json_extract(r.payload_json, '$.startedAt') IS NOT NULL
+                                  AND json_extract(r.payload_json, '$.restartDeliveryUnconfirmed') IS NOT 1
+                                ELSE 1 END
+                          )
+                        )
+                        ELSE 0 END
                     )
                 )
             ) THEN 'active delegate'
@@ -13514,14 +13655,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 AND held.type = 'error'
                 AND json_extract(held.payload_json, '$.failure.class') = 'usage_limit'
                 AND julianday(json_extract(held.payload_json, '$.failure.resetAt')) > julianday(${nowIso})
-                AND held.node_id IS json_extract(r.payload_json, '$.rootNodeId')
+                AND held.node_id IS CASE WHEN json_valid(r.payload_json)
+                  THEN json_extract(r.payload_json, '$.rootNodeId') END
                 AND r.status = 'running'
             ) OR (
               EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs r
                 WHERE r.thread_id = t.thread_id
                   AND r.status = 'queued'
-                  AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                  AND CASE WHEN json_valid(r.payload_json)
+                    THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                    ELSE 1 END
               )
               AND (
                 SELECT json_extract(failure.payload_json, '$.failure.class')
@@ -13531,6 +13675,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 WHERE stopped.run_id = (
                     SELECT candidate.run_id FROM orchestration_v2_projection_runs candidate
                     WHERE candidate.thread_id = t.thread_id
+                      -- Match 084's partial index exactly. The index itself rejects malformed
+                      -- cancelled payloads on write. Other statuses do not read this JSON field.
                       AND candidate.status <> 'queued'
                       AND NOT (
                         candidate.status = 'cancelled'
@@ -13547,11 +13693,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     SELECT 1 FROM orchestration_v2_projection_runs other
                     WHERE other.thread_id = stopped.thread_id
                       AND other.status = 'queued'
-                      AND json_extract(other.payload_json, '$.queueHeld') IS NOT 1
+                      AND CASE WHEN json_valid(other.payload_json)
+                        THEN json_extract(other.payload_json, '$.queueHeld') IS NOT 1
+                        ELSE 1 END
                       AND other.provider_instance_id IS NOT stopped.provider_instance_id
                   )
                   AND failure.type = 'error' AND failure.status = 'failed'
-                  AND failure.node_id IS json_extract(stopped.payload_json, '$.rootNodeId')
+                  AND failure.node_id IS CASE WHEN json_valid(stopped.payload_json)
+                    THEN json_extract(stopped.payload_json, '$.rootNodeId') END
                 ORDER BY failure.updated_at DESC, failure.ordinal DESC, failure.turn_item_id DESC
                 LIMIT 1
               ) = 'usage_limit'
@@ -13560,7 +13709,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               SELECT 1 FROM orchestration_v2_projection_runs r
               WHERE r.thread_id = t.thread_id
                 AND r.status = 'queued'
-                AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                AND CASE WHEN json_valid(r.payload_json)
+                  THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                  ELSE 1 END
             ) THEN 'queued turn'
             WHEN EXISTS (
               SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
@@ -13576,6 +13727,76 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
           AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
           AND json_extract(t.payload_json, '$.settledAt') IS NULL
+          -- A thread whose first message waits held, for a repository slot or after Stop, has
+          -- changed nothing, so it holds no slot, even in a checkout another thread's changes
+          -- fill; the start that releases it is admitted for one. A launch the cap held keeps
+          -- holding none once its messages are cancelled or Stop ended its start before its
+          -- provider started (awaitsRepoCapLaunch), until one waits to start.
+          AND NOT CASE
+            WHEN NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs executed
+                WHERE executed.thread_id = t.thread_id
+                  AND executed.status IN ('completed', 'preparing', 'starting', 'running', 'waiting', 'rolled_back')
+              )
+            THEN (
+              (
+                EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs r
+                  WHERE r.thread_id = t.thread_id
+                    AND r.status = 'queued'
+                    AND CASE WHEN json_valid(r.payload_json)
+                      THEN json_extract(r.payload_json, '$.queueHeld') IS 1
+                      ELSE 0 END
+                )
+                OR (
+                  EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs r
+                    WHERE r.thread_id = t.thread_id
+                      AND r.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                      AND CASE WHEN json_valid(r.payload_json)
+                        THEN json_extract(r.payload_json, '$.repoCapLaunch') IS NOT NULL
+                        ELSE 0 END
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs r
+                    WHERE r.thread_id = t.thread_id
+                      AND r.status = 'queued'
+                      AND CASE WHEN json_valid(r.payload_json)
+                        THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                        ELSE 1 END
+                  )
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE r.thread_id = t.thread_id
+                  AND r.status IN ('cancelled', 'interrupted', 'failed')
+                  AND NOT (
+                    CASE WHEN json_valid(r.payload_json)
+                      THEN (
+                        json_extract(r.payload_json, '$.startedAt') IS NULL
+                        OR json_extract(r.payload_json, '$.restartDeliveryUnconfirmed') IS 1
+                      )
+                      ELSE 0 END
+                    AND (
+                      r.status = 'cancelled'
+                      OR (
+                        r.status IN ('interrupted', 'failed')
+                        AND EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs launch
+                          WHERE launch.thread_id = t.thread_id
+                            AND launch.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                            AND CASE WHEN json_valid(launch.payload_json)
+                              THEN json_extract(launch.payload_json, '$.repoCapLaunch') IS NOT NULL
+                              ELSE 0 END
+                        )
+                      )
+                    )
+                  )
+              )
+            )
+            ELSE 0 END
       `;
         return rows.map((row) => ({
           threadId: ThreadId.make(row.thread_id),
@@ -14764,6 +14985,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getLatestReviewRound: readOnReader(getLatestReviewRound),
       listReviewRecords: readOnReader(listReviewRecords),
       firstProvenTaskResultRead: readOnReader(firstProvenTaskResultRead),
+      getUndecidedWaitResults: readOnReader(getUndecidedWaitResults),
       listActiveCommandCwds: readOnReader(listActiveCommandCwds),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),

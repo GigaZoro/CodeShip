@@ -50,6 +50,7 @@ import {
 } from "../ChatView.logic";
 import { readPreparedConnection } from "../../state/session";
 import { recallComposerMessage } from "./composerPromptHistory";
+import { sendFailureDescription } from "./composerSend.logic";
 import { createSendInFlight } from "./optimisticUserMessages";
 
 // Kept per route so a send in flight, and the multiple-model selections, survive
@@ -57,11 +58,13 @@ import { createSendInFlight } from "./optimisticUserMessages";
 export const draftFanoutSelectionsAtom = Atom.family((_routeKey: string) =>
   Atom.make<ReadonlyArray<ModelSelection> | null>(null).pipe(Atom.keepAlive),
 );
+/** Launches that may have reached the server before failing, with why each one failed. */
+type UncertainLaunches = Map<ThreadId, { readonly retryKey: string; readonly reason: string }>;
 const draftSendStateByRouteKey = new Map<
   string,
   {
     readonly sendInFlight: { current: boolean };
-    readonly uncertainSubmissions: { current: Map<string, ThreadId> };
+    readonly uncertainLaunches: UncertainLaunches;
   }
 >();
 export function draftSendState(routeKey: string) {
@@ -69,98 +72,100 @@ export function draftSendState(routeKey: string) {
   if (!state) {
     state = {
       sendInFlight: createSendInFlight(routeKey),
-      uncertainSubmissions: { current: new Map() },
+      uncertainLaunches: new Map(),
     };
     draftSendStateByRouteKey.set(routeKey, state);
   }
   return state;
 }
 
-/**
- * Starts one thread of a multiple-model send. A request that may have
- * reached the server before failing is remembered by `retryKey`, so sending
- * again cannot silently create a duplicate thread; its failure toast offers
- * to open that thread or to allow the retry.
- */
-export async function startFanoutThread(input: {
+interface FanoutLaunch {
+  /** The composer and model, so sending again finds the launches it could duplicate. */
   readonly retryKey: string;
   readonly model: string;
-  readonly uncertainSubmissions: Map<string, ThreadId>;
-  readonly start: (threadId: ThreadId) => Promise<AtomCommandResult<unknown, unknown>>;
+  readonly uncertainLaunches: UncertainLaunches;
   readonly openThread: (threadId: ThreadId) => void;
-}): Promise<boolean> {
-  const { retryKey, uncertainSubmissions } = input;
-  const uncertainThreadId = uncertainSubmissions.get(retryKey);
-  const targetThreadId = uncertainThreadId ?? newThreadId();
-  let requestMayHaveStarted = false;
-  try {
-    if (uncertainThreadId) {
-      throw new Error(
-        t(
-          msg(
-            "The previous request may have started. Open its thread to check before sending again.",
-          ),
-        ),
+}
+
+/**
+ * Starts one thread of a multiple-model send. While an earlier launch with the same
+ * `retryKey` may have started, sending again would silently create a duplicate thread, so
+ * its notice offers to open that thread or to allow the retry instead.
+ */
+export async function startFanoutThread(
+  input: FanoutLaunch & {
+    readonly start: (threadId: ThreadId) => Promise<AtomCommandResult<unknown, unknown>>;
+  },
+): Promise<boolean> {
+  const { retryKey, uncertainLaunches } = input;
+  const unresolved = [...uncertainLaunches].filter(([, launch]) => launch.retryKey === retryKey);
+  if (unresolved.length > 0) {
+    for (const [threadId, { reason }] of unresolved) {
+      const guidance = t(
+        "The previous request may have started. Open its thread to check before sending again.",
       );
+      reportFanoutFailure(input, threadId, sendFailureDescription({ reason, guidance }));
     }
-    requestMayHaveStarted = true;
-    const result = await input.start(targetThreadId);
-    if (result._tag === "Failure") {
-      const error = squashAtomCommandFailure(result);
-      if (wasBootstrapThreadDeleted(error) || wasBootstrapThreadNotCreated(error)) {
-        requestMayHaveStarted = false;
-      }
-      throw error;
-    }
-    return true;
-  } catch (error) {
-    if (requestMayHaveStarted && !uncertainSubmissions.has(retryKey)) {
-      uncertainSubmissions.set(retryKey, targetThreadId);
-    }
-    const retainedThreadId = uncertainSubmissions.get(retryKey);
-    const failureToastId = toastManager.add(
-      stackedThreadToast({
-        type: "error",
-        title: t("Could not start {model}", { model: input.model }),
-        description: error instanceof Error ? error.message : t("Failed to send message."),
-        ...(retainedThreadId
-          ? {
-              timeout: 0,
-              data: {
-                secondaryActionProps: {
-                  children: t("Allow retry"),
-                  onClick: () => {
-                    void readLocalApi()
-                      ?.dialogs.confirm(
-                        t(
-                          "The previous request may already be running. Check its thread first. Allow another send that could create a duplicate thread?",
-                        ),
-                      )
-                      .then(
-                        (confirmed) => {
-                          if (
-                            confirmed &&
-                            uncertainSubmissions.get(retryKey) === retainedThreadId
-                          ) {
-                            uncertainSubmissions.delete(retryKey);
-                            toastManager.close(failureToastId);
-                          }
-                        },
-                        () => undefined,
-                      );
-                  },
-                },
-              },
-              actionProps: {
-                children: t("Open thread"),
-                onClick: () => input.openThread(retainedThreadId),
-              },
-            }
-          : {}),
-      }),
-    );
     return false;
   }
+  const threadId = newThreadId();
+  try {
+    const result = await input.start(threadId);
+    if (result._tag !== "Failure") return true;
+    throw squashAtomCommandFailure(result);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : t("Failed to send message.");
+    if (!wasBootstrapThreadDeleted(error) && !wasBootstrapThreadNotCreated(error)) {
+      uncertainLaunches.set(threadId, { retryKey, reason });
+    }
+    reportFanoutFailure(input, threadId, reason);
+    return false;
+  }
+}
+
+function reportFanoutFailure(
+  { model, uncertainLaunches, openThread }: FanoutLaunch,
+  threadId: ThreadId,
+  description: string,
+) {
+  const noticeId = toastManager.add(
+    stackedThreadToast({
+      id: `thread-not-started:${threadId}`,
+      type: "error",
+      title: t("Could not start {model}", { model }),
+      description,
+      ...(uncertainLaunches.has(threadId)
+        ? {
+            timeout: 0,
+            data: {
+              secondaryActionProps: {
+                children: t("Allow retry"),
+                onClick: () => {
+                  void readLocalApi()
+                    ?.dialogs.confirm(
+                      t(
+                        "The previous request may already be running. Check its thread first. Allow another send that could create a duplicate thread?",
+                      ),
+                    )
+                    .then(
+                      (confirmed) => {
+                        if (confirmed && uncertainLaunches.delete(threadId)) {
+                          toastManager.close(noticeId);
+                        }
+                      },
+                      () => undefined,
+                    );
+                },
+              },
+            },
+            actionProps: {
+              children: t("Open thread"),
+              onClick: () => openThread(threadId),
+            },
+          }
+        : {}),
+    }),
+  );
 }
 
 /**

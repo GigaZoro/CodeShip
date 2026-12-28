@@ -1,5 +1,6 @@
 import { t, msg } from "~/i18n";
 import type { EnvironmentId, ThreadContextRecord } from "@t3tools/contracts";
+import { truncate } from "@t3tools/shared/String";
 
 import { collectInlineContextIds } from "../../lib/composerContextReferences";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
@@ -119,4 +120,18 @@ export function approvalRedirectNotice(
     return resolve(msg("Another approval arrived, so your message wasn't sent."));
   }
   return null;
+}
+
+/** Joins why a send failed with what happened to the draft, after the chat's name once it is closed. */
+export function sendFailureDescription(input: {
+  readonly reason: string | null;
+  readonly guidance?: string;
+  readonly closedThreadTitle?: string | null;
+}): string {
+  const reason = input.reason?.trim();
+  const sentence = reason && input.guidance && !/[.!?…]$/.test(reason) ? `${reason}.` : reason;
+  const detail = [sentence, input.guidance].filter(Boolean).join(" ");
+  // A long error shows only its first lines, so the title must leave room for the reason.
+  const title = truncate(input.closedThreadTitle ?? "");
+  return [title, detail].filter(Boolean).join(": ");
 }

@@ -27,6 +27,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
+import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import { routeLayer } from "./ServerBrowserStream.ts";
 
 const platformLayer = NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer));
@@ -358,7 +359,16 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
             files: input.files.map((file) => ({ name: file.name, text: file.buffer.toString() })),
           });
           return input.chooserId === "chooser-1";
-        }),
+        }).pipe(
+          Effect.filterOrFail(
+            () => input.chooserId !== "unheard",
+            () =>
+              new ServerBrowserPage.ServerBrowserOperationError({
+                tag: "PreviewAutomationExecutionError",
+                message: "The desktop app did not answer.",
+              }),
+          ),
+        ),
       attachViewer: () => Effect.die("unused"),
     });
     const upload = (scopes: ReadonlyArray<AuthEnvironmentScope>, chooser: string) =>
@@ -395,6 +405,12 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
       { chooserId: "chooser-1", files: [{ name: "notes.txt", text: "hello" }] },
     ]);
     expect((yield* upload([AuthPreviewOperateScope], "stale")).status).toBe(409);
+    // The picker can still be open, so nobody is told that it is gone.
+    const failed = yield* upload([AuthPreviewOperateScope], "unheard");
+    expect(failed.status).toBe(503);
+    expect(yield* Effect.promise(() => failed.text())).toBe(
+      "The files may not have reached the page. Check it before you try again.",
+    );
   }),
 );
 

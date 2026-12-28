@@ -155,15 +155,20 @@ function runAgent(): void {
     return readFakeProviderMcpResponse(response, id);
   };
 
+  /** Records the session's tool list, or throws why there is none. */
   const listTools = async (sessionId: string, session: Session) => {
-    if (session.mcp === undefined) return;
+    if (session.mcp === undefined) throw new Error("No app MCP server to list tools from");
+    const ask = async (id: number, method: string) => {
+      const answer = await mcpCall(session, id, method);
+      if (answer?.result !== undefined) return answer.result;
+      throw new Error(`MCP answered ${method} without a result: ${JSON.stringify(answer)}`);
+    };
     if (session.mcpSessionId === undefined) {
-      await mcpCall(session, 1, "initialize");
+      await ask(1, "initialize");
       await mcpCall(session, undefined, "notifications/initialized");
     }
-    const listed = await mcpCall(session, 2, "tools/list");
     // Re-serializing keeps the wire's key and array order, the bytes a provider caches.
-    capture(sessionId, "tools/list", JSON.stringify(listed?.result ?? listed?.error ?? null));
+    capture(sessionId, "tools/list", JSON.stringify(await ask(2, "tools/list")));
   };
 
   const callTool = async (

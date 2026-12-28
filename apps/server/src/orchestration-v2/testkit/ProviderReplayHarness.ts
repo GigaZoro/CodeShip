@@ -32,7 +32,9 @@ import type * as ReviewAssignmentRegistry from "../../mcp/ReviewAssignmentRegist
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import type * as AccountRouting from "../AccountRouting.ts";
 import * as AutoDecisionRecord from "../AutoDecisionRecord.ts";
+import { NetworkProbe } from "../NetworkProbe.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as CheckpointCaptureService from "../CheckpointCaptureService.ts";
 import * as CheckpointService from "../CheckpointService.ts";
@@ -329,6 +331,10 @@ export function layerWithRegistry<Error>(
       McpSessionRegistry.McpSessionRegistry | ReviewAssignmentRegistry.ReviewAssignmentRegistry
     >;
     readonly providerRegistry?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
+    /** What a turn start rechecks an account Auto chose with. Without it, every such start fails. */
+    readonly autoAccounts?: Layer.Layer<
+      AccountRouting.AccountRouting | ProviderRegistry.ProviderRegistry
+    >;
   } = {},
 ): Layer.Layer<
   | Orchestrator.OrchestratorV2
@@ -336,6 +342,7 @@ export function layerWithRegistry<Error>(
   | EffectWorker.OrchestrationEffectWorkerV2
   | EventSink.EventSinkV2
   | ProjectionStore.ProjectionStoreV2
+  | CommandReceiptStore.CommandReceiptStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService
   | CommandOutputRecorder.CommandOutputRecorder
@@ -551,6 +558,13 @@ export function layerWithRegistry<Error>(
         layerServerConfig,
         layerServerSettings,
         WorkspaceGuard.layerNoop,
+        ...(options.autoAccounts === undefined
+          ? []
+          : [
+              options.autoAccounts,
+              layerProvidedRegistry,
+              Layer.succeed(NetworkProbe, Effect.succeed(true)),
+            ]),
       ),
     ),
   );

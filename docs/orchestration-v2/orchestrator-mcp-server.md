@@ -74,8 +74,13 @@ first turn waits for setup to succeed at the requested commit. The wait ends
 after 10 minutes without setup output or 30 minutes in total. A timeout fails
 the launch and stops the setup action it started. CodeShip's own setup script
 writes a line at least every minute while it works, so only a setup that stopped
-making progress goes quiet that long. Worktree delegates
-without an explicit commit follow the project's action settings.
+making progress goes quiet that long. Reviews pinned to the asking thread's HEAD
+or a verified target in their own worktree also wait, even for an asynchronous
+action. The destination must observe a successful exit if setup is configured.
+Reviews still queued for an update or memory begin setup when admitted, even
+after a restart. If setup loses permission or a restart interrupts preparation,
+request a fresh review. Other delegates without an explicit commit follow the
+project's action settings.
 
 A delegate with `role: "implementation"`, or `kind: "fix"` without a more specific
 role, must deliver work: a file change, a commit, a landing, or a blocker handed
@@ -144,10 +149,16 @@ thread's HEAD, or a linked-environment review pinned to `worktreeCommit`. The li
 environment judges its reviewer's first turn, since only it sees that thread, and reports
 it when the run ends; the record here names it as `reviewerEnvironmentId`. Such a review fails
 before launch with an update hint when the linked environment runs a T3.CodeShip too old to
-report that turn. For shared isolation, the target must have the expected HEAD and no
+verify setup or report that turn. For shared isolation, the target must have the expected HEAD and no
 uncommitted tracked changes at admission, turn start, and verdict submission. For worktree
 isolation, turn start checks the named target and the reviewer's own pinned checkout, in the
 linked environment too. The reviewer reads the committed tree at the requested HEAD.
+
+If the shared checkout changes, the reviewer reports the refusal in its final message.
+Even a `blocked` verdict would require a verified checkout. When no verdict could be recorded,
+the parent receives the checkout problem in `reviewUnrecorded` and the review record's
+`unrecorded` field. Verify the intended commit and clean checkout before starting a fresh review.
+
 A verdict is recorded
 only when the reviewer's first turn is all that happened in its thread: one run with one attempt,
 the task as its only instruction, unedited, and no question answered or approval commented on. So a
@@ -324,8 +335,16 @@ id to pass. Name a new thread parameter by that rule; the contract test in
 
 ## Policy And Idempotency
 
+At the repository limit, an ordinary local agent request through `delegate_task`,
+`t3_thread_launch` with a message or `create_threads` with prompts can return
+`queued` with a `queuedReason`. The server has saved the run and will start it
+when capacity allows. Do not resubmit it. A `repo_capacity_full` refusal with a
+blocker reservation works differently. The server wakes the caller to retry
+when its place is available.
+
 ```text
 capability_denied
+repo_capacity_full
 parent_not_active
 provider_unavailable
 model_unavailable

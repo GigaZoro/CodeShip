@@ -22,6 +22,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -64,6 +65,7 @@ import { prepareAntigravityToolFiles } from "../acp/AntigravityClientFiles.ts";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   antigravityToolFilesSavedAt,
+  closeAntigravitySessionDatabases,
   removeAntigravitySessionFiles,
   retireAntigravityRuntimeTempDirs,
 } from "../acp/AntigravitySessionFiles.ts";
@@ -75,6 +77,7 @@ import {
   type AntigravityAdapterV2RuntimeInput,
 } from "../../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
+import { forkParked } from "../../serverActivation.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import {
   AntigravityProbeIncompatibility,
@@ -114,6 +117,8 @@ const REFRESH_FAILED =
   "Could not refresh Antigravity models. The previous model list is unchanged.";
 const REFRESH_EMPTY_CATALOG =
   "Antigravity returned no models. Check connectivity and try refreshing again; the previous model list is unchanged.";
+/** The first pass can meet hundreds of databases, so it waits until the server has started. */
+const SESSION_DATABASE_CLOSE_DELAY = "10 minutes";
 const PYTHON_SOCKS_REQUIRED = "python-socks is required to use a SOCKS proxy";
 
 function antigravityProbeHosts(auth: AntigravityAuthConfig): ReadonlyArray<string> {
@@ -289,6 +294,13 @@ export const AntigravityDriver: ProviderDriver<
       );
       yield* Effect.forkScoped(removeRetired);
     }
+    yield* forkParked(
+      closeAntigravitySessionDatabases(directories.profile).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.repeat(Schedule.spaced("1 hour")),
+        Effect.delay(SESSION_DATABASE_CLOSE_DELAY),
+      ),
+    );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER,
       instanceId,

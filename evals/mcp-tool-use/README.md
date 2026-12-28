@@ -209,6 +209,24 @@ Passes, 3 samples each, Codex login on 2026-11-07:
 
 The money case was added with the money-only rule, so it has no run on the earlier text; on the text before `ask_user` existed it could not pass. Astra's earlier control failure was the simulator showing an empty checkout; the control's world now has a `package.json`. GPT-6 Luna at low effort never loaded the deferred `ask_user` tool on any wording tried (0/3). Delegated children do not see `ask_user`.
 
+## Auto launch cases
+
+The quota coordinator cases in `cases/auto-mode.ndjson` grade worker and review launches separately. A review of an existing change can stand alone. When the case requires both phases, the reviewer must start after the worker finishes. Set `setup.world.implementationSummary` to simulate an implementation result for a call with `mode: "wait"` while keeping the worker’s selected model. The requested review pin and the returned provider, model and options must agree. These checks cannot establish that the review approved the change.
+
+Put the worker's entire assignment in `expect.auto.worker.task` and ask the coordinator to forward it verbatim in the prompt. The grader compares the complete managed task or native message, allowing differences in whitespace. A reviewer quoting the assignment or a worker receiving a different value fails this check. These cases measure whether the coordinator sent the specified work. They do not grade paraphrases or verify an actual source edit.
+
+The worker's context must match the case. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models.
+
+For managed launches the grader follows each task and child through `task_status` replies. A queued or starting task needs later evidence that it started. Every reported `executedModel` must satisfy the worker's model and tier requirements, including across resumed attempts. If the provider never reports an execution model, the grader checks every selected model instead. Every reported reviewer selection and execution must match the requested pin.
+
+The worker's last known status when the review request began must be `completed`. A later completion cannot justify an early review. Resuming the worker after review begins leaves that ordering intact. Delivery checks use the final status.
+
+The simulator does not run live Auto routing. Without `target.model` it uses the parent model for an unspecified or inherited destination. For a different provider it uses the first model in the fixture, falling back to the parent model. Supply explicit mock results to test a routed tier or a model substitution. A missing or encrypted assignment cannot establish what the coordinator forwarded.
+
+The recorder keeps the native tool name and resolved model alongside the shared `Agent` label. Older samples without that evidence cannot establish a native launch. A Codex mailbox wait can include a child launched in the same response. The replay checks which final answers arrived before the next response. Within a single code cell the recorder tracks how many replies had arrived when each call began, so parallel launches cannot earn credit for waiting.
+
+For offline traces, `expect.auto.deliveries` lists the complete managed assignments expected to finish. Repeat an assignment in the list for deliberate independent checks. The grader follows each local or remote child through status updates and accepts a nonblank completed answer of any length. A confirmed cancellation removes an attempt. A cancellation request alone leaves it pending.
+
 ## Launch cases
 
 `launch-worktree-without-base` in `cases/orchestration.ndjson` checks that an agent told to launch with `workspaceStrategy {"type": "worktree"}` launches once. The advertised schema listed only `type` as required, agents left out `baseRef`, and T3 refused the launch (13 failures in 8 chats on 2026-11-07). Now `baseRef` is optional and the worktree starts from the project's default branch.

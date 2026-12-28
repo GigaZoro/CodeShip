@@ -1169,6 +1169,58 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
   },
 );
 
+it.effect("a review looks for another provider than the one its parent run used (AB#20440)", () => {
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const reviewed: Array<ProviderInstanceId | undefined> = [];
+  const author = ProviderInstanceId.make("codex_work");
+  const parentRunId = RunId.make("run:thread-management:author");
+  // A person's message queued for another provider already set what the thread picks and shows.
+  const queued = { instanceId: ProviderInstanceId.make("claude_max"), model: "claude-opus-5-6" };
+  const layer = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: {
+        [author]: { driver: "codex", enabled: true },
+        [queued.instanceId]: { driver: "claudeAgent", enabled: true },
+      },
+    }),
+    {
+      started: true,
+      activeRunId: parentRunId,
+      runs: () => [{ id: parentRunId, ordinal: 1, providerInstanceId: author }],
+      modelSelection: queued,
+      latestRunModelSelection: queued,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({}),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: ({ reviewOfInstanceId }) => {
+          reviewed.push(reviewOfInstanceId);
+          return Effect.fail(new AutoQuotaRouting.QuotaRouteUnavailable({ message: "stop here" }));
+        },
+      }),
+    },
+  )(dispatched);
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* Effect.flip(
+      threads.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make("command:review-of-author"),
+        parentThreadId: ThreadId.make("thread:thread-management:chokepoint"),
+        parentRunId,
+        parentNodeId: NodeId.make("node:review-of-author"),
+        task: "Review the diff.",
+        role: "review",
+        modelSelection: { ...queued, quotaAwareAuto: true },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }),
+    );
+    expect(reviewed).toEqual([author]);
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect.each([
   { name: "offers a task's saved fallbacks to routing for a chat that already ran", started: true },
   { name: "leaves a task's first run in a new chat to the launch check", started: false },
@@ -1556,6 +1608,20 @@ it.effect(
     const ranOn = { instanceId: codexSpare, model: "test", quotaAwareAuto: true };
     const queuedId = RunId.make("run:thread-management:needs-auto-route");
     const requested = { instanceId: codexSpare, model: "edited" };
+    const waiting = {
+      id: queuedId,
+      ordinal: 4,
+      status: "queued",
+      queueHeld: true,
+      queueNeedsAutoRoute: true,
+      modelSelection: requested,
+    } as const;
+    const owner = {
+      id: RunId.make("run:thread-management:started"),
+      ordinal: 1,
+      autoRoute: { selection: { instanceId: codexSpare, model: "test" } },
+    } as Partial<OrchestrationV2Run>;
+    let runs: Array<Partial<OrchestrationV2Run>> = [owner, waiting];
     let funded = true;
     const destinations: Array<string | undefined> = [];
     const limits: Array<AutoRoutingConstraints | undefined> = [];
@@ -1570,17 +1636,9 @@ it.effect(
       }),
       {
         started: true,
-        modelSelection: { ...ranOn, instanceId: codexWork },
+        modelSelection: ranOn,
         latestRunModelSelection: ranOn,
-        runs: () => [
-          {
-            id: queuedId,
-            status: "queued",
-            queueHeld: true,
-            queueNeedsAutoRoute: true,
-            modelSelection: requested,
-          },
-        ],
+        runs: () => runs,
         autoRouteOwnerRunId: RunId.make("run:thread-management:started"),
         quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
           withAdmission: (effect) => effect,
@@ -1686,6 +1744,16 @@ it.effect(
       expect(dispatched[2]).toMatchObject({
         continuationAutoRoute: { selection: { instanceId: codexWork } },
       });
+      // Older servers can leave an Auto resume ahead of the message that still needs a route.
+      const staleId = RunId.make("run:stale");
+      const stale = {
+        ...waiting,
+        id: staleId,
+        ordinal: 2,
+        manualContinuationOfRunId: RunId.make("run:superseded"),
+      };
+      const latest = { id: RunId.make("run:newer"), status: "interrupted", ordinal: 3 } as const;
+      runs = [stale, latest, waiting];
       for (const type of ["queue.resume", "queued-run.start"] as const) {
         const request = {
           commandId: CommandId.make(`retry:${type}`),
@@ -1715,6 +1783,26 @@ it.effect(
         .pipe(Effect.flip);
       expect(rejected._tag).toBe("OrchestratorAutoRouteUnavailableError");
       expect(dispatched).toHaveLength(5);
+      runs = [stale, latest];
+      for (const type of ["queue.resume", "queued-run.start"] as const) {
+        const request = {
+          commandId: CommandId.make(`stale:${type}`),
+          threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        };
+        const command =
+          type === "queue.resume" ? { type, ...request } : { type, ...request, runId: staleId };
+        yield* threads.dispatch(command);
+        expect(dispatched.at(-1)).toEqual(command);
+      }
+      expect(destinations).toHaveLength(5);
+      funded = true;
+      runs = [latest, { ...waiting, manualContinuationOfRunId: latest.id }];
+      yield* threads.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("retry:current-resume"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+      });
+      expect(dispatched.at(-1)).toMatchObject({ queuedAutoRoute: { runId: queuedId } });
     }).pipe(Effect.provide(layerTest));
   },
 );
@@ -2516,6 +2604,7 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
     const head = "a".repeat(40);
     const subject = { head, path: "/checkout/candidate" };
     let checkoutHead = head;
+    let failedWrite = false;
     const submitted: Array<unknown> = [];
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(
@@ -2529,9 +2618,7 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
           Layer.provide(
             Layer.mock(WorkspaceGuard.WorkspaceGuard)({
               reviewCheckoutProblem: (target) =>
-                Effect.sync(() =>
-                  target.head === checkoutHead ? null : "The review target HEAD moved.",
-                ),
+                Effect.sync(() => (target.head === checkoutHead ? null : "target_head_moved")),
             }),
           ),
           Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
@@ -2557,8 +2644,15 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
                       }) as never,
                 ),
               dispatch: (command) =>
-                Effect.sync(() => {
+                Effect.gen(function* () {
                   submitted.push(command);
+                  if (failedWrite) {
+                    return yield* new Orchestrator.OrchestratorDispatchError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      cause: "Run restarted while its result was checked.",
+                    });
+                  }
                   return { sequence: 1, storedEvents: [] } as never;
                 }),
             }),
@@ -2569,18 +2663,24 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
       ),
     );
     checkoutHead = "b".repeat(40);
-    const result = yield* service
-      .submitRunOutput({
-        threadId,
-        commandId: CommandId.make("command:shared-review-moved"),
-        json: JSON.stringify({ verdict: "approved", head }),
-      })
-      .pipe(Effect.result);
-    expect(result).toMatchObject({
-      _tag: "Failure",
-      failure: { problem: "The review target HEAD moved." },
-    });
-    expect(submitted).toEqual([]);
+    const submit = () =>
+      service
+        .submitRunOutput({
+          threadId,
+          commandId: CommandId.make("command:shared-review-moved"),
+          json: JSON.stringify({ verdict: "approved", head }),
+        })
+        .pipe(Effect.flip);
+    const refusal = yield* submit();
+    expect(refusal.message).toContain(`The review target HEAD moved from ${head}.`);
+    expect(refusal.message).toContain("No verdict can be recorded");
+    expect(refusal.message).toContain("Do not retry");
+    expect(refusal.message).toContain("Report the reason in your final message");
+    expect(submitted).toMatchObject([
+      { type: "run.review.refuse", runId, head, reason: "target_head_moved" },
+    ]);
+    failedWrite = true;
+    expect((yield* submit()).message).toBe(refusal.message);
   }),
 );
 
@@ -3818,6 +3918,207 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
     });
   }).pipe(Effect.provide(layer));
 });
+
+const claudeRoute = {
+  driver: "claudeAgent",
+  model: "claude-opus-5-6",
+  shown: [{ id: "effort", value: "max" }],
+  held: [{ id: "effort", value: "high" }],
+  proven: [{ id: "effort", value: "high" }],
+  inventory: "measured",
+} as const;
+it.effect.each([
+  {
+    scenario: "stays on the route its owner run proved",
+    owner: "proves the pick",
+    ...claudeRoute,
+  },
+  { scenario: "gets a new route when its owner run is gone", owner: "missing", ...claudeRoute },
+  {
+    // Only an ACP agent reports that it left its mode, and its other options stay as they were.
+    scenario: "gets a new route when its agent changed mode since",
+    owner: "proves another mode",
+    driver: "acpRegistry",
+    model: "default",
+    shown: [
+      { id: "mode", value: "yolo" },
+      { id: "thought_level", value: "high" },
+    ],
+    held: [
+      { id: "mode", value: "default" },
+      { id: "thought_level", value: "high" },
+    ],
+    proven: [
+      { id: "mode", value: "yolo" },
+      { id: "thought_level", value: "high" },
+    ],
+    // An ACP agent reports no usage windows.
+    inventory: "unknown",
+  } as const,
+])(
+  "a started Auto message $scenario (AB#20440)",
+  ({ owner, driver, model, shown, held, proven, inventory }) => {
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const checked: ModelSelection[] = [];
+    const required: Array<ModelSelection["options"]> = [];
+    const presented = { instanceId: ProviderInstanceId.make("shown"), model, options: shown };
+    const saved = { instanceId: ProviderInstanceId.make("held"), model, options: held };
+    const silentCompaction = RunId.make("run:silent-compaction");
+    const decision = {
+      version: 1,
+      selection: saved,
+      driver: ProviderDriverKind.make(driver),
+      workClass: "interactive",
+      reason: "only_available",
+      entitlement: "held-plan",
+      decidedAt: "2026-12-26T12:00:00Z",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory,
+    } as const;
+    const route = { ...decision, selection: { ...saved, options: proven } };
+    const layer = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [presented.instanceId]: { driver, enabled: true },
+          [saved.instanceId]: { driver, enabled: true },
+        },
+      }),
+      {
+        started: true,
+        tailRunId: silentCompaction,
+        autoRouteOwnerRunId: silentCompaction,
+        runs: () =>
+          owner === "missing" ? [] : [{ id: silentCompaction, ordinal: 2, autoRoute: route }],
+        modelSelection: { ...saved, quotaAwareAuto: true },
+        latestRunModelSelection: presented,
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          getAutoRoutingConstraints: () => Effect.undefined,
+          routeStartedAuto: ({ selection }) => {
+            checked.push(selection);
+            return Effect.succeed({ kind: "stay", selection });
+          },
+        }),
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          select: ({ requiredOptions }) => {
+            required.push(requiredOptions);
+            return Effect.succeed(decision);
+          },
+        }),
+      },
+    )(dispatched);
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:after-silent-compaction"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:after-silent-compaction"),
+        modelSelection: { ...presented, quotaAwareAuto: true },
+        text: "Continue",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      expect(checked).toEqual([saved]);
+      expect(dispatched).toMatchObject([{ modelSelection: saved }]);
+      // Admission and the provider start accept a message that stays only on an exact proof.
+      expect("autoRoute" in dispatched[0]!).toBe(owner !== "proves the pick");
+      // A new route on the same account keeps the options the chat holds.
+      expect(required).toEqual(owner === "proves the pick" ? [] : [saved.options]);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "an Auto message from a composer that shows an older account asks no options of the next one (AB#20440)",
+  () => {
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const required: Array<ModelSelection["options"]> = [];
+    const claude = ProviderInstanceId.make("claude_main");
+    const codexLimited = ProviderInstanceId.make("codex_limited");
+    const codexSpare = ProviderInstanceId.make("codex_spare");
+    const silentCompaction = RunId.make("run:silent-compaction");
+    const compacted = { instanceId: codexLimited, model: "gpt-6.3-astra" };
+    const rerouted = { instanceId: codexSpare, model: "gpt-6.3-astra" };
+    const decision = (selection: ModelSelection) => ({
+      version: 1 as const,
+      selection,
+      driver: ProviderDriverKind.make("codex"),
+      workClass: "interactive" as const,
+      reason: "only_available" as const,
+      entitlement: "codex-plan",
+      decidedAt: "2026-12-27T12:00:00Z",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory: "measured" as const,
+    });
+    const layer = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [claude]: { driver: "claudeAgent", enabled: true },
+          [codexLimited]: { driver: "codex", enabled: true },
+          [codexSpare]: { driver: "codex", enabled: true },
+        },
+      }),
+      {
+        started: true,
+        tailRunId: silentCompaction,
+        autoRouteOwnerRunId: silentCompaction,
+        runs: () => [{ id: silentCompaction, ordinal: 2, autoRoute: decision(compacted) }],
+        modelSelection: { ...compacted, quotaAwareAuto: true },
+        latestRunModelSelection: {
+          instanceId: claude,
+          model: "claude-opus-5-6",
+          options: [{ id: "effort", value: "xhigh" }],
+        },
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          getAutoRoutingConstraints: () => Effect.undefined,
+          routeStartedAuto: () => Effect.succeed({ kind: "reroute" }),
+        }),
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          select: ({ requiredOptions }) => {
+            required.push(requiredOptions);
+            return Effect.succeed(decision(rerouted));
+          },
+        }),
+      },
+    )(dispatched);
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:stale-composer"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:stale-composer"),
+        modelSelection: {
+          instanceId: claude,
+          model: "claude-opus-5-6",
+          // The composer adds the off state of a toggle the run never recorded.
+          options: [
+            { id: "effort", value: "xhigh" },
+            { id: "fastMode", value: false },
+          ],
+          quotaAwareAuto: true,
+        },
+        text: "Continue",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      expect(required).toEqual([undefined]);
+      expect(dispatched).toMatchObject([
+        { modelSelection: rerouted, autoRoute: { selection: rerouted } },
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
 
 it.effect(
   "sendToThread still rejects a manual continuation whose notification item is missing",

@@ -311,6 +311,13 @@ patchedDependencies:
   "@vitest/browser@5.1.1": patches/@vitest__browser@5.1.1.patch
   # Hermes cannot parse the computed import for optional external codecs. Built-in ZIP codecs still work.
   "@zip.js/zip.js@2.25.0": patches/@zip.js__zip.js@2.25.0.patch
+  # Patched lint-staged 17.6.2 for `vp staged --no-stash`: three-way restore on a copy of the index
+  # carrying back only conflicts, literal pathspecs and POSIX backslashes, whole-output UTF-8
+  # decoding with stream-read/EPIPE/non-UTF-8-name/pre-hide-obstruction refusal, `--no-textconv`
+  # and typechange `T` status parsing, backup-off `--hide-unstaged`/first-commit restore, and
+  # verified `backupKept` / `git stash apply --index` recovery hints (docs/operations/development.md,
+  # scripts/pre-commit.test.ts).
+  vite-plus@1.8.0: patches/vite-plus@1.8.0.patch
 
 # Unmet peers fail resolution, so a pin outside a dependency's peer range is
 # caught when the lockfile changes instead of scrolling past as a warning.

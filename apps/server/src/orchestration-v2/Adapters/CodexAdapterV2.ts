@@ -110,7 +110,7 @@ import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { sleepAwake } from "@t3tools/shared/AwakeTime";
 import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
-import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
+import { CHATGPT_APP_CAP_CODE, modelHoldScope } from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import {
@@ -199,7 +199,6 @@ import { backgroundWorkNotification } from "@t3tools/provider-core/server/notifi
 import {
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
   makeProviderFailure,
-  modelHoldScope,
   makeProviderFailureTurnItem,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,

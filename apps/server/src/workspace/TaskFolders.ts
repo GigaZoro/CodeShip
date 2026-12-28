@@ -11,6 +11,7 @@ import {
 import {
   linkOriginIsFenced,
   type OrchestrationV2LinkOrigin,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProjectTrackedFolder } from "@t3tools/contracts/project";
 import {
@@ -265,17 +266,30 @@ export const projectCommandsForAgent = (
   modes: {
     readonly runtimeMode: RuntimeMode;
     readonly interactionMode: ProviderInteractionMode;
-  },
+  } | null,
   maxRuntimeMode: RuntimeMode | undefined,
 ): ProjectCommands => {
   const link = projectCommandsForLink(origin);
   if (link !== "permitted") return link;
-  return modes.runtimeMode === "full-access" &&
+  return modes?.runtimeMode === "full-access" &&
     !isRuntimeModeAbove(modes.runtimeMode, maxRuntimeMode) &&
     modes.interactionMode === "default"
     ? "permitted"
     : "agent-below-full-access";
 };
+
+/** A deleted or unreadable requesting thread cannot authorize project code. */
+export const projectCommandsForRequester = <E>(
+  origin: OrchestrationV2LinkOrigin | undefined,
+  requester: Effect.Effect<OrchestrationV2ThreadShell | null, E>,
+  maxRuntimeMode: RuntimeMode | undefined,
+) =>
+  requester.pipe(
+    Effect.orElseSucceed(() => null),
+    Effect.map((shell) =>
+      projectCommandsForAgent(origin, shell?.deletedAt === null ? shell : null, maxRuntimeMode),
+    ),
+  );
 
 /** Only `layoutCommand` makes one, so nothing runs that was not checked there. */
 const cleared: unique symbol = Symbol("t3/workspace/TaskFolders/cleared");

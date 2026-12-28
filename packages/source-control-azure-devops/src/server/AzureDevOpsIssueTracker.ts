@@ -15,6 +15,7 @@ import {
   type IssueEvent,
   type IssueInvolvement,
   type IssueLinkedPullRequest,
+  type IssueState,
   IssueTrackerKind,
   type IssueViewerPermissions,
 } from "@t3tools/contracts/issue";
@@ -35,6 +36,7 @@ import {
   pullRequestNumberOf,
   type AzureDevOpsWorkItem,
   type ClosedStates,
+  type WorkItemTypes,
 } from "./azureDevOpsIssueJson.ts";
 import { decodePullRequestJson } from "./azureDevOpsPullRequestJson.ts";
 
@@ -72,7 +74,7 @@ const REST_API_VERSION = "7.1";
 const PAGE_SIZE = 100;
 /** Queue wait included; under the service's link deadline, so the failure names Azure DevOps. */
 const LINK_TIMEOUT_MS = 15_000;
-const CLOSED_STATES_TTL = Duration.minutes(10);
+const WORK_ITEM_TYPES_TTL = Duration.minutes(10);
 /** Updates are read a page per `az` process, oldest first, so a long history is bounded. */
 const UPDATE_PAGE_LIMIT = 5;
 /** Linked pull requests are read one `az` process each, so a work item's links are bounded. */
@@ -91,6 +93,7 @@ const LIST_FIELDS = [
   "System.CommentCount",
   "System.Tags",
   "System.TeamProject",
+  "System.WorkItemType",
   "Microsoft.VSTS.Common.ClosedDate",
 ];
 
@@ -184,6 +187,14 @@ function stateClause(state: "all" | "open" | "closed", closedStates: ClosedState
   }
 }
 
+/** The item's state as its own type lists it, so the category is the one that type gives the name. */
+function ownState(
+  states: ReadonlyArray<IssueState>,
+  item: Pick<AzureDevOpsWorkItem, "state">,
+): IssueState {
+  return states.find((state) => state.name === item.state.name) ?? item.state;
+}
+
 /** `<iso date the list is sorted by>|<id>` of the last row handed over, where the next page starts. */
 function parseCursor(cursor: string): { readonly date: string; readonly id: number } | null {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\|([1-9]\d{0,9})$/.exec(cursor);
@@ -236,13 +247,10 @@ export const make: Effect.Effect<
   const unreadable = (operation: string, cause: unknown) =>
     refused(operation, `Azure DevOps returned an unreadable ${operation} response.`, cause);
 
-  const notFound = (operation: string) =>
-    new IssueTrackerError({
-      tracker: KIND,
-      operation,
-      reason: "not-found",
-      detail: "Azure DevOps could not find the requested work item.",
-    });
+  const notFound = (
+    operation: string,
+    detail = "Azure DevOps could not find the requested work item.",
+  ) => new IssueTrackerError({ tracker: KIND, operation, reason: "not-found", detail });
 
   const scoped = (
     operation: string,
@@ -349,15 +357,14 @@ export const make: Effect.Effect<
     });
   }, Effect.scoped);
 
-  const workItemTypes = (input: {
+  const readWorkItemTypes = (input: {
     readonly cwd: string;
-    readonly operation: string;
     readonly organization: string;
     readonly project: string;
   }) =>
     read({
       cwd: input.cwd,
-      operation: input.operation,
+      operation: "workItemTypes",
       // Form layouts can exceed the CLI output cap; only workflow metadata is needed.
       args: [
         ...invokeArgs({ ...input, resource: "workitemtypes" }),
@@ -367,23 +374,58 @@ export const make: Effect.Effect<
       decode: decodeAs(decodeTypes),
     }).pipe(Effect.map((types) => types.value));
 
-  // Shares one in-flight workflow read per project; only a success replaces the cached states.
+  // Shares one in-flight workflow read per project; only a success replaces the cached types.
   const workflowReads = yield* Cache.makeWith(
     (key: string) => {
       const [cwd, organization, project] = JSON.parse(key) as [string, string, string];
-      return workItemTypes({ cwd, organization, project, operation: "listIssues" }).pipe(
-        Effect.map(closedStateNames),
-        Effect.tap((closed) => Cache.set(listClosedStates, key, closed)),
+      return readWorkItemTypes({ cwd, organization, project }).pipe(
+        Effect.tap((types) => Cache.set(workflows, key, types)),
       );
     },
     { capacity: Infinity, timeToLive: () => Duration.zero },
   );
-  // Each `az` call costs seconds of startup, and a project's states rarely change.
-  const listClosedStates: Cache.Cache<string, ClosedStates, IssueTrackerError> =
-    yield* Cache.makeWith((key: string) => Cache.get(workflowReads, key), {
+  // Each `az` call costs seconds of startup, and a project's workflow rarely changes.
+  const workflows: Cache.Cache<string, WorkItemTypes, IssueTrackerError> = yield* Cache.makeWith(
+    (key: string) => Cache.get(workflowReads, key),
+    {
       capacity: 256,
-      timeToLive: (exit) => (Exit.isSuccess(exit) ? CLOSED_STATES_TTL : Duration.zero),
-    });
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? WORK_ITEM_TYPES_TTL : Duration.zero),
+    },
+  );
+  const workItemTypes = (
+    input: { readonly cwd: string; readonly organization: string; readonly project: string },
+    options?: { readonly refresh: boolean },
+  ) =>
+    Cache.get(
+      options?.refresh === true ? workflowReads : workflows,
+      JSON.stringify([input.cwd, input.organization, input.project]),
+    );
+
+  /** Work items by id. One that was deleted, or never existed, is left out of the answer. */
+  const workItems = (input: {
+    readonly cwd: string;
+    readonly operation: string;
+    readonly organization: string;
+    readonly project: string;
+    readonly ids: ReadonlyArray<number>;
+    readonly closed: ClosedStates;
+  }) =>
+    invokeWithBody({
+      cwd: input.cwd,
+      operation: input.operation,
+      // az resolves `wit/workitems` to the create route (`workitems/${type}`)
+      // and fails before sending; `workitemsbatch` has a single route.
+      args: invokeArgs({ ...input, resource: "workitemsbatch", method: "POST" }),
+      // Without `omit`, one missing id fails the request for all of them.
+      body: { ids: input.ids, fields: LIST_FIELDS, errorPolicy: "omit" },
+    }).pipe(
+      Effect.flatMap((raw) => {
+        const decoded = decodeWorkItemsJson(raw, input.closed);
+        return Result.isSuccess(decoded)
+          ? Effect.succeed(decoded.success)
+          : Effect.fail(unreadable(input.operation, decoded.failure));
+      }),
+    );
 
   const workItem = (input: {
     readonly cwd: string;
@@ -422,7 +464,13 @@ export const make: Effect.Effect<
       // answers too; the scope names a project, and an item outside it is not this scope's.
       Effect.filterOrFail(
         (item) => item.project?.toLowerCase() === input.project.toLowerCase(),
-        () => notFound(input.operation),
+        (item) =>
+          item.project === null
+            ? notFound(input.operation)
+            : notFound(
+                input.operation,
+                `Work item ${input.number} is in the project ${JSON.stringify(item.project)}, not ${JSON.stringify(input.project)}. Its link is ${item.url}.`,
+              ),
       ),
     );
 
@@ -618,12 +666,12 @@ export const make: Effect.Effect<
       const created = input.sort === "created";
       const dateField = created ? "[System.CreatedDate]" : "[System.ChangedDate]";
       return yield* scoped("listIssues", input).pipe(
-        Effect.flatMap((scope) => {
-          const key = JSON.stringify([input.cwd, scope.organization, scope.project]);
-          const refresh = cursor === undefined && input.refresh === true;
-          const closed = refresh ? Cache.get(workflowReads, key) : Cache.get(listClosedStates, key);
-          return closed.pipe(Effect.map((closed) => ({ scope, closed })));
-        }),
+        Effect.flatMap((scope) =>
+          workItemTypes(
+            { ...scope, cwd: input.cwd },
+            { refresh: cursor === undefined && input.refresh === true },
+          ).pipe(Effect.map((types) => ({ scope, closed: closedStateNames(types) }))),
+        ),
         Effect.flatMap(({ scope, closed }) =>
           invokeWithBody({
             cwd: input.cwd,
@@ -662,23 +710,13 @@ export const make: Effect.Effect<
             Effect.flatMap((ids) =>
               ids.length === 0
                 ? Effect.succeed({ items: [], nextCursor: null })
-                : invokeWithBody({
+                : workItems({
+                    ...scope,
                     cwd: input.cwd,
                     operation: "listIssues",
-                    // az resolves `wit/workitems` to the create route (`workitems/${type}`)
-                    // and fails before sending; `workitemsbatch` has a single route.
-                    args: invokeArgs({ ...scope, resource: "workitemsbatch", method: "POST" }),
-                    body: {
-                      ids: ids.slice(0, limit).map((row) => row.id),
-                      fields: LIST_FIELDS,
-                    },
+                    ids: ids.slice(0, limit).map((row) => row.id),
+                    closed,
                   }).pipe(
-                    Effect.flatMap((raw) => {
-                      const decoded = decodeWorkItemsJson(raw, closed);
-                      return Result.isSuccess(decoded)
-                        ? Effect.succeed(decoded.success)
-                        : Effect.fail(unreadable("listIssues", decoded.failure));
-                    }),
                     Effect.map((hydrated) => {
                       // The cursor is the last row WIQL sorted, so its order is restored.
                       const position = new Map(ids.map((row, index) => [String(row.id), index]));
@@ -705,7 +743,7 @@ export const make: Effect.Effect<
     getIssue: (input) =>
       target("getIssue", input).pipe(
         Effect.flatMap((scope) =>
-          workItemTypes({ ...scope, cwd: input.cwd, operation: "getIssue" }).pipe(
+          workItemTypes({ ...scope, cwd: input.cwd }).pipe(
             Effect.flatMap((types) => {
               const closed = closedStateNames(types);
               return workItem({ ...scope, cwd: input.cwd, operation: "getIssue", closed }).pipe(
@@ -723,8 +761,7 @@ export const make: Effect.Effect<
               ).pipe(
                 Effect.map(([conversation, events, links]) => ({
                   ...item,
-                  // Its type's own entry, so the category is the one that type gives the name.
-                  state: states.find((state) => state.name === item.state.name) ?? item.state,
+                  state: ownState(states, item),
                   states,
                   // Nothing cheap names the viewer here; the service already read it per host.
                   viewer: null,
@@ -738,6 +775,34 @@ export const make: Effect.Effect<
             ),
           ),
         ),
+      ),
+
+    getIssueSummaries: (input) =>
+      scoped("getIssueSummaries", input).pipe(
+        Effect.flatMap((scope) => {
+          const ids = input.keys.flatMap((key) => parseNumber(key) ?? []);
+          if (ids.length === 0) return Effect.succeed([]);
+          return workItemTypes({ ...scope, cwd: input.cwd }).pipe(
+            Effect.flatMap((types) =>
+              workItems({
+                ...scope,
+                cwd: input.cwd,
+                operation: "getIssueSummaries",
+                ids,
+                closed: closedStateNames(types),
+              }).pipe(
+                Effect.map((items) =>
+                  items.flatMap((item) =>
+                    // Ids are the organization's, so another project's item answers too.
+                    item.project?.toLowerCase() === scope.project.toLowerCase()
+                      ? [{ ...item, state: ownState(workItemStates(types, item), item) }]
+                      : [],
+                  ),
+                ),
+              ),
+            ),
+          );
+        }),
       ),
 
     getIssueLink: (input) =>
@@ -778,7 +843,7 @@ export const make: Effect.Effect<
       const bodyFollows = title.stdin !== undefined && body?.stdin !== undefined;
       return scoped("create", input).pipe(
         Effect.flatMap((scope) =>
-          workItemTypes({ ...scope, cwd: input.cwd, operation: "create" }).pipe(
+          workItemTypes({ ...scope, cwd: input.cwd }, { refresh: true }).pipe(
             Effect.flatMap((types) => {
               const names = types.flatMap((type) => (type.isDisabled ? [] : [type.name]));
               const type = CREATE_TYPES.find((name) => names.includes(name)) ?? names[0];
@@ -914,13 +979,22 @@ export const make: Effect.Effect<
         // `az` names a work item by id alone, so the read also proves the item is the scope's own.
         Effect.flatMap((scope) =>
           workItem({ ...scope, cwd: input.cwd, operation: "setState", closed: new Set() }).pipe(
-            Effect.flatMap((item) =>
-              workItemTypes({ ...scope, cwd: input.cwd, operation: "setState" }).pipe(
-                Effect.map((types) => workItemStates(types, item)),
-              ),
-            ),
+            Effect.flatMap((item) => {
+              const offers = (types: WorkItemTypes) =>
+                workItemStates(types, item).some((state) => state.name === input.state);
+              const project = { ...scope, cwd: input.cwd };
+              return workItemTypes(project).pipe(
+                Effect.map(offers),
+                // The state may be newer than the workflow this keeps.
+                Effect.flatMap((known) =>
+                  known
+                    ? Effect.succeed(true)
+                    : workItemTypes(project, { refresh: true }).pipe(Effect.map(offers)),
+                ),
+              );
+            }),
             Effect.filterOrFail(
-              (states) => states.some((state) => state.name === input.state),
+              (offered) => offered,
               () => refused("setState", `This work item has no "${input.state}" state.`),
             ),
             Effect.flatMap(() =>

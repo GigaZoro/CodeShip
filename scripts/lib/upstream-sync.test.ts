@@ -7,9 +7,10 @@ import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { list as listScenarios } from "e2e/runner";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import machineConfig from "../../machine-config.json" with { type: "json" };
 
-import { recordPass } from "../../.github/scripts/check-changed-receipt.cjs";
+import { recordPass, type CheckedTests } from "../../.github/scripts/check-changed-receipt.cjs";
 import {
   claimSyncLease,
   SYNC_LEASE_REF,
@@ -22,6 +23,7 @@ import {
   keepingLease,
   land,
   lockfileCheck,
+  planSuites,
   recordCheck,
   release,
   RUN_LIMIT_MS,
@@ -31,6 +33,7 @@ import {
   versionCollisionCheck,
   writeReleaseNote,
 } from "./upstream-sync.ts";
+import { discoverPackageConfiguredTests } from "./upstream-sync-suites.ts";
 
 const START = new Date("2026-11-16T07:00:00Z");
 /** Release notes with one bullet per `YYYY-MM-DD — Title` entry. */
@@ -180,14 +183,23 @@ function fixture(
 }
 
 /** The receipt check:changed records when it passes for `covers`. */
-function recordReceipt(worktree: string, covers: ReturnType<typeof checkCommand>["covers"]) {
-  recordPass(worktree, git(worktree, "rev-parse", `${covers.commit}^{tree}`), covers.base);
+function recordReceipt(
+  worktree: string,
+  covers: ReturnType<typeof checkCommand>["covers"],
+  tests?: CheckedTests,
+) {
+  recordPass(
+    worktree,
+    git(worktree, "rev-parse", `${covers.commit}^{tree}`),
+    covers.base,
+    tests && { commit: covers.commit, ...tests },
+  );
 }
 
 /** Step 7a passes for the checkout as it is. */
-function passCheck(worktree: string) {
+function passCheck(worktree: string, tests?: CheckedTests) {
   const { covers } = checkCommand(worktree, {});
-  recordReceipt(worktree, covers);
+  recordReceipt(worktree, covers, tests);
   recordCheck(worktree, covers);
 }
 
@@ -196,6 +208,29 @@ function fastForward(worktree: string, result: Awaited<ReturnType<typeof land>>)
   if (result.status !== "verify") throw new Error(`land answered ${result.status}, not verify`);
   git(worktree, "merge", "-q", "--ff-only", result.commit);
   return result.commit;
+}
+
+function managedSync() {
+  const repo = fixture({ seed: { "machine-config.json": "{}" } });
+  const home = NodePath.dirname(repo.sync);
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  writeFiles(home, {
+    ".agents/tools/review-receipt.mjs": `import fs from "node:fs";
+      export function findCoveringApproval(cwd, { base, head, item }) {
+        const receipt = JSON.parse(fs.readFileSync(new URL("../../review.json", import.meta.url)));
+        return { receipt, covered: item === null && receipt?.base === base && receipt.reviewed_commit === head };
+      }`,
+    "review.json": "null",
+  });
+  repo.addUpstreamCommits("Upstream cites AB#123");
+  begin(repo.sync, START);
+  passCheck(repo.sync);
+  const approve = () => {
+    const receipt = { base: repo.originMain(), reviewed_commit: repo.head(), verdict: "approved" };
+    writeFiles(home, { "review.json": JSON.stringify(receipt) });
+  };
+  return { ...repo, approve };
 }
 
 describe("upstream sync", () => {
@@ -211,6 +246,38 @@ describe("upstream sync", () => {
     passCheck(repo.sync);
     expect(await land(repo.sync, later(60))).toEqual({ status: "landed", commit: repo.head() });
     expect(repo.originMain()).toBe(repo.head());
+  });
+
+  it("reports missing approval for a managed sync and lands the reviewed merge", async () => {
+    const repo = managedSync();
+    const base = repo.originMain();
+    expect(await land(repo.sync, later(60))).toMatchObject({
+      status: "review-failed",
+      base,
+      commit: repo.head(),
+    });
+    expect(repo.originMain()).toBe(base);
+    repo.approve();
+    expect(await land(repo.sync, later(65))).toEqual({ status: "landed", commit: repo.head() });
+    expect(repo.originMain()).toBe(repo.head());
+  });
+
+  it("requires new approval for a managed sync after verify merges main", async () => {
+    const repo = managedSync();
+    repo.approve();
+    repo.advanceMain({ "elsewhere.txt": "new\n" });
+    const base = repo.originMain();
+    const commit = fastForward(repo.sync, await land(repo.sync, later(60)));
+    passCheck(repo.sync);
+    expect(await land(repo.sync, later(70))).toMatchObject({
+      status: "review-failed",
+      base,
+      commit,
+    });
+    expect(repo.originMain()).toBe(base);
+    repo.approve();
+    expect(await land(repo.sync, later(75))).toEqual({ status: "landed", commit });
+    expect(repo.originMain()).toBe(commit);
   });
 
   it("names the files upstream conflicts on as the checkout spells them", () => {
@@ -548,6 +615,14 @@ describe("upstream sync", () => {
       env: { CHECK_CHANGED_TIMEOUT: "3600", CHECK_CHANGED_SLOT_PRIORITY: "0" },
       covers: { commit: repo.head(), base: frozen },
     });
+  });
+
+  // With either one the check would run part of the sync, and its pass would cover all of it.
+  it("drops an inherited Windows part from the sync check", () => {
+    const repo = fixture();
+    begin(repo.sync, START);
+    const inherited = { T3_Windows_Check_Part: "tests", T3_WINDOWS_CHECK_TESTS: "a.test.ts" };
+    expect(checkCommand(repo.sync, inherited).env).toEqual(checkCommand(repo.sync, {}).env);
   });
 
   it("holds once three hours have passed, even when it could land", async () => {
@@ -1207,7 +1282,695 @@ it("runs the scenarios the upstream merge added or changed before it lands", () 
     "`vp run scenarios --target web <files>` without `--pass-with-no-tests`",
   );
   expect(verify).toContain("`node scripts/upstream-sync.ts check` (7a) scans every");
+  expect(verify).toContain("`node scripts/upstream-sync.ts suites <package dir>");
+  expect(verify).toContain("run 7d before 7a until AB#18564 lands");
   expect(land).toContain("7a to 7d pass");
+
+  const skill = NodeFS.readFileSync(
+    new URL("../../.agents/skills/upstream-sync/SKILL.md", import.meta.url),
+    "utf8",
+  );
+  const skillVerify = skill.slice(skill.indexOf("\n## 4. Translate and verify"));
+  expect(skillVerify).toContain("`node scripts/upstream-sync.ts scenarios`");
+  expect(skillVerify).toContain(
+    "`vp run scenarios --target web <files>` without `--pass-with-no-tests`",
+  );
+  expect(skillVerify).toContain("`node scripts/upstream-sync.ts suites <package dir>");
+  expect(skillVerify).toContain("Run step 7d before 7a until AB#18564 lands");
+  expect(skillVerify).not.toContain("`vp run check:changed --suites <package dir>");
+});
+
+describe("upstream sync suites (AB#18874)", () => {
+  it("propagates unexpected filesystem errors during worktree canonicalization", async () => {
+    const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    const spy = vi.spyOn(NodeFS.realpathSync, "native").mockImplementation(() => {
+      throw eacces;
+    });
+    try {
+      await expect(
+        discoverPackageConfiguredTests("/restricted/worktree", "apps/pkg", "vp test run"),
+      ).rejects.toThrow("permission denied");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("canonicalizes package directory aliases before deduplication and server timeout selection", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+
+    const plan = await planSuites(
+      repo.sync,
+      ["apps/server/.", "./apps/server/", "apps/web/../server", "apps/server"],
+      {},
+      { discoverConfiguredTests: () => ["apps/server/src/a.test.ts"] },
+    );
+    expect(plan.packages.map((entry) => entry.directory)).toEqual(["apps/server"]);
+    expect(plan.toRun).toEqual(["apps/server"]);
+    expect(plan.args).toEqual(["run", "check:changed", "--suites", "apps/server"]);
+    expect(plan.env.CHECK_CHANGED_TIMEOUT).toBe("7200");
+  });
+
+  it("preserves empty-suite failure semantics when discovery finds zero tests", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/strict-empty/package.json": JSON.stringify({
+          name: "@t3tools/strict-empty",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/strict-empty/integration/excluded.test.ts": "export {};\n",
+        "apps/allow-empty/package.json": JSON.stringify({
+          name: "@t3tools/allow-empty",
+          scripts: { test: "vp test run --passWithNoTests" },
+        }),
+        "apps/allow-empty/integration/excluded.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: [], skipped: [] });
+
+    const plan = await planSuites(
+      repo.sync,
+      ["apps/strict-empty", "apps/allow-empty"],
+      {},
+      { discoverConfiguredTests: () => [] },
+    );
+    expect(plan.packages).toEqual([
+      {
+        directory: "apps/strict-empty",
+        covered: false,
+        passedCount: 0,
+        skipped: [],
+        excluded: ["apps/strict-empty/integration/excluded.test.ts"],
+        uncovered: [],
+        emptySuiteFails: true,
+      },
+      {
+        directory: "apps/allow-empty",
+        covered: true,
+        passedCount: 0,
+        skipped: [],
+        excluded: ["apps/allow-empty/integration/excluded.test.ts"],
+        uncovered: [],
+      },
+    ]);
+    expect(plan.toRun).toEqual(["apps/strict-empty"]);
+    expect(plan.args).toEqual(["run", "check:changed", "--suites", "apps/strict-empty"]);
+  });
+
+  it("skips fully covered packages while separating host-skipped and config-excluded files, and runs uncovered packages with server timeout and lease priority", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+        "apps/server/src/host-only.test.ts": "export {};\n",
+        "apps/server/integration/excluded.test.ts": "export {};\n",
+        "apps/web/package.json": JSON.stringify({
+          name: "@t3tools/web",
+          scripts: { test: "vp test run --passWithNoTests --project unit --project browser" },
+        }),
+        "apps/web/src/ui.test.tsx": "export {};\n",
+        "apps/web/src/missing.test.tsx": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, {
+      passed: ["apps/server/src/a.test.ts", "apps/web/src/ui.test.tsx"],
+      skipped: ["apps/server/src/host-only.test.ts"],
+    });
+
+    const configuredByDir: Record<string, ReadonlyArray<string>> = {
+      "apps/server": ["apps/server/src/a.test.ts", "apps/server/src/host-only.test.ts"],
+      "apps/web": ["apps/web/src/ui.test.tsx", "apps/web/src/missing.test.tsx"],
+    };
+    const discover = (_worktree: string, dir: string) => configuredByDir[dir] ?? [];
+
+    const plan = await planSuites(
+      repo.sync,
+      ["apps/server", "apps/web/"],
+      {},
+      {
+        discoverConfiguredTests: discover,
+      },
+    );
+    expect(plan).toMatchObject({
+      recordValid: true,
+      toRun: ["apps/web"],
+      args: ["run", "check:changed", "--suites", "apps/web"],
+      packages: [
+        {
+          directory: "apps/server",
+          covered: true,
+          passedCount: 1,
+          skipped: ["apps/server/src/host-only.test.ts"],
+          excluded: ["apps/server/integration/excluded.test.ts"],
+          uncovered: [],
+        },
+        {
+          directory: "apps/web",
+          covered: false,
+          passedCount: 1,
+          skipped: [],
+          excluded: [],
+          uncovered: ["apps/web/src/missing.test.tsx"],
+        },
+      ],
+    });
+    expect(plan.env.CHECK_CHANGED_TIMEOUT).toBe("3600");
+
+    // When apps/server is uncovered, default timeout rises to 7200s (120 min) for the serial suite.
+    const serverUncovered = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: () => [
+          "apps/server/src/a.test.ts",
+          "apps/server/src/host-only.test.ts",
+          "apps/server/src/extra.test.ts",
+        ],
+      },
+    );
+    expect(serverUncovered.toRun).toEqual(["apps/server"]);
+    expect(serverUncovered.env.CHECK_CHANGED_TIMEOUT).toBe("7200");
+
+    // Inherited Windows check part variables must not narrow step 7b suite verification either.
+    const withWindowsPart = await planSuites(
+      repo.sync,
+      ["apps/web"],
+      { T3_Windows_Check_Part: "tests", T3_WINDOWS_CHECK_TESTS: "a.test.ts" },
+      { discoverConfiguredTests: discover },
+    );
+    expect(withWindowsPart.env).toEqual(plan.env);
+  });
+
+  it("invalidates recorded step 7a coverage when HEAD or the sync base moves", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    const discover = () => ["apps/server/src/a.test.ts"];
+
+    // 1. Advancing HEAD invalidates the recorded 7a commit.
+    commitFiles(repo.sync, { "apps/server/src/extra.ts": "export const x = 1;\n" }, "extra fix");
+    const movedHead = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: discover,
+      },
+    );
+    expect(movedHead.recordValid).toBe(false);
+    expect(movedHead.invalidReason).toMatch(/HEAD .* moved past recorded step 7a commit/);
+    expect(movedHead.toRun).toEqual(["apps/server"]);
+    expect(movedHead.packages[0]?.covered).toBe(false);
+
+    // 2. Re-checking at the new HEAD restores coverage, then moving base via `land -> verify` invalidates it.
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    expect(
+      (await planSuites(repo.sync, ["apps/server"], {}, { discoverConfiguredTests: discover }))
+        .toRun,
+    ).toEqual([]);
+
+    repo.advanceMain({ "other.txt": "main moved\n" });
+    const verify = await land(repo.sync, later(60));
+    fastForward(repo.sync, verify);
+    const movedBase = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: discover,
+      },
+    );
+    expect(movedBase.recordValid).toBe(false);
+    expect(movedBase.invalidReason).toMatch(/not current base/);
+    expect(movedBase.toRun).toEqual(["apps/server"]);
+
+    // 3. A pass whose receipt lists no test files, as an older check:changed leaves it, covers no package.
+    passCheck(repo.sync);
+    const withoutTests = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      { discoverConfiguredTests: discover },
+    );
+    expect(withoutTests.recordValid).toBe(false);
+    expect(withoutTests.invalidReason).toMatch(/lists no test files/);
+    expect(withoutTests.toRun).toEqual(["apps/server"]);
+
+    // 4. Replacing recorded step 7a coverage during discovery at the same commit and base must
+    // classify against the final snapshot rather than reusing pre-discovery coverage.
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    const replacedDuringDiscovery = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: async () => {
+          passCheck(repo.sync, { passed: [], skipped: [] });
+          return ["apps/server/src/a.test.ts"];
+        },
+      },
+    );
+    expect(replacedDuringDiscovery.recordValid).toBe(true);
+    expect(replacedDuringDiscovery.toRun).toEqual(["apps/server"]);
+    expect(replacedDuringDiscovery.packages).toEqual([
+      {
+        directory: "apps/server",
+        covered: false,
+        passedCount: 0,
+        skipped: [],
+        excluded: [],
+        uncovered: ["apps/server/src/a.test.ts"],
+      },
+    ]);
+
+    // 5. Advancing HEAD during asynchronous package discovery invalidates the 7a pass and discards
+    // all stale coverage-derived fields.
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    const movedDuringDiscovery = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: async () => {
+          commitFiles(
+            repo.sync,
+            { "apps/server/src/mid-discovery.ts": "export const y = 2;\n" },
+            "mid discovery",
+          );
+          return ["apps/server/src/a.test.ts"];
+        },
+      },
+    );
+    expect(movedDuringDiscovery.recordValid).toBe(false);
+    expect(movedDuringDiscovery.invalidReason).toMatch(
+      /HEAD .* moved past recorded step 7a commit/,
+    );
+    expect(movedDuringDiscovery.toRun).toEqual(["apps/server"]);
+    expect(movedDuringDiscovery.packages).toEqual([
+      {
+        directory: "apps/server",
+        covered: false,
+        passedCount: 0,
+        skipped: [],
+        excluded: [],
+        uncovered: ["apps/server/src/a.test.ts"],
+      },
+    ]);
+  });
+
+  it("keeps step 7a's coverage when another commit with the same tree and base passes with other test files", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+        "apps/server/src/b.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    const [a, b] = ["apps/server/src/a.test.ts", "apps/server/src/b.test.ts"];
+    const { covers } = checkCommand(repo.sync, {});
+    // As another worktree's check of the same files leaves it, in the receipts all worktrees share.
+    const passElsewhere = (tests: CheckedTests) => {
+      const tree = git(repo.sync, "rev-parse", `${covers.commit}^{tree}`);
+      const twin = git(repo.sync, "commit-tree", tree, "-p", covers.commit, "-m", "same tree");
+      recordReceipt(repo.sync, { ...covers, commit: twin }, tests);
+    };
+    const uncovered = async () => {
+      const plan = await planSuites(
+        repo.sync,
+        ["apps/server"],
+        {},
+        { discoverConfiguredTests: () => [a, b] },
+      );
+      return { valid: plan.recordValid, uncovered: plan.packages[0]?.uncovered };
+    };
+
+    // Between the check's pass and the sync's record of it: the sync's own test files are unknown.
+    recordReceipt(repo.sync, covers, { passed: [a], skipped: [] });
+    passElsewhere({ passed: [a, b], skipped: [] });
+    recordCheck(repo.sync, covers);
+    expect(await uncovered()).toEqual({ valid: false, uncovered: [a, b] });
+
+    // After it, in both directions.
+    passCheck(repo.sync, { passed: [a], skipped: [] });
+    passElsewhere({ passed: [a, b], skipped: [] });
+    expect(await uncovered()).toEqual({ valid: true, uncovered: [b] });
+    passCheck(repo.sync, { passed: [a, b], skipped: [] });
+    passElsewhere({ passed: [], skipped: [] });
+    expect(await uncovered()).toEqual({ valid: true, uncovered: [] });
+  });
+
+  it("skips spawning vp via the CLI when all requested packages are covered", () => {
+    const repo = fixture({
+      seed: {
+        "apps/pkg/package.json": JSON.stringify({
+          name: "@t3tools/pkg",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/pkg/vite.config.ts": 'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+        "apps/pkg/src/ok.test.ts": "export {};\n",
+        "apps/pkg/integration/excluded.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
+
+    const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const result = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      recordValid: true,
+      toRun: [],
+      ran: [],
+      packages: [
+        {
+          directory: "apps/pkg",
+          covered: true,
+          passedCount: 1,
+          skipped: [],
+          excluded: ["apps/pkg/integration/excluded.test.ts"],
+          uncovered: [],
+        },
+      ],
+    });
+  });
+
+  it("spawns check:changed --suites through the CLI for uncovered packages and propagates child exit codes", () => {
+    const markerDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-suites-cli-"));
+    onTestFinished(() => NodeFS.rmSync(markerDir, { recursive: true, force: true }));
+    const captureFile = NodePath.join(markerDir, "capture.json");
+    const vpCacheDir = NodePath.join(markerDir, "vp-cache");
+    const repo = fixture({
+      seed: {
+        ".gitignore": "node_modules/\n",
+        "package.json": JSON.stringify({
+          name: "suites-fixture",
+          private: true,
+          scripts: {
+            "check:changed": "node check-stub.mjs",
+          },
+        }),
+        "check-stub.mjs": [
+          'import fs from "node:fs";',
+          `fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.argv.slice(2), timeout: process.env.CHECK_CHANGED_TIMEOUT }));`,
+          'process.exit(Number(process.env.STUB_EXIT_CODE ?? "0"));',
+          "",
+        ].join("\n"),
+        "apps/pkg/package.json": JSON.stringify({
+          name: "@t3tools/pkg",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/pkg/vite.config.ts": 'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+        "apps/pkg/src/ok.test.ts": "export {};\n",
+        "apps/pkg/src/uncovered.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
+
+    const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env, VITE_CACHE_PATH: vpCacheDir };
+    delete baseEnv.CHECK_CHANGED_TIMEOUT;
+    delete baseEnv.CHECK_CHANGED_SLOT_PRIORITY;
+
+    const passed = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: { ...baseEnv, STUB_EXIT_CODE: "0" },
+    });
+    expect(passed.status, passed.stdout + passed.stderr).toBe(0);
+    const passedLines = passed.stdout.trim().split(/\r?\n/);
+    expect(JSON.parse(passedLines.at(-1)!)).toMatchObject({
+      recordValid: true,
+      toRun: ["apps/pkg"],
+      ran: ["apps/pkg"],
+      exitCode: 0,
+    });
+    expect(JSON.parse(NodeFS.readFileSync(captureFile, "utf8"))).toEqual({
+      argv: ["--suites", "apps/pkg"],
+      timeout: "3600",
+    });
+
+    const overridden = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: { ...baseEnv, CHECK_CHANGED_TIMEOUT: "900", STUB_EXIT_CODE: "0" },
+    });
+    expect(overridden.status, overridden.stdout + overridden.stderr).toBe(0);
+    expect(JSON.parse(NodeFS.readFileSync(captureFile, "utf8"))).toEqual({
+      argv: ["--suites", "apps/pkg"],
+      timeout: "900",
+    });
+
+    const failed = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: { ...baseEnv, STUB_EXIT_CODE: "7" },
+    });
+    expect(failed.status, failed.stdout + failed.stderr).toBe(7);
+    const failedLines = failed.stdout.trim().split(/\r?\n/);
+    expect(JSON.parse(failedLines.at(-1)!)).toMatchObject({
+      toRun: ["apps/pkg"],
+      ran: ["apps/pkg"],
+      exitCode: 7,
+    });
+  });
+
+  it("flushes large (>100 KiB) piped CLI JSON summaries without truncation on both covered and uncovered paths", () => {
+    const markerDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-suites-large-"));
+    onTestFinished(() => NodeFS.rmSync(markerDir, { recursive: true, force: true }));
+    const vpCacheDir = NodePath.join(markerDir, "vp-cache");
+    const excludedFiles: Record<string, string> = {};
+    for (let index = 0; index < 2000; index += 1) {
+      excludedFiles[
+        `apps/pkg/integration/long-excluded-suite-name-${String(index).padStart(4, "0")}.test.ts`
+      ] = "export {};\n";
+    }
+    const repo = fixture({
+      seed: {
+        ".gitignore": "node_modules/\n",
+        "package.json": JSON.stringify({
+          name: "suites-large-fixture",
+          private: true,
+          scripts: { "check:changed": "node check-stub.mjs" },
+        }),
+        "check-stub.mjs": "process.exitCode = 0;\n",
+        "apps/pkg/package.json": JSON.stringify({
+          name: "@t3tools/pkg",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/pkg/vite.config.ts": 'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+        "apps/pkg/src/ok.test.ts": "export {};\n",
+        ...excludedFiles,
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env, VITE_CACHE_PATH: vpCacheDir };
+    delete baseEnv.CHECK_CHANGED_TIMEOUT;
+    delete baseEnv.CHECK_CHANGED_SLOT_PRIORITY;
+
+    // 1. Covered-only path (>100 KiB JSON stdout piped directly).
+    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
+    const coveredRun = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    expect(coveredRun.status, coveredRun.stderr).toBe(0);
+    expect(Buffer.byteLength(coveredRun.stdout, "utf8")).toBeGreaterThan(100_000);
+    const coveredJson = JSON.parse(coveredRun.stdout.trim()) as {
+      readonly ran: ReadonlyArray<string>;
+      readonly packages: ReadonlyArray<{ readonly excluded: ReadonlyArray<string> }>;
+    };
+    expect(coveredJson.ran).toEqual([]);
+    expect(coveredJson.packages[0]?.excluded).toHaveLength(2000);
+
+    // 2. Uncovered path (>100 KiB JSON stdout after child suite finishes).
+    passCheck(repo.sync, { passed: [], skipped: [] });
+    const uncoveredRun = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    expect(uncoveredRun.status, uncoveredRun.stderr).toBe(0);
+    const uncoveredLine = uncoveredRun.stdout.trim().split(/\r?\n/).at(-1)!;
+    expect(Buffer.byteLength(uncoveredLine, "utf8")).toBeGreaterThan(100_000);
+    const uncoveredJson = JSON.parse(uncoveredLine) as {
+      readonly ran: ReadonlyArray<string>;
+      readonly exitCode: number;
+      readonly packages: ReadonlyArray<{ readonly excluded: ReadonlyArray<string> }>;
+    };
+    expect(uncoveredJson.ran).toEqual(["apps/pkg"]);
+    expect(uncoveredJson.exitCode).toBe(0);
+    expect(uncoveredJson.packages[0]?.excluded).toHaveLength(2000);
+  });
+
+  it("discovers real Vitest package configs including root-config packages and server excludes", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const serverConfigured = await discoverPackageConfiguredTests(repoRoot, "apps/server");
+    expect(serverConfigured).toContain("apps/server/src/mcp/WorktreeMcpService.test.ts");
+    expect(serverConfigured).not.toContain(
+      "apps/server/integration/upgradeChaos.integration.test.ts",
+    );
+
+    const borrowedConfig = await discoverPackageConfiguredTests(
+      repoRoot,
+      "packages/source-control-tanstack-source",
+    );
+    expect(borrowedConfig.length).toBeGreaterThan(0);
+    expect(
+      borrowedConfig.every((file) => file.startsWith("packages/source-control-tanstack-source/")),
+    ).toBe(true);
+  });
+
+  it.skipIf(!symlinksSupported)(
+    "leaves a linked test file uncovered when only the file it links to passed",
+    async () => {
+      const [target, link] = ["apps/pkg/src/target.test.ts", "apps/pkg/src/link.test.ts"];
+      const repo = fixture({
+        seed: {
+          "apps/pkg/package.json": JSON.stringify({
+            name: "@t3tools/pkg",
+            scripts: { test: "vp test run" },
+          }),
+          "apps/pkg/vite.config.ts":
+            'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+          [target]: "export {};\n",
+        },
+      });
+      expect(begin(repo.sync, START).status).toBe("merged");
+      NodeFS.symlinkSync("target.test.ts", NodePath.join(repo.sync, link));
+      git(repo.sync, "-c", "core.symlinks=true", "add", link);
+      git(repo.sync, "commit", "-q", "-m", "link a test file");
+
+      passCheck(repo.sync, { passed: [target], skipped: [] });
+      expect((await planSuites(repo.sync, ["apps/pkg"], {})).packages).toEqual([
+        {
+          directory: "apps/pkg",
+          covered: false,
+          passedCount: 1,
+          skipped: [],
+          excluded: [],
+          uncovered: [link],
+        },
+      ]);
+
+      passCheck(repo.sync, { passed: [link, target], skipped: [] });
+      expect((await planSuites(repo.sync, ["apps/pkg"], {})).packages).toMatchObject([
+        { covered: true, passedCount: 2, uncovered: [] },
+      ]);
+    },
+  );
+
+  describe("when a package's test config writes to the environment", () => {
+    const changesEnv = [
+      'process.env.SYNC_SUITES_ADDED = "1";',
+      'process.env.SYNC_SUITES_CHANGED = "after";',
+      "delete process.env.SYNC_SUITES_DELETED;",
+      'process.env.CHECK_CHANGED_TIMEOUT = "17";',
+    ];
+    const envFixture = (changingConfigEnd: string) => {
+      const manifest = JSON.stringify({ scripts: { test: "vp test run" } });
+      const repo = fixture({
+        seed: {
+          "apps/changes-env/package.json": manifest,
+          "apps/changes-env/vite.config.ts": [...changesEnv, changingConfigEnd, ""].join("\n"),
+          "apps/changes-env/src/own.test.ts": "export {};\n",
+          "apps/reads-env/package.json": manifest,
+          "apps/reads-env/vite.config.ts": [
+            "const { SYNC_SUITES_ADDED, SYNC_SUITES_CHANGED, SYNC_SUITES_DELETED } = process.env;",
+            'const asGiven = !SYNC_SUITES_ADDED && SYNC_SUITES_CHANGED === "before" && SYNC_SUITES_DELETED;',
+            'export default { test: { include: [asGiven ? "src/usual.test.ts" : "src/other.test.ts"] } };',
+            "",
+          ].join("\n"),
+          "apps/reads-env/src/usual.test.ts": "export {};\n",
+          "apps/reads-env/src/other.test.ts": "export {};\n",
+        },
+      });
+      expect(begin(repo.sync, START).status).toBe("merged");
+      vi.stubEnv("SYNC_SUITES_ADDED", undefined);
+      vi.stubEnv("SYNC_SUITES_CHANGED", "before");
+      vi.stubEnv("SYNC_SUITES_DELETED", "given");
+      vi.stubEnv("CHECK_CHANGED_TIMEOUT", undefined);
+      return repo;
+    };
+
+    // Names only: a failure prints them, and an environment can hold credentials.
+    const changedNames = (before: NodeJS.ProcessEnv, after: NodeJS.ProcessEnv) =>
+      [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
+        (name) => before[name] !== after[name],
+      );
+
+    it("plans the next package, and the run's environment, as it does without that package", async () => {
+      const repo = envFixture('export default { test: { include: ["src/**/*.test.ts"] } };');
+      const alone = await planSuites(repo.sync, ["apps/reads-env"], process.env);
+
+      const after = await planSuites(
+        repo.sync,
+        ["apps/changes-env", "apps/reads-env"],
+        process.env,
+      );
+
+      expect({
+        package: after.packages[1],
+        changedEnv: changedNames(alone.env, after.env),
+      }).toEqual({ package: alone.packages[0], changedEnv: [] });
+    });
+
+    it("leaves the environment as it was when that config fails to load", async () => {
+      const repo = envFixture('throw new Error("no such setting");');
+      const before = { ...process.env };
+
+      await expect(planSuites(repo.sync, ["apps/changes-env"], process.env)).rejects.toThrow(
+        "no such setting",
+      );
+
+      expect(changedNames(before, process.env)).toEqual([]);
+    });
+  });
+
+  it("rejects invalid package directories and unsupported test scripts", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/no-test/package.json": JSON.stringify({ name: "no-test", scripts: {} }),
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    await expect(planSuites(repo.sync, [])).rejects.toThrow(/at least one package directory/);
+    await expect(planSuites(repo.sync, ["../escape"])).rejects.toThrow(/Invalid package directory/);
+    await expect(planSuites(repo.sync, ["apps/no-test"])).rejects.toThrow(
+      /no supported vp test run script/,
+    );
+  });
 });
 
 it("normalizes git scenario paths so e2e selects every added, modified, or renamed scenario", async () => {

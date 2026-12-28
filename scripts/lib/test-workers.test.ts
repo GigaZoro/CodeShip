@@ -117,7 +117,9 @@ describe("vitest configs", () => {
       const { scripts } = JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8"));
       const script: string = scripts?.test ?? "";
       if (!/\bvp test run\b/.test(script)) return [];
-      return [{ folder: NodePath.dirname(file), config: configOf(script) }];
+      // Vitest projects are named with "/", which a glob does not return on Windows.
+      const folder = NodePath.dirname(file).split(NodePath.sep).join("/");
+      return [{ folder, config: configOf(script) }];
     });
     const packages = tested.map(({ folder }) => folder);
     const unexplained = await Promise.all(

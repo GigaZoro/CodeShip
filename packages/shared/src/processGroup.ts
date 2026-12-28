@@ -519,15 +519,13 @@ const holderScript = (
         : `r=1; while read -r -u ${fd} m; do case $m in q) exit;; u) r=;; r) r=1;; esac; done; [ -n "$r" ] || exit; ${endGroupAfter(options.endGroupAfterSeconds)}`;
   }
   const otherFds = Array.from({ length: fd - 3 }, (_, index) => ` ${index + 3}<&-`).join("");
-  // Only a bare `exec` redirects for good: bash keeps a copy of an fd it redirects for one
-  // command, and macOS's bash 3.2 passes that copy on through exec. Job control gives the
-  // subshell a group, which its job keeps once the subshell exits and leaves it to init. The
-  // command's TMOUT would end its `read` early.
+  // Only a bare `exec` redirects for good: macOS's bash 3.2 passes its copy of an fd redirected for
+  // one command on through exec. Job control gives the job a group, which bash and the job both
+  // set, and bash reports the call macOS sometimes refuses: so it goes on only in the subshell,
+  // after the redirect. The command's TMOUT would end its `read` early.
   return [
     ...setup,
-    "set -m",
-    `( (exec </dev/null >/dev/null 2>&1${otherFds}; unset TMOUT; ${job}) & )`,
-    "set +m",
+    `( exec </dev/null >/dev/null 2>&1${otherFds}; set -m; unset TMOUT; (${job}) & )`,
     `exec ${fd}<&-${beacon === undefined ? "" : ` ${beacon}>&-`}`,
     ...(restore.unsetPwd ? ["unset PWD"] : []),
     `${restore.assignments}exec -a "$0" "$@"`,

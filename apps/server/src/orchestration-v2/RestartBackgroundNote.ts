@@ -784,10 +784,14 @@ export function cancelledBeforeStart(
 export type RestartRetryDelivery = "unsent" | "unconfirmed";
 
 export function restartRetryDelivery(
-  run: Pick<OrchestrationV2Run, "startedAt">,
+  run: Pick<OrchestrationV2Run, "startedAt" | "restartDeliveryUnconfirmed">,
   notices: ReadonlyArray<{ readonly delivery: RestartRetryDelivery }>,
+  activeAttempt?: Pick<OrchestrationV2RunAttempt, "startedAt">,
 ): RestartRetryDelivery {
-  return run.startedAt === null && notices.every((notice) => notice.delivery === "unsent")
+  // A run can retain its first delivery while a later attempt is still opening a session.
+  return (activeAttempt ?? run).startedAt === null &&
+    run.restartDeliveryUnconfirmed !== true &&
+    notices.every((notice) => notice.delivery === "unsent")
     ? "unsent"
     : "unconfirmed";
 }
@@ -1093,12 +1097,15 @@ export function continuationStartRetryDelayMs(
 }
 
 export function isRestartContinuationSource(
-  source: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartCancelledBackgroundWork">,
+  source: Pick<
+    OrchestrationV2Run,
+    "status" | "activeAttemptId" | "restartCancelledBackgroundWork" | "cancelledByRestart"
+  >,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
 ): boolean {
   return isRestartNoteSource(source, providerTurns)
     ? (source.restartCancelledBackgroundWork ?? []).some(isAwaitedWork)
-    : source.status === "cancelled";
+    : source.status === "cancelled" && source.cancelledByRestart !== false;
 }
 
 /** Built once per call so long threads are read a bounded number of times, not once per run. */

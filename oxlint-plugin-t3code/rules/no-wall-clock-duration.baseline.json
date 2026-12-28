@@ -5,7 +5,6 @@
   "apps/desktop/src/telemetry/DesktopRendererHistory.ts": 1,
   "apps/desktop/src/updates/DesktopRemoteUpdates.ts": 4,
   "apps/desktop/src/window/DesktopWindow.ts": 3,
-  "apps/desktop/src/window/QuitHold.ts": 4,
   "apps/mobile/src/features/agent-awareness/remoteRegistration.ts": 2,
   "apps/mobile/src/features/files/ZipArchiveView.tsx": 1,
   "apps/mobile/src/features/settings/SettingsAboutSection.tsx": 1,

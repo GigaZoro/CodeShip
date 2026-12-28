@@ -3816,26 +3816,34 @@ it.effect("the box refuses a review head that is not the required commit of an o
 
 /** A box that cannot tell whether a review's verdict came from its first turn. */
 const { reviewHead: _reviewHead, ...launchFieldsWithoutReviewHead } = launchFields;
-const layerReviewHeadlessRegistration = launchRegistration(launchFieldsWithoutReviewHead);
+const { requireReviewSetup: _requireReviewSetup, ...launchFieldsWithoutSetup } = launchFields;
 
-it.effect("a box that cannot report a review's turn starts no linked pinned review", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
+it.effect.each([
+  { field: "reviewHead", projectRegistration: launchRegistration(launchFieldsWithoutReviewHead) },
+  {
+    field: "requireReviewSetup",
+    projectRegistration: launchRegistration(launchFieldsWithoutSetup),
+  },
+] as const)(
+  "a box without $field starts no linked pinned review",
+  ({ field, projectRegistration }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
 
-      const { a, result } = yield* delegatePinnedReview(thread, {
-        projectRegistration: layerReviewHeadlessRegistration,
-      });
+        const { a, result } = yield* delegatePinnedReview(thread, {
+          projectRegistration,
+        });
 
-      expect(result.isError).toBe(true);
-      expect(JSON.stringify(result.content)).toContain("does not take reviewHead");
-      expect(yield* Ref.get(thread.launched)).toBeNull();
-      const { subagents } = yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]);
-      expect(subagents).toMatchObject([{ status: "failed" }]);
-      expect(subagents[0]?.result).toContain("Update T3.CodeShip on");
-      expect(subagents[0]?.review?.outcome).toBeUndefined();
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result.content)).toContain(`does not take ${field}`);
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+        const { subagents } = yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]);
+        expect(subagents).toMatchObject([{ status: "failed" }]);
+        expect(subagents[0]?.result).toContain("Update T3.CodeShip on");
+        expect(subagents[0]?.review?.outcome).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 // Taken for a project with no repository, a failed read asked for a target the thread did not need,

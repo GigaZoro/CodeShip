@@ -1,4 +1,5 @@
 // Electron allows one debugger per webContents; share the manager's attachment.
+import { DESKTOP_VIEWER_METHOD } from "@t3tools/contracts";
 
 export interface CdpRelayTarget {
   readonly send: (
@@ -25,7 +26,14 @@ export interface CdpRelayTarget {
 export interface CdpRelayConnection {
   readonly receive: (raw: string) => void;
   readonly event: (method: string, params: unknown, sessionId: string | undefined) => void;
+  /** Whether the client has got far enough with the page to hear, and so answer, its dialogs. */
+  readonly hearsDialogs: () => boolean;
+  /** What an extra session is, by owner as `send` names it, or nothing once it has ended. */
+  readonly sessionKind: (owner: string) => SessionKind | undefined;
 }
+
+/** A page session is a viewer's from when it says so. */
+type SessionKind = "browser" | "page" | "viewer";
 
 interface CdpCommand {
   readonly id: number;
@@ -103,9 +111,10 @@ export function createCdpRelayConnection(
     close();
   };
   let attached = false;
+  let framesRead = false;
   let downloadEventsEnabled = false;
   /** Relay-created page sessions share one real debugger; child frame sessions retain their own ids. */
-  const sessions = new Map<string, "browser" | "page">([[PAGE_SESSION_ID, "page"]]);
+  const sessions = new Map<string, SessionKind>([[PAGE_SESSION_ID, "page"]]);
   // Each page session holds one unacknowledged frame and keeps the newest one skipped meanwhile.
   const unackedFrames = new Map<string, number>();
   const skippedFrames = new Map<string, Record<string, unknown>>();
@@ -197,7 +206,11 @@ export function createCdpRelayConnection(
       case "Target.setAutoAttach": {
         if (attached) return {};
         attached = true;
-        const info = await targetInfo();
+        const info = await targetInfo().catch((cause: unknown) => {
+          // Unannounced, the page stays unknown to the client, which can ask again.
+          attached = false;
+          throw cause;
+        });
         return {
           [ANNOUNCE]: {
             method: "Target.attachedToTarget",
@@ -213,9 +226,13 @@ export function createCdpRelayConnection(
   let runtimeReset: Promise<unknown> | undefined;
 
   const pageCommand = (command: CdpCommand): Promise<unknown> => {
-    const child = sessions.get(command.sessionId!) === "page" ? undefined : command.sessionId;
+    const child = sessions.has(command.sessionId!) ? undefined : command.sessionId;
     const owner =
       child === undefined && command.sessionId !== PAGE_SESSION_ID ? command.sessionId : undefined;
+    if (command.method === DESKTOP_VIEWER_METHOD && owner !== undefined) {
+      sessions.set(owner, "viewer");
+      return Promise.resolve({});
+    }
     // Child frames/workers pause on auto-attach until resumed; only the main page can skip this command.
     if (command.method === "Runtime.runIfWaitingForDebugger" && child === undefined) {
       return Promise.resolve({});
@@ -251,7 +268,15 @@ export function createCdpRelayConnection(
         target.send(command.method, command.params ?? {}, undefined, owner),
       );
     }
-    return target.send(command.method, command.params ?? {}, child, owner);
+    const answered = target.send(command.method, command.params ?? {}, child, owner);
+    // Playwright listens for a page's dialogs only once it knows the page's frames.
+    if (command.method !== "Page.getFrameTree" || command.sessionId !== PAGE_SESSION_ID) {
+      return answered;
+    }
+    return answered.then((frames) => {
+      framesRead = true;
+      return frames;
+    });
   };
 
   return {
@@ -310,7 +335,7 @@ export function createCdpRelayConnection(
         let held = false;
         let delivered = false;
         for (const [id, kind] of sessions) {
-          if (kind !== "page") continue;
+          if (kind === "browser") continue;
           if (!target.receivesScreencast(id === PAGE_SESSION_ID ? undefined : id)) continue;
           if (unackedFrames.has(id)) {
             skippedFrames.set(id, frame);
@@ -325,7 +350,9 @@ export function createCdpRelayConnection(
         return;
       }
       for (const [id, kind] of sessions)
-        if (kind === "page") send({ method, params, sessionId: id });
+        if (kind !== "browser") send({ method, params, sessionId: id });
     },
+    hearsDialogs: () => attached && framesRead,
+    sessionKind: (owner) => sessions.get(owner),
   };
 }

@@ -12,7 +12,7 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import { unansweredFundingProbe } from "./autoProbe.ts";
+import { failAutoProbe, unansweredAutoProbe } from "./autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -61,11 +61,12 @@ import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
   classifyClaudeStreamedOverageFunding,
   classifyClaudeUsageFunding,
+  isClaudeUsageUnread,
   hasConflictingClaudeEnvOverride,
   hasUnsafeClaudeEnvironment,
   hasUnsafeClaudeSettingsTier,
 } from "./claudeFunding.ts";
-import { claudeCredentialPayer, readClaudeCredentials } from "./claudeLoginExpiry.ts";
+import { claudeCredentialPayer, confirmClaudeCredentials } from "./claudeLoginExpiry.ts";
 import { claudeOAuthTokenProfileId } from "./claudeOAuthToken.ts";
 import {
   ClaudeTermsReviewRequiredError,
@@ -80,6 +81,7 @@ import {
   claudeSettingsEnvironment,
   claudeSettingSources,
   claudeSdkShapedSettings,
+  confirmClaudeSettings,
   readClaudeLaunchArgSettings,
   readConfirmedClaudeSettings,
 } from "./Drivers/ClaudeSettingsCascade.ts";
@@ -107,6 +109,7 @@ import {
   formatClaudeVersionUpgradeMessage,
   resolveClaudeModelsForVersion,
   resolveClaudeUpdateRequiredModels,
+  withClaudeCodeModelRoutes,
   withUltracodeToggle,
 } from "./ClaudeModelCatalog.ts";
 
@@ -957,15 +960,21 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
   const probeFailure =
     probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
+  const liveCatalog = withClaudeCodeModelRoutes(
+    modelCatalog,
+    capabilities?.models ?? [],
+    claudeSettings.customModels,
+  );
   const { models: reportedModels, hasNonCatalogModels } = claudeReportedModels(
     modelCatalog,
+    liveCatalog,
     claudeSettings.customModels,
     capabilities?.models,
   );
   const models = capClaudeCatalogEffort(
-    modelCatalog,
+    liveCatalog,
     claudeProviderModels(
-      [...resolveClaudeModelsForVersion(modelCatalog, parsedVersion), ...reportedModels],
+      [...resolveClaudeModelsForVersion(liveCatalog, parsedVersion), ...reportedModels],
       claudeSettings.customModels,
     ),
     capabilities?.effortCapSources ?? [],
@@ -1257,7 +1266,7 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
       home: yield* HostProcess.HomeDirectory,
       platform: yield* HostProcess.Platform,
     };
-    const tiers = yield* readConfirmedClaudeSettings({
+    const tiers = yield* confirmClaudeSettings({
       settings,
       cwd,
       homePath,
@@ -1311,7 +1320,7 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     // The snapshot's IDs come from .claude.json, which can outlive the credential that pays.
     const matchesCredential =
       workspaceId || accountKey
-        ? readClaudeCredentials({
+        ? confirmClaudeCredentials({
             configDir: homePath,
             claudeConfigDirEnv: environment.CLAUDE_CONFIG_DIR,
           }).pipe(
@@ -1357,13 +1366,15 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
           (yield* claudeLoginProfileId(settings, capabilities, environment)))
     )
       return "unknown" as const;
+    if (isClaudeUsageUnread(capabilities.usage))
+      return yield* unansweredAutoProbe("claude_workspace", "no_usage");
     return classifyClaudeUsageFunding(
       capabilities.usage,
       provider.usageLimits,
       DateTime.toEpochMillis(yield* DateTime.now),
     );
   },
-  Effect.catchCause(unansweredFundingProbe("claude_workspace")),
+  Effect.catchCause(failAutoProbe("claude_workspace")),
 );
 
 export { probeClaudeCapabilities };

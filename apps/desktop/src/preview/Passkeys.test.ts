@@ -9,6 +9,7 @@ const electron = vi.hoisted(() => ({
   configureWebAuthn: vi.fn(),
   showMessageBox: vi.fn(),
   fromWebContents: vi.fn(),
+  fromFrame: vi.fn<(frame: unknown) => unknown>(),
 }));
 const webauthn = vi.hoisted(() => ({ createCredential: vi.fn(), getCredential: vi.fn() }));
 
@@ -16,16 +17,18 @@ vi.mock("electron", () => ({
   app: { configureWebAuthn: electron.configureWebAuthn },
   dialog: { showMessageBox: electron.showMessageBox },
   BrowserWindow: { fromWebContents: electron.fromWebContents },
-  webContents: { fromFrame: () => undefined },
+  webContents: { fromFrame: electron.fromFrame },
 }));
 vi.mock("electron-webauthn", () => webauthn);
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 import { PASSKEY_CREATE_CHANNEL, PASSKEY_GET_CHANNEL } from "./GuestProtocol.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 
 const layerFor = (packageJson: object, isPackaged = true) =>
   PreviewPasskeys.layer.pipe(
+    Layer.provideMerge(DesktopBrowserHost.layer),
     Layer.provide(
       Layer.succeed(
         DesktopEnvironment.DesktopEnvironment,
@@ -54,6 +57,7 @@ const makeGuest = (origin = "https://accounts.example.com") => {
     mainFrame,
     hostWebContents: {},
     isFocused: () => state.focused,
+    on: vi.fn(),
     ipc: {
       handle: (channel: string, handler: Handler) => handlers.set(channel, handler),
       removeHandler: (channel: string) => handlers.delete(channel),
@@ -266,6 +270,57 @@ describe("PreviewPasskeys", () => {
       page.mainFrame.origin = "https://other.example";
       finish({ success: true, data: { credentialId: "AQ" } });
       assert.deepStrictEqual(yield* Fiber.join(first), notAllowed);
+    }).pipe(Effect.provide(bridgeLayer)),
+  );
+
+  it.effect("refuses the page an agent leads a passkey until the person uses it", () =>
+    Effect.gen(function* () {
+      const passkeys = yield* PreviewPasskeys.PreviewPasskeys;
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const { guest, call } = makeGuest();
+      passkeys.attachGuest(guest);
+      host.claimGuest(guest, "agent");
+      const refused = { success: false, error: "NotAllowedError" };
+      webauthn.getCredential.mockResolvedValue({ ...refused, errorObject: new Error("cancelled") });
+      const publicKey = { challenge: new Uint8Array([1]), rpId: "example.com" };
+
+      assert.deepStrictEqual(yield* call(PASSKEY_GET_CHANNEL, publicKey), refused);
+      assert.strictEqual(webauthn.getCredential.mock.calls.length, 0);
+
+      host.personActed(guest);
+      yield* call(PASSKEY_GET_CHANNEL, publicKey);
+      assert.strictEqual(webauthn.getCredential.mock.calls.length, 1);
+
+      const listeners: Array<(...args: ReadonlyArray<unknown>) => void> = [];
+      passkeys.installSessionHandlers({
+        on: (_event: string, listener: (...args: ReadonlyArray<unknown>) => void) =>
+          listeners.push(listener),
+      } as unknown as Electron.Session);
+      const accounts = [
+        { credentialId: "alice", name: "alice@example.com" },
+        { credentialId: "bob", name: "bob@example.com" },
+      ];
+      const select = (offered: typeof accounts) =>
+        Effect.promise(
+          () =>
+            new Promise<unknown>((resolve) =>
+              listeners[0]?.(
+                {},
+                { relyingPartyId: "example.com", accounts: offered, frame: {} },
+                (credentialId?: string) => resolve(credentialId),
+              ),
+            ),
+        );
+      const page = makeGuest().guest;
+      host.claimGuest(page, "agent");
+      electron.fromFrame.mockReturnValue(page);
+      assert.isUndefined(yield* select(accounts));
+      assert.isUndefined(yield* select(accounts.slice(0, 1)));
+      assert.strictEqual(electron.showMessageBox.mock.calls.length, 0);
+
+      host.personActed(page);
+      electron.showMessageBox.mockResolvedValueOnce({ response: 1 });
+      assert.strictEqual(yield* select(accounts), "bob");
     }).pipe(Effect.provide(bridgeLayer)),
   );
 

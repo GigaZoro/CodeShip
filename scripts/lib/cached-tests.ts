@@ -30,34 +30,29 @@ export const machineBashTests = [
 ];
 
 // On macOS file tracking replaces Bash and resolves PATH before applying a child's
-// working directory. It also runs /bin/ls and other system tools as Vite+'s bundled
-// coreutils, which refuse BSD flags such as ls -O. These suites rely on native shells,
-// job control, exec lookup, or the BSD tools that check a released worktree's backup.
-export const darwinNativeProcessTests = [
+// working directory. These suites rely on native shells, job control or exec lookup.
+const darwinNativeProcessTests = [
   ...machineBashTests,
-  "apps/server/src/cli/thread.test.ts",
   "apps/server/src/cli/triage.test.ts",
   "apps/server/src/commandRunner/CommandRunner.test.ts",
-  "apps/server/src/git/GitManager.test.ts",
   "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
-  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
   "apps/server/src/preview/PortScanner.test.ts",
   "apps/server/src/process/WorkerProcessSpawner.test.ts",
   "apps/server/src/server.test.ts",
-  "apps/server/src/storageCleanup.test.ts",
-  "apps/server/src/vcs/GitVcsDriverCore.worktrees.test.ts",
-  "apps/server/src/workspace/WorktreeOwnershipStore.test.ts",
-  "apps/server/src/workspace/worktreeRelease.test.ts",
-  "apps/server/src/ws.test.ts",
   "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
   "packages/shared/src/processGroup.test.ts",
 ];
+
+// On macOS Vite+'s tracker replaces /bin/ls with coreutils, which refuses the BSD
+// flags used to verify a released worktree's backup. A new caller needs native tools too.
+const referencesWorktreeRelease = (text: string) =>
+  /\/(?:worktreeRelease|storageCleanup)\.ts["'`]/.test(text);
 
 // On Linux Vite+'s fspy file tracker intercepts execvp and stops with ENOENT on a missing
 // shebang interpreter instead of continuing PATH search.
 const linuxNativeProcessTests = ["packages/shared/src/processGroup.test.ts"];
 
-/** Host-specific tests kept out of Vite+'s file tracker on macOS or Linux. */
+/** Explicit host exceptions whose paths check:changed validates against the checkout. */
 export const hostUncachedTests: ReadonlyArray<string> = [
   ...new Set([...darwinNativeProcessTests, ...linuxNativeProcessTests]),
 ];
@@ -114,6 +109,15 @@ export function readRunSummary(cacheRoot: string, run: string): TaskRunSummary |
 export function relativeTestPath(base: string, target: string): string {
   return NodePath.relative(base, target).split(NodePath.sep).join("/");
 }
+
+/**
+ * A cached test group ends its output with this marker and what became of each file it was given, so a
+ * replayed group reports it too. check:changed reads it, and no other text a test prints, as coverage.
+ */
+export const TEST_FILES_MARKER = "__T3_TEST_FILES__=";
+
+/** `skipped`: ran with no passing test. `excluded`: the package's test config leaves the file out. */
+export type TestFileResult = "passed" | "skipped" | "excluded";
 
 /** Resolve Git and caller spellings to the same entry without merging distinct links. */
 export function testPathResolver(root: string) {
@@ -557,6 +561,9 @@ export const nameKey = (name: string) =>
  * builds or tests the files in them. */
 export const isReferenceRepoPath = (file: string) => nameKey(file).startsWith(".repos/");
 
+/** Whether `file` is a test this repository runs, by its name. */
+export const isTestFile = (file: string) => TEST_FILE.test(file) && !isReferenceRepoPath(file);
+
 function packageArgument(root: string, directory: string, file: string): string {
   return quoteArgument("./" + relativeTestPath(directory, NodePath.join(root, file)));
 }
@@ -605,8 +612,17 @@ function resolveTestPackages(
   };
   const packages = new Map<string, Array<string>>();
   for (const file of sorted) {
+    const full = NodePath.join(root, file);
+    if (
+      platform === "darwin" &&
+      !uncachedFiles.has(file) &&
+      isFileAt(full) &&
+      referencesWorktreeRelease(NodeFS.readFileSync(full, "utf8"))
+    ) {
+      uncachedFiles.add(file);
+    }
     // A package without a test script runs its tests in the enclosing package's suite.
-    let directory = NodePath.dirname(NodePath.join(root, file));
+    let directory = NodePath.dirname(full);
     while (directory !== root && testScript(directory) === undefined) {
       const parent = NodePath.dirname(directory);
       if (parent === directory) {
@@ -841,6 +857,7 @@ export function cachedTestTasks(
   if (!Array.isArray(priority) || !priority.every((file) => typeof file === "string")) {
     throw new Error("Invalid priority test files");
   }
+  const requireAll = changed && "requireAll" in request && request.requireAll === true;
   const skip = new Set(completed);
   const files: Array<string> = [];
   for (const file of request.files) {
@@ -880,9 +897,12 @@ export function cachedTestTasks(
       NodePath.join(normalizedRoot, "scripts/lib/run-cached-test-group.ts"),
     );
     // check:changed runs the tests beside a change as `vp test run --passWithNoTests` would, so a
-    // test the package's config leaves out passes there, while test:cached refuses one.
-    const program = `${nodeCommand} ${quoteArgument(runner)}${changed ? " --allow-excluded" : ""}`;
-    const allowEmpty = changed && !command.split(/\s+/).includes("--passWithNoTests");
+    // test the package's config leaves out passes there, while test:cached and a job whose caller
+    // named its files refuse one.
+    const mode = changed ? (requireAll ? " --require-all" : " --allow-excluded") : "";
+    const program = `${nodeCommand} ${quoteArgument(runner)}${mode}`;
+    const allowEmpty =
+      changed && !requireAll && !command.split(/\s+/).includes("--passWithNoTests");
     // Each install has its own module cache, which separate Vitest runs would race to rebuild.
     const moduleCache = relativeTestPath(
       directory,

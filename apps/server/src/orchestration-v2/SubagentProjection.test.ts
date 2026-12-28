@@ -29,6 +29,7 @@ import * as Layer from "effect/Layer";
 import {
   makeSubagentChildThread,
   delegatedTaskProgress,
+  delegatedTaskReportRuns,
   subagentResultForRun,
   makeSubagentConversationArtifacts,
   endOrphanedNativeSubagent,
@@ -186,7 +187,7 @@ it("starts a subagent child without its parent's linked issues and pull requests
     activeProviderThreadId: null,
     providerInstanceId: childProviderInstanceId,
     modelSelection: childModelSelection,
-    title: "Child",
+    title: "Child AB#31",
     now: childCreatedAt,
     createdBy: "agent",
     creationSource: "mcp",
@@ -194,6 +195,7 @@ it("starts a subagent child without its parent's linked issues and pull requests
 
   // Absent, as on any thread that never linked an issue.
   assert.notProperty(childThread, "issues");
+  assert.equal(childThread.workKey, "AB#31");
   assert.deepEqual(childThread.pullRequests, []);
 });
 
@@ -395,6 +397,21 @@ it("waits for nested work and retains the report across monitor acknowledgements
     startedAt: null,
   };
   assert.equal(delegatedTaskProgress({ ...projection, runs: [run, pending] }).state, "working");
+  const refused = { ...pending, status: "failed" as const };
+  assert.equal(
+    delegatedTaskProgress({ ...projection, runs: [run, refused] }).resultRun?.id,
+    refused.id,
+  );
+  const silent = { ...run, id: RunId.make("silent"), ordinal: 3 };
+  assert.deepEqual(
+    delegatedTaskReportRuns({ ...projection, runs: [run, refused, silent] }, silent),
+    [],
+  );
+  assert.equal(
+    delegatedTaskProgress({ ...projection, runs: [run, { ...pending, status: "cancelled" }] })
+      .resultRun?.id,
+    run.id,
+  );
   const cancelled = { ...run, status: "cancelled" as const };
   const held = delegatedTaskProgress({
     ...projection,

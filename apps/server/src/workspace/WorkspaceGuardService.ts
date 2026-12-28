@@ -3,6 +3,7 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2LinkOrigin,
+  OrchestrationV2ReviewTargetProblem,
 } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
@@ -186,6 +187,8 @@ export type WorkspaceGuardOutcome =
   | ({ readonly _tag: "recovered" } & RecoveredWorktree);
 
 export interface EnsureOptions {
+  /** A reviewer can only recreate its accepted commit, even if its branch moved. */
+  readonly reviewHead?: string | undefined;
   readonly entryPoint: WorkspaceEntryPoint;
   readonly readOnly?: boolean | undefined;
   /** A person asked for this run, so a tripped circuit breaker gets one more attempt. */
@@ -284,7 +287,7 @@ export class WorkspaceGuard extends Context.Service<
     readonly reviewCheckoutProblem: (target: {
       readonly path: string;
       readonly head: string;
-    }) => Effect.Effect<string | null>;
+    }) => Effect.Effect<OrchestrationV2ReviewTargetProblem | null>;
     readonly isLiveWorktree: (
       worktreePath: string,
       expectedRepoRoot: string,
@@ -321,7 +324,7 @@ export const layerNoop = Layer.effect(
       verify: Effect.fn("WorkspaceGuard.noop.verify")(() => Effect.undefined),
       isReservedCheckout,
       reviewCheckoutProblem: Effect.fn("WorkspaceGuard.noop.reviewCheckoutProblem")(() =>
-        Effect.succeed("Unable to verify the review target checkout."),
+        Effect.succeed("target_status_unverified"),
       ),
       isLiveWorktree: Effect.fn("WorkspaceGuard.noop.isLiveWorktree")(() => Effect.succeed(null)),
       restore: Effect.fn("WorkspaceGuard.noop.restore")(() => Effect.void),

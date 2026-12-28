@@ -3,8 +3,12 @@ import {
   OrchestratorMcpSaveScheduledTaskInput,
 } from "@t3tools/contracts/orchestratorMcp";
 import { expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
+import * as Effect from "effect/Effect";
+import * as JsonSchema from "effect/JsonSchema";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
+import * as SchemaRepresentation from "effect/SchemaRepresentation";
 import { Tool } from "effect/ai";
 
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
@@ -78,6 +82,50 @@ it("advertises every description written on a served tool's input", () => {
   });
   expect(lost).toEqual([]);
 });
+
+// Clients check each answer against the published schema and report a mismatch as a failed call,
+// although the tool did its work (AB#19439).
+it.effect("every answer a served tool can give fits the schema it publishes", () =>
+  Effect.gen(function* () {
+    const refused: Array<string> = [];
+    const unsampled: Array<string> = [];
+    for (const tool of MCP_TOOLKITS.flatMap((toolkit): ReadonlyArray<Tool.Any> =>
+      Object.values(toolkit.tools),
+    )) {
+      const answers = Schema.toCodecJson(tool.successSchema as Schema.Codec<unknown>);
+      const published = Tool.getJsonSchemaFromSchema(tool.successSchema);
+      // An answer without fields publishes "anything but null", which has no Effect schema.
+      const fits =
+        "not" in published
+          ? (answer: unknown) => answer !== null
+          : Schema.is(
+              SchemaRepresentation.fromJsonSchemaDocument(
+                JsonSchema.fromSchemaDraft2020_12(published),
+              ),
+            );
+      const samples = yield* Arbitrary.sampleEffect(Arbitrary.schema(answers), {
+        count: 30,
+        size: 3,
+        seed: tool.name,
+      }).pipe(
+        Effect.catchTags({
+          SampleError: () =>
+            Effect.sync((): ReadonlyArray<unknown> => {
+              unsampled.push(tool.name);
+              return [];
+            }),
+        }),
+      );
+      for (const sample of samples) {
+        const answer = yield* Schema.encodeEffect(answers)(sample);
+        if (!fits(answer)) refused.push(`${tool.name}: ${JSON.stringify(answer)}`);
+      }
+    }
+    expect(refused).toEqual([]);
+    // Its address pattern has a lookahead, which Effect cannot sample.
+    expect(unsampled).toEqual(["t3_attachment_prepare_upload"]);
+  }),
+);
 
 it("drops JSON noise, merges tagged unions, and keeps null and per-tag requirements", () => {
   const Every = Schema.Struct({ ms: Schema.Int });

@@ -94,6 +94,7 @@ import * as Stream from "effect/Stream";
 
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import { holdsProvenAutoRoute } from "./autoRouteProof.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import {
   abortRecoveryAdmission,
@@ -101,7 +102,11 @@ import {
   evaluateRecoveryScarcity,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  intendedQueuedRun,
+  isSupersededResume,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -128,6 +133,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { admitForkWorkspace } from "./ThreadForkService.ts";
+import { reviewTargetRefusal } from "./reviewRecord.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 import { forkParked } from "../serverActivation.ts";
@@ -1304,6 +1310,18 @@ const make = Effect.gen(function* () {
     return records.thread.reviewAssignment !== undefined;
   });
 
+  /** The account that did the work a run hands to a reviewer. The run the thread shows can be a
+   * message that is still queued for another account. */
+  const authorInstanceId = Effect.fn("ThreadManagementService.authorInstanceId")(function* (
+    thread: OrchestrationV2ThreadShell,
+    runId: RunId,
+  ) {
+    const { runs } = yield* orchestrator.getThreadRecords(thread.id, ["runs"], { runIds: [runId] });
+    return (
+      runs.find((run) => run.id === runId)?.providerInstanceId ?? thread.modelSelection.instanceId
+    );
+  });
+
   const readRoutingConstraints = Effect.fn("ThreadManagementService.readRoutingConstraints")(
     function* (commandId: CommandId, threadId: ThreadId, runId?: RunId) {
       if (Option.isNone(accountRouting)) return yield* routingUnavailable(commandId);
@@ -1626,6 +1644,10 @@ const make = Effect.gen(function* () {
       const runtimeMode =
         command.type === "delegated_task.request" ? command.runtimeMode : thread.runtimeMode;
       const binding = selection.quotaAwareAuto ? selection.quotaBinding : undefined;
+      const reviewOfInstanceId =
+        command.type === "delegated_task.request" && command.role === "review"
+          ? yield* authorInstanceId(thread, command.parentRunId)
+          : undefined;
       const destination: AutoQuotaRouting.QuotaDestinationRequest = {
         requestId: command.commandId,
         requestedAtMs,
@@ -1648,12 +1670,7 @@ const make = Effect.gen(function* () {
           ? {}
           : {
               ...(command.role === undefined ? {} : { role: command.role }),
-              ...(command.role === "review"
-                ? {
-                    reviewOfInstanceId: (thread.latestRunModelSelection ?? thread.modelSelection)
-                      .instanceId,
-                  }
-                : {}),
+              ...(reviewOfInstanceId === undefined ? {} : { reviewOfInstanceId }),
               ...(command.workflowParticipation === undefined
                 ? {}
                 : {
@@ -1679,23 +1696,17 @@ const make = Effect.gen(function* () {
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
         if (started && !restricted) {
-          const owner = pinnedModelSelection(
-            thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId !== undefined
-              ? (thread.latestRunModelSelection ?? thread.modelSelection)
-              : thread.modelSelection,
-          );
+          // Not the run the thread shows: a silent compaction can have moved the thread since.
+          const owner = pinnedModelSelection(thread.modelSelection);
+          const proven = yield* holdsProvenAutoRoute(orchestrator, thread);
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
           const stayOn = (kept: ModelSelection) => ({
             ...command,
             modelSelection: pinnedModelSelection(kept),
             requestedModelSelection: autoRequest,
           });
-          // Admission refuses an Auto message with neither a route owner nor a new decision.
-          if (
-            thread.autoRouteOwnerRunId !== undefined &&
-            (yield* waitsForLimitedTurn(command, thread))
-          )
-            return stayOn(owner);
+          // Admission refuses an Auto message with neither a matching route nor a new decision.
+          if (proven && (yield* waitsForLimitedTurn(command, thread))) return stayOn(owner);
           const recoveryTarget =
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
@@ -1721,8 +1732,7 @@ const make = Effect.gen(function* () {
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
-          if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined)
-            return stayOn(checked.selection);
+          if (checked.kind === "stay" && proven) return stayOn(checked.selection);
           if (quotaRouting) {
             // Re-routing a started Auto thread must not carry the previous provider's option IDs
             // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
@@ -1742,13 +1752,21 @@ const make = Effect.gen(function* () {
                       thread.latestRunId ??
                       undefined,
                   ));
-            const rerouteOptions =
+            const requestedOptions =
               command.requestedModelSelection !== undefined
                 ? command.requestedModelSelection.options
-                : input.selection !== undefined &&
-                    !modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
-                  ? input.selection.options
-                  : undefined;
+                : input.selection === undefined ||
+                    // Auto offers a person no options: a composer sends those of the run it shows.
+                    (command.type === "message.dispatch" && typedByPersonInClient(command)) ||
+                    modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
+                  ? undefined
+                  : input.selection.options;
+            // A new route for the account and model the thread stays on keeps its saved options.
+            const rerouteOptions =
+              requestedOptions ??
+              (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined
+                ? checked.selection.options
+                : undefined);
             const proposed =
               recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
             const rerouted = yield* quotaRouting
@@ -2051,18 +2069,24 @@ const make = Effect.gen(function* () {
         ...(sent.type === "queued-run.start" ? { runIds: [sent.runId] } : {}),
       });
       if (!runs.some((queued) => queued.queueNeedsAutoRoute)) return yield* run;
-      const { thread, messages } = yield* orchestrator.getThreadRecords(
-        sent.threadId,
-        ["messages"],
-        {
-          messageRoles: ["user"],
-          messageIds: runs.map((queued) => queued.userMessageId),
-        },
+      // Auto must pick the same queue head the orchestrator sees after cancelling stale resumes.
+      const hasResume = runs.some((run) => run.manualContinuationOfRunId !== undefined);
+      const {
+        thread,
+        messages,
+        runs: executed,
+      } = yield* orchestrator.getThreadRecords(sent.threadId, ["messages", "runs"], {
+        runStatuses: [],
+        ...(hasResume ? { includeLatestExecutedRun: true } : {}),
+        messageRoles: ["user"],
+        messageIds: runs.map((queued) => queued.userMessageId),
+      });
+      const latest = latestExecutedRun(executed);
+      const eligible = runs.filter((run) => !isSupersededResume(run, latest));
+      const queued = intendedQueuedRun(
+        queuedRunsInDeliveryOrder({ runs: eligible, messages }),
+        sent.type === "queued-run.start" ? sent.runId : undefined,
       );
-      const queued =
-        sent.type === "queued-run.start"
-          ? runs.find((candidate) => candidate.id === sent.runId)
-          : queuedRunsInDeliveryOrder({ runs, messages })[0];
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
       const background = isBackgroundRun(thread, queued, message);
@@ -2578,9 +2602,30 @@ const make = Effect.gen(function* () {
           head: subject.head,
         });
         if (problem !== null) {
+          // A refusal is evidence for the parent, never a receipt for the submitted output.
+          yield* orchestrator
+            .dispatch({
+              type: "run.review.refuse",
+              commandId: CommandId.make(`review-target-refused:${run.id}`),
+              threadId: input.threadId,
+              runId: run.id,
+              attemptId: run.activeAttemptId,
+              reason: problem,
+              head: subject.head,
+            })
+            .pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Unable to record a review target refusal", {
+                  threadId: input.threadId,
+                  runId: run.id,
+                  reason: problem,
+                  error,
+                }),
+              ),
+            );
           return yield* new ThreadManagementRunOutputRejectedError({
             threadId: input.threadId,
-            problem,
+            problem: reviewTargetRefusal(problem, subject.head),
           });
         }
       }

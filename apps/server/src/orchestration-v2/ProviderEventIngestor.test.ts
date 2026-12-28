@@ -2016,7 +2016,7 @@ layer("ProviderEventIngestorV2", (it) => {
         ordinal: number,
         toolName: string,
         output: unknown,
-      ): OrchestrationV2TurnItem => ({
+      ): Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }> => ({
         id: TurnItemId.make(id),
         threadId: threadEvent.threadId,
         runId: null,
@@ -2040,7 +2040,22 @@ layer("ProviderEventIngestorV2", (it) => {
         type: "image",
         file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
       });
-      const screenshot = toolItem("turn-item:screenshot", 2, "mcp__t3-code__device_screenshot", {
+      const claudeWrappedRead: OrchestrationV2TurnItem = {
+        ...toolItem("turn-item:claude-read-image", 2, "Read", {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: readBase64 },
+            },
+          ],
+          structuredContent: {
+            type: "image",
+            file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
+          },
+        }),
+        viewedImagePath: "/tmp/shot.png",
+      };
+      const screenshot = toolItem("turn-item:screenshot", 3, "mcp__t3-code__device_screenshot", {
         content: [
           {
             type: "image",
@@ -2050,7 +2065,7 @@ layer("ProviderEventIngestorV2", (it) => {
       });
 
       yield* eventSink.write({ events: [threadEvent] });
-      for (const turnItem of [read, screenshot]) {
+      for (const turnItem of [read, claudeWrappedRead, screenshot]) {
         yield* ingestor.ingestNormalized({
           providerSessionId,
           providerInstanceId: modelSelection.instanceId,
@@ -2067,6 +2082,10 @@ layer("ProviderEventIngestorV2", (it) => {
         threadId: threadEvent.threadId,
         itemId: read.id,
       });
+      const projectedClaudeRead = yield* projectionStore.getTurnItem({
+        threadId: threadEvent.threadId,
+        itemId: claudeWrappedRead.id,
+      });
       const projectedScreenshot = yield* projectionStore.getTurnItem({
         threadId: threadEvent.threadId,
         itemId: screenshot.id,
@@ -2078,6 +2097,38 @@ layer("ProviderEventIngestorV2", (it) => {
         type: "image",
         file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
       });
+      assert.deepEqual(
+        projectedClaudeRead?.type === "dynamic_tool" ? projectedClaudeRead.output : null,
+        {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", sizeBytes: 30_000 },
+            },
+          ],
+          structuredContent: {
+            type: "image",
+            file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
+          },
+        },
+      );
+      const sql = yield* SqlClient.SqlClient;
+      const claudeEventRows = yield* sql<{ readonly bytes: number }>`
+        SELECT octet_length(payload_json) AS bytes
+        FROM orchestration_events
+        WHERE stream_id = ${threadEvent.threadId}
+          AND event_type = 'turn-item.updated'
+          AND json_extract(payload_json, '$.id') = ${claudeWrappedRead.id}
+      `;
+      const claudeProjectionRows = yield* sql<{ readonly bytes: number }>`
+        SELECT octet_length(payload_json) AS bytes
+        FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${claudeWrappedRead.id}
+      `;
+      assert.equal(claudeEventRows.length, 1);
+      assert.isBelow(claudeEventRows[0]!.bytes, 4_096);
+      assert.equal(claudeProjectionRows.length, 1);
+      assert.isBelow(claudeProjectionRows[0]!.bytes, 4_096);
       assert.deepEqual(
         toolOutputImages(
           projectedScreenshot?.type === "dynamic_tool" ? projectedScreenshot.output : null,

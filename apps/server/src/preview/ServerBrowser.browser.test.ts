@@ -8,10 +8,18 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { PreviewTabId } from "@t3tools/contracts/preview";
+import {
+  DESKTOP_VIEWER_METHOD,
+  type DesktopBrowserCommand,
+  type DesktopBrowserEvent,
+  type DesktopDialogAnswer,
+} from "@t3tools/contracts/desktopBrowser";
+import { type PreviewEvent, PreviewTabId } from "@t3tools/contracts/preview";
 import {
   PREVIEW_HEADLESS_NOTE,
+  type PreviewAutomationError,
   type PreviewAutomationLoadError,
+  type PreviewAutomationOpenInput,
   type PreviewAutomationResizeResult,
   type PreviewAutomationSnapshot,
   type PreviewAutomationStatus,
@@ -35,7 +43,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
-import { beforeEach, expect, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -98,6 +106,11 @@ function makeFrame() {
   return frame;
 }
 
+/** The one page a tab opened with, which has nowhere to go back or forward to. */
+const FIRST_PAGE = { currentIndex: 0, entries: [{}] };
+const BETWEEN_PAGES = { currentIndex: 1, entries: [{}, {}, {}] };
+let pageHistory = FIRST_PAGE;
+
 const PNG_HEADER = (() => {
   const header = Buffer.alloc(24);
   header.write("IHDR", 12);
@@ -121,7 +134,7 @@ function makeSession(
       if (method === "Fetch.enable" && initialAuthChallenge) {
         events.emit("Fetch.authRequired", initialAuthChallenge);
       }
-      if (method === "Page.getNavigationHistory") return { currentIndex: 0, entries: [{}] };
+      if (method === "Page.getNavigationHistory") return pageHistory;
       if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { pageX: 0, pageY: 0 } };
       if (method === "Page.captureScreenshot") {
         if ((input as { format: string }).format === "jpeg" && heldStill) await heldStill();
@@ -183,7 +196,6 @@ function fileChooserElement(accept: string) {
 
 function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "about:blank") {
   const events = new NodeEvents.EventEmitter();
-  const nativeFileChooser = vi.fn();
   const setChooserFiles = vi.fn(async (_files: unknown) => {});
   const sessions: ReturnType<typeof makeSession>[] = [];
   let url = initialUrl;
@@ -196,19 +208,13 @@ function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "
     once: (name: string, callback: (...args: unknown[]) => void) => events.once(name, callback),
     off: (name: string, callback: (...args: unknown[]) => void) => events.off(name, callback),
     emit: (name: string, ...args: unknown[]) => events.emit(name, ...args),
-    nativeFileChooser,
     setChooserFiles,
-    openFileChooser: () => {
-      if (
-        !events.emit("filechooser", {
-          isMultiple: () => false,
-          element: () => fileChooserElement(".csv"),
-          setFiles: setChooserFiles,
-        })
-      ) {
-        nativeFileChooser();
-      }
-    },
+    openFileChooser: () =>
+      events.emit("filechooser", {
+        isMultiple: () => false,
+        element: () => fileChooserElement(".csv"),
+        setFiles: setChooserFiles,
+      }),
     emitAsync: (name: string, ...args: unknown[]) =>
       Promise.all(events.listeners(name).map((listener) => listener(...args))),
     setDefaultTimeout: vi.fn(),
@@ -482,6 +488,12 @@ const awaitDesktopAttach = (tabId: string, timeout: Duration.Input) => {
 const releasedDesktopTabs: Array<string> = [];
 const desktopLoadFailures = new Map<string, PreviewAutomationLoadError>();
 const desktopTurns = new NodeEvents.EventEmitter();
+/** Who the server said acts on a desktop tab's page, among the acts a test records itself. */
+const desktopActs: Array<string> = [];
+/** Runs as a desktop is told who acts; what it gives says whether the desktop heard it. */
+let onActed: Effect.Effect<boolean> = Effect.succeed(true);
+/** Desktop tabs with a dialog that the person at the desktop was asked about. */
+const personTabs = new Set<string>();
 const desktopConnections: Array<{
   endpoint: string;
   context: ReturnType<typeof makeContext>;
@@ -545,19 +557,32 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
         }).pipe(Effect.timeoutOrElse({ duration: timeout, orElse: () => Effect.succeed(false) })),
   loadFailure: (key) => desktopLoadFailures.get(key.tabId),
   endpoint: (key) =>
-    Effect.acquireRelease(Effect.succeed(`ws://desktop/${key.tabId}`), () =>
-      Effect.sync(() => {
-        releasedDesktopTabs.push(key.tabId);
-        desktopDetaches.emit("release", key.tabId);
-        desktopReleased.resolve();
-      }),
+    Effect.acquireRelease(
+      Effect.succeed({ url: `ws://desktop/${key.tabId}`, page: { ...key, attachment: 1 } }),
+      () =>
+        Effect.sync(() => {
+          releasedDesktopTabs.push(key.tabId);
+          desktopDetaches.emit("release", key.tabId);
+          desktopReleased.resolve();
+        }),
     ),
   pointer: () => Effect.void,
   turn: (threadId, active) => Effect.sync(() => desktopTurns.emit("turn", threadId, active)),
+  agentStep: (_key, active) =>
+    Effect.sync(() => desktopActs.push(active ? "agent starts" : "agent ends") > 0),
+  acted: (_key, by) =>
+    Effect.suspend(() => {
+      desktopActs.push(`${by} acts`);
+      return onActed;
+    }),
+  personAnswers: (key) => personTabs.has(key.tabId),
 });
-const dependenciesWith = (desktopChannel: Layer.Layer<DesktopChannel.DesktopBrowserChannel>) =>
+const dependenciesWith = (
+  desktopChannel: Layer.Layer<DesktopChannel.DesktopBrowserChannel>,
+  broker: typeof Broker.layer = Broker.layer,
+) =>
   Layer.mergeAll(
-    Broker.layer,
+    broker,
     Manager.layer,
     Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Effect.succeed(scope.environmentId),
@@ -622,6 +647,59 @@ const stallViewer = (viewer: ServerBrowser.ServerBrowserViewer) => {
 };
 const viewportSizes = (items: ReadonlyArray<ServerBrowser.ServerBrowserViewerOutput>) =>
   items.flatMap((item) => (item._tag === "viewport" ? [`${item.width}x${item.height}`] : []));
+/** The dialogs of a desktop tab's page, which the desktop names and lets nobody else answer. */
+const desktopDialogs = (tabId: string, { page, sessions }: ReturnType<typeof makeContext>) => {
+  const cdp = sessions[0]!;
+  let count = 0;
+  let current: string | null = null;
+  const dialogs = {
+    /** The answers that reached the page. */
+    answers: [] as Array<DesktopDialogAnswer>,
+    /** Runs as the next answer reaches the desktop, before it decides. */
+    onAnswer: null as (() => void) | null,
+    open: () => {
+      current = `dialog-${++count}`;
+      const opening = { type: "confirm", message: "Delete row?" };
+      cdp.emit("Page.javascriptDialogOpening", { ...opening, dialogId: current });
+      // Playwright hears of it too, and dismisses one that nothing listens for.
+      const heard = page.emit("dialog", {
+        type: () => opening.type,
+        message: () => opening.message,
+        defaultValue: () => "",
+        accept: () => Promise.reject(new Error("Only the desktop answers this dialog.")),
+        dismiss: () => Promise.reject(new Error("Only the desktop answers this dialog.")),
+      });
+      expect(heard).toBe(true);
+      return current;
+    },
+    close: () => {
+      current = null;
+      personTabs.delete(tabId);
+      return cdp.emitAsync("Page.javascriptDialogClosed");
+    },
+    askPerson: () => void personTabs.add(tabId),
+  };
+  const send = cdp.send.getMockImplementation()!;
+  cdp.send.mockImplementation(async (method, input) => {
+    if (method !== "Page.handleJavaScriptDialog") return send(method, input);
+    dialogs.onAnswer?.();
+    const answer = input as DesktopDialogAnswer;
+    if (answer.dialogId !== current) throw new Error("This dialog is no longer open.");
+    if (!answer.viewer && personTabs.has(tabId)) throw new Error("A person answers this dialog.");
+    dialogs.answers.push(answer);
+    void dialogs.close();
+    return {};
+  });
+  return dialogs;
+};
+/** Returns once the window is asked to give the tab another size or look. */
+const resizeAsked = Effect.fn(function* (
+  events: PubSub.Subscription<PreviewEvent>,
+  tabId: PreviewTabId,
+) {
+  let event = yield* PubSub.take(events);
+  while (event.type !== "resized" || event.tabId !== tabId) event = yield* PubSub.take(events);
+});
 const openDesktopViewer = Effect.gen(function* () {
   const browser = yield* ServerBrowser.ServerBrowser;
   const manager = yield* Manager.PreviewManager;
@@ -660,6 +738,9 @@ beforeEach(() => {
   focusedFrame = null;
   desktopTabs.clear();
   shownDesktopTabs.clear();
+  personTabs.clear();
+  onActed = Effect.succeed(true);
+  pageHistory = FIRST_PAGE;
   desktopLoadFailures.clear();
   desktopRendersNext = false;
   desktopAttachesLate = false;
@@ -677,6 +758,7 @@ beforeEach(() => {
   desktopReleased = Promise.withResolvers<void>();
   releasedDesktopTabs.length = 0;
   desktopConnections.length = 0;
+  desktopActs.length = 0;
 });
 
 it.effect("tells the desktop once per thread when its agent turns start and end", () =>
@@ -699,6 +781,496 @@ it.effect("tells the desktop once per thread when its agent turns start and end"
     expect(yield* Queue.take(turns)).toEqual([threadId, false]);
     expect(yield* Queue.size(turns)).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("tells the desktop which of its uses of a page are an agent's step", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId: headless } = yield* ready;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      const { page } = desktopConnections.at(-1)!.context;
+      const goto = page.goto.getMockImplementation()!;
+      page.goto.mockImplementation(async (url, options) => {
+        desktopActs.push("goto");
+        return goto(url, options);
+      });
+      const acts = (operation: "open" | "navigate" | "status" | "snapshot", input: object) =>
+        Effect.gen(function* () {
+          desktopActs.length = 0;
+          yield* broker.invoke({ scope, tabId, operation, input });
+          return [...desktopActs];
+        });
+
+      // The server's own load of a new tab, and what only reads, are nobody's act.
+      expect(desktopActs).toEqual([]);
+      expect(yield* acts("status", {})).toEqual([]);
+      expect(yield* acts("snapshot", {})).toEqual([]);
+
+      const step = ["agent starts", "goto", "agent ends"];
+      expect(yield* acts("navigate", { url: "http://localhost:5173/a" })).toEqual(step);
+      expect(yield* acts("open", { url: "http://localhost:5173/b", show: false })).toEqual(step);
+
+      // An answer to a dialog of the running step is no step of its own.
+      const blocked = Promise.withResolvers<void>();
+      const evaluating = Promise.withResolvers<void>();
+      const { context } = desktopConnections.at(-1)!;
+      const dialogs = desktopDialogs(tabId, context);
+      const cdp = context.sessions[0]!;
+      const send = cdp.send.getMockImplementation()!;
+      cdp.send.mockImplementation(async (method, input) => {
+        if ((input as { expression?: string } | undefined)?.expression !== "remove()") {
+          return send(method, input);
+        }
+        evaluating.resolve();
+        await blocked.promise;
+        return { result: { value: true } };
+      });
+      desktopActs.length = 0;
+      const evaluation = yield* broker
+        .invoke({ scope, tabId, operation: "evaluate", input: { expression: "remove()" } })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => evaluating.promise);
+      const dialogId = dialogs.open();
+      yield* broker.invoke({ scope, tabId, operation: "dialog", input: { accept: true } });
+      expect(dialogs.answers).toEqual([{ dialogId, accept: true, viewer: false }]);
+      expect(desktopActs).toEqual(["agent starts"]);
+      blocked.resolve();
+      yield* Fiber.join(evaluation);
+      expect(desktopActs).toEqual(["agent starts", "agent ends"]);
+
+      // No desktop draws this tab.
+      desktopActs.length = 0;
+      yield* broker.invoke({
+        scope,
+        tabId: headless,
+        operation: "navigate",
+        input: { url: "http://localhost:5173/c" },
+      });
+      expect(desktopActs).toEqual([]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { operation: "resize", input: { mode: "freeform", width: 900, height: 600 } },
+  { operation: "setColorScheme", input: { colorScheme: "dark" } },
+] as const)(
+  "tells the desktop that the agent acts before the window changes the page: $operation",
+  ({ operation, input }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker } = yield* ready;
+        const manager = yield* Manager.PreviewManager;
+        desktopRendersNext = true;
+        const opened = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+        });
+        const tabId = PreviewTabId.make(opened.tabId!);
+        const { context } = desktopConnections.at(-1)!;
+        const cdp = context.sessions[0]!;
+        const events = yield* manager.subscribeEvents;
+
+        desktopActs.length = 0;
+        const step = yield* broker
+          .invoke<void>({ scope, tabId, operation, input })
+          .pipe(Effect.forkScoped);
+        yield* resizeAsked(events, tabId);
+        // The window learns of it now, and the page's own handlers can run at once.
+        const toldBefore = [...desktopActs];
+        if (operation === "resize") {
+          yield* Effect.promise(() => cdp.emitAsync("Page.frameResized"));
+        }
+        yield* Fiber.join(step);
+        expect(toldBefore).toEqual(["agent starts", "agent acts"]);
+        expect(desktopActs).toEqual([...toldBefore, "agent ends"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { what: "another size", operation: "resize", input: { mode: "fill" } },
+  { what: "another look", operation: "setColorScheme", input: { colorScheme: "dark" } },
+  { what: "a place on screen", operation: "open", input: { show: true } },
+  { what: "a viewer's size", setting: { _tag: "freeform", width: 900, height: 600 } },
+] as const)(
+  "asks the window to give a page $what only once the desktop heard whose act that is",
+  (act) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker } = yield* ready;
+        const browser = yield* ServerBrowser.ServerBrowser;
+        const manager = yield* Manager.PreviewManager;
+        desktopRendersNext = true;
+        const opened = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+        });
+        const tabId = PreviewTabId.make(opened.tabId!);
+        const viewer =
+          "setting" in act ? yield* browser.attachViewer(viewerInput(tabId, true)) : null;
+        if (viewer) yield* viewer.input({ type: "takeControl" });
+        const step =
+          "setting" in act
+            ? viewer!.input({ type: "viewport", setting: act.setting })
+            : broker.invoke<void>({ scope, tabId, operation: act.operation, input: act.input });
+        const events = yield* manager.subscribeEvents;
+        /** Whether the window was asked for anything of the tab's. */
+        const asked = Effect.map(PubSub.takeUpTo(events, 100), (taken) =>
+          taken.some((event) => event.tabId === tabId),
+        );
+        const askedNext = Effect.gen(function* () {
+          while ((yield* PubSub.take(events)).tabId !== tabId);
+          return "window asked";
+        });
+
+        const told = yield* Deferred.make<void>();
+        const heard = yield* Deferred.make<boolean>();
+        onActed = Effect.andThen(Deferred.succeed(told, undefined), Deferred.await(heard));
+        const acting = yield* step.pipe(Effect.exit, Effect.forkScoped);
+        const first = Effect.raceFirst(Effect.as(Deferred.await(told), "desktop told"), askedNext);
+        expect(yield* first).toBe("desktop told");
+
+        // The desktop is gone or hangs: the window may still be there, and would do as it is asked.
+        yield* Deferred.succeed(heard, false);
+        const exit = yield* Fiber.join(acting);
+        expect(yield* asked).toBe(false);
+        if (!viewer) expect(JSON.stringify(exit)).toContain("The desktop app did not answer");
+
+        onActed = Effect.succeed(true);
+        yield* step.pipe(Effect.forkScoped);
+        yield* askedNext;
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+describe("an agent's act on a desktop tab's page whose caller waits two seconds", () => {
+  /** A tab that a desktop at the other end of a real pipe draws. */
+  const withDesktop = <A, E>(
+    test: (desktop: {
+      readonly broker: Broker.PreviewAutomationBroker["Service"];
+      readonly page: ReturnType<typeof makeContext>["page"];
+      /** What the desktop was told, oldest first. */
+      readonly told: ReadonlyArray<DesktopBrowserCommand["type"]>;
+      /** Has the next command of a kind wait behind a full pipe. */
+      readonly holdUp: (type: "agentStep" | "acted") => Effect.Effect<{
+        readonly waiting: Effect.Effect<void>;
+        readonly drain: Effect.Effect<void>;
+      }>;
+      /**
+       * What the browser does next: asks the window for something of the tab's, or answers a
+       * request, which can be after its caller gave up.
+       */
+      readonly next: Effect.Effect<"window asked" | "answered">;
+      readonly act: (
+        operation: "open" | "resize" | "setColorScheme",
+        input: object,
+      ) => Effect.Effect<void, PreviewAutomationError>;
+      /** Moves both clocks that a request's time is measured with. */
+      readonly pass: (ms: number) => Effect.Effect<void>;
+      readonly tabId: PreviewTabId;
+    }) => Effect.Effect<A, E, Scope.Scope>,
+  ) =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<Uint8Array>();
+      const say = (event: DesktopBrowserEvent) =>
+        Queue.offer(events, new TextEncoder().encode(`${JSON.stringify(event)}\n`));
+      const told: Array<DesktopBrowserCommand["type"]> = [];
+      const answers = yield* Queue.unbounded<void>();
+      let drained = Effect.void;
+      const atOnce = <A>(_type: "agentStep" | "acted", tell: Effect.Effect<A>) => tell;
+      let telling = atOnce;
+      const write = (line: string) =>
+        Effect.gen(function* () {
+          const command = JSON.parse(line) as DesktopBrowserCommand;
+          if (command.type === "turn") yield* drained;
+          told.push(command.type);
+          if (command.type === "awaiting" && command.active) {
+            const { threadId, tabId } = command;
+            yield* say({ type: "attached", threadId, tabId, attachment: 1 });
+          }
+          if (command.type === "acted") {
+            const { threadId, tabId, id } = command;
+            yield* say({ type: "heard", threadId, tabId, id });
+          }
+        });
+      const body = Effect.gen(function* () {
+        const { broker, tabId } = yield* ready;
+        const manager = yield* Manager.PreviewManager;
+        const channel = yield* DesktopChannel.DesktopBrowserChannel;
+        const changes = yield* manager.subscribeEvents;
+        // Stands still in between: a slow machine must not use up a request's time.
+        let now = 1_000_000;
+        const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+        yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
+        told.length = 0;
+        yield* Queue.clear(answers);
+        // The hidden window paints nothing. Captures that a late resize asks for would otherwise
+        // follow each other at once and let nothing else run.
+        heldStill = () => new Promise(() => {});
+        return yield* test({
+          broker,
+          tabId,
+          told,
+          page: desktopConnections[0]!.context.page,
+          holdUp: (held) =>
+            Effect.gen(function* () {
+              const waiting = yield* Deferred.make<void>();
+              const drains = yield* Deferred.make<void>();
+              drained = Deferred.await(drains);
+              telling = (type, tell) =>
+                Effect.gen(function* () {
+                  if (type !== held) return yield* tell;
+                  telling = atOnce;
+                  yield* channel
+                    .turn(scope.thread.threadId, true)
+                    .pipe(Effect.forkDetach({ startImmediately: true }));
+                  // Its own wait has begun before the test lets time pass.
+                  const told = yield* tell.pipe(Effect.forkChild({ startImmediately: true }));
+                  yield* Deferred.succeed(waiting, undefined);
+                  return yield* Fiber.join(told);
+                });
+              return {
+                waiting: Deferred.await(waiting),
+                drain: Effect.asVoid(Deferred.succeed(drains, undefined)),
+              };
+            }),
+          act: (operation, input) =>
+            broker.invoke<void>({ scope, tabId, operation, input, timeoutMs: 2_000 }),
+          next: Effect.raceFirst(
+            Effect.gen(function* () {
+              while ((yield* PubSub.take(changes)).tabId !== tabId);
+              return "window asked" as const;
+            }),
+            Effect.as(Queue.take(answers), "answered" as const),
+          ),
+          pass: (ms) =>
+            Effect.suspend(() => {
+              now += ms;
+              return TestClock.adjust(ms);
+            }),
+        });
+      });
+      const channel = Layer.effect(
+        DesktopChannel.DesktopBrowserChannel,
+        Effect.map(DesktopChannel.DesktopBrowserChannel, (pipes) =>
+          DesktopChannel.DesktopBrowserChannel.of({
+            ...pipes,
+            agentStep: (...step) =>
+              Effect.suspend(() => telling("agentStep", pipes.agentStep(...step))),
+            acted: (...act) => Effect.suspend(() => telling("acted", pipes.acted(...act))),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(DesktopChannel.layerFromPipes({ events: Stream.fromQueue(events), write })),
+      );
+      const broker = Layer.effect(
+        Broker.PreviewAutomationBroker,
+        Effect.map(Broker.PreviewAutomationBroker, (real) =>
+          Broker.PreviewAutomationBroker.of({
+            ...real,
+            respond: (response) =>
+              Effect.andThen(Queue.offer(answers, undefined), real.respond(response)),
+          }),
+        ),
+      ).pipe(Layer.provide(Broker.layer));
+      return yield* body.pipe(
+        Effect.provide(
+          ServerBrowser.layer.pipe(Layer.provideMerge(dependenciesWith(channel, broker))),
+        ),
+      );
+    }).pipe(Effect.scoped);
+
+  it.effect.each([
+    { operation: "resize", input: { mode: "fill" }, held: "agentStep" },
+    { operation: "setColorScheme", input: { colorScheme: "dark" }, held: "agentStep" },
+    { operation: "resize", input: { mode: "fill" }, held: "acted" },
+    { operation: "setColorScheme", input: { colorScheme: "dark" }, held: "acted" },
+    { operation: "open", input: { show: true }, held: "acted" },
+  ] as const)("does no $operation whose $held outlasts that caller behind a full pipe", (test) =>
+    withDesktop(({ told, holdUp, act, next, pass }) =>
+      Effect.gen(function* () {
+        const { waiting, drain } = yield* holdUp(test.held);
+        const acting = yield* act(test.operation, test.input).pipe(
+          Effect.exit,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* waiting;
+        yield* pass(3_000);
+        expect(Exit.isFailure(yield* Fiber.join(acting))).toBe(true);
+
+        yield* drain;
+        expect(yield* next).toBe("answered");
+        expect(told).not.toContain("acted");
+      }),
+    ),
+  );
+
+  it.effect("still shows the tab when its page took all of that time to load", () =>
+    withDesktop(({ page, told, act, next, pass }) =>
+      Effect.gen(function* () {
+        const loading = Promise.withResolvers<void>();
+        const loaded = Promise.withResolvers<void>();
+        page.goto.mockImplementation(async () => {
+          loading.resolve();
+          await loaded.promise;
+        });
+        const url = "http://localhost:5173/slow";
+        const opening = yield* act("open", { url, show: true }).pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Effect.promise(() => loading.promise);
+        yield* pass(2_000);
+        loaded.resolve();
+        yield* Fiber.join(opening);
+        expect(yield* next).toBe("window asked");
+        expect(told.at(-1)).toBe("acted");
+      }),
+    ),
+  );
+});
+
+it.effect("tells the desktop that a viewer gives the page another size", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const manager = yield* Manager.PreviewManager;
+      const { tabId, viewer } = yield* openDesktopViewer;
+      yield* viewer.input({ type: "takeControl" });
+      const events = yield* manager.subscribeEvents;
+      desktopActs.length = 0;
+      yield* viewer
+        .input({ type: "viewport", setting: { _tag: "freeform", width: 900, height: 600 } })
+        .pipe(Effect.forkScoped);
+      yield* resizeAsked(events, tabId);
+      expect(desktopActs).toEqual(["viewer acts"]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  {
+    refusal: "Invalid preview URL",
+    operation: "navigate",
+    input: { url: "mailto:a@example.com" },
+  },
+  {
+    refusal: "This element ref is stale",
+    operation: "click",
+    input: { locator: "aria-ref=e99" },
+  },
+  {
+    refusal: "Upload paths must be absolute",
+    operation: "upload",
+    input: { paths: ["report.csv"] },
+  },
+  { refusal: "No file picker is open", operation: "upload", input: { paths: ["/a.csv"] } },
+  {
+    refusal: "This file picker accepts one file",
+    operation: "upload",
+    input: { paths: ["/a.csv", "/b.csv"] },
+    picker: true,
+  },
+] as const)("sends the page nothing of an agent's step it refuses: $refusal", (step) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker } = yield* ready;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      const { page, sessions } = desktopConnections.at(-1)!.context;
+      if ("picker" in step) page.openFileChooser();
+      page.goto.mockImplementation(async () => void desktopActs.push("goto"));
+      page.setChooserFiles.mockImplementation(async () => void desktopActs.push("files"));
+      for (const cdp of sessions) {
+        const send = cdp.send.getMockImplementation()!;
+        cdp.send.mockImplementation((method, input) => {
+          desktopActs.push(method);
+          return send(method, input);
+        });
+      }
+
+      desktopActs.length = 0;
+      const { operation, input, refusal } = step;
+      const error = yield* broker
+        .invoke<void>({ scope, tabId, operation, input })
+        .pipe(Effect.flip);
+      expect(error.message).toContain(refusal);
+      // The desktop leaves the page to whoever used it last: it counts only what the step sends.
+      expect(desktopActs).toEqual(["agent starts", "agent ends"]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { message: { type: "navigate", url: "http://localhost:5173/next" }, act: "goto" },
+  { message: { type: "history", delta: -1 }, act: "goBack" },
+  { message: { type: "history", delta: 1 }, act: "goForward" },
+  { message: { type: "reload" }, act: "reload" },
+  { message: { type: "reload", ignoreCache: true }, act: "Page.reload" },
+  { message: null, act: "Page.reload" },
+])("tells the desktop that a person at a viewer leaves the page: $message", ({ message, act }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      pageHistory = BETWEEN_PAGES;
+      const manager = yield* Manager.PreviewManager;
+      const { tabId, viewer, context } = yield* openDesktopViewer;
+      const left = Promise.withResolvers<void>();
+      const leaves = (how: string) => {
+        desktopActs.push(how);
+        left.resolve();
+      };
+      for (const method of ["goto", "goBack", "goForward", "reload"] as const) {
+        context.page[method].mockImplementation(async () => leaves(method));
+      }
+      for (const cdp of context.sessions) {
+        const send = cdp.send.getMockImplementation()!;
+        cdp.send.mockImplementation((method, input) => {
+          if (method === "Page.reload") leaves(method);
+          // A page that is still busy gets a second to answer this first.
+          if ((input as { expression?: string } | undefined)?.expression === "0") {
+            desktopActs.push("page answers");
+          }
+          return send(method, input);
+        });
+      }
+      desktopActs.length = 0;
+
+      if (message) yield* viewer.input(message);
+      else yield* manager.adjust({ threadId: scope.thread.threadId, tabId, hardReload: true });
+      yield* Effect.promise(() => left.promise);
+
+      expect(desktopActs).toEqual(["page answers", "viewer acts", act]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { what: "an address it cannot open", message: { type: "navigate", url: "mailto:a@example.com" } },
+  { what: "Back on the first page", message: { type: "history", delta: -1 } },
+  { what: "Forward on the last page", message: { type: "history", delta: 1 } },
+  { what: "a choice from a menu that is gone", message: { type: "selectMenu", id: "1", index: 0 } },
+])("tells the desktop nothing of what a viewer asks that does nothing: $what", ({ message }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { viewer } = yield* openDesktopViewer;
+      yield* viewer.input({ type: "takeControl" });
+      desktopActs.length = 0;
+      yield* Effect.exit(viewer.input(message));
+      expect(desktopActs).toEqual([]);
+    }),
+  ).pipe(Effect.provide(layer)),
 );
 
 it.effect("preview_open reports its navigation timeout instead of the request budget", () =>
@@ -887,6 +1459,32 @@ it.effect("a desktop status answers with the last viewport while the renderer ca
   ).pipe(Effect.ensuring(Effect.sync(() => vi.useRealTimers())), Effect.provide(layer)),
 );
 
+it.effect("a viewer's Back and Forward leave a page's script alone when they lead nowhere", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { browser, tabId } = yield* ready;
+      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* viewer.input({ type: "takeControl" });
+      const { page, sessions } = contexts[0]!;
+      for (const cdp of sessions) cdp.send.mockClear();
+      const pages = [
+        { currentIndex: 0, entries: [{}], delta: -1 },
+        { currentIndex: 0, entries: [{}], delta: 1 },
+        { currentIndex: 0, entries: [{}, {}], delta: -1 },
+        { currentIndex: 1, entries: [{}, {}], delta: 1 },
+      ];
+      for (const { delta, ...history } of pages) {
+        pageHistory = history;
+        yield* viewer.input({ type: "history", delta });
+      }
+      const sent = sessions.flatMap((cdp) => cdp.send.mock.calls.map(([method]) => method));
+      expect(sent.filter((method) => method.startsWith("Runtime."))).toEqual([]);
+      expect(page.goBack).not.toHaveBeenCalled();
+      expect(page.goForward).not.toHaveBeenCalled();
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.effect.each([
   { name: "an agent navigate", message: null },
   { name: "a viewer navigate", message: { type: "navigate", url: "http://localhost:5173/next" } },
@@ -897,6 +1495,7 @@ it.effect.each([
 ])("$name stops a page script that never yields before it navigates", ({ message }) =>
   Effect.scoped(
     Effect.gen(function* () {
+      pageHistory = BETWEEN_PAGES;
       const { browser, broker, tabId } = yield* ready;
       const viewer = message ? yield* browser.attachViewer(viewerInput(tabId, true)) : null;
       if (viewer) yield* viewer.input({ type: "takeControl" });
@@ -1792,6 +2391,7 @@ it.effect.each([
     Effect.gen(function* () {
       const { method, message, abortEvent } = testCase;
       const blank = "blank" in testCase;
+      pageHistory = BETWEEN_PAGES;
       const { browser, broker, tabId } = yield* ready;
       const manager = yield* Manager.PreviewManager;
       const events = yield* manager.subscribeEvents;
@@ -2337,6 +2937,59 @@ it.effect(
     ).pipe(Effect.provide(layer)),
 );
 
+it.effect("tells the desktop of a viewer before their input, even while a snapshot runs", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { tabId, viewer, context } = yield* openDesktopViewer;
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const broker = yield* Broker.PreviewAutomationBroker;
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<string>();
+      yield* Effect.addFinalizer(() => Effect.sync(() => finish.resolve("")));
+      context.page.ariaSnapshot.mockImplementationOnce(() => {
+        started.resolve();
+        return finish.promise;
+      });
+      const snapshot = yield* broker
+        .invoke({ scope, tabId, operation: "snapshot", input: {} })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => started.promise);
+      yield* viewer.input({ type: "releaseControl" });
+
+      // The snapshot holds every picture back, so nothing but their own word tells who they are.
+      const next = yield* browser.attachViewer(viewerInput(tabId, true));
+      const session = context.sessions.at(-1)!;
+      const sent = () => session.send.mock.calls.map(([method]) => method);
+      yield* next.input({ type: "key", action: "down", key: "Enter", code: "Enter" });
+      expect(sent()[0]).toBe(DESKTOP_VIEWER_METHOD);
+      expect(sent()).toContain("Input.dispatchKeyEvent");
+      expect(sent()).not.toContain("Page.startScreencast");
+
+      finish.resolve('- button "delete" [ref=e1]');
+      yield* Fiber.join(snapshot);
+      expect(sent()).toContain("Page.startScreencast");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("lets no viewer in whom the desktop does not know", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { tabId, context } = yield* openDesktopViewer;
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const newCDPSession = context.newCDPSession;
+      context.newCDPSession = async (target) => {
+        const session = await newCDPSession(target);
+        session.send.mockRejectedValueOnce(new Error("The tab closed."));
+        return session;
+      };
+      const refused = yield* browser.attachViewer(viewerInput(tabId, true)).pipe(Effect.flip);
+      expect(refused._tag).toBe("ServerBrowserLaunchError");
+      expect(context.sessions.at(-1)!.send).toHaveBeenCalledExactlyOnceWith(DESKTOP_VIEWER_METHOD);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "takeover waits for the running agent and revokes snapshot refs before returning control",
   () =>
@@ -2650,6 +3303,210 @@ it.effect("an HTTP Basic challenge received during tab setup can be dismissed", 
       expect(status.dialog).toBeNull();
     }),
   ).pipe(Effect.provide(layer)),
+);
+
+it.effect("leaves a dialog to the person who reads it at the desktop, not to the agent", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, browser } = yield* ready;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      const dialogs = desktopDialogs(tabId, desktopConnections.at(-1)!.context);
+      const dialogId = dialogs.open();
+      const status = broker.invoke<PreviewAutomationStatus>({
+        scope,
+        tabId,
+        operation: "status",
+        input: {},
+      });
+      const refusal = (operation: "navigate" | "open" | "dialog" | "close", input: object) =>
+        broker.invoke<void>({ scope, tabId, operation, input }).pipe(
+          Effect.flip,
+          Effect.map((error) => (error as { reason?: string }).reason),
+        );
+      const elsewhere = { url: "http://localhost:5173/other" };
+
+      expect((yield* status).dialog).toEqual({
+        type: "confirm",
+        message: "Delete row?",
+        defaultValue: "",
+      });
+      expect(yield* refusal("navigate", elsewhere)).toBe("dialogPending");
+
+      // The person takes it over just as the agent's answer reaches the desktop.
+      dialogs.onAnswer = dialogs.askPerson;
+      expect(yield* refusal("dialog", { accept: true })).toBe("humanControl");
+      dialogs.onAnswer = null;
+
+      const refuseAgent = Effect.gen(function* () {
+        expect((yield* status).dialog).toBeNull();
+        expect(yield* refusal("dialog", { accept: true })).toBe("humanControl");
+        expect(yield* refusal("navigate", elsewhere)).toBe("humanControl");
+        expect(yield* refusal("open", elsewhere)).toBe("humanControl");
+        // Closing the tab would take the question away from under them.
+        expect(yield* refusal("close", {})).toBe("humanControl");
+        expect(dialogs.answers).toEqual([]);
+      });
+      yield* refuseAgent;
+      // A viewer who only looked in leaves it to that person still.
+      const visitor = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* visitor.input({ type: "takeControl" });
+      yield* visitor.input({ type: "releaseControl" });
+      yield* refuseAgent;
+
+      // The agent's refused answers used nothing up: a viewer can answer it too.
+      yield* visitor.input({ type: "takeControl" });
+      yield* visitor.input({ type: "dialog", accept: true, dialogId });
+      yield* visitor.input({ type: "releaseControl" });
+      expect(dialogs.answers).toEqual([{ dialogId, accept: true, viewer: true }]);
+
+      // The page's next one is the agent's again.
+      const next = dialogs.open();
+      expect((yield* status).dialog).toMatchObject({ message: "Delete row?" });
+      yield* broker.invoke({ scope, tabId, operation: "dialog", input: { accept: false } });
+      expect(dialogs.answers.at(-1)).toEqual({ dialogId: next, accept: false, viewer: false });
+      yield* broker.invoke({ scope, tabId, operation: "navigate", input: elsewhere });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps a tab for the person who answers there while devtools hold its page", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, browser } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      yield* Effect.promise(() => desktopDetachReady.promise);
+      desktopTabs.delete(tabId);
+      desktopAttach = "waits";
+      desktopDetaches.emit("detach", { threadId: scope.thread.threadId, tabId });
+      yield* Effect.promise(() => desktopReleased.promise);
+      /** Why the agent is refused, unless it waits for the desktop instead. */
+      const refusal = (operation: "snapshot" | "open" | "close") =>
+        Effect.suspend(() => {
+          desktopAttachWaits = Promise.withResolvers<string>();
+          return Effect.raceFirst(
+            broker.invoke<void>({ scope, tabId, operation, input: {} }).pipe(
+              Effect.flip,
+              Effect.map((error) => (error as { reason?: string }).reason),
+            ),
+            Effect.promise(() => desktopAttachWaits.promise),
+          );
+        });
+
+      // A viewer's wait for the page ends without one, and the tab must outlive that too.
+      const viewing = yield* browser
+        .attachViewer(viewerInput(tabId, true))
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Effect.promise(() => desktopAttachWaits.promise);
+      personTabs.add(tabId);
+      expect(yield* refusal("close")).toBe("humanControl");
+      yield* TestClock.adjust("60 seconds");
+      yield* Fiber.join(viewing);
+      for (const operation of ["close", "snapshot", "open"] as const) {
+        expect(yield* refusal(operation), operation).toBe("humanControl");
+      }
+
+      personTabs.delete(tabId);
+      yield* broker.invoke({ scope, tabId, operation: "close", input: {} });
+      const { sessions } = yield* manager.list({ threadId: scope.thread.threadId });
+      expect(sessions.map((session) => session.tabId)).not.toContain(tabId);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("shows a viewer a desktop page's dialog until it is answered, there or here", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { tabId, viewer, context } = yield* openDesktopViewer;
+      const dialogs = desktopDialogs(tabId, context);
+      const shown = Effect.map(Queue.takeAll(viewer.output), (output) =>
+        output.flatMap((item) => (item._tag === "control" ? [item.dialog?.id ?? null] : [])),
+      );
+      yield* shown;
+
+      const there = dialogs.open();
+      dialogs.askPerson();
+      expect(yield* shown).toEqual([there]);
+      yield* Effect.promise(() => dialogs.close());
+      expect(yield* shown).toEqual([null]);
+
+      // The box at the desktop can be far from the person who controls this viewer.
+      const here = dialogs.open();
+      dialogs.askPerson();
+      expect(yield* shown).toEqual([here]);
+      yield* viewer.input({ type: "dialog", accept: true, promptText: "yes", dialogId: here });
+      expect(dialogs.answers).toEqual([
+        { dialogId: here, accept: true, promptText: "yes", viewer: true },
+      ]);
+      expect((yield* shown).at(-1)).toBeNull();
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["desktop", "headless"] as const)(
+  "a viewer's late answer reaches no later dialog of a %s page",
+  (kind) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const accepted: Array<number> = [];
+        let count = 0;
+        const openPage = Effect.gen(function* () {
+          if (kind === "desktop") {
+            const { tabId, viewer, context } = yield* openDesktopViewer;
+            const dialogs = desktopDialogs(tabId, context);
+            dialogs.onAnswer = () => void accepted.push(count);
+            return { viewer, open: () => void (++count, dialogs.open()) };
+          }
+          const { browser, tabId } = yield* ready;
+          const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+          const open = () => {
+            const own = ++count;
+            contexts[0]!.page.emit("dialog", {
+              type: () => "confirm",
+              message: () => "Delete row?",
+              defaultValue: () => "",
+              accept: async () => void accepted.push(own),
+              dismiss: async () => {},
+            });
+          };
+          return { viewer, open };
+        });
+        const { viewer, open } = yield* openPage;
+        yield* viewer.input({ type: "takeControl" });
+        const dialogId = Effect.map(
+          Queue.takeAll(viewer.output),
+          (output) => output.findLast((item) => item._tag === "control")?.dialog?.id,
+        );
+
+        // Two clicks on Accept, and the page asks the same again in between.
+        open();
+        const first = yield* dialogId;
+        expect(first).toEqual(expect.any(String));
+        yield* viewer.input({ type: "dialog", accept: true, dialogId: first });
+        open();
+        yield* viewer.input({ type: "dialog", accept: true, dialogId: first });
+        expect(accepted).toEqual([1]);
+        const second = yield* dialogId;
+        expect(second).toEqual(expect.any(String));
+        expect(second).not.toBe(first);
+
+        // A viewer from before dialogs had ids still answers the one that is open.
+        yield* viewer.input({ type: "dialog", accept: true });
+        expect(accepted).toEqual([1, 2]);
+      }),
+    ).pipe(Effect.provide(layer)),
 );
 
 it.effect("closing an isolated tab closes its context only after the page closes", () =>
@@ -3568,11 +4425,313 @@ it.effect("a page's file picker goes to the controller and takes its uploaded fi
         });
       expect(yield* answer("other")).toBe(false);
       expect(yield* answer(offered.id)).toBe(true);
-      expect(setFiles).toHaveBeenCalledExactlyOnceWith([file("a.csv")]);
+      expect(setFiles).toHaveBeenCalledExactlyOnceWith([file("a.csv")], undefined);
       let closed = yield* Queue.take(viewer.output);
       while (closed._tag !== "fileChooserClosed") closed = yield* Queue.take(viewer.output);
       expect(closed.id).toBe(offered.id);
       expect(yield* answer(offered.id)).toBe(false);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+describe("a file picker of a desktop tab's page that a viewer answers", () => {
+  const picker = Effect.gen(function* () {
+    const browser = yield* ServerBrowser.ServerBrowser;
+    const { tabId, viewer, context } = yield* openDesktopViewer;
+    const { page } = context;
+    yield* viewer.input({ type: "takeControl" });
+    page.setChooserFiles.mockImplementation(async () => void desktopActs.push("files"));
+    /** Opens a picker; gives the viewer's answer to it. */
+    const open = Effect.gen(function* () {
+      page.openFileChooser();
+      let offered = yield* Queue.take(viewer.output);
+      while (offered._tag !== "fileChooser") offered = yield* Queue.take(viewer.output);
+      const { id } = offered;
+      desktopActs.length = 0;
+      return (files: ReadonlyArray<string> = ["a.csv"]) =>
+        browser.answerFileChooser({
+          threadId: scope.thread.threadId,
+          tabId,
+          chooserId: id,
+          files: files.map((name) => ({ name, mimeType: "text/csv", buffer: Buffer.from("") })),
+        });
+    });
+    /** Has the desktop say whether it heard who acts only as the test does, once it is told. */
+    const holdDesktop = Effect.gen(function* () {
+      const told = yield* Deferred.make<void>();
+      const heard = yield* Deferred.make<boolean>();
+      onActed = Effect.andThen(Deferred.succeed(told, undefined), Deferred.await(heard));
+      return {
+        told: Deferred.await(told),
+        hear: Deferred.succeed(heard, true),
+        miss: Deferred.succeed(heard, false),
+      };
+    });
+    return { browser, tabId, viewer, page, open, holdDesktop };
+  });
+
+  it.effect("gets the files once the desktop knows whose they are", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { viewer, open } = yield* picker;
+        const answer = yield* open;
+        expect(yield* answer()).toBe(true);
+        expect(desktopActs).toEqual(["viewer acts", "files"]);
+        expect(yield* answer()).toBe(false);
+        // The page hears of no cancelled picker.
+        const cancel = yield* open;
+        expect(yield* cancel([])).toBe(true);
+        expect(desktopActs).toEqual([]);
+
+        // The viewer gave the page back meanwhile, and the picker with it.
+        const late = yield* open;
+        yield* viewer.input({ type: "releaseControl" });
+        expect(yield* late()).toBe(false);
+        expect(desktopActs).toEqual([]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("is offered again when the desktop does not hear whose files it gets", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { viewer, open } = yield* picker;
+        const answer = yield* open;
+        onActed = Effect.succeed(false);
+        const failed = yield* Effect.flip(answer());
+        expect(failed.message).toContain("The desktop app did not answer");
+        expect(desktopActs).toEqual(["viewer acts"]);
+
+        // The viewer's client put it away when it answered.
+        let offered = yield* Queue.take(viewer.output);
+        while (offered._tag !== "fileChooser") offered = yield* Queue.take(viewer.output);
+        onActed = Effect.succeed(true);
+        expect(yield* answer()).toBe(true);
+        expect(desktopActs).toEqual(["viewer acts", "viewer acts", "files"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each(["another picker opened", "another viewer took the page"] as const)(
+    "is not offered again when the desktop does not hear, but %s meanwhile",
+    (meanwhile) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { browser, tabId, viewer, open, holdDesktop } = yield* picker;
+          const next = yield* browser.attachViewer(viewerInput(tabId, true));
+          const answer = yield* open;
+          const { told, miss } = yield* holdDesktop;
+          const answering = yield* answer().pipe(Effect.exit, Effect.forkScoped);
+          yield* told;
+          const replaced = meanwhile === "another picker opened";
+          const answerNext = replaced ? yield* open : null;
+          const handingOver = [
+            viewer.input({ type: "releaseControl" }),
+            next.input({ type: "takeControl" }),
+          ];
+          const meantime = yield* Effect.all(replaced ? [] : handingOver, {
+            concurrency: "unbounded",
+          }).pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* miss;
+          expect(Exit.isFailure(yield* Fiber.join(answering))).toBe(true);
+          yield* Fiber.join(meantime);
+
+          const offers = (viewers: ReadonlyArray<ServerBrowser.ServerBrowserViewer>) =>
+            Effect.map(
+              Effect.forEach(viewers, ({ output }) => Queue.clear(output)),
+              (outputs) => outputs.flat().filter((item) => item._tag === "fileChooser").length,
+            );
+          // Whoever takes the page is offered its open picker for that, and only for that.
+          expect(yield* offers([viewer, next])).toBe(replaced ? 0 : 1);
+          onActed = Effect.succeed(true);
+          if (answerNext) expect(yield* answerNext()).toBe(true);
+        }),
+      ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "is not offered again when its files fail on their way, as the page can have them",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { page, open } = yield* picker;
+          const answer = yield* open;
+          page.setChooserFiles.mockRejectedValueOnce(new Error("The page crashed"));
+          const failed = yield* Effect.flip(answer());
+          expect(failed.message).toBe("The page crashed");
+          expect(yield* answer()).toBe(false);
+          expect(page.setChooserFiles).toHaveBeenCalledOnce();
+        }),
+      ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each(["viewer", "agent"] as const)(
+    "gets the %s's files once when another viewer takes the page meanwhile",
+    (whose) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { broker } = yield* ready;
+          const { browser, tabId, viewer, page, open } = yield* picker;
+          const answer = yield* open;
+          const next = yield* browser.attachViewer(viewerInput(tabId, true));
+          const release = viewer.input({ type: "releaseControl" });
+          if (whose === "agent") yield* release;
+          const getting = Promise.withResolvers<void>();
+          const got = Promise.withResolvers<void>();
+          page.setChooserFiles.mockImplementation(async () => {
+            getting.resolve();
+            await got.promise;
+          });
+          const input = { paths: ["/a.csv"] };
+          const giving = yield* Effect.gen(function* () {
+            if (whose === "viewer") yield* answer();
+            else yield* broker.invoke({ scope, tabId, operation: "upload", input });
+          }).pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* Effect.raceFirst(
+            Effect.promise(() => getting.promise),
+            Fiber.join(giving),
+          );
+
+          if (whose === "viewer") {
+            yield* release.pipe(Effect.forkScoped({ startImmediately: true }));
+          }
+          const taking = yield* next
+            .input({ type: "takeControl" })
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          // Whoever controls the page is offered its open picker as another viewer comes.
+          yield* browser.attachViewer(viewerInput(tabId, true));
+          got.resolve();
+          yield* Fiber.join(giving);
+          yield* Fiber.join(taking);
+          const seen = (yield* Queue.takeAll(next.output)).map((item) => item._tag);
+          expect(seen).toContain("control");
+          expect(seen).not.toContain("fileChooser");
+          expect(page.setChooserFiles).toHaveBeenCalledOnce();
+        }),
+      ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("gets the files once when the viewer answers twice", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { open, holdDesktop } = yield* picker;
+        const answer = yield* open;
+        const { told, hear } = yield* holdDesktop;
+        const answers = yield* Effect.forkScoped(
+          Effect.all([answer(), answer()], { concurrency: "unbounded" }),
+        );
+        yield* told;
+        yield* hear;
+        expect(yield* Fiber.join(answers)).toEqual([true, false]);
+        expect(desktopActs).toEqual(["viewer acts", "files"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("gets them before the agent's next step when the viewer hands the page back", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker } = yield* ready;
+        const { tabId, viewer, page, open, holdDesktop } = yield* picker;
+        page.goto.mockImplementation(async () => void desktopActs.push("goto"));
+        const answer = yield* open;
+        const { told, hear } = yield* holdDesktop;
+        const answered = yield* Effect.forkScoped(answer());
+        yield* told;
+        yield* viewer
+          .input({ type: "releaseControl" })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        const input = { url: "http://localhost:5173/next" };
+        const step = yield* broker
+          .invoke<void>({ scope, tabId, operation: "navigate", input })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* hear;
+        expect(yield* Fiber.join(answered)).toBe(true);
+        yield* Fiber.join(step);
+        expect(desktopActs).toEqual(["viewer acts", "files", "agent starts", "goto", "agent ends"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("gets no files when it is closed before the desktop knows whose they are", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { viewer, page, open, holdDesktop } = yield* picker;
+        const answer = yield* open;
+        const { told, hear } = yield* holdDesktop;
+        const answered = yield* Effect.forkScoped(answer());
+        yield* told;
+        // The page opens another, which takes the place of the first.
+        page.openFileChooser();
+        let closed = yield* Queue.take(viewer.output);
+        while (closed._tag !== "fileChooserClosed") closed = yield* Queue.take(viewer.output);
+        yield* hear;
+        expect(yield* Fiber.join(answered)).toBe(false);
+        expect(desktopActs).toEqual(["viewer acts"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+});
+
+it.effect.each([
+  { desktop: "hears", heard: true, acts: ["viewer acts", "choice", "release"] },
+  { desktop: "does not hear", heard: false, acts: ["viewer acts", "release"] },
+])("lets go of a page's select once the desktop $desktop whose choice it gets", (test) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { viewer, context } = yield* openDesktopViewer;
+      yield* viewer.input({ type: "takeControl" });
+      let offering = true;
+      const send = context.sessions.at(-1)!.send;
+      send.mockImplementation(async (method) => {
+        if (method === "Runtime.evaluate") return { result: { objectId: "select" } };
+        if (method === "Runtime.releaseObject") desktopActs.push("release");
+        if (method !== "Runtime.callFunctionOn") return {};
+        if (!offering) desktopActs.push("choice");
+        return { result: { value: offering ? { options: [], selectedIndex: 0 } : undefined } };
+      });
+      const press = { type: "mouse", button: "left", x: 5, y: 5, clickCount: 1 };
+      yield* viewer.input({ ...press, action: "down", buttons: 1 });
+      yield* viewer.input({ ...press, action: "up", buttons: 0 });
+      let offered = yield* Queue.take(viewer.output);
+      while (offered._tag !== "selectMenu") offered = yield* Queue.take(viewer.output);
+
+      offering = false;
+      desktopActs.length = 0;
+      onActed = Effect.succeed(test.heard);
+      yield* viewer.input({ type: "selectMenu", id: offered.id, index: 1 });
+      expect(desktopActs).toEqual(test.acts);
+      expect(send).toHaveBeenLastCalledWith("Runtime.releaseObject", { objectId: "select" });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("offers the agent a file picker the desktop's page opens after the agent's step", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker } = yield* ready;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      const { page } = desktopConnections.at(-1)!.context;
+      const status = broker.invoke<PreviewAutomationStatus>({
+        scope,
+        tabId,
+        operation: "status",
+        input: {},
+      });
+
+      // A picker that nothing here listens for opens on the person's screen.
+      expect(page.openFileChooser()).toBe(true);
+      expect((yield* status).fileChooser).toEqual({ multiple: false, accept: ".csv" });
+      const paths = ["/report.csv"];
+      yield* broker.invoke({ scope, tabId, operation: "upload", input: { paths } });
+      expect(page.setChooserFiles).toHaveBeenCalledExactlyOnceWith(paths, expect.anything());
+      expect((yield* status).fileChooser).toBeNull();
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -4166,7 +5325,7 @@ it.effect(
           };
         };
         deferReads();
-        const { viewer, cdp, context } = yield* openDesktopViewer;
+        const { viewer, cdp } = yield* openDesktopViewer;
         const answer = (width: number, height: number) => ({
           result: { value: { width, height } },
         });
@@ -4181,11 +5340,7 @@ it.effect(
         // While a dialog is open nothing reads. The host closing it clears it, and since
         // closing resizes nothing, the close itself remeasures.
         deferReads();
-        context.page.emit("dialog", {
-          type: () => "alert",
-          message: () => "",
-          defaultValue: () => "",
-        });
+        cdp.emit("Page.javascriptDialogOpening", { type: "alert", message: "", dialogId: "1" });
         yield* Effect.promise(resized);
         expect(yield* Queue.size(reads)).toBe(0);
         desktopSizeAnswer = null;
@@ -4250,10 +5405,7 @@ it.effect("a desktop tab reports the size the desktop draws after a resize", () 
           const result = yield* broker
             .invoke<PreviewAutomationResizeResult>({ scope, tabId, operation: "resize", input })
             .pipe(Effect.forkScoped);
-          let event = yield* PubSub.take(events);
-          while (event.type !== "resized" || event.tabId !== tabId) {
-            event = yield* PubSub.take(events);
-          }
+          yield* resizeAsked(events, tabId);
           Object.assign(context.cssViewport, { width, height });
           yield* Effect.promise(() => cdp.emitAsync("Page.frameResized"));
           return (yield* Fiber.join(result)).viewport;
@@ -4303,6 +5455,11 @@ it.effect("a desktop tab reports the size the desktop draws after a resize", () 
       yield* TestClock.adjust("1 second");
       expect((yield* Fiber.join(kept)).viewport).toEqual({ width: 560, height: 760 });
       // A desktop that never draws the new size, such as a minimized window, fails the resize.
+      // One that the person's panel gave the page before the desktop heard of this one is not it.
+      onActed = Effect.as(
+        Effect.promise(() => cdp.emitAsync("Page.frameResized")),
+        true,
+      );
       const undrawn = yield* broker
         .invoke<PreviewAutomationResizeResult>({
           scope,
@@ -4691,6 +5848,35 @@ it.effect("browser automation stays available without an open tab", () =>
       });
       expect(reopened.available).toBe(true);
       expect(reopened.tabId).not.toBeNull();
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("tells the desktop that the agent acts before it shows a tab or moves it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker } = yield* ready;
+      desktopRendersNext = true;
+      const created = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { reuseExistingTab: false, open: false },
+      });
+      const tabId = PreviewTabId.make(created.tabId!);
+      const open = (input: PreviewAutomationOpenInput) =>
+        Effect.gen(function* () {
+          desktopActs.length = 0;
+          yield* broker.invoke({ scope, tabId, operation: "open", input });
+          return [...desktopActs];
+        });
+
+      // The page hears that it is seen now, or of the size it has there.
+      expect(yield* open({})).toEqual(["agent acts"]);
+      shownDesktopTabs.add(tabId);
+      expect(yield* open({ show: true })).toEqual(["agent acts"]);
+      // It is on screen already, and stays where it is.
+      expect(yield* open({})).toEqual([]);
+      expect(yield* open({ show: false })).toEqual([]);
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -5282,6 +6468,11 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
       expect(yield* open("agent-new").pipe(Effect.flip)).toMatchObject({ reason: "tabLimit" });
       expect(releasedDesktopTabs).toEqual([]);
       shownDesktopTabs.clear();
+      // So do tabs with a question that a person reads.
+      for (const tabId of opened) personTabs.add(tabId);
+      expect(yield* open("agent-new").pipe(Effect.flip)).toMatchObject({ reason: "tabLimit" });
+      expect(releasedDesktopTabs).toEqual([]);
+      personTabs.clear();
       shownDesktopTabs.add(opened[1]!);
       desktopConnections[2]!.context.page.beforeUnload = "listen";
       const events = yield* manager.subscribeEvents;

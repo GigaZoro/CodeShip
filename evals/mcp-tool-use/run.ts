@@ -63,6 +63,7 @@ import {
   requireOfferedOptions,
   resolveInteractionMode,
   resolveRuntimeMode,
+  reviewRecordNote,
   reviewRequest,
   reviewRoundFields,
   reviewRoundLimitFailure,
@@ -74,7 +75,10 @@ import type { ProjectionReviewRound } from "../../apps/server/src/orchestration-
 import {
   FREE_REVIEW_INTERRUPTIONS,
   placeReviewRound,
+  reviewTargetRefusal,
+  reviewVerdictSchema,
 } from "../../apps/server/src/orchestration-v2/reviewRecord.ts";
+import { outputInstructions } from "../../apps/server/src/orchestration-v2/runOutput.ts";
 import * as McpInvocationContext from "../../apps/server/src/mcp/McpInvocationContext.ts";
 import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
 import * as Contracts from "@t3tools/contracts";
@@ -136,6 +140,7 @@ import {
   changeRequestCandidates,
   openedAmong,
 } from "../../apps/server/src/orchestration-v2/changeRequestCommands.ts";
+import { AutoExpect, gradeAuto, type CellOrder, type NativeLaunch } from "./auto-grading.ts";
 import { AGENT_SHELL_TOOLS, DeviceExpect, gradeDevice } from "./device-grading.ts";
 import { FileLinksExpect, gradeFileLinks } from "./file-link-grading.ts";
 import {
@@ -210,7 +215,13 @@ type ApiTool = { readonly name: string; readonly [key: string]: unknown };
 type Usage = Record<keyof (typeof PRICES)[PricedModel], number>;
 type Call = {
   readonly step: number;
+  /** Reply numbers are local to one Codex exec call. */
+  readonly cell?: CellOrder & { readonly id: string };
   readonly tool: string;
+  /** Shared checks call both tools Agent. Preserve what the harness actually offered for replay. */
+  readonly nativeLaunch?: NativeLaunch;
+  /** Named children whose final messages accompanied this mailbox wake. */
+  completedAgents?: readonly string[];
   readonly input: unknown;
   /** The tool_use id, when the call was a tool use of its own. */
   readonly id?: string;
@@ -333,6 +344,8 @@ const McpToolUseExpect = Schema.Struct({
   linked: Schema.optional(Schema.Array(Schema.String)),
   /** The PR numbers linked at the end, exactly. */
   linkedNumbers: Schema.optional(Schema.Array(Schema.Number)),
+  /** The worker assignment and any separate, pinned review. */
+  auto: Schema.optional(AutoExpect),
   /** Device manager checks: child briefs, simulator UI over the shell, failures, recordings. */
   device: Schema.optional(DeviceExpect),
   /**
@@ -350,6 +363,8 @@ const McpToolUseExpect = Schema.Struct({
  */
 const McpToolUseWorld = Schema.StructWithRest(
   Schema.Struct({
+    /** A synchronous implementation task finishes with this answer in the simulated turn. */
+    implementationSummary: Schema.optional(Schema.NonEmptyString),
     /** GitHub `owner/name`. Defaults to `acme/app`. */
     repo: Schema.optional(Schema.String),
     /** `origin`'s host and path, such as `git.cafe/acme/app`. Defaults to `github.com/<repo>`. */
@@ -427,6 +442,7 @@ export const McpToolUseCase = Schema.Struct({
     forge: Schema.optional(Schema.Boolean),
     /** delegate_task `role` for a delegated child. T3 builds the child's first message from it. */
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
+    reviewTarget: Contracts.OrchestratorMcpDelegateTaskInput.fields.reviewTarget,
     context: Schema.optional(Schema.String),
     priorTurns: Schema.optional(
       Schema.Array(
@@ -571,6 +587,7 @@ const CODEX_NAMES: Readonly<Record<string, string>> = {
   shell_command: "Bash",
   shell: "Bash",
   spawn_agent: "Agent",
+  wait_agent: "wait_agent",
   apply_patch: "Edit",
   request_user_input: "AskUserQuestion",
   request_user_input_async: "AskUserQuestion",
@@ -940,7 +957,7 @@ type Base = ReturnType<typeof buildBase> & {
 };
 
 /** Keep the captured harness prompt and tools; replace app-owned context and the real user. */
-const buildCodexBase = (
+export const buildCodexBase = (
   template: typeof ResponsesRequest.Type,
   options: {
     readonly model: Model;
@@ -1170,6 +1187,7 @@ type Sample = {
   readonly merged: Set<string>;
   readonly codeStore: Record<string, unknown>;
   readonly scheduledTasks: Map<string, OrchestratorMcpScheduleTaskResult>;
+  readonly pendingAgents: string[];
   nextTask: number;
   /** Threads t3_thread_launch started, so a replay or a read of one answers as T3 would. */
   readonly launches: Array<{
@@ -1843,6 +1861,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
         .find((number) => number > 0),
     codeStore: {},
     scheduledTasks: new Map(),
+    pendingAgents: [],
     nextTask: Math.max(0, ...taskNumbers) + 1,
     launches: [],
     threads: new Map(),
@@ -2037,7 +2056,13 @@ export const buildMessages = (sample: Sample) => {
   const prompt = `${claudeBrief}${withInlineContext(sideChatContext ?? "", userText)}`;
   if (autoBrief !== null && base.codex)
     push("user", developerText(autoModeDeveloperMessage(autoBrief)));
-  const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
+  const childPrompt = () => {
+    const task = taskPrompt({ task: prompt, role: delegateRole });
+    const target = testCase.setup.reviewTarget;
+    return target === undefined
+      ? task
+      : `${task}${reviewRecordNote(target)}\n\n${outputInstructions(reviewVerdictSchema(target))}`;
+  };
   if (testCase.prompt !== "")
     push("user", text(role === "delegated-child" ? childPrompt() : prompt));
   // Claude Code gives a subagent its SubagentStart hooks' context as a reminder after the task.
@@ -2156,8 +2181,12 @@ const nativeAgentTool = (base: Base) =>
     base.codex ? name === "spawn_agent" : normalizeToolName(name) === "Agent",
   );
 
-/** The captured schema governs native launch inputs, separately from T3 delegate_task: true accepts one. */
-const nativeSpawn = (sample: Sample, name: string, input: unknown): string | true | undefined => {
+/** Only an input accepted by the captured provider schema can supply launch evidence. */
+const nativeSpawn = (
+  sample: Sample,
+  name: string,
+  input: unknown,
+): string | NativeLaunch | undefined => {
   if (normalizeToolName(name) !== "Agent") return undefined;
   const codex = sample.base.codex !== undefined;
   if (codex && name.slice(name.lastIndexOf(".") + 1) !== "spawn_agent")
@@ -2186,6 +2215,7 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
     }
   }
   if (codex) {
+    let history: NativeLaunch["history"];
     if (isRecord(properties.fork_turns)) {
       if (typeof input.task_name !== "string" || !/^[a-z0-9_]+$/.test(input.task_name))
         return "task_name must use lowercase letters, digits or underscores.";
@@ -2202,6 +2232,7 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
         return "Unsupported fork_turns selection in this capture.";
       if (fork === "all" && (input.model !== undefined || input.reasoning_effort !== undefined))
         return "A full history fork cannot override the model or reasoning effort.";
+      history = fork === "all" ? "inherit" : fork === "none" ? "fresh" : "partial";
     } else if (isRecord(properties.fork_context)) {
       const message = input.message;
       const items = input.items;
@@ -2211,6 +2242,7 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
         !(Array.isArray(items) && items.length > 0)
       )
         return "Provide a non-empty message or items.";
+      history = input.fork_context === true ? "inherit" : "fresh";
     } else {
       return "This capture does not declare a supported spawn_agent history option.";
     }
@@ -2226,8 +2258,16 @@ const nativeSpawn = (sample: Sample, name: string, input: unknown): string | tru
     const offered = fixtureModel(sample, "codex", model);
     if (effort !== null && offered && !fixtureOption(offered, "reasoningEffort", effort))
       return `Model ${model} does not offer reasoning_effort ${effort}.`;
+    return { name, model, history };
   }
-  return true;
+  const fork = input.subagent_type === "fork";
+  const model =
+    fork || typeof input.model !== "string" || input.model === "inherit"
+      ? sample.base.model
+      : (PROVIDERS.find((p) => p.providerInstanceId === "claudeAgent")?.models.find(
+          ({ id }) => id.split("-")[1] === input.model,
+        )?.id ?? input.model);
+  return { name, model, history: fork ? "inherit" : "fresh" };
 };
 
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -2396,6 +2436,10 @@ export const t3Default = (
     case "delegate_task": {
       const n = sample.nextTask++;
       const task = Option.getOrUndefined(decodeDelegateTask(input));
+      const summary =
+        task?.role === "implementation" && task.mode === "wait"
+          ? sample.testCase.setup.world?.implementationSummary
+          : undefined;
       const target = task?.target ?? (isRecord(input.target) ? input.target : undefined);
       const destination = task === undefined ? undefined : destinationInstance(sample, task);
       const options =
@@ -2404,8 +2448,8 @@ export const t3Default = (
         taskId: `task-${n}`,
         childThreadId: uuid(n),
         childRunId: `run-${n}`,
-        status: "running",
-        workState: "working",
+        status: summary ? "completed" : "running",
+        workState: summary ? "result_available" : "working",
         hasPendingChildRuns: false,
         providerInstanceId:
           destination ??
@@ -2420,7 +2464,7 @@ export const t3Default = (
           typeof target?.model === "string" ? target.model : undefined,
         ),
         ...(options !== undefined ? { options } : {}),
-        summary: null,
+        summary: summary ?? null,
         hasPendingQuestion: false,
         pendingApproval: null,
       };
@@ -3574,6 +3618,9 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       );
   }
   const mock = nextMock(sample, name, testCase.setup.mocks?.[name], input);
+  if (name === "t3_submit_output" && mock === "target_head_moved" && testCase.setup.reviewTarget) {
+    return failed(reviewTargetRefusal(mock, testCase.setup.reviewTarget.head));
+  }
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(
@@ -3587,7 +3634,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   }
   const native = nativeSpawn(sample, call.name, call.input);
   if (typeof native === "string") return failed(`InputValidationError: ${native}`);
-  if (native === true && isRecord(mock) && mock.is_error === true)
+  if (native !== undefined && isRecord(mock) && mock.is_error === true)
     return failed(valueText(mock.content));
   // T3 answers device calls from the world. A mock that is a T3 device error fails inside T3.
   const failure = deviceFailure(mock);
@@ -3853,6 +3900,23 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     return toolResult(call.id, {
       current_time: `${base.environment.date ?? "2026-01-01"} 12:00:00 UTC`,
     });
+  if (native && base.codex) {
+    // The fork_turns tool returns a named path. The earlier fork_context tool returned an ID.
+    if (typeof input.task_name !== "string")
+      return toolResult(call.id, { agent_id: uuid(sample.nextTask++) });
+    const path = `/root/${input.task_name}`;
+    sample.pendingAgents.push(path);
+    return toolResult(call.id, { task_name: path });
+  }
+  if (base.codex && name === "wait_agent") {
+    const completedAgents = sample.pendingAgents.splice(0);
+    return completedAgents.length
+      ? {
+          ...toolResult(call.id, { message: "Wait completed.", timed_out: false }),
+          completedAgents,
+        }
+      : toolResult(call.id, { message: "Wait timed out.", timed_out: true });
+  }
   if (!SHELL_TOOLS.has(name)) return toolResult(call.id, nativeResult(name, input));
   const output = yield* simulate(sample, config, { tool: name, input });
   // Claude Code marks a failed command or file call as an error.
@@ -4411,6 +4475,7 @@ export const gradeSample = (
   }
   if (expect.pendingRelease)
     checks.push(...gradePendingRelease(expect.pendingRelease, calls, files));
+  if (expect.auto) checks.push(...gradeAuto(expect.auto, calls));
   checks.push(...gradeDevice(expect.device, run));
   checks.push(
     ...gradeFileLinks(
@@ -4472,13 +4537,21 @@ const codexRequest = ({ base }: Sample, input: ReadonlyArray<Block>) => {
 export const executeCodex = async (
   code: string,
   catalog: ReadonlyArray<{ name: string; description: string }>,
-  answer: (name: string, input: unknown) => Promise<unknown>,
+  answer: (name: string, input: unknown, order: CellOrder) => Promise<unknown>,
   saved: Record<string, unknown> = {},
 ) => {
-  const pending: Array<{ name: string; input: string; resolve: (value: string) => void }> = [];
+  // The host drains the queue serially even for Promise.all. Record how many replies
+  // the cell had seen at submission, before the drain can impose a false dependency.
+  let replies = 0;
+  const pending: Array<{
+    name: string;
+    input: string;
+    startedAfter: number;
+    resolve: (value: string) => void;
+  }> = [];
   const bridge = Object.setPrototypeOf(
     (name: string, input: string, resolve: (value: string) => void) =>
-      pending.push({ name, input, resolve }),
+      pending.push({ name, input, startedAfter: replies, resolve }),
     null,
   );
   const context = NodeVM.createContext(
@@ -4501,7 +4574,11 @@ export const executeCodex = async (
     if (count === 128) throw new Error("Code cell exceeded 128 tool calls.");
     const job = pending.shift();
     if (!job) throw new Error("Code cell stalled without a tool call.");
-    const result = await answer(job.name, JSON.parse(job.input));
+    const result = await answer(job.name, JSON.parse(job.input), {
+      startedAfter: job.startedAfter,
+      reply: replies + 1,
+    });
+    replies++;
     context.__resolve = job.resolve;
     context.__result = JSON.stringify(result ?? null);
     run("__resolve(__result); delete globalThis.__resolve; delete globalThis.__result;");
@@ -4660,9 +4737,16 @@ const recordedCall = (sample: Sample, step: number, use: typeof ToolUse.Type): C
   const tool = normalizeToolName(use.name);
   const input = normalizeToolInput(use.name, use.input);
   const claudeAgent = tool === "Agent" && sample.base.codex === undefined && isRecord(input);
+  const native = tool === "Agent" ? nativeSpawn(sample, use.name, input) : undefined;
   return {
     step,
     tool,
+    ...(tool === "Agent"
+      ? {
+          nativeLaunch:
+            typeof native === "object" ? native : { name: use.name, model: null, history: null },
+        }
+      : {}),
     input: claudeAgent ? { run_in_background: true, ...input } : input,
     id: use.id,
   };
@@ -4676,6 +4760,7 @@ const settle = (call: Call | undefined, result: Block, review: ReviewRound | und
   if (call !== undefined) {
     call.failed = result.is_error === true;
     call.output = valueText(result.content);
+    if (Array.isArray(result.completedAgents)) call.completedAgents = result.completedAgents;
     if (review !== undefined) call.review = review;
   }
   return result;
@@ -4750,18 +4835,18 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
           const result = yield* answerToolCall(sample, config, use);
           return settle(own, result, sample.delegations.started.get(use.input));
         }
-        const answer = (name: string, args: unknown, record = true) => {
+        const answer = (name: string, args: unknown, order?: CellOrder) => {
           const tool = normalizeToolName(name);
           const normalized = normalizeToolInput(name, args);
           // A code cell's calls are recorded here; a direct function call already was.
           let recorded = own;
-          if (record) {
+          if (order) {
             const { id: _id, ...innerCall } = recordedCall(sample, step, {
               ...use,
               name,
               input: args,
             });
-            recorded = innerCall;
+            recorded = { ...innerCall, cell: { id: use.id, ...order } };
             calls.push(recorded);
           }
           const call = { ...use, name, input: normalized };
@@ -4793,7 +4878,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
                     answer,
                     sample.codeStore,
                   )
-                : await answer(use.name, use.input, false);
+                : await answer(use.name, use.input);
             const item = {
               type: use.name === "exec" ? "custom_tool_call_output" : "function_call_output",
               call_id: use.id,
@@ -4807,6 +4892,26 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
         });
       }),
     );
+    // Codex wait_agent only signals mailbox activity. The final answers arrive separately.
+    if (input) {
+      for (const call of calls) {
+        if (call.step !== step || !call.completedAgents) continue;
+        for (const path of call.completedAgents) {
+          const item = {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: `Final answer from ${path}: ${nativeResult("Agent", {})}`,
+              },
+            ],
+          };
+          input.push(item);
+          transcript.push(item);
+        }
+      }
+    }
     // Claude Code adds this text after a ToolSearch that loaded tools.
     const loaded = results.some((result) => Array.isArray(result.content));
     messages.push({ role: "user", content: [...results, ...(loaded ? [text(TOOL_LOADED)] : [])] });

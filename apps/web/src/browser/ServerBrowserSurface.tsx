@@ -439,6 +439,7 @@ export function ServerBrowserSurface(props: {
           setControl(next);
           controlChanged(next);
           if (
+            next.dialog?.id !== previous?.dialog?.id ||
             next.dialog?.type !== previous?.dialog?.type ||
             next.dialog?.authChallengeId !== previous?.dialog?.authChallengeId ||
             next.dialog?.message !== previous?.dialog?.message ||
@@ -906,8 +907,10 @@ export function ServerBrowserSurface(props: {
             </p>
           </div>
         ) : null}
+        {/* Each request has its own controls: a press begun on one must not answer the next. */}
         {fileChooser && control?.controller === "you" ? (
           <div
+            key={fileChooser.uploadUrl}
             className="absolute inset-x-2 top-2 z-10 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg"
             role="dialog"
             aria-label={t("Choose files for the page")}
@@ -941,6 +944,7 @@ export function ServerBrowserSurface(props: {
         ) : null}
         {control?.dialog ? (
           <div
+            key={control.dialog.id}
             className="absolute inset-x-2 top-2 z-10 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg"
             role="dialog"
             aria-label={t("Browser dialog")}
@@ -984,6 +988,7 @@ export function ServerBrowserSurface(props: {
                       send({
                         type: "dialog",
                         accept: false,
+                        dialogId: control.dialog?.id,
                         authChallengeId: control.dialog?.authChallengeId,
                       })
                     }
@@ -996,6 +1001,7 @@ export function ServerBrowserSurface(props: {
                       send({
                         type: "dialog",
                         accept: true,
+                        dialogId: control.dialog?.id,
                         ...(control.dialog?.type === "prompt" ? { promptText } : {}),
                         ...(control.dialog?.type === "auth"
                           ? {

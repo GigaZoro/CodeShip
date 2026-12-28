@@ -62,6 +62,7 @@ import * as Statement from "effect/sql/Statement";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
   usageHoldMs,
   usageScopeCoversModel,
 } from "@t3tools/shared/usageLimits";
@@ -3954,6 +3955,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       settled?: boolean;
       tags?: ReadonlyArray<string>;
       reviewAssignment?: { handle: string };
+      projectId?: ProjectId;
     },
   ) => {
     const threadId = ThreadId.make(id);
@@ -3963,7 +3965,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       createdBy: "user" as const,
       creationSource: "web" as const,
       id: threadId,
-      projectId: ProjectId.make("project:worktree-paths"),
+      projectId: input.projectId ?? ProjectId.make("project:worktree-paths"),
       title: `Title for ${id}`,
       providerInstanceId,
       modelSelection,
@@ -4046,7 +4048,8 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     ordinal: number,
     status: OrchestrationV2RunStatus,
     account = providerInstanceId,
-    queueHeld = false,
+    queueHeld: boolean | "repo cap" = false,
+    launch: { readonly repoCapLaunch?: true; readonly neverStarted?: true } = {},
   ) => {
     const threadId = ThreadId.make(id);
     const runId = RunId.make(`run:${id}:${ordinal}`);
@@ -4072,11 +4075,19 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         activeAttemptId: null,
         status,
         requestedAt: now,
-        startedAt: status === "queued" || status === "cancelled" ? null : now,
+        startedAt:
+          status === "queued" || status === "cancelled" || launch.neverStarted === true
+            ? null
+            : now,
         completedAt: status === "completed" ? now : null,
         checkpointId: null,
         contextHandoffId: null,
-        ...(queueHeld ? { queueHeld } : {}),
+        ...(queueHeld === "repo cap"
+          ? { queueHeld: true, queueHeldByRepoCap: true }
+          : queueHeld
+            ? { queueHeld }
+            : {}),
+        ...(launch.repoCapLaunch === true ? { repoCapLaunch: "slot" as const } : {}),
       },
     });
   };
@@ -4128,11 +4139,13 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     turn:
       | { readonly runId: RunId; readonly cwd: string; readonly key: string }
       | undefined = undefined,
+    child: string | undefined = undefined,
   ) => {
     const threadId = ThreadId.make(id);
-    const nodeId = NodeId.make(`node:${id}:task${turn === undefined ? "" : `:${turn.key}`}`);
+    const key = turn?.key ?? child;
+    const nodeId = NodeId.make(`node:${id}:task${key === undefined ? "" : `:${key}`}`);
     return store.apply({
-      id: EventId.make(`event:${id}:task${turn === undefined ? "" : `:${turn.key}`}`),
+      id: EventId.make(`event:${id}:task${key === undefined ? "" : `:${key}`}`),
       type: "subagent.updated",
       threadId,
       nodeId,
@@ -4149,7 +4162,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         driver,
         providerInstanceId,
         providerThreadId: null,
-        childThreadId: command === undefined ? ThreadId.make(`${id}:child`) : null,
+        childThreadId: command === undefined ? ThreadId.make(child ?? `${id}:child`) : null,
         ...(command === undefined
           ? {}
           : {
@@ -4179,6 +4192,32 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   ] as const) {
     yield* create(id, { worktreePath: `/worktrees/${id}` });
     yield* addTask(id, origin, status);
+  }
+  // A parent whose own turn has ended holds a seat while any child it waits on runs, but not for
+  // children still waiting for the cap, here in another project's repository.
+  const childProjectId = ProjectId.make("project:worktree-paths-children");
+  for (const [id, children] of [
+    ["wake:task-held-child", ["queued"]],
+    ["wake:task-admitted-child", ["starting"]],
+    ["wake:task-held-and-running-children", ["queued", "running"]],
+  ] as const) {
+    yield* create(id, { worktreePath: `/worktrees/${id}` });
+    yield* addRun(id, 1, "completed");
+    for (const childRun of children) {
+      const child = `${id}:child:${childRun}`;
+      yield* create(child, { worktreePath: null, projectId: childProjectId });
+      yield* addRun(
+        child,
+        1,
+        childRun,
+        providerInstanceId,
+        childRun === "queued" ? "repo cap" : false,
+        childRun === "running"
+          ? { repoCapLaunch: true }
+          : { repoCapLaunch: true, neverStarted: true },
+      );
+      yield* addTask(id, "app_owned", "running", undefined, undefined, child);
+    }
   }
   yield* create("wake:stale-task", { worktreePath: "/worktrees/stale-task" });
   yield* create("wake:stale-task:child", { worktreePath: null });
@@ -4500,7 +4539,67 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         return thread.threadId;
       })
       .toSorted(),
-    ["thread:active", "wake:pr-watched", "wake:task-open"],
+    [
+      "thread:active",
+      "wake:pr-watched",
+      "wake:task-admitted-child",
+      "wake:task-held-and-running-children",
+      "wake:task-open",
+    ],
+  );
+
+  // A chat whose first message waits held, in the repo-cap queue or after Stop, has changed nothing
+  // yet, so a shared checkout's changes are not its slot; once it has run a turn or a command, or
+  // its message waits unheld to start by itself, they may be.
+  for (const id of [
+    "cap:first-start",
+    "cap:cancelled-before",
+    "cap:ran-before",
+    "cap:command",
+    "cap:stopped",
+    "cap:waiting",
+    "cap:launch-stopped-before-start",
+    "cap:launch-failed-before-start",
+    "cap:launch-stopped-idle",
+    "cap:turn-stopped-before-start",
+  ]) {
+    yield* create(id, { worktreePath: "/worktrees/shared" });
+  }
+  yield* addRun("cap:stopped", 1, "queued", providerInstanceId, true);
+  yield* addRun("cap:waiting", 1, "queued");
+  // A launch's start that Stop or a failure ended before its provider started changed nothing; a
+  // person's thread stopped like that keeps its slot, since an agent's resume of it asks for none.
+  const neverStartedLaunch = { repoCapLaunch: true, neverStarted: true } as const;
+  for (const [id, ended] of [
+    ["cap:launch-stopped-before-start", "interrupted"],
+    ["cap:launch-failed-before-start", "failed"],
+    ["cap:launch-stopped-idle", "interrupted"],
+  ] as const) {
+    yield* addRun(id, 1, ended, providerInstanceId, false, neverStartedLaunch);
+  }
+  for (const id of ["cap:launch-stopped-before-start", "cap:launch-failed-before-start"]) {
+    yield* addRun(id, 2, "queued", providerInstanceId, "repo cap", { repoCapLaunch: true });
+  }
+  yield* addRun("cap:turn-stopped-before-start", 1, "interrupted", providerInstanceId, false, {
+    neverStarted: true,
+  });
+  yield* addRun("cap:turn-stopped-before-start", 2, "queued", providerInstanceId, true);
+  yield* addRun("cap:cancelled-before", 1, "cancelled");
+  yield* addRun("cap:ran-before", 1, "completed");
+  yield* sql`
+    INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, started_at, deadline_at)
+    VALUES ('node:cap:command:task', 'cap:command', 'run:cap:command', 'git status',
+      '/worktrees/shared', '/logs', 'exited', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)})
+  `;
+  for (const id of ["cap:first-start", "cap:cancelled-before", "cap:ran-before", "cap:command"]) {
+    yield* addRun(id, 2, "queued", providerInstanceId, "repo cap");
+  }
+  assert.deepEqual(
+    (yield* store.getRepoCapacityWorktrees())
+      .map(({ threadId }) => threadId as string)
+      .filter((threadId) => threadId.startsWith("cap:"))
+      .toSorted(),
+    ["cap:command", "cap:ran-before", "cap:turn-stopped-before-start", "cap:waiting"],
   );
 
   // The schedule service owns this table; an exempt schedule's runs are known by their prompt.
@@ -14110,6 +14209,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         ],
       );
+      // CodeShip's own stop on a limit it already knew asked no provider, so it cannot hold longer.
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:known-limit-stop"),
+        type: "turn-item.updated",
+        threadId,
+        runId: original.id,
+        nodeId: original.rootNodeId!,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...limitItem,
+          failure: { ...limitItem.failure, code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE },
+        },
+      });
+      assert.deepEqual([...(yield* store.getUsageLimitedProviderInstances(now, coversScope))], []);
       // An unscoped model_not_supported row (e.g. legacy DB row) must never latch a 5h account-wide hold.
       yield* store.apply({
         id: EventId.make("event:limit-shell:model-not-supported-unscoped"),
@@ -18159,6 +18274,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           resetAt: DateTime.formatIso(resetAt),
           code: "chatgpt_app_cap",
         });
+        // CodeShip's own later stop on the known limit keeps the refusal it stopped on as the hold.
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: scoped,
+          refusedAt: DateTime.add(refusedAt, { seconds: 30 }),
+          code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+          modelScope: "opus",
+        });
 
         const active = yield* store.getUsageLimitedProviderInstances(
           DateTime.add(refusedAt, { minutes: 1 }),
@@ -19454,3 +19576,252 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 });
+
+it.effect(
+  "getRepoCapacityWorktrees and getRuntimeRecoveryProjection tolerate malformed historical runs and distinguish unconfirmed cancelled launches",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const projectId = ProjectId.make("project:malformed-capacity");
+
+      const createThread = (id: string) => {
+        const threadId = ThreadId.make(id);
+        return store.apply({
+          id: EventId.make(`event:${id}:created`),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId,
+            title: id,
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: `/worktrees/${id}`,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+      };
+
+      const addRun = (
+        id: string,
+        ordinal: number,
+        status: OrchestrationV2RunStatus,
+        options: {
+          readonly repoCapLaunch?: true;
+          readonly queueHeldByRepoCap?: true;
+          readonly startedAt?: DateTime.Utc | null;
+          readonly restartDeliveryUnconfirmed?: true;
+        } = {},
+      ) => {
+        const threadId = ThreadId.make(id);
+        const runId = RunId.make(`run:${id}:${ordinal}`);
+        const rootNodeId = NodeId.make(`node:${id}:${ordinal}`);
+        return store.apply({
+          id: EventId.make(`event:${id}:run-${ordinal}`),
+          type: "run.created",
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`message:${id}:${ordinal}`),
+            rootNodeId,
+            activeAttemptId: null,
+            status,
+            requestedAt: now,
+            startedAt:
+              options.startedAt !== undefined
+                ? options.startedAt
+                : status === "queued" || status === "cancelled"
+                  ? null
+                  : now,
+            completedAt: status === "completed" ? now : null,
+            checkpointId: null,
+            contextHandoffId: null,
+            ...(options.queueHeldByRepoCap === true
+              ? { queueHeld: true, queueHeldByRepoCap: true }
+              : {}),
+            ...(options.repoCapLaunch === true ? { repoCapLaunch: "slot" as const } : {}),
+            ...(options.restartDeliveryUnconfirmed === true
+              ? { restartDeliveryUnconfirmed: true as const }
+              : {}),
+          },
+        });
+      };
+
+      for (const id of [
+        "cap:malformed-history-a",
+        "cap:malformed-history-b",
+        "cap:malformed-failed",
+        "cap:malformed-unconfirmed-launch",
+        "cap:malformed-confirmed-launch",
+        "cap:malformed-delegate-parent",
+        "cap:malformed-delegate-child",
+      ]) {
+        yield* createThread(id);
+      }
+      yield* addRun("cap:malformed-history-a", 1, "completed");
+      yield* addRun("cap:malformed-history-a", 2, "completed");
+      yield* addRun("cap:malformed-history-b", 1, "completed");
+      yield* addRun("cap:malformed-failed", 1, "failed");
+      yield* addRun("cap:malformed-failed", 2, "queued", {
+        queueHeldByRepoCap: true,
+        repoCapLaunch: true,
+      });
+      yield* addRun("cap:malformed-unconfirmed-launch", 1, "cancelled", {
+        repoCapLaunch: true,
+        startedAt: now,
+        restartDeliveryUnconfirmed: true,
+      });
+      yield* addRun("cap:malformed-confirmed-launch", 1, "cancelled", {
+        repoCapLaunch: true,
+        startedAt: now,
+      });
+      yield* addRun("cap:malformed-delegate-parent", 1, "completed");
+      yield* addRun("cap:malformed-delegate-child", 1, "completed");
+      yield* addRun("cap:malformed-delegate-child", 2, "completed");
+
+      yield* store.apply({
+        id: EventId.make("event:malformed-capacity:subagent"),
+        type: "subagent.updated",
+        threadId: ThreadId.make("cap:malformed-delegate-parent"),
+        runId: RunId.make("run:cap:malformed-delegate-parent:1"),
+        nodeId: NodeId.make("node:cap:malformed-delegate-parent:subagent"),
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: NodeId.make("node:cap:malformed-delegate-parent:subagent"),
+          threadId: ThreadId.make("cap:malformed-delegate-parent"),
+          runId: RunId.make("run:cap:malformed-delegate-parent:1"),
+          parentNodeId: NodeId.make("node:cap:malformed-delegate-parent:1"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: ThreadId.make("cap:malformed-delegate-child"),
+          nativeTaskRef: null,
+          prompt: "Inspect child",
+          title: "Malformed child history",
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+      });
+
+      yield* sql`
+        UPDATE orchestration_v2_projection_runs
+        SET payload_json = '{broken'
+        WHERE (thread_id = 'cap:malformed-history-a' AND ordinal = 1)
+           OR (thread_id = 'cap:malformed-failed' AND ordinal = 1)
+           OR (thread_id = 'cap:malformed-delegate-child' AND ordinal = 1)
+      `;
+
+      const entries = yield* store.getRepoCapacityWorktrees();
+      assert.deepEqual(entries.map(({ threadId }) => threadId as string).toSorted(), [
+        "cap:malformed-confirmed-launch",
+        "cap:malformed-delegate-child",
+        "cap:malformed-delegate-parent",
+        "cap:malformed-failed",
+        "cap:malformed-history-a",
+        "cap:malformed-history-b",
+      ]);
+      assert.equal(
+        entries.find(({ threadId }) => threadId === ThreadId.make("cap:malformed-delegate-parent"))
+          ?.wakeReason,
+        null,
+      );
+
+      // Runtime recovery keeps an unconfirmed cancelled repo-cap launch visible even behind a
+      // newer run, while dropping a confirmed one and ignoring corrupt historical completed runs.
+      yield* addRun("cap:malformed-unconfirmed-launch", 2, "queued", { queueHeldByRepoCap: true });
+      yield* addRun("cap:malformed-confirmed-launch", 2, "queued", { queueHeldByRepoCap: true });
+      const unconfirmedRecovery = yield* store.getRuntimeRecoveryProjection(
+        ThreadId.make("cap:malformed-unconfirmed-launch"),
+      );
+      assert.deepEqual(
+        unconfirmedRecovery.runs.map((run) => run.id),
+        [
+          RunId.make("run:cap:malformed-unconfirmed-launch:1"),
+          RunId.make("run:cap:malformed-unconfirmed-launch:2"),
+        ],
+      );
+      const confirmedRecovery = yield* store.getRuntimeRecoveryProjection(
+        ThreadId.make("cap:malformed-confirmed-launch"),
+      );
+      assert.deepEqual(
+        confirmedRecovery.runs.map((run) => run.id),
+        [RunId.make("run:cap:malformed-confirmed-launch:2")],
+      );
+      const completedRecovery = yield* store.getRuntimeRecoveryProjection(
+        ThreadId.make("cap:malformed-history-a"),
+      );
+      assert.deepEqual(
+        completedRecovery.runs.map((run) => run.id),
+        [RunId.make("run:cap:malformed-history-a:2")],
+      );
+
+      // Completed history must not require decoding every old run to decide capacity.
+      yield* createThread("cap:many-completed");
+      for (let ordinal = 1; ordinal <= 200; ordinal += 1) {
+        const runId = `run:cap:many-completed:${ordinal}`;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, provider_instance_id,
+            provider_thread_id, status, requested_at, completed_at, payload_json
+          ) VALUES (
+            ${runId}, 'cap:many-completed', ${ordinal}, ${providerInstanceId}, ${providerInstanceId},
+            NULL, 'completed', ${nowIso}, ${nowIso}, ${ordinal < 200 ? "{broken" : "{}"}
+          )
+        `;
+      }
+      const { statements, tracer } = traceSqlStatements();
+      const worktrees = yield* store.getRepoCapacityWorktrees().pipe(Effect.withTracer(tracer));
+      assert.isTrue(
+        worktrees.some(({ threadId }) => threadId === ThreadId.make("cap:many-completed")),
+      );
+      const query = statements.find((statement) => statement.includes("AS wake_reason"));
+      assert.isDefined(query);
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
+      const lookup = (alias: string) =>
+        plan.find(({ detail }) => detail.startsWith(`SEARCH ${alias} `))?.detail;
+      assert.include(
+        lookup("executed") ?? "",
+        "orchestration_v2_projection_runs_thread_status_idx",
+      );
+      assert.include(
+        lookup("candidate") ?? "",
+        "orchestration_v2_projection_runs_last_executed_idx",
+      );
+    }).pipe(Effect.provide(layerTest)),
+);

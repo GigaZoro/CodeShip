@@ -17,7 +17,6 @@ import {
   changedTestRuntime,
   checkoutSearchPath,
   countServerTestGroups,
-  darwinNativeProcessTests,
   gitEnvironment,
   gitEnvironmentChanges,
   gitPaths,
@@ -88,24 +87,6 @@ describe("cachedTestTasks", () => {
       }
     },
   );
-
-  it("runs every suite that releases a worktree outside macOS file tracking", async () => {
-    const root = NodePath.resolve(import.meta.dirname, "../..");
-    const tests = NodeChildProcess.execFileSync(
-      "git",
-      ["ls-files", "-z", "--", "*.test.ts", "*.test.tsx", "*.test.mjs", ":(exclude).repos"],
-      { cwd: root, encoding: "utf8" },
-    )
-      .split("\0")
-      .filter((file) => file !== "");
-    const releasing = [];
-    for (const file of tests) {
-      const source = await NodeFSP.readFile(NodePath.join(root, file), "utf8");
-      if (/\/(?:worktreeRelease|storageCleanup)\.ts["']/.test(source)) releasing.push(file);
-    }
-    expect(releasing).toContain("apps/server/src/storageCleanup.test.ts");
-    expect(releasing.filter((file) => !darwinNativeProcessTests.includes(file))).toEqual([]);
-  });
 
   it("matches Git and shard selections to the same package, file and cache exception", () => {
     const root = NodePath.resolve(import.meta.dirname, "../..");
@@ -1201,6 +1182,7 @@ describe("cachedTestTasks", () => {
         "server-test-durations.ts",
         "sharded-tests.ts",
         "command-line.ts",
+        "vitest-discovery-env.ts",
       ]) {
         await NodeFSP.copyFile(NodePath.join(import.meta.dirname, file), NodePath.join(lib, file));
       }
@@ -1465,6 +1447,19 @@ describe("cachedTestTasks", () => {
       }
       const failing = runGroup("pkg", "--allow-excluded", "./Excluded.test.ts", "--");
       expect(failing.status, failing.stdout + failing.stderr).toBe(1);
+
+      // The way a Windows job runs the files it names.
+      await write("pkg/Included.test.ts", recordExecution);
+      const named = runGroup(
+        "pkg",
+        "--require-all",
+        "./Included.test.ts",
+        "./Excluded.test.ts",
+        "--",
+      );
+      expect(named.status, named.stdout + named.stderr).toBe(1);
+      expect(named.stderr).toContain("Vitest did not discover: pkg/Excluded.test.ts");
+      expect(await executionReceipt(directory, "Included.test.ts")).toBe("ran");
     }));
 
   it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>

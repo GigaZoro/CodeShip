@@ -8,7 +8,7 @@ import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import * as ProcessRunner from "../processRunner.ts";
+import { layerLiftedProcessRunner } from "../testUtils/liftedProcessDeadlines.ts";
 import { holdWorkingSet, workingSetFloorBytes } from "./serverMemory.ts";
 
 const GiB = 1024 ** 3;
@@ -57,7 +57,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "win32")("holdWorkingSet
       expect(flags! & 1).toBe(1);
     }).pipe(
       Effect.scoped,
-      Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      Effect.provide(layerLiftedProcessRunner.pipe(Layer.provideMerge(NodeServices.layer))),
     ),
   );
 });

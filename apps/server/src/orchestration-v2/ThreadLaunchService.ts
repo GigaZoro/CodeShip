@@ -1,12 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off - the setup marker needs a bounded read with O_NOFOLLOW and O_NONBLOCK.
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
-import {
-  SETUP_IDLE_LIMIT_MS,
-  SETUP_TOTAL_LIMIT_MS,
-} from "../../../../scripts/lib/worktree-setup-progress.ts";
-import { setupMarkers } from "../../../../scripts/lib/worktree-setup-proof.ts";
-import { isProcessAlive } from "@t3tools/shared/processProbe";
+import { bootId } from "../environment/ServerEnvironment.ts";
+import { verifyReviewCheckout, waitForPinnedSetup } from "../project/pinnedWorktreeSetup.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import {
   CommandId,
   type MessageId,
@@ -87,7 +81,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type * as Orchestrator from "./Orchestrator.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -114,6 +108,8 @@ export interface ThreadLaunchInitialMessage {
     | undefined;
   /** Ask the first run for a result as data matching this JSON Schema. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
+  /** The repository is at its cap: the first run waits held for the repo-cap queue to start it. */
+  readonly holdForRepoCap?: true;
 }
 
 export interface ThreadLaunchInput extends ThreadWork {
@@ -169,6 +165,7 @@ type PreparationInput = Pick<
 > & {
   readonly reusedWorktree?: { readonly baseRef: string; readonly exactCommit?: true };
   readonly delegated: boolean;
+  readonly reviewSetup?: OrchestrationV2ThreadProjection["runs"][number]["reviewSetup"];
   /** Set when an agent asked for this run, with the thread it asked from if it has one. */
   readonly askedByAgent?: { readonly threadId: ThreadId | undefined };
 };
@@ -322,55 +319,6 @@ export const resolveExactWorktreeCommit = Effect.fn(
   return yield* resolves;
 });
 
-const minutes = (ms: number) => `${ms / 60_000} minutes`;
-
-// Only this attempt's output extends the wait. A live PID or a noisy script cannot hold it forever.
-const setupDeadline = Effect.fn("ThreadLaunchService.setupDeadline")(function* (
-  lastOutputNanos: Effect.Effect<bigint | null>,
-) {
-  const start = yield* Clock.monotonicTimeNanos;
-  const limit = start + Duration.toNanosUnsafe(Duration.millis(SETUP_TOTAL_LIMIT_MS));
-  const idle = Duration.toNanosUnsafe(Duration.millis(SETUP_IDLE_LIMIT_MS));
-  let remaining = idle;
-  while (remaining > 0n) {
-    yield* Effect.sleep(Duration.nanos(remaining));
-    const now = yield* Clock.monotonicTimeNanos;
-    if (now >= limit) return `${minutes(SETUP_TOTAL_LIMIT_MS)} total`;
-    const last = (yield* lastOutputNanos) ?? start;
-    const deadline = last + idle;
-    remaining = (deadline < limit ? deadline : limit) - now;
-  }
-  return `${minutes(SETUP_IDLE_LIMIT_MS)} without setup output`;
-});
-
-// The marker is worktree content. A nonblocking, bounded read keeps a replaced marker from holding startup.
-const readSetupPid = async (directory: string, marker: string) => {
-  try {
-    if (!(await NodeFSP.lstat(directory)).isDirectory()) return null;
-    if (!(await NodeFSP.lstat(marker)).isFile()) return null;
-    const file = await NodeFSP.open(
-      marker,
-      NodeFS.constants.O_RDONLY |
-        (NodeFS.constants.O_NOFOLLOW ?? 0) |
-        (NodeFS.constants.O_NONBLOCK ?? 0),
-    );
-    try {
-      if (!(await file.stat()).isFile()) return null;
-      const buffer = Buffer.alloc(32);
-      const { bytesRead } = await file.read(buffer);
-      const text = buffer.toString("utf8", 0, bytesRead);
-      const pid = Number(text);
-      return /^[1-9]\d*\n?$/.test(text) && pid <= 2_147_483_647 ? pid : null;
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
-      return null;
-    throw error;
-  }
-};
-
 export class ThreadLaunchService extends Context.Service<
   ThreadLaunchService,
   {
@@ -431,6 +379,7 @@ const make = Effect.gen(function* () {
   const journal = yield* LaunchJournal;
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+  const guard = yield* WorkspaceGuard.WorkspaceGuard;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
@@ -492,16 +441,9 @@ const make = Effect.gen(function* () {
   ) {
     if (input.askedByAgent === undefined)
       return TaskFolders.projectCommandsForLink(input.linkOrigin);
-    const live = (id: ThreadId) =>
-      threads.getThreadShell(id).pipe(
-        Effect.map((shell) => (shell === null || shell.deletedAt !== null ? null : shell)),
-        Effect.orElseSucceed(() => null),
-      );
-    const asker = yield* live(input.askedByAgent.threadId ?? threadId);
-    // A thread that cannot be read might be below Full access, the one that asked included.
-    return TaskFolders.projectCommandsForAgent(
+    return yield* TaskFolders.projectCommandsForRequester(
       input.linkOrigin,
-      asker ?? { runtimeMode: "approval-required", interactionMode: "default" },
+      threads.getThreadShell(input.askedByAgent.threadId ?? threadId),
       maxRuntimeMode,
     );
   });
@@ -848,13 +790,16 @@ const make = Effect.gen(function* () {
     );
 
     const reused = input.reusedWorktree;
+    const review = input.reviewSetup;
     const pinnedCommit =
-      input.workspaceStrategy.type === "worktree" && input.workspaceStrategy.exactCommit
+      review?.head ??
+      (input.workspaceStrategy.type === "worktree" && input.workspaceStrategy.exactCommit
         ? input.workspaceStrategy.baseRef
         : reused?.exactCommit
           ? reused.baseRef
-          : undefined;
-    const waitForPinnedSetup = runId !== null && input.delegated && pinnedCommit !== undefined;
+          : undefined);
+    const blockingSetup =
+      review !== undefined || (runId !== null && input.delegated && pinnedCommit !== undefined);
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
     let createdBranch: string | null = null;
@@ -1010,6 +955,7 @@ const make = Effect.gen(function* () {
           yield* threads
             .dispatch({
               type: "prepared-run.progress",
+              reviewSetupId: input.reviewSetup?.id,
               commandId: CommandId.make(`${input.commandId}:progress:worktree`),
               threadId,
               runId,
@@ -1283,6 +1229,16 @@ const make = Effect.gen(function* () {
       }
 
       const verifyPinnedCheckout = Effect.gen(function* () {
+        if (review) {
+          const failed = mapError(input, "provision-worktree", threadId);
+          if (!worktreePath) return yield* failed("Missing review checkout.");
+          return yield* verifyReviewCheckout(
+            guard,
+            project.workspaceRoot,
+            worktreePath,
+            review.head,
+          ).pipe(Effect.mapError(failed));
+        }
         if (pinnedCommit === undefined || worktreePath === null) return;
         const actual = yield* git
           .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
@@ -1446,6 +1402,7 @@ const make = Effect.gen(function* () {
         yield* threads
           .dispatch({
             type: "prepared-run.progress",
+            reviewSetupId: input.reviewSetup?.id,
             commandId: CommandId.make(`${input.commandId}:progress:setup`),
             threadId,
             runId,
@@ -1457,8 +1414,12 @@ const make = Effect.gen(function* () {
       // meanwhile. The setup script and the agent start on the name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
       // The saved setup script is the project's code too.
+      const reviewSetupAllowed = review
+        ? Effect.map(projectCommandsNow, (policy) => policy === "permitted")
+        : undefined;
       const skipSetupScript =
-        worktreePath === null || (yield* projectCommandsNow) === "agent-below-full-access";
+        worktreePath === null ||
+        (!review && (yield* projectCommandsNow) === "agent-below-full-access");
       if (skipSetupScript) yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       const setup =
         skipSetupScript || worktreePath === null
@@ -1471,6 +1432,7 @@ const make = Effect.gen(function* () {
                 projectId: input.projectId,
                 projectCwd: project.workspaceRoot,
                 worktreePath,
+                ...(reviewSetupAllowed ? { reviewSetupAllowed } : {}),
                 project: {
                   id: project.id,
                   workspaceRoot: project.workspaceRoot,
@@ -1488,57 +1450,10 @@ const make = Effect.gen(function* () {
         exitCode === 0
           ? Effect.void
           : Effect.fail(setupError(`Setup script exited with ${exitCode ?? "no exit code"}.`));
-      if (waitForPinnedSetup && worktreePath !== null) {
-        const markerDir = path.join(worktreePath, ".t3");
-        const running = path.join(markerDir, setupMarkers.running);
-        const readPid = Effect.tryPromise({
-          try: () => readSetupPid(markerDir, running),
-          catch: setupError,
-        }).pipe(
-          Effect.tapError(({ cause }) =>
-            Effect.logWarning("Could not read the worktree setup marker", {
-              threadId,
-              running,
-              cause,
-            }),
-          ),
+      if (blockingSetup && worktreePath !== null) {
+        yield* waitForPinnedSetup(setup, worktreePath, path, fileSystem, reviewSetupAllowed).pipe(
+          Effect.mapError(setupError),
         );
-        // Joining the observer can time out independently of the action it observes.
-        const recording =
-          completion === undefined ? null : yield* completion.pipe(Effect.forkIn(preparationScope));
-        if (recording !== null) stopSetupObserver = Fiber.interrupt(recording);
-        const expired = yield* Effect.gen(function* () {
-          if (recording !== null) {
-            const { exitCode } = yield* Fiber.join(recording);
-            yield* requireSuccessfulSetup(exitCode);
-          }
-          let pid = yield* readPid;
-          while (pid !== null && isProcessAlive(pid)) {
-            yield* Effect.sleep("250 millis");
-            pid = yield* readPid;
-          }
-          if (
-            (yield* fileSystem
-              .exists(path.join(markerDir, setupMarkers.failed))
-              .pipe(Effect.mapError(setupError))) ||
-            (pid !== null &&
-              !(yield* fileSystem
-                .exists(path.join(markerDir, setupMarkers.done))
-                .pipe(Effect.mapError(setupError))))
-          ) {
-            return yield* setupError(
-              "Worktree setup failed. Check Worktree setup before retrying.",
-            );
-          }
-        }).pipe(Effect.raceFirst(setupDeadline(setup?.lastOutputNanos ?? Effect.succeed(null))));
-        if (expired !== undefined) {
-          // Nothing uses the setup once the launch fails. A retry closes its terminal anyway, so the
-          // failure path stops it now instead of leaving it to load the machine unobserved.
-          const stopping = recording !== null && recording.pollUnsafe() === undefined;
-          return yield* setupError(
-            `Worktree setup timed out after ${expired}${stopping ? ", so CodeShip is stopping it" : ". The wait stopped"}. Check Worktree setup before retrying.`,
-          );
-        }
       } else if (completion !== undefined) {
         if (setup?.async) {
           const recording = yield* completion.pipe(
@@ -1570,6 +1485,7 @@ const make = Effect.gen(function* () {
           yield* threads
             .dispatch({
               type: "prepared-run.release",
+              reviewSetupId: input.reviewSetup?.id,
               commandId: CommandId.make(`${input.commandId}:release`),
               threadId,
               runId,
@@ -1685,22 +1601,24 @@ const make = Effect.gen(function* () {
   });
 
   const failPreparedRun = (
-    input: Pick<PreparationInput, "commandId">,
+    commandId: CommandId,
     threadId: ThreadId,
     runId: RunId | null,
     cause: unknown,
-    options: { readonly retryPersistence?: boolean; readonly cancelledByPerson?: boolean } = {},
+    options: { readonly beforeScheduling?: boolean; readonly cancelledByPerson?: boolean } = {},
   ) => {
     if (runId === null) {
       return Effect.logWarning("Thread workspace preparation failed", {
-        commandId: input.commandId,
+        commandId,
         threadId,
         cause,
       });
     }
     const persistFailure = threads.dispatch({
       type: "prepared-run.fail",
-      commandId: CommandId.make(`${input.commandId}:fail`),
+      // The admitting command identifies this preparation even if its first run read failed.
+      reviewSetupId: commandId,
+      commandId: CommandId.make(`${commandId}:fail`),
       threadId,
       runId,
       failure: {
@@ -1713,41 +1631,35 @@ const make = Effect.gen(function* () {
         ...(options.cancelledByPerson === true ? { cancelledByPerson: true } : {}),
       },
     });
-    const runIsPreparing = threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
-      Effect.map((current) =>
-        current.runs.some((run) => run.id === runId && run.status === "preparing"),
-      ),
-      // The read can fail in the same outage, which says nothing about the run.
-      Effect.catchCause(() => Effect.succeed(true)),
-    );
     return persistFailure.pipe(
       Effect.catchCause((persistCause) =>
         Effect.gen(function* () {
           yield* Effect.logWarning("Failed to persist thread workspace preparation failure", {
-            commandId: input.commandId,
+            commandId,
             threadId,
             cause,
             persistCause,
           });
-          if (
-            options.retryPersistence === false ||
-            Cause.hasInterruptsOnly(persistCause) ||
-            !(yield* runIsPreparing)
-          )
-            return;
-          // A full disk rejects this write as well, and nothing else moves the run out of
-          // "preparing", so it would hold the thread's queue until a restart. Retry until
-          // storage recovers or the run settles another way.
-          yield* persistFailure.pipe(
+          if (Cause.hasInterruptsOnly(persistCause)) return;
+          // The same outage can prevent both the write and the read that checks its owner.
+          // Before scheduling, only a review has a durable preparation ID to check on retry.
+          const retry = Effect.gen(function* () {
+            const current = yield* threads
+              .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
+              .pipe(Effect.catchIf(Orchestrator.isThreadNotFound, () => Effect.succeed(null)));
+            const run = current?.runs.find((candidate) => candidate.id === runId);
+            if (run?.status !== "preparing") return;
+            if (run.reviewSetup && run.reviewSetup.id !== commandId) return;
+            if (options.beforeScheduling) {
+              if (!run.reviewSetup || (yield* Ref.get(scheduledLaunches)).get(runId) === commandId)
+                return;
+            }
+            yield* persistFailure;
+          }).pipe(
             // Storage failures can be defects; retry both failure channels.
             Effect.catchCauseIf(
               (retryCause) => !Cause.hasInterruptsOnly(retryCause),
-              (retryCause) =>
-                runIsPreparing.pipe(
-                  Effect.flatMap((preparing) =>
-                    preparing ? Effect.fail(retryCause) : Effect.void,
-                  ),
-                ),
+              (retryCause) => Effect.fail(retryCause),
             ),
             Effect.retry(
               Schedule.exponential("1 second").pipe(
@@ -1760,6 +1672,8 @@ const make = Effect.gen(function* () {
             // Callers reach this from finalizers; shutdown must still be able to stop it.
             Effect.interruptible,
           );
+          if (options.beforeScheduling) yield* Effect.forkIn(retry, preparationScope);
+          else yield* retry;
         }),
       ),
     );
@@ -1776,7 +1690,8 @@ const make = Effect.gen(function* () {
   ) =>
     Ref.modify(scheduledLaunches, (scheduled) => {
       const key = preparationKey(commandId, runId);
-      if (!takeOver && scheduled.has(key)) return [false, scheduled] as const;
+      if (scheduled.has(key) && (!takeOver || scheduled.get(key) === commandId))
+        return [false, scheduled] as const;
       const next = new Map(scheduled);
       next.set(key, commandId);
       return [true, next] as const;
@@ -1822,7 +1737,15 @@ const make = Effect.gen(function* () {
       }
       const afterSequence = yield* threads.getThreadEventSequence(threadId);
       const projection = yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
-      if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
+      const current = projection.runs.find((run) => run.id === runId);
+      if (current?.status !== "preparing" || current.reviewSetup?.id !== input.reviewSetup?.id)
+        return;
+      if (input.reviewSetup && input.reviewSetup.bootId !== bootId)
+        return yield* mapError(
+          input,
+          "run-setup-script",
+          threadId,
+        )("Review setup was interrupted by a server restart. Start a fresh review.");
       const interruption = threads
         .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
         .pipe(
@@ -1848,7 +1771,7 @@ const make = Effect.gen(function* () {
               { commandId: input.commandId, threadId, runId, cause },
             )
           : failPreparedRun(
-              input,
+              input.commandId,
               threadId,
               runId,
               Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
@@ -2004,6 +1927,9 @@ const make = Effect.gen(function* () {
                 ...(input.initialMessage.outputSchema === undefined
                   ? {}
                   : { outputSchema: input.initialMessage.outputSchema }),
+                ...(input.initialMessage.holdForRepoCap === true
+                  ? { holdForRepoCap: true as const }
+                  : {}),
                 ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
               };
         const claimDispatch =
@@ -2066,10 +1992,31 @@ const make = Effect.gen(function* () {
         const threadId =
           claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
             .threadId ?? candidateThreadId;
+        let accepted = claimed;
+        const failNewReview = (cause: Cause.Cause<unknown>) => {
+          // A replay's read failure must not stop another caller's running setup.
+          if (accepted.replayed) return Effect.void;
+          const created = accepted.storedEvents.find(
+            (stored) => stored.event.type === "run.created",
+          );
+          const run = created?.event.type === "run.created" ? created.event.payload : undefined;
+          if (
+            run?.status !== "preparing" ||
+            !run.reviewSetup ||
+            orchestrationV2RunAwaitsMemory(run)
+          )
+            return Effect.void;
+          return failPreparedRun(run.reviewSetup.id, threadId, run.id, Cause.squash(cause), {
+            beforeScheduling: true,
+          });
+        };
         if (input.onMilestone) yield* input.onMilestone("chat_created", threadId);
         const committedThread = yield* threads
           .getThreadShell(threadId)
-          .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
+          .pipe(
+            Effect.onError(failNewReview),
+            Effect.mapError(mapError(input, "resolve-project", threadId)),
+          );
         if (committedThread?.projectId !== input.projectId) {
           return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
         }
@@ -2079,7 +2026,6 @@ const make = Effect.gen(function* () {
         if (initialMessage !== undefined) {
           // A new thread's claim carries its first message. A reused thread or a replayed claim
           // that carried none takes it in a command of its own.
-          let accepted = claimed;
           if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
             const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
             const messageReceipt = yield* readReceipt(input, messageCommandId);
@@ -2136,7 +2082,10 @@ const make = Effect.gen(function* () {
             ? null
             : yield* threads
                 .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
-                .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+                .pipe(
+                  Effect.onError(failNewReview),
+                  Effect.mapError(mapError(input, "update-thread", threadId)),
+                );
         const preparingRun = current?.runs.find((run) => run.id === runId);
         // A run an automatic retry gave to the memory admission prepares once it is admitted.
         const shouldSchedule =
@@ -2149,7 +2098,10 @@ const make = Effect.gen(function* () {
             commandId: input.commandId,
             threadId,
             runId: preparingRun.id,
-          }).pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+          }).pipe(
+            Effect.onError(failNewReview),
+            Effect.mapError(mapError(input, "update-thread", threadId)),
+          );
         } else if (shouldSchedule && (yield* reservePreparation(input.commandId, runId))) {
           yield* Effect.gen(function* () {
             const preparationStillRequired =
@@ -2249,9 +2201,24 @@ const make = Effect.gen(function* () {
       orchestrationV2RunAwaitsMemory(run)
     )
       return;
-    if (!(yield* reservePreparation(input.commandId, run.id, takesOver(run)))) return;
-    yield* scheduleRunPreparation(input, thread, run, workspacePreparation).pipe(
-      Effect.onError(() => releasePreparation(input.commandId, run.id)),
+    const commandId = run.reviewSetup?.id ?? input.commandId;
+    if (
+      !(yield* reservePreparation(
+        commandId,
+        run.id,
+        run.reviewSetup !== undefined || takesOver(run),
+      ))
+    )
+      return;
+    yield* scheduleRunPreparation({ ...input, commandId }, thread, run, workspacePreparation).pipe(
+      Effect.onError(() => releasePreparation(commandId, run.id)),
+      Effect.catchCauseIf(
+        () => run.reviewSetup !== undefined,
+        (cause) =>
+          failPreparedRun(commandId, thread.id, run.id, Cause.squash(cause), {
+            beforeScheduling: true,
+          }),
+      ),
     );
   });
 
@@ -2261,9 +2228,16 @@ const make = Effect.gen(function* () {
   ) {
     const scheduled = yield* startRunPreparation(input, takesOver).pipe(Effect.exit);
     if (Exit.isFailure(scheduled)) {
-      yield* failPreparedRun(input, input.threadId, input.runId, Cause.squash(scheduled.cause), {
-        retryPersistence: false,
-      });
+      if ((yield* Ref.get(scheduledLaunches)).get(input.runId) === input.commandId) return;
+      yield* failPreparedRun(
+        input.commandId,
+        input.threadId,
+        input.runId,
+        Cause.squash(scheduled.cause),
+        {
+          beforeScheduling: true,
+        },
+      );
     }
   });
 
@@ -2320,6 +2294,7 @@ const make = Effect.gen(function* () {
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
         delegated: isDelegatedAppThread(thread),
+        reviewSetup: run.reviewSetup,
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),

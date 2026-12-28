@@ -42,6 +42,8 @@ import * as NodePath from "node:path";
 
 import * as NodeStream from "node:stream";
 
+import * as NodeURL from "node:url";
+
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { confirmTestBilling, layerWithSpend } from "../../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
@@ -195,7 +197,10 @@ import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runti
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  AutoStartAccountUnanswered,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
@@ -394,6 +399,7 @@ const CLAUDE_TEST_RESTART_MODEL_SELECTION = {
   options: [{ id: "thinking", value: false }],
 } satisfies ModelSelection;
 const isReviewRefusal = Schema.is(McpProviderSession.ReviewAssignmentRefusedError);
+const isAccountUnanswered = Schema.is(AutoStartAccountUnanswered);
 const reviewRefusalIn = (error: unknown) => {
   let cause = error;
   while (typeof cause === "object" && cause !== null) {
@@ -1152,6 +1158,14 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.notEqual(keyFor("/repos/api"), initialKey);
     assert.notEqual(keyFor("/repos/api"), keyFor("/repos/api-moved"));
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
+    // It fixes its tools too, so a chat switched to Ultracode gets Workflow from a new one.
+    assert.notEqual(
+      ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(
+        { ...queryPolicy, disallowedTools: ["Workflow"] },
+        overrides,
+      ),
+      initialKey,
+    );
   });
 
   it("matches the read-only allowlist to the orchestrator toolkit annotations", () => {
@@ -6755,6 +6769,62 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       },
     );
 
+    // regression: AB#15580 a payer check that never answered refused the turn like another payer
+    it.effect.each([
+      { name: "never answers", check: Effect.never, unanswered: true },
+      {
+        name: "fails",
+        check: Effect.fail(
+          new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+            method: "getWorkspaceFunding",
+            cause: "no answer",
+          }),
+        ),
+        unanswered: true,
+      },
+      { name: "finds another payer", check: Effect.succeed(false), unanswered: false },
+    ])("closes a new process unprompted when its payer check $name", ({ check, unanswered }) =>
+      Effect.gen(function* () {
+        const outcome = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const asked = yield* Deferred.make<void>();
+            let closes = 0;
+            const harness = yield* makeWakeHarnessWithOptions({
+              close: () =>
+                Effect.sync(() => {
+                  closes += 1;
+                }),
+              readWorkspaceFunding: () =>
+                Deferred.succeed(asked, undefined).pipe(Effect.andThen(check)),
+            }).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, journaled([])));
+            const start = yield* harness.runtime
+              .startTurn({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("unanswered-payer-check"),
+                  text: "Request",
+                  attachments: [],
+                }),
+                workspaceFundingAccount: autoFundingAccount,
+              })
+              .pipe(Effect.flip, Effect.forkScoped);
+            yield* Deferred.await(asked);
+            yield* TestClock.adjust("60 seconds");
+            const refusal = yield* Fiber.join(start);
+            return {
+              beforePrompt: "beforePrompt" in refusal && refusal.beforePrompt,
+              unanswered: "cause" in refusal && isAccountUnanswered(refusal.cause),
+              prompts: harness.offeredMessages.length,
+              closes,
+            };
+          }),
+        );
+        assert.deepEqual(outcome, { beforePrompt: true, unanswered, prompts: 0, closes: 1 });
+      }).pipe(Effect.provide(layers)),
+    );
+
     it.effect(
       "starts a new session when a first prompt refused for spent API credit is retried",
       () => {
@@ -12015,7 +12085,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       auth: { status: "authenticated", email: "zero@example.test", fundingScope: "workspace" },
       checkedAt: nowIso,
     };
-    const regularQuery = (spendEnabled?: boolean) => ({
+    const regularQuery = (spendEnabled?: boolean, usage?: object) => ({
       initializationResult: async () => ({
         account: {
           email: "zero@example.test",
@@ -12024,14 +12094,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
       }),
       getSettings: async () => ({ effective: {}, sources: [] }),
-      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
-        rate_limits_available: true,
-        rate_limits: {
-          ...(spendEnabled === undefined ? {} : { spend: { enabled: spendEnabled } }),
-          extra_usage: { is_enabled: true, monthly_limit: 0 },
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () =>
+        usage ?? {
+          rate_limits_available: true,
+          rate_limits: {
+            ...(spendEnabled === undefined ? {} : { spend: { enabled: spendEnabled } }),
+            extra_usage: { is_enabled: true, monthly_limit: 0 },
+          },
         },
-      }),
     });
+    // regression: AB#15580 limits Claude has but could not read were taken for a metered account
+    const readReply = (usage: object) =>
+      ClaudeAdapterV2.readClaudeSessionFunding(
+        regularQuery(undefined, usage),
+        {},
+        regularExpected,
+        undefined,
+        nowMs,
+        { host: fundingHost },
+      );
+    await expect(
+      readReply({ rate_limits_available: true, rate_limits: null }),
+    ).rejects.toBeInstanceOf(AutoStartAccountUnanswered);
+    expect(await readReply({ rate_limits_available: false, rate_limits: null })).toBe(false);
     expect(
       await ClaudeAdapterV2.readClaudeSessionFunding(
         regularQuery(undefined),
@@ -17703,6 +17788,195 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  const parentChat = ThreadId.make("thread-claude-origin-parent");
+  const subagentLineage = {
+    parentThreadId: parentChat,
+    relationshipToParent: "subagent",
+    rootThreadId: parentChat,
+  } as const;
+  const chatOrigins: ReadonlyArray<{
+    readonly origin: string;
+    readonly thread: Partial<OrchestrationV2AppThread>;
+    readonly ultracode?: true;
+    readonly withoutT3Tools?: true;
+    readonly leavesOut: ReadonlyArray<string> | undefined;
+  }> = [
+    { origin: "a chat a person started", thread: {}, leavesOut: undefined },
+    {
+      origin: "a chat imported from a terminal",
+      thread: { createdBy: "system", creationSource: "server" },
+      leavesOut: undefined,
+    },
+    {
+      origin: "a run of an agent's scheduled task",
+      thread: { createdBy: "agent", creationSource: "mcp", kind: "run" },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a run of a person's scheduled task",
+      thread: { kind: "run" },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a delegated chat",
+      thread: { createdBy: "agent", creationSource: "mcp", lineage: subagentLineage },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a chat delegated from a linked environment",
+      thread: {
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("environment-claude-origin-parent"),
+          threadId: parentChat,
+          title: "Parent",
+        },
+      },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a chat an agent launched",
+      thread: {
+        createdBy: "agent",
+        creationSource: "mcp",
+        launchedFrom: { threadId: parentChat },
+      },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a workflow's agent step",
+      thread: {
+        createdBy: "system",
+        creationSource: "server",
+        workflowRun: {
+          environmentId: EnvironmentId.make("environment-claude-origin"),
+          runId: "workflow-run-claude-origin",
+          workflow: "Nightly",
+          step: "Review",
+        },
+      },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a delegated chat with Ultracode, which runs workflows",
+      thread: { createdBy: "agent", creationSource: "mcp", lineage: subagentLineage },
+      ultracode: true,
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS.filter((tool) => tool !== "Workflow"),
+    },
+    {
+      origin: "a delegated chat without the T3 tools that replace them",
+      thread: { createdBy: "agent", creationSource: "mcp", lineage: subagentLineage },
+      withoutT3Tools: true,
+      leavesOut: undefined,
+    },
+  ];
+  it.effect.each(chatOrigins)(
+    "leaves the tools that serve a person at the chat out of unattended ones only: $origin",
+    ({ thread, ultracode, withoutT3Tools, leavesOut }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions();
+        if (withoutT3Tools === undefined) {
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-claude-origin"),
+            threadId: harness.threadId,
+            providerSessionId: "mcp-session-claude-origin",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer origin-token",
+            browserToolsAvailable: false,
+          });
+        }
+        const base = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-chat-origin"),
+          text: "Add a subtract function.",
+          attachments: [],
+          modelSelection: {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-opus-5-5",
+            options: ultracode === true ? [{ id: "ultracode", value: true }] : [],
+          },
+        });
+        yield* harness.runtime.startTurn({ ...base, appThread: { ...base.appThread, ...thread } });
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000692", result: "Done." }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        assert.deepEqual(harness.getOpenedOptions()?.disallowedTools, leavesOut);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  // A tool Claude Code adds or renames loads in every unattended chat until someone decides here.
+  it("knows for each built-in tool of the SDK whether an unattended chat needs it", () => {
+    const types = NodeFS.readFileSync(
+      NodePath.join(
+        NodePath.dirname(
+          NodeURL.fileURLToPath(import.meta.resolve("@anthropic-ai/claude-agent-sdk")),
+        ),
+        "sdk-tools.d.ts",
+      ),
+      "utf8",
+    );
+    const union = /export type ToolInputSchemas =([^;]+);/.exec(types)?.[1] ?? "";
+    const known = [...union.matchAll(/\b(\w+)Input\b/g)].map(([, tool]) => tool);
+    const leftOut = ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS.filter((tool) => known.includes(tool));
+    assert.deepEqual(leftOut, ["Artifact", "AskUserQuestion", "ScheduleWakeup", "Workflow"]);
+    assert.deepEqual(known.filter((tool) => !leftOut.some((name) => name === tool)).toSorted(), [
+      "Agent",
+      "Bash",
+      "ClaudeDesign",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "EnterPlanMode",
+      "EnterWorktree",
+      "ExitPlanMode",
+      "ExitWorktree",
+      "FileEdit",
+      "FileRead",
+      "FileWrite",
+      "Glob",
+      "Grep",
+      "ListMcpResources",
+      "Mcp",
+      "Monitor",
+      "NotebookEdit",
+      "OfferChromeSetup",
+      "Projects",
+      "ProposeGoal",
+      "ProposeSkills",
+      "PushNotification",
+      "ReadMcpResource",
+      "ReadMcpResourceDir",
+      "ReadNotifications",
+      "RefreshMcpTools",
+      "RemoteTrigger",
+      "ReportFindings",
+      "SendFeedback",
+      "ShowOnboardingRolePicker",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskStop",
+      "TaskUpdate",
+      "TodoWrite",
+      "WebFetch",
+      "WebSearch",
+    ]);
+  });
+
   it.effect.each(["root", "mcp", "subagent", "remote"] as const)(
     "asks Claude for suggestions only on threads a person drives (%s)",
     (lineage) =>
@@ -20210,6 +20484,58 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect.each([
+    { status: null, message: "Claude did not answer.", code: "unknown" },
+    { status: 418, message: "Claude answered with error 418.", code: "api_error_418" },
+  ])(
+    "says what happened when an API retry names no reason: status $status",
+    ({ status, message, code }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-unnamed-retry"),
+            text: "Continue.",
+            attachments: [],
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 1,
+            max_retries: 10,
+            retry_delay_ms: 600,
+            error_status: status,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000205",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        const failures = () =>
+          harness.events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "error"
+              ? [{ message: event.turnItem.failure.message, code: event.turnItem.failure.code }]
+              : [],
+          );
+        yield* harness.until(() => failures().length === 1);
+        assert.deepEqual(failures(), [{ message, code }]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   const offerApiRetry = (harness: Effect.Success<typeof makeWakeHarness>, uuid: string) =>
@@ -24859,6 +25185,44 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  const connectNativeTaskServer = Effect.fnUntraced(function* (
+    options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined,
+  ) {
+    const server = options?.mcpServers?.["t3-native"];
+    if (server?.type !== "sdk") throw new Error("Expected an in-process MCP server");
+    const replies = new Map<number, (response: unknown) => void>();
+    const transport: Parameters<typeof server.instance.connect>[0] = {
+      start: async () => {},
+      close: async () => {},
+      send: async (response) => {
+        if ("id" in response && typeof response.id === "number") {
+          replies.get(response.id)?.(response);
+        }
+      },
+    };
+    yield* Effect.acquireRelease(
+      Effect.promise(() => server.instance.connect(transport)),
+      () => Effect.promise(() => server.instance.close()),
+    );
+    let nextRequestId = 1;
+    const request = (method: string, params: Record<string, unknown>) =>
+      Effect.promise(
+        () =>
+          new Promise<unknown>((resolve) => {
+            const id = nextRequestId++;
+            replies.set(id, resolve);
+            transport.onmessage?.({ jsonrpc: "2.0", id, method, params });
+          }),
+      );
+    yield* request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "Claude SDK test", version: "1.0.0" },
+    });
+    transport.onmessage?.({ jsonrpc: "2.0", method: "notifications/initialized" });
+    return request;
+  });
+
   it.effect.each([
     ["Bash", "without a native wake", "local_bash"],
     ["Bash", "without a verifiable echo", "local_bash"],
@@ -25195,38 +25559,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             yield* harness.offerAndWait(wakeNotification);
           }
 
-          const server = options?.mcpServers?.["t3-native"];
-          if (server?.type !== "sdk") throw new Error("Expected an in-process MCP server");
-          const transport: Parameters<typeof server.instance.connect>[0] = {
-            start: async () => {},
-            close: async () => {},
-            send: async (response) => {
-              if ("id" in response && typeof response.id === "number") {
-                replies.get(response.id)?.(response);
-              }
-            },
-          };
-          const replies = new Map<number, (response: unknown) => void>();
-          yield* Effect.acquireRelease(
-            Effect.promise(() => server.instance.connect(transport)),
-            () => Effect.promise(() => server.instance.close()),
-          );
-          let nextRequestId = 1;
-          const request = (method: string, params: Record<string, unknown>) =>
-            Effect.promise(
-              () =>
-                new Promise<unknown>((resolve) => {
-                  const id = nextRequestId++;
-                  replies.set(id, resolve);
-                  transport.onmessage?.({ jsonrpc: "2.0", id, method, params });
-                }),
-            );
-          yield* request("initialize", {
-            protocolVersion: "2025-03-26",
-            capabilities: {},
-            clientInfo: { name: "Claude SDK test", version: "1.0.0" },
-          });
-          transport.onmessage?.({ jsonrpc: "2.0", method: "notifications/initialized" });
+          const request = yield* connectNativeTaskServer(options);
           const preToolUse = options?.hooks?.PreToolUse?.[0]?.hooks[0];
           if (preToolUse === undefined) throw new Error("Expected a Claude PreToolUse hook");
           const authorize = (
@@ -33934,6 +34267,414 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
     yield* input.harness.until(() => workflowMemberEvents(input.harness.events, 2).length === 1);
   });
+
+  const NATIVE_WAIT_PROMPT_ID = "00000000-0000-4000-8000-000000001400";
+
+  // Calls the hooks and the in-process tool the way Claude Code does.
+  const openNativeTaskWait = Effect.fnUntraced(function* (
+    harness: Pick<Effect.Success<typeof makeWorkflowHarness>, "getOpenedOptions">,
+  ) {
+    const options = harness.getOpenedOptions();
+    const request = yield* connectNativeTaskServer(options);
+    const preToolUse = options?.hooks?.PreToolUse?.[0]?.hooks[0];
+    const postToolUse = options?.hooks?.PostToolUse?.at(-1);
+    const stopHook = options?.hooks?.Stop?.[0]?.hooks[0];
+    if (preToolUse === undefined || postToolUse === undefined || stopHook === undefined) {
+      throw new Error("Expected the Claude tool and Stop hooks");
+    }
+    const common = {
+      session_id: WAKE_NATIVE_SESSION,
+      prompt_id: NATIVE_WAIT_PROMPT_ID,
+      transcript_path: "fixture.jsonl",
+      cwd: ".",
+    };
+    const signal = yield* Effect.abortSignal;
+    let nextCall = 1;
+    return {
+      awaitTask: Effect.fnUntraced(function* (taskId: string) {
+        const id = `toolu_native_wait_${nextCall++}`;
+        const decision = yield* Effect.promise(() =>
+          preToolUse(
+            {
+              ...common,
+              hook_event_name: "PreToolUse",
+              tool_name: "mcp__t3-native__await_task",
+              tool_use_id: id,
+              tool_input: { task_id: taskId },
+              mcp_server: { name: "t3-native", source: "sdk" },
+            },
+            id,
+            { signal },
+          ),
+        );
+        assert.deepEqual(decision, {});
+        const reply = yield* request("tools/call", {
+          name: "await_task",
+          arguments: { task_id: taskId },
+          _meta: { "claudecode/toolUseId": id },
+        });
+        return (reply as { result: { isError: boolean; content: [{ text: string }] } }).result;
+      }),
+      launched: (toolName: string, toolUseId: string, response: unknown) => {
+        assert.isTrue(new RegExp(`^(?:${postToolUse.matcher})$`).test(toolName));
+        return Effect.promise(() =>
+          postToolUse.hooks[0]!(
+            {
+              ...common,
+              hook_event_name: "PostToolUse",
+              tool_name: toolName,
+              tool_use_id: toolUseId,
+              tool_input: {},
+              tool_response: response,
+            },
+            toolUseId,
+            { signal },
+          ),
+        );
+      },
+      stop: (tasks: ReadonlyArray<{ readonly id: string; readonly type: string }>) =>
+        Effect.promise(() =>
+          stopHook(
+            {
+              ...common,
+              hook_event_name: "Stop",
+              stop_hook_active: false,
+              background_tasks: tasks.map((task) => ({
+                ...task,
+                status: "running",
+                description: "Background work",
+              })),
+            },
+            undefined,
+            { signal },
+          ),
+        ),
+    };
+  });
+
+  const startWaitingTurn = Effect.fnUntraced(function* (
+    harness: Effect.Success<typeof makeWorkflowHarness>,
+    attempt: string,
+    providerTurnOrdinal = 1,
+  ) {
+    yield* harness.runtime.startTurn(
+      makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make(attempt),
+        text: "Run the alpha workflow and report its result.",
+        attachments: [],
+        providerTurnOrdinal,
+      }),
+    );
+  });
+
+  const workflowLaunchResponse = {
+    status: "async_launched",
+    taskId: WORKFLOW_TASK_ID,
+    taskType: "local_workflow",
+    workflowName: "probe-wf",
+    runId: "wf_probe",
+    summary: "Run the alpha workflow",
+  };
+
+  it.effect.each(["its start frame", "only its launch hook", "its end"] as const)(
+    "keeps the turn open for a workflow awaited after %s",
+    (marked) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWorkflowHarness;
+          yield* startWaitingTurn(harness, "attempt-claude-workflow-wait");
+          const wait = yield* openNativeTaskWait(harness);
+          const launch = launchWorkflow({
+            harness,
+            snapshotUuid: "00000000-0000-4000-8000-000000001401",
+          });
+          const end = harness.offerAndWait(
+            workflowNotification({
+              uuid: "00000000-0000-4000-8000-000000001402",
+              status: "completed",
+            }),
+          );
+          if (marked === "only its launch hook") {
+            yield* wait.launched("Workflow", WORKFLOW_TOOL_USE_ID, workflowLaunchResponse);
+          } else {
+            yield* launch;
+          }
+          const offered = yield* wait.stop([
+            { id: WORKFLOW_TASK_ID, type: "workflow" },
+            { id: "dev-server", type: "shell" },
+          ]);
+          assert.include(JSON.stringify(offered), WORKFLOW_TASK_ID);
+          assert.notInclude(JSON.stringify(offered), "dev-server");
+
+          if (marked === "its end") {
+            yield* end;
+            const ended = yield* wait.awaitTask(WORKFLOW_TASK_ID);
+            assert.isFalse(ended.isError);
+            assert.deepEqual(JSON.parse(ended.content[0].text.split("\n")[1]!), {
+              taskId: WORKFLOW_TASK_ID,
+              status: "completed",
+              summary: "Workflow finished.",
+            });
+          } else {
+            assert.isFalse((yield* wait.awaitTask(WORKFLOW_TASK_ID)).isError);
+            if (marked === "only its launch hook") yield* launch;
+          }
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...makeResultFrame({
+                uuid: "00000000-0000-4000-8000-000000001403",
+                result: "The workflow is running.",
+              }),
+              user_message_uuid: harness.promptUuid(0),
+            }),
+          );
+
+          if (marked !== "its end") {
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                type: "system",
+                subtype: "background_tasks_changed",
+                tasks: [{ task_id: WORKFLOW_TASK_ID, task_type: "local_workflow" }],
+                uuid: "00000000-0000-4000-8000-000000001404",
+                session_id: WAKE_NATIVE_SESSION,
+              }),
+            );
+            yield* TestClock.adjust("30 minutes");
+            assert.lengthOf(harness.terminalEvents(), 0);
+            assert.equal(
+              workflowCoordinatorEvents(harness.events).at(-1)?.subagent.status,
+              "running",
+            );
+            yield* end;
+            assert.lengthOf(harness.offeredMessages, 2);
+            assert.include(harness.offeredMessages[1]?.message.content, WORKFLOW_TASK_ID);
+            // Claude Code also opens its own turn for the task's end.
+            yield* harness.offerAndWait(wakeTurnInit);
+            yield* harness.offerAndWait(wakeAssistant);
+            yield* harness.offerAndWait(wakeResult);
+            assert.lengthOf(harness.terminalEvents(), 0);
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                ...makeResultFrame({
+                  uuid: "00000000-0000-4000-8000-000000001405",
+                  result: "The workflow passed.",
+                }),
+                user_message_uuid: harness.promptUuid(1),
+              }),
+            );
+          }
+          const terminal = yield* Queue.take(harness.terminalReceipts);
+          assert.equal(terminal.status, "completed");
+          assert.equal(
+            workflowCoordinatorEvents(harness.events).at(-1)?.subagent.status,
+            "completed",
+          );
+          assert.lengthOf(harness.terminalEvents(), 1);
+          assert.lengthOf(harness.continuationRequests, 0);
+          if (marked === "its end") return;
+          assert.deepEqual(
+            threadMessages(harness.events, harness.threadId).flatMap((event) =>
+              event.message.role === "assistant" ? [event.message.text] : [],
+            ),
+            ["The workflow passed."],
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("settles an awaited workflow that outlives its failed turn", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeWorkflowHarness;
+        yield* startWaitingTurn(harness, "attempt-claude-workflow-wait-failed");
+        yield* launchWorkflow({ harness, snapshotUuid: "00000000-0000-4000-8000-000000001411" });
+        const wait = yield* openNativeTaskWait(harness);
+        assert.isFalse((yield* wait.awaitTask(WORKFLOW_TASK_ID)).isError);
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...makeResultFrame({
+              uuid: "00000000-0000-4000-8000-000000001412",
+              result: "The provider failed.",
+              isError: true,
+              apiErrorStatus: 500,
+              terminalReason: "api_error",
+            }),
+            user_message_uuid: harness.promptUuid(0),
+          }),
+        );
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "failed");
+        assert.equal(workflowCoordinatorEvents(harness.events).at(-1)?.subagent.status, "running");
+
+        yield* harness.offerAndWait(
+          workflowNotification({
+            uuid: "00000000-0000-4000-8000-000000001413",
+            status: "completed",
+          }),
+        );
+        yield* Queue.take(harness.continuationReceipts);
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-workflow-wait-continued"),
+            providerTurnOrdinal: 2,
+            text: "Continue.",
+            attachments: [],
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+          }),
+        );
+        assert.equal(
+          workflowCoordinatorEvents(harness.events).at(-1)?.subagent.status,
+          "completed",
+        );
+        assert.lengthOf(harness.continuationRequests, 1);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("says why a workflow this turn did not start cannot be awaited", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeWorkflowHarness;
+        yield* startWaitingTurn(harness, "attempt-claude-workflow-wait-earlier");
+        yield* launchWorkflow({ harness, snapshotUuid: "00000000-0000-4000-8000-000000001421" });
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...workflowTaskStarted,
+            task_id: "nested-workflow",
+            tool_use_id: "toolu-nested-workflow",
+            owned_by_subagent: true,
+            uuid: "00000000-0000-4000-8000-000000001422",
+          }),
+        );
+        const wait = yield* openNativeTaskWait(harness);
+        const nested = yield* wait.awaitTask("nested-workflow");
+        assert.isTrue(nested.isError);
+        assert.include(nested.content[0].text, '"nested-workflow"');
+        assert.include(nested.content[0].text, "This turn did not start");
+
+        const delegated = yield* wait.awaitTask("node:delegated-task:command:mcp:example");
+        assert.isTrue(delegated.isError);
+        assert.include(delegated.content[0].text, "wakes this chat by itself");
+
+        yield* wait.launched("Workflow", "toolu-remote-workflow", {
+          ...workflowLaunchResponse,
+          status: "remote_launched",
+          taskId: "remote-workflow",
+          taskType: "remote_agent",
+        });
+        assert.isTrue((yield* wait.awaitTask("remote-workflow")).isError);
+
+        yield* harness.offerAndWait(
+          claudeSdkFrame({ ...turnOneResult, user_message_uuid: harness.promptUuid(0) }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        yield* startWaitingTurn(harness, "attempt-claude-workflow-wait-later", 2);
+        const earlier = yield* wait.awaitTask(WORKFLOW_TASK_ID);
+        assert.isTrue(earlier.isError);
+        assert.include(earlier.content[0].text, "This turn did not start");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    ),
+  );
+
+  // Exhaustive on purpose: a new background task type needs an answer here and in the adapter.
+  const awaitedTaskTypes: Record<
+    keyof typeof ClaudeAdapterV2.CLAUDE_BACKGROUND_TASK_TYPES,
+    { readonly tool: string; readonly awaitable: boolean }
+  > = {
+    local_bash: { tool: "Bash", awaitable: true },
+    monitor_ws: { tool: "Monitor", awaitable: true },
+    local_workflow: { tool: "Workflow", awaitable: true },
+    local_agent: { tool: "Agent", awaitable: false },
+    remote_agent: { tool: "Workflow", awaitable: false },
+    in_process_teammate: { tool: "Agent", awaitable: false },
+  };
+
+  it.effect.each(Object.entries(awaitedTaskTypes))(
+    "decides whether a turn can await a %s task",
+    ([taskType, { tool, awaitable }]) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWorkflowHarness;
+          yield* startWaitingTurn(harness, `attempt-claude-await-${taskType}`);
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "assistant",
+              message: {
+                model: "claude-sonnet-4-6",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "toolu-typed-task",
+                    name: tool,
+                    input: { command: "sleep 8", description: "Typed task", prompt: "Work." },
+                  },
+                ],
+              },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000001431",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "task_started",
+              task_id: "typed-task",
+              tool_use_id: "toolu-typed-task",
+              description: "Typed task",
+              is_backgrounded: true,
+              task_type: taskType,
+              uuid: "00000000-0000-4000-8000-000000001432",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          const wait = yield* openNativeTaskWait(harness);
+          assert.equal((yield* wait.awaitTask("typed-task")).isError, !awaitable);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+  );
 
   it.effect.each(["Agent", "Workflow"] as const)(
     "keeps a workflow running after its %s launch reply without an async flag",

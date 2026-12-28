@@ -270,28 +270,29 @@ async function failuresOf(get, { repository, run, observations, sleep, signal })
 }
 
 /**
- * The abort reason that asks a Windows check to cancel its dispatched run: the local check of the same commit failed,
- * so no attempt can land it or reuse the run's result.
+ * The abort reason that asks a Windows check to cancel its dispatched run, because nobody can use its result: the local
+ * check of the same commit failed, so no attempt can land it, or the command that asked for the run was stopped.
  */
-class LocalCheckFailed extends Error {
+class WindowsRunUnwanted extends Error {
   constructor(message = "The local check failed.") {
     super(message);
-    this.name = "LocalCheckFailed";
+    this.name = "WindowsRunUnwanted";
   }
 }
 
 const cancelRequested = (signal) =>
-  signal?.aborted === true && signal.reason instanceof LocalCheckFailed;
+  signal?.aborted === true && signal.reason instanceof WindowsRunUnwanted;
 
 /**
  * Cancels the still-running `workflow_dispatch` run on this landing's own `branch`, looking for it for a bounded time
- * when `run` is not known yet. Never throws: the outcome is logged and returned, and leaves the landing's result as it is.
+ * when `run` is not known yet, and logs `why`. Never throws: the outcome is logged and returned, and leaves the landing's result as it is.
  */
 async function cancelDispatchedRun({
   repository,
   commit,
   branch,
   run,
+  why,
   token,
   fetch,
   sleep,
@@ -323,7 +324,7 @@ async function cancelDispatchedRun({
       method: "POST",
     });
     if (answer && answer.status >= 200 && answer.status < 300) {
-      return finish("cancelled", `cancelled ${url} because the local check failed.`);
+      return finish("cancelled", `cancelled ${url}: ${why}`);
     }
     const detail = answer
       ? `HTTP ${answer.status}${answer.text ? ` (${answer.text.slice(0, 200).trim()})` : ""}`
@@ -413,6 +414,7 @@ async function waitForWindowsCheck({
       commit,
       branch,
       run,
+      why: signal.reason.message,
       token,
       fetch,
       sleep,
@@ -518,12 +520,15 @@ async function waitForWindowsCheck({
  * Asks GitHub once to start the Windows check. `taken` is null when only GitHub's run list can tell: it can take a
  * dispatch and still answer with a server error, and its answer can be lost.
  */
-async function sendDispatch(api, { repository, commit, branch, base }) {
+async function sendDispatch(api, { repository, commit, branch, base, tests }) {
   let answer;
   try {
     answer = await api(`/repos/${repository}/actions/workflows/${WORKFLOW}/dispatches`, {
       method: "POST",
-      body: { ref: branch, inputs: { ref: commit, base } },
+      body: {
+        ref: branch,
+        inputs: { ref: commit, base, ...(tests && { tests: tests.join("\n") }) },
+      },
     });
   } catch (error) {
     return {
@@ -561,12 +566,14 @@ async function listsDispatchedRun(api, { repository, commit, branch, signal, log
 
 /**
  * Dispatches `windows-check-fork.yml` for a temporary ref holding `commit` against `base` and waits for its result.
+ * With `tests` the run holds one job, which runs those test files and nothing else.
  */
 async function dispatchWindowsCheck({
   repository,
   ref,
   commit,
   base,
+  tests,
   token,
   signal,
   pollMs = token ? AUTH_POLL_MS : POLL_MS,
@@ -613,7 +620,7 @@ async function dispatchWindowsCheck({
     });
   const pause = serverErrorPauses(sleep, signal);
   for (;;) {
-    const sent = await sendDispatch(api, { repository, commit, branch, base });
+    const sent = await sendDispatch(api, { repository, commit, branch, base, tests });
     if (sent.taken) return waitForRun();
     if (sent.taken === false) {
       return signal?.aborted
@@ -809,8 +816,11 @@ if (require.main === module) {
 }
 
 module.exports = {
-  LocalCheckFailed,
+  WindowsRunUnwanted,
+  NOT_PASSED_EXIT,
+  WORKFLOW_PATH,
   dispatchWindowsCheck,
+  git,
   githubRepository,
   main,
   prePushWindowsCheckPlan,

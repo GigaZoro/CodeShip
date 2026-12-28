@@ -18,6 +18,19 @@ import type { PreviewableServer } from "./useDiscoveredLocalServers";
 
 const mocks = vi.hoisted(() => ({
   navigate: vi.fn(async (_tabId: string, _url: string): Promise<void> => undefined),
+  hardReload: vi.fn(async (_tabId: string): Promise<void> => undefined),
+  adjust: vi.fn(async (_value: unknown) => ({
+    _tag: "Success",
+    value: {
+      threadId: "thread-1",
+      tabId: "tab-1",
+      runtime: "server",
+      navStatus: { _tag: "Success", url: "http://example.com/", title: "Example" },
+      canGoBack: false,
+      canGoForward: false,
+      updatedAt: "2026-07-13T00:00:00.000Z",
+    },
+  })),
   rememberPreviewUrl: vi.fn(),
   readPreparedConnection: vi.fn(() => ({ httpBaseUrl: "http://172.25.85.75:3773" })),
   readEnvironmentScope: vi.fn((_environmentId?: unknown, _scope?: unknown) => true),
@@ -64,7 +77,7 @@ vi.mock(import("./previewBridge"), async (original) => ({
     refresh: vi.fn(async () => undefined),
     goBack: vi.fn(async () => undefined),
     goForward: vi.fn(async () => undefined),
-    hardReload: vi.fn(async () => undefined),
+    hardReload: mocks.hardReload,
     openDevTools: vi.fn(async () => undefined),
     setColorScheme: vi.fn(async () => undefined),
     zoomIn: vi.fn(async () => undefined),
@@ -147,6 +160,16 @@ vi.mock(import("~/previewStateStore"), async (original) => ({
           },
   })) as never,
 }));
+vi.mock(import("~/state/use-atom-command"), async (original) => {
+  const { useAtomCommand } = await original();
+  const { previewEnvironment } = await import("~/state/preview");
+  return {
+    useAtomCommand: ((...args: Parameters<typeof useAtomCommand>) => {
+      const run = useAtomCommand(...args);
+      return (args[0] as unknown) === previewEnvironment.adjust ? mocks.adjust : run;
+    }) as never,
+  };
+});
 vi.mock(import("~/state/environments"), async (original) => ({
   ...(await original()),
   useEnvironment: (() => ({ label: "WSL" })) as never,
@@ -406,6 +429,34 @@ describe("PreviewView", () => {
       _tag: "freeform",
       ...resolveResponsiveBrowserViewportSize(rect, 1),
     });
+  });
+
+  it.each([
+    { shown: "in this window", native: true },
+    { shown: "as a stream from the server", native: false },
+  ])("reloads a server tab hard where it is drawn: $shown", async ({ native }) => {
+    setup();
+    mocks.nativeServerTab = native;
+    mocks.streamedServerTab = !native;
+    await using _screen = await render(<ToastProvider timeout={0}>{view()}</ToastProvider>);
+
+    await userEvent.click(page.getByRole("button", { name: "Preview menu" }));
+    await userEvent.click(page.getByRole("menuitem", { name: "Hard reload" }));
+
+    // Over the server it would count as someone's on another device.
+    expect(mocks.hardReload.mock.calls).toEqual(native ? [[TEST_RUNTIME_TAB_ID]] : []);
+    expect(mocks.adjust.mock.calls).toEqual(
+      native
+        ? []
+        : [
+            [
+              {
+                environmentId: TEST_THREAD_REF.environmentId,
+                input: { threadId: TEST_THREAD_REF.threadId, tabId: "tab-1", hardReload: true },
+              },
+            ],
+          ],
+    );
   });
 
   it("focuses and selects the address from forwarded desktop actions only while visible", async () => {

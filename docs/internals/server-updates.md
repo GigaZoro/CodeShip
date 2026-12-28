@@ -115,9 +115,11 @@ due again until the next day's time.
 
 The service waits up to two hours for a restart hold with no running turns or work, then
 [`UpdateDrain`](../../apps/server/src/cloud/updateDrain.ts) holds new scheduled starts for up to
-three more hours while existing chats finish. After that, the wait follows **Update when it
-finishes** and waits only for the listed background work and tool calls, for at most one hour so
-work that never ends cannot hold every later day. The log names the threads that may be cut;
+one more hour while existing chats finish. After that, the wait follows **Update when it
+finishes** and waits only for the listed background work and tool calls, for at most 15 minutes so
+work that never ends cannot hold every later day. Every chat that agents or schedules start waits
+this long: 97% of running turns end within an hour, and a longer hold (it was four hours) let one
+long turn stop a whole machine until morning, and then cut that turn anyway. The log names the threads that may be cut;
 they resume according to the server's restart-continuation setting. Timed and webhook runs share
 the drain admission check: accepted webhook deliveries stay in the persisted dispatch queue, and
 manual task starts remain available. A fixed-time occurrence held during the drain is recorded in
@@ -212,13 +214,17 @@ the orchestrator also enforces the drain barrier alongside scheduled starts:
   runs queue with `queueHeldByUpdateDrain: true` rather than `queueHeld`).
 - Each drain names what it holds (`DrainHolds`), and the desktop's drain links to its other
   backends carry it. The automatic update's patience drain holds only those automatic starts: it
-  lasts up to three hours, and holding a person for that long reads as a stuck chat. A message a
+  lasts up to 75 minutes, and holding a person for that long reads as a stuck chat. A message a
   person types in a client and their Retry still start, and a queued run whose head message a
   person typed starts when the queue moves. A manual update's drain, the automatic update's
   handoff and the lease after it hold those too, since the server stops within minutes. When a
   drain holding everything ends inside an automatic one, the held people's messages start then.
-  Who sent a start is read from the message (`typedByPersonInClient`); commands that carry no
-  author, such as queue commands and answers to a question, count as automatic.
+  The drain checks the message author (`typedByPersonInClient`). Commands without an author,
+  such as queue commands and answers to a question, count as automatic. When a person uses Send
+  now or resumes an agent's launch waiting for a repository slot, even an automatic drain can
+  delay it. Only their latest selection skips the slot and memory waits when the drain ends.
+  Stopping or cancelling the run clears that choice. An edit clears it too unless a person made
+  the edit in the app.
 - Running turns, tool approvals, and `mode: "wait"` child delegations spawned by an active turn are
   never blocked, so in-flight turns can finish cleanly without deadlocking.
 - If a drain clears without restarting, the orchestrator's reactive `watchDraining` watcher releases
@@ -290,9 +296,12 @@ edit or a newer version leaves the file unreadable. The
 continues a cut turn only with matching durable run, provider thread, session, and native
 resume identity. A run cut before any provider turn recorded its prompt (preparing its
 workspace, waiting on `provider-turn.start`, or running before its first turn) needs none
-of that: `prepared-run.retry` starts the same run again with its own message, model and
-workspace, so the timeline gains no copy of the message and scheduled-occurrence links
-stay intact. The prompt is sent only after the run is persisted as `running`, so a run cut
+of that. `prepared-run.retry` reuses the same run, message, model and workspace, so the
+timeline gains no duplicate and scheduled-occurrence links stay intact. If the repository
+cap held the launch and no attempt reached the provider, automatic recovery returns it
+to the repository queue. It must regain a slot and pass memory admission before preparing
+a workspace or sending the prompt. A later attempt that fails before sending cannot undo
+an earlier delivery. The prompt is sent only after the run is persisted as `running`, so a run cut
 before that never sent it; one cut later may have, and from then until a provider turn
 records delivery each restart resends it with a note that the agent may already have it.
 An unconfirmed `/goal` is not replayed, because it reaches the provider verbatim and
@@ -418,8 +427,9 @@ runs background work for its chat, so a new turn never reaches that close with a
 
 A run is marked running before its provider accepts the prompt, so recovery treats a run
 without a provider turn as never started. The latest such run on the thread's provider is
-the restart's to start again, as above: it is cancelled as stored, so a run cut while running
-keeps the doubt that its prompt may have arrived. Any other prompt the provider never
+the restart's to start again. Its start time still attributes lost background work, while
+delivery remains unconfirmed. A refusal before a later attempt sends its prompt preserves
+any earlier attempt's start time. Any other prompt the provider never
 received stays with recovery. A user's joins the front of the queue, held, and the queue
 behind it waits as the person's own hold. With restart continuation on, a delegated,
 agent-sent, or scheduled prompt has nobody to review it, so recovery starts it again under

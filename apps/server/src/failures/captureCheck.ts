@@ -2,8 +2,10 @@
 import * as NodeSqlite from "node:sqlite";
 import * as DateTime from "effect/DateTime";
 import {
+  auditCardFlag,
   commandAuditFailureSql,
   commandFailureSql,
+  delegateSubagentIdExpr,
   delegateSubagentSql,
   delegateTurnSql,
   failedTurnSql,
@@ -116,6 +118,41 @@ function exercise(source: NodeSqlite.DatabaseSync, stamp: string) {
   };
 }
 
+// The delegate index keeps each child's items together in completion order. Resolve one
+// child at a time so neither the per-child choice nor the sample needs a temporary sort.
+function* delegateAttempts(db: NodeSqlite.DatabaseSync, from: string, until: string) {
+  const rows = db.prepare(`SELECT ${subagentAttemptSql("a")} AS own,
+      i.rowid AS item, i.status, 'turn:'||i.turn_item_id AS turn,
+      coalesce(e.attempt_id, (SELECT t.attempt_id FROM failure_events t
+        WHERE t.attempt_id='turn:'||i.turn_item_id AND t.class<>'pipeline')) AS receipt
+    FROM orchestration_v2_projection_subagents a
+    LEFT JOIN failure_events e ON e.attempt_id=${subagentAttemptSql("a")} AND e.class<>'pipeline'
+    LEFT JOIN orchestration_v2_projection_turn_items i ON e.attempt_id IS NULL AND ${delegateTurnSql("a")}
+    WHERE a.status='failed' AND a.completed_at BETWEEN ? AND ? AND ${delegateSubagentSql("a")}
+    ORDER BY a.completed_at DESC, a.thread_id, a.subagent_id`);
+  rows.setReadBigInts(true);
+  let best;
+  for (const row of rows.iterate(from, until)) {
+    if (best && row.own !== best.own) {
+      yield best;
+      best = undefined;
+    }
+    // A turn that later ended otherwise still stands for the failure it recorded.
+    const failed = row.status === "failed";
+    const rowid = typeof row.item === "bigint" ? row.item : 0n;
+    if (!best || (failed === best.failed ? rowid > best.rowid : failed)) {
+      best = {
+        own: row.own,
+        attempt: String(row.turn ?? row.own),
+        recorded: row.receipt !== null,
+        failed,
+        rowid,
+      };
+    }
+  }
+  if (best) yield best;
+}
+
 // Select expected failures from the operations themselves, including operations lacking any ledger row.
 export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
   const from = iso(now - 7 * 86400000),
@@ -134,17 +171,10 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
     .get()?.at;
   if (typeof installed !== "string") throw new Error("Missing failure ledger installation time.");
   const since = installed > from ? installed : from;
-  // Sample commands separately so a burst cannot displace delegate failures. Use the
-  // producer's ownership fields independently of the ledger's attempt classification.
-  const card = `CASE WHEN i.type='subagent' AND json_valid(i.payload_json) THEN
-      json_extract(i.payload_json,'$.origin')='app_owned'
-      AND json_type(i.payload_json,'$.command')='object'
-      AND json_extract(i.payload_json,'$.childThreadId') IS NULL
-      AND json_extract(i.payload_json,'$.remoteChild') IS NULL END`;
+  // Sample commands separately so a burst cannot displace delegate failures.
   for (const row of db
     .prepare(`SELECT coalesce(${subagentReceiptSql},${turnAttemptSql}) AS attempt FROM orchestration_v2_projection_turn_items i
-    WHERE i.rowid > (SELECT max(rowid)-4096 FROM orchestration_v2_projection_turn_items)
-      AND i.updated_at BETWEEN ? AND ? AND (${failedTurnSql}) AND (${card}) IS NOT TRUE
+    WHERE i.updated_at BETWEEN ? AND ? AND (${failedTurnSql}) AND ${auditCardFlag("i.")} = 0
     ORDER BY i.updated_at DESC LIMIT 100`)
     .all(from, until))
     attempts.add(String(row.attempt));
@@ -206,14 +236,14 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
     return event.class === "command_failed";
   };
   const command = commandFailureSql("c");
+  const taskId = delegateSubagentIdExpr("i");
   for (const row of db
-    .prepare(`SELECT json_extract(i.payload_json,'$.subagentId') task_id,i.thread_id,c.task_id IS NULL AS orphan,${fields}
+    .prepare(`SELECT ${taskId} task_id,i.thread_id,c.task_id IS NULL AS orphan,${fields}
       FROM orchestration_v2_projection_turn_items i
-      LEFT JOIN command_runs c ON c.thread_id=i.thread_id AND c.task_id=CASE WHEN json_valid(i.payload_json)
-        THEN json_extract(i.payload_json,'$.subagentId') END
-      WHERE i.rowid > (SELECT max(rowid)-4096 FROM orchestration_v2_projection_turn_items)
+      LEFT JOIN command_runs c ON c.thread_id=i.thread_id AND c.task_id=${taskId}
+      WHERE (${failedTurnSql}) AND ${auditCardFlag("i.")} = 1
         AND i.type='subagent' AND i.status='failed' AND i.updated_at BETWEEN ? AND ?
-        AND (${card}) AND NOT ${command.cli}
+        AND NOT ${command.cli}
       ORDER BY i.updated_at DESC LIMIT 100`)
     .all(from, until)) {
     commands.set(String(row.task_id), commandRecorded(row));
@@ -230,32 +260,20 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
     commands.set(String(row.task_id), commandRecorded(row));
   }
 
-  // A delegate's node id lives in the payload. Its turn item has a separate id and may already be in the sample.
-  // A delegate without a turn item still owes its own receipt, so it stays in the denominator,
-  // and unresolved delegates take the sample first so newer recorded ones cannot push them out.
-  // A failed item that later ended otherwise keeps standing for the failure it recorded.
-  for (const child of db
-    .prepare(`WITH failed_delegates AS MATERIALIZED (
-      SELECT thread_id,subagent_id,completed_at,${subagentAttemptSql("a")} AS own,
-        EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=${subagentAttemptSql("a")} AND class<>'pipeline') AS recorded
-      FROM orchestration_v2_projection_subagents a
-      WHERE a.status='failed' AND a.completed_at BETWEEN ? AND ?
-        AND ${delegateSubagentSql("a")}
-    ),
-    resolved AS MATERIALIZED (
-      SELECT own,recorded,completed_at,CASE WHEN NOT recorded THEN (
-        SELECT 'turn:'||i.turn_item_id FROM orchestration_v2_projection_turn_items i
-        WHERE ${delegateTurnSql("a")} ORDER BY i.status='failed' DESC,i.rowid DESC LIMIT 1
-      ) END AS attempt
-      FROM failed_delegates a
-    )
-    SELECT own,attempt FROM resolved
-    ORDER BY recorded OR (attempt IS NOT NULL AND EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=attempt AND class<>'pipeline')),
-      completed_at DESC LIMIT 100`)
-    .all(from, until)) {
-    const own = String(child.own);
-    attempts.add(typeof child.attempt === "string" && !seen(own) ? child.attempt : own);
+  // Keep the newest recorded delegates only for slots left by missing receipts.
+  const limit = 100;
+  const missing: string[] = [];
+  const captured: string[] = [];
+  for (const child of delegateAttempts(db, from, until)) {
+    if (!child.recorded) {
+      missing.push(child.attempt);
+      if (missing.length === limit) break;
+    } else if (captured.length < limit) {
+      captured.push(child.attempt);
+    }
   }
+  for (const id of missing) attempts.add(id);
+  for (const id of captured.slice(0, limit - missing.length)) attempts.add(id);
   let observed = 0;
   for (const captured of commands.values()) if (captured) observed++;
   for (const id of attempts) if (seen(id)) observed++;
@@ -264,5 +282,6 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
 
 export function captureAudit(path: string, now: number) {
   using db = new NodeSqlite.DatabaseSync(path, { readOnly: true, timeout: 5000 });
+  db.exec("PRAGMA temp_store = MEMORY;");
   return checkCapture(db, now);
 }

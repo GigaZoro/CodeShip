@@ -44,6 +44,7 @@ describe("watchManagedTunnelOrigin", () => {
     Effect.gen(function* () {
       let checks = 0;
       const registeredAtMinute: Array<number> = [];
+      const { minutes } = input;
       let minute = 0;
       const fiber = yield* watchManagedTunnelOrigin({
         localOrigin,
@@ -55,7 +56,7 @@ describe("watchManagedTunnelOrigin", () => {
           return input.failRegistration ? Effect.fail("relay unavailable") : Effect.void;
         }),
       }).pipe(Effect.forkChild);
-      while (minute < input.minutes) {
+      while (minute < minutes) {
         minute += 1;
         yield* TestClock.adjust("1 minute");
       }

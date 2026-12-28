@@ -195,7 +195,7 @@ const applyAnnotationTheme = (
   }
 };
 
-const reportHumanPointerInput = (event: PointerEvent): void => {
+const reportHumanPointerInput = (event: MouseEvent): void => {
   if (!event.isTrusted) return;
   // The guest does not always take focus on a click, so the host's webview
   // `focus` event can't be relied on to dismiss open menus and popovers.
@@ -218,6 +218,8 @@ const reportHumanKeyInput = (event: KeyboardEvent): void => {
 };
 
 window.addEventListener("pointerdown", reportHumanPointerInput, true);
+// A file or link dropped from elsewhere comes without a press.
+window.addEventListener("drop", reportHumanPointerInput, true);
 window.addEventListener("keydown", reportHumanKeyInput, true);
 
 // Capture runs before a page can stop the event; the task delay lets every page

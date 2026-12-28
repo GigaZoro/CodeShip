@@ -51,6 +51,7 @@ import {
   supersededRun,
   toldBackgroundWork,
 } from "./RestartBackgroundNote.ts";
+import { hasConfirmedProviderStart } from "./QueuedRunOrder.ts";
 
 export const CONTINUE_PROMPT =
   "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
@@ -219,6 +220,7 @@ type ResumeProjection = Pick<
   ProjectionRuntimeRecoveryState,
   | "thread"
   | "runs"
+  | "attempts"
   | "providerThreads"
   | "providerSessions"
   | "providerTurns"
@@ -227,12 +229,15 @@ type ResumeProjection = Pick<
 >;
 
 /**
- * The latest run a restart cut before its provider accepted the prompt, read from a projection
- * whose unaccepted runs are rewound, so a start left on a run means a provider accepted a prompt.
+ * The latest run a restart cut before its provider accepted the active attempt's prompt.
+ * After recovery rewinds unaccepted runs, a start time can still belong to an earlier attempt.
  * Restart continuations keep their own path; the usage-limit worker resends a cut resume itself.
  */
 export function restartRerunRun(
-  projection: Pick<ResumeProjection, "thread" | "runs" | "providerThreads" | "providerTurns">,
+  projection: Pick<
+    ResumeProjection,
+    "thread" | "runs" | "attempts" | "providerThreads" | "providerTurns"
+  >,
 ): OrchestrationV2Run | undefined {
   const run = projection.runs.reduce<OrchestrationV2Run | undefined>(
     (latest, candidate) =>
@@ -247,12 +252,22 @@ export function restartRerunRun(
   );
   if (
     run === undefined ||
-    run.startedAt !== null ||
     run.usageLimitContinuationOfRunId !== undefined ||
     !promptNeverDelivered(run, projection.providerTurns) ||
     projection.thread.providerInstanceId !== run.providerInstanceId
   )
     return;
+  if (hasConfirmedProviderStart([run])) {
+    const active = projection.attempts.find((attempt) => attempt.id === run.activeAttemptId);
+    // Ended turns can be absent from this projection. Only a pending attempt proves it hasn't sent.
+    if (
+      run.status === "running" ||
+      active?.status !== "pending" ||
+      active.startedAt !== null ||
+      active.providerTurnId !== null
+    )
+      return;
+  }
   const providerThread = projection.providerThreads.find(
     (thread) => thread.id === run.providerThreadId,
   );

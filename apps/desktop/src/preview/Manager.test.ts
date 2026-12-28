@@ -3,6 +3,7 @@ import { it as effectIt } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type {
+  DesktopBrowserEvent,
   DesktopPreviewFindResultEvent,
   DesktopPreviewRecordingInputEvent,
   PreviewAnnotationPayload,
@@ -32,6 +33,14 @@ import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts"
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
+import {
+  agentStep,
+  encodeCommand,
+  firstPage,
+  joinViewer,
+  relay,
+  settle,
+} from "./DesktopBrowserHost.testing.ts";
 import * as PreviewManager from "./Manager.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 
@@ -258,6 +267,24 @@ const managerLayer = (platform: NodeJS.Platform = "darwin") =>
     Layer.provideMerge(Layer.succeed(HostProcess.Platform, platform)),
   );
 
+/** The refresh chord of `withManager`'s default platform, as the guest's own window hears it. */
+const pressRefresh = (preview: ReturnType<typeof makeFaviconWebContents>) =>
+  preview.listeners.get("before-input-event")!(
+    { preventDefault: () => {} } as never,
+    { type: "keyDown", key: "r", meta: true, control: false, shift: false, alt: false } as never,
+  );
+const pressThumb = (
+  preview: ReturnType<typeof makeFaviconWebContents>,
+  button: "back" | "forward",
+) => {
+  for (const type of ["mouseDown", "mouseUp"]) {
+    preview.listeners.get("before-mouse-event")!(
+      { preventDefault: () => {} } as never,
+      { type, button, x: 10, y: 10 } as never,
+    );
+  }
+};
+
 const withManager = <A>(
   use: (
     manager: PreviewManager.PreviewManager["Service"],
@@ -311,6 +338,12 @@ const makeTestHostWebContents = (): TestHostWebContents => {
   };
 };
 
+/** The one listener of Electron's that asks a page's dialogs, as every guest and popup has. */
+const electronDialogListener = () => ({
+  listeners: () => [() => {}],
+  removeAllListeners: vi.fn(),
+});
+
 const makeTestPreviewWebContents = (
   capturePage: () => Promise<TestCapturedPreviewImage>,
   id = 42,
@@ -334,6 +367,7 @@ const makeTestPreviewWebContents = (
     isCurrentlyAudible: () => false,
     on: vi.fn(),
     off: vi.fn(),
+    ...electronDialogListener(),
     ipc: { on: vi.fn(), off: vi.fn() },
     send: webviewSend,
     navigationHistory: { canGoBack: () => false, canGoForward: () => false },
@@ -348,6 +382,73 @@ const makeTestPreviewWebContents = (
     },
     capturePage,
   } as unknown as TestPreviewWebContents;
+};
+
+/** A debugger's answers that Playwright needs before it hears a page's dialogs. */
+const answerPlaywright = async (method: string) =>
+  method === "Target.getTargetInfo" ? { targetInfo: { targetId: "GUEST" } } : undefined;
+/** Connects the server's client to a tab's page as far as Playwright does to hear its dialogs. */
+const hearDialogs = (
+  host: DesktopBrowserHost.DesktopBrowserHost["Service"],
+  page: ReturnType<typeof firstPage>,
+) =>
+  Effect.gen(function* () {
+    const messages = [
+      { id: 1, method: "Target.setAutoAttach", params: {} },
+      { id: 2, method: "Page.getFrameTree", sessionId: "t3-preview-page" },
+    ];
+    for (const message of messages) {
+      yield* relay(host, page, message);
+      yield* settle;
+    }
+  });
+
+/** A blank guest whose events reach the manager, Electron's own dialog box and a debugger. */
+const makeEmittingGuest = (id: number) => {
+  const mock: Partial<TestPreviewWebContents> = makeTestPreviewWebContents(async () => {
+    throw new Error("unused");
+  }, id);
+  for (const own of ["on", "off", "listeners", "removeAllListeners"] as const) delete mock[own];
+  let url = "";
+  let loading = false;
+  const showBox = vi.fn<(info: unknown, answer: (accept: boolean, text: string) => void) => void>();
+  const loadURL = vi.fn(async (_url: string) => {
+    loading = true;
+  });
+  const setAudioMuted = vi.fn<(muted: boolean) => void>();
+  const guestDebugger = Object.assign(new NodeEvents.EventEmitter(), {
+    isAttached: () => false,
+    attach: vi.fn(),
+    detach: vi.fn(),
+    sendCommand: vi.fn<(method: string) => Promise<unknown>>(answerPlaywright),
+  });
+  const events = Object.assign(new NodeEvents.EventEmitter(), mock, {
+    isDevToolsOpened: () => false,
+    getUserAgent: () => "Electron",
+    getURL: () => url,
+    isLoadingMainFrame: () => loading,
+    focusedFrame: null,
+    stop: vi.fn(),
+    loadURL,
+    setAudioMuted,
+    debugger: guestDebugger,
+  });
+  events.on("-run-dialog", showBox);
+  return {
+    wc: events as unknown as Electron.WebContents,
+    events,
+    debugger: guestDebugger,
+    loadURL,
+    setAudioMuted,
+    showBox,
+    /** The page at `next` commits and finishes loading. */
+    commit: (next: string) => {
+      url = next;
+      loading = false;
+      events.emit("did-navigate", {}, next);
+      events.emit("did-stop-loading");
+    },
+  };
 };
 
 const makeStillImage = (pixels = "fresh-png") => ({
@@ -731,7 +832,20 @@ describe("PreviewManager", () => {
                 setShown: () => {},
                 setCaptureDrawn: () => {},
                 loadFailed: () => {},
-                humanStartedDownload: () => true,
+                claimGuest: () => {},
+                guestOpener: () => undefined,
+                pageInput: () => {},
+                mayBeRelayed: () => false,
+                windowInput: () => {},
+                personActed: () => {},
+                keyRelayed: () => false,
+                takeRelayedInput: () => false,
+                shortcutPressed: () => {},
+                takeUnusedShortcut: () => true,
+                pageDialogOpened: () => {},
+                pageDialogAnswered: () => {},
+                pageDialogClosed: () => {},
+                personLedPage: () => true,
                 agentLedPage: () => false,
                 placeDownload: () => true,
                 keepRendering: () => () => {},
@@ -853,12 +967,15 @@ describe("PreviewManager", () => {
             fromId.mockReturnValue(preview.webContents);
             yield* manager.createTab("tab_refresh");
             yield* manager.registerWebview("tab_refresh", 42);
+            const reloaded = Promise.withResolvers<void>();
+            preview.reload.mockImplementation(reloaded.resolve);
             const preventDefault = vi.fn();
             preview.listeners.get("before-input-event")!(
               { preventDefault } as never,
               { type: "keyDown", key: "r", meta, control, shift: false, alt: false } as never,
             );
             expect(preventDefault).toHaveBeenCalledTimes(expected ? 1 : 0);
+            if (expected) yield* Effect.promise(() => reloaded.promise);
             expect(preview.reload).toHaveBeenCalledTimes(expected ? 1 : 0);
             // The renderer only counts the reload; it never sees the key itself.
             expect(send.mock.calls).toEqual(
@@ -876,6 +993,10 @@ describe("PreviewManager", () => {
     "goForward",
     "refresh",
     "hardReload",
+    "refresh key",
+    "back button",
+    "forward button",
+    "menu reload",
   ] as const)("%s stops a page script that never yields before it navigates", (operation) =>
     withManager((manager) =>
       Effect.gen(function* () {
@@ -884,9 +1005,11 @@ describe("PreviewManager", () => {
         // while no navigation is pending.
         let stopped = false;
         const probed = yield* Deferred.make<void>();
+        const left = yield* Deferred.make<void>();
         const navigatedAfterStop: Array<boolean> = [];
         const navigated = () => {
           navigatedAfterStop.push(stopped);
+          Deferred.doneUnsafe(left, Effect.void);
         };
         const sendCommand = async (method: string) => {
           if (method === "Runtime.evaluate") {
@@ -918,13 +1041,28 @@ describe("PreviewManager", () => {
         yield* manager.createTab("tab_busy");
         yield* manager.registerWebview("tab_busy", 42);
 
-        const leaving = yield* (
-          operation === "navigate"
-            ? manager.navigate("tab_busy", "http://localhost:5173/next")
-            : operation === "reload"
-              ? manager.navigate("tab_busy", "http://localhost:5173/busy")
-              : manager[operation]("tab_busy")
-        ).pipe(Effect.forkChild);
+        // The guest's own listeners report nothing, so these end once the page is left.
+        const pressed = (press: () => void) =>
+          Effect.andThen(Effect.sync(press), Deferred.await(left));
+        const leave = () => {
+          switch (operation) {
+            case "navigate":
+              return manager.navigate("tab_busy", "http://localhost:5173/next");
+            case "reload":
+              return manager.navigate("tab_busy", "http://localhost:5173/busy");
+            case "refresh key":
+              return pressed(() => pressRefresh(preview));
+            case "back button":
+              return pressed(() => pressThumb(preview, "back"));
+            case "forward button":
+              return pressed(() => pressThumb(preview, "forward"));
+            case "menu reload":
+              return manager.reloadGuest(preview.webContents as unknown as Electron.WebContents);
+            default:
+              return manager[operation]("tab_busy");
+          }
+        };
+        const leaving = yield* leave().pipe(Effect.forkChild);
         const probing = yield* Effect.raceFirst(
           Deferred.await(probed).pipe(Effect.as(true)),
           Fiber.await(leaving).pipe(Effect.as(false)),
@@ -937,17 +1075,135 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect.each(["goBack", "goForward", "back button", "forward button"] as const)(
+    "%s leaves a page's script alone when it leads nowhere",
+    (operation) =>
+      withManager((manager) =>
+        Effect.gen(function* () {
+          const preview = makeFaviconWebContents();
+          const sendCommand = vi.fn(async (_method: string) => undefined);
+          const navigated = vi.fn();
+          const asked = yield* Queue.unbounded<void>();
+          const nowhere = () => {
+            Queue.offerUnsafe(asked, undefined);
+            return false;
+          };
+          Object.assign(preview.webContents, {
+            navigationHistory: {
+              canGoBack: nowhere,
+              canGoForward: nowhere,
+              goBack: navigated,
+              goForward: navigated,
+            },
+            debugger: {
+              isAttached: () => false,
+              attach: vi.fn(),
+              sendCommand,
+              on: vi.fn(),
+              off: vi.fn(),
+            },
+          });
+          fromId.mockReturnValue(preview.webContents);
+          yield* manager.createTab("tab_first_page");
+          yield* manager.registerWebview("tab_first_page", 42);
+          yield* Queue.clear(asked);
+          sendCommand.mockClear();
+
+          if (operation === "back button") pressThumb(preview, "back");
+          else if (operation === "forward button") pressThumb(preview, "forward");
+          else yield* manager[operation]("tab_first_page");
+          yield* Queue.take(asked);
+          // A press is handled in a fiber of its own, which would probe the page before it leaves.
+          yield* Effect.yieldNow;
+
+          expect(sendCommand.mock.calls.map(([method]) => method)).not.toContain(
+            "Runtime.evaluate",
+          );
+          expect(navigated).not.toHaveBeenCalled();
+        }),
+      ),
+  );
+
+  effectIt.effect.each(["refresh key", "back button", "forward button", "menu reload"] as const)(
+    "hands an agent's page to the person who leaves it with the %s",
+    (way) =>
+      Effect.gen(function* () {
+        const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+        const manager = yield* PreviewManager.PreviewManager;
+        const preview = makeFaviconWebContents();
+        const contents = preview.webContents as unknown as Electron.WebContents;
+        const left = yield* Queue.unbounded<void>();
+        const leave = () => Queue.offerUnsafe(left, undefined);
+        const guestDebugger = {
+          isAttached: () => false,
+          attach: vi.fn(),
+          sendCommand: vi.fn(answerPlaywright),
+          on: vi.fn<(event: string, listener: (...args: ReadonlyArray<unknown>) => void) => void>(),
+          off: vi.fn(),
+        };
+        Object.assign(preview.webContents, {
+          debugger: guestDebugger,
+          reload: leave,
+          navigationHistory: {
+            canGoBack: () => true,
+            canGoForward: () => true,
+            goBack: leave,
+            goForward: leave,
+          },
+        });
+        fromId.mockReturnValue(preview.webContents);
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        yield* manager.createTab("tab_1", { agentOpened: true, serverTab });
+        yield* manager.registerWebview("tab_1", 42);
+        const press = Effect.gen(function* () {
+          if (way === "refresh key") pressRefresh(preview);
+          else if (way === "menu reload") yield* manager.reloadGuest(contents);
+          else pressThumb(preview, way === "back button" ? "back" : "forward");
+          yield* Queue.take(left);
+        });
+
+        if (way !== "menu reload") {
+          // The agent's own press leaves the page too, and the page stays the agent's.
+          using _key = vi.spyOn(host, "keyRelayed").mockReturnValue(true);
+          using _button = vi.spyOn(host, "takeRelayedInput").mockReturnValue(true);
+          yield* press;
+          expect(host.agentLedPage(contents)).toBe(true);
+        }
+
+        // Its dialog would hold the page, which the person leaves anyway.
+        const answers: Array<string> = [];
+        yield* hearDialogs(host, firstPage(serverTab));
+        for (const [event, listener] of guestDebugger.on.mock.calls) {
+          if (event === "message") listener({}, "Page.javascriptDialogOpening", {}, "");
+        }
+        host.pageDialogOpened(contents, {
+          show: () => void answers.push("shown"),
+          dismiss: () => void answers.push("cancelled"),
+          withdraw: () => {},
+        });
+        expect(answers).toEqual([]);
+        yield* press;
+        expect(host.agentLedPage(contents)).toBe(false);
+        expect(answers).toEqual(["cancelled"]);
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
   effectIt.effect("keeps mouse back and forward buttons inside the preview tab", () =>
     withManager((manager) =>
       Effect.gen(function* () {
         const preview = makeFaviconWebContents();
-        const goBack = vi.fn();
-        const goForward = vi.fn();
+        /** What a press did, once the page answered whether it is busy. */
+        const outcomes = yield* Queue.unbounded<string>();
+        const goBack = vi.fn(() => void Queue.offerUnsafe(outcomes, "back"));
+        const goForward = vi.fn(() => void Queue.offerUnsafe(outcomes, "forward"));
         const send = vi.fn();
         let canGoBack = false;
         Object.assign(preview.webContents, {
           navigationHistory: {
-            canGoBack: () => canGoBack,
+            canGoBack: () => {
+              if (!canGoBack) Queue.offerUnsafe(outcomes, "at the start");
+              return canGoBack;
+            },
             canGoForward: () => true,
             goBack,
             goForward,
@@ -969,18 +1225,20 @@ describe("PreviewManager", () => {
         };
 
         // At the start of tab history the press is still swallowed, or the host app goes back instead.
+        yield* Queue.clear(outcomes);
         expect(press("mouseDown", "back")).toHaveBeenCalledOnce();
         expect(press("mouseUp", "back")).toHaveBeenCalledOnce();
+        expect(yield* Queue.take(outcomes)).toBe("at the start");
         expect(goBack).not.toHaveBeenCalled();
 
         canGoBack = true;
         expect(press("mouseDown", "back")).toHaveBeenCalledOnce();
         expect(goBack).not.toHaveBeenCalled();
         expect(press("mouseUp", "back")).toHaveBeenCalledOnce();
-        expect(goBack).toHaveBeenCalledOnce();
+        expect(yield* Queue.take(outcomes)).toBe("back");
         expect(press("mouseDown", "forward")).toHaveBeenCalledOnce();
         expect(press("mouseUp", "forward")).toHaveBeenCalledOnce();
-        expect(goForward).toHaveBeenCalledOnce();
+        expect(yield* Queue.take(outcomes)).toBe("forward");
         for (const button of ["left", "right"]) {
           expect(press("mouseDown", button)).not.toHaveBeenCalled();
           expect(press("mouseUp", button)).not.toHaveBeenCalled();
@@ -1137,10 +1395,10 @@ describe("PreviewManager", () => {
             const ipcOn = (preview.webContents as Electron.WebContents).ipc.on as ReturnType<
               typeof vi.fn
             >;
-            const pageUnhandledShortcut = ipcOn.mock.calls.find(
+            const pageShortcut = ipcOn.mock.calls.find(
               ([channel]) => channel === "preview:page-unhandled-shortcut",
             )![1];
-            pageUnhandledShortcut(
+            pageShortcut(
               {},
               {
                 key: "f",
@@ -1157,7 +1415,9 @@ describe("PreviewManager", () => {
               "shortcut",
             );
 
-            Object.assign(preview.webContents, { focusedFrame: { processId: 1, routingId: 2 } });
+            Object.assign(preview.webContents, {
+              focusedFrame: { processId: 1, routingId: 2, parent: mainFrame },
+            });
             beforeInput(
               { preventDefault } as never,
               { ...findKey, shift: false, alt: false } as never,
@@ -1169,7 +1429,19 @@ describe("PreviewManager", () => {
             yield* manager.setForwardedShortcuts([
               { command: "preview.find", shortcut: parseKeybindingShortcut("ctrl+alt+8")! },
             ]);
-            pageUnhandledShortcut(
+            beforeInput(
+              { preventDefault } as never,
+              {
+                type: "keyDown",
+                key: "[",
+                code: "Digit8",
+                meta: false,
+                control: true,
+                shift: false,
+                alt: true,
+              } as never,
+            );
+            pageShortcut(
               {},
               {
                 key: "[",
@@ -1758,6 +2030,7 @@ describe("PreviewManager", () => {
       isCurrentlyAudible: () => false,
       on: vi.fn(),
       off: vi.fn(),
+      ...electronDialogListener(),
       once: (event: string, listener: () => void) => {
         listeners.set(event, listener);
       },
@@ -1972,6 +2245,7 @@ describe("PreviewManager", () => {
         on: vi.fn((event: string, listener: (...args: never[]) => void) => {
           listeners.set(event, listener);
         }),
+        once: vi.fn(),
         off: vi.fn((event: string) => {
           listeners.delete(event);
         }),
@@ -2011,6 +2285,766 @@ describe("PreviewManager", () => {
         expect(states.at(-1)?.audible).toBe(true);
       }),
     ),
+  );
+
+  effectIt.effect("keeps a tab an agent opened silent until the person unmutes it", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const agents = makeAudioWebContents(42);
+        const persons = makeAudioWebContents(43);
+        fromId.mockImplementation((id) => (id === 42 ? agents.wc : persons.wc));
+
+        yield* manager.createTab("tab_agent", { agentOpened: true });
+        yield* manager.registerWebview("tab_agent", 42);
+        yield* manager.createTab("tab_person");
+        yield* manager.registerWebview("tab_person", 43);
+
+        expect(agents.setAudioMuted).toHaveBeenLastCalledWith(true);
+        expect(persons.setAudioMuted).toHaveBeenLastCalledWith(false);
+
+        yield* manager.navigate("tab_agent", "https://example.com/clip");
+        expect(agents.setAudioMuted).toHaveBeenLastCalledWith(true);
+
+        yield* manager.setAudioMuted("tab_agent", false);
+        expect(agents.setAudioMuted).toHaveBeenLastCalledWith(false);
+      }),
+    ),
+  );
+
+  /** A tab the person opened, which an agent uses as well. */
+  const openSharedTab = Effect.gen(function* () {
+    const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+    const manager = yield* PreviewManager.PreviewManager;
+    const guest = makeEmittingGuest(42);
+    fromId.mockReturnValue(guest.wc);
+    const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+    yield* manager.createTab("tab_1", { serverTab });
+    yield* manager.registerWebview("tab_1", 42);
+    return {
+      manager,
+      guest,
+      agentStep: (active: boolean) => agentStep(host, firstPage(serverTab), active),
+      /** The server says that a viewer does something on the page. */
+      viewerActs: host
+        .handleCommandLine(
+          encodeCommand({ type: "acted", ...firstPage(serverTab), by: "viewer", id: 1 }),
+        )
+        .pipe(Effect.andThen(settle)),
+      /** Sends the page something over the agent's own session. */
+      agentSends: (message: Readonly<Record<string, unknown>>) =>
+        relay(host, firstPage(serverTab), { ...message, sessionId: "t3-preview-page" }).pipe(
+          Effect.andThen(settle),
+        ),
+      joinViewer: joinViewer(host, firstPage(serverTab)),
+    };
+  });
+
+  effectIt.effect("silences what an agent plays in a person's tab until they use it again", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const { manager, guest, agentStep, viewerActs } = yield* openSharedTab;
+      let shownMuted: boolean | undefined;
+      yield* manager.subscribeStateChanges((_tabId, { audioMuted }) =>
+        Effect.sync(() => {
+          shownMuted = audioMuted;
+        }),
+      );
+      const plays = (audible: boolean) => {
+        Object.assign(guest.wc, { isCurrentlyAudible: () => audible });
+        guest.events.emit("audio-state-changed", { audible });
+      };
+      /** What the page may do, once it matches what the tab says of it. */
+      const muted = Effect.gen(function* () {
+        yield* settle;
+        const applied = guest.setAudioMuted.mock.lastCall?.[0];
+        if (shownMuted !== undefined) expect(shownMuted).toBe(applied);
+        return applied;
+      });
+      const agentActs = Effect.gen(function* () {
+        now.mockReturnValue(performance.now() + 1);
+        yield* agentStep(true);
+        yield* agentStep(false);
+      });
+      const personPresses = Effect.gen(function* () {
+        now.mockReturnValue(performance.now() + 1);
+        guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
+        yield* settle;
+      });
+      expect(yield* muted).toBe(false);
+
+      // An act that ends only after its page is gone changes nothing, and stops nothing.
+      const gone = Object.assign(guest.wc, { isDestroyed: () => true });
+      yield* agentActs;
+      Object.assign(gone, { isDestroyed: () => false });
+      expect(yield* muted).toBe(false);
+
+      // The person's own music goes on while an agent looks something up.
+      plays(true);
+      yield* agentActs;
+      expect(yield* muted).toBe(false);
+      plays(false);
+      yield* agentActs;
+      expect(yield* muted).toBe(true);
+
+      // The agent's clip starts long after the click, and a viewer hears it on their own device.
+      now.mockReturnValue(performance.now() + 60_000);
+      plays(true);
+      expect(yield* muted).toBe(true);
+      yield* viewerActs;
+      expect(yield* muted).toBe(true);
+      yield* personPresses;
+      expect(yield* muted).toBe(false);
+
+      // They listen to this page, not to the one an agent opens over it, which can play at once.
+      now.mockReturnValue(performance.now() + 1);
+      yield* agentStep(true);
+      const url = "https://example.com/clip";
+      guest.events.emit("did-start-navigation", { url, isMainFrame: true, isSameDocument: false });
+      expect(yield* muted).toBe(false);
+      guest.events.emit("did-navigate", {}, url);
+      expect(yield* muted).toBe(true);
+      yield* agentStep(false);
+      yield* personPresses;
+      expect(yield* muted).toBe(false);
+
+      // Their own choice in the tab menu outlasts whoever uses the tab next.
+      plays(false);
+      yield* agentActs;
+      expect(yield* muted).toBe(true);
+      yield* manager.setAudioMuted("tab_1", false);
+      yield* agentActs;
+      expect(yield* muted).toBe(false);
+      yield* manager.setAudioMuted("tab_1", true);
+      yield* personPresses;
+      expect(yield* muted).toBe(true);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("leaves the sound on for a viewer whose picture has yet to start", () =>
+    Effect.gen(function* () {
+      const { guest, agentStep, joinViewer } = yield* openSharedTab;
+      Object.assign(guest.wc, { focusedFrame: {} });
+      const muted = () => guest.setAudioMuted.mock.lastCall?.[0];
+      const viewerSends = yield* joinViewer;
+      const params = { type: "rawKeyDown", key: "Enter", code: "Enter" };
+      yield* viewerSends({ id: 3, method: "Input.dispatchKeyEvent", params });
+      yield* settle;
+      const relayed = guest.debugger.sendCommand.mock.calls.map(([method]) => method);
+      expect(relayed).toContain("Input.dispatchKeyEvent");
+      expect(muted()).toBe(false);
+
+      yield* agentStep(true);
+      yield* agentStep(false);
+      expect(muted()).toBe(true);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  /** A shared tab in an app with shortcuts of its own, whose page stays busy with an agent's keys. */
+  const openTabWithShortcuts = Effect.gen(function* () {
+    const shared = yield* openSharedTab;
+    const { manager, guest, agentSends } = shared;
+    const app = { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() };
+    const reload = vi.fn();
+    const hears = (input: Partial<Electron.Input>) => {
+      const preventDefault = vi.fn();
+      guest.events.emit(
+        "before-input-event",
+        { preventDefault },
+        { type: "keyDown", meta: false, control: false, shift: false, alt: false, ...input },
+      );
+      return preventDefault.mock.calls.length === 0 ? "the page's" : "the app's";
+    };
+    Object.assign(guest.wc, {
+      hostWebContents: app,
+      isFocused: () => true,
+      focusedFrame: {},
+      reload,
+      // The window hears these while they are typed, and never of a key sent over the debugger.
+      sendInputEvent: ({ keyCode, modifiers = [] }: Electron.KeyboardInputEvent) =>
+        void hears({
+          key: keyCode,
+          code: `Key${keyCode.toUpperCase()}`,
+          meta: modifiers.includes("meta"),
+          control: modifiers.includes("control"),
+        }),
+    });
+    guest.debugger.sendCommand.mockImplementation((method) => {
+      if (method === "Input.dispatchKeyEvent") return new Promise(() => {});
+      if (method === "Runtime.evaluate") return Promise.resolve({ result: { value: true } });
+      return answerPlaywright(method);
+    });
+    yield* manager.setForwardedShortcuts([
+      { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
+      { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+      { command: "preview.zoomIn", shortcut: parseKeybindingShortcut("ctrl+f")! },
+    ]);
+    const report = vi
+      .mocked(guest.wc.ipc.on)
+      .mock.calls.find(([channel]) => channel === "preview:page-unhandled-shortcut")![1];
+    type Held = "meta" | "control";
+    return {
+      ...shared,
+      app,
+      reload,
+      /** Which of the app's actions ran since this was last asked. */
+      ran: () => app.send.mock.calls.splice(0).map(([, action]) => action),
+      personPresses: (held: Held, key: string, more: Partial<Electron.Input> = {}) =>
+        hears({ key, code: `Key${key.toUpperCase()}`, [held]: true, ...more }),
+      agentPresses: (held: Held, key: string) =>
+        agentSends({
+          id: 1,
+          method: "Input.dispatchKeyEvent",
+          params: { type: "keyDown", key, modifiers: held === "meta" ? 4 : 2 },
+        }),
+      /** The page says that it left a press unused, but not whose it was. */
+      pageLeaves: (held: Held, key: string) =>
+        report({} as never, {
+          key,
+          code: `Key${key.toUpperCase()}`,
+          metaKey: held === "meta",
+          ctrlKey: held === "control",
+          shiftKey: false,
+          altKey: false,
+        }),
+    };
+  });
+
+  effectIt.effect("gives the app around a page the person's shortcuts, never an agent's", () =>
+    Effect.gen(function* () {
+      const { app, ran, personPresses, agentPresses, pageLeaves } = yield* openTabWithShortcuts;
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
+
+      // The person's own press works at any time after one of the agent's that the page never answers.
+      yield* agentPresses("meta", "l");
+      expect(app.focus).not.toHaveBeenCalled();
+      later(5_100);
+      expect(personPresses("meta", "l")).toBe("the app's");
+      expect(app.focus).toHaveBeenCalledOnce();
+      expect(ran()).toEqual(["preview.focusUrl"]);
+
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+
+      // A busy page tells of each press only once it gets to it.
+      expect(personPresses("meta", "f")).toBe("the page's");
+      later(4_950);
+      expect(personPresses("meta", "f")).toBe("the page's");
+      later(60_000);
+      pageLeaves("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual(["preview.find", "preview.find"]);
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+
+      // Another shortcut of the same key is another press.
+      personPresses("meta", "f");
+      yield* agentPresses("control", "f");
+      pageLeaves("control", "f");
+      expect(ran()).toEqual([]);
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual(["preview.find"]);
+      personPresses("control", "f");
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+      pageLeaves("control", "f");
+      expect(ran()).toEqual(["preview.zoomIn"]);
+
+      // Both press the same one, and the page uses neither: the app acts once, for the person,
+      // however long they hold the key.
+      yield* agentPresses("meta", "f");
+      yield* agentPresses("meta", "f");
+      personPresses("meta", "f");
+      expect(personPresses("meta", "f", { isAutoRepeat: true })).toBe("the page's");
+      pageLeaves("meta", "f");
+      pageLeaves("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual(["preview.find"]);
+
+      // A press that the page used never makes a later one of the agent's count.
+      personPresses("meta", "f");
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("keeps what an agent types into an unfocused page from the app around it", () =>
+    Effect.gen(function* () {
+      const { guest, app, reload, ran, personPresses, agentPresses, pageLeaves } =
+        yield* openTabWithShortcuts;
+      Object.assign(guest.wc, { focusedFrame: null });
+      yield* agentPresses("meta", "l");
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      // The person clicks into the page after it said where to type the agent's key.
+      guest.debugger.sendCommand.mockImplementationOnce(async () => {
+        Object.assign(guest.wc, { focusedFrame: {} });
+        return { result: { value: true } };
+      });
+      yield* agentPresses("meta", "l");
+      Object.assign(guest.wc, { focusedFrame: null });
+      expect(app.focus).not.toHaveBeenCalled();
+      expect(reload).not.toHaveBeenCalled();
+
+      // A reload is the page's own, but the person did not use its shortcut.
+      yield* agentPresses("meta", "r");
+      expect(reload).toHaveBeenCalledOnce();
+      expect(ran()).toEqual([]);
+      expect(personPresses("meta", "r")).toBe("the app's");
+      expect(ran()).toEqual(["preview.refresh"]);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("loads a guest's first page only once its tab says whose it is", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const clip = "https://example.com/clip";
+      const openGuest = (tabId: string, id: number) =>
+        Effect.gen(function* () {
+          const guest = makeEmittingGuest(id);
+          const atLoad: Array<{ muted: boolean | undefined; agents: boolean }> = [];
+          guest.loadURL.mockImplementation(async () => {
+            atLoad.push({
+              muted: guest.setAudioMuted.mock.lastCall?.[0],
+              agents: host.guestOpener(guest.wc) === "agent",
+            });
+          });
+          fromId.mockReturnValue(guest.wc);
+          yield* manager.prepareWebview(guest.wc, clip);
+          expect(guest.loadURL).not.toHaveBeenCalled();
+          yield* manager.registerWebview(tabId, id);
+          yield* Effect.yieldNow;
+          expect(guest.loadURL.mock.calls).toEqual([[clip]]);
+          // Both of the webview's attach events register it.
+          yield* manager.registerWebview(tabId, id);
+          yield* Effect.yieldNow;
+          expect(guest.loadURL).toHaveBeenCalledTimes(1);
+          return atLoad;
+        });
+
+      yield* manager.createTab("tab_person");
+      expect(yield* openGuest("tab_person", 42)).toEqual([{ muted: false, agents: false }]);
+
+      yield* manager.createTab("tab_agent", { agentOpened: true });
+      expect(yield* openGuest("tab_agent", 43)).toEqual([{ muted: true, agents: true }]);
+      // A crashed page comes back as a new guest of the same tab.
+      expect(yield* openGuest("tab_agent", 44)).toEqual([{ muted: true, agents: true }]);
+      yield* manager.setAudioMuted("tab_agent", false);
+      expect(yield* openGuest("tab_agent", 45)).toEqual([{ muted: false, agents: true }]);
+    }).pipe(Effect.provide(managerLayer())),
+  );
+
+  effectIt.effect("shows a tab loading from its guest's registration to its first page", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const statuses: PreviewManager.PreviewNavStatus[] = [];
+        yield* manager.subscribeStateChanges((_tabId, state) =>
+          Effect.sync(() => {
+            statuses.push(state.navStatus);
+          }),
+        );
+        const guest = makeEmittingGuest(42);
+        fromId.mockReturnValue(guest.wc);
+        yield* manager.createTab("tab_1");
+        yield* manager.prepareWebview(guest.wc, "https://example.com/first");
+        yield* manager.registerWebview("tab_1", 42);
+        yield* Effect.yieldNow;
+        const loading = { kind: "Loading", url: "https://example.com/first", title: "" };
+        expect(statuses.at(-1)).toEqual(loading);
+        // The guest has no URL yet, which reads as a blank tab.
+        guest.events.emit("did-start-loading");
+        yield* Effect.yieldNow;
+        expect(statuses.at(-1)).toEqual(loading);
+
+        guest.commit("https://example.com/first");
+        yield* Effect.yieldNow;
+        expect(statuses.at(-1)).toMatchObject({
+          kind: "Success",
+          url: "https://example.com/first",
+        });
+      }),
+    ),
+  );
+
+  effectIt.effect("opens the page a tab was sent to before its guest came, not its first", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const guest = makeEmittingGuest(42);
+        fromId.mockReturnValue(guest.wc);
+        yield* manager.createTab("tab_1");
+        yield* manager.prepareWebview(guest.wc, "https://example.com/first");
+        yield* manager.navigate("tab_1", "https://example.com/next");
+        yield* manager.registerWebview("tab_1", 42);
+        yield* Effect.yieldNow;
+        expect(guest.loadURL.mock.calls).toEqual([["https://example.com/next"]]);
+      }),
+    ),
+  );
+
+  effectIt.effect("credits the person with the page they sent an agent's tab to early", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const openGuest = (id: number, send: boolean) =>
+        Effect.gen(function* () {
+          const guest = makeEmittingGuest(id);
+          fromId.mockReturnValue(guest.wc);
+          yield* manager.prepareWebview(guest.wc, "https://example.com/first");
+          if (send) yield* manager.navigate("tab_1", "https://example.com/next");
+          const ledAtLoad: boolean[] = [];
+          guest.loadURL.mockImplementation(async () => {
+            ledAtLoad.push(host.agentLedPage(guest.wc));
+          });
+          yield* manager.registerWebview("tab_1", id);
+          yield* Effect.yieldNow;
+          return ledAtLoad;
+        });
+
+      yield* manager.createTab("tab_1", { agentOpened: true });
+      expect(yield* openGuest(42, true)).toEqual([false]);
+
+      // After a crash the page comes back in a new guest, and is still theirs.
+      fromId.mockReturnValue(null);
+      expect(yield* openGuest(43, false)).toEqual([false]);
+    }).pipe(Effect.provide(managerLayer())),
+  );
+
+  effectIt.effect.each([
+    { opener: "person", last: "agent" },
+    { opener: "agent", last: "person" },
+  ] as const)(
+    "leaves the $opener's tab to the $last who used it last when its page crashes",
+    ({ opener, last }) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+        const manager = yield* PreviewManager.PreviewManager;
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        const openTab = manager.createTab("tab_1", { agentOpened: opener === "agent", serverTab });
+        const openGuest = (id: number) =>
+          Effect.gen(function* () {
+            const guest = makeEmittingGuest(id);
+            fromId.mockReturnValue(guest.wc);
+            yield* manager.prepareWebview(guest.wc, "https://example.com/");
+            yield* manager.registerWebview("tab_1", id);
+            yield* settle;
+            return guest;
+          });
+        /** Whether a page that asks something puts Electron's box over the person's work. */
+        const asksPerson = (guest: ReturnType<typeof makeEmittingGuest>) => {
+          guest.showBox.mockClear();
+          guest.events.emit("-run-dialog", { messageText: "Leave?" }, vi.fn());
+          const asked = guest.showBox.mock.calls.length > 0;
+          guest.events.emit("-cancel-dialogs");
+          return asked;
+        };
+
+        yield* openTab;
+        const first = yield* openGuest(42);
+        first.commit("https://example.com/");
+        if (last === "agent") {
+          yield* agentStep(host, firstPage(serverTab), true);
+          first.commit("https://example.com/next");
+          yield* agentStep(host, firstPage(serverTab), false);
+        } else {
+          first.events.emit(
+            "before-mouse-event",
+            { preventDefault: vi.fn() },
+            { type: "mouseDown", button: "left" },
+          );
+        }
+        yield* settle;
+        expect(asksPerson(first)).toBe(last === "person");
+        const muted = first.setAudioMuted.mock.lastCall?.[0];
+
+        now.mockReturnValue(1_060_000);
+        fromId.mockReturnValue(null);
+        first.events.emit("destroyed");
+        const second = yield* openGuest(43);
+        second.commit("https://example.com/next");
+        yield* settle;
+        expect(host.agentLedPage(second.wc)).toBe(last === "agent");
+        expect(asksPerson(second)).toBe(last === "person");
+        expect(second.setAudioMuted.mock.lastCall?.[0]).toBe(muted);
+
+        // A tab opened anew under the same name is its opener's again.
+        yield* manager.closeTab("tab_1");
+        yield* openTab;
+        const reopened = yield* openGuest(44);
+        expect(asksPerson(reopened)).toBe(opener === "person");
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("leaves a guest on the page its tab was sent to", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const guest = makeEmittingGuest(42);
+        fromId.mockReturnValue(guest.wc);
+        yield* manager.createTab("tab_1");
+        yield* manager.prepareWebview(guest.wc);
+        guest.commit("https://example.com/next");
+        yield* manager.navigate("tab_1", "https://example.com/next");
+        yield* manager.registerWebview("tab_1", 42);
+        yield* Effect.yieldNow;
+        expect(guest.loadURL).not.toHaveBeenCalled();
+      }),
+    ),
+  );
+
+  effectIt.effect.each([
+    {
+      what: "a click",
+      event: "before-mouse-event",
+      input: { type: "mouseDown", button: "left" },
+      credited: true,
+    },
+    {
+      what: "a click's end",
+      event: "before-mouse-event",
+      input: { type: "mouseUp", button: "left" },
+      credited: false,
+    },
+    {
+      what: "a key",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Enter" },
+      credited: true,
+    },
+    {
+      what: "a key's end",
+      event: "before-input-event",
+      input: { type: "keyUp", key: "Enter" },
+      credited: false,
+    },
+    {
+      what: "a modifier key alone",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Control" },
+      credited: false,
+    },
+    {
+      what: "a shortcut the page may take first",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "f", meta: true, control: false, shift: false, alt: false },
+      credited: true,
+    },
+    {
+      what: "a shortcut that never reaches the page",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "l", meta: true, control: false, shift: false, alt: false },
+      credited: false,
+    },
+  ])(
+    "asks the person when $what of theirs in a frame opens a dialog: $credited",
+    ({ event, input, credited }) =>
+      Effect.gen(function* () {
+        const manager = yield* PreviewManager.PreviewManager;
+        const guest = makeEmittingGuest(42);
+        Object.assign(guest.events, {
+          hostWebContents: { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() },
+          isFocused: () => true,
+          focusedFrame: {},
+        });
+        fromId.mockReturnValue(guest.wc);
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        yield* manager.setForwardedShortcuts([
+          { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+          { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
+        ]);
+        yield* manager.createTab("tab_1", { agentOpened: true, serverTab });
+        yield* manager.prepareWebview(guest.wc);
+        yield* manager.registerWebview("tab_1", 42);
+
+        // The preload, which runs in the page's main frame only, says nothing of it.
+        guest.events.emit(event, { preventDefault: vi.fn() }, input);
+        const answer = vi.fn<(accept: boolean, text: string) => void>();
+        guest.events.emit("-run-dialog", { messageText: "Delete?" }, answer);
+
+        expect(guest.showBox.mock.calls.length > 0).toBe(credited);
+        expect(answer.mock.calls).toEqual(credited ? [] : [[false, ""]]);
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect.each([
+    {
+      what: "a click",
+      event: "before-mouse-event",
+      input: { type: "mouseDown", button: "left" },
+      takes: true,
+    },
+    {
+      what: "Enter",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Enter" },
+      takes: true,
+    },
+    {
+      what: "a shortcut the page may take first",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "f", meta: true, control: false, shift: false, alt: false },
+      takes: true,
+    },
+    {
+      what: "a shortcut that never reaches the page",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "l", meta: true, control: false, shift: false, alt: false },
+      takes: false,
+    },
+    {
+      what: "a modifier key alone",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Shift" },
+      takes: false,
+    },
+  ])("hands the agent's open dialog to the person with $what: $takes", ({ event, input, takes }) =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const persons: Array<boolean> = [];
+      const refusals: Array<unknown> = [];
+      yield* host.events.pipe(
+        Stream.map((line) => JSON.parse(new TextDecoder().decode(line)) as DesktopBrowserEvent),
+        Stream.runForEach((heard) =>
+          Effect.sync(() => {
+            if (heard.type === "personAnswers") persons.push(heard.active);
+            if (heard.type !== "cdp") return;
+            const reply = JSON.parse(heard.message) as { id?: number; error?: { message: string } };
+            if (reply.id === 9) refusals.push(reply.error?.message);
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      const guest = makeEmittingGuest(42);
+      Object.assign(guest.events, {
+        hostWebContents: { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() },
+        isFocused: () => true,
+        focusedFrame: {},
+      });
+      fromId.mockReturnValue(guest.wc);
+      const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+      yield* manager.setForwardedShortcuts([
+        { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+        { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
+      ]);
+      yield* manager.createTab("tab_1", { agentOpened: true, serverTab });
+      yield* manager.prepareWebview(guest.wc);
+      yield* manager.registerWebview("tab_1", 42);
+      yield* hearDialogs(host, firstPage(serverTab));
+      guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
+      guest.events.emit("-run-dialog", { messageText: "Delete?" }, vi.fn());
+      expect(guest.showBox).not.toHaveBeenCalled();
+
+      guest.events.emit(event, { preventDefault: vi.fn() }, input);
+      expect(guest.showBox.mock.calls.length > 0).toBe(takes);
+      yield* relay(host, firstPage(serverTab), {
+        id: 9,
+        method: "Page.handleJavaScriptDialog",
+        params: { accept: true },
+        sessionId: "t3-preview-page",
+      });
+      yield* settle;
+      expect(persons).toEqual(takes ? [true] : []);
+      expect(refusals).toEqual([takes ? "A person answers this dialog." : undefined]);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("asks the person nothing for an agent's page until they turn to it", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const asking: Array<readonly [string, boolean]> = [];
+      yield* host.events.pipe(
+        Stream.map((line) => JSON.parse(new TextDecoder().decode(line)) as DesktopBrowserEvent),
+        Stream.runForEach((event) =>
+          Effect.sync(() => {
+            if (event.type === "personAnswers") asking.push([event.tabId, event.active]);
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      const openGuest = (id: number, agentOpened: boolean) =>
+        Effect.gen(function* () {
+          const guest = makeEmittingGuest(id);
+          fromId.mockReturnValue(guest.wc);
+          const serverTab = { threadId: "thread-1", tabId: `server-tab-${id}` };
+          yield* manager.createTab(`tab_${id}`, { agentOpened, serverTab });
+          yield* manager.prepareWebview(guest.wc);
+          yield* manager.registerWebview(`tab_${id}`, id);
+          /** Whether Electron's box asked, or what the page was answered. */
+          const ask = () => {
+            guest.showBox.mockClear();
+            const answer = vi.fn<(accept: boolean, text: string) => void>();
+            guest.events.emit("-run-dialog", { messageText: "Leave?" }, answer);
+            return { answer, asked: () => guest.showBox.mock.calls.length > 0 };
+          };
+          return { guest, page: { ...serverTab, attachment: id - 41 }, ask };
+        });
+
+      const persons = yield* openGuest(42, false);
+      const question = persons.ask();
+      expect(question.asked()).toBe(true);
+      expect(question.answer).not.toHaveBeenCalled();
+      const [info, answerInBox] = persons.guest.showBox.mock.calls[0]!;
+      expect(info).toEqual({ messageText: "Leave?" });
+      answerInBox(true, "");
+      expect(question.answer.mock.calls).toEqual([[true, ""]]);
+
+      const agents = yield* openGuest(43, true);
+      const unattended = agents.ask();
+      expect(unattended.asked()).toBe(false);
+      expect(unattended.answer.mock.calls).toEqual([[false, ""]]);
+
+      // With an agent connected, the dialog is its to answer.
+      yield* hearDialogs(host, agents.page);
+      const held = () => {
+        agents.guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
+        const dialog = agents.ask();
+        expect(dialog.asked()).toBe(false);
+        expect(dialog.answer).not.toHaveBeenCalled();
+        return dialog;
+      };
+      const pressed = held();
+      now.mockReturnValue(1_060_000);
+      agents.guest.events.emit(
+        "before-mouse-event",
+        { preventDefault: vi.fn() },
+        { type: "mouseDown", button: "left" },
+      );
+      expect(pressed.asked()).toBe(true);
+      agents.guest.events.emit("-cancel-dialogs");
+
+      // The person turned to the page, so it asks them until the agent acts again.
+      expect(agents.ask().asked()).toBe(true);
+      agents.guest.events.emit("-cancel-dialogs");
+      now.mockReturnValue(1_120_000);
+      yield* agentStep(host, agents.page, true);
+      const left = held();
+      yield* manager.navigate("tab_43", "https://example.com/elsewhere");
+      expect(left.answer.mock.calls).toEqual([[false, ""]]);
+      expect(left.asked()).toBe(false);
+
+      // The server hears of each question a person was asked, and of its end.
+      yield* settle;
+      expect(asking).toEqual([
+        ["server-tab-42", true],
+        ["server-tab-42", false],
+        ["server-tab-43", true],
+        ["server-tab-43", false],
+        ["server-tab-43", true],
+        ["server-tab-43", false],
+      ]);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
   effectIt.effect("ignores audio state from a replaced guest", () =>
@@ -2657,6 +3691,348 @@ describe("PreviewManager", () => {
     }).pipe(Effect.provide(managerLayer())),
   );
 
+  effectIt.effect("credits a download in an agent's tab to the person once they press in it", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const openTab = (id: number, agentOpened: boolean) =>
+        Effect.gen(function* () {
+          const ipcOn = vi.fn<(channel: string, listener: (...args: unknown[]) => void) => void>();
+          const contents = Object.assign(
+            makeTestPreviewWebContents(async () => {
+              throw new Error("unused");
+            }, id),
+            {
+              isDevToolsOpened: () => false,
+              getUserAgent: () => "Electron",
+              ipc: { on: ipcOn, off: vi.fn() },
+            },
+          );
+          fromId.mockReturnValue(contents);
+          yield* manager.createTab(`tab_${id}`, {
+            serverTab: { threadId: "thread-1", tabId: `server-tab-${id}` },
+            agentOpened,
+          });
+          yield* manager.registerWebview(`tab_${id}`, id);
+          const press = (input: object) =>
+            ipcOn.mock.calls.find(([channel]) => channel === "preview:human-input")![1]({}, input);
+          return { contents, press };
+        });
+
+      const persons = yield* openTab(42, false);
+      const agents = yield* openTab(43, true);
+      expect(host.personLedPage(persons.contents)).toBe(true);
+      expect(host.personLedPage(agents.contents)).toBe(false);
+
+      // Such as of a shortcut of the app's.
+      agents.press({ kind: "key", key: "Control", code: "ControlLeft" });
+      expect(host.personLedPage(agents.contents)).toBe(false);
+      agents.press({ kind: "pointer", x: 1, y: 1, button: 0 });
+      expect(host.personLedPage(agents.contents)).toBe(true);
+    }).pipe(Effect.provide(managerLayer())),
+  );
+
+  effectIt.effect("never asks the person where to save an agent's download", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      yield* manager.getBrowserSession("downloads");
+      const listener = previewSession.on.mock.calls.find(
+        ([event]) => event === "will-download",
+      )![1];
+      /** Whether Electron is left to ask where to save a download the server cannot take. */
+      const asks = (source: Electron.WebContents) => {
+        const preventDefault = vi.fn();
+        listener({ preventDefault }, { getURLChain: () => [] }, source);
+        return preventDefault.mock.calls.length === 0;
+      };
+      const openGuest = (id: number, agentOpened: boolean) =>
+        Effect.gen(function* () {
+          const ipcOn = vi.fn<(channel: string, listener: (...args: unknown[]) => void) => void>();
+          const contents = Object.assign(
+            makeTestPreviewWebContents(async () => {
+              throw new Error("unused");
+            }, id),
+            {
+              isDevToolsOpened: () => false,
+              getUserAgent: () => "Electron",
+              // The person last clicked into both pages, whoever works there now.
+              focusedFrame: {},
+              ipc: { on: ipcOn, off: vi.fn() },
+            },
+          );
+          fromId.mockReturnValue(contents as unknown as Electron.WebContents);
+          const serverTab = { threadId: "thread-1", tabId: `server-tab-${id}` };
+          yield* manager.createTab(`tab_${id}`, { agentOpened, serverTab });
+          yield* manager.registerWebview(`tab_${id}`, id);
+          const press = () =>
+            ipcOn.mock.calls.find(([channel]) => channel === "preview:human-input")![1](
+              {},
+              { kind: "pointer", x: 1, y: 1, button: 0 },
+            );
+          return { contents, page: { ...serverTab, attachment: id - 41 }, press };
+        });
+
+      const persons = yield* openGuest(42, false);
+      expect(asks(persons.contents)).toBe(true);
+
+      const agents = yield* openGuest(43, true);
+      expect(asks(agents.contents)).toBe(false);
+      agents.press();
+      expect(asks(agents.contents)).toBe(true);
+
+      // The agent works in the person's own tab.
+      yield* agentStep(host, persons.page, true);
+      expect(asks(persons.contents)).toBe(false);
+      persons.press();
+      expect(asks(persons.contents)).toBe(true);
+
+      // A page that is no browser tab's keeps Electron's own behavior.
+      expect(asks({} as Electron.WebContents)).toBe(true);
+    }).pipe(Effect.provide(managerLayer())),
+  );
+
+  effectIt.effect.each(["page's navigation", "frame's navigation", "download link"] as const)(
+    "keeps a file that the agent's %s brings late in a person's tab away from the person",
+    (cause) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+        const manager = yield* PreviewManager.PreviewManager;
+        yield* manager.getBrowserSession("downloads");
+        const listener = previewSession.on.mock.calls.find(
+          ([event]) => event === "will-download",
+        )![1];
+        const guest = makeEmittingGuest(42);
+        fromId.mockReturnValue(guest.wc);
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        yield* manager.createTab("tab_1", { serverTab });
+        yield* manager.registerWebview("tab_1", 42);
+        const url = "https://example.com/report";
+        const begin = (taken: boolean) => {
+          using _place = vi.spyOn(host, "placeDownload").mockReturnValue(taken);
+          const preventDefault = vi.fn();
+          const item = Object.assign(new NodeEvents.EventEmitter(), {
+            getURLChain: () => [url, "https://cdn.example.com/report.pdf"],
+          });
+          listener({ preventDefault }, item, guest.wc);
+          return { cancelled: preventDefault.mock.calls.length > 0, item };
+        };
+        /** Whether Electron asks where to save one, and whether one the server takes is shown to them. */
+        const reachesPerson = () => ({
+          asks: !begin(false).cancelled,
+          copies: begin(true).item.listenerCount("done") > 0,
+        });
+        guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
+        expect(reachesPerson()).toEqual({ asks: true, copies: true });
+
+        yield* agentStep(host, firstPage(serverTab), true);
+        if (cause !== "download link") {
+          const isMainFrame = cause === "page's navigation";
+          guest.events.emit("did-start-navigation", { url, isMainFrame, isSameDocument: false });
+        }
+        yield* agentStep(host, firstPage(serverTab), false);
+        now.mockReturnValue(1_060_000);
+        expect(reachesPerson()).toEqual({ asks: false, copies: false });
+
+        guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
+        expect(reachesPerson()).toEqual({ asks: true, copies: true });
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  const press = { type: "mouseDown", button: "left" };
+  const key = { type: "keyDown", key: "a", code: "KeyA" };
+  effectIt.effect.each([
+    {
+      act: "press",
+      heard: ["before-mouse-event", press],
+      sent: ["Input.dispatchMouseEvent", { type: "mousePressed", button: "left", x: 1, y: 1 }],
+    },
+    {
+      act: "touch",
+      heard: ["input-event", { type: "touchStart" }],
+      sent: ["Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 1, y: 1 }] }],
+    },
+    {
+      act: "key",
+      heard: ["before-input-event", key],
+      sent: ["Input.dispatchKeyEvent", { ...key, text: "a" }],
+    },
+  ] as const)(
+    "gives a page to the person at their $act right after the agent's own, which gives it nothing",
+    ({ act, heard: [event, input], sent: [method, params] }) =>
+      Effect.gen(function* () {
+        const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+        const manager = yield* PreviewManager.PreviewManager;
+        const guest = makeEmittingGuest(42);
+        fromId.mockReturnValue(guest.wc);
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        yield* manager.createTab("tab_1", { serverTab });
+        yield* manager.registerWebview("tab_1", 42);
+        yield* hearDialogs(host, firstPage(serverTab));
+
+        const hear = vi.fn(() => {
+          guest.events.emit(event, { preventDefault: vi.fn() }, input);
+        });
+        const answer = Promise.withResolvers<object>();
+        // Electron tells of a relayed press or touch as it is sent, and of a key that is typed there.
+        Object.assign(guest.wc, { isFocused: () => false, sendInputEvent: hear });
+        guest.debugger.sendCommand.mockImplementation(async (command) => {
+          if (command === "Runtime.evaluate") return { result: { value: true } };
+          if (command !== method) return undefined;
+          hear();
+          return answer.promise;
+        });
+        const message = { id: 3, method, params, sessionId: "t3-preview-page" };
+        yield* relay(host, firstPage(serverTab), message);
+        yield* settle;
+        expect(hear, act).toHaveBeenCalled();
+        expect(host.agentLedPage(guest.wc)).toBe(true);
+        answer.resolve({});
+        yield* settle;
+
+        // The page asks something then, which waits for the agent.
+        const show = vi.fn();
+        guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
+        host.pageDialogOpened(guest.wc, { show, dismiss: () => {}, withdraw: () => {} });
+        expect(show).not.toHaveBeenCalled();
+
+        hear();
+        expect(host.personLedPage(guest.wc)).toBe(true);
+        expect(show).toHaveBeenCalledOnce();
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("opens what an agent's tab opens behind the person's work", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const makeMain = () =>
+        Object.assign(new NodeEvents.EventEmitter(), {
+          isDestroyed: () => false,
+          isFocused: vi.fn(() => false),
+          webContents: {},
+        });
+      const main = makeMain();
+      yield* manager.setMainWindow(main as never);
+      const openLinks = yield* Queue.unbounded<{ background: boolean; agentOpened: boolean }>();
+      yield* manager.subscribeOpenLinks(({ background, agentOpened }) =>
+        Queue.offer(openLinks, { background, agentOpened }).pipe(Effect.asVoid),
+      );
+      const openGuest = (id: number, agentOpened: boolean) =>
+        Effect.gen(function* () {
+          const contents = Object.assign(
+            makeTestPreviewWebContents(async () => {
+              throw new Error("unused");
+            }, id),
+            { focusedFrame: null, hostWebContents: main.webContents },
+          );
+          fromId.mockReturnValue(contents);
+          yield* manager.createTab(`tab_${id}`, { agentOpened });
+          yield* manager.registerWebview(`tab_${id}`, id);
+          const openWindow = vi.mocked(contents.setWindowOpenHandler).mock.calls[0]![0];
+          const created = vi
+            .mocked(contents.on)
+            .mock.calls.find(([event]) => (event as string) === "did-create-window")![1] as (
+            window: unknown,
+            details: unknown,
+          ) => void;
+          return {
+            openTab: (disposition: "foreground-tab" | "background-tab") => {
+              openWindow({
+                url: "https://example.com/next",
+                disposition,
+              } as Electron.HandlerDetails);
+              return Queue.take(openLinks);
+            },
+            openPopup: () => {
+              const { overrideBrowserWindowOptions } = openWindow({
+                url: "https://accounts.example.com/",
+                disposition: "new-window",
+              } as Electron.HandlerDetails);
+              let parent: unknown = overrideBrowserWindowOptions?.parent ?? null;
+              const popup = Object.assign(new NodeEvents.EventEmitter(), {
+                showInactive: vi.fn(),
+                getParentWindow: () => parent,
+                setParentWindow: (next: unknown) => {
+                  parent = next;
+                },
+                webContents: {
+                  on: vi.fn(),
+                  ...electronDialogListener(),
+                  setAudioMuted: vi.fn(),
+                  setIgnoreMenuShortcuts: vi.fn(),
+                  setWindowOpenHandler: vi.fn(),
+                },
+              });
+              created(popup, { options: overrideBrowserWindowOptions });
+              return { popup, show: overrideBrowserWindowOptions?.show };
+            },
+          };
+        });
+
+      const persons = yield* openGuest(42, false);
+      expect(yield* persons.openTab("foreground-tab")).toEqual({
+        background: false,
+        agentOpened: false,
+      });
+      expect(yield* persons.openTab("background-tab")).toEqual({
+        background: true,
+        agentOpened: false,
+      });
+      const personsPopup = persons.openPopup();
+      expect(personsPopup.show).not.toBe(false);
+      expect(personsPopup.popup.showInactive).not.toHaveBeenCalled();
+      expect(personsPopup.popup.webContents.setAudioMuted).not.toHaveBeenCalled();
+
+      const agents = yield* openGuest(43, true);
+      expect(yield* agents.openTab("foreground-tab")).toEqual({
+        background: true,
+        agentOpened: true,
+      });
+      const { popup, show } = agents.openPopup();
+      const source = popup.webContents as unknown as Electron.WebContents;
+      expect(show).toBe(false);
+      expect(popup.webContents.setAudioMuted.mock.calls).toEqual([[true]]);
+      expect(popup.showInactive).not.toHaveBeenCalled();
+      expect(host.personLedPage(source)).toBe(false);
+
+      // It waits for the person to come back to the app, then for them to turn to it.
+      main.emit("focus");
+      expect(popup.showInactive).toHaveBeenCalledTimes(1);
+      expect(popup.webContents.setAudioMuted).toHaveBeenCalledTimes(1);
+      popup.emit("focus");
+      expect(popup.webContents.setAudioMuted).toHaveBeenLastCalledWith(false);
+      expect(host.personLedPage(source)).toBe(true);
+
+      const closed = [agents.openPopup().popup, agents.openPopup().popup];
+      expect(main.listenerCount("focus")).toBe(1);
+      for (const popup of closed) popup.emit("closed");
+      expect(main.listenerCount("focus")).toBe(0);
+      main.emit("focus");
+      for (const popup of closed) expect(popup.showInactive).not.toHaveBeenCalled();
+
+      main.isFocused.mockReturnValue(true);
+      expect(agents.openPopup().popup.showInactive).toHaveBeenCalledTimes(1);
+
+      // The app's window closes and comes back while a popup waits, or before one opens.
+      main.isFocused.mockReturnValue(false);
+      const waiting = agents.openPopup().popup;
+      main.emit("closed");
+      const orphan = agents.openPopup().popup;
+      const next = makeMain();
+      yield* manager.setMainWindow(next as never);
+      main.emit("focus");
+      for (const late of [waiting, orphan]) expect(late.showInactive).not.toHaveBeenCalled();
+      next.emit("focus");
+      for (const late of [waiting, orphan]) {
+        expect(late.showInactive).toHaveBeenCalledTimes(1);
+        expect(late.getParentWindow()).toBe(next);
+      }
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
   effectIt.effect("holds relayed input off a server tab while its annotation is open", () =>
     Effect.gen(function* () {
       const host = yield* DesktopBrowserHost.DesktopBrowserHost;
@@ -2685,18 +4061,12 @@ describe("PreviewManager", () => {
       yield* manager.registerWebview("tab_1", 42);
       expect(yield* Queue.take(lines)).toContain('"type":"attached"');
       const typeText = (id: number) =>
-        host.handleCommandLine(
-          JSON.stringify({
-            type: "cdp",
-            ...serverTab,
-            message: JSON.stringify({
-              id,
-              method: "Input.insertText",
-              params: { text: "x" },
-              sessionId: "t3-preview-page",
-            }),
-          }),
-        );
+        relay(host, firstPage(serverTab), {
+          id,
+          method: "Input.insertText",
+          params: { text: "x" },
+          sessionId: "t3-preview-page",
+        });
       const typed = () =>
         vi
           .mocked(contents.debugger.sendCommand)
@@ -2773,17 +4143,11 @@ describe("PreviewManager", () => {
         yield* manager.navigate("tab_1", "https://example.com/next");
         yield* Queue.clear(capturing);
 
-        yield* host.handleCommandLine(
-          JSON.stringify({
-            type: "cdp",
-            ...serverTab,
-            message: JSON.stringify({
-              id: 1,
-              method: "Page.captureScreenshot",
-              sessionId: "t3-preview-page",
-            }),
-          }),
-        );
+        yield* relay(host, firstPage(serverTab), {
+          id: 1,
+          method: "Page.captureScreenshot",
+          sessionId: "t3-preview-page",
+        });
         expect(yield* Queue.take(capturing)).toBe(true);
         // A locked or covered window paints a guest it had hidden only while unthrottled.
         expect(windowThrottling.mock.calls).toEqual([[false]]);
@@ -2841,29 +4205,47 @@ describe("PreviewManager", () => {
           return Queue.take(openLinks);
         });
 
+        const agentSends = (id: number, method: string, params: Record<string, unknown>) =>
+          relay(host, firstPage(serverTab), { id, method, params, sessionId: "t3-preview-page" });
+
         expect(yield* openBlankLink).toBe(false);
 
-        yield* host.handleCommandLine(
-          JSON.stringify({
-            type: "cdp",
-            ...serverTab,
-            message: JSON.stringify({
-              id: 1,
-              method: "Runtime.evaluate",
-              params: { expression: "document.querySelector('a').click()" },
-              sessionId: "t3-preview-page",
-            }),
-          }),
+        for (const active of [true, false]) {
+          yield* agentStep(host, firstPage(serverTab), active);
+          expect(yield* openBlankLink).toBe(true);
+        }
+
+        // A person clicks in the page, which has the keyboard focus from then on.
+        Object.assign(contents, { focusedFrame: {} });
+        const personClicks = vi
+          .mocked(contents.on)
+          .mock.calls.find(([event]) => String(event) === "before-mouse-event")![1];
+        personClicks({} as never, { type: "mouseDown", button: "left" } as never);
+        expect(yield* openBlankLink).toBe(false);
+
+        // The agent's own press comes later, and the focus stays where it is.
+        yield* agentSends(2, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: 1,
+          y: 1,
+          button: "left",
+          clickCount: 1,
+        });
+        // The press waits its turn before it reaches the page.
+        yield* Effect.promise(() =>
+          vi.waitFor(() =>
+            expect(contents.debugger.sendCommand).toHaveBeenCalledWith(
+              "Input.dispatchMouseEvent",
+              expect.objectContaining({ type: "mousePressed" }),
+              undefined,
+            ),
+          ),
         );
         expect(yield* openBlankLink).toBe(true);
-
-        // A person clicking in the guest itself gives it a focused frame.
-        Object.assign(contents, { focusedFrame: {} });
-        expect(yield* openBlankLink).toBe(false);
       }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
-  effectIt.effect("reports early and subsequent load failures for the current guest", () =>
+  effectIt.effect("reports the load failures of the current guest only", () =>
     Effect.gen(function* () {
       const host = yield* DesktopBrowserHost.DesktopBrowserHost;
       const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
@@ -2911,12 +4293,8 @@ describe("PreviewManager", () => {
         }),
       );
       yield* manager.createTab("tab_1", { serverTab });
-      yield* manager.prepareWebview(initial.wc);
-      yield* manager.prepareWebview(replacement.wc);
-      initial.fail("https://first.local/");
-      initial.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
-      initial.emit("did-start-loading");
-      replacement.fail("https://second.local/");
+      yield* manager.prepareWebview(initial.wc, "https://first.local/");
+      yield* manager.prepareWebview(replacement.wc, "https://second.local/");
       const failure = (url: string) => ({
         type: "loadFailed",
         ...serverTab,
@@ -2927,13 +4305,23 @@ describe("PreviewManager", () => {
 
       fromId.mockReturnValue(initial.wc);
       yield* manager.registerWebview("tab_1", 42);
-      expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "attached", ...serverTab });
+      expect(JSON.parse(yield* Queue.take(lines))).toEqual({
+        type: "attached",
+        ...serverTab,
+        attachment: 1,
+      });
+      initial.fail("https://first.local/");
       expect(JSON.parse(yield* Queue.take(lines))).toEqual(failure("https://first.local/"));
 
       fromId.mockReturnValue(replacement.wc);
       yield* manager.registerWebview("tab_1", 43);
       expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "detached", ...serverTab });
-      expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "attached", ...serverTab });
+      expect(JSON.parse(yield* Queue.take(lines))).toEqual({
+        type: "attached",
+        ...serverTab,
+        attachment: 2,
+      });
+      replacement.fail("https://second.local/");
       expect(JSON.parse(yield* Queue.take(lines))).toEqual(failure("https://second.local/"));
 
       // A callback queued by the old guest must not report a failure for its replacement.
@@ -2942,15 +4330,18 @@ describe("PreviewManager", () => {
       expect(JSON.parse(yield* Queue.take(lines))).toEqual(failure("https://current.local/"));
       expect(statuses).not.toContainEqual(expect.objectContaining({ url: "https://stale.local/" }));
 
+      // A new guest loads the page anew instead of keeping the failure of the one it replaces.
       const retried = makeGuest(44);
-      yield* manager.prepareWebview(retried.wc);
-      retried.fail("https://retry.local/");
-      retried.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      yield* manager.prepareWebview(retried.wc, "https://retry.local/");
       fromId.mockReturnValue(retried.wc);
       yield* manager.registerWebview("tab_1", 44);
       expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "detached", ...serverTab });
-      expect(JSON.parse(yield* Queue.take(lines))).toEqual({ type: "attached", ...serverTab });
-      expect(statuses.at(-1)?.kind).toBe("Success");
+      expect(JSON.parse(yield* Queue.take(lines))).toEqual({
+        type: "attached",
+        ...serverTab,
+        attachment: 3,
+      });
+      expect(statuses.at(-1)).toMatchObject({ kind: "Loading", url: "https://retry.local/" });
     }).pipe(Effect.provide(managerLayer())),
   );
 

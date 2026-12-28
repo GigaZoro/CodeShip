@@ -141,9 +141,14 @@ Declare `included` only when the executable account or model can use its
 allowance without falling through to paid usage. Leave funding unknown when a login, model
 name or quota reading does not establish this. If the destination can select a different payer,
 set `auth.fundingScope` to `workspace` and implement `fundingForWorkspace` on the instance.
-Auto, and every automatic move at a usage limit, calls it with the actual launch directory and model
-before choosing the account. Claude and Codex accounts report their funding only this way, so a path
-that skips the call never finds one of them to move to.
+Auto and automatic switches at a usage limit call it with the actual launch directory and model
+before choosing an account. Claude and Codex report funding only this way, so skipping the call
+excludes both from selection.
+
+Auto checks funding and credential ownership again before the first prompt. A negative answer
+or `unknown` rules out the account. If a check times out or cannot read its input, fail with
+`AutoStartAccountUnanswered` so the turn can retry without sending a prompt.
+
 ACP agents can declare funding for each model
 through `_meta["t3.codes/funding"]` on its model entry or model-select choice. That declaration
 must hold across the workspaces where the instance advertises it.
@@ -252,6 +257,13 @@ room, since moving gives up the native history. A new path that reuses native hi
 accounts needs the same refusal.
 See [the check](../../apps/server/src/orchestration-v2/Adapters/ClaudeThinkingAccount.ts).
 
+Claude resends every tool definition with each request, and a changed tool list loses the prompt
+cache and needs a new process. So the tools an unattended chat goes without (`CLAUDE_ATTENDED_TOOLS`)
+depend only on marks set when the chat is created, never on who wrote last. Name the built-in tool,
+not only its MCP server: without `Artifact` in the list, Claude Code replaces a refused
+`claude-artifacts` server with larger built-in artifact tools. A test compares the SDK's tool list with
+the reviewed one, so an SDK upgrade that adds a tool fails until someone decides where it loads.
+
 Antigravity separates account profiles per instance while sharing installed executables across the
 environment. It forces file-based credential storage because the native OS keyring entry would
 otherwise be shared across instances. The switch for that is the runtime's own and has changed
@@ -278,6 +290,13 @@ read the last rows of its `steps` table, whose payloads are protobuf with readab
 `step_type` 17 row holding `502 Bad Gateway` and `model is currently unreachable` means the agent could
 not reach Google (an outage there, or this machine's connection), not a fault in the adapter.
 See [the step types](../../apps/server/src/provider/acp/AntigravityTurnOutcome.ts).
+
+CodeShip stops the Antigravity runtime with a signal, so SQLite never closes those databases and each
+keeps a write-ahead log (`<session>.db-wal`) far larger than itself. The driver opens and closes every
+database whose log has been idle for an hour, which folds the log in and deletes it.
+macOS's own `sqlite3 -readonly` cannot open a database without its log: use
+`sqlite3 "file:<path>?immutable=1"` for one that has none.
+See [the session files](../../apps/server/src/provider/acp/AntigravitySessionFiles.ts).
 
 ## Provider updates run only through the owning installer
 

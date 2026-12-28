@@ -250,6 +250,53 @@ export const ThreadWork = Schema.Struct({
 });
 export type ThreadWork = typeof ThreadWork.Type;
 
+interface WorkReferences {
+  readonly title?: string | undefined;
+  readonly issues?: ReadonlyArray<{ readonly tracker: string; readonly key: string }> | undefined;
+  readonly pullRequests?:
+    | ReadonlyArray<{
+        readonly source: string;
+        readonly snapshot?: { readonly title: string } | null;
+      }>
+    | undefined;
+}
+
+function titleWorkKeys(title: string | undefined) {
+  // Launchers shorten title seeds mid-number. An ellipsis can turn AB#14136 into AB#141...
+  return Array.from(
+    (title ?? "").matchAll(/\bAB#([1-9][0-9]{0,15})\b(?!\.\.\.|…)/gi),
+    (match) => "AB#" + match[1],
+  );
+}
+
+/** Backfill can fall back to a shared PR only when evidence is absent, never when it conflicts. */
+export function resolveWorkReference(input: WorkReferences) {
+  // Equal numbers on different hosts or in different scopes can name distinct items.
+  if ((input.issues?.length ?? 0) > 1) return { key: undefined, ambiguous: true };
+  const keys = new Set(titleWorkKeys(input.title));
+  const issue = input.issues?.[0];
+  if (issue?.tracker === "azure-devops" && /^[1-9][0-9]{0,15}$/.test(issue.key)) {
+    keys.add("AB#" + issue.key);
+  }
+  for (const pr of input.pullRequests ?? []) {
+    if (pr.source === "stack-dismissed") continue;
+    for (const key of titleWorkKeys(pr.snapshot?.title)) keys.add(key);
+  }
+  const [key] = keys;
+  return { key: keys.size === 1 ? key : undefined, ambiguous: keys.size > 1 };
+}
+
+/** Infer once at creation. Reading, replaying or renaming a chat cannot change its identity. */
+export function launchWork(
+  input: ThreadWork & WorkReferences,
+  parent?: Pick<ThreadWork, "workKey">,
+): ThreadWork {
+  const work = threadWork(input, parent);
+  if (work.workKey !== undefined) return work;
+  const { key } = resolveWorkReference(input);
+  return key === undefined ? work : { ...work, workKey: key };
+}
+
 /** A child may name its own key. Its kind and round always describe its own work. */
 export function threadWork(input: ThreadWork, parent?: Pick<ThreadWork, "workKey">): ThreadWork {
   const workKey = input.workKey ?? parent?.workKey;
@@ -1309,6 +1356,23 @@ export const OrchestrationV2Run = Schema.Struct({
    * frees; a person's message or Send now still starts it at once.
    */
   queueHeldByRepoCap: Schema.optional(Schema.Boolean),
+  /**
+   * Requirements of a launch held at the repository cap. They outlive Stop and cancellation
+   * of one message. A person can skip the wait for one start without changing the launch.
+   */
+  repoCapLaunch: Schema.optional(Schema.Literals(["slot", "slot_and_memory"])),
+  /**
+   * A person started this message of such a launch, but something else (an update drain, a quota
+   * wait) put the start off. The later automatic start goes ahead for them; a hold such as Stop
+   * ends it.
+   */
+  repoCapStartedByPerson: Schema.optional(Schema.Literal(true)),
+  /**
+   * True while this run's current `cancelled` state came from server-restart recovery and has not
+   * yet been consumed by requeue or revival; false once requeued or revived so a later explicit
+   * cancellation cannot be mistaken for a restart cut even at equal clock times.
+   */
+  cancelledByRestart: Schema.optional(Schema.Boolean),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -1316,6 +1380,8 @@ export const OrchestrationV2Run = Schema.Struct({
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   automaticContinuationOfRunId: Schema.optional(RunId),
   restartContinuationOfRunId: Schema.optional(RunId),
+  /** A restart cut a running prompt before any attempt recorded a provider turn. */
+  restartDeliveryUnconfirmed: Schema.optional(Schema.Literal(true)),
   manualContinuationOfRunId: Schema.optional(RunId),
   usageLimitContinuationOfRunId: Schema.optional(RunId),
   /** True when a recovery caller (server worker or external recovery agent) started this run. */
@@ -1333,6 +1399,17 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  /** Setup finished even if a provider later refused the prompt and the thread changed folders. */
+  worktreePrepared: Schema.optional(Schema.Literal(true)),
+  /** A retry reopens the same run and attempt. Only its own preparation may release it. */
+  reviewSetup: Schema.optional(
+    Schema.Struct({
+      id: CommandId,
+      head: GitCommitSha,
+      bootId: Schema.String,
+      ready: Schema.Boolean,
+    }),
+  ),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
   memoryAdmission: Schema.optional(OrchestrationV2RunMemoryAdmission),
@@ -1683,9 +1760,18 @@ export const OrchestrationV2ReviewOutcome = Schema.Struct({
 });
 export type OrchestrationV2ReviewOutcome = typeof OrchestrationV2ReviewOutcome.Type;
 
+export const OrchestrationV2ReviewTargetProblem = Schema.Literals([
+  "target_head_moved",
+  "target_dirty",
+  "target_status_unverified",
+  "target_head_unverified",
+]);
+export type OrchestrationV2ReviewTargetProblem = typeof OrchestrationV2ReviewTargetProblem.Type;
+
 /** An attempt that could not establish a review verdict, even if the report claimed one. */
 export const OrchestrationV2UnrecordedReview = Schema.Struct({
   reason: Schema.Literals([
+    ...OrchestrationV2ReviewTargetProblem.literals,
     "restart",
     "woken",
     "unverified_turn",
@@ -4756,6 +4842,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.release"),
+    reviewSetupId: Schema.optional(CommandId),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4768,6 +4855,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.progress"),
+    reviewSetupId: Schema.optional(CommandId),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4775,6 +4863,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.fail"),
+    reviewSetupId: Schema.optional(CommandId),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4974,6 +5063,15 @@ const OrchestrationV2InternalCommand = Schema.Union([
     runId: RunId,
     attemptId: Schema.NullOr(RunAttemptId),
     value: Schema.Json,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("run.review.refuse"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    attemptId: Schema.NullOr(RunAttemptId),
+    reason: OrchestrationV2ReviewTargetProblem,
+    head: GitCommitSha,
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.completion-delivery.observe"),
@@ -5391,7 +5489,10 @@ type LaunchCommand =
         readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
       };
     })
-  | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
+  | (Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }> & {
+      /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
+      readonly holdForRepoCap?: true;
+    });
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
 type MetadataUpdateCommand = Extract<
   OrchestrationV2Command,
@@ -5490,6 +5591,8 @@ export type OrchestrationV2ServerCommand =
             readonly routingConstraints?: AutoRoutingConstraints;
             readonly autoRoute?: AutoRouteDecision;
             readonly degradedReason?: AutoRoutingDegradationReason;
+            /** The repository was at its cap, so the first run waits held for a slot. */
+            readonly holdForRepoCap?: true;
           })
         | undefined;
     })

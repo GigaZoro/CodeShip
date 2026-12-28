@@ -1,9 +1,32 @@
 import type { RunId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { AutoRouteDecision, OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
+import type {
+  AutoRouteDecision,
+  OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/model";
+import * as Effect from "effect/Effect";
+
+import type { OrchestratorV2 } from "./Orchestrator.ts";
 
 type RouteOwner = Pick<OrchestrationV2Run, "id" | "ordinal" | "autoRoute">;
+
+/** Whether an Auto message can stay on the thread's saved selection without a new route. An agent
+ * that changes its own mode changes the saved options but not the route that proved them. */
+export const holdsProvenAutoRoute = Effect.fn("autoRouteProof.holdsProvenAutoRoute")(function* (
+  threads: Pick<OrchestratorV2["Service"], "getThreadRecords">,
+  thread: Pick<OrchestrationV2ThreadShell, "id" | "autoRouteOwnerRunId" | "modelSelection">,
+) {
+  const ownerId = thread.autoRouteOwnerRunId;
+  if (ownerId === undefined) return false;
+  const { runs } = yield* threads.getThreadRecords(thread.id, ["runs"], { runIds: [ownerId] });
+  const nextMessage = {
+    ordinal: Number.MAX_SAFE_INTEGER,
+    modelSelection: pinnedModelSelection(thread.modelSelection),
+  };
+  return matchingAutoRoute(ownerId, nextMessage, runs) !== null;
+});
 
 /** A decision belongs to the exact account, model and options it verified. Never use an
  * older owner to excuse a mismatched decision on this run. The provider checks it again
