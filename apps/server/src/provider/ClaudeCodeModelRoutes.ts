@@ -1,7 +1,5 @@
-import {
-  type ModelInfo as ClaudeModelInfo,
-  type Settings as ClaudeSdkSettings,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { Settings as ClaudeSdkSettings } from "@anthropic-ai/claude-agent-sdk";
+import type { CustomModelSetting } from "@t3tools/contracts/model";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -54,7 +52,7 @@ export const resolveClaudeModelSettingsKey = Effect.fn("resolveClaudeModelSettin
   });
 });
 
-type ReportedModel = Pick<ClaudeModelInfo, "value" | "resolvedModel">;
+type ReportedModels = Parameters<typeof withClaudeCodeModelRoutes>[1];
 
 /**
  * Claude Code's reported model ids, applied to a turn only where its cwd resolves model settings
@@ -63,16 +61,15 @@ type ReportedModel = Pick<ClaudeModelInfo, "value" | "resolvedModel">;
 export const makeClaudeCodeModelRoutes = Effect.fn("makeClaudeCodeModelRoutes")(function* (
   settingsKey: (cwd: string | null) => Effect.Effect<string | undefined>,
   probeCwd: string,
+  customModels: ReadonlyArray<CustomModelSetting> = [],
 ) {
   const firstProbeSettled = yield* Deferred.make<void>();
   const reported = yield* Ref.make<{
-    readonly models: ReadonlyArray<ReportedModel>;
+    readonly models: ReportedModels;
     readonly settingsKey: string | undefined;
   }>({ models: [], settingsKey: undefined });
   return {
-    record: Effect.fn("ClaudeCodeModelRoutes.record")(function* (
-      models: ReadonlyArray<ReportedModel>,
-    ) {
+    record: Effect.fn("ClaudeCodeModelRoutes.record")(function* (models: ReportedModels) {
       yield* Ref.set(reported, { models, settingsKey: yield* settingsKey(probeCwd) });
     }),
     settle: Deferred.succeed(firstProbeSettled, undefined).pipe(Effect.asVoid),
@@ -89,7 +86,7 @@ export const makeClaudeCodeModelRoutes = Effect.fn("makeClaudeCodeModelRoutes")(
       );
       if (claudeModelSettingsKey(launchSettings ?? {}) !== NO_MODEL_SETTINGS_KEY) return base;
       const { models, settingsKey: probeKey } = yield* Ref.get(reported);
-      const routed = withClaudeCodeModelRoutes(base, models);
+      const routed = withClaudeCodeModelRoutes(base, models, customModels);
       // Project settings can point an alias at another model, so routes hold only where the
       // cwd resolves the same model settings as the probe's.
       if (routed === base || probeKey === undefined) return base;

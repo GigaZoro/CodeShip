@@ -506,6 +506,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           cwd,
         ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
       stateDir,
+      effectiveConfig.customModels,
     );
     // Retain reports until the registry subscribes; end its listener on teardown.
     const workspaceRescans = yield* Queue.unbounded<string, Cause.Done>();

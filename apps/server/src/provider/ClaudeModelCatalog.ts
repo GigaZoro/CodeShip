@@ -36,6 +36,8 @@ export interface ClaudeCatalogModel {
 
 export interface ClaudeModelCatalog {
   readonly models: ReadonlyArray<ClaudeCatalogModel>;
+  /** The catalog before custom models took aliases from it: what decides if a release is listed. */
+  readonly unscoped?: ClaudeModelCatalog;
 }
 
 function tryResolveClaudeModelCatalog(
@@ -158,7 +160,7 @@ export function scopeClaudeModelCatalog(
     });
   }
 
-  return { models: [...builtInModels, ...customCatalogModels] };
+  return { models: [...builtInModels, ...customCatalogModels], unscoped: catalog };
 }
 
 const CLAUDE_EFFORT_LABELS: Readonly<Record<string, string>> = {
@@ -173,8 +175,38 @@ function stripClaudeContextWindowSuffix(value: string): string {
   return value.replace(/\[[^\]]*\]$/, "").trim();
 }
 
+/** The effort choice of a model only Claude Code reports: it sends none and Claude Code picks. */
+export const CLAUDE_CODE_DEFAULT_EFFORT = "default";
+
+type ReportedModel = Pick<ClaudeModelInfo, "value"> & Partial<ClaudeModelInfo>;
+
+function reportedModel(slug: string, info: ReportedModel): ServerProviderModel {
+  const efforts = info.supportsEffort ? (info.supportedEffortLevels ?? []) : [];
+  return {
+    slug,
+    name: info.displayName?.trim() || slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: efforts.length
+        ? [
+            {
+              id: "effort",
+              label: "Reasoning",
+              type: "select",
+              options: [
+                { id: CLAUDE_CODE_DEFAULT_EFFORT, label: "Default", isDefault: true },
+                ...efforts.map((id) => ({ id, label: CLAUDE_EFFORT_LABELS[id] ?? id })),
+              ],
+            },
+          ]
+        : [],
+    },
+  };
+}
+
 export function claudeReportedModels(
   catalog: ClaudeModelCatalog,
+  routed: ClaudeModelCatalog,
   customModels: ReadonlyArray<CustomModelSetting>,
   reported: ReadonlyArray<ClaudeModelInfo> | undefined,
 ): ReadonlyArray<ServerProviderModel> {
@@ -190,33 +222,17 @@ export function claudeReportedModels(
     const slug = info.value.trim();
     // `default` is Claude Code's pointer at its own default model, not a model.
     if (!slug || slug === "default") continue;
+    // A row already listed as a routed release must not hide a separate direct choice.
+    if (resolveClaudeCatalogModel(routed, slug)) continue;
     const ids = [slug, info.resolvedModel ?? ""]
       .map((id) => stripClaudeContextWindowSuffix(id).toLowerCase())
       .filter((id) => id.length > 0);
     if (ids.some((id) => known.has(id))) continue;
+    const model = reportedModel(slug, info);
+    // Clients match names before aliases, so a model named "Opus" would capture `opus`.
+    const name = known.has(model.name.toLowerCase()) ? slug : model.name;
     for (const id of ids) known.add(id);
-    const efforts = info.supportsEffort ? (info.supportedEffortLevels ?? []) : [];
-    models.push({
-      slug,
-      name: info.displayName.trim() || slug,
-      isCustom: false,
-      capabilities: {
-        optionDescriptors: efforts.length
-          ? [
-              {
-                id: "effort",
-                label: "Reasoning",
-                type: "select",
-                // `default` is not an effort, so choosing it sends none and Claude Code picks.
-                options: [
-                  { id: "default", label: "Default", isDefault: true },
-                  ...efforts.map((id) => ({ id, label: CLAUDE_EFFORT_LABELS[id] ?? id })),
-                ],
-              },
-            ]
-          : [],
-      },
-    });
+    models.push({ ...model, name });
   }
   return models;
 }
@@ -244,6 +260,81 @@ function stripClaudeBackendDecoration(wireModel: string): string {
     .replace(/@[^@]*$/, "");
 }
 
+const CLAUDE_RELEASE_ID =
+  /^(?:(?:[a-z]+(?:-[a-z]+)*\.)?anthropic\.)?claude-([a-z]+)-(\d{1,3}(?:[.-]\d{1,3})*)(?:(?:-\d{8})?(?:-v\d+(?::\d+)?)?|@(?:\d{8}|default|latest))(?:\[1m\])?$/;
+
+function readClaudeRelease(id: string | undefined) {
+  const [, family, digits] = CLAUDE_RELEASE_ID.exec(id?.trim() ?? "") ?? [];
+  if (!family || !digits) return undefined;
+  const version = digits.replaceAll("-", ".");
+  return { family, version, slug: `claude-${family}-${version.replaceAll(".", "-")}` };
+}
+
+// Claude Code can report an id more than once. A missing resolution tells us nothing,
+// but two different targets mean we cannot rely on that id to reach either of them.
+function agreedReport(
+  rows: ReadonlyArray<ReportedModel> | undefined,
+  identify: (id: string) => string | undefined,
+): ReportedModel | undefined {
+  if (!rows) return undefined;
+  const info = rows.find(({ resolvedModel }) => resolvedModel !== undefined) ?? rows[0];
+  if (!info) return undefined;
+  const target = identify(info.resolvedModel ?? info.value);
+  if (
+    !target ||
+    rows.some(
+      ({ resolvedModel }) => resolvedModel !== undefined && identify(resolvedModel) !== target,
+    )
+  ) {
+    return undefined;
+  }
+  return info;
+}
+
+/**
+ * The releases Claude Code's family aliases run that the catalog does not list yet, at most one a
+ * family. Other ids Claude Code reports directly stay choices of their own.
+ */
+function readAliasReleases(
+  catalog: ClaudeModelCatalog,
+  byId: ReadonlyMap<string, ReadonlyArray<ReportedModel>>,
+  customModels: ReadonlyArray<CustomModelSetting>,
+): ReadonlyArray<ClaudeCatalogModel> {
+  const custom = readCustomModelEntries(customModels);
+  const customIds = new Set(custom.map((entry) => entry.slug.toLowerCase()));
+  const releaseSlug = (id: string) => readClaudeRelease(id)?.slug;
+  return [...CLAUDE_CODE_FAMILY_ALIASES].flatMap((family) => {
+    // A family alias the user defined as a custom model is theirs.
+    if (customIds.has(family)) return [];
+    // `opus` and `opus[1m]` can run different versions; `opus` is what the alias means.
+    const info = agreedReport(byId.get(family) ?? byId.get(family + CLAUDE_1M_SUFFIX), releaseSlug);
+    if (!info) return [];
+    const release = readClaudeRelease(info.resolvedModel);
+    if (release?.family !== family) return [];
+    const { slug, version } = release;
+    if (resolveClaudeCatalogModel(catalog.unscoped ?? catalog, slug)) return [];
+    // Reported by its own id too, it launches as that id, unless settings point the id elsewhere.
+    const own = agreedReport(byId.get(slug), releaseSlug);
+    const source = own && releaseSlug(own.resolvedModel ?? own.value) === slug ? own : info;
+    const customCapabilities = custom.find((entry) => entry.slug === slug)?.capabilities;
+    const familyName = `${family[0]!.toUpperCase()}${family.slice(1)}`;
+    return [
+      {
+        model: {
+          ...reportedModel(slug, source),
+          name: `Claude ${familyName} ${version}`,
+          aliases: [family],
+          // A turn verifies its options against the user's own entry, so offer those options.
+          ...(customCapabilities ? { capabilities: withUltracodeToggle(customCapabilities) } : {}),
+        },
+        apiModel: source.value.trim(),
+        runtime: { effortMap: { [CLAUDE_CODE_DEFAULT_EFFORT]: null } },
+        compatibility: {},
+      },
+    ];
+  });
+}
+
 /**
  * On Bedrock, Vertex and similar backends Claude Code does not accept the first-party slug: it
  * either sends it verbatim or, when `availableModels` excludes it, silently runs the default
@@ -252,25 +343,45 @@ function stripClaudeBackendDecoration(wireModel: string): string {
  */
 export function withClaudeCodeModelRoutes(
   catalog: ClaudeModelCatalog,
-  reportedModels: ReadonlyArray<Pick<ClaudeModelInfo, "value" | "resolvedModel">>,
+  reportedModels: ReadonlyArray<ReportedModel>,
+  customModels: ReadonlyArray<CustomModelSetting> = [],
 ): ClaudeModelCatalog {
+  if (reportedModels.length === 0) return catalog;
+  const byId = Map.groupBy(reportedModels, ({ value }) => value.trim());
+  const wireId = (id: string) => stripClaudeContextWindowSuffix(id.trim());
+  const served = new Map<string, string>();
+  for (const [id, rows] of byId) {
+    if (!id || id === "default") continue;
+    const info = agreedReport(rows, wireId);
+    if (info) served.set(id, wireId(info.resolvedModel ?? id));
+  }
   const apiModels = new Map<string, string>();
-  for (const reported of reportedModels) {
-    if (reported.value === "default") continue;
-    const wireModel = stripClaudeContextWindowSuffix(reported.resolvedModel ?? reported.value);
+  for (const [id, wireModel] of served) {
     const firstPartyModel = stripClaudeBackendDecoration(wireModel);
     if (firstPartyModel === wireModel) continue;
     const entry = resolveClaudeCatalogModel(catalog, firstPartyModel);
     if (!entry || apiModels.has(entry.model.slug)) continue;
-    apiModels.set(entry.model.slug, stripClaudeContextWindowSuffix(reported.value));
+    const apiModel = wireId(id);
+    // `opus[1m]` can run this model while plain `opus` runs another.
+    if (byId.has(apiModel) && served.get(apiModel) !== wireModel) continue;
+    apiModels.set(entry.model.slug, apiModel);
   }
-  if (apiModels.size === 0) return catalog;
-  return {
-    models: catalog.models.map((entry) => {
+  const releases = readAliasReleases(catalog, byId, customModels);
+  if (apiModels.size === 0 && releases.length === 0) return catalog;
+  const releaseSlugs = new Set(releases.map(({ model }) => model.slug));
+  const movedAliases = new Set(releases.flatMap(({ model }) => model.aliases ?? []));
+  const moved = (alias: string) => movedAliases.has(alias.toLowerCase());
+  const models = catalog.models
+    .filter(({ model }) => !releaseSlugs.has(model.slug))
+    .map((entry) => {
       const apiModel = apiModels.get(entry.model.slug);
-      return apiModel ? { ...entry, apiModel } : entry;
-    }),
-  };
+      const { aliases } = entry.model;
+      const model = aliases?.some(moved)
+        ? { ...entry.model, aliases: aliases.filter((alias) => !moved(alias)) }
+        : entry.model;
+      return { ...entry, model, ...(apiModel ? { apiModel } : {}) };
+    });
+  return { models: [...models, ...releases] };
 }
 
 export function resolveClaudeModelSlug(catalog: ClaudeModelCatalog, slugOrAlias: string): string {

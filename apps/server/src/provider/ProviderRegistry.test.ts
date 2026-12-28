@@ -6497,6 +6497,38 @@ it.layer(
         ),
     );
 
+    it.effect("lists the unlisted release a family alias resolves to under its own version", () =>
+      Effect.gen(function* () {
+        const status = yield* checkClaudeProviderStatus(
+          defaultClaudeSettings,
+          claudeCapabilities({
+            models: [
+              {
+                value: "opus",
+                resolvedModel: "claude-opus-9-10",
+                displayName: "Opus",
+                description: "",
+              },
+            ],
+          }),
+        );
+        assert.deepStrictEqual(
+          status.models
+            .filter((model) => model.aliases?.includes("opus"))
+            .map((model) => [model.slug, model.name]),
+          [["claude-opus-9-10", "Claude Opus 9.10"]],
+        );
+      }).pipe(
+        Effect.provide(
+          layerMockSpawner((args) => {
+            const joined = args.join(" ");
+            if (joined === "--version") return { stdout: "9.9.9\n", stderr: "", code: 0 };
+            throw new Error(`Unexpected args: ${joined}`);
+          }),
+        ),
+      ),
+    );
+
     it.effect("adds models Claude Code reports that the catalog does not know", () =>
       Effect.gen(function* () {
         const status = yield* checkClaudeProviderStatus(
