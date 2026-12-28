@@ -15,6 +15,7 @@ import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -22,6 +23,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
@@ -34,6 +36,7 @@ import {
   probeClaudeWorkspaceSnapshot,
   spawnClaudeProbeThroughEnv,
 } from "./ClaudeProvider.ts";
+import { startElsewhere } from "@t3tools/shared/testing/processStarts";
 import { claudeOAuthTokenProfileId } from "./claudeOAuthToken.ts";
 import { CLAUDE_TERMS_REVIEW_MESSAGE } from "./Drivers/ClaudeHome.ts";
 
@@ -51,7 +54,7 @@ it("drops strict MCP mode, and only that, next to an administrator's managed-mcp
     cwd: undefined,
     managedMcpConfig: true,
     onStderr: () => {},
-    onSpawnedStderr: () => {},
+    onSpawned: () => {},
     spawnVia: undefined,
   });
 
@@ -829,6 +832,77 @@ it.effect("keeps the probe subprocess alive while gateway model discovery can fi
     assert.equal(abortSignal?.aborted, false);
     yield* TestClock.adjust("3 seconds");
     assert.equal(abortSignal?.aborted, true);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+/** A probe whose Claude waits on Windows for other processes to start, until `endStart`. */
+const probeWaitingToStart = Effect.fnUntraced(function* (answers: boolean) {
+  const endOther = yield* startElsewhere;
+  // Runs before the interrupt of the probe, which waits for its Claude to end.
+  yield* Effect.addFinalizer(() => Effect.sync(endOther));
+  const asked = yield* Deferred.make<void>();
+  const exited = yield* Deferred.make<void>();
+  vi.mocked(claudeQuery).mockImplementationOnce(({ options }) => {
+    const child = options!.spawnClaudeCodeProcess!({
+      command: process.execPath,
+      args: ["-e", ""],
+      env: {},
+      signal: options!.abortController!.signal,
+    });
+    child.once("exit", () => Deferred.doneUnsafe(exited, Effect.void));
+    Deferred.doneUnsafe(asked, Effect.void);
+    return {
+      initializationResult: async () => {
+        await new Promise((resolve) => {
+          if (answers) child.once("exit", resolve);
+        });
+        return { account: { email: "dev@example.com", tokenSource: "oauth" }, commands: [] };
+      },
+    } as unknown as ReturnType<typeof claudeQuery>;
+  });
+  const probe = yield* probeClaudeCapabilities(
+    yield* decodeClaudeSettings({ binaryPath: process.execPath }),
+    { PATH: hostPath },
+    undefined,
+    false,
+  ).pipe(
+    Effect.provideService(HostProcess.Platform, "win32"),
+    Effect.result,
+    Effect.forkScoped({ startImmediately: true }),
+  );
+  yield* Deferred.await(asked);
+  const endStart = Effect.suspend(() => {
+    endOther();
+    return Deferred.await(exited);
+  });
+  return { probe, endStart };
+});
+
+it.effect("does not count Claude's start against its limit", () =>
+  Effect.gen(function* () {
+    const { probe, endStart } = yield* probeWaitingToStart(true);
+
+    yield* TestClock.adjust("26 seconds");
+    assert.isUndefined(probe.pollUnsafe());
+    yield* endStart;
+
+    const result = yield* Fiber.join(probe);
+    assert.include(Result.getOrThrow(result), { email: "dev@example.com" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("gives Claude its 25 seconds from the end of its start", () =>
+  Effect.gen(function* () {
+    const { probe, endStart } = yield* probeWaitingToStart(false);
+
+    yield* TestClock.adjust("60 seconds");
+    yield* endStart;
+    yield* TestClock.adjust("24 seconds");
+    assert.isUndefined(probe.pollUnsafe());
+    yield* TestClock.adjust("1 second");
+
+    const result = yield* Fiber.join(probe);
+    assert.isTrue(Result.isFailure(result) && Cause.isTimeoutError(result.failure));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

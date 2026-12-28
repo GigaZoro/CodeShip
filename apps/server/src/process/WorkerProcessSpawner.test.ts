@@ -4,6 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { windowsStartTurns } from "@t3tools/shared/processStartTurns";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   AWAIT_HOLDER_PYTHON,
@@ -12,6 +13,7 @@ import {
 } from "@t3tools/shared/testing/freedProcessGroups";
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftoverChild";
+import { startElsewhere } from "@t3tools/shared/testing/processStarts";
 import { windowsFrameworkCompiler, WindowsJobHost } from "@t3tools/shared/windowsJob";
 import {
   WINDOWS_JOB_START_TIMEOUT_SECONDS,
@@ -30,6 +32,7 @@ import * as Logger from "effect/Logger";
 import type * as LogLevel from "effect/LogLevel";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -140,63 +143,6 @@ describe("WorkerProcessSpawner", () => {
         assert.include(error.message, host);
         assert.notInclude(error.message, "AppLocker or WDAC");
         assert.equal(error.reason._tag, "NotFound");
-      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
-  );
-
-  const stalledHostLaunch = Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stalled-host-" });
-    const host = yield* processPipe;
-    // Node runs this for the host's "owned" mode: it keeps its ownership channel open and never
-    // reports the suspended child, as a host stalled before its start reply would.
-    yield* fs.writeFileString(
-      path.join(directory, "owned.js"),
-      `const s=require('node:net').connect(${JSON.stringify(host.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit()); setInterval(()=>{},1e9);`,
-    );
-    const launch = yield* ChildProcess.make("provider.exe", [], {
-      ...quiet,
-      cwd: directory,
-    }).pipe(
-      Effect.provideService(WindowsJobHost, Effect.succeed(process.execPath)),
-      Effect.scoped,
-      Effect.flip,
-      Effect.forkChild,
-    );
-    yield* host.started;
-    // The worker reported the host's start before this sync's reply, so its deadline runs.
-    yield* WorkerProcessSpawner.__testing.settle;
-    return { launch, host };
-  });
-
-  it.effect.runIf(isWindowsHost)(
-    "keeps waiting for a job host past its start limit once a live test lifts it",
-    () =>
-      Effect.gen(function* () {
-        const { launch, host } = yield* stalledHostLaunch;
-        yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS * 4} seconds`);
-        assert.isUndefined(launch.pollUnsafe());
-        yield* Fiber.interrupt(launch);
-        yield* host.ended;
-      }).pipe(
-        Effect.provideService(WindowsJobStartTimeout, Duration.infinity),
-        Effect.scoped,
-        Effect.provide(Layer.merge(NodeServices.layer, layer)),
-      ),
-  );
-
-  it.effect.runIf(isWindowsHost)(
-    "stops a job host that never reports its child and fails the launch",
-    () =>
-      Effect.gen(function* () {
-        const { launch, host } = yield* stalledHostLaunch;
-        yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS - 1} seconds`);
-        assert.isUndefined(launch.pollUnsafe());
-        yield* TestClock.adjust("1 second");
-        const error = yield* Fiber.join(launch);
-        assert.equal(error.reason._tag, "TimedOut");
-        assert.include(error.message, "did not start the command within 30 s");
-        yield* host.ended;
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
   );
 
@@ -418,6 +364,56 @@ describe("WorkerProcessSpawner", () => {
       );
     });
 
+  // The host keeps its ownership channel open and never reports the suspended child, as one stalled
+  // before its start reply would.
+  const stalledHostLaunch = Effect.gen(function* () {
+    const host = yield* makeProcessProbe;
+    const command = yield* commandOfReportingHost(`
+      (async () => {
+        ${processProbeSource(host.port)}
+        probe.once("close", () => process.exit());
+      })();
+    `);
+    const launch = yield* Effect.forkScoped(Effect.flip(Effect.scoped(command)));
+    yield* host.started;
+    // The worker reported the host's start before this sync's reply, so its deadline runs.
+    yield* WorkerProcessSpawner.__testing.settle;
+    return { launch, host };
+  });
+
+  it.effect("keeps waiting for a job host past its start limit once a live test lifts it", () =>
+    Effect.gen(function* () {
+      const { launch, host } = yield* stalledHostLaunch;
+      yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS * 4} seconds`);
+      assert.isUndefined(launch.pollUnsafe());
+      yield* Fiber.interrupt(launch);
+      yield* host.exited;
+    }).pipe(
+      Effect.provideService(WindowsJobStartTimeout, Duration.infinity),
+      Effect.scoped,
+      Effect.provide(Layer.merge(NodeServices.layer, layer)),
+      Effect.provideService(HostProcess.Platform, "win32"),
+    ),
+  );
+
+  it.effect("stops a job host that never reports its child and fails the launch", () =>
+    Effect.gen(function* () {
+      const { launch, host } = yield* stalledHostLaunch;
+      yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS - 1} seconds`);
+      assert.isUndefined(launch.pollUnsafe());
+      // The second in which the host's own start ended does not count.
+      yield* TestClock.adjust("2 seconds");
+      const error = yield* Fiber.join(launch);
+      assert.equal(error.reason._tag, "TimedOut");
+      assert.include(error.message, "did not start the command within 30 s");
+      yield* host.exited;
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.merge(NodeServices.layer, layer)),
+      Effect.provideService(HostProcess.Platform, "win32"),
+    ),
+  );
+
   it.live("a start whose host reports after a stall past the deadline is not timed out", () =>
     Effect.gen(function* () {
       const command = yield* commandOfReportingHost("setTimeout(report, 300);");
@@ -435,9 +431,7 @@ describe("WorkerProcessSpawner", () => {
     ),
   );
 
-  // Test time stands still while the host reports, so the deadline fires on time and its settle
-  // takes no time: the start ends during the settle and still has to return to its caller.
-  it.effect("a deadline on time waits for a start whose host reports after it", () =>
+  it.effect("a deadline does not count the time until the host of a start reports", () =>
     Effect.gen(function* () {
       const host = yield* makeProcessProbe;
       const command = yield* commandOfReportingHost(`
@@ -450,7 +444,7 @@ describe("WorkerProcessSpawner", () => {
         startImmediately: true,
       });
 
-      // The cwd check is asynchronous. Wait for the worker to launch the host before expiry.
+      // The cwd check before the start is asynchronous, and counts.
       yield* host.started;
       yield* TestClock.adjust("1 second");
       assert.isUndefined(start.pollUnsafe());
@@ -465,6 +459,64 @@ describe("WorkerProcessSpawner", () => {
       Effect.provide(Layer.merge(NodeServices.layer, layer)),
       Effect.provideService(HostProcess.Platform, "win32"),
     ),
+  );
+
+  it.effect("a host that reports late as other processes start is not given up", () =>
+    Effect.gen(function* () {
+      const host = yield* makeProcessProbe;
+      const command = yield* commandOfReportingHost(`
+        (async () => {
+          ${processProbeSource(host.port)}
+          probe.once("end", report);
+        })();
+      `);
+      const start = yield* Effect.forkScoped(command, { startImmediately: true });
+      yield* host.started;
+      // The worker tells that it started the host, whose limit begins with that.
+      yield* WorkerProcessSpawner.__testing.settle;
+      const endOther = yield* startElsewhere;
+
+      yield* TestClock.adjust("1 minute");
+      assert.isUndefined(start.pollUnsafe());
+
+      endOther();
+      yield* host.release;
+      const started = yield* Fiber.join(start);
+      yield* started.exitCode;
+      yield* host.exited;
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.merge(NodeServices.layer, layer)),
+      Effect.provideService(HostProcess.Platform, "win32"),
+    ),
+  );
+
+  it.live("a command that cannot be sent to the worker fails alone", () =>
+    Effect.gen(function* () {
+      const uncloneable = (() => {}) as unknown as string;
+
+      const error = yield* Effect.flip(
+        node("", { ...quiet, detached: false, env: { UNCLONEABLE: uncloneable } }),
+      );
+
+      assert.include(String(error.reason.cause), "could not be cloned");
+      assert.isTrue(windowsStartTurns.idle);
+      const next = yield* node("", quiet);
+      assert.equal(yield* next.exitCode, 0);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
+  it.live("passes a redacted argument to a command that has no holder", () =>
+    Effect.gen(function* () {
+      const { string } = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const script = Redacted.make("process.stdout.write('ok')");
+
+      const output = yield* string(
+        ChildProcess.make(process.execPath, ["-e", script], { detached: false }),
+      );
+
+      assert.equal(output, "ok");
+    }).pipe(Effect.provide(layer)),
   );
 
   it.live("a start queued behind a blocked start past the deadline is not timed out", () =>
@@ -496,30 +548,6 @@ describe("WorkerProcessSpawner", () => {
       });
       assert.isAtLeast(slowStarts[0].startMs, 1_000);
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
-  );
-
-  it.effect("a deadline stops waiting for a worker stuck in a start after the stall limit", () =>
-    Effect.gen(function* () {
-      yield* WorkerProcessSpawner.__testing.slowStarts(30_000);
-      // Ending the worker wakes it, so later tests do not queue behind this stall.
-      yield* Effect.addFinalizer(() => WorkerProcessSpawner.__testing.stopWorker);
-      // A job host given at once keeps the start's launch ahead of the clock on Windows too; the
-      // worker is ended before it could start one.
-      const start = yield* Effect.forkScoped(
-        node("", quiet).pipe(
-          timeoutProcessOption("1 second"),
-          Effect.provideService(WindowsJobHost, Effect.succeed(process.execPath)),
-        ),
-        { startImmediately: true },
-      );
-
-      // The deadline passes at 1 s and waits for the stuck worker until the limit 60 s later.
-      yield* TestClock.adjust("60 seconds");
-      assert.isUndefined(start.pollUnsafe());
-      yield* TestClock.adjust("2 seconds");
-
-      assert.deepStrictEqual(yield* Fiber.join(start), Option.none());
-    }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 
   it.live("a command cancelled while another process starts stops waiting at once", () =>

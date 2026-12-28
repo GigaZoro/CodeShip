@@ -1,9 +1,13 @@
 import * as NodeWorkerThreads from "node:worker_threads";
 
 import { flattenCommand } from "@effect/platform-node-shared/NodeChildProcessSpawner";
-import { sleepAwake } from "@t3tools/shared/AwakeTime";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { HOLDER_LINES, holdProcessGroup } from "@t3tools/shared/processGroup";
+import {
+  type BeginStart,
+  sleepOutsideStarts,
+  windowsStartTurns,
+} from "@t3tools/shared/processStartTurns";
 import {
   WindowsJobHost,
   attachWindowsJob,
@@ -34,6 +38,8 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { processStart, waitForWorker } from "./processDeadline.ts";
+
 const STOP_TREE_TIMEOUT_MS = 30_000;
 
 // Spawning blocks the calling thread until the child exists, for seconds when CreateProcessW is slow
@@ -52,6 +58,25 @@ const hostSpawnError = ${windowsHostSpawnError.toString()};
 const parseIdentity = ${parseWindowsProcessIdentity.toString()};
 const children = new Map();
 const post = (message, transfer) => parentPort.postMessage(message, transfer);
+
+// Between two immediates runs a whole poll, which relays every exit and all output from before.
+const afterPoll = (done) => setImmediate(() => setImmediate(done));
+// The server gives the turns to start a process, and each spawn request is one.
+const turnOver = () => afterPoll(() => post({ type: "over" }));
+const stopsWaiting = [];
+const whenAlone = (start) => {
+  stopsWaiting.push(start);
+  post({ type: "turn" });
+};
+// The server gave up on this worker during a start and has another one for new commands.
+let replaced = false;
+const leaveWhenDone = () => {
+  if (!replaced) return;
+  // After the replies that follow this in the same turn of the loop.
+  setImmediate(() => {
+    if (children.size === 0 && stopsWaiting.length === 0) parentPort.close();
+  });
+};
 const describe = (error) => ({
   message: String(error && error.message !== undefined ? error.message : error),
   code: error && error.code,
@@ -70,9 +95,9 @@ const released = () => new Error("The child process handle was released");
 const retire = (entry) => {
   if (!entry.released || entry.exit === null || entry.open.size > 0 || entry.terminating > 0) return;
   if (children.delete(entry.id) && entry.held) entry.holder.end(HOLDER_LINES.quit);
+  leaveWhenDone();
 };
 
-const nap = new Int32Array(new SharedArrayBuffer(4));
 // Until Node reports the leader's exit it is unreaped, and its pid still names the group. After
 // that only a holder (holdProcessGroup) keeps the number from an unrelated group.
 const isAlive = (entry) => {
@@ -87,11 +112,13 @@ const isAlive = (entry) => {
 };
 const stopTree = ({ job }, done) => {
   if (!job || !job.child) return done(new Error("Windows process ownership is missing"));
-  try {
-    execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
-      done(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
-    });
-  } catch (error) { done(error); }
+  whenAlone(() => {
+    try {
+      execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
+        done(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
+      });
+    } catch (error) { done(error); }
+  });
 };
 const signalGroup = (entry, signal, done) => {
   const fallback = () =>
@@ -187,8 +214,12 @@ const relayOutput = (entry, fd) => {
   stream.on("error", (error) => close({ type: "streamError", id: entry.id, fd, error: describe(error) }));
 };
 
-const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stallMs, jobHost }) => {
-  if (stallMs > 0) Atomics.wait(nap, 0, 0, stallMs);
+const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stall, jobHost }) => {
+  if (stall !== undefined) {
+    Atomics.store(stall.reached, 0, 1);
+    Atomics.notify(stall.reached, 0);
+    Atomics.wait(stall.reached, 0, 1, stall.ms);
+  }
   let child;
   const job = jobHost ? { host: jobHost, name: "Global\\\\CodeShip.Job." + require("node:crypto").randomUUID() } : undefined;
   const ownershipFd = options.stdio.length;
@@ -244,6 +275,7 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
     if (entry.started) return;
     entry.started = true;
     children.delete(id);
+    leaveWhenDone();
     post({ type: "spawnFailed", id, error: describe(job ? hostSpawnError(job.host, error) : error) });
   });
   const started = () => {
@@ -348,40 +380,20 @@ const release = (entry, { id, seq, referenced, interrupted, signal, forceKillAft
   terminate(entry, signal, forceKillAfterMs, finish);
 };
 
-// One start per turn, so the poll between turns relays the exits and output of running children.
-// A turn first answers the syncs sent before the previous turn ended: the poll since then delivered
-// every exit that came before them. A sync waits for the start in progress, not the queued ones.
-const queued = new Map();
-const syncs = [];
-let lastTurnEnd = 0n;
-let turnScheduled = false;
-const scheduleTurn = () => {
-  if (turnScheduled) return;
-  turnScheduled = true;
-  setImmediate(turn);
-};
-const turn = () => {
-  turnScheduled = false;
-  while (syncs.length > 0 && syncs[0].sentAt <= lastTurnEnd) post({ type: "synced", seq: syncs.shift().seq });
-  const [next] = queued.values();
-  if (next !== undefined) {
-    queued.delete(next.id);
-    start(next);
-  }
-  lastTurnEnd = process.hrtime.bigint();
-  if (queued.size > 0 || syncs.length > 0) scheduleTurn();
-};
-
 parentPort.on("message", (message) => {
-  if (message.type === "spawn") {
-    queued.set(message.id, message);
-    return scheduleTurn();
+  switch (message.type) {
+    case "spawn":
+      start(message);
+      return turnOver();
+    case "turn":
+      stopsWaiting.shift()();
+      return turnOver();
+    case "sync":
+      return afterPoll(() => post({ type: "synced", seq: message.seq }));
+    case "replaced":
+      replaced = true;
+      return leaveWhenDone();
   }
-  if (message.type === "sync") {
-    syncs.push(message);
-    return scheduleTurn();
-  }
-  if (message.type === "abandon" && queued.delete(message.id)) return;
   const { id, seq } = message;
   const entry = children.get(id);
   if (entry === undefined) {
@@ -474,7 +486,10 @@ type WorkerEvent =
       readonly seq: number;
       readonly error: WorkerError | undefined;
     }
-  | { readonly type: "synced"; readonly seq: number };
+  | { readonly type: "synced"; readonly seq: number }
+  // It needs a turn for a start of its own, and is out of the start it had the turn for.
+  | { readonly type: "turn" }
+  | { readonly type: "over" };
 
 type ExitStatus = readonly [code: number | null, signal: string | null];
 type OutputQueue = Queue.Queue<Uint8Array, PlatformError.PlatformError | Cause.Done>;
@@ -485,7 +500,19 @@ interface Connection {
   readonly children: Map<number, RemoteChild>;
   readonly replies: Map<number, PendingReply>;
   readonly syncs: Map<number, () => void>;
+  /**
+   * Ends once the worker has relayed the exits and output of children that ended before, which it
+   * holds back while it starts a process. That start delays it; the starts queued behind it do not.
+   * Ends at once when the worker hangs or stopped.
+   */
+  readonly hear: Effect.Effect<void>;
   held: number;
+  // The start this worker is inside, whose turn ends once it is out of it.
+  starting: BeginStart | undefined;
+  // It did not come back from its last start. Another worker takes the new commands.
+  hangs: boolean;
+  // Turns it asked for that came while it hung.
+  turnsOwed: number;
   stopped: Error | undefined;
 }
 
@@ -516,10 +543,8 @@ interface RemoteChild {
   readonly outputs: ReadonlyMap<number, OutputQueue>;
   readonly open: Set<number>;
   starting: ((outcome: StartedChild | PlatformError.PlatformError) => void) | undefined;
-  // The worker's spawn returned: it started this child's Windows job host, or the start ended.
-  readonly begun: Deferred.Deferred<void>;
-  // The child was reported, its start failed, or the caller abandoned it.
-  readonly startEnded: Deferred.Deferred<void>;
+  // Fails a start that is still under way.
+  giveUp: ((error: PlatformError.PlatformError) => void) | undefined;
   // The worker started this child's Windows job host, which has yet to report the child.
   hosted: (() => void) | undefined;
   root: StartedChild | undefined;
@@ -644,11 +669,11 @@ const getSourceStream = (
 };
 
 // One worker per process, started on first use. Handles may outlive the layer that spawned them,
-// as the processes themselves do, and deadlines settle against this worker.
+// as the processes themselves do.
 let current: Connection | undefined;
 let nextId = 0;
 let nextSeq = 0;
-let startStallMs = 0;
+let startStall: { readonly ms: number; readonly reached: Int32Array } | undefined;
 let workerStartsFail = false;
 
 // An idle worker must not keep the process alive; a referenced child or a pending request does.
@@ -695,6 +720,7 @@ const stop = (connection: Connection, cause: Error) => {
   if (connection.stopped !== undefined) return;
   connection.stopped = cause;
   if (current === connection) current = undefined;
+  endTurn(connection);
   for (const resume of connection.syncs.values()) resume();
   connection.syncs.clear();
   for (const reply of connection.replies.values()) {
@@ -711,7 +737,73 @@ const stop = (connection: Connection, cause: Error) => {
   connection.children.clear();
 };
 
+const endTurn = (connection: Connection) => {
+  const begin = connection.starting;
+  connection.starting = undefined;
+  if (begin !== undefined) windowsStartTurns.end(begin);
+};
+
+/** Gives the worker a turn for a start of its own, which stops a Windows job. */
+const giveTurn = (connection: Connection) => {
+  const begin = () => {
+    if (connection.stopped !== undefined) return undefined;
+    if (connection.hangs) {
+      connection.turnsOwed++;
+      return undefined;
+    }
+    connection.starting = begin;
+    post(connection, { type: "turn" });
+    return () => replace(connection);
+  };
+  windowsStartTurns.take(begin);
+};
+
+const hungError = (command: ChildProcess.StandardCommand, method: string) =>
+  PlatformError.systemError({
+    _tag: "TimedOut",
+    module: "ChildProcess",
+    method,
+    pathOrDescriptor: command.command,
+    description: "The process spawner worker hangs in a process start",
+  });
+
+/**
+ * Gives up on a worker that hangs in a start: everything that waits for its answer fails, and the
+ * next command gets another worker. Nothing can end such a thread. If it comes back, it stops the
+ * process it started and serves its running children until the last one ends.
+ */
+const replace = (connection: Connection) => {
+  connection.hangs = true;
+  connection.starting = undefined;
+  if (current === connection) current = undefined;
+  for (const child of connection.children.values()) {
+    child.giveUp?.(hungError(child.command, "spawn"));
+  }
+  for (const [seq, resume] of connection.syncs) {
+    connection.syncs.delete(seq);
+    unhold(connection);
+    resume();
+  }
+  for (const [seq, reply] of connection.replies) {
+    connection.replies.delete(seq);
+    unhold(connection);
+    reply.resume(hungError(reply.command, reply.method));
+  }
+  post(connection, { type: "replaced" });
+};
+
 const receive = (connection: Connection, event: WorkerEvent) => {
+  if (event.type === "turn") {
+    giveTurn(connection);
+    return;
+  }
+  if (event.type === "over") {
+    endTurn(connection);
+    if (!connection.hangs) return;
+    connection.hangs = false;
+    for (; connection.turnsOwed > 0; connection.turnsOwed--) giveTurn(connection);
+    return;
+  }
   if (event.type === "synced") {
     const resume = connection.syncs.get(event.seq);
     if (resume === undefined) return;
@@ -737,7 +829,6 @@ const receive = (connection: Connection, event: WorkerEvent) => {
   if (child === undefined) return;
   switch (event.type) {
     case "hosted":
-      Deferred.doneUnsafe(child.begun, Exit.void);
       child.hosted?.();
       return;
     case "spawned":
@@ -794,7 +885,13 @@ const connect = (): Connection => {
     children: new Map(),
     replies: new Map(),
     syncs: new Map(),
+    hear: Effect.suspend(() =>
+      connection.stopped !== undefined || connection.hangs ? Effect.void : sync(connection),
+    ),
     held: 0,
+    starting: undefined,
+    hangs: false,
+    turnsOwed: 0,
     stopped: undefined,
   };
   worker.on("message", (event: WorkerEvent) => receive(connection, event));
@@ -806,62 +903,16 @@ const connect = (): Connection => {
   return connection;
 };
 
-/**
- * Waits until the worker has relayed the exits and output of children that ended before this call,
- * which it holds back while it starts a process. That start delays it; the starts queued behind it
- * do not. Returns at once when no child runs on the worker.
- */
-const settle: Effect.Effect<void> = Effect.callback<void>((resume) => {
-  const connection = current;
-  if (connection === undefined || connection.children.size === 0) {
-    resume(Effect.void);
-    return;
-  }
-  const seq = nextSeq++;
-  connection.syncs.set(seq, () => resume(Effect.void));
-  hold(connection);
-  // hrtime is one clock for every thread of the process, so the worker can order it with its turns.
-  post(connection, { type: "sync", seq, sentAt: process.hrtime.bigint() });
-  return Effect.sync(() => {
-    if (connection.syncs.delete(seq)) unhold(connection);
+const sync = (connection: Connection) =>
+  Effect.callback<void>((resume) => {
+    const seq = nextSeq++;
+    connection.syncs.set(seq, () => resume(Effect.void));
+    hold(connection);
+    post(connection, { type: "sync", seq });
+    return Effect.sync(() => {
+      if (connection.syncs.delete(seq)) unhold(connection);
+    });
   });
-});
-
-// Nothing interrupts a start the worker is stuck in; a start it began ends within its own limit.
-const STUCK_WORKER_LIMIT = "60 seconds";
-
-/**
- * Waits for `settle` and for the end of every start pending at this call, so a deadline does not
- * cut short a start that a blocked worker held back or queued. The wait for the worker to begin
- * those starts is bounded; a Windows job host's limit counts from the moment its spawn returned.
- * Succeeds with whether a start was pending.
- */
-export const settleStarts: Effect.Effect<boolean> = Effect.suspend(() => {
-  const connection = current;
-  if (connection === undefined || connection.children.size === 0) return Effect.succeed(false);
-  const pending = [...connection.children.values()].filter((child) => child.starting !== undefined);
-  return Effect.all([settle, ...pending.map((child) => Deferred.await(child.begun))], {
-    concurrency: "unbounded",
-    discard: true,
-  }).pipe(
-    Effect.timeoutOption(STUCK_WORKER_LIMIT),
-    Effect.andThen(
-      Effect.forEach(
-        pending,
-        (child) =>
-          Deferred.isDoneUnsafe(child.begun) ? Deferred.await(child.startEnded) : Effect.void,
-        { concurrency: "unbounded", discard: true },
-      ),
-    ),
-    Effect.as(pending.length > 0),
-  );
-});
-
-const endStart = (child: RemoteChild) => {
-  child.starting = undefined;
-  Deferred.doneUnsafe(child.begun, Exit.void);
-  Deferred.doneUnsafe(child.startEnded, Exit.void);
-};
 
 // A start a deadline waited out recovers silently, so each start this slow is logged.
 const SLOW_START_MS = 1_000;
@@ -885,11 +936,21 @@ const logSlowStart = <A, E, R>(
     ),
   );
 
-const request = (child: RemoteChild, method: string, message: object) =>
-  Effect.callback<void, PlatformError.PlatformError>((resume) => {
+/** For work that waits for what the worker of `child` tells of it. */
+const whileHearing = <A, E>(child: RemoteChild, work: Effect.Effect<A, E>) =>
+  Effect.scoped(Effect.andThen(waitForWorker(child.connection.hear), work));
+
+const request = (child: RemoteChild, method: string, message: object) => {
+  const reply = Effect.callback<void, PlatformError.PlatformError>((resume) => {
     const connection = child.connection;
     if (connection.stopped !== undefined) {
       resume(Effect.fail(toPlatformError(method, connection.stopped, child.command)));
+      return;
+    }
+    if (connection.hangs) {
+      // It serves the request if it comes back, but nobody waits for that.
+      post(connection, { ...message, id: child.id });
+      resume(Effect.fail(hungError(child.command, method)));
       return;
     }
     const seq = nextSeq++;
@@ -904,6 +965,8 @@ const request = (child: RemoteChild, method: string, message: object) =>
       if (connection.replies.delete(seq)) unhold(connection);
     });
   });
+  return whileHearing(child, reply);
+};
 
 const launch = (
   command: ChildProcess.StandardCommand,
@@ -915,77 +978,80 @@ const launch = (
   hosted?: Deferred.Deferred<(error: PlatformError.PlatformError) => void>,
 ) =>
   Effect.callback<RemoteChild, PlatformError.PlatformError>((resume) => {
-    let connection: Connection;
-    try {
-      connection = connect();
-    } catch (cause) {
-      resume(Effect.fail(toPlatformError("spawn", toError(cause), command)));
-      return;
-    }
-    const id = nextId++;
-    const child: RemoteChild = {
-      id,
-      connection,
-      command,
-      kills,
-      held,
-      exit: Deferred.makeUnsafe(),
-      outputs,
-      open: new Set(outputs.keys()),
-      starting: undefined,
-      begun: Deferred.makeUnsafe(),
-      startEnded: Deferred.makeUnsafe(),
-      hosted: undefined,
-      root: undefined,
-      referenced: true,
-      holdsWorker: false,
-      released: false,
-    };
-    // The worker drops a start it has not begun and stops the child of one it began.
-    const abandon = () => {
-      if (child.starting === undefined) return false;
-      endStart(child);
-      unhold(connection);
-      connection.children.delete(id);
-      post(connection, { type: "abandon", id });
-      return true;
-    };
-    if (hosted !== undefined) {
-      child.hosted = () => {
-        child.hosted = undefined;
-        Deferred.doneUnsafe(
-          hosted,
-          Exit.succeed((error) => {
-            if (abandon()) resume(Effect.fail(error));
-          }),
-        );
+    let abandon = () => false;
+    const begin = () => {
+      const id = nextId++;
+      let connection: Connection;
+      try {
+        connection = connect();
+        // Throws for a command that cannot be cloned. The worker answers in a later round.
+        post(connection, { ...message, type: "spawn", id, stall: startStall });
+      } catch (cause) {
+        resume(Effect.fail(toPlatformError("spawn", toError(cause), command)));
+        return undefined;
+      }
+      const child: RemoteChild = {
+        id,
+        connection,
+        command,
+        kills,
+        held,
+        exit: Deferred.makeUnsafe(),
+        outputs,
+        open: new Set(outputs.keys()),
+        starting: undefined,
+        giveUp: undefined,
+        hosted: undefined,
+        root: undefined,
+        referenced: true,
+        holdsWorker: false,
+        released: false,
       };
-    }
-    child.starting = (outcome) => {
-      endStart(child);
-      unhold(connection);
-      if (!("pid" in outcome)) {
+      const endStart = () => {
+        child.starting = undefined;
+        child.giveUp = undefined;
+        unhold(connection);
+      };
+      // The worker stops the child it started.
+      abandon = () => {
+        if (child.starting === undefined) return false;
+        endStart();
         connection.children.delete(id);
-        resume(Effect.fail(outcome));
-        return;
+        post(connection, { type: "abandon", id });
+        return true;
+      };
+      const giveUp = (error: PlatformError.PlatformError) => {
+        if (abandon()) resume(Effect.fail(error));
+      };
+      child.giveUp = giveUp;
+      if (hosted !== undefined) {
+        child.hosted = () => {
+          child.hosted = undefined;
+          Deferred.doneUnsafe(hosted, Exit.succeed(giveUp));
+        };
       }
-      child.root = outcome;
-      if (!Deferred.isDoneUnsafe(child.exit)) {
-        child.holdsWorker = true;
-        hold(connection);
-      }
-      resume(Effect.succeed(child));
+      child.starting = (outcome) => {
+        endStart();
+        if (!("pid" in outcome)) {
+          connection.children.delete(id);
+          resume(Effect.fail(outcome));
+          return;
+        }
+        child.root = outcome;
+        if (!Deferred.isDoneUnsafe(child.exit)) {
+          child.holdsWorker = true;
+          hold(connection);
+        }
+        resume(Effect.succeed(child));
+      };
+      connection.children.set(id, child);
+      hold(connection);
+      connection.starting = begin;
+      return () => replace(connection);
     };
-    connection.children.set(id, child);
-    hold(connection);
-    post(connection, {
-      ...message,
-      type: "spawn",
-      id,
-      stallMs: startStallMs,
-    });
+    windowsStartTurns.take(begin);
     return Effect.sync(() => {
-      abandon();
+      if (!windowsStartTurns.cancel(begin)) abandon();
     });
   });
 
@@ -998,7 +1064,7 @@ const expireUnreportedHost = (
 ) =>
   Deferred.await(hosted).pipe(
     Effect.flatMap((expire) =>
-      sleepAwake(startLimit).pipe(
+      sleepOutsideStarts(startLimit).pipe(
         Effect.andThen(
           Effect.sync(() =>
             expire(
@@ -1099,7 +1165,7 @@ const make = Effect.gen(function* () {
       command,
       {
         command: held?.command ?? command.command,
-        args: held?.args ?? command.args,
+        args: held?.args ?? plainArgs,
         jobHost,
         options: {
           cwd,
@@ -1123,9 +1189,11 @@ const make = Effect.gen(function* () {
     );
     const child = yield* Effect.acquireRelease(
       logSlowStart(
-        hosted === undefined
-          ? started
-          : Effect.raceFirst(started, expireUnreportedHost(hosted, command, startLimit)),
+        processStart(
+          hosted === undefined
+            ? started
+            : Effect.raceFirst(started, expireUnreportedHost(hosted, command, startLimit)),
+        ),
         command,
       ),
       (child, exit) =>
@@ -1140,7 +1208,7 @@ const make = Effect.gen(function* () {
             }).pipe(Effect.ignore({ log: "Error" }))
           : Effect.void
         ).pipe(Effect.ensuring(Effect.sync(() => forget(child)))),
-      // A command cancelled while its start waits behind others stops waiting; the worker drops it.
+      // A command cancelled while its start waits behind others stops waiting.
       { interruptible: true },
     );
 
@@ -1160,7 +1228,7 @@ const make = Effect.gen(function* () {
     const outputStream = (fd: number): Stream.Stream<Uint8Array, PlatformError.PlatformError> => {
       const queue = outputs.get(fd);
       if (queue === undefined) return Stream.empty;
-      return Stream.fromQueue(queue).pipe(
+      const output = Stream.fromQueue(queue).pipe(
         Stream.tap((chunk) =>
           Effect.sync(() => {
             if (child.connection.children.has(child.id)) {
@@ -1169,6 +1237,7 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+      return Stream.unwrap(Effect.as(waitForWorker(child.connection.hear), output));
     };
 
     const stdin = inputSink(0, stdinConfig.endOnDone ?? true);
@@ -1219,9 +1288,10 @@ const make = Effect.gen(function* () {
       }
     });
 
+    const exited = whileHearing(child, Deferred.await(child.exit));
     const handle = ChildProcessSpawner.makeHandle({
       pid: ChildProcessSpawner.ProcessId(child.root?.pid ?? 0),
-      exitCode: Effect.flatMap(Deferred.await(child.exit), ([code, signal]) =>
+      exitCode: Effect.flatMap(exited, ([code, signal]) =>
         code !== null
           ? Effect.succeed(ChildProcessSpawner.ExitCode(code))
           : Effect.fail(
@@ -1238,7 +1308,7 @@ const make = Effect.gen(function* () {
           type: "terminate",
           signal: killOptions?.killSignal ?? "SIGTERM",
           forceKillAfterMs: forceKillMillis(killOptions?.forceKillAfter),
-        }).pipe(Effect.andThen(Deferred.await(child.exit)), Effect.asVoid),
+        }).pipe(Effect.andThen(exited), Effect.asVoid),
       unref: Effect.gen(function* () {
         if (child.referenced) {
           yield* setReferenced(false);
@@ -1323,16 +1393,22 @@ const make = Effect.gen(function* () {
 
 /** @internal Exported for tests. */
 export const __testing = {
-  settle,
-  /** Within the scope, the worker blocks this long before each start, as a slow CreateProcessW does. */
+  /** Waits until the worker has told all it knows of its children. */
+  settle: Effect.suspend(() => current?.hear ?? Effect.void),
+  /**
+   * Within the scope, the worker blocks this long inside each start, as a slow CreateProcessW does.
+   * `reached` waits until one of them does.
+   */
   slowStarts: (ms: number) =>
     Effect.acquireRelease(
       Effect.sync(() => {
-        startStallMs = ms;
+        const reached = new Int32Array(new SharedArrayBuffer(4));
+        startStall = { ms, reached };
+        return { reached: Effect.promise(async () => Atomics.waitAsync(reached, 0, 0).value) };
       }),
       () =>
         Effect.sync(() => {
-          startStallMs = 0;
+          startStall = undefined;
         }),
     ),
   /** Within the scope, starting a worker fails, as when its thread cannot be created. */

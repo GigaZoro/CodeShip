@@ -2,14 +2,21 @@
 import * as NodeEvents from "node:events";
 import type * as NodeChildProcess from "node:child_process";
 import * as NodeStream from "node:stream";
-import * as NodeTimers from "node:timers";
 import * as NodeURL from "node:url";
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import type * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  type BeginStart,
+  sleepOutsideStarts,
+  StartTurns,
+  windowsStartTurns,
+} from "@t3tools/shared/processStartTurns";
 import {
   type WindowsProcessTreeRoot,
   windowsStopTreeArgs,
@@ -19,8 +26,9 @@ import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
 // stalls. Workers own the children, so only the worker waits.
-const MAX_WORKERS = 4;
+const MAX_STARTS_AT_ONCE = 4;
 const MAX_IDLE_WORKERS = 1;
+const STOP_LIMIT = Duration.seconds(30);
 
 type ToWorker =
   | {
@@ -42,6 +50,8 @@ interface SerializedError {
 }
 
 type FromWorker =
+  /** The worker is out of its start, whose child it already reported. */
+  | { readonly type: "over" }
   | {
       readonly type: "spawn";
       readonly id: number;
@@ -75,27 +85,10 @@ type FromWorker =
     }
   | { readonly type: "close"; readonly id: number };
 
-// Windows makes a child's stdio pipes inheritable for the length of its CreateProcess, so a child
-// another worker launches meanwhile inherits them and holds the first child's output open. Every
-// pool's workers take this lock around spawn(); it holds the owning worker's threadId.
-const windowsSpawnLock = new Int32Array(new SharedArrayBuffer(4));
-
 // Inline source runs from bundles, asar archives and single-executable builds without module files.
 const workerSource = `
-const { parentPort, threadId, workerData } = require("node:worker_threads");
+const { parentPort } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
-const { lock } = workerData;
-const locked = (launch) => {
-  if (lock === undefined) return launch();
-  // Wait on the owner compareExchange saw: an unlock after it changes the value, so no wakeup is lost.
-  for (let owner; (owner = Atomics.compareExchange(lock, 0, 0, threadId)) !== 0; ) Atomics.wait(lock, 0, owner);
-  try {
-    return launch();
-  } finally {
-    Atomics.store(lock, 0, 0);
-    Atomics.notify(lock, 0, 1);
-  }
-};
 const children = new Map();
 const post = (message, transfer) => parentPort.postMessage(message, transfer);
 const serialize = (error) => {
@@ -105,44 +98,46 @@ const serialize = (error) => {
   }
   return out;
 };
+const start = (request) => {
+  const { id } = request;
+  const createdFrom = Date.now();
+  let child;
+  try {
+    child = spawn(request.command, request.args, request.options);
+  } catch (error) {
+    // The caller hears this as a failed launch, which ends with a close like any other.
+    post({ type: "error", id, error: serialize(error) });
+    post({ type: "close", id });
+    return;
+  }
+  const createdTo = Date.now();
+  children.set(id, child);
+  child.on("spawn", () => post({ type: "spawn", id, pid: child.pid, createdFrom, createdTo }));
+  child.on("error", (error) => post({ type: "error", id, error: serialize(error) }));
+  child.on("exit", (code, signal) => post({ type: "exit", id, code, signal, endedAt: Date.now() }));
+  // Output can still arrive after exit; close follows the last of it.
+  child.on("close", () => {
+    children.delete(id);
+    post({ type: "close", id });
+  });
+  child.stdio?.forEach((stream, fd) => {
+    if (!stream) return;
+    stream.on("error", (error) => post({ type: "stream-error", id, fd, error: serialize(error) }));
+    if (fd === 0) return;
+    // Cloning a Buffer copies its whole backing store; copy the bytes once and transfer them.
+    stream.on("data", (chunk) => {
+      const data = new Uint8Array(chunk);
+      post({ type: "data", id, fd, data }, [data.buffer]);
+    });
+    stream.on("end", () => post({ type: "eof", id, fd }));
+  });
+};
 parentPort.on("message", (request) => {
   const { id } = request;
   if (request.type === "spawn") {
-    let launch;
-    try {
-      launch = locked(() => {
-        // Waiting for the lock must not widen the creation window used to identify the child.
-        const createdFrom = Date.now();
-        const child = spawn(request.command, request.args, request.options);
-        return { child, createdFrom, createdTo: Date.now() };
-      });
-    } catch (error) {
-      // The caller hears this as a failed launch, which ends with a close like any other.
-      post({ type: "error", id, error: serialize(error) });
-      post({ type: "close", id });
-      return;
-    }
-    const { child, createdFrom, createdTo } = launch;
-    children.set(id, child);
-    child.on("spawn", () => post({ type: "spawn", id, pid: child.pid, createdFrom, createdTo }));
-    child.on("error", (error) => post({ type: "error", id, error: serialize(error) }));
-    child.on("exit", (code, signal) => post({ type: "exit", id, code, signal, endedAt: Date.now() }));
-    // Output can still arrive after exit; close follows the last of it.
-    child.on("close", () => {
-      children.delete(id);
-      post({ type: "close", id });
-    });
-    child.stdio?.forEach((stream, fd) => {
-      if (!stream) return;
-      stream.on("error", (error) => post({ type: "stream-error", id, fd, error: serialize(error) }));
-      if (fd === 0) return;
-      // Cloning a Buffer copies its whole backing store; copy the bytes once and transfer them.
-      stream.on("data", (chunk) => {
-        const data = new Uint8Array(chunk);
-        post({ type: "data", id, fd, data }, [data.buffer]);
-      });
-      stream.on("end", () => post({ type: "eof", id, fd }));
-    });
+    start(request);
+    // The poll between two immediates relays what the start held back of the other children.
+    setImmediate(() => setImmediate(() => post({ type: "over" })));
     return;
   }
   const child = children.get(id);
@@ -189,6 +184,8 @@ const toError = (serialized: SerializedError) =>
 
 const toBuffer = (data: Uint8Array) => Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 
+const hungError = () => new Error("The process launcher thread hangs in a process start.");
+
 const brokenPipe = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
 
 /** As a Node pipe at EOF: read(0) ends an empty stream even while a 'readable' listener holds it. */
@@ -222,28 +219,22 @@ class WorkerChild
   exited = false;
   stopTreeOnKill = false;
   isTreeStop = false;
-  #stopTreeRequested = false;
+  /** Its end was asked for, which a launcher that hangs cannot bring about. */
+  stopping = false;
   #treeStopping: { close?: () => void } | undefined;
   readonly #writes = new Map<number, Array<(error?: Error | null) => void>>();
   readonly #finals = new Map<number, (error?: Error | null) => void>();
   readonly #paused = new Set<number>();
   #abandoned = false;
   #abortListener: Disposable | undefined;
-  #launched = false;
-  /** An abort that came before the launch was sent; its kill follows the send. */
-  #abortedEarly = false;
   /** An abort whose kill went out before the start was reported; Node reports it after the start. */
   #abortedBeforeStart: { readonly reason: unknown } | undefined;
   readonly #signal: AbortSignal | undefined;
   readonly #killSignal: NodeJS.Signals | number;
-  // Once the launch is sent, the kill goes out before abort() returns, as with Node's own spawn.
-  // Until the start is reported it acts as an abort that came before Node's spawn: the start is
-  // reported first, or a failed launch alone, as the worker cannot know the outcome sooner.
+  // The kill goes out before abort() returns, as with Node's own spawn. Until the start is reported
+  // it acts as an abort that came before Node's spawn: the start is reported first, or a failed
+  // launch alone, as the worker cannot know the outcome sooner.
   readonly #abort = () => {
-    if (!this.#launched) {
-      this.#abortedEarly = true;
-      return;
-    }
     const reason = this.#signal?.reason;
     if (!this.kill(this.#killSignal)) return;
     if (this.spawned) this.emit("error", abortError(reason));
@@ -256,18 +247,22 @@ class WorkerChild
     }
   };
 
-  readonly worker: SpawnWorker;
+  readonly pool: SpawnWorkerPool;
   readonly id: number;
+  /** The launcher that owns this child, from the moment its start begins. */
+  worker: SpawnWorker | undefined;
+  /** Requests made before that. */
+  readonly #unsent: Array<Parameters<SpawnWorker["post"]>> = [];
 
   constructor(
-    worker: SpawnWorker,
+    pool: SpawnWorkerPool,
     id: number,
     stdio: ReadonlyArray<unknown>,
     signal: AbortSignal | undefined,
     killSignal: NodeJS.Signals | number,
   ) {
     super();
-    this.worker = worker;
+    this.pool = pool;
     this.id = id;
     this.#signal = signal;
     this.#killSignal = killSignal;
@@ -282,15 +277,20 @@ class WorkerChild
     // An AbortSignal cannot cross to the worker, so this thread kills on abort as Node's spawn
     // does. Its state is read only here, before the launch is sent, so nothing after the send can
     // throw; the listener runs even when another one stops the event.
-    if (signal?.aborted) this.#abortedEarly = true;
+    if (signal?.aborted) process.nextTick(this.#abort);
     else if (signal !== undefined)
       this.#abortListener = NodeEvents.EventEmitter.addAbortListener(signal, this.#abort);
   }
 
-  /** The launch was sent, so an abort can reach the worker; one that came first kills on the next tick, as Node's does. */
-  launched(): void {
-    this.#launched = true;
-    if (this.#abortedEarly) process.nextTick(this.#abort);
+  launch(worker: SpawnWorker, launch: ToWorker): void {
+    this.worker = worker;
+    worker.post(launch);
+    for (const request of this.#unsent.splice(0)) worker.post(...request);
+  }
+
+  #post(...request: Parameters<SpawnWorker["post"]>): void {
+    if (this.worker === undefined) this.#unsent.push(request);
+    else this.worker.post(...request);
   }
 
   started(): void {
@@ -348,8 +348,7 @@ class WorkerChild
 
   #relay(fd: number): NodeStream.Readable | NodeStream.Writable {
     const read = () => {
-      if (this.#paused.delete(fd))
-        this.worker.post({ type: "flow", id: this.id, fd, paused: false });
+      if (this.#paused.delete(fd)) this.#post({ type: "flow", id: this.id, fd, paused: false });
     };
     const write = (
       chunk: Buffer,
@@ -364,7 +363,7 @@ class WorkerChild
       pending.push(callback);
       this.#writes.set(fd, pending);
       const data = new Uint8Array(chunk);
-      this.worker.post({ type: "write", id: this.id, fd, data }, [data.buffer]);
+      this.#post({ type: "write", id: this.id, fd, data }, [data.buffer]);
     };
     const final = (callback: (error?: Error | null) => void) => {
       if (this.#unreachable()) {
@@ -372,12 +371,12 @@ class WorkerChild
         return;
       }
       this.#finals.set(fd, callback);
-      this.worker.post({ type: "end", id: this.id, fd });
+      this.#post({ type: "end", id: this.id, fd });
     };
     // A caller that destroys its end closes the child pipe, as it would with a real pipe. After the
     // exit too: a descendant can hold the pipe open, and the child closes only once it is shut.
     const destroy = (error: Error | null, callback: (error?: Error | null) => void) => {
-      if (!this.#abandoned) this.worker.post({ type: "destroy", id: this.id, fd });
+      if (!this.#abandoned) this.#post({ type: "destroy", id: this.id, fd });
       callback(error);
     };
     if (fd === 0) return new NodeStream.Writable({ write, final, destroy });
@@ -387,7 +386,7 @@ class WorkerChild
 
   /** No reply for this child can arrive, so a request sent now would never settle. */
   #unreachable(): boolean {
-    return this.#abandoned || this.worker.closed;
+    return this.#abandoned || this.worker?.closed === true;
   }
 
   onData(fd: number, data: Uint8Array): void {
@@ -395,7 +394,7 @@ class WorkerChild
     if (!stream || !("push" in stream)) return;
     if (!stream.push(toBuffer(data)) && !this.#paused.has(fd)) {
       this.#paused.add(fd);
-      this.worker.post({ type: "flow", id: this.id, fd, paused: true });
+      this.#post({ type: "flow", id: this.id, fd, paused: true });
     }
   }
 
@@ -423,19 +422,21 @@ class WorkerChild
     // A closed launcher drops the request, so nothing would be signalled.
     if (this.exited || this.#unreachable()) return false;
     this.killed = true;
-    this.worker.post({ type: "kill", id: this.id, signal });
-    if (this.stopTreeOnKill && signal !== 0) this.#stopTreeRequested = true;
+    this.#post({ type: "kill", id: this.id, signal });
+    if (signal === 0) return true;
+    this.stopping = true;
+    if (this.worker?.hangs) this.worker.lose(this, hungError());
     return true;
   }
 
   ref(): void {
     this.referenced = true;
-    this.worker.syncRef();
+    this.worker?.syncRef();
   }
 
   unref(): void {
     this.referenced = false;
-    this.worker.syncRef();
+    this.worker?.syncRef();
   }
 
   exit(code: number | null, signal: NodeJS.Signals | null, endedAt?: number): void {
@@ -452,10 +453,10 @@ class WorkerChild
       // After the native exit the walk may stop descendants, but must never reopen the leader.
       const ended = { ...root, ended: endedAt };
       this.treeRoot = ended;
-      if (this.#stopTreeRequested) {
+      if (this.stopping && this.stopTreeOnKill) {
         const stopping: { close?: () => void } = {};
         this.#treeStopping = stopping;
-        this.worker.pool.killTree(ended, () => {
+        this.pool.killTree(ended, () => {
           this.#treeStopping = undefined;
           this.emit("exit", code, signal);
           stopping.close?.();
@@ -490,20 +491,16 @@ class SpawnWorker {
   readonly worker: NodeWorkerThreads.Worker;
   readonly children = new Map<number, WorkerChild>();
   readonly pool: SpawnWorkerPool;
-  // Node sets worker.threadId to -1 after exit, but the lock still holds its original id.
-  readonly threadId: number;
   #failure: Error | undefined;
-  /** Launches being sent or not yet answered; the worker is inside CreateProcess for one of them. */
-  launching = 0;
+  /** The turn of the start this worker is inside. */
+  starting: BeginStart | undefined;
+  /** It did not come back from a start in time, so another worker takes the launches. */
+  replaced = false;
   closed = false;
 
   constructor(pool: SpawnWorkerPool) {
     this.pool = pool;
-    this.worker = new NodeWorkerThreads.Worker(workerSource, {
-      eval: true,
-      workerData: { lock: pool.platform === "win32" ? windowsSpawnLock : undefined },
-    });
-    this.threadId = this.worker.threadId;
+    this.worker = new NodeWorkerThreads.Worker(workerSource, { eval: true });
     this.worker.on("message", (message: FromWorker) => this.onMessage(message));
     this.worker.on("error", (error) => {
       this.#failure = error;
@@ -519,68 +516,50 @@ class SpawnWorker {
     if (!this.closed) this.worker.postMessage(message, transfer);
   }
 
-  spawn(
-    id: number,
-    command: string,
-    args: ReadonlyArray<string>,
-    options: NodeChildProcess.SpawnOptions,
-  ): WorkerChild {
-    // Counted before any caller getter runs, so none can close this launcher under the launch. The
-    // launch is sent last and the child registered after it, so a call that throws starts nothing.
-    this.launching++;
-    let child: WorkerChild | undefined;
-    try {
-      const io = options.stdio;
-      const stdio =
-        typeof io === "string" || io === undefined
-          ? [io ?? "pipe", io ?? "pipe", io ?? "pipe"]
-          : io;
-      const { signal, ...rest } = options;
-      const launch: ToWorker = {
-        type: "spawn",
-        id,
-        command,
-        args: [...args],
-        options: {
-          ...rest,
-          cwd: rest.cwd instanceof URL ? NodeURL.fileURLToPath(rest.cwd) : rest.cwd,
-          stdio,
-          // A worker's process.env is a copy from when it started; children get the server's current one.
-          env: rest.env ?? { ...process.env },
-        },
-      };
-      child = new WorkerChild(this, id, stdio, signal, rest.killSignal ?? "SIGTERM");
-      this.post(launch);
-    } catch (error) {
-      this.launching--;
-      child?.abandon();
-      this.syncRef();
-      this.pool.release(this);
-      throw error;
-    }
-    child.launched();
-    this.children.set(id, child);
+  /** Whether it is still inside a start that it was given up for. */
+  get hangs(): boolean {
+    return this.replaced && this.starting !== undefined;
+  }
+
+  start(child: WorkerChild, launch: ToWorker, turn: BeginStart): void {
+    this.starting = turn;
+    this.children.set(child.id, child);
     this.syncRef();
-    return child;
+    child.launch(this, launch);
+  }
+
+  /** Nothing can end a thread that hangs in a start. If it comes back, it ends the late child. */
+  hang(starting: WorkerChild): void {
+    this.replaced = true;
+    this.pool.workers.delete(this);
+    this.post({ type: "kill", id: starting.id, signal: "SIGKILL" });
+    for (const child of this.children.values()) {
+      if (child === starting || child.stopping) this.lose(child, hungError());
+    }
   }
 
   syncRef(): void {
     if (this.closed) return;
-    const referenced =
-      this.launching > 0 || [...this.children.values()].some((child) => child.referenced);
+    // An unref() made while the launch is in flight takes effect once the start is reported.
+    const referenced = [...this.children.values()].some(
+      (child) => child.referenced || !(child.spawned || child.exited),
+    );
     if (referenced) this.worker.ref();
     else this.worker.unref();
   }
 
   onMessage(message: FromWorker): void {
+    if (message.type === "over") {
+      this.#endTurn();
+      this.pool.release(this);
+      return;
+    }
     const child = this.children.get(message.id);
     if (child === undefined) return;
     switch (message.type) {
       case "spawn":
-        this.launching--;
-        // An unref() made while the launch was in flight takes effect now.
-        this.syncRef();
         child.spawned = true;
+        this.syncRef();
         child.pid = message.pid;
         if (message.pid !== undefined) {
           const created = { from: message.createdFrom, to: message.createdTo };
@@ -593,8 +572,6 @@ class SpawnWorker {
           child.emit("error", toError(message.error));
           break;
         }
-        this.launching--;
-        this.syncRef();
         // Node reports a failed launch before it fails the writes waiting on the child, and its
         // close after both; the worker's close releases the child.
         child.failed(toError(message.error));
@@ -633,51 +610,59 @@ class SpawnWorker {
     this.pool.release(this);
   }
 
+  #endTurn(): void {
+    const turn = this.starting;
+    this.starting = undefined;
+    if (turn !== undefined) this.pool.turns.end(turn);
+  }
+
+  /** Ends a child here, with the close the worker would send, as nothing more comes from there. */
+  lose(child: WorkerChild, error: Error): void {
+    if (!this.children.delete(child.id)) return;
+    this.syncRef();
+    const end = () => {
+      child.abandon();
+      child.closed();
+    };
+    if (child.exited) {
+      end();
+      return;
+    }
+    if (!child.spawned) {
+      child.failed(error);
+      end();
+      return;
+    }
+    // Only the worker can signal the child by its handle, so try to end the whole tree before
+    // reporting the exit.
+    const finish = () => {
+      child.exit(null, "SIGKILL");
+      end();
+    };
+    if (child.treeRoot === undefined || child.isTreeStop) finish();
+    else this.pool.killTree(child.treeRoot, finish);
+  }
+
   fail(error: Error): void {
     if (this.closed) return;
     this.close();
-    for (const child of this.children.values()) {
-      // Nothing more comes from the worker, so each child ends here with the close it would send.
-      const end = () => {
-        child.abandon();
-        child.closed();
-      };
-      if (child.exited) {
-        end();
-        continue;
-      }
-      if (!child.spawned) {
-        child.failed(error);
-        end();
-        continue;
-      }
-      // The worker owned the only handle, so try to end the whole tree before reporting the exit.
-      const finish = () => {
-        child.exit(null, "SIGKILL");
-        end();
-      };
-      if (child.treeRoot === undefined || child.isTreeStop) finish();
-      else this.pool.killTree(child.treeRoot, finish);
-    }
-    this.children.clear();
+    for (const child of this.children.values()) this.lose(child, error);
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
     this.pool.workers.delete(this);
-    void this.worker.terminate().then(() => {
-      // The thread may have died holding the lock, or between its unlock and notify, or after
-      // a notify woke it: free the lock and wake every waiter so none sleeps on a free lock.
-      Atomics.compareExchange(windowsSpawnLock, 0, this.threadId, 0);
-      Atomics.notify(windowsSpawnLock, 0);
-    });
+    this.#endTurn();
+    void this.worker.terminate();
   }
 }
 
 class SpawnWorkerPool {
+  /** The workers that take launches. */
   readonly workers = new Set<SpawnWorker>();
   readonly platform: NodeJS.Platform;
+  readonly turns: StartTurns;
   readonly #runFork: (effect: Effect.Effect<void>) => unknown;
   #nextId = 0;
   #closed = false;
@@ -687,6 +672,7 @@ class SpawnWorkerPool {
     runFork: (effect: Effect.Effect<void>) => unknown = Effect.runFork,
   ) {
     this.platform = platform;
+    this.turns = platform === "win32" ? windowsStartTurns : new StartTurns(MAX_STARTS_AT_ONCE);
     this.#runFork = runFork;
   }
 
@@ -700,16 +686,44 @@ class SpawnWorkerPool {
     args: ReadonlyArray<string>,
     options: NodeChildProcess.SpawnOptions,
   ) => {
-    const workers = [...this.workers];
-    // A worker inside CreateProcess cannot start another launch until it returns.
-    const worker =
-      workers.find((candidate) => candidate.launching === 0) ??
-      (workers.length < MAX_WORKERS
-        ? this.#add()
-        : workers.reduce((best, candidate) =>
-            candidate.launching < best.launching ? candidate : best,
-          ));
-    return worker.spawn(++this.#nextId, command, args, options);
+    // All that can throw comes first, so a call that throws starts nothing.
+    const io = options.stdio;
+    const stdio =
+      typeof io === "string" || io === undefined ? [io ?? "pipe", io ?? "pipe", io ?? "pipe"] : io;
+    const { signal, ...rest } = options;
+    const id = ++this.#nextId;
+    const launch = structuredClone<ToWorker>({
+      type: "spawn",
+      id,
+      command,
+      args: [...args],
+      options: {
+        ...rest,
+        cwd: rest.cwd instanceof URL ? NodeURL.fileURLToPath(rest.cwd) : rest.cwd,
+        stdio,
+        // A worker's process.env is a copy from when it started; children get the server's current one.
+        env: rest.env ?? { ...process.env },
+      },
+    });
+    const child = new WorkerChild(this, id, stdio, signal, rest.killSignal ?? "SIGTERM");
+    const turn: BeginStart = () => {
+      let worker: SpawnWorker;
+      try {
+        worker = this.#idleWorker();
+      } catch (error) {
+        // The system refused a thread. As in Node, a failed launch is heard after this call.
+        process.nextTick(() => {
+          child.failed(error instanceof Error ? error : new Error(String(error)));
+          child.abandon();
+          child.closed();
+        });
+        return undefined;
+      }
+      worker.start(child, launch, turn);
+      return () => worker.hang(child);
+    };
+    this.turns.take(turn);
+    return child;
   };
 
   killTree(root: WindowsProcessTreeRoot, done: () => void): void {
@@ -721,12 +735,12 @@ class SpawnWorkerPool {
       return;
     }
     let settled = false;
-    let deadline: NodeJS.Timeout | undefined;
+    let deadline: Fiber.Fiber<void> | undefined;
     // Once the leader's handle is gone, only the walk may signal processes.
     const finish = (failure?: string) => {
       if (settled) return;
       settled = true;
-      NodeTimers.clearTimeout(deadline);
+      deadline?.interruptUnsafe();
       if (failure !== undefined) {
         this.report(new Error(`Could not stop the process tree of ${root.pid}: ${failure}`));
       }
@@ -736,43 +750,39 @@ class SpawnWorkerPool {
       finish("Process creation time is unavailable");
       return;
     }
-    let stop: WorkerChild;
-    try {
-      stop = this.spawn(windowsPowerShellPath(process.env), windowsStopTreeArgs(root), {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      stop.isTreeStop = true;
-    } catch (error) {
-      // Starting a launcher thread throws when the system refuses one.
-      finish(error instanceof Error ? error.message : String(error));
-      return;
-    }
-    // @effect-diagnostics-next-line globalTimers:off -- the pool has no Effect scope and the cleanup deadline must not keep Node alive.
-    deadline = NodeTimers.setTimeout(() => {
-      stop.kill("SIGKILL");
-      stop.unref();
-      finish("PowerShell did not finish within 30 s");
-    }, 30_000).unref();
+    const stop = this.spawn(windowsPowerShellPath(process.env), windowsStopTreeArgs(root), {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    stop.isTreeStop = true;
     stop
+      .on("spawn", () => {
+        const expire = Effect.sync(() => {
+          finish("PowerShell did not finish within 30 s");
+          stop.kill("SIGKILL");
+          stop.unref();
+        });
+        deadline = Effect.runFork(Effect.andThen(sleepOutsideStarts(STOP_LIMIT), expire));
+      })
       .on("error", (error: Error) => finish(error.message))
       .on("exit", (code: number | null, signal: NodeJS.Signals | null) =>
         finish(code === 0 ? undefined : `PowerShell exited ${code ?? signal}`),
       );
   }
 
-  #add(): SpawnWorker {
+  #idleWorker(): SpawnWorker {
+    for (const worker of this.workers) if (worker.starting === undefined) return worker;
     const worker = new SpawnWorker(this);
     this.workers.add(worker);
     return worker;
   }
 
   release(worker: SpawnWorker): void {
-    if (worker.children.size > 0 || worker.launching > 0) return;
-    const idle = [...this.workers].filter(
-      (candidate) => candidate.children.size === 0 && candidate.launching === 0,
-    );
-    if (this.#closed || idle.length > MAX_IDLE_WORKERS) worker.close();
+    const isIdle = ({ children, starting }: SpawnWorker) =>
+      children.size === 0 && starting === undefined;
+    if (!isIdle(worker)) return;
+    const idle = [...this.workers].filter(isIdle);
+    if (this.#closed || worker.replaced || idle.length > MAX_IDLE_WORKERS) worker.close();
   }
 
   /**

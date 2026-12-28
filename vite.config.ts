@@ -428,6 +428,21 @@ export default defineConfig({
         rules: { "t3code/no-raw-powershell-script-write": "error" },
       },
       {
+        files: ["apps/server/src/**", "packages/**/src/**"],
+        excludeFiles: [
+          // Take a turn for each process they start.
+          "apps/server/src/process/SpawnWorker.ts",
+          "apps/server/src/process/WorkerProcessSpawner.ts",
+          // Start no process.
+          "apps/server/src/observability/crashRecorderProbes.ts",
+          "apps/server/src/persistence/initializeV2Database.ts",
+          "packages/shared/src/machineCheckPolicy.ts",
+          "packages/shared/src/nodeSqliteClient.ts",
+          "**/*.{test,spec,testkit}.{ts,tsx}",
+        ],
+        rules: { "t3code/no-worker-threads": "error" },
+      },
+      {
         // This code ships in the installed single executable, where process.execPath is `t3`.
         files: ["apps/server/src/**", "packages/**/src/**"],
         excludeFiles: [

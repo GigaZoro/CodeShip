@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import type * as NodeStream from "node:stream";
@@ -41,6 +42,32 @@ const outputDone = (...streams: ReadonlyArray<NodeStream.Readable | null>) =>
   streams.every((stream) => stream === null || stream.readableEnded || stream.destroyed);
 const text = <E>(stream: Stream.Stream<Uint8Array, E>) =>
   stream.pipe(Stream.decodeText(), Stream.mkString);
+/** Until disposed, the system refuses every new thread. */
+const refuseThreads = () => {
+  const threads: typeof NodeWorkerThreads = NodeModule.createRequire(import.meta.url)(
+    "node:worker_threads",
+  );
+  const { Worker } = threads;
+  const set = (worker: typeof Worker) => {
+    Object.assign(threads, { Worker: worker });
+    NodeModule.syncBuiltinESMExports();
+  };
+  set(function () {
+    throw new Error("No thread for a launcher.");
+  } as unknown as typeof Worker);
+  return { [Symbol.dispose]: () => set(Worker) };
+};
+/** Ends once no start of `pool` is under way on Windows, so the next one gets its launcher at once. */
+const startsOver = (pool: InstanceType<typeof SpawnWorker.__testing.SpawnWorkerPool>) =>
+  Effect.promise(
+    () =>
+      new Promise<void>((resolve) =>
+        pool.turns.take(() => {
+          resolve();
+          return undefined;
+        }),
+      ),
+  );
 const node = (script: string, args: ReadonlyArray<string> = [], options = {}) =>
   ChildProcess.make(process.execPath, ["-e", script, ...args], options);
 
@@ -163,7 +190,7 @@ describe("SpawnWorker", () => {
           () =>
             new Promise((resolve, reject) => first.once("close", resolve).once("error", reject)),
         );
-        const pool = first.worker.pool;
+        const { pool } = first;
         // As with Node, a failed launch reports its error before the writes waiting on it fail, and
         // a close comes last, once every output is done, whether or not anyone reads it.
         for (const [leave, command, args, expected] of [
@@ -188,6 +215,7 @@ describe("SpawnWorker", () => {
           ],
           ["closes", process.execPath, ["-e", ""], ["close 0 null, output done", "write EPIPE"]],
         ] as const) {
+          yield* startsOver(pool);
           const child = pool.spawn(command, args, { stdio: ["pipe", "pipe", "pipe", "pipe"] });
           const output = NodeStreamPromises.finished(child.stdout!.resume());
           const extra = child.stdio[3] as NodeStream.Duplex;
@@ -217,7 +245,7 @@ describe("SpawnWorker", () => {
               extra.end(extraEnd);
             });
             // The launcher reports the start by a message, which cannot have arrived yet.
-            if (leave === "loses its launcher first") child.worker.fail(new Error("lost"));
+            if (leave === "loses its launcher first") child.worker!.fail(new Error("lost"));
             yield* Effect.promise(() => closed);
           }
           yield* Effect.promise(() => Promise.all([extraClosed, output]));
@@ -243,6 +271,7 @@ describe("SpawnWorker", () => {
           ["none, ending after the exit", outlived, [1, null]],
         ] as const) {
           const pool = new SpawnWorker.__testing.SpawnWorkerPool("win32");
+          yield* startsOver(pool);
           const child = pool.spawn(process.execPath, ["-e", script], {
             stdio: ["pipe", "pipe", "pipe"],
           });
@@ -252,7 +281,7 @@ describe("SpawnWorker", () => {
           let closes = 0;
           child.on("close", () => closes++);
           // The launcher ends once it has sent the close, whether or not the output was read.
-          yield* Effect.promise(() => NodeEvents.EventEmitter.once(child.worker.worker, "exit"));
+          yield* Effect.promise(() => NodeEvents.EventEmitter.once(child.worker!.worker, "exit"));
           const closesAtLauncherEnd = closes;
           const closed = closes === 0 ? NodeEvents.EventEmitter.once(child, "close") : undefined;
           const read: Buffer | null = child.stdout!.read();
@@ -274,8 +303,8 @@ describe("SpawnWorker", () => {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const untilStdin =
         "process.stdout.write('ready');process.stdin.once('data',()=>process.exit(0))";
-      // Workers that own a child stay alive, as beside a running agent, so each round's two
-      // launches land on two warm workers at once.
+      // Launchers that own a child stay alive, as beside a running agent, so each round's two
+      // launches land on two warm ones at once, except on Windows, where starts take turns.
       yield* Effect.all(
         Array.from({ length: 4 }, () =>
           Effect.gen(function* () {
@@ -350,7 +379,7 @@ describe("SpawnWorker", () => {
           yield* Effect.promise(() => new Promise((resolve) => root.once("spawn", resolve)));
           const pid = root.pid;
           if (pid === undefined) throw new Error("The launcher reported no pid.");
-          const pool = root.worker.pool;
+          const { pool } = root;
           const launch = pool.spawn;
           let killedWhileStopping: boolean | undefined;
           using requestStop = vi
@@ -360,19 +389,23 @@ describe("SpawnWorker", () => {
               aborts.abort();
               killedWhileStopping = root.killed;
               if (stop === "cannot launch") return launch(missingCommand, [], options);
-              if (stop === "cannot get a launcher") throw new Error("No thread for a launcher.");
+              if (stop === "cannot get a launcher") {
+                for (const worker of pool.workers) worker.close();
+                using _refused = refuseThreads();
+                return launch(process.execPath, ["-e", ""], options);
+              }
               const code = stop === "exits 0" ? 0 : 1;
               const child = launch(process.execPath, ["-e", `process.exit(${code})`], options);
               // A microtask runs before the launcher's reply can arrive.
               if (stop === "loses its launcher before the start is reported") {
-                queueMicrotask(() => child.worker.fail(new Error("lost")));
+                queueMicrotask(() => child.worker!.fail(new Error("lost")));
               }
               return child;
             });
           using report = vi.spyOn(pool, "report").mockImplementation(() => {});
           using kill = vi.spyOn(process, "kill").mockImplementation(() => true);
           const exited = new Promise((resolve) => root.once("exit", resolve));
-          void root.worker.worker.terminate();
+          void root.worker!.worker.terminate();
           yield* Effect.promise(() => exited);
           const [command, args] = requestStop.mock.calls[0] ?? [];
           expect(command).toMatch(/\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
@@ -419,7 +452,7 @@ describe("SpawnWorker", () => {
         child.on("close", () => events.push("close"));
         const closed = NodeEvents.EventEmitter.once(child, "close");
         yield* Effect.promise(() => NodeEvents.EventEmitter.once(child, "spawn"));
-        using posted = vi.spyOn(child.worker, "post");
+        using posted = vi.spyOn(child.worker!, "post");
         expect(child.kill()).toBe(true);
         expect(posted).toHaveBeenCalledWith({ type: "kill", id: child.id, signal: "SIGTERM" });
         const finish = yield* Effect.promise(() => stopStarted.promise);
@@ -598,12 +631,13 @@ describe("SpawnWorker", () => {
         located.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
         yield* Effect.promise(() => new Promise((resolve) => located.once("close", resolve)));
         expect(output).toBe(cwd);
+        yield* startsOver(located.pool);
         const quiet = SpawnWorker.spawnPiped(
           process.execPath,
           ["-e", "process.stdin.resume()"],
           {},
         );
-        const launcher = quiet.worker.worker;
+        const launcher = quiet.worker!.worker;
         using ref = vi.spyOn(launcher, "ref");
         using unref = vi.spyOn(launcher, "unref");
         const referenced = () =>
@@ -639,7 +673,8 @@ describe("SpawnWorker", () => {
           () => new Promise((resolve) => failed.on("error", () => {}).once("close", resolve)),
         );
         expect([sent(), listeners()]).toEqual([1, 0]);
-        const pool = failed.worker.pool;
+        const { pool } = failed;
+        yield* startsOver(pool);
         const unreadable = yield* Effect.abortSignal;
         Object.defineProperty(unreadable, "aborted", {
           get: () => {
@@ -662,8 +697,8 @@ describe("SpawnWorker", () => {
           expect([
             sent(),
             listeners(),
-            [...pool.workers].map((worker) => [worker.launching, worker.children.size]),
-          ]).toEqual([1, 0, [...pool.workers].map(() => [0, 0])]);
+            [...pool.workers].map((worker) => [worker.starting, worker.children.size]),
+          ]).toEqual([1, 0, [...pool.workers].map(() => [undefined, 0])]);
         }
         // A read after the launch is sent could throw once the child has started.
         const readFirst = yield* Effect.abortSignal;
@@ -731,7 +766,7 @@ describe("SpawnWorker", () => {
       else {
         const launched = pool.spawn(command, args, options);
         pool.close();
-        ended = NodeEvents.EventEmitter.once(launched.worker.worker, "exit").then(
+        ended = NodeEvents.EventEmitter.once(launched.worker!.worker, "exit").then(
           () => "launcher ended",
         );
         child = launched;

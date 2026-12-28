@@ -24,6 +24,7 @@ import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { processStartMarker, timeoutProcessOption } from "../process/processDeadline.ts";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -307,6 +308,8 @@ function spawnClaudeProbeOffThread({ command, args, cwd, env, signal }: ClaudeSp
   return SpawnWorker.spawnPiped(command, args, { cwd, env, signal, windowsHide: true });
 }
 
+type ClaudeProbeChild = NodeJS.EventEmitter & { readonly stderr: NodeJS.ReadableStream };
+
 export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly executablePath: string;
   readonly abortController: AbortController;
@@ -314,8 +317,8 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly cwd: string | undefined;
   readonly managedMcpConfig: boolean;
   readonly onStderr: (chunk: string) => void;
-  /** Receives a custom spawn's stderr, which the SDK neither reads nor drains before it reports the exit. */
-  readonly onSpawnedStderr: (stderr: NodeJS.ReadableStream) => void;
+  /** Receives a custom spawn's child; the SDK neither reads its stderr nor drains it before it reports the exit. */
+  readonly onSpawned: (child: ClaudeProbeChild) => void;
   readonly spawnVia: "env" | "launcher-thread" | undefined;
 }): ClaudeQueryOptions {
   const spawn =
@@ -330,7 +333,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
       : {
           spawnClaudeCodeProcess: (options: ClaudeSpawnOptions) => {
             const child = spawn(options);
-            input.onSpawnedStderr(child.stderr);
+            input.onSpawned(child);
             return child;
           },
         }),
@@ -587,6 +590,7 @@ const probeClaudeCapabilities = (
     if (!abort.signal.aborted) abort.abort();
   });
   return Effect.gen(function* () {
+    const beginStart = yield* processStartMarker;
     const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
     const executablePath = yield* resolveClaudeSdkExecutablePath(
       claudeSettings.binaryPath,
@@ -634,11 +638,13 @@ const probeClaudeCapabilities = (
               managedMcpConfig,
               spawnVia,
               onStderr: appendStderr,
-              onSpawnedStderr: (spawnedStderr) => {
+              onSpawned: (child) => {
+                const endStart = beginStart();
+                child.once("spawn", endStart).once("error", endStart);
                 stderrClosed = new Promise((resolve) =>
-                  spawnedStderr.once("close", () => resolve()),
+                  child.stderr.once("close", () => resolve()),
                 );
-                spawnedStderr.setEncoding("utf8").on("data", appendStderr);
+                child.stderr.setEncoding("utf8").on("data", appendStderr);
               },
             }),
             ...launch,
@@ -659,8 +665,14 @@ const probeClaudeCapabilities = (
       ),
     );
   }).pipe(
-    Effect.timeout(
+    timeoutProcessOption(
       resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, environment),
+    ),
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.fail(new Cause.TimeoutError()),
+        onSome: Effect.succeed,
+      }),
     ),
     Effect.flatMap(({ q, init, graceMs }) =>
       Effect.gen(function* () {

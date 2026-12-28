@@ -1,9 +1,9 @@
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
-
-import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
 
 // libuv runs expired timers before the poll that delivers child exits and pipe reads, so a
 // deadline timer that fires late, after the event loop was blocked, runs ahead of an exit that
@@ -13,6 +13,91 @@ const ON_TIME_MS = 5;
 // Bounds the wait while the loop keeps stalling.
 const MAX_SETTLE_WINDOWS = 20;
 
+/** Has a worker tell all it knows of its children. Ends once it has. */
+type HearWorker = Effect.Effect<void>;
+
+/** Its clock stops while a process start is under way, waiting for its turn or in progress. */
+class Deadline {
+  readonly noStart = Latch.makeUnsafe(true);
+  /** One for each wait of its work for what a worker tells. */
+  readonly waits = new Set<{ readonly hear: HearWorker }>();
+  #starts = 0;
+  #stoppedAt = 0n;
+  #stopped = 0n;
+
+  startBegins(now: bigint): void {
+    if (this.#starts++ > 0) return;
+    this.#stoppedAt = now;
+    this.noStart.closeUnsafe();
+  }
+
+  startEnds(now: bigint): void {
+    if (--this.#starts > 0) return;
+    this.#stopped += now - this.#stoppedAt;
+    this.noStart.openUnsafe();
+  }
+
+  /** `now` less the time this clock stood still. */
+  read(now: bigint): bigint {
+    return (this.#starts > 0 ? this.#stoppedAt : now) - this.#stopped;
+  }
+}
+
+/** The deadlines around the work that reads this. */
+const Deadlines = Context.Reference<ReadonlyArray<Deadline>>(
+  "t3/process/processDeadline/Deadlines",
+  { defaultValue: () => [] },
+);
+
+/**
+ * Stops the clock of every process deadline around this until the function that the returned one
+ * answers with is called. For a start that no Effect runs; `processStart` serves the others.
+ */
+export const processStartMarker = Effect.gen(function* () {
+  const clock = yield* Clock.Clock;
+  const deadlines = yield* Deadlines;
+  return () => {
+    const begunAt = clock.monotonicTimeNanosUnsafe();
+    for (const deadline of deadlines) deadline.startBegins(begunAt);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const endedAt = clock.monotonicTimeNanosUnsafe();
+      for (const deadline of deadlines) deadline.startEnds(endedAt);
+    };
+  };
+});
+
+/** Marks a process start, which no process deadline around it counts. A start ends by itself. */
+export const processStart = <A, E, R>(start: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.flatMap(processStartMarker, (begin) =>
+    Effect.acquireUseRelease(
+      Effect.sync(begin),
+      () => start,
+      (end) => Effect.sync(end),
+    ),
+  );
+
+/**
+ * Marks a wait, until the scope ends, for what a worker tells of its children. A worker that starts
+ * a process holds that back, so a process deadline around the wait runs `hear` before it expires.
+ */
+export const waitForWorker = (hear: HearWorker) =>
+  Effect.flatMap(Deadlines, (deadlines) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const wait = { hear };
+        for (const deadline of deadlines) deadline.waits.add(wait);
+        return wait;
+      }),
+      (wait) =>
+        Effect.sync(() => {
+          for (const deadline of deadlines) deadline.waits.delete(wait);
+        }),
+    ),
+  );
+
 // Untraced: a timing step of the deadline below.
 const elapsedMs = Effect.fnUntraced(function* (self: Effect.Effect<unknown>) {
   const startedAt = yield* Clock.monotonicTimeNanos;
@@ -20,31 +105,51 @@ const elapsedMs = Effect.fnUntraced(function* (self: Effect.Effect<unknown>) {
   return Number((yield* Clock.monotonicTimeNanos) - startedAt) / 1_000_000;
 });
 
-const confirmExpired = Effect.fn("ProcessDeadline.expire")(function* (lateMs: number) {
-  const [settled, startsPending] = yield* Effect.timed(WorkerProcessSpawner.settleStarts);
-  // A start that ended during the settle has yet to return to its caller, which a window lets it.
-  if (lateMs <= 0 && !startsPending && Duration.toMillis(settled) <= ON_TIME_MS) return;
+/** Ends once `ms` have passed without a process start of the work under way, with how late it is. */
+const expired = Effect.fnUntraced(function* (deadline: Deadline, ms: number) {
+  const startedAt = yield* Clock.monotonicTimeNanos;
+  while (true) {
+    yield* deadline.noStart.await;
+    const passed = deadline.read(yield* Clock.monotonicTimeNanos) - startedAt;
+    const leftMs = ms - Number(passed) / 1_000_000;
+    if (leftMs <= 0) return -leftMs;
+    yield* Effect.sleep(leftMs);
+  }
+});
+
+const confirmExpired = Effect.fn("ProcessDeadline.expire")(function* (
+  deadline: Deadline,
+  lateMs: number,
+) {
+  const workers = new Set(Array.from(deadline.waits, ({ hear }) => hear));
+  const heard = yield* elapsedMs(
+    Effect.forEach(workers, (hear) => hear, { concurrency: "unbounded", discard: true }),
+  );
+  if (lateMs <= 0 && heard <= ON_TIME_MS) return;
   for (let window = 0; window < MAX_SETTLE_WINDOWS; window++) {
     if ((yield* elapsedMs(Effect.sleep(SETTLE_WINDOW_MS))) - SETTLE_WINDOW_MS <= ON_TIME_MS) return;
   }
 });
 
-// Untraced until the deadline passes: the race interrupts the deadline of every process that
-// exits first, and a span for it would record each such command as a failure.
-const expire = Effect.fnUntraced(function* (ms: number) {
-  const lateMs = (yield* elapsedMs(Effect.sleep(ms))) - ms;
-  yield* confirmExpired(lateMs);
-});
-
 /**
  * `Effect.timeoutOption` for work that waits on a child process. A process that exited before the
  * deadline returns its result even when the event loop, or the worker that started the process,
- * was blocked past the deadline, and a start that worker held back or queued is waited for.
+ * was blocked past the deadline. The time that a process start of this work takes, its wait for
+ * other starts included, does not count.
  */
 export const timeoutProcessOption =
   (duration: Duration.Input) =>
   <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<Option.Option<A>, E, R> =>
-    Effect.raceFirst(
-      Effect.asSome(self),
-      Effect.as(expire(Duration.toMillis(Duration.fromInputUnsafe(duration))), Option.none<A>()),
-    );
+    Effect.flatMap(Deadlines, (outer) => {
+      const deadline = new Deadline();
+      const ms = Duration.toMillis(Duration.fromInputUnsafe(duration));
+      // Untraced until the deadline passes: the race interrupts the deadline of every process that
+      // exits first, and a span for it would record each such command as a failure.
+      return Effect.raceFirst(
+        Effect.asSome(Effect.provideService(self, Deadlines, [...outer, deadline])),
+        Effect.as(
+          Effect.flatMap(expired(deadline, ms), (lateMs) => confirmExpired(deadline, lateMs)),
+          Option.none<A>(),
+        ),
+      );
+    });
