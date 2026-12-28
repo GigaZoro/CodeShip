@@ -1821,19 +1821,21 @@ const make = Effect.gen(function* () {
     const tab = tabs.get(tabKey(input.threadId, input.tabId));
     const open = tab?.fileChooser;
     if (!tab || !open || open.id !== input.chooserId) return false;
-    if (open.offeredTo === null || open.offeredTo !== tab.control.controller) return false;
-    if (input.files.length > 0) {
-      // The page hears of the files at once, and what it does with them is the viewer's. Both go to
-      // the desktop in this order, with no wait between them in which the picker could close.
-      await Promise.all([
-        acts(tab, "viewer"),
-        open.chooser.setFiles(
+    if (open.offeredTo === null) return false;
+    // A step of the viewer's like its other input: a second answer finds the picker closed, and a
+    // page the viewer hands back meanwhile still gets the files first.
+    return tab.control.human(open.offeredTo, async () => {
+      if (tab.fileChooser !== open) return false;
+      if (input.files.length > 0) {
+        await acts(tab, "viewer");
+        if (tab.fileChooser !== open) return false;
+        await open.chooser.setFiles(
           open.chooser.isMultiple() ? [...input.files] : input.files.slice(0, 1),
-        ),
-      ]);
-    }
-    if (tab.fileChooser === open) closeFileChooser(tab);
-    return true;
+        );
+      }
+      if (tab.fileChooser === open) closeFileChooser(tab);
+      return true;
+    });
   };
   const uploadFiles = async (tab: ServerTab, input: PreviewAutomationUploadInput) => {
     const relative = input.paths.find((path) => !NodePath.isAbsolute(path));
@@ -3002,11 +3004,11 @@ const make = Effect.gen(function* () {
       }
       case "resize": {
         const setting = resolvePreviewViewport(input as PreviewAutomationResizeInput);
+        // The window resizes the page, whose own resize handler then runs.
+        await acts(tab, "agent");
         const from = fixedViewportSize(tab.setting);
         const to = fixedViewportSize(setting);
         const drawn = tab.desktopResize.promise;
-        // The window resizes the page, whose own resize handler then runs.
-        await acts(tab, "agent");
         await runPromise(
           manager.resize({ threadId: tab.threadId, tabId: tab.tabId, viewport: setting }),
         );
@@ -3523,16 +3525,19 @@ const make = Effect.gen(function* () {
         const offer = viewer.selectMenu;
         if (!offer || message.id !== offer.id || typeof message.index !== "number") return;
         viewer.selectMenu = null;
-        await acts(tab, "viewer");
-        await session
-          .send("Runtime.callFunctionOn", {
-            objectId: offer.objectId,
-            functionDeclaration: CHOOSE_SELECT_OPTION_SCRIPT,
-            arguments: [{ value: message.index }],
-            userGesture: true,
-          })
-          .catch(constVoid);
-        releaseSelectHandle(viewer, session, offer.objectId);
+        try {
+          await acts(tab, "viewer");
+          await session
+            .send("Runtime.callFunctionOn", {
+              objectId: offer.objectId,
+              functionDeclaration: CHOOSE_SELECT_OPTION_SCRIPT,
+              arguments: [{ value: message.index }],
+              userGesture: true,
+            })
+            .catch(constVoid);
+        } finally {
+          releaseSelectHandle(viewer, session, offer.objectId);
+        }
         return;
       }
       case "probe": {

@@ -149,7 +149,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
   const loadFailures = new Map<string, PreviewAutomationLoadError>();
   /** Tabs with a dialog that the person at the desktop is asked about. */
   const personTabs = new Set<string>();
-  /** What the desktop was told of who acts, by id, until it answers or cannot any more. */
+  /** What the desktop is told of who acts, by id, while someone still waits for its answer. */
   const unheard = new Map<
     number,
     { readonly tab: string; readonly heard: Deferred.Deferred<boolean> }
@@ -163,15 +163,16 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     message: DesktopBrowserCommandType,
     onFailure: Effect.Effect<unknown> = Effect.void,
   ) =>
-    writeLock.withPermits(1)(
-      encodeCommand(message).pipe(
-        Effect.flatMap((line) => pipes.write(`${line}\n`)),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("desktop browser command failed", { cause }).pipe(
-            Effect.andThen(onFailure),
-          ),
+    encodeCommand(message).pipe(
+      Effect.flatMap((line) => pipes.write(`${line}\n`)),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("desktop browser command failed", { cause }).pipe(
+          Effect.andThen(onFailure),
         ),
       ),
+      // Asked once the pipe is free: what a wait gave up on meanwhile must not reach the desktop.
+      Effect.when(Effect.sync(() => message.type !== "acted" || unheard.has(message.id))),
+      writeLock.withPermits(1),
     );
 
   const detach = Effect.fnUntraced(function* (id: string, key: DesktopTabKey) {
@@ -180,8 +181,10 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     loadFailures.delete(id);
     const queue = inbound.get(id);
     if (queue) yield* Queue.shutdown(queue);
-    for (const { tab, heard } of unheard.values()) {
-      if (tab === id) yield* Deferred.succeed(heard, false);
+    for (const [notice, { tab, heard }] of unheard) {
+      if (tab !== id) continue;
+      unheard.delete(notice);
+      yield* Deferred.succeed(heard, false);
     }
     yield* PubSub.publish(changes, { key, change: "detached" as const });
   });
@@ -391,10 +394,9 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       const heard = Deferred.makeUnsafe<boolean>();
       unheard.set(id, { tab, heard });
       // On the channel's scope: a wait that ends must not cut a line that is half written.
-      yield* command({ type: "acted", ...key, by, id }, Deferred.succeed(heard, false)).pipe(
+      return yield* command({ type: "acted", ...key, by, id }, Deferred.succeed(heard, false)).pipe(
         Effect.forkIn(channelScope, { startImmediately: true }),
-      );
-      return yield* Deferred.await(heard).pipe(
+        Effect.andThen(Deferred.await(heard)),
         Effect.timeoutOption(HEARD_WAIT),
         Effect.map(Option.getOrElse(() => false)),
         Effect.ensuring(Effect.sync(() => unheard.delete(id))),

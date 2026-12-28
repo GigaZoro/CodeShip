@@ -37,7 +37,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
-import { beforeEach, expect, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -4066,44 +4066,167 @@ it.effect("a page's file picker goes to the controller and takes its uploaded fi
   ).pipe(Effect.provide(layer)),
 );
 
-it.effect("tells the desktop that a viewer picks files before the page gets them", () =>
+describe("a file picker of a desktop tab's page that a viewer answers", () => {
+  const picker = Effect.gen(function* () {
+    const browser = yield* ServerBrowser.ServerBrowser;
+    const { tabId, viewer, context } = yield* openDesktopViewer;
+    const { page } = context;
+    yield* viewer.input({ type: "takeControl" });
+    page.setChooserFiles.mockImplementation(async () => void desktopActs.push("files"));
+    /** Opens a picker; gives the viewer's answer to it. */
+    const open = Effect.gen(function* () {
+      page.openFileChooser();
+      let offered = yield* Queue.take(viewer.output);
+      while (offered._tag !== "fileChooser") offered = yield* Queue.take(viewer.output);
+      const { id } = offered;
+      desktopActs.length = 0;
+      return (files: ReadonlyArray<string> = ["a.csv"]) =>
+        browser.answerFileChooser({
+          threadId: scope.thread.threadId,
+          tabId,
+          chooserId: id,
+          files: files.map((name) => ({ name, mimeType: "text/csv", buffer: Buffer.from("") })),
+        });
+    });
+    /** Has the desktop hear who acts only as the test says so, which this gives once it is told. */
+    const holdDesktop = Effect.gen(function* () {
+      const told = yield* Deferred.make<void>();
+      const heard = yield* Deferred.make<boolean>();
+      onActed = Effect.andThen(Deferred.succeed(told, undefined), Deferred.await(heard));
+      return { told: Deferred.await(told), hear: Deferred.succeed(heard, true) };
+    });
+    return { tabId, viewer, page, open, holdDesktop };
+  });
+
+  it.effect("gets the files once the desktop knows whose they are", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { viewer, open } = yield* picker;
+        const answer = yield* open;
+        expect(yield* answer()).toBe(true);
+        expect(desktopActs).toEqual(["viewer acts", "files"]);
+        expect(yield* answer()).toBe(false);
+        // The page hears of no cancelled picker.
+        const cancel = yield* open;
+        expect(yield* cancel([])).toBe(true);
+        expect(desktopActs).toEqual([]);
+
+        // The viewer gave the page back meanwhile, and the picker with it.
+        const late = yield* open;
+        yield* viewer.input({ type: "releaseControl" });
+        expect(yield* late()).toBe(false);
+        expect(desktopActs).toEqual([]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("gets no files of an answer that fails, and those of the next one once", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { open } = yield* picker;
+        const answer = yield* open;
+        onActed = Effect.succeed(false);
+        expect(yield* answer()).toBe(false);
+        expect(desktopActs).toEqual(["viewer acts"]);
+
+        onActed = Effect.succeed(true);
+        expect(yield* answer()).toBe(true);
+        expect(desktopActs).toEqual(["viewer acts", "viewer acts", "files"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("gets the files once when the viewer answers twice", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { open, holdDesktop } = yield* picker;
+        const answer = yield* open;
+        const { told, hear } = yield* holdDesktop;
+        const answers = yield* Effect.forkScoped(
+          Effect.all([answer(), answer()], { concurrency: "unbounded" }),
+        );
+        yield* told;
+        yield* hear;
+        expect(yield* Fiber.join(answers)).toEqual([true, false]);
+        expect(desktopActs).toEqual(["viewer acts", "files"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("gets them before the agent's next step when the viewer hands the page back", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker } = yield* ready;
+        const { tabId, viewer, page, open, holdDesktop } = yield* picker;
+        page.goto.mockImplementation(async () => void desktopActs.push("goto"));
+        const answer = yield* open;
+        const { told, hear } = yield* holdDesktop;
+        const answered = yield* Effect.forkScoped(answer());
+        yield* told;
+        yield* viewer
+          .input({ type: "releaseControl" })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        const input = { url: "http://localhost:5173/next" };
+        const step = yield* broker
+          .invoke<void>({ scope, tabId, operation: "navigate", input })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* hear;
+        expect(yield* Fiber.join(answered)).toBe(true);
+        yield* Fiber.join(step);
+        expect(desktopActs).toEqual(["viewer acts", "files", "agent starts", "goto", "agent ends"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("gets no files when it is closed before the desktop knows whose they are", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { viewer, page, open, holdDesktop } = yield* picker;
+        const answer = yield* open;
+        const { told, hear } = yield* holdDesktop;
+        const answered = yield* Effect.forkScoped(answer());
+        yield* told;
+        // The page opens another, which takes the place of the first.
+        page.openFileChooser();
+        let closed = yield* Queue.take(viewer.output);
+        while (closed._tag !== "fileChooserClosed") closed = yield* Queue.take(viewer.output);
+        yield* hear;
+        expect(yield* Fiber.join(answered)).toBe(false);
+        expect(desktopActs).toEqual(["viewer acts"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+});
+
+it.effect.each([
+  { desktop: "hears", heard: true, acts: ["viewer acts", "choice", "release"] },
+  { desktop: "does not hear", heard: false, acts: ["viewer acts", "release"] },
+])("lets go of a page's select once the desktop $desktop whose choice it gets", (test) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const browser = yield* ServerBrowser.ServerBrowser;
-      const { tabId, viewer, context } = yield* openDesktopViewer;
+      const { viewer, context } = yield* openDesktopViewer;
       yield* viewer.input({ type: "takeControl" });
-      context.page.setChooserFiles.mockImplementation(async () => void desktopActs.push("files"));
-      const giveBack = viewer.input({ type: "releaseControl" });
-      const pick = (files: ReadonlyArray<string>, meanwhile = Effect.void) =>
-        Effect.gen(function* () {
-          context.page.openFileChooser();
-          let offered = yield* Queue.take(viewer.output);
-          while (offered._tag !== "fileChooser") offered = yield* Queue.take(viewer.output);
-          yield* meanwhile;
-          desktopActs.length = 0;
-          return yield* browser.answerFileChooser({
-            threadId: scope.thread.threadId,
-            tabId,
-            chooserId: offered.id,
-            files: files.map((name) => ({ name, mimeType: "text/csv", buffer: Buffer.from("") })),
-          });
-        });
+      let offering = true;
+      const send = context.sessions.at(-1)!.send;
+      send.mockImplementation(async (method) => {
+        if (method === "Runtime.evaluate") return { result: { objectId: "select" } };
+        if (method === "Runtime.releaseObject") desktopActs.push("release");
+        if (method !== "Runtime.callFunctionOn") return {};
+        if (!offering) desktopActs.push("choice");
+        return { result: { value: offering ? { options: [], selectedIndex: 0 } : undefined } };
+      });
+      const press = { type: "mouse", button: "left", x: 5, y: 5, clickCount: 1 };
+      yield* viewer.input({ ...press, action: "down", buttons: 1 });
+      yield* viewer.input({ ...press, action: "up", buttons: 0 });
+      let offered = yield* Queue.take(viewer.output);
+      while (offered._tag !== "selectMenu") offered = yield* Queue.take(viewer.output);
 
-      expect(yield* pick(["a.csv"])).toBe(true);
-      expect(desktopActs).toEqual(["viewer acts", "files"]);
-      // The page hears of no cancelled picker.
-      expect(yield* pick([])).toBe(true);
-      expect(desktopActs).toEqual([]);
-
-      // The viewer gave the page back meanwhile, and the picker with it.
-      expect(yield* pick(["b.csv"], giveBack)).toBe(false);
-      expect(desktopActs).toEqual([]);
-
-      // Once the desktop heard of the files, nothing keeps them from the page.
-      yield* viewer.input({ type: "takeControl" });
-      onActed = Effect.as(giveBack, true);
-      expect(yield* pick(["c.csv"])).toBe(true);
-      expect(desktopActs).toEqual(["viewer acts", "files"]);
+      offering = false;
+      desktopActs.length = 0;
+      onActed = Effect.succeed(test.heard);
+      yield* viewer.input({ type: "selectMenu", id: offered.id, index: 1 });
+      expect(desktopActs).toEqual(test.acts);
+      expect(send).toHaveBeenLastCalledWith("Runtime.releaseObject", { objectId: "select" });
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -4857,6 +4980,11 @@ it.effect("a desktop tab reports the size the desktop draws after a resize", () 
       yield* TestClock.adjust("1 second");
       expect((yield* Fiber.join(kept)).viewport).toEqual({ width: 560, height: 760 });
       // A desktop that never draws the new size, such as a minimized window, fails the resize.
+      // One that the person's panel gave the page before the desktop heard of this one is not it.
+      onActed = Effect.as(
+        Effect.promise(() => cdp.emitAsync("Page.frameResized")),
+        true,
+      );
       const undrawn = yield* broker
         .invoke<PreviewAutomationResizeResult>({
           scope,
