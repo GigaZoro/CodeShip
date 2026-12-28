@@ -743,13 +743,16 @@ class SpawnWorkerPool {
       finish(error instanceof Error ? error.message : String(error));
       return;
     }
-    // @effect-diagnostics-next-line globalTimers:off -- the pool has no Effect scope and the cleanup deadline must not keep Node alive.
-    deadline = NodeTimers.setTimeout(() => {
-      stop.kill("SIGKILL");
-      stop.unref();
-      finish("PowerShell did not finish within 30 s");
-    }, 30_000).unref();
     stop
+      .on("spawn", () => {
+        // Counted from here, as its start may first wait for other processes to start.
+        // @effect-diagnostics-next-line globalTimers:off -- the pool has no Effect scope and the cleanup deadline must not keep Node alive.
+        deadline = NodeTimers.setTimeout(() => {
+          stop.kill("SIGKILL");
+          stop.unref();
+          finish("PowerShell did not finish within 30 s");
+        }, 30_000).unref();
+      })
       .on("error", (error: Error) => finish(error.message))
       .on("exit", (code: number | null, signal: NodeJS.Signals | null) =>
         finish(code === 0 ? undefined : `PowerShell exited ${code ?? signal}`),

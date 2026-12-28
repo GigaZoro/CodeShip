@@ -10,6 +10,13 @@ export interface LauncherSpawnRequest {
   readonly options: NodeChildProcess.SpawnOptions;
 }
 
+/** A command is `referenced` while the server waits for it; one that is not outlives the server. */
+export interface LauncherReferenceRequest {
+  readonly type: "reference";
+  readonly id: number;
+  readonly referenced: boolean;
+}
+
 export interface LauncherError {
   readonly message: string;
   readonly code?: string | undefined;
@@ -59,11 +66,13 @@ export function runProcessLauncher(): void {
   const send = (event: LauncherEvent, socket?: NodeNet.Socket) =>
     channel(event, socket, undefined, () => {});
   const children = new Map<number, NodeChildProcess.ChildProcess>();
+  const unreferenced = new Set<number>();
 
   // Group signals target the server; this process exits when the server's channel closes.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
   process.on("disconnect", () => {
-    for (const child of children.values()) {
+    for (const [id, child] of children) {
+      if (unreferenced.has(id)) continue;
       try {
         // oxlint-disable-next-line t3code/no-raw-process-group-signal -- worker deletes each child on exit, so its leader still owns the group
         process.kill(-child.pid!, "SIGKILL");
@@ -74,8 +83,13 @@ export function runProcessLauncher(): void {
     process.exit(0);
   });
 
-  process.on("message", (request: LauncherSpawnRequest) => {
+  process.on("message", (request: LauncherSpawnRequest | LauncherReferenceRequest) => {
     const { id } = request;
+    if (request.type === "reference") {
+      if (request.referenced) unreferenced.delete(id);
+      else if (children.has(id)) unreferenced.add(id);
+      return;
+    }
     let child: NodeChildProcess.ChildProcess;
     try {
       child = NodeChildProcess.spawn(request.command, [...request.args], request.options);
@@ -106,6 +120,7 @@ export function runProcessLauncher(): void {
     });
     child.once("exit", (code, signal) => {
       children.delete(id);
+      unreferenced.delete(id);
       send({ type: "exit", id, code, signal });
     });
   });

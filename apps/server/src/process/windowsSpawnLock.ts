@@ -12,14 +12,24 @@ export const windowsSpawnLock = new Int32Array(new SharedArrayBuffer(4));
  */
 export const lockedSource = `
 const { threadId, workerData: { lock } } = require("node:worker_threads");
+// One wait serves every start that waits. Each then gets a turn of its own, because Node reports a
+// child only after the turn that started it: a crash in the next start must not lose that child.
+const retries = new Set();
+const retryAll = () => {
+  for (const retry of retries) setImmediate(retry);
+  retries.clear();
+};
 const startAlone = (start, retry) => {
   while (lock !== undefined) {
     const owner = Atomics.compareExchange(lock, 0, 0, threadId);
     if (owner === 0) break;
-    // An unlock since that read ends the wait at once, so no wakeup is lost.
-    const wait = Atomics.waitAsync(lock, 0, owner);
-    if (!wait.async) continue;
-    wait.value.then(retry);
+    if (retries.size === 0) {
+      // An unlock since that read ends the wait at once, so no wakeup is lost.
+      const wait = Atomics.waitAsync(lock, 0, owner);
+      if (!wait.async) continue;
+      wait.value.then(retryAll);
+    }
+    retries.add(retry);
     return false;
   }
   try {

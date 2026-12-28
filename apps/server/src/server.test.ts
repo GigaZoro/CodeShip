@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - A test watches the processes this thread starts through Node itself.
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -8,6 +9,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import { HttpServer, HttpServerError } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -18,6 +20,7 @@ import {
 } from "@t3tools/shared/testing/freedProcessGroups";
 import { withoutWindowsTreeEnding } from "@t3tools/shared/windowsProcessTree";
 
+import { layerCliRuntime } from "./binCli.ts";
 import * as ServerConfig from "./config.ts";
 import * as MigrationProgress from "./persistence/MigrationProgress.ts";
 import { layerHttpServer, layerPlatformServices } from "./server.ts";
@@ -158,4 +161,41 @@ it.live.skipIf(
     assert.strictEqual(yield* spawner.exitCode(ChildProcess.make("sh", ["-c", "exit 3"])), 3);
     assert.deepStrictEqual(freed.signals(), []);
   }).pipe(Effect.provide(layerPlatformServices), Effect.scoped),
+);
+
+/** The command lines this thread itself starts; a worker thread has a ChildProcess of its own. */
+const watchOwnStarts = Effect.acquireRelease(
+  Effect.sync(() => {
+    const prototype = NodeChildProcess.ChildProcess.prototype as unknown as {
+      spawn: (options: { readonly args?: ReadonlyArray<string> }) => unknown;
+    };
+    const spawn = prototype.spawn;
+    const started: Array<string> = [];
+    prototype.spawn = function (options) {
+      started.push((options.args ?? []).join(" "));
+      return spawn.call(this, options);
+    };
+    return { started, restore: () => void (prototype.spawn = spawn) };
+  }),
+  ({ restore }) => Effect.sync(restore),
+);
+
+// macOS starts commands on the server's thread. The command line's own spawner is built first, and
+// Effect hands a layer built there to every layer inside it.
+it.live.skipIf(HostProcess.Platform.defaultValue() === "darwin")(
+  "a server run from the command line starts no command on its own thread",
+  () => {
+    const inServer = Effect.gen(function* () {
+      const { started } = yield* watchOwnStarts;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const command = ChildProcess.make(process.execPath, ["-e", "process.exit(3)", "off-thread"]);
+
+      assert.strictEqual(yield* spawner.exitCode(command), 3);
+      assert.deepStrictEqual(
+        started.filter((line) => line.includes("off-thread")),
+        [],
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerPlatformServices));
+    return inServer.pipe(Effect.provide(layerCliRuntime));
+  },
 );

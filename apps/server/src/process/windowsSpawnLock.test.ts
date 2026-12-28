@@ -1,4 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - holds the lock on real threads and starts real processes.
+import * as NodeEvents from "node:events";
+import * as NodeModule from "node:module";
+import type * as NodeTimers from "node:timers";
 import * as NodeWorkerThreads from "node:worker_threads";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -11,6 +14,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { vi } from "vite-plus/test";
 
 import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import * as SpawnWorker from "./SpawnWorker.ts";
@@ -28,7 +32,7 @@ const agents = SpawnWorker.layer.pipe(
 );
 const commands = WorkerProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer));
 
-/** Runs another thread with the lock until the scope ends, and waits for its first message. */
+/** Runs another thread with the lock until the scope ends. Answers with it after its first message. */
 const runThread = (source: string, data: object = {}) =>
   Effect.acquireRelease(
     Effect.sync(() => {
@@ -36,15 +40,25 @@ const runThread = (source: string, data: object = {}) =>
         eval: true,
         workerData: { lock: windowsSpawnLock, ...data },
       });
-      const message = new Promise((resolve) => worker.once("message", resolve));
-      return { worker, threadId: worker.threadId, message };
+      return {
+        worker,
+        threadId: worker.threadId,
+        ready: NodeEvents.EventEmitter.once(worker, "message"),
+      };
     }),
     ({ worker, threadId }) =>
       Effect.promise(async () => {
         await worker.terminate();
         freeWindowsSpawnLock(threadId);
       }),
-  ).pipe(Effect.flatMap(({ message }) => Effect.promise(() => message)));
+  ).pipe(
+    Effect.flatMap(({ worker, ready }) =>
+      Effect.as(
+        Effect.promise(() => ready),
+        worker,
+      ),
+    ),
+  );
 
 /** Puts another thread inside a process start. Answers with the function that ends the start. */
 const startElsewhere = Effect.gen(function* () {
@@ -64,13 +78,16 @@ const startElsewhere = Effect.gen(function* () {
   };
 });
 
-/** Waits until some thread is inside a process start. */
-const anyStart = runThread(
-  `const { parentPort, workerData: { lock } } = require("node:worker_threads");
-   const nap = new Int32Array(new SharedArrayBuffer(4));
-   while (Atomics.load(lock, 0) === 0) Atomics.wait(nap, 0, 0, 5);
-   parentPort.postMessage("started");`,
-);
+/** Wakes the workers that wait for the lock and counts them. They wait again while it is held. */
+const wakeWaiters = () => Atomics.notify(windowsSpawnLock, 0);
+
+/** Ends a child that reads its stdin. Its exit shows that its worker has served all that came before. */
+const endThroughWorker = Effect.fnUntraced(function* (
+  child: ChildProcessSpawner.ChildProcessHandle,
+) {
+  yield* Stream.run(Stream.make(new Uint8Array(1)), child.stdin);
+  assert.equal(yield* child.exitCode, 0);
+});
 
 describe("windowsSpawnLock", () => {
   it.live.each([
@@ -89,8 +106,7 @@ describe("windowsSpawnLock", () => {
         // Runs before the interrupt of that fiber, which a blocked worker would never answer.
         yield* Effect.addFinalizer(() => Effect.sync(endOther));
 
-        yield* Stream.run(Stream.make(new Uint8Array(1)), running.stdin);
-        assert.equal(yield* running.exitCode, 0);
+        yield* endThroughWorker(running);
         assert.isUndefined(waiting.pollUnsafe());
 
         endOther();
@@ -99,19 +115,130 @@ describe("windowsSpawnLock", () => {
       }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
   );
 
+  it.live("the command worker waits once for all the commands it holds back", () =>
+    Effect.gen(function* () {
+      const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const running = yield* Effect.forEach([1, 2, 3], () =>
+        spawn(node(untilStdin, { stdout: "ignore", stderr: "ignore" })),
+      );
+      const endOther = yield* startElsewhere;
+      yield* Effect.addFinalizer(() => Effect.sync(endOther));
+
+      for (const child of running) {
+        yield* Effect.forkScoped(spawn(node("", quiet)), { startImmediately: true });
+        yield* endThroughWorker(child);
+      }
+
+      assert.equal(wakeWaiters(), 1);
+    }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
+  );
+
+  it.live("a start that waited reports its child before its worker begins the next", () =>
+    Effect.gen(function* () {
+      const endOther = yield* startElsewhere;
+      const worker = yield* runThread(
+        `${lockedSource}
+         const { parentPort } = require("node:worker_threads");
+         const { spawn } = require("node:child_process");
+         parentPort.on("message", () => {});
+         const events = [];
+         const start = (name) =>
+           whenAlone(() => {
+             events.push(name + " begins");
+             spawn(process.execPath, ["-e", ""]).on("spawn", () => {
+               events.push(name + " is reported");
+               if (events.length === 4) parentPort.postMessage(events);
+             });
+           });
+         start("first");
+         start("second");
+         parentPort.postMessage("both wait");`,
+      );
+      const events = NodeEvents.EventEmitter.once(worker, "message");
+
+      endOther();
+
+      assert.deepEqual(yield* Effect.promise(() => events), [
+        ["first begins", "first is reported", "second begins", "second is reported"],
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("a process tree stop does not lose its time to a start on another thread", () =>
+    Effect.gen(function* () {
+      const pool = new SpawnWorker.__testing.SpawnWorkerPool("win32");
+      yield* Effect.addFinalizer(() => Effect.sync(() => pool.close()));
+      const { spawn } = pool;
+      vi.spyOn(pool, "spawn").mockImplementation((_command, _args, options) =>
+        spawn(process.execPath, ["-e", ""], options),
+      );
+      const report = vi.spyOn(pool, "report").mockImplementation(() => {});
+      const endOther = yield* startElsewhere;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          vi.useFakeTimers({ toFake: ["setTimeout"] });
+          // The fake clock leaves node:timers alone, which the stop's deadline uses.
+          const nodeTimers: typeof NodeTimers = NodeModule.createRequire(import.meta.url)(
+            "node:timers",
+          );
+          const nodeTimeouts = vi
+            .spyOn(nodeTimers, "setTimeout")
+            .mockImplementation(globalThis.setTimeout);
+          NodeModule.syncBuiltinESMExports();
+          return nodeTimeouts;
+        }),
+        (nodeTimeouts) =>
+          Effect.sync(() => {
+            nodeTimeouts.mockRestore();
+            NodeModule.syncBuiltinESMExports();
+            vi.useRealTimers();
+          }),
+      );
+      const created = { from: 0, to: 0 };
+      const stopped = new Promise<void>((resolve) =>
+        pool.killTree({ pid: 1, since: 0, created, ended: "running" }, resolve),
+      );
+
+      vi.advanceTimersByTime(60_000);
+      endOther();
+
+      yield* Effect.promise(() => stopped);
+      assert.deepEqual(report.mock.calls, []);
+    }).pipe(Effect.scoped),
+  );
+
   it.live("a command starts after the command worker died inside a start", () =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       yield* Effect.gen(function* () {
-        yield* WorkerProcessSpawner.__testing.slowStarts(Infinity);
+        const starts = yield* WorkerProcessSpawner.__testing.slowStarts(Infinity);
         yield* Effect.forkScoped(spawner.spawn(node("", quiet)), { startImmediately: true });
-        yield* anyStart;
+        yield* starts.reached;
         yield* WorkerProcessSpawner.__testing.stopWorker;
       }).pipe(Effect.scoped);
 
       const output = yield* spawner.string(node("process.stdout.write('ok')"));
 
       assert.equal(output, "ok");
+    }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
+  );
+
+  it.live.runIf(isWindowsHost)("stopping a command waits for a start on another thread", () =>
+    Effect.gen(function* () {
+      const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const command = node(untilStdin, { stdout: "ignore", stderr: "ignore" });
+      const stopped = yield* spawn(command);
+      const running = yield* spawn(command);
+      const endOther = yield* startElsewhere;
+      yield* Effect.addFinalizer(() => Effect.sync(endOther));
+      const stopping = yield* Effect.forkScoped(stopped.kill(), { startImmediately: true });
+
+      yield* endThroughWorker(running);
+      assert.equal(wakeWaiters(), 1);
+      assert.isTrue(yield* stopped.isRunning);
+
+      endOther();
+      yield* Fiber.join(stopping);
     }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
   );
 

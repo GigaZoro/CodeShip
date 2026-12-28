@@ -75,7 +75,6 @@ const retire = (entry) => {
   if (children.delete(entry.id) && entry.held) entry.holder.end(HOLDER_LINES.quit);
 };
 
-const nap = new Int32Array(new SharedArrayBuffer(4));
 // Until Node reports the leader's exit it is unreaped, and its pid still names the group. After
 // that only a holder (holdProcessGroup) keeps the number from an unrelated group.
 const isAlive = (entry) => {
@@ -192,8 +191,12 @@ const relayOutput = (entry, fd) => {
   stream.on("error", (error) => close({ type: "streamError", id: entry.id, fd, error: describe(error) }));
 };
 
-const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stallMs, jobHost }) => {
-  if (stallMs > 0) Atomics.wait(nap, 0, 0, stallMs);
+const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stall, jobHost }) => {
+  if (stall !== undefined) {
+    Atomics.store(stall.reached, 0, 1);
+    Atomics.notify(stall.reached, 0);
+    Atomics.wait(stall.reached, 0, 1, stall.ms);
+  }
   let child;
   const job = jobHost ? { host: jobHost, name: "Global\\\\CodeShip.Job." + require("node:crypto").randomUUID() } : undefined;
   const ownershipFd = options.stdio.length;
@@ -656,7 +659,7 @@ const getSourceStream = (
 let current: Connection | undefined;
 let nextId = 0;
 let nextSeq = 0;
-let startStallMs = 0;
+let startStall: { readonly ms: number; readonly reached: Int32Array } | undefined;
 let workerStartsFail = false;
 
 // An idle worker must not keep the process alive; a referenced child or a pending request does.
@@ -994,7 +997,7 @@ const launch = (
       ...message,
       type: "spawn",
       id,
-      stallMs: startStallMs,
+      stall: startStall,
     });
     return Effect.sync(() => {
       abandon();
@@ -1336,15 +1339,20 @@ const make = Effect.gen(function* () {
 /** @internal Exported for tests. */
 export const __testing = {
   settle,
-  /** Within the scope, the worker blocks this long before each start, as a slow CreateProcessW does. */
+  /**
+   * Within the scope, the worker blocks this long inside each start, as a slow CreateProcessW does.
+   * `reached` waits until one of them does.
+   */
   slowStarts: (ms: number) =>
     Effect.acquireRelease(
       Effect.sync(() => {
-        startStallMs = ms;
+        const reached = new Int32Array(new SharedArrayBuffer(4));
+        startStall = { ms, reached };
+        return { reached: Effect.promise(async () => Atomics.waitAsync(reached, 0, 0).value) };
       }),
       () =>
         Effect.sync(() => {
-          startStallMs = 0;
+          startStall = undefined;
         }),
     ),
   /** Within the scope, starting a worker fails, as when its thread cannot be created. */
