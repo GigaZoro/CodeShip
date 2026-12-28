@@ -4,19 +4,19 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
-import { isFileAt } from "./lib/cached-tests.ts";
+import { gitPaths, isFileAt } from "./lib/cached-tests.ts";
 
 /** The files of the checkout at `root` that `keep` takes, with their text: new ones too, ignored ones not. */
 export function checkoutFiles(
   root: string,
   keep: (file: string) => boolean,
 ): ReadonlyArray<{ readonly file: string; readonly text: string }> {
-  return NodeChildProcess.execFileSync(
+  const listing = NodeChildProcess.execFileSync(
     "git",
     ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    { cwd: root, encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BYTES, ...GIT_CALL_LIMITS },
-  )
-    .split("\0")
+    { cwd: root, maxBuffer: GIT_OUTPUT_MAX_BYTES, ...GIT_CALL_LIMITS },
+  );
+  return gitPaths(listing)
     .filter(keep)
     .flatMap((file) => {
       const full = NodePath.join(root, file);

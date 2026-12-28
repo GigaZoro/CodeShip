@@ -5379,8 +5379,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   `,
   );
   // Select the Windows launcher without changing the Effect runtime's host platform, and read the
-  // host's capabilities from a file outside the checkout that a test can change. Every changed test
-  // selects the worktree-release check, whose empty stand-in here would join each run.
+  // host's capabilities from a file outside the checkout that a test can change. Most changes select
+  // a test that lists the checkout, whose empty stand-in here would join the run.
+  const standIn = "export {};\n";
   const host = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-check-host-"));
   const capabilities = NodePath.join(host, "capabilities.json");
   NodeFS.writeFileSync(capabilities, JSON.stringify({ symlinks: true, ipv6Loopback: true }));
@@ -5389,7 +5390,10 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     NodeFS.readFileSync(NodePath.join(import.meta.dirname, "check-changed.ts"), "utf8")
       .replace("vitePlusCommand(args, platform)", 'vitePlusCommand(args, "win32")')
       .replace('"@t3tools/shared/testing/hostCapabilityProbe"', '"./fixture-host.ts"')
-      .replace('["scripts/worktree-release-suites.test.ts", isTestFile],', ""),
+      .replace(
+        "input.files.has(test) &&",
+        `input.files.has(test) && input.read(test) !== ${JSON.stringify(standIn)} &&`,
+      ),
   );
   write(
     "scripts/fixture-host.ts",
@@ -5416,7 +5420,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   };
   for (const name of linkedPackages) linkPackage(NodePath.join(root, "node_modules"), name);
   for (const file of new Set([...uncachedTests, ...hostUncachedTests])) {
-    write(file, "export {};\n");
+    write(file, standIn);
   }
   const git = (...args: Array<string>) =>
     NodeChildProcess.execFileSync("git", args, { cwd: root, stdio: "pipe", env });
@@ -5709,10 +5713,14 @@ it("routes a manifest-only change to the repository command guard through the la
     JSON.stringify({ name: "example", scripts: { verify: "node ./verify.ts" } }),
   );
 
-  const result = project.run();
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  expect(result.stdout).toContain("pass  test (1 files)");
-  expect(NodeFS.existsSync(ran)).toBe(true);
+  // No cache input covers the listing the guard reads, so an unchanged checkout runs it again.
+  for (const attempt of ["first", "repeated"]) {
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("pass  test (1 files)");
+    expect(NodeFS.existsSync(ran), `${attempt} run`).toBe(true);
+    NodeFS.rmSync(ran);
+  }
 });
 
 it("finds sibling tests once each, in any case or Unicode form Git spells them", () => {
