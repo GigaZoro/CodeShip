@@ -16,6 +16,7 @@ import {
   resolveClaudeCatalogApiModelId,
   resolveClaudeCatalogContextWindowTokens,
   resolveClaudeCatalogEffort,
+  resolveClaudeCatalogModel,
   resolveClaudeModelCatalog,
   resolveClaudeModelsForVersion,
   resolveClaudeModelSlug,
@@ -345,12 +346,43 @@ describe("Claude model catalog", () => {
         assert.strictEqual(sent("opus", rows), "opus");
         assert.strictEqual(auto(rows), latest);
       }
-      const both = [row("opus", latest), row(latest)];
-      assert.lengthOf(
-        listed(both).filter(({ slug }) => slug === latest),
-        1,
-      );
     });
+
+    it("keeps the launch id and options of a release Claude Code also reports by its own id", () => {
+      const alias = { ...row("opus[1m]", `${latest}[1m]`), supportsEffort: false };
+      const direct = row(latest);
+      for (const rows of [
+        [alias, direct],
+        [direct, alias],
+      ]) {
+        const releases = listed(rows).filter(({ slug }) => slug === latest);
+        assert.deepStrictEqual(
+          releases.map(({ aliases, capabilities }) => [
+            aliases,
+            capabilities?.optionDescriptors?.map(({ id }) => id),
+          ]),
+          [[["opus"], ["effort"]]],
+        );
+        assert.strictEqual(auto(rows), latest);
+        assert.strictEqual(sent(latest, rows), latest);
+      }
+    });
+
+    it.each(["opus", "sonnet"])(
+      "adds no release for a manifest alias the user also added as a custom model (%s)",
+      (family) => {
+        const known = resolveClaudeCatalogModel(bundled, `claude-${family}-5`)!.model;
+        const slug = `${known.slug}-0`;
+        assert.strictEqual(resolveClaudeModelSlug(bundled, slug), known.slug);
+        const rows = [row(`${family}[1m]`, `${slug}[1m]`)];
+        const tuned = { slug, name: "Mine", capabilities: known.capabilities! };
+        for (const custom of [[slug], [tuned]]) {
+          const scoped = scopeClaudeModelCatalog(bundled, custom);
+          assert.strictEqual(withClaudeCodeModelRoutes(bundled, rows, custom), bundled);
+          assert.strictEqual(withClaudeCodeModelRoutes(scoped, rows, custom), scoped);
+        }
+      },
+    );
 
     it("follows plain opus when opus[1m] runs another version, in either order", () => {
       const known = `us.anthropic.${current}`;
@@ -384,6 +416,32 @@ describe("Claude model catalog", () => {
       assert.deepStrictEqual(release?.capabilities?.optionDescriptors, [effort]);
     });
 
+    it("takes the options of the custom model with exactly its slug, in either order", () => {
+      const tuned = (slug: string, option: string) => ({
+        slug,
+        name: slug,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Reasoning",
+              type: "select" as const,
+              options: [{ id: option, label: option }],
+            },
+          ],
+        },
+      });
+      const own = tuned(latest, "high");
+      const other = tuned(latest.toUpperCase(), "xhigh");
+      for (const custom of [
+        [own, other],
+        [other, own],
+      ]) {
+        const release = listed([row("opus", us)], custom).find(({ slug }) => slug === latest);
+        assert.deepStrictEqual(release?.capabilities, own.capabilities);
+      }
+    });
+
     it.each([
       [[row("opus", "claude-sonnet-9-10")], []],
       [[row("opus", "claude-opus-9-10-extra")], []],
@@ -391,6 +449,10 @@ describe("Claude model catalog", () => {
       [[row("opus", `${latest}@junk`)], []],
       [[row("opus", `${latest}[invalid]`)], []],
       [[row("opus", `${latest}-1234`)], []],
+      [[row("opus", `-.anthropic.${latest}`)], []],
+      [[row("opus", `us-.anthropic.${latest}`)], []],
+      [[row("opus", `${latest}-20260101@20260202`)], []],
+      [[row("opus", `${us}@20260101`)], []],
       [[row("opus[invalid]", latest)], []],
       [[row("opus", latest)], ["opus"]],
       [[row("opus", current)], []],

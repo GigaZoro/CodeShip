@@ -36,6 +36,8 @@ export interface ClaudeCatalogModel {
 
 export interface ClaudeModelCatalog {
   readonly models: ReadonlyArray<ClaudeCatalogModel>;
+  /** The catalog before custom models took aliases from it: what decides if a release is listed. */
+  readonly unscoped?: ClaudeModelCatalog;
 }
 
 function tryResolveClaudeModelCatalog(
@@ -158,7 +160,7 @@ export function scopeClaudeModelCatalog(
     });
   }
 
-  return { models: [...builtInModels, ...customCatalogModels] };
+  return { models: [...builtInModels, ...customCatalogModels], unscoped: catalog };
 }
 
 const CLAUDE_EFFORT_LABELS: Readonly<Record<string, string>> = {
@@ -258,25 +260,24 @@ function stripClaudeBackendDecoration(wireModel: string): string {
 }
 
 const CLAUDE_RELEASE_ID =
-  /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-([a-z]+)-(\d{1,3}(?:[.-]\d{1,3})*)(?:-\d{8})?(?:-v\d+(?::\d+)?|@(?:\d{8}|default|latest))?(?:\[1m\])?$/;
+  /^(?:(?:[a-z]+(?:-[a-z]+)*\.)?anthropic\.)?claude-([a-z]+)-(\d{1,3}(?:[.-]\d{1,3})*)(?:(?:-\d{8})?(?:-v\d+(?::\d+)?)?|@(?:\d{8}|default|latest))(?:\[1m\])?$/;
 
 /**
  * The releases Claude Code's family aliases run that the catalog does not list yet, at most one a
- * family. Ids Claude Code reports directly stay choices of their own.
+ * family. Other ids Claude Code reports directly stay choices of their own.
  */
 function readAliasReleases(
   catalog: ClaudeModelCatalog,
   reportedModels: ReadonlyArray<ReportedModel>,
   customModels: ReadonlyArray<CustomModelSetting>,
 ): ReadonlyArray<ClaudeCatalogModel> {
-  const custom = new Map(
-    readCustomModelEntries(customModels).map((entry) => [entry.slug.toLowerCase(), entry]),
-  );
+  const custom = readCustomModelEntries(customModels);
+  const customIds = new Set(custom.map((entry) => entry.slug.toLowerCase()));
   const byFamily = new Map<string, ReportedModel>();
   for (const info of reportedModels) {
     const family = info.value.replace(/\[1m\]$/, "");
     // A family alias the user defined as a custom model is theirs.
-    if (!CLAUDE_CODE_FAMILY_ALIASES.has(family) || custom.has(family)) continue;
+    if (!CLAUDE_CODE_FAMILY_ALIASES.has(family) || customIds.has(family)) continue;
     // `opus` and `opus[1m]` can run different versions; `opus` is what the alias means.
     if (info.value === family || !byFamily.has(family)) byFamily.set(family, info);
   }
@@ -284,20 +285,21 @@ function readAliasReleases(
     const [, resolvedFamily, version] = CLAUDE_RELEASE_ID.exec(info.resolvedModel ?? "") ?? [];
     if (!version || resolvedFamily !== family) return [];
     const slug = `claude-${family}-${version.replaceAll(".", "-")}`;
-    const listed = resolveClaudeCatalogModel(catalog, slug);
-    if (listed && !listed.model.isCustom) return [];
-    const customCapabilities = custom.get(slug)?.capabilities;
+    if (resolveClaudeCatalogModel(catalog.unscoped ?? catalog, slug)) return [];
+    // Reported by its own id too, it launches as that id with the options reported for it.
+    const source = reportedModels.find(({ value }) => value.trim() === slug) ?? info;
+    const customCapabilities = custom.find((entry) => entry.slug === slug)?.capabilities;
     const familyName = `${family[0]!.toUpperCase()}${family.slice(1)}`;
     return [
       {
         model: {
-          ...reportedModel(slug, info),
+          ...reportedModel(slug, source),
           name: `Claude ${familyName} ${version.replaceAll("-", ".")}`,
           aliases: [family],
           // A turn verifies its options against the user's own entry, so offer those options.
           ...(customCapabilities ? { capabilities: withUltracodeToggle(customCapabilities) } : {}),
         },
-        apiModel: info.value,
+        apiModel: source.value.trim(),
         runtime: { effortMap: { [CLAUDE_CODE_DEFAULT_EFFORT]: null } },
         compatibility: {},
       },
