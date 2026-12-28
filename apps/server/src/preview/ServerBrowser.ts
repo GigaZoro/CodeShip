@@ -579,14 +579,6 @@ const READ_OPERATIONS: ReadonlySet<PreviewAutomationRequest["operation"]> = new 
   "waitFor",
 ]);
 
-/** What a viewer does to the page other than by input, so nothing the desktop relays shows it. */
-const VIEWER_PAGE_ACTIONS: ReadonlySet<unknown> = new Set([
-  "navigate",
-  "history",
-  "reload",
-  "selectMenu",
-]);
-
 const AGENT_TAB_LIMIT = 8;
 const SERVER_TAB_LIMIT = 32;
 const AGENT_TAB_IDLE_MS = 30 * 60 * 1000;
@@ -1829,18 +1821,16 @@ const make = Effect.gen(function* () {
     const tab = tabs.get(tabKey(input.threadId, input.tabId));
     const open = tab?.fileChooser;
     if (!tab || !open || open.id !== input.chooserId) return false;
-    const mayAnswer = () =>
-      tab.fileChooser === open &&
-      open.offeredTo !== null &&
-      open.offeredTo === tab.control.controller;
-    if (!mayAnswer()) return false;
+    if (open.offeredTo === null || open.offeredTo !== tab.control.controller) return false;
     if (input.files.length > 0) {
-      // The page hears of the files at once, and what it does with them is the viewer's.
-      await viewerActed(tab);
-      if (!mayAnswer()) return false;
-      await open.chooser.setFiles(
-        open.chooser.isMultiple() ? [...input.files] : input.files.slice(0, 1),
-      );
+      // The page hears of the files at once, and what it does with them is the viewer's. Both go to
+      // the desktop in this order, with no wait between them in which the picker could close.
+      await Promise.all([
+        viewerActed(tab),
+        open.chooser.setFiles(
+          open.chooser.isMultiple() ? [...input.files] : input.files.slice(0, 1),
+        ),
+      ]);
     }
     if (tab.fileChooser === open) closeFileChooser(tab);
     return true;
@@ -2324,7 +2314,11 @@ const make = Effect.gen(function* () {
     }
   };
 
-  /** Before the server does on the page what a person at a viewer asked for. */
+  /**
+   * Tells the desktop, which only sees the input it relays, that the server does something else on
+   * the page for a person at a viewer. Comes right before that, once nothing can stop it any more:
+   * until it happens, the page still follows whoever used it last.
+   */
   const viewerActed = async (tab: ServerTab) => {
     if (tab.desktop) await runPromise(desktopChannel.viewerActed(desktopKey(tab)));
   };
@@ -3239,8 +3233,8 @@ const make = Effect.gen(function* () {
             if (request?.clear === "cache") await tab.cdp.send("Network.clearBrowserCache");
             if (request?.hardReload) {
               tab.pendingInitialRequestUrl = null;
-              await viewerActed(tab);
               await leaveBusyPage(tab, tab.cdp);
+              await viewerActed(tab);
               await tab.cdp.send("Page.reload", { ignoreCache: true });
             }
           })
@@ -3327,7 +3321,6 @@ const make = Effect.gen(function* () {
     const message = asRecord(raw);
     if (!message) return;
     const modifiers = modifiersOf(message);
-    if (VIEWER_PAGE_ACTIONS.has(message.type)) await viewerActed(tab);
     switch (message.type) {
       case "mouse": {
         const action = message.action;
@@ -3468,6 +3461,7 @@ const make = Effect.gen(function* () {
           const url = normalizePreviewUrl(message.url);
           tab.pendingInitialRequestUrl = null;
           await leaveBusyPage(tab, session);
+          await viewerActed(tab);
           tab.control.trackUntilHandoff(tab.page.goto(url, VIEWER_NAVIGATION_OPTIONS));
         }
         return;
@@ -3478,6 +3472,7 @@ const make = Effect.gen(function* () {
         if (entries[currentIndex + (back ? -1 : 1)] === undefined) return;
         tab.pendingInitialRequestUrl = null;
         await leaveBusyPage(tab, session);
+        await viewerActed(tab);
         tab.control.trackUntilHandoff(
           back
             ? tab.page.goBack(VIEWER_NAVIGATION_OPTIONS)
@@ -3496,12 +3491,13 @@ const make = Effect.gen(function* () {
       case "reload":
         tab.pendingInitialRequestUrl = null;
         if (tab.crash) {
-          tab.control.trackUntilHandoff(
-            tab.page.goto(tab.crashedUrl ?? tab.crash.url, VIEWER_NAVIGATION_OPTIONS),
-          );
+          const url = tab.crashedUrl ?? tab.crash.url;
+          await viewerActed(tab);
+          tab.control.trackUntilHandoff(tab.page.goto(url, VIEWER_NAVIGATION_OPTIONS));
           return;
         }
         await leaveBusyPage(tab, session);
+        await viewerActed(tab);
         if (message.ignoreCache === true) {
           await session.send("Page.reload", { ignoreCache: true });
           return;
@@ -3512,6 +3508,7 @@ const make = Effect.gen(function* () {
         const offer = viewer.selectMenu;
         if (!offer || message.id !== offer.id || typeof message.index !== "number") return;
         viewer.selectMenu = null;
+        await viewerActed(tab);
         await session
           .send("Runtime.callFunctionOn", {
             objectId: offer.objectId,

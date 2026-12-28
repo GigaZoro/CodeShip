@@ -632,6 +632,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const firstUrls = new WeakMap<Electron.WebContents, string>();
   /** Tabs the person sent to a page before their guest was there to credit them. */
   const personSentTabs = new Set<string>();
+  /** The guest each tab showed last, also once it is gone: the next one goes on with its page. */
+  const lastGuests = new Map<string, Electron.WebContents>();
   /**
    * Who last set whether a tab is heard, if anyone did: an agent's use silences a person's tab until
    * they use it again, and what the person chose themselves no agent changes.
@@ -1940,6 +1942,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     clearPendingRecording(tabId);
     annotationSendEnabled.delete(tabId);
     personSentTabs.delete(tabId);
+    lastGuests.delete(tabId);
     soundSetBy.delete(tabId);
     yield* Effect.all(
       [
@@ -2102,7 +2105,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     yield* attempt({ operation: "registerWebview.restoreZoomFactor", tabId, webContentsId }, () =>
       wc.setZoomFactor(currentTab.zoomFactor),
     );
-    browserHost.claimGuest(wc, currentTab.agentOpened ? "agent" : "person", currentTab.serverTab);
+    browserHost.claimGuest(
+      wc,
+      currentTab.agentOpened ? "agent" : "person",
+      currentTab.serverTab,
+      lastGuests.get(tabId),
+    );
+    lastGuests.set(tabId, wc);
     yield* attempt({ operation: "registerWebview.restoreAudioMuted", tabId, webContentsId }, () =>
       wc.setAudioMuted(currentTab.audioMuted),
     );
