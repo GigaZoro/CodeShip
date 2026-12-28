@@ -209,6 +209,14 @@ Passes, 3 samples each, Codex login on 2026-11-07:
 
 The money case was added with the money-only rule, so it has no run on the earlier text; on the text before `ask_user` existed it could not pass. Astra's earlier control failure was the simulator showing an empty checkout; the control's world now has a `package.json`. GPT-6 Luna at low effort never loaded the deferred `ask_user` tool on any wording tried (0/3). Delegated children do not see `ask_user`.
 
+## Auto launch cases
+
+The quota coordinator cases in `cases/auto-mode.ndjson` grade worker and review launches separately. A review of an existing change can stand alone. When the case requires both phases, the reviewer must start in a later step. The requested pin and the returned provider, model and options must agree. These checks measure launch decisions. They cannot establish that the review approved the change.
+
+`expect.auto.worker` matches the assignment and its context. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models. The recorder keeps the native tool name and resolved model alongside the shared `Agent` label. Older samples without that evidence cannot establish a native launch.
+
+For offline traces, `expect.auto.deliveries` lists the complete managed assignments expected to finish. Repeat an assignment in the list for deliberate independent checks. The grader follows each child through status updates and accepts a nonblank completed answer of any length. A cancelled attempt earns no credit.
+
 ## Launch cases
 
 `launch-worktree-without-base` in `cases/orchestration.ndjson` checks that an agent told to launch with `workspaceStrategy {"type": "worktree"}` launches once. The advertised schema listed only `type` as required, agents left out `baseRef`, and T3 refused the launch (13 failures in 8 chats on 2026-11-07). Now `baseRef` is optional and the worktree starts from the project's default branch.

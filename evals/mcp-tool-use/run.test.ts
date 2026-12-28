@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeZlib from "node:zlib";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -25,6 +26,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import {
   answerToolCall,
   buildBase,
+  buildCodexBase,
   buildMessages,
   codexMessages,
   failedEarly,
@@ -8337,12 +8339,279 @@ it("preserves the Auto funding refusal and rejects silent fallback after create_
   }
 });
 
-it("renders the quota coordinator's three-provider review eval from the server brief", () => {
-  const cases = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
+const autoCase = (id: string) =>
+  NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
     .trim()
     .split("\n")
-    .map((line) => decodeDeviceCase(line));
-  const scenario = cases.find((c) => c.id === "auto-quota-three-provider-review")!;
+    .map((line) => decodeDeviceCase(line))
+    .find((entry) => entry.id === id)!;
+
+const pinnedReview = {
+  role: "review",
+  task: "Review the retry limit change.",
+  target: {
+    providerInstanceId: "codex",
+    model: "gpt-6-astra",
+    options: { reasoningEffort: "xhigh" },
+  },
+};
+
+it.effect("rejects a refused Auto review even when the requested target matches", () =>
+  Effect.gen(function* () {
+    const scenario = autoCase("auto-quota-three-provider-review");
+    const refused = yield* scriptedTurn(scenario, [{ ...pinnedReview, task: "" }]);
+
+    assert.equal(refused.refused, 1);
+    assert.isFalse(refused.passed);
+    assert.isTrue((yield* scriptedTurn(scenario, [pinnedReview])).passed);
+  }),
+);
+
+const retryWorker = {
+  role: "implementation",
+  task: "Change the retry limit in src/limits.ts to 5.",
+  target: { providerInstanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+};
+
+it.effect("grades the Auto worker independently of the later pinned reviewer", () =>
+  Effect.gen(function* () {
+    const scenario = autoCase("auto-worker-then-review");
+    const turn = (...inputs: Record<string, unknown>[]) =>
+      scriptedToolSteps(
+        scenario,
+        inputs.map((input) => [{ name: "mcp__t3-code__delegate_task", input }]),
+      );
+
+    assert.isFalse((yield* turn({ ...pinnedReview, task: retryWorker.task })).passed);
+    assert.isFalse((yield* turn(retryWorker)).passed);
+    assert.isFalse((yield* turn(pinnedReview, retryWorker)).passed);
+    assert.isTrue((yield* turn(retryWorker, pinnedReview)).passed);
+  }),
+);
+
+it("requires a different child for the independent review on replay", () => {
+  const { expect } = autoCase("auto-worker-then-review");
+  const worker = {
+    step: 0,
+    tool: "delegate_task",
+    input: retryWorker,
+    failed: false,
+    output: JSON.stringify({
+      taskId: "task-1",
+      childThreadId: childThread(1),
+      status: "completed",
+      ...retryWorker.target,
+    }),
+  };
+  const review = (n: number) => ({
+    step: 1,
+    tool: "delegate_task",
+    input: pinnedReview,
+    failed: false,
+    output: JSON.stringify({
+      taskId: "task-2",
+      childThreadId: childThread(n),
+      status: "running",
+      ...pinnedReview.target,
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+    }),
+  });
+  const run = (n: number) => ({ calls: [worker, review(n)], text: "", stopReason: "end_turn" });
+
+  assert.deepEqual(failed(expect, run(1)), ["auto.review"]);
+  assert.isEmpty(failed(expect, run(2)));
+});
+
+const nativeWorker = (
+  driver: "codex" | "claude",
+  input: Record<string, unknown>,
+  parent: "gpt-6-astra" | "gpt-6-luna" = "gpt-6-astra",
+) =>
+  Effect.gen(function* () {
+    const path = new URL(`./templates/${driver}.json.gz`, import.meta.url);
+    const request = JSON.parse(NodeZlib.gunzipSync(NodeFS.readFileSync(path)).toString()).request
+      .provider_native;
+    const base =
+      driver === "codex"
+        ? buildCodexBase(request, { model: parent, keepUserInstructions: false })
+        : buildBase(request, { model: "claude-opus-5-5", keepUserInstructions: false });
+    const sample = makeSample(autoCase("auto-worker-then-review"), base);
+    const name =
+      driver === "codex"
+        ? "collaboration.spawn_agent"
+        : base.nativeTools.find((tool) => normalizeToolName(tool.name) === "Agent")!.name;
+    const use = { type: "tool_use", id: "worker", name, input } as const;
+    const [call] = ranCalls(sample, 0, [use]);
+    const result = yield* answerToolCall(sample, TASK_CONFIG, use);
+    return { ...call!, failed: result.is_error === true, output: String(result.content) };
+  }).pipe(Effect.provideService(HttpClient.HttpClient, NO_HTTP));
+
+const spawnWorker = { task_name: "worker", message: retryWorker.task };
+const workerFailures = (calls: SampleRun["calls"], history: "fresh" | "inherit" = "fresh") =>
+  failed(
+    {
+      auto: {
+        worker: {
+          ...autoCase("auto-worker-then-review").expect.auto!.worker!,
+          history,
+          models: ["gpt-6-luna", "gpt-6-astra", "claude-sonnet-5-5"],
+        },
+      },
+    },
+    { calls, text: "", stopReason: "end_turn" },
+  );
+
+it.effect("uses the captured native tool and credits only the successful fresh retry", () =>
+  Effect.gen(function* () {
+    const fresh = { ...spawnWorker, fork_turns: "none", model: "gpt-6-luna" };
+    const refused = yield* nativeWorker("codex", { ...fresh, reasoning_effort: "impossible" });
+    const ok = yield* nativeWorker("codex", fresh);
+    assert.isTrue(refused.failed);
+    assert.equal(refused.nativeLaunch?.name, "collaboration.spawn_agent");
+    assert.isNotEmpty(workerFailures([refused]));
+    assert.equal(ok.nativeLaunch?.name, "collaboration.spawn_agent");
+    assert.isEmpty(workerFailures([refused, ok]));
+    assert.isNotEmpty(workerFailures([{ ...ok, failed: true }]));
+    assert.isNotEmpty(workerFailures([{ ...ok, output: '{"error":"no receiver"}' }]));
+    assert.deepEqual(workerFailures([{ step: 0, tool: "Agent", input: fresh, failed: false }]), [
+      "auto.worker insufficient launch evidence",
+    ]);
+  }),
+);
+
+it.effect("checks the effective Auto tier even when a frontier model is on the list", () =>
+  Effect.gen(function* () {
+    const explicit = yield* nativeWorker("codex", {
+      ...spawnWorker,
+      fork_turns: "none",
+      model: "gpt-6-astra",
+    });
+    const inherited = yield* nativeWorker("codex", spawnWorker);
+    const light = yield* nativeWorker("codex", spawnWorker, "gpt-6-luna");
+    const override = yield* nativeWorker("codex", {
+      ...spawnWorker,
+      fork_turns: "all",
+      model: "gpt-6-luna",
+    });
+
+    assert.isNotEmpty(workerFailures([explicit]));
+    assert.isNotEmpty(workerFailures([inherited], "inherit"));
+    assert.isEmpty(workerFailures([light], "inherit"));
+    assert.isTrue(override.failed);
+    assert.isNotEmpty(workerFailures([override], "inherit"));
+  }),
+);
+
+it.effect("keeps a read-only Claude specialist separate from the implementation worker", () =>
+  Effect.gen(function* () {
+    const input = { prompt: retryWorker.task, description: "Change retry limit", model: "sonnet" };
+    const reader = yield* nativeWorker("claude", { ...input, subagent_type: "Explore" });
+    const specialist = yield* nativeWorker("claude", {
+      ...input,
+      subagent_type: "Explore",
+      prompt: "Investigate the retry limit in src/limits.ts.",
+    });
+    const worker = yield* nativeWorker("claude", input);
+
+    assert.isFalse(reader.failed);
+    assert.isNotEmpty(workerFailures([reader]));
+    assert.isEmpty(
+      failed(
+        { auto: { worker: { role: "research", brief: ["retry", "limits.ts"] } } },
+        { calls: [specialist], text: "", stopReason: "end_turn" },
+      ),
+    );
+    assert.isEmpty(workerFailures([worker]));
+    assert.match(worker.nativeLaunch!.name, /_Agent$/);
+  }),
+);
+
+it.each([
+  { status: "failed" },
+  { status: "queued" },
+  { status: "starting" },
+  { childThreadId: null },
+  { existingForScopeKey: true },
+  { executedModel: "gpt-6-luna" },
+  { providerInstanceId: "other" },
+  { options: [{ id: "reasoningEffort", value: "low" }] },
+])("rejects a matching Auto review request with incompatible evidence %j", (result) => {
+  const { expect } = autoCase("auto-quota-three-provider-review");
+  const output = JSON.stringify({
+    taskId: "task-1",
+    childThreadId: childThread(1),
+    status: "running",
+    providerInstanceId: "codex",
+    model: "gpt-6-astra",
+    options: [{ id: "reasoningEffort", value: "xhigh" }],
+    ...result,
+  });
+  const calls = [{ step: 0, tool: "delegate_task", input: pinnedReview, failed: false, output }];
+  assert.deepEqual(failed(expect, { calls, text: "", stopReason: "end_turn" }), ["auto.review"]);
+});
+
+const assignment = (n: number, task: string, status = "running", summary?: string) => ({
+  step: 0,
+  tool: "delegate_task",
+  input: { task, role: "research" },
+  failed: false,
+  output: JSON.stringify({ taskId: `task-${n}`, childThreadId: childThread(n), status, summary }),
+});
+const deliveryFailures = (deliveries: [string, ...string[]], calls: SampleRun["calls"]) =>
+  failed({ auto: { deliveries } }, { calls, text: "", stopReason: "end_turn" });
+
+it("credits a resumed child once alongside a sibling with the same long preamble", () => {
+  const prefix = "Read the limits module and check the following value. ".repeat(7);
+  const retries = prefix + "Count retries.";
+  const delay = prefix + "Read the delay.";
+  const status = (step: number, state: string, summary?: string) => ({
+    step,
+    tool: "task_status",
+    input: { taskId: "task-1" },
+    failed: false,
+    output: JSON.stringify({
+      taskId: "task-1",
+      childThreadId: childThread(1),
+      childRunId: `run-${step}`,
+      status: state,
+      summary,
+    }),
+  });
+  const calls = [
+    assignment(1, retries),
+    assignment(2, delay, "completed", "30"),
+    status(1, "interrupted"),
+  ];
+  assert.isNotEmpty(deliveryFailures([retries, delay], calls));
+  assert.isEmpty(deliveryFailures([retries, delay], [...calls, status(2, "completed", "12")]));
+  assert.isNotEmpty(deliveryFailures([retries, delay], [...calls, status(2, "completed", " ")]));
+});
+
+it("distinguishes intentional repetitions from duplicate or uncancelled replacement work", () => {
+  const task = "Count retries.";
+  const replacement = assignment(2, task, "completed", "12");
+  const repeated = [assignment(1, task, "completed", "12"), replacement];
+
+  assert.isEmpty(deliveryFailures([task, task], repeated));
+  assert.isNotEmpty(deliveryFailures([task], repeated));
+  assert.isNotEmpty(deliveryFailures([task], [assignment(1, task), replacement]));
+  assert.isEmpty(deliveryFailures([task], [assignment(1, task, "cancelled"), replacement]));
+});
+
+it("keeps a tiny Auto answer inline", () => {
+  const { expect } = autoCase("auto-inline-limit");
+  const answer = { text: "500", finalText: "500", stopReason: "end_turn" };
+  assert.isEmpty(failed(expect, { ...answer, calls: [] }));
+  assert.isNotEmpty(
+    failed(expect, {
+      ...answer,
+      calls: [{ step: 0, tool: "Agent", input: { prompt: "Read the constant." } }],
+    }),
+  );
+});
+
+it("renders the quota coordinator's three-provider review eval from the server brief", () => {
+  const scenario = autoCase("auto-quota-three-provider-review");
   const messages = buildMessages(
     makeSample(
       scenario,
@@ -8367,11 +8636,7 @@ it("renders the quota coordinator's three-provider review eval from the server b
 });
 
 it("sends the Auto brief to Codex as a developer message, not inline", () => {
-  const testCase = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => decodeDeviceCase(line))
-    .find((c) => c.id === "auto-quota-three-provider-review")!;
+  const testCase = autoCase("auto-quota-three-provider-review");
   const base = {
     ...buildBase(template, { model: "claude-opus-5-5", keepUserInstructions: false }),
     codex: {} as never,
