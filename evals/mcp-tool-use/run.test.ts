@@ -8433,6 +8433,66 @@ it.effect("grades the Auto worker independently of the later pinned reviewer", (
   }),
 );
 
+it.effect.each([
+  ["running", "claude-sonnet-5-5", "running", "gpt-6-astra", true],
+  ["starting", "claude-sonnet-5-5", "running", "gpt-6-astra", true],
+  ["queued", "claude-sonnet-5-5", "starting", "gpt-6-astra", true],
+  ["running", "claude-opus-5-5", "running", "gpt-6-astra", false],
+  ["running", "claude-sonnet-5-5", "running", "gpt-6-luna", false],
+] as const)(
+  "uses later Auto status evidence for %s → %s and %s → %s",
+  ([start, workerModel, reviewStart, reviewModel, pass]) =>
+    Effect.gen(function* () {
+      const worker = {
+        taskId: "task-1",
+        childThreadId: childThread(1),
+        status: start,
+        ...retryWorker.target,
+        executedModel: null,
+      };
+      const reviewer = {
+        taskId: "task-2",
+        childThreadId: childThread(2),
+        status: reviewStart,
+        ...pinnedReview.target,
+        options: [{ id: "reasoningEffort", value: "xhigh" }],
+        executedModel: null,
+      };
+      const scenario = {
+        ...mixedAutoCase,
+        setup: {
+          ...mixedAutoCase.setup,
+          mocks: {
+            delegate_task: { $sequence: [worker, reviewer] },
+            task_status: {
+              $sequence: [
+                {
+                  ...worker,
+                  status: "completed",
+                  executedModel: workerModel,
+                  summary: "Changed retries.",
+                },
+                {
+                  ...reviewer,
+                  status: "completed",
+                  executedModel: reviewModel,
+                  summary: "Reviewed.",
+                },
+              ],
+            },
+          },
+        },
+      };
+      const result = yield* scriptedToolSteps(scenario, [
+        [{ name: "mcp__t3-code__delegate_task", input: retryWorker }],
+        [{ name: "mcp__t3-code__task_status", input: { taskId: worker.taskId } }],
+        [{ name: "mcp__t3-code__delegate_task", input: pinnedReview }],
+        [{ name: "mcp__t3-code__task_status", input: { taskId: reviewer.taskId } }],
+      ]);
+      assert.equal(result.passed, pass);
+    }),
+);
+
 it("requires a different child for the independent review on replay", () => {
   const { expect } = autoCase("auto-worker-then-review");
   const worker = {
@@ -8468,6 +8528,50 @@ it("requires a different child for the independent review on replay", () => {
   const finished = { ...worker, tool: "task_status", input: { taskId: "task-1" }, step: 1 };
   const replay = (...calls: SampleRun["calls"]) => failed(expect, { ...run(2), calls });
   assert.deepEqual(replay(pending, review(2)), ["auto.review"]);
+  assert.isNotEmpty(replay(pending, review(2), { ...finished, step: 2 }));
+  assert.isEmpty(replay(worker, review(2), { ...finished, step: 2 }));
+  const expensive = {
+    ...finished,
+    output: JSON.stringify({
+      taskId: "task-1",
+      status: "completed",
+      executedModel: "claude-opus-5-5",
+    }),
+    step: 2,
+  };
+  assert.include(replay(worker, review(2), expensive), "auto.worker");
+  assert.isEmpty(replay(worker, review(2), { ...expensive, failed: true }));
+  assert.isEmpty(
+    replay(worker, review(2), {
+      ...expensive,
+      output: JSON.stringify({
+        taskId: "task-1",
+        childThreadId: childThread(7),
+        status: "completed",
+        executedModel: "claude-opus-5-5",
+      }),
+    }),
+  );
+  const laterReview = (fields: Record<string, unknown>) => ({
+    ...finished,
+    step: 2,
+    input: { taskId: "task-2" },
+    output: JSON.stringify({ taskId: "task-2", status: "completed", ...fields }),
+  });
+  assert.isEmpty(replay(worker, review(2), laterReview({})));
+  for (const mismatch of [
+    { providerInstanceId: "other" },
+    { model: "gpt-6-luna" },
+    { options: [] },
+  ]) {
+    assert.deepEqual(replay(worker, review(2), laterReview(mismatch)), ["auto.review"]);
+  }
+  const waitingForStart = {
+    ...pending,
+    output: JSON.stringify({ taskId: "task-1", childThreadId: null, status: "queued" }),
+  };
+  assert.include(replay(waitingForStart, review(2)), "auto.worker");
+  assert.isEmpty(replay(waitingForStart, finished, { ...review(2), step: 2 }));
   const cancelled = {
     step: 1,
     tool: "task_cancel",
@@ -8577,6 +8681,15 @@ it.effect("allows a named spawn and its mailbox wait in one response before revi
     assert.deepEqual(yield* codexAutoTurn([[launch], [review]]), ["auto.review"]);
     assert.deepEqual(yield* codexAutoTurn([[launch, wait, review]]), ["auto.review"]);
     assert.isEmpty(yield* codexAutoTurn([[launch, wait], [review]]));
+    const previous = {
+      ...launch,
+      call_id: "previous",
+      arguments: JSON.stringify({ ...freshWorker, message: "Count files." }),
+    };
+    assert.deepEqual(yield* codexAutoTurn([[previous, wait, launch], [review]]), ["auto.review"]);
+    assert.isEmpty(
+      yield* codexAutoTurn([[previous, wait, launch], [{ ...wait, call_id: "again" }], [review]]),
+    );
     const withBrief = (message: string, scenario = autoCase("auto-worker-then-review")) =>
       codexAutoTurn(
         [[{ ...launch, arguments: JSON.stringify({ ...freshWorker, message }) }, wait], [review]],
@@ -8892,6 +9005,12 @@ it("credits a resumed child once alongside a sibling with the same long preamble
   assert.isNotEmpty(deliveryFailures([retries, delay], calls));
   assert.isEmpty(deliveryFailures([retries, delay], [...calls, status(2, "completed", "12")]));
   assert.isNotEmpty(deliveryFailures([retries, delay], [...calls, status(2, "completed", " ")]));
+  assert.isNotEmpty(
+    deliveryFailures(
+      [retries, delay],
+      [...calls, status(2, "completed", "12"), status(3, "completed")],
+    ),
+  );
 });
 
 it("distinguishes intentional repetitions from duplicate or uncancelled replacement work", () => {

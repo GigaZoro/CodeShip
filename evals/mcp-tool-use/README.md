@@ -217,6 +217,10 @@ Put the worker's entire assignment in `expect.auto.worker.task` and ask the coor
 
 The worker's context must match the case. An economical assignment requires a fast or standard model according to Auto's current tier table, even when the case lists other models.
 
+For managed launches the grader follows each task and child through `task_status` replies. A queued or starting task needs later evidence that it started. The provider's reported `executedModel` takes precedence over the selected model. A later reply can establish which model ran, but a worker's first confirmed completion must still precede the review request. Reading that same completion again leaves the order unchanged.
+
+The simulator does not run live Auto routing. Without `target.model` it uses the parent model for an unspecified or inherited destination. For a different provider it uses the first model in the fixture, falling back to the parent model. Supply explicit mock results to test a routed tier or a model substitution. A missing or encrypted assignment cannot establish what the coordinator forwarded.
+
 The recorder keeps the native tool name and resolved model alongside the shared `Agent` label. Older samples without that evidence cannot establish a native launch. A Codex mailbox wait can include a child launched in the same response. The replay checks which final answers arrived before the next response. Within a single code cell the recorder tracks how many replies had arrived when each call began, so parallel launches cannot earn credit for waiting.
 
 For offline traces, `expect.auto.deliveries` lists the complete managed assignments expected to finish. Repeat an assignment in the list for deliberate independent checks. The grader follows each local or remote child through status updates and accepts a nonblank completed answer of any length. A confirmed cancellation removes an attempt. A cancellation request alone leaves it pending.
