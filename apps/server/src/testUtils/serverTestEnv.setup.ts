@@ -4,6 +4,7 @@ import * as NodeHttp from "node:http";
 import { afterAll, beforeEach } from "vite-plus/test";
 
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import { silenceFileWatches, takeSilentWatches } from "./fileWatches.ts";
 import { refuseOutsideConnections, takeRefusedConnections } from "./localNetworkOnly.ts";
 import { TEST_MACHINE_SEATS } from "./machineSeats.ts";
 
@@ -14,6 +15,26 @@ for (const name of ["T3CODE_HOME", "T3_BOOT_SERVICE_UNIT", SERVICE_LAUNCHER_CONT
 
 // A test that replaces the config provider passes TEST_MACHINE_SEATS itself.
 process.env.T3CODE_MACHINE_IMPLEMENTATION_SLOTS = TEST_MACHINE_SEATS;
+
+silenceFileWatches();
+beforeEach(({ signal }) => {
+  takeSilentWatches();
+  // Vitest aborts it when the test's time is up.
+  signal.addEventListener(
+    "abort",
+    () => {
+      const paths = takeSilentWatches();
+      if (paths.length === 0) return;
+      // @effect-diagnostics-next-line globalConsole:off -- runs outside any Effect runtime.
+      console.error(
+        `This test had ${[...new Set(paths)].join(", ")} watched. In server tests a file watch` +
+          " reports nothing, so a wait for its report never ends. Report each change from the" +
+          " test, for example with makeReportedChanges in src/testUtils/fileWatches.ts.",
+      );
+    },
+    { once: true },
+  );
+});
 
 // A live run (packages/shared/src/testing/providerEnv.ts) keeps the network and its proxy.
 if (process.env.T3CODE_TEST_KEEP_PROVIDER_ENV !== "1") {

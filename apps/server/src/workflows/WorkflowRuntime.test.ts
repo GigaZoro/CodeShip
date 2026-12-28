@@ -10,7 +10,6 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Queue from "effect/Queue";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
@@ -23,6 +22,7 @@ import WorkflowRunTagsMigration from "../persistence/Migrations/115_WorkflowRunT
 import WorkflowMailSenderMigration from "../persistence/Migrations/117_WorkflowMailSender.ts";
 import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.ts";
 import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowRunSubject.ts";
+import { makeReportedChanges } from "../testUtils/fileWatches.ts";
 import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as WorkflowRuntime from "./WorkflowRuntime.ts";
@@ -86,11 +86,25 @@ const setup = Effect.fn("setup")(function* (
   return { fileSystem, at, directory, made, runtime: Layer.effectContext(made) };
 });
 
+/** `setup` whose folder watch reports what `edit` writes, once that watch is open. */
+const setupReportedEdits = Effect.gen(function* () {
+  const { save, watch } = makeReportedChanges();
+  const watching = yield* Deferred.make<void>();
+  const made = yield* setup((fileSystem) => ({
+    ...fileSystem,
+    watch: (path) =>
+      watch(fileSystem)(path, { onReady: () => Deferred.doneUnsafe(watching, Exit.void) }),
+  }));
+  const edit = (path: string, contents: string) =>
+    Effect.andThen(Deferred.await(watching), save(path, contents));
+  return { ...made, edit };
+});
+
 it.effect(
   "every file in the folder defines workflows, and a saved file is verified before it runs",
   () =>
     Effect.gen(function* () {
-      const { fileSystem, at, runtime } = yield* setup();
+      const { fileSystem, at, runtime, edit } = yield* setupReportedEdits;
 
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
@@ -155,7 +169,7 @@ it.effect(
             Stream.filter((snapshot) => (snapshot.definition?.problem != null) === wanted),
             Stream.runHead,
           );
-        yield* fileSystem.writeFileString(at("hold.ts"), greet("hello"));
+        yield* edit(at("hold.ts"), greet("hello"));
         yield* told(true);
         assert.deepStrictEqual(
           (yield* definitions.read).files.map((file) => file.workflows),
@@ -165,7 +179,7 @@ it.effect(
         const other =
           'T3.workflow("other", { version: 1, payload: Schema.Struct({}) }, () => Effect.void);\n';
         // A file the folder's naming leaves out says so, instead of never running without a word.
-        yield* fileSystem.writeFileString(at("my flow.ts"), other);
+        yield* edit(at("my flow.ts"), other);
         assert.deepStrictEqual(yield* definitions.save("other.ts", other), {
           changed: true,
           problems: [],
@@ -187,7 +201,7 @@ it.effect(
           changed: true,
           problems: [],
         });
-        yield* fileSystem.writeFileString(at("hold.ts"), hold);
+        yield* edit(at("hold.ts"), hold);
         yield* told(false);
 
         // A new file that passes is there from now on, and what it defines can be started.
@@ -209,7 +223,7 @@ it.effect(
             Stream.filter((snapshot) => (snapshot.definition?.problem != null) === wanted),
             Stream.runHead,
           );
-        yield* fileSystem.writeFileString(at("greet.ts"), "T3.workflow(");
+        yield* edit(at("greet.ts"), "T3.workflow(");
         yield* problem(true);
         const read = yield* definitions.read;
         assert.deepStrictEqual(
@@ -225,7 +239,7 @@ it.effect(
           "hello",
         );
         // And fixes it, saying something else, this time as the file's one default export.
-        yield* fileSystem.writeFileString(
+        yield* edit(
           at("greet.ts"),
           greet("hi").replace("\nworkflow(", "\nexport default workflow("),
         );
@@ -433,12 +447,7 @@ import * as Effect from "effect/Effect";
 
 it.effect("a change held back by a run goes in once that run ends, with no further edit", () =>
   Effect.gen(function* () {
-    // The folder's changes are told by hand, so the test does not hang on a watcher starting.
-    const changed = yield* Queue.unbounded<FileSystem.WatchEvent>();
-    const { fileSystem, at, runtime } = yield* setup((fileSystem) => ({
-      ...fileSystem,
-      watch: () => Stream.fromQueue(changed),
-    }));
+    const { at, runtime, edit } = yield* setupReportedEdits;
     yield* Effect.gen(function* () {
       const workflows = yield* Workflows.Workflows;
       const definitions = yield* WorkflowRuntime.WorkflowDefinitions;
@@ -449,8 +458,7 @@ it.effect("a change held back by a run goes in once that run ends, with no furth
           Stream.filter((snapshot) => (snapshot.definition?.problem != null) === wanted),
           Stream.runHead,
         );
-      yield* fileSystem.writeFileString(at("hold.ts"), greet("hello"));
-      yield* Queue.offer(changed, { _tag: "Update", path: at("hold.ts") });
+      yield* edit(at("hold.ts"), greet("hello"));
       yield* problem(true);
       yield* workflows.signal({ runId: held.runId, wait: "go" }, "go on", { id: "s1" });
       yield* workflows.waitFor(held.runId, (run) => run.status === "completed");

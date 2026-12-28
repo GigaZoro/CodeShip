@@ -53,6 +53,7 @@ import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
+import { makeReportedChanges } from "./testUtils/fileWatches.ts";
 import {
   saveClaudeOAuthToken,
   claudeOAuthTokenExpiry,
@@ -3752,8 +3753,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
 
 it.live.skipIf(!symlinksSupported)(
   "reloads a symlinked settings file after its target directory is replaced",
-  () =>
-    Effect.gen(function* () {
+  () => {
+    const { rename, save, wrapFileSystem } = makeReportedChanges();
+    return Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -3781,7 +3783,7 @@ it.live.skipIf(!symlinksSupported)(
         `{ "responseStreamingMode": "turn", "defaultAutoPull": true }`,
       );
       yield* fs.rename(active, path.join(dotfiles, "previous"));
-      yield* fs.rename(restored, active);
+      yield* rename(restored, active);
 
       const restoredSettings = yield* changes.pipe(
         Stream.filter((settings) => settings.defaultAutoPull),
@@ -3789,10 +3791,7 @@ it.live.skipIf(!symlinksSupported)(
       );
       assert.isTrue(Option.isSome(restoredSettings));
 
-      yield* fs.writeFileString(
-        path.join(active, "settings.json"),
-        `{ "responseStreamingMode": "paragraph" }`,
-      );
+      yield* save(path.join(active, "settings.json"), `{ "responseStreamingMode": "paragraph" }`);
 
       const reloaded = yield* changes.pipe(
         Stream.filter((settings) => settings.responseStreamingMode === "paragraph"),
@@ -3802,9 +3801,16 @@ it.live.skipIf(!symlinksSupported)(
     }).pipe(
       Effect.scoped,
       // @effect-diagnostics-next-line multipleEffectProvide:off -- the settings layer reads the Node services provided below.
-      Effect.provide(layerServerSettings()),
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provide(
+            Layer.effect(FileSystem.FileSystem, Effect.map(FileSystem.FileSystem, wrapFileSystem)),
+          ),
+        ),
+      ),
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    ),
+    );
+  },
 );
 
 it.effect.skipIf(!symlinksSupported)(
