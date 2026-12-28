@@ -1082,9 +1082,6 @@ const launchThread =
           yield* Effect.serviceOption(AccountRouting.AccountRouting),
           modelSelection.quotaAwareAuto ? context.threads.previewQuotaRoute : undefined,
         );
-      // Another machine's delegate_task child: judged by this machine's memory, which runs it.
-      if (!replaying && delegatedFrom !== undefined)
-        yield* OrchestrationMcp.requireMemoryForDelegation(yield* MemoryAdmission.MemoryAdmission);
       const nonImplementationDelegatedRole =
         delegatedFrom !== undefined && isNonImplementationDelegatedRole(input.delegatedRole)
           ? delegatedRoleTag(input.delegatedRole)
@@ -1103,6 +1100,10 @@ const launchThread =
       ) {
         let startedRuntimeMode = launchRuntimeMode;
         if (!replaying) {
+          if (delegatedFrom !== undefined)
+            yield* OrchestrationMcp.requireMemoryForDelegation(
+              yield* MemoryAdmission.MemoryAdmission,
+            );
           const providers = modelSelection.quotaAwareAuto
             ? []
             : yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
@@ -1234,42 +1235,33 @@ const launchThread =
         !(caller === undefined && linkOrigin !== undefined) &&
         (input.message !== undefined || attachments.length > 0);
       let queuedReason: string | undefined;
-      const result = !needsRepoSlot
+      const result = replaying
         ? yield* performLaunch(undefined)
-        : input.capExemption !== undefined
-          ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-              admission: yield* Effect.serviceOption(
-                RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-              ),
-              projectId,
-              exempt: true,
-              ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
-              ...priorityFields,
-              use: () => performLaunch(input.capExemption),
-            })
-          : yield* withRepoSlotOrUserRequest({
-              admission: yield* Effect.serviceOption(
-                RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-              ),
-              projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
-              projectId,
-              ...(strategy?.type === "worktree" ? { createsWorktree: true } : {}),
-              ...(workspaceStrategy?.type === "existing_worktree"
-                ? { checkoutPath: workspaceStrategy.worktreePath }
-                : {}),
-              ...priorityFields,
-              caller,
-              runId: caller?.activeRunId ?? null,
-              use: (bypass) => performLaunch(bypass),
-              ...(holdsAtCap
-                ? {
-                    hold: (reason: string) => {
-                      queuedReason = reason;
-                      return performLaunch(undefined, true);
-                    },
-                  }
-                : {}),
-            });
+        : yield* withRepoSlotOrUserRequest({
+            admission: yield* Effect.serviceOption(
+              RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+            ),
+            projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+            projectId,
+            needsRepoSlot,
+            capExemption: input.capExemption,
+            ...(strategy?.type === "worktree" ? { createsWorktree: true } : {}),
+            ...(workspaceStrategy?.type === "existing_worktree"
+              ? { checkoutPath: workspaceStrategy.worktreePath }
+              : {}),
+            ...priorityFields,
+            caller,
+            runId: caller?.activeRunId ?? null,
+            use: (bypass) => performLaunch(bypass),
+            ...(holdsAtCap
+              ? {
+                  hold: (reason: string) => {
+                    queuedReason = reason;
+                    return performLaunch(undefined, true);
+                  },
+                }
+              : {}),
+          });
       const thread = result.projection.thread;
       // A concurrent request can accept the key after the shell lookup.
       if (claim !== undefined || input.clientRequestId !== undefined)

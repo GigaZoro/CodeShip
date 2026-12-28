@@ -65,7 +65,7 @@ const peerFailurePolicies = {
   thread_credential_required: retryableRefusal,
   target_required: retryableRefusal,
   memory_short: retryableRefusal,
-  disk_full: refused,
+  disk_full: retryableRefusal,
   repo_capacity_full: retryableRefusal,
   passive_intent_cannot_land: retryableRefusal,
   landing_not_allowed: retryableRefusal,

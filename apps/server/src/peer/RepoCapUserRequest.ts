@@ -1,5 +1,6 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { RepoCapBypass, RepoCapExemption } from "@t3tools/contracts/repoCap";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadShell,
@@ -9,6 +10,7 @@ import * as Option from "effect/Option";
 
 import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 
 /** Launch links followed back to a human before giving up; a real chain is a few hops. */
@@ -94,16 +96,20 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
       /** The checkout the new work runs in, when it is not its project's root. */
       readonly checkoutPath?: string | null;
       readonly createsWorktree?: boolean;
+      readonly needsRepoSlot?: boolean;
+      readonly capExemption?: RepoCapExemption | undefined;
       readonly caller: ShellOrigin | undefined;
       readonly runId: RunId | null;
       readonly hold?: (reason: string) => Effect.Effect<A, E, R>;
       readonly use: (
-        bypass: "user_requested" | undefined,
+        bypass: RepoCapBypass | undefined,
         decision?: RepoConcurrencyAdmission.RepoConcurrencyDecision,
       ) => Effect.Effect<A, E, R>;
     } & RepoConcurrencyAdmission.RepoConcurrencyPriorityFields,
   ): Effect.fn.Return<A, E | OrchestratorMcpFailure, R> {
-    if (Option.isNone(input.admission)) return yield* input.use(undefined);
+    const bypass = input.needsRepoSlot === false ? undefined : input.capExemption;
+    if (Option.isNone(input.admission)) return yield* input.use(bypass);
+    const admission = input.admission.value;
     const priorityFields: RepoConcurrencyAdmission.RepoConcurrencyPriorityFields =
       input.priority === "blocker"
         ? { priority: "blocker", scopeKey: input.scopeKey }
@@ -114,12 +120,36 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
       ...(input.caller === undefined ? {} : { requesterThreadId: input.caller.id }),
       ...priorityFields,
     };
+    // A seat exemption cannot make room for a checkout. Keep its disk claim through dispatch.
+    if (input.needsRepoSlot === false || bypass !== undefined) {
+      const launch = Effect.gen(function* () {
+        if (input.createsWorktree) {
+          const refusal = yield* admission.checkDisk({
+            projectId: input.projectId,
+            createsWorktree: true,
+          });
+          if (refusal) return yield* RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal);
+        }
+        return yield* input.use(bypass);
+      });
+      if (bypass === undefined)
+        return yield* input.createsWorktree
+          ? HostResources.withNewWorkspaceDiskReservation(launch)
+          : launch;
+      return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+        admission: input.admission,
+        projectId: input.projectId,
+        exempt: true,
+        ...requester,
+        use: () => launch,
+      });
+    }
     // Check user-requested status before a blocker refusal can persist a phantom reservation.
     const precheckedUserRequested =
       input.priority === "blocker" && input.caller !== undefined
         ? yield* isUserRequestedLaunch(input.projections, input.caller, input.runId)
         : undefined;
-    const reserved = yield* input.admission.value.withReservation(
+    const reserved = yield* admission.withReservation(
       {
         projectId: input.projectId,
         ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),

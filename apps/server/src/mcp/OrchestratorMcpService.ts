@@ -6100,34 +6100,27 @@ const make = Effect.gen(function* () {
           }
           // A child on a named machine takes no seat here: that machine admits or declines it.
           const { taskId, prepareChildRun } =
-            !needsRepoSlot || explicitEnvironmentId !== undefined
+            isRetryOfAcceptedDelegation || explicitEnvironmentId !== undefined
               ? yield* dispatchDelegation(undefined, nonGitWorktree)
-              : input.capExemption !== undefined
-                ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-                    admission: repoConcurrencyAdmission,
-                    projectId: input.target?.projectId ?? parent.thread.projectId,
-                    exempt: true,
-                    requesterThreadId: parent.thread.id,
-                    ...priorityFields,
-                    use: () => dispatchDelegation(input.capExemption, nonGitWorktree),
-                  })
-                : yield* withRepoSlotOrUserRequest({
-                    admission: repoConcurrencyAdmission,
-                    projections,
-                    projectId: input.target?.projectId ?? parent.thread.projectId,
-                    delegatingThreadId: parent.thread.id,
-                    ...(input.isolation === "worktree" ? { createsWorktree: true } : {}),
-                    // A local shared child of this project works in its parent's checkout; an
-                    // isolated one gets a worktree of the project's own repository.
-                    ...(foreignProjectId === undefined && input.isolation !== "worktree"
-                      ? { checkoutPath: parent.thread.worktreePath }
-                      : {}),
-                    ...priorityFields,
-                    caller: parent.thread,
-                    runId: parentRun.id,
-                    use: (bypass) => dispatchDelegation(bypass, nonGitWorktree),
-                    hold: () => dispatchDelegation(undefined, nonGitWorktree, true),
-                  });
+              : yield* withRepoSlotOrUserRequest({
+                  admission: repoConcurrencyAdmission,
+                  projections,
+                  projectId: worktreeProjectId,
+                  needsRepoSlot,
+                  capExemption: input.capExemption,
+                  delegatingThreadId: parent.thread.id,
+                  ...(input.isolation === "worktree" ? { createsWorktree: true } : {}),
+                  // A local shared child of this project works in its parent's checkout; an
+                  // isolated one gets a worktree of the project's own repository.
+                  ...(foreignProjectId === undefined && input.isolation !== "worktree"
+                    ? { checkoutPath: parent.thread.worktreePath }
+                    : {}),
+                  ...priorityFields,
+                  caller: parent.thread,
+                  runId: parentRun.id,
+                  use: (bypass) => dispatchDelegation(bypass, nonGitWorktree),
+                  hold: () => dispatchDelegation(undefined, nonGitWorktree, true),
+                });
           if (prepareChildRun !== undefined) yield* prepareChildRun;
           return { scope, parentRun, taskId, existingForScopeKey: false };
         });

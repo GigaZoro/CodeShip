@@ -3637,6 +3637,65 @@ it.effect(
   },
 );
 
+it.effect.each([
+  { name: "linked review", linked: true, params: { delegatedRole: "review" } },
+  { name: "passive thread", linked: false, params: { intent: "research" } },
+  { name: "exempt thread", linked: false, params: { capExemption: "incident" } },
+])(
+  "t3_thread_launch refuses the $name worktree before dispatch on a full disk",
+  ({ linked, params }) =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        client: { linked },
+      });
+      let full = true;
+      const dependencies = Layer.merge(
+        harness.dependencies,
+        RepoConcurrencyAdmission.layerTest({
+          checkDisk: (input) =>
+            full ? RepoConcurrencyAdmissionTestkit.refuseNewWorktree(input) : Effect.undefined,
+        }),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const launch = () =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId: harness.projectId,
+            clientRequestId: "disk-test",
+            title: "Check disk",
+            workspaceStrategy: { type: "worktree", baseRef: "main" },
+            ...(linked
+              ? {
+                  delegatedFrom: {
+                    environmentId: EnvironmentId.make("env:peer"),
+                    threadId: ThreadId.make("thread:parent"),
+                    title: "Parent",
+                  },
+                }
+              : {}),
+            ...params,
+          } as never)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      const chunks = yield* launch();
+      expect(launched).toHaveLength(0);
+      expect(chunks.at(-1)?.result).toMatchObject({ code: "disk_full", freeBytes: 1234 });
+      full = false;
+      const accepted = (yield* launch()).at(-1)?.result;
+      expect(accepted).toMatchObject({ projectId: harness.projectId });
+      full = true;
+      expect((yield* launch()).at(-1)?.result).toEqual(accepted);
+    }),
+);
+
 it.effect(
   "t3_thread_launch enforces the repo concurrency cap while honoring exemptions, replays, and linked read-only delegates",
   () =>

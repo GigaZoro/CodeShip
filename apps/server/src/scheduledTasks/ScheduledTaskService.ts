@@ -1044,6 +1044,7 @@ const UNSUCCESSFUL_RUN_ERRORS = {
 } as const;
 
 const promptMessageId = (fireKey: string) => MessageId.make(`scheduled-task-message:${fireKey}`);
+const launchCommandId = (fireKey: string) => CommandId.make(`scheduled-task:${fireKey}`);
 
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 
@@ -3456,6 +3457,7 @@ export const layer = Layer.effect(
         readonly dispatched: Ref.Ref<boolean>;
       },
       fire?: ScheduledFire,
+      checked?: CheckedOccurrence,
     ) {
       const trigger = typeof source === "string" ? source : "manual";
       // Read before reserving: nothing between the reservation and its release may fail.
@@ -3617,6 +3619,34 @@ export const layer = Layer.effect(
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
         }
+        // Run now and webhooks skip the timer's seat checks. A webhook recovered after
+        // dispatch reuses its receipt, so it needs no new checkout.
+        const webhookKey =
+          webhook === undefined ? undefined : `${active.id}:webhook:${webhook.deliveryId}`;
+        const workspace = workspaceOf(active);
+        if (
+          "createsWorktree" in workspace &&
+          Option.isSome(repoConcurrencyAdmission) &&
+          (webhookKey === undefined ||
+            !(yield* threadManagement.hasReceipt(launchCommandId(webhookKey))))
+        ) {
+          const refusal = yield* repoConcurrencyAdmission.value.checkDisk(workspace);
+          if (refusal) {
+            if (fire !== undefined) {
+              yield* recordRepoCapacityDeferral(active, fire, refusal, checked);
+              return { task: active, threadId: null, dispatchFailed: false };
+            }
+            const { code, message } =
+              RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusal);
+            if (webhook !== undefined)
+              return yield* new WebhookDeliverySkipped({ reason: `${code}: ${message}` });
+            return yield* new ScheduledTaskError({
+              taskId: active.id,
+              reason: "disk_full",
+              message,
+            });
+          }
+        }
         const scheduledFor =
           trigger === "scheduled" ? (fire?.scheduledFor ?? active.nextRunAt) : null;
         const started = {
@@ -3715,11 +3745,8 @@ export const layer = Layer.effect(
         // Set only once the mark committed, so a rolled-back attempt's error path cannot finish a
         // delivered run it never took over.
         runRecordId = begun.runId;
-        const fireKey =
-          webhook === undefined
-            ? launchKey(runRecordId)
-            : `${active.id}:webhook:${webhook.deliveryId}`;
-        const commandId = CommandId.make(`scheduled-task:${fireKey}`);
+        const fireKey = webhookKey ?? launchKey(runRecordId);
+        const commandId = launchCommandId(fireKey);
         const messageId = promptMessageId(fireKey);
         yield* insertRunRecord({
           id: runRecordId,
@@ -4093,7 +4120,7 @@ export const layer = Layer.effect(
         }),
         (reserved) =>
           reserved
-            ? Effect.scoped(run)
+            ? HostResources.withWorkspaceDiskReservation(Effect.scoped(run))
             : trigger !== "scheduled"
               ? Effect.fail(taskError("Schedule task is already running.", { taskId: task.id }))
               : Effect.succeed({ task, threadId: null, dispatchFailed: false }),
@@ -5272,7 +5299,7 @@ export const layer = Layer.effect(
           return yield* runWithRepoCapacitySlot(
             task,
             fire,
-            () => runTask(task, "scheduled", undefined, { ...fire, check }),
+            () => runTask(task, "scheduled", undefined, { ...fire, check }, checked),
             checked,
           );
         }

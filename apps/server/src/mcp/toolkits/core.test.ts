@@ -3382,6 +3382,13 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
 
 it.effect.each([
   {
+    scenario: "passes a disk refusal back to the caller",
+    tasks: [Schema.decodeSync(ScheduledTask)(scheduledTask("task-webhook", "full-access"))],
+    error: new ScheduledTaskError({ message: "Disk is full", reason: "disk_full" }),
+    code: "disk_full",
+    message: "Disk is full",
+  },
+  {
     scenario: "explains why a webhook task cannot run manually",
     tasks: [
       {

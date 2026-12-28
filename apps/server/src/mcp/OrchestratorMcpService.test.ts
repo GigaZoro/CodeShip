@@ -15827,6 +15827,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const runDelegate = (input: {
           readonly activeCount: number;
           readonly hasReceipt?: boolean;
+          readonly diskFull?: boolean;
           readonly role?: "implementation" | "review" | "research" | "design";
           readonly interactionMode?: "default" | "plan";
           readonly capExemption?: "broken_main" | "incident";
@@ -15835,7 +15836,11 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly targetEnvironmentId?: EnvironmentId;
           readonly memoryShort?: boolean;
           /** What the named machine answers instead of starting the task. */
-          readonly remoteRefusal?: "repo_capacity_full" | "memory_short" | "provider_unavailable";
+          readonly remoteRefusal?:
+            | "repo_capacity_full"
+            | "memory_short"
+            | "disk_full"
+            | "provider_unavailable";
           /** Who wrote the message that began the parent's turn; unset leaves no projection store. */
           readonly turnStartedBy?: "person" | "agent";
           readonly isolation?: "shared" | "worktree";
@@ -15903,6 +15908,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               NodeServices.layer,
               ServerSettings.layerTest(),
               RepoConcurrencyAdmission.layerTest({
+                ...(input.diskFull && {
+                  checkDisk: RepoConcurrencyAdmissionTestkit.refuseNewWorktree,
+                }),
                 withReservation: (reservation, use) =>
                   Effect.gen(function* () {
                     seenReservations.push(reservation);
@@ -16083,6 +16091,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               seenReservations,
             };
           });
+
+        const fullDisk = { activeCount: 4, diskFull: true, role: "review" as const };
+        for (const request of [
+          { ...fullDisk, memoryShort: true },
+          { ...fullDisk, role: "implementation" as const, capExemption: "incident" as const },
+        ]) {
+          const refused = yield* runDelegate(request);
+          assert.equal(refused.localDispatches, 0);
+          assert.equal(refused.outcome._tag, "Failure");
+          if (refused.outcome._tag === "Failure")
+            assert.deepInclude(refused.outcome.failure, { code: "disk_full", freeBytes: 1234 });
+        }
+        assert.equal((yield* runDelegate({ ...fullDisk, isolation: "shared" })).localDispatches, 1);
+        assert.equal((yield* runDelegate({ ...fullDisk, hasReceipt: true })).localDispatches, 1);
 
         // 3/4 active -> 4th implementation task proceeds to dispatch without non-impl tags.
         const fourth = yield* runDelegate({ activeCount: 3 });
@@ -16363,6 +16385,15 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           assert.equal(declinedThere.outcome.failure.gateFailure, "machine_full");
         }
         assert.deepEqual(declinedThere.checkedCheckouts, []);
+        const diskRefusal = yield* runDelegate({
+          ...fullDisk,
+          targetEnvironmentId: peerEnvId,
+          remoteRefusal: "disk_full",
+        });
+        assert.equal(diskRefusal.remoteDelegations.length, 1);
+        assert.equal(diskRefusal.outcome._tag, "Failure");
+        if (diskRefusal.outcome._tag === "Failure")
+          assert.equal(diskRefusal.outcome.failure.code, "disk_full");
         const shortThere = yield* runDelegate({
           activeCount: 0,
           targetEnvironmentId: peerEnvId,

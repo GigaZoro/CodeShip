@@ -31,6 +31,8 @@ import * as Tracer from "effect/Tracer";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { refuseNewWorktree } from "../peer/RepoConcurrencyAdmission.testkit.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   UpdateDrain,
@@ -329,6 +331,7 @@ const withService = <A, E>(
     };
     readonly beforeDispatch?: Effect.Effect<void>;
     readonly completedLaunches?: Set<string>;
+    readonly acceptedCommand?: string;
     readonly failLaunches?: { remaining: number };
     readonly gate?: Deferred.Deferred<void>;
     readonly gateForTask?: (input: LaunchInput) => Deferred.Deferred<void> | undefined;
@@ -338,6 +341,7 @@ const withService = <A, E>(
     readonly policy?: ManagedPolicyDocument;
     readonly runConditionCheck?: Layer.Layer<RunConditionCheck.RunConditionCheck>;
     readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
+    readonly checkDisk?: RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]["checkDisk"];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -377,6 +381,7 @@ const withService = <A, E>(
               }),
           }),
       Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+        isNonGitProject: () => Effect.succeed(false),
         launch: (input) =>
           Effect.gen(function* () {
             if (options.beforeDispatch) yield* options.beforeDispatch;
@@ -403,7 +408,9 @@ const withService = <A, E>(
         namedProjectsRoot: "/projects",
         isScratchProject: () => Effect.succeed(false),
       }),
-      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        hasReceipt: (commandId) => Effect.succeed(commandId === options.acceptedCommand),
+      }),
       layerSharedTaskDependencies([], undefined, options.runConditionCheck),
       Layer.mock(SecretRequests.SecretRequests)({
         consume: ({ ref }) => {
@@ -422,6 +429,9 @@ const withService = <A, E>(
       MemoryAdmission.layerTest(),
       ManagedPolicy.layerTest(options.policy),
       options.accountRouting ?? Layer.empty,
+      options.checkDisk
+        ? RepoConcurrencyAdmission.layerTest({ checkDisk: options.checkDisk })
+        : Layer.empty,
     );
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -439,6 +449,39 @@ const withService = <A, E>(
         : Layer.succeed(SqlClient.SqlClient, options.sql),
     ),
   );
+
+it.effect("a webhook worktree refused on a full disk can be redelivered", () => {
+  let full = true;
+  return withService(
+    ({ service, launches }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          yield* webhookTaskInput({ workspaceStrategy: { type: "worktree", baseRef: "main" } }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const request = requestFor(task, { relayDeliveryId: "disk-retry" });
+        yield* waitForSpan(
+          service.triggerWebhook(request),
+          "ScheduledTaskService.runWebhookDelivery",
+        );
+        assert.equal(yield* Queue.size(launches), 0);
+        assert.equal((yield* service.listRuns({ id: task.id })).runs.length, 0);
+        assert.include(
+          (yield* service.listWebhookDeliveries({ id: task.id })).deliveries[0]?.error ?? "",
+          "disk_full",
+        );
+        full = false;
+        yield* waitForSpan(
+          service.triggerWebhook(request),
+          "ScheduledTaskService.runWebhookDelivery",
+        );
+        assert.equal(yield* Queue.size(launches), 1);
+      }),
+    {
+      checkDisk: (input) => (full ? refuseNewWorktree(input) : Effect.undefined),
+    },
+  );
+});
 
 it.effect("a delivery runs without a run condition, even one stored for the task", () =>
   Effect.gen(function* () {
@@ -1641,7 +1684,7 @@ it.effect("recovers a persisted coalescing window after restarting the service",
   );
 });
 
-it.effect("a window dispatch that shutdown cuts mid-launch is replayed after the restart", () =>
+it.effect("an accepted worktree webhook replays after restart even on a full disk", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const workers = new Map<string, Effect.Effect<void>>();
@@ -1650,6 +1693,7 @@ it.effect("a window dispatch that shutdown cuts mid-launch is replayed after the
         Effect.gen(function* () {
           const { task } = yield* service.upsert(
             yield* webhookTaskInput({
+              workspaceStrategy: { type: "worktree", baseRef: "main" },
               schedule: {
                 type: "webhook",
                 dedupe: { coalesceKey: "{{headers.content-type}}", coalesceWindowSeconds: 10 },
@@ -1678,10 +1722,16 @@ it.effect("a window dispatch that shutdown cuts mid-launch is replayed after the
             `,
             [{ state: "running", run_count: 0 }],
           );
-          yield* restartedWorkers.get("webhook-coalescing")!;
+          yield* drainPendingDispatch(restartedWorkers);
+          assert.equal(yield* Queue.size(launches), 1);
           return yield* Queue.take(launches);
         }),
-      { sql, workers: restartedWorkers },
+      {
+        sql,
+        workers: restartedWorkers,
+        checkDisk: refuseNewWorktree,
+        acceptedCommand: first.commandId,
+      },
     );
     assert.equal(replayed.commandId, first.commandId);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

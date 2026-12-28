@@ -1337,6 +1337,7 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
      * A save refused for its witness, which the caller can fix in what it sends, or for an
      * `expectedRevision` the stored task has moved past, which the caller fixes by reloading, or
      * for none on a stored task, which the caller fixes by sending the revision it read.
+     * A manual worktree start refused for disk space can reuse its request key.
      */
     reason: Schema.optional(
       Schema.Literals([
@@ -1344,6 +1345,7 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
         "witness_unconfirmed",
         "revision_conflict",
         "revision_required",
+        "disk_full",
       ]),
     ),
     cause: Schema.optional(Schema.Defect()),

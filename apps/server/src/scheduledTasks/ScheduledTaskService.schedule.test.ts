@@ -63,6 +63,7 @@ import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { refuseNewWorktree } from "../peer/RepoConcurrencyAdmission.testkit.ts";
 import { UpdateDrain } from "../cloud/updateDrain.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
@@ -3115,6 +3116,45 @@ it.effect("checks a passive schedule's bound thread on save and again after reta
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("refuses a manual worktree start on a full disk without consuming the request key", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    let full = true;
+    let launches = 0;
+    const layer = runHistoryLayer(
+      () =>
+        Effect.sync(() => {
+          launches++;
+          return { threadId: ThreadId.make("thread-retry"), resumed: false } as never;
+        }),
+      Layer.empty,
+      MemoryAdmission.layerTest(),
+      layerSharedTaskDependencies(),
+      undefined,
+      RepoConcurrencyAdmission.layerTest({
+        checkDisk: (input) => (full ? refuseNewWorktree(input) : Effect.undefined),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Fresh", { workspaceStrategy: { type: "worktree", baseRef: "main" } }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const input = { id: task.id, requestKey: "try-again" };
+      const result = yield* service.runNow(input).pipe(Effect.result);
+      expect(launches).toBe(0);
+      expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "disk_full" } });
+      expect((yield* service.listRuns({ id: task.id })).runs).toHaveLength(0);
+      full = false;
+      const accepted = yield* service.runNow(input);
+      full = true;
+      expect((yield* service.runNow(input)).threadId).toBe(accepted.threadId);
+      expect(launches).toBe(1);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("admits a run bound to a thread as a wake of that thread", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
@@ -3705,6 +3745,22 @@ it.effect.each([
     reviewSkip: "disk_full",
   },
   {
+    name: "plan mode on a full disk",
+    seats: 4,
+    shortage: null,
+    interactionMode: "plan",
+    reviewOutcome: "skipped",
+    reviewSkip: "disk_full",
+  },
+  {
+    name: "incident exemption on a full disk",
+    seats: 4,
+    shortage: null,
+    capExemption: "incident",
+    reviewOutcome: "skipped",
+    reviewSkip: "disk_full",
+  },
+  {
     name: "plan mode on a full machine",
     seats: 0,
     shortage: null,
@@ -3714,7 +3770,17 @@ it.effect.each([
   },
 ])(
   "admits scheduled review work according to its purpose with $name",
-  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode, intent, slowCheck }) =>
+  ({
+    seats,
+    shortage,
+    reviewOutcome,
+    reviewSkip,
+    mode,
+    interactionMode,
+    intent,
+    slowCheck,
+    capExemption,
+  }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const projectId = ProjectId.make("project-run-history");
@@ -3813,11 +3879,15 @@ it.effect.each([
         const { task: reviewer } = yield* service.upsert(
           yield* historyTask("PolyBot PR Reviewer", {
             schedule,
+            ...(reviewSkip === "disk_full" &&
+              intent === undefined && {
+                workspaceStrategy: { type: "worktree", baseRef: "main" },
+              }),
             ...(mode === "shadow" && !slowCheck
               ? {}
               : { runCondition: { command: "node review.mjs needs-run" } }),
             ...(interactionMode === undefined ? {} : { interactionMode }),
-            ...(intent === undefined ? { capExemption: "drain" } : { intent }),
+            ...(intent === undefined ? { capExemption: capExemption ?? "drain" } : { intent }),
           }),
           ScheduledTaskService.CHANGED_IN_APP,
         );

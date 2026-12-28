@@ -398,7 +398,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         .pipe(
           Effect.mapError(
             (error) =>
-              new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
+              new OrchestratorMcpFailure({
+                code: error.reason === "disk_full" ? error.reason : "orchestration_error",
+                message: error.message,
+              }),
           ),
         );
       return {

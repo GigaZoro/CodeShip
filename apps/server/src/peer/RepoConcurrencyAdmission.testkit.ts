@@ -16,6 +16,16 @@ export const repoAtCap: RepoConcurrencyDecision = {
   breakdown: [{ environmentId: "local", label: "local", count: 4 }],
 };
 
+export const refuseNewWorktree = ({ createsWorktree }: RepoConcurrencyCheckInput) =>
+  Effect.succeed(
+    createsWorktree
+      ? {
+          ...repoAtCap,
+          diskShortage: { volume: "worktree" as const, freeBytes: 1234 },
+        }
+      : undefined,
+  );
+
 /**
  * An admission with room for `slots.free` more starts, as a repository near its cap has: each
  * start it admits takes one, and with none free it refuses with `repoAtCap`.
