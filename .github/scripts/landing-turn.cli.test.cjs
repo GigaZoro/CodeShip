@@ -1,12 +1,13 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const {
   overlappingWorktrees,
-  testing: { rebaseOnto, withPrivateCheckout },
+  testing: { rebaseOnto, sweepCheckouts, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { land, main, pushChecked } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -136,7 +137,110 @@ test("a command given an argument it does not take is refused before it takes th
   }
 });
 
-test("a landing below the free-space floor ends at once, naming the volume and its free space", async (t) => {
+test("two processes cannot spend the same free space and exit releases the claim", async () => {
+  const { root } = setup();
+  try {
+    const helper = require.resolve("../../packages/shared/src/workspaceCapacity.ts");
+    const { claimWorkspaceCapacity } = require(helper);
+    const folder = path.join(root, "claims");
+    const demands = [{ id: "shared", freeBytes: 8, peakBytes: 4, rollbackBytes: 1 }];
+    const contender = () =>
+      execFileSync(
+        process.execPath,
+        [
+          "-e",
+          `
+        const { claimWorkspaceCapacity } = require(${JSON.stringify(helper)});
+        claimWorkspaceCapacity(${JSON.stringify(demands)}, new Map(), ${JSON.stringify(folder)}, new Map())
+          .then((low) => process.stdout.write(low ? "held" : "admitted"));
+      `,
+        ],
+        { encoding: "utf8", timeout: 30_000 },
+      );
+    const claims = new Map();
+    assert.equal(await claimWorkspaceCapacity(demands, claims, folder, new Map()), null);
+    try {
+      assert.equal(contender(), "held");
+    } finally {
+      await Promise.all(Array.from(claims.values(), (claim) => claim.release()));
+    }
+    assert.equal(contender(), "admitted");
+    assert.equal(contender(), "admitted");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("simultaneous landings keep private installs only until their own last use", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const first = clone("first");
+    const second = path.join(root, "second");
+    git(first, "worktree", "add", "-q", "-b", "second", second, "origin/main");
+    fs.writeFileSync(path.join(first, "package.json"), "{}\n");
+    commit(first, "first.txt");
+    commit(second, "second.txt");
+    const firstHead = git(first, "rev-parse", "HEAD");
+    const secondHead = git(second, "rev-parse", "HEAD");
+    const marker = (directory) => path.join(directory, "node_modules", "owner");
+    const install = (directory, owner) => {
+      fs.mkdirSync(path.dirname(marker(directory)), { recursive: true });
+      fs.writeFileSync(marker(directory), owner);
+    };
+    const options = { remote: origin, warmLimit: 2 };
+    let firstInstall;
+    let secondInstall;
+    const failed = await land({
+      ...options,
+      cwd: first,
+      check: async (_turn, _base, _budget, directory) => {
+        firstInstall = directory;
+        install(directory, "first");
+        const other = await land({
+          ...options,
+          cwd: second,
+          check: (_turn, _base, _budget, otherDirectory) => {
+            secondInstall = otherDirectory;
+            assert.notEqual(otherDirectory, directory);
+            install(otherDirectory, "second");
+            return false;
+          },
+        });
+        assert.equal(other.status, "check-failed");
+        assert.equal(fs.readFileSync(marker(directory), "utf8"), "first");
+        assert.equal(fs.existsSync(secondInstall), false);
+        return false;
+      },
+    });
+    assert.equal(failed.status, "check-failed");
+    assert.equal(fs.existsSync(firstInstall), false);
+    let retryInstall;
+    const retry = await land({
+      ...options,
+      cwd: first,
+      check: (_turn, _base, _budget, directory) => {
+        retryInstall = directory;
+        assert.equal(fs.existsSync(marker(directory)), false);
+        install(directory, "retry");
+        return true;
+      },
+      finalize: ({ directory }) => {
+        assert.equal(fs.readFileSync(marker(directory), "utf8"), "retry");
+        return true;
+      },
+    });
+    assert.equal(retry.status, "landed");
+    assert.equal(fs.existsSync(retryInstall), false);
+    assert.equal(git(first, "rev-parse", "HEAD"), firstHead);
+    assert.equal(git(second, "rev-parse", "HEAD"), secondHead);
+    assert.equal(git(first, "status", "--porcelain"), "");
+    assert.equal(git(second, "status", "--porcelain"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing without space for its writes ends before taking a turn", async (t) => {
   const { root, origin, git, clone, commit } = setup();
   try {
     const dir = clone("lander");
@@ -149,11 +253,9 @@ test("a landing below the free-space floor ends at once, naming the volume and i
     // The clone has room; the cache folder the warm checkouts go in, not yet made, is on a nearly full volume.
     const cache = path.join(root, "cache");
     fs.mkdirSync(cache);
-    const statfs = (folder) => ({ bavail: (folder === cache ? 5.7 : 50) * 1024 ** 2, bsize: 1024 });
+    const statfs = (folder) => ({ bavail: folder === cache ? 1 : 50 * 1024 ** 2, bsize: 1024 });
     const cacheBefore = process.env.XDG_CACHE_HOME;
-    const floorBefore = process.env.T3_LANDING_MIN_FREE_BYTES;
     process.env.XDG_CACHE_HOME = cache;
-    delete process.env.T3_LANDING_MIN_FREE_BYTES;
     let code;
     try {
       code = await main(["land", "--local"], {
@@ -164,24 +266,54 @@ test("a landing below the free-space floor ends at once, naming the volume and i
     } finally {
       if (cacheBefore === undefined) delete process.env.XDG_CACHE_HOME;
       else process.env.XDG_CACHE_HOME = cacheBefore;
-      if (floorBefore === undefined) delete process.env.T3_LANDING_MIN_FREE_BYTES;
-      else process.env.T3_LANDING_MIN_FREE_BYTES = floorBefore;
     }
 
     assert.equal(code, 1);
-    assert.ok(
-      errors.includes(
-        `landing: only 5.7 GiB free on the volume of ${cache}, below the 10.0 GiB a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
-      ),
-      errors.join("\n"),
-    );
-    assert.deepEqual(JSON.parse(logs.at(-1)), {
-      status: "low-disk",
-      folder: cache,
-      freeBytes: 5.7 * 1024 ** 3,
-    });
+    assert.ok(errors.some((line) => line.includes(cache) && line.includes("rollback")));
+    const refusal = JSON.parse(logs.at(-1));
+    assert.equal(refusal.status, "low-disk");
+    assert.equal(refusal.folder, cache);
+    assert.equal(refusal.freeBytes, 1024);
+    assert.ok(refusal.requiredBytes > refusal.freeBytes);
     assert.equal(git(origin, "rev-parse", "main"), main_);
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing from a partial clone that lacks file versions reserves its space without them", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    const seed = clone("history");
+    commit(seed, "elsewhere.txt");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    const lander = path.join(root, "lander");
+    const url = pathToFileURL(origin).href;
+    git(root, "clone", "-q", "--filter=blob:none", "--no-checkout", url, lander);
+    git(lander, "sparse-checkout", "set", "--no-cone", "/*", "!/elsewhere.txt");
+    git(lander, "checkout", "-q", "main");
+    commit(lander, "change.txt");
+    // The file itself, without its version in the clone: Git then no longer counts it as left out.
+    fs.copyFileSync(path.join(seed, "elsewhere.txt"), path.join(lander, "elsewhere.txt"));
+    const sizes = spawnSync(
+      "git",
+      ["-C", lander, "ls-tree", "-r", "--format=%(objectsize)", "HEAD"],
+      {
+        env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+      },
+    );
+    assert.notEqual(sizes.status, 0, "the clone lacks a file version of its own commit");
+    const output = [];
+    for (const method of ["error", "log"])
+      t.mock.method(console, method, (line) => output.push(line));
+
+    const statfs = () => ({ bavail: 50 * 1024 ** 2, bsize: 1024 });
+    const code = await main(["land", "--local"], { cwd: lander, statfs, check: () => true });
+
+    assert.equal(code, 0, output.join("\n"));
+    assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -405,7 +537,7 @@ test("a partial clone's rebase that merges main's changes into every pick lands 
   }
 });
 
-test("landing lists a saved commit once with or without its checkout", () => {
+test("landing compares the last of 257 unmerged saves with or without a checkout", () => {
   const { root, git, clone, commit } = setup();
   try {
     const mine = clone("mine");
@@ -413,6 +545,7 @@ test("landing lists a saved commit once with or without its checkout", () => {
     const dir = path.join(root, "saved");
     git(mine, "worktree", "add", "-q", "-b", "saved", dir, base);
     commit(dir, "saved-only.txt");
+    const unrelated = git(dir, "rev-parse", "HEAD");
     commit(dir, "shared.txt");
     commit(mine, "shared.txt");
     const head = git(dir, "rev-parse", "HEAD");
@@ -420,13 +553,15 @@ test("landing lists a saved commit once with or without its checkout", () => {
     git(mine, "update-ref", ref, head);
     execFileSync("git", ["-C", mine, "update-ref", "--stdin"], {
       input: Array.from(
-        { length: 257 },
+        { length: 256 },
         (_, index) =>
-          `create refs/archive/t3-saved/${String(index).padStart(64, "0")}/${base} ${base}\n`,
+          `create refs/archive/t3-saved/${String(index).padStart(64, "0")}/${unrelated} ${unrelated}\n`,
       ).join(""),
       maxBuffer: GIT_OUTPUT_MAX_BYTES,
     });
-    const read = () => overlappingWorktrees({ cwd: mine, base });
+    const warnings = [];
+    const read = () =>
+      overlappingWorktrees({ cwd: mine, base, report: (message) => warnings.push(message) });
     assert.equal(read().length, 1);
     git(mine, "worktree", "remove", dir);
     assert.deepEqual(
@@ -435,6 +570,19 @@ test("landing lists a saved commit once with or without its checkout", () => {
     );
     git(mine, "update-ref", "-d", ref);
     assert.deepEqual(read(), []);
+    assert.deepEqual(warnings, []);
+    // Automatic idle saves insert `idle/` before the generation; overlap detection must recognize them too.
+    const automaticRef = `refs/archive/t3-saved/idle/${"b".repeat(64)}/${head}`;
+    git(mine, "update-ref", automaticRef, head);
+    assert.deepEqual(
+      read().map(({ files }) => files),
+      [["shared.txt"]],
+    );
+    assert.deepEqual(warnings, []);
+    git(mine, "update-ref", "-d", automaticRef);
+    git(mine, "update-ref", ref, unrelated);
+    read();
+    assert.ok(warnings.some((line) => /saved branch/.test(line)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -595,4 +743,103 @@ test("gate delivery can use an installed shim outside PATH and keeps the report 
   assert.equal(attempted.options.env?.T3_GATE_CLI ?? attempted.file, shim);
   assert.equal(attempted.args.join(" ").includes(shim), false);
   assert.equal(fs.readFileSync(path.join(folder, "0.json"), "utf8"), attempted.options.input);
+});
+
+test("sweepCheckouts removes incomplete private checkouts, orphan locks, and legacy warm slots while sparing live owners", async () => {
+  const { root, git, clone } = setup();
+  const mine = clone("mine");
+  const pool = path.join(root, "pool");
+  fs.mkdirSync(pool, { recursive: true });
+  let liveHolder = null;
+  try {
+    // 1. Interrupted private checkout whose .git file was already deleted during teardown.
+    const partialPrivate = `private-${randomUUID()}`;
+    const partialDir = path.join(pool, partialPrivate);
+    fs.mkdirSync(path.join(partialDir, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(partialDir, "node_modules", "leftover.js"), "x");
+    fs.writeFileSync(`${partialDir}.lock`, "");
+    fs.writeFileSync(`${partialDir}.dirty.tmp`, "{}");
+
+    // 2. Orphan private lock file whose directory was already removed.
+    const orphanPrivate = `private-${randomUUID()}`;
+    const orphanLock = path.join(pool, `${orphanPrivate}.lock`);
+    fs.writeFileSync(orphanLock, "");
+
+    // Abandoned private checkout that Git still has registered, as every killed landing leaves it.
+    const registeredDir = path.join(pool, `private-${randomUUID()}`);
+    git(mine, "worktree", "add", "--quiet", "--detach", registeredDir, "HEAD");
+    fs.writeFileSync(`${registeredDir}.lock`, "");
+
+    // 3. Unused legacy warm checkout folders 0 and 1.
+    const warm0 = path.join(pool, "0");
+    const warm1 = path.join(pool, "1");
+    git(mine, "worktree", "add", "--quiet", "--detach", warm0, "HEAD");
+    git(mine, "worktree", "add", "--quiet", "--detach", warm1, "HEAD");
+
+    // 4. Live private checkout whose lock is held by a running child process.
+    const livePrivate = `private-${randomUUID()}`;
+    const liveDir = path.join(pool, livePrivate);
+    const liveLock = path.join(pool, `${livePrivate}.lock`);
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.writeFileSync(path.join(liveDir, "busy.txt"), "alive");
+    liveHolder = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const { DatabaseSync } = require("node:sqlite");
+         const db = new DatabaseSync(process.argv[1], { timeout: 0 });
+         db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+         process.stdout.write("LOCKED\\n");
+         setInterval(() => {}, 1000);`,
+        liveLock,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    await new Promise((resolve, reject) => {
+      let out = "";
+      liveHolder.stdout.on("data", (chunk) => {
+        out += chunk.toString("utf8");
+        if (out.includes("LOCKED")) resolve();
+      });
+      liveHolder.once("exit", () => {
+        if (!out.includes("LOCKED")) reject(new Error("holder exited before locking"));
+      });
+    });
+
+    const fixedNow = () => 1_700_000_000_000;
+    await sweepCheckouts(mine, pool, fixedNow, 2);
+    assert.equal(fs.existsSync(partialDir), false);
+    assert.equal(fs.existsSync(`${partialDir}.lock`), false);
+    assert.equal(fs.existsSync(`${partialDir}.dirty.tmp`), false);
+    assert.equal(fs.existsSync(orphanLock), false);
+    assert.equal(fs.existsSync(registeredDir), false);
+    assert.equal(fs.existsSync(`${registeredDir}.lock`), false);
+    assert.equal(
+      git(mine, "worktree", "list", "--porcelain").includes(path.basename(registeredDir)),
+      false,
+    );
+    assert.equal(fs.existsSync(warm0), false);
+    assert.equal(fs.existsSync(warm1), false);
+    assert.equal(fs.existsSync(liveDir), true);
+    assert.equal(fs.existsSync(liveLock), true);
+
+    // Once the live owner is killed, the next sweep removes its private checkout and lock.
+    const exited = new Promise((resolve) => liveHolder.once("exit", () => resolve()));
+    liveHolder.kill("SIGKILL");
+    await exited;
+    liveHolder = null;
+
+    await sweepCheckouts(mine, pool, fixedNow, 2);
+    assert.equal(fs.existsSync(liveDir), false);
+    assert.equal(fs.existsSync(liveLock), false);
+  } finally {
+    if (liveHolder) {
+      try {
+        liveHolder.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
