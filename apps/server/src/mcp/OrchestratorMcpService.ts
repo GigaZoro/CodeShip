@@ -979,6 +979,9 @@ export const requireMemoryForDelegation = Effect.fn(
 const MEMORY_QUEUED_REASON =
   "Memory is short on this machine, so the task waits its turn and starts by itself once memory frees up.";
 
+const AUTO_QUEUED_REASON =
+  "Auto finds no account with verified room for the task. It holds no slot and starts by itself once an account has room.";
+
 /** The selection as its model runs it, with its options checked as requireOfferedOptions does. */
 const requireModelSelection = Effect.fn("OrchestratorMcpService.requireModelSelection")(function* (
   provider: ServerProvider,
@@ -3169,9 +3172,11 @@ const make = Effect.gen(function* () {
           ? statusRun.memoryAdmission?.diskFull
             ? "disk_full: Waiting for space to create a worktree. The task retries automatically."
             : MEMORY_QUEUED_REASON
-          : statusRun.queueHeldByRepoCap === true
-            ? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON
-            : undefined;
+          : statusRun.queueAutoBlockedAt !== undefined
+            ? AUTO_QUEUED_REASON
+            : statusRun.queueHeldByRepoCap === true
+              ? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON
+              : undefined;
     const derivedResult =
       task.result !== null
         ? task.result

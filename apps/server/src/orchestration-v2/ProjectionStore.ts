@@ -1502,6 +1502,14 @@ export interface ProjectionStoreV2Shape {
   readonly getRepoCapHeldRuns: (
     options?: RepoCapHeldRunsPageOptions,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
+  /**
+   * The queued runs that wait for an Auto route, or for an account Auto can use, and that only the
+   * server keeps waiting, across threads, oldest request first.
+   */
+  readonly getQueuedAutoRuns: () => Effect.Effect<
+    ReadonlyArray<OrchestrationV2Run>,
+    ProjectionStoreV2Error
+  >;
   /** The turns running or waiting on the user on these accounts, in chats not deleted. */
   readonly getRunsUnderwayOn: (
     instanceIds: ReadonlyArray<ProviderInstanceId>,
@@ -2536,6 +2544,9 @@ const RECOVERY_WORK_ITEM_TYPES = [
   "dynamic_tool",
   "thread_created",
 ] as const satisfies ReadonlyArray<OrchestrationV2TurnItem["type"]>;
+
+/** Queued runs waiting for an Auto route, across threads; far beyond any real backlog. */
+const QUEUED_AUTO_RUNS_LIMIT = 500;
 
 /** Sends waiting on the repository cap, across threads; far beyond any real backlog. */
 export const REPO_CAP_HELD_RUNS_LIMIT = 500;
@@ -9250,6 +9261,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         );
         const after = options?.after;
         // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
+        // A run that needs an Auto route takes no slot until it has one.
         const rows =
           after === undefined
             ? yield* sql<PayloadRow>`
@@ -9258,6 +9270,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
                   AND run.status = 'queued'
                   AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+                  AND json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS NOT 1
                   AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
                 ORDER BY run.requested_at, run.ordinal, run.run_id
                 LIMIT ${limit}
@@ -9268,6 +9281,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
                   AND run.status = 'queued'
                   AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+                  AND json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS NOT 1
                   AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
                   AND (run.requested_at, run.ordinal, run.run_id) > (
                     ${DateTime.formatIso(after.requestedAt)},
@@ -9277,6 +9291,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY run.requested_at, run.ordinal, run.run_id
                 LIMIT ${limit}
               `;
+        return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const getQueuedAutoRuns = Effect.fn("ProjectionStore.getQueuedAutoRuns")(
+      function* () {
+        // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
+        const rows = yield* sql<PayloadRow>`
+          SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
+          JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+          WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            AND run.status = 'queued'
+            AND (
+              json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS 1
+              OR json_extract(run.payload_json, '$.queueAutoBlockedAt') IS NOT NULL
+            )
+            AND (
+              json_extract(run.payload_json, '$.queueHeld') IS NOT 1
+              OR json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+            )
+            AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+          ORDER BY run.requested_at, run.ordinal, run.run_id
+          LIMIT ${QUEUED_AUTO_RUNS_LIMIT}
+        `;
         return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
@@ -12109,13 +12148,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND active.status IN ('preparing', 'starting', 'running', 'waiting')
               )
               AND NOT ${pendingRestartRetry}
-              -- A message the repository cap or an update drain holds starts by itself; settling cancels it.
+              -- A message the repository cap, an update drain or a missing Auto route keeps waiting
+              -- starts by itself; settling cancels it.
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs held
                 WHERE held.thread_id = t.thread_id AND held.status = 'queued'
                   AND (
                     json_extract(held.payload_json, '$.queueHeldByRepoCap') IS 1
                     OR json_extract(held.payload_json, '$.queueHeldByUpdateDrain') IS 1
+                    OR (
+                      json_extract(held.payload_json, '$.queueHeld') IS NOT 1
+                      AND (
+                        json_extract(held.payload_json, '$.queueNeedsAutoRoute') IS 1
+                        OR json_extract(held.payload_json, '$.queueAutoBlockedAt') IS NOT NULL
+                      )
+                    )
                   )
               )
               -- A provider-native subagent works on its parent's run, so only its task shows it working.
@@ -14775,6 +14822,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getRepoCapHeldRuns: readOnReader(getRepoCapHeldRuns),
+      getQueuedAutoRuns: readOnReader(getQueuedAutoRuns),
       getMemoryAdmissionQueue: readOnReader(getMemoryAdmissionQueue),
       getRunsUnderwayOn: readOnReader(getRunsUnderwayOn),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),

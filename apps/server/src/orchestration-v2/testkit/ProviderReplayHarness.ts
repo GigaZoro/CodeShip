@@ -8,6 +8,7 @@ import type { CheckpointRef } from "@t3tools/contracts/baseSchemas";
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { usageLimitRecoveryPatch } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -321,6 +322,8 @@ export function layerWithRegistry<Error>(
       McpSessionRegistry.McpSessionRegistry | ReviewAssignmentRegistry.ReviewAssignmentRegistry
     >;
     readonly providerRegistry?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
+    /** Checks a queued message's account before it starts, with switching on usage limits on. */
+    readonly queueAccounts?: Layer.Layer<AccountRouting.AccountRouting>;
     /** What a turn start rechecks an account Auto chose with. Without it, every such start fails. */
     readonly autoAccounts?: Layer.Layer<
       AccountRouting.AccountRouting | ProviderRegistry.ProviderRegistry
@@ -384,6 +387,9 @@ export function layerWithRegistry<Error>(
       ServerSettings.layerTest(
         {
           responseStreamingMode: "turn",
+          ...(options.queueAccounts === undefined
+            ? {}
+            : usageLimitRecoveryPatch("switch-and-resume")),
           ...(options.retryThreadsAfterNetworkErrors === undefined
             ? {}
             : { retryThreadsAfterNetworkErrors: options.retryThreadsAfterNetworkErrors }),
@@ -618,6 +624,7 @@ export function layerWithRegistry<Error>(
       Layer.mergeAll(
         AutoDecisionRecord.layer.pipe(Layer.provide(layerDatabase)),
         ...(options.providerRegistry === undefined ? [] : [options.providerRegistry]),
+        ...(options.queueAccounts === undefined ? [] : [options.queueAccounts]),
         layerCheckpointServiceProvided,
         CommandPolicy.layer,
         layerContextHandoffServiceProvided,

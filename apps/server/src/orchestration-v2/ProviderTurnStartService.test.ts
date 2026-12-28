@@ -8330,7 +8330,11 @@ function makeUsageLimitFailoverHarness(input: {
     readonly model: string;
     readonly mcpSignInsNeeded?: ReadonlyArray<string>;
     readonly onCredits?: boolean;
+    /** What a check of the account's funding finds; included unless given. */
+    readonly funding?: "unknown" | "metered";
   }>;
+  /** Starts the run on an Auto decision for its account. */
+  readonly auto?: boolean;
   readonly openUsageLimitInstances?: ReadonlySet<ProviderInstanceId>;
   readonly ensureUsageLimitInstances?: ReadonlySet<ProviderInstanceId>;
   readonly resumeUsageLimitInstances?: ReadonlySet<ProviderInstanceId>;
@@ -8453,6 +8457,23 @@ function makeUsageLimitFailoverHarness(input: {
     completedAt: null,
     checkpointId: null,
     contextHandoffId: null,
+    ...(input.auto
+      ? {
+          autoRoute: {
+            version: 1,
+            selection: { instanceId: accountA, model },
+            driver,
+            entitlement: "codex-plan",
+            workClass: "interactive",
+            decidedAt: "2026-11-27T00:00:00Z",
+            reason: "only_available",
+            alternative: null,
+            observedAt: null,
+            resetsAt: null,
+            inventory: "measured",
+          } as const,
+        }
+      : {}),
   };
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
@@ -8490,6 +8511,7 @@ function makeUsageLimitFailoverHarness(input: {
       id: threadId,
       projectId,
       title: "Failover test thread",
+      ...(input.auto ? { autoRouteOwnerRunId: runId } : {}),
       providerInstanceId: accountA,
       modelSelection: {
         instanceId: accountA,
@@ -8657,15 +8679,18 @@ function makeUsageLimitFailoverHarness(input: {
       recordedSilentRefusals.push(refusal);
     }),
   );
-  const accountsWithRoom = vi.fn(() =>
-    Effect.succeed(
-      (input.accountsWithRoom ?? []).map((candidate) => ({
-        instanceId: candidate.instanceId,
-        model: candidate.model,
-        mcpSignInsNeeded: candidate.mcpSignInsNeeded ?? [],
-        onCredits: candidate.onCredits ?? false,
-      })),
-    ),
+  const accountsWithRoom = vi.fn<AccountRouting.AccountRouting["Service"]["accountsWithRoom"]>(
+    ({ funding }) =>
+      Effect.succeed(
+        (input.accountsWithRoom ?? [])
+          .filter((candidate) => funding === undefined || candidate.funding === undefined)
+          .map((candidate) => ({
+            instanceId: candidate.instanceId,
+            model: candidate.model,
+            mcpSignInsNeeded: candidate.mcpSignInsNeeded ?? [],
+            onCredits: candidate.onCredits ?? false,
+          })),
+      ),
   );
   let historyCallCount = 0;
 
@@ -9715,31 +9740,75 @@ effectIt.effect(
     }),
 );
 
-effectIt.effect(
-  "falls through to the existing usage_limit failure when no alternate account has room",
-  () =>
-    Effect.gen(function* () {
-      const harness = makeUsageLimitFailoverHarness({
-        openUsageLimitInstances: new Set([ProviderInstanceId.make("codex-account-a")]),
-        accountsWithRoom: [
-          { instanceId: ProviderInstanceId.make("codex-account-a"), model: "gpt-5.4" },
-        ],
-      });
+const failoverAccounts = {
+  a: { instanceId: ProviderInstanceId.make("codex-account-a"), model: "gpt-5.4" },
+  b: { instanceId: ProviderInstanceId.make("codex-account-b"), model: "gpt-5.4" },
+  c: { instanceId: ProviderInstanceId.make("codex-account-c"), model: "gpt-5.4" },
+};
+const refusedByAccountA = new Set([failoverAccounts.a.instanceId]);
 
-      yield* harness.start;
+effectIt.effect.each<{
+  readonly name: string;
+  readonly input: Parameters<typeof makeUsageLimitFailoverHarness>[0];
+}>([
+  {
+    name: "no alternate account has room",
+    input: { openUsageLimitInstances: refusedByAccountA, accountsWithRoom: [failoverAccounts.a] },
+  },
+  {
+    name: "the alternate accounts have no verified plan funding",
+    input: {
+      openUsageLimitInstances: refusedByAccountA,
+      accountsWithRoom: [
+        { ...failoverAccounts.b, funding: "unknown" },
+        { ...failoverAccounts.c, funding: "metered" },
+      ],
+    },
+  },
+  // regression: AB#14894 the switch had no Auto decision, so the start refused itself as unfunded
+  {
+    name: "Auto chose the account and its session does not open",
+    input: {
+      auto: true,
+      openUsageLimitInstances: refusedByAccountA,
+      accountsWithRoom: [failoverAccounts.b],
+    },
+  },
+  {
+    name: "Auto chose the account and its thread does not start",
+    input: {
+      auto: true,
+      ensureUsageLimitInstances: refusedByAccountA,
+      accountsWithRoom: [failoverAccounts.b],
+    },
+  },
+  {
+    name: "Auto chose the account and its thread does not resume",
+    input: {
+      auto: true,
+      startedThread: {},
+      resumeUsageLimitInstances: refusedByAccountA,
+      accountsWithRoom: [failoverAccounts.b],
+    },
+  },
+])("falls through to the existing usage_limit failure when $name", ({ input }) =>
+  Effect.gen(function* () {
+    const harness = makeUsageLimitFailoverHarness(input);
 
-      expect(harness.openedInstances).toEqual([harness.accountA]);
-      expect(harness.startedTurns).toEqual([]);
-      expect(harness.events.some((event) => event.type === "thread.provider-switched")).toBe(false);
-      expect(harness.projection().runs[0]?.status).toBe("failed");
-      expect(harness.projection().turnItems).toMatchObject([
-        {
-          type: "error",
-          status: "failed",
-          failure: { class: "usage_limit", code: "usage_limit_reached" },
-        },
-      ]);
-    }),
+    yield* harness.start;
+
+    expect(harness.openedInstances).toEqual([harness.accountA]);
+    expect(harness.startedTurns).toEqual([]);
+    expect(harness.events.some((event) => event.type === "thread.provider-switched")).toBe(false);
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().turnItems).toMatchObject([
+      {
+        type: "error",
+        status: "failed",
+        failure: { class: "usage_limit", code: "usage_limit_reached" },
+      },
+    ]);
+  }),
 );
 
 effectIt.effect(
@@ -9819,7 +9888,7 @@ effectIt.effect(
       });
       yield* failoverHarness.start;
       expect(failoverHarness.accountsWithRoom).toHaveBeenCalledWith(
-        expect.objectContaining({ background: true }),
+        expect.objectContaining({ background: true, funding: "recovery" }),
       );
     }),
 );

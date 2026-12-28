@@ -125,7 +125,11 @@ export const make = Effect.gen(function* () {
         !runsAfter.some(
           (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
         );
-      if (lifted) blockedUntilMs.delete(run.id);
+      // Its new Auto route brings it back here at once; until then the line passes it by.
+      const needsRoute = runsAfter.some(
+        (candidate) => candidate.id === run.id && candidate.queueNeedsAutoRoute === true,
+      );
+      if (lifted || needsRoute) blockedUntilMs.delete(run.id);
       else if (
         dispatched.deferredByUpdateDrain !== true &&
         !runsAfter.some(
@@ -332,7 +336,7 @@ export const make = Effect.gen(function* () {
       }
       const held = ordered.filter(isHeldByRepoCap);
       const isBackingOff = (candidate: OrchestrationV2Run) =>
-        (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
+        candidate.queueNeedsAutoRoute === true || (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
       // On a chat with a change ready to land, the send that lands it goes ahead of its others.
       const drain = landsReadyChange
         ? yield* firstFromDrainSender(

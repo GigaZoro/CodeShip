@@ -174,6 +174,7 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
+import * as QueuedAutoRouteWorker from "./QueuedAutoRouteWorker.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -2621,6 +2622,7 @@ for (const scenario of [
           assert.isUndefined(queued.autoRoute);
           assert.equal(started?.status, "queued");
           assert.isTrue(started?.queueNeedsAutoRoute);
+          assert.isTrue(started?.queueHeldByRepoCap, "it keeps its place in line for a slot");
           assert.isUndefined(started?.autoRoute);
           assert.equal(started?.providerInstanceId, alternateInstanceId);
           return;
@@ -14636,11 +14638,12 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 "A stale Auto approval must leave the queued message held",
               );
             }
-            assert.isTrue(
-              (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-                (run) => run.id === queued.id,
-              )?.queueHeld,
+            const stillQueued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.id === queued.id,
             );
+            assert.equal(stillQueued?.status, "queued");
+            assert.isTrue(stillQueued?.queueNeedsAutoRoute);
+            assert.notEqual(stillQueued?.queueHeld, true, "only the server keeps it waiting");
             yield* orchestrator.dispatch(retry);
             const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
               (run) => run.id === queued.id,
@@ -14654,7 +14657,7 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           }
           if (mode === "edit-unverified-auto") {
             assert.equal(started.status, "queued");
-            assert.isTrue(started.queueHeld);
+            assert.notEqual(started.queueHeld, true, "only the server keeps it waiting");
             assert.isTrue(started.queueNeedsAutoRoute);
             assert.deepEqual(after.thread.modelSelection, {
               ...modelSelection,
@@ -14667,11 +14670,6 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               runId: queued.id,
               text: "edited queued follow-up",
               modelSelection: reroutedSelection,
-            });
-            yield* orchestrator.dispatch({
-              type: "queue.resume",
-              commandId: CommandId.make(`${threadId}:resume`),
-              threadId,
             });
             const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
               (run) => run.id === queued.id,
@@ -23720,49 +23718,52 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
         });
         return yield* wakeRunOf(threadId);
       });
-      /** Dispatches the way clients and server senders do: the account is chosen before admission. */
-      const dispatchRouted = Effect.fnUntraced(
-        function* (command: DispatchCommand, recorder?: DispatchRecorder) {
-          const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.dispatch(command, recorder);
-        },
-        Effect.provide(
-          ThreadManagementService.layer.pipe(
-            Layer.provide([
-              CommandReceiptStore.layer,
-              routingLayer,
-              Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
-                withAdmission: (effect) => effect,
-                select: ({ accepts, continuation, requiredOptions, routingConstraints }) =>
-                  Effect.gen(function* () {
-                    for (const provider of yield* readProviders) {
-                      // An ACP Registry account reports no usage.
-                      if ((provider.usageLimits?.windows[0]?.usedPercent ?? 0) >= 100) continue;
-                      const ways = continuation?.(provider) ?? [
-                        { requiredOptions, continues: () => true },
-                      ];
-                      const [selection] = ways.flatMap((way) =>
-                        resolveQuotaAwareAutoProfiles(
-                          provider,
-                          undefined,
-                          way.requiredOptions,
-                          asksForTier(routingConstraints),
-                        ).filter(
-                          (profile) =>
-                            accepts(provider, profile) && way.continues(provider, profile),
-                        ),
-                      );
-                      if (selection) return yield* autoRouteTo(provider, selection);
-                    }
-                    return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
-                      message: "No account with room is accepted.",
-                    });
-                  }),
+      const layerRoutedThreads = ThreadManagementService.layer.pipe(
+        Layer.provide([
+          CommandReceiptStore.layer,
+          routingLayer,
+          Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+            withAdmission: (effect) => effect,
+            select: ({ accepts, continuation, requiredOptions, routingConstraints }) =>
+              Effect.gen(function* () {
+                for (const provider of yield* readProviders) {
+                  // An ACP Registry account reports no usage.
+                  if ((provider.usageLimits?.windows[0]?.usedPercent ?? 0) >= 100) continue;
+                  const ways = continuation?.(provider) ?? [
+                    { requiredOptions, continues: () => true },
+                  ];
+                  const [selection] = ways.flatMap((way) =>
+                    resolveQuotaAwareAutoProfiles(
+                      provider,
+                      undefined,
+                      way.requiredOptions,
+                      asksForTier(routingConstraints),
+                    ).filter(
+                      (profile) =>
+                        accepts(provider, profile) && way.continues(provider, profile),
+                    ),
+                  );
+                  if (selection) return yield* autoRouteTo(provider, selection);
+                }
+                return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
+                  message: "No account with room is accepted.",
+                });
               }),
-            ]),
-          ),
-        ),
+          }),
+        ]),
       );
+      /** Dispatches the way clients and server senders do: the account is chosen before admission. */
+      const dispatchRouted = Effect.fnUntraced(function* (
+        command: OrchestrationV2Command,
+        recorder?: DispatchRecorder,
+      ) {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.dispatch(command, recorder);
+      }, Effect.provide(layerRoutedThreads));
+      /** The server's own account check of the queued Auto messages, after a start. */
+      const routeQueuedMessages = Effect.gen(function* () {
+        yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      }).pipe(Effect.provide(layerRoutedThreads));
       const sendToChat = (
         threadId: ThreadId,
         sent: Pick<DispatchCommand, "createdBy" | "creationSource"> & Partial<DispatchCommand>,
@@ -24384,6 +24385,44 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
               assert.include(String(Result.isFailure(sent) && sent.failure), refusal);
               assert.lengthOf(yield* chat.runs, 1);
             }
+          }),
+      );
+
+      // regression: AB#14894 the message stayed paused until somebody resumed it
+      it.effect.each(["user", "agent"] as const)(
+        "starts a message from %s queued while the agent left the saved mode, without a resume",
+        (createdBy) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(`auto-queued-left-mode:${createdBy}`);
+            hasAcpRegistryAccount = true;
+            const { auto, runs, complete } = yield* startIdleAutoChat(
+              threadId,
+              acpRegistryInMode("yolo"),
+            );
+            yield* sendToChat(threadId, {
+              messageId: MessageId.make(`${threadId}:turn`),
+              modelSelection: auto,
+              dispatchMode: { type: "start_immediately" },
+              ...byPerson,
+            });
+            const turn = (yield* runs)[1]!;
+            assert.equal(turn.status, "starting");
+            const messageId = MessageId.make(`${threadId}:queued`);
+            yield* sendToChat(threadId, {
+              commandId: CommandId.make(`${threadId}:queued`),
+              messageId,
+              modelSelection: auto,
+              createdBy,
+              creationSource: createdBy === "user" ? "web" : "mcp",
+            });
+            yield* reportLeftMode(threadId);
+            yield* complete(turn);
+            const waiting = (yield* runs).find((run) => run.userMessageId === messageId);
+            assert.equal(waiting?.status, "queued");
+            assert.isTrue(waiting?.queueNeedsAutoRoute);
+
+            yield* routeQueuedMessages;
+            yield* assertStartedOn(threadId, messageId, acpRegistryInMode("default"));
           }),
       );
 

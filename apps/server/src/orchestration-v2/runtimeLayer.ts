@@ -2,6 +2,7 @@ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as MemoryAdmissionQueue from "./MemoryAdmissionQueue.ts";
+import * as QueuedAutoRouteWorker from "./QueuedAutoRouteWorker.ts";
 import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import * as RepoSlotReservationWaker from "./RepoSlotReservationWaker.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
@@ -534,6 +535,16 @@ export const layerProduction = Layer.mergeAll(
   ),
   RepoCapWakeQueue.layer.pipe(
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerOrchestratorProvided, layerEventSink)),
+  ),
+  QueuedAutoRouteWorker.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ProjectionStore.layer,
+        layerThreadManagementProvided,
+        layerOrchestratorProvided,
+        layerEventSink,
+      ),
+    ),
   ),
   RepoSlotReservationWaker.layer.pipe(
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerOrchestratorProvided)),

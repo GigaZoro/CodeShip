@@ -1347,6 +1347,8 @@ export const OrchestrationV2Run = Schema.Struct({
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
   queueRoutingConstraints: ForwardCompatibleOptional(AutoRoutingConstraints),
+  /** Since when Auto has found no account with verified room for this queued run. */
+  queueAutoBlockedAt: Schema.optional(Schema.DateTimeUtc),
   /** Held by a restart, not a person: the thread's next completed run releases it. */
   queueHeldByRestart: Schema.optional(Schema.Boolean),
   /** Held by an update drain, not a person: released when drain clears or right after restart. */
@@ -3719,6 +3721,7 @@ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => (
   startedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   workStartedAt: Schema.optional(Schema.DateTimeUtcFromString),
+  queueAutoBlockedAt: Schema.optional(Schema.DateTimeUtcFromString),
   memoryAdmission: Schema.optional(
     OrchestrationV2RunMemoryAdmission.mapFields((admission) => ({
       ...admission,
@@ -5464,6 +5467,18 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
   }),
+  /**
+   * Records the server's account check for a queued Auto run: the route the server proved, or that
+   * no account has room. Nothing when the run changed since the check.
+   */
+  Schema.Struct({
+    type: Schema.Literal("run.auto-route"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    /** The queued selection that was checked. */
+    requested: ModelSelection,
+  }),
   /** A late disk refusal returns the start to the queue and releases its admission. */
   Schema.Struct({
     type: Schema.Literal("run.memory-wait"),
@@ -5515,6 +5530,19 @@ type QueueResumeCommand = Extract<
   OrchestrationV2Command,
   { readonly type: "queue.resume" | "queued-run.start" }
 >;
+type RunAutoRouteCommand = Extract<
+  OrchestrationV2InternalCommand,
+  { readonly type: "run.auto-route" }
+>;
+/** The route server admission chose for one queued selection in this workspace. */
+export interface QueuedAutoRoute {
+  readonly runId: RunId;
+  readonly requested: ModelSelection;
+  readonly projectId: ProjectId;
+  readonly worktreePath: string | null;
+  readonly runtimeMode: RuntimeMode;
+  readonly decision: AutoRouteDecision;
+}
 type RuntimeRequestRespondCommand = Extract<
   OrchestrationV2Command,
   { readonly type: "runtime-request.respond" }
@@ -5560,15 +5588,11 @@ export type OrchestrationV2ServerCommand =
       readonly respectRepoCapHold?: true;
       /** Server-only: the agent's caller holds a repository slot, which a failed setup needs to start again. */
       readonly repoSlotAdmitted?: true;
-      /** Server admission chose this route for one queued selection in this workspace. */
-      readonly queuedAutoRoute?: {
-        readonly runId: RunId;
-        readonly requested: ModelSelection;
-        readonly projectId: ProjectId;
-        readonly worktreePath: string | null;
-        readonly runtimeMode: RuntimeMode;
-        readonly decision: AutoRouteDecision;
-      };
+      readonly queuedAutoRoute?: QueuedAutoRoute;
+    })
+  | (RunAutoRouteCommand & {
+      /** Absent when no account has verified room. */
+      readonly queuedAutoRoute?: QueuedAutoRoute;
     })
   | (RuntimeRequestRespondCommand & {
       /** Server-only: an agent, not the person, answered. */
@@ -5613,7 +5637,7 @@ export type OrchestrationV2ServerCommand =
           })
         | undefined;
     })
-  | OrchestrationV2InternalCommand;
+  | Exclude<OrchestrationV2InternalCommand, RunAutoRouteCommand>;
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",

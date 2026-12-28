@@ -88,6 +88,7 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2TurnItem,
   parseGoalCommand,
+  type QueuedAutoRoute,
   repositoryRewindCheckpoint,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -379,12 +380,15 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import {
+  autoBlockedNoticeId,
+  autoBlockedWaitKey,
   awaitsRepoCapLaunch,
   intendedQueuedRun,
   isAutomaticCompletionRun,
   isSupersededResume,
   pendingMemoryWait,
   pendingWorkspacePreparation,
+  queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
   withoutMemoryWait,
   withPendingMemoryWait,
@@ -1252,6 +1256,41 @@ function matchesQueuedConstraints(
   );
 }
 
+/**
+ * The queued run on the route the server proved for it. Auto selects outside the dispatch lock, so
+ * an edit, reorder, pin or workspace change since then leaves the run for a fresh selection.
+ */
+function withProvenAutoRoute(
+  thread: Pick<OrchestrationV2AppThread, "projectId" | "runtimeMode" | "worktreePath">,
+  queued: OrchestrationV2Run,
+  proof: QueuedAutoRoute,
+): OrchestrationV2Run | undefined {
+  if (
+    !queued.queueNeedsAutoRoute ||
+    proof.runId !== queued.id ||
+    !queuedSelectionsEqual(proof.requested, queued.modelSelection) ||
+    !matchesQueuedConstraints(queued, proof.decision) ||
+    proof.projectId !== thread.projectId ||
+    proof.runtimeMode !== thread.runtimeMode ||
+    proof.worktreePath !== thread.worktreePath ||
+    proof.decision.selection.quotaAwareAuto === true
+  )
+    return undefined;
+  const {
+    queueNeedsAutoRoute: _needsRoute,
+    queueRoutingConstraints: _requirements,
+    queueWaitingForQuota: _quota,
+    queueAutoBlockedAt: _blocked,
+    ...run
+  } = queued;
+  return {
+    ...run,
+    autoRoute: proof.decision,
+    modelSelection: proof.decision.selection,
+    providerInstanceId: proof.decision.selection.instanceId,
+  };
+}
+
 /** Unfinished runs (including queued) or open requests block moving a thread to another project. */
 export function threadHasUnfinishedWork(records: {
   readonly runs: ReadonlyArray<{ readonly status: string }>;
@@ -1371,6 +1410,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "run.memory-admit":
     case "run.memory-wait":
     case "run.repo-cap-admit":
+    case "run.auto-route":
     case "delegated_task.completion-delivery.observe":
     case "delegated_task.completion-delivery.observe-disposed":
     case "message.dispatch":
@@ -2038,6 +2078,7 @@ function threadMovedOnFrom(run: OrchestrationV2Run, runs: ReadonlyArray<Orchestr
 function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): OrchestrationV2Run {
   const {
     queueWaitingForQuota: _quota,
+    queueAutoBlockedAt: _blocked,
     queueHeldByFailure: _byFailure,
     queueReleasedBy,
     queueReleasedForFailure: release,
@@ -2053,6 +2094,15 @@ function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): Orchestrati
     ...(!queueHeld && queueReleasedBy ? { queueReleasedBy } : {}),
     ...(!queueHeld && release ? { queueReleasedForFailure: release } : {}),
     ...(!queueHeld && startedByPerson ? { repoCapStartedByPerson: startedByPerson } : {}),
+  };
+}
+
+/** The run while Auto finds no account with verified room for it, however often it looks again. */
+function withAutoBlocked(run: OrchestrationV2Run, now: DateTime.Utc): OrchestrationV2Run {
+  return {
+    ...run,
+    queueWaitingForQuota: true,
+    queueAutoBlockedAt: run.queueAutoBlockedAt ?? now,
   };
 }
 
@@ -4098,7 +4148,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ]);
   });
 
-  const isStaleQuestionWake = Effect.fn("Orchestrator.isStaleQuestionWake")(function* (
+  /** A delegated task's question or wait that ended before its parent read the notice about it. */
+  const isStaleTaskNotice = Effect.fn("Orchestrator.isStaleTaskNotice")(function* (
     projection: Pick<OrchestrationV2ThreadProjection, "thread" | "subagents">,
     messageId: MessageId,
     notification: OrchestrationV2ThreadProjection["messages"][number]["notification"],
@@ -4114,7 +4165,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadRecords(threadId, ["subagents"], { subagentIds: source.taskIds })
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))))
         .subagents[0];
-    // An unknown task gives no evidence the question is obsolete.
+    // An unknown task gives no evidence the notice is obsolete.
     if (task === undefined) return false;
     const childThreadId = task.childThreadId;
     if (
@@ -4123,17 +4174,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )
       return true;
     const child = yield* projectionStore
-      .getThreadRecords(childThreadId, ["runtimeRequests"])
+      .getThreadRecords(childThreadId, ["runtimeRequests", "runs"], { runStatuses: ["queued"] })
       .pipe(
         Effect.mapError(
           (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
         ),
       );
-    return !child.runtimeRequests.some(
-      (request) =>
-        request.kind === "user_input" &&
-        request.status === "pending" &&
-        messageId === `message:delegated-task-question:${threadId}:${request.id}`,
+    return !(
+      child.runtimeRequests.some(
+        (request) =>
+          request.kind === "user_input" &&
+          request.status === "pending" &&
+          messageId === `message:delegated-task-question:${threadId}:${request.id}`,
+      ) ||
+      child.runs.some((run) => {
+        const waitKey = autoBlockedWaitKey(run);
+        return waitKey !== undefined && messageId === autoBlockedNoticeId(waitKey);
+      })
     );
   });
 
@@ -4146,24 +4203,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (run.status !== "queued") continue;
       const staleResume = isSupersededResume(run, latest);
       const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-      const staleQuestion =
+      const staleNotice =
         message !== undefined &&
-        (yield* isStaleQuestionWake(projection, message.id, message.notification).pipe(
+        (yield* isStaleTaskNotice(projection, message.id, message.notification).pipe(
           // A child thread read must not fail the parent's unrelated next queued run.
           Effect.catchTags({
             OrchestratorProjectionError: (cause) =>
-              Effect.logWarning("Failed to check a queued task question wake", {
+              Effect.logWarning("Failed to check a queued task notice", {
                 runId: run.id,
                 cause,
               }).pipe(Effect.as(false)),
           }),
         ));
-      if (!staleResume && !staleQuestion) continue;
+      if (!staleResume && !staleNotice) continue;
       yield* emitQueuedRunCancellation({
         command: {
           type: "queued-run.cancel",
           commandId: CommandId.make(
-            `command:system:stale-${staleResume ? "resume" : "question"}:${run.id}`,
+            `command:system:stale-${staleResume ? "resume" : "notice"}:${run.id}`,
           ),
           threadId: projection.thread.id,
           runId: run.id,
@@ -4470,6 +4527,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // Record the wait once, before arming its in-memory timer. Repo-cap admission
         // already persists its own wait and retries it independently.
         const pending = storedQueuedRun;
+        // Auto found no account at all, which the chat that delegated the work is told.
+        const autoBlockedWait = Effect.gen(function* () {
+          if (pending.queueAutoBlockedAt === undefined || !pending.queueWaitingForQuota) {
+            const now = yield* DateTime.now;
+            yield* writeSystemEvents([
+              {
+                type: "run.updated",
+                threadId,
+                runId: pending.id,
+                providerInstanceId: pending.providerInstanceId,
+                occurredAt: now,
+                payload: withAutoBlocked(pending, now),
+              },
+            ]);
+          }
+          return options?.admitRepoCapRun ? undefined : ("quota-blocked" as const);
+        });
         const quotaWait = Effect.gen(function* () {
           if (options?.admitRepoCapRun) return;
           if (!pending.queueWaitingForQuota || pending.queueHeldByUpdateDrain === true) {
@@ -4701,6 +4775,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A queued turn can inherit the thread's decision. Check that before a move changes
         // the selection and drops the previous account's decision.
         const originalAuto = queuedRunKeepsAuto(projection.thread, originalRun, storedMessage);
+        // QueuedAutoRouteWorker verifies funding outside this lock, then starts the queue again.
+        if (!wake && originalRun.queueNeedsAutoRoute) return;
         let nextRun = originalRun;
         // Buffered notifications and linked seats belong to their original provider.
         const staysOnAccount =
@@ -4744,7 +4820,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           });
           // RepoCapWakeQueue owns its own retry and its slot. Ordinary queues have no such wake.
-          if (route.queueBlocked) return yield* quotaWait;
+          if (route.queueBlocked) return yield* originalAuto ? autoBlockedWait : quotaWait;
           if (route.failover?.reason === "usageLimit") {
             const { autoRoute: _superseded, ...run } = originalRun;
             nextRun = {
@@ -4790,8 +4866,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const queuedKeepAuto = wake
           ? queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
           : originalAuto;
-        // A queued edit or a change of owner can invalidate an earlier decision. Keep
-        // the message intact. No registry lookup or provider call belongs in this lock.
+        // A queued edit, a change of owner or a move can invalidate an earlier decision. No registry
+        // lookup or provider call belongs in this lock, so the run keeps its place in the queue, or
+        // in the line for a repository slot, until QueuedAutoRouteWorker has a verified route for it.
         if (
           queuedKeepAuto &&
           (queuedRun.queueNeedsAutoRoute ||
@@ -4812,10 +4889,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               runId: queuedRun.id,
               providerInstanceId: queuedRun.providerInstanceId,
               occurredAt: yield* DateTime.now,
-              payload: { ...withQueueHold(queuedRun, true), ...pendingAutoRoute(queuedRun) },
+              payload: { ...queuedRun, ...pendingAutoRoute(queuedRun) },
             },
           ]);
-          options?.onAdmitted?.();
           return;
         }
         const commandId = CommandId.make(`command:system:start-queued:${queuedRun.id}`);
@@ -5327,6 +5403,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : "automatic-queue";
         const {
           queueWaitingForQuota: _quota,
+          queueAutoBlockedAt: _blocked,
           queueHeldByUpdateDrain: _byDrain,
           queueNeedsAutoRoute: _needsRoute,
           queueRoutingConstraints: _requirements,
@@ -11505,7 +11582,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
     }
-    if (yield* isStaleQuestionWake(projection, command.messageId, command.notification)) {
+    if (yield* isStaleTaskNotice(projection, command.messageId, command.notification)) {
       yield* emit(
         events,
         command,
@@ -18574,6 +18651,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               autoRoute,
               queueNeedsAutoRoute: _needsRoute,
               queueRoutingConstraints: _requirements,
+              // Another choice gets its own account check.
+              queueWaitingForQuota: _quota,
+              queueAutoBlockedAt: _blocked,
               ...baseRun
             } = queuedRun;
             const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
@@ -19178,6 +19258,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A person's message or Stop may have got to it first.
     if (run === undefined || !orchestrationV2RunAwaitsMemory(run)) return;
     yield* startMemoryHeldRun(command, run, events, effects);
+  });
+
+  /** Whether a queued run waits for a route, so a change to the queue can let another one start. */
+  const queueWaitsForRoute = Effect.fn("Orchestrator.queueWaitsForRoute")(function* (
+    command: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "queued-run.reorder" | "queued-run.cancel" | "queued-run.edit" }
+    >,
+  ) {
+    const { runs } = yield* projectionStore
+      .getThreadRecords(command.threadId, ["runs"], { runStatuses: ["queued"] })
+      .pipe(mapDispatchError(command));
+    return runs.some(
+      (run) =>
+        run.queueNeedsAutoRoute === true &&
+        (run.queueHeld !== true || run.queueHeldByRepoCap === true),
+    );
+  });
+
+  /** Records the account check of a queued Auto run, unless the run changed since. */
+  const dispatchRunAutoRoute = Effect.fn("Orchestrator.dispatchRunAutoRoute")(function* (
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "run.auto-route" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const { thread, runs, messages } = yield* readCommandProjection(command.threadId);
+    if (thread.archivedAt !== null || thread.deletedAt !== null || runs.some(isActiveRun)) return;
+    const latest = latestExecutedRun(runs);
+    const run = queuedRunAwaitingRoute({
+      runs: runs.filter((candidate) => !isSupersededResume(candidate, latest)),
+      messages,
+    });
+    if (run?.id !== command.runId || !queuedSelectionsEqual(command.requested, run.modelSelection))
+      return;
+    const now = yield* DateTime.now;
+    let payload: OrchestrationV2Run | undefined;
+    if (command.queuedAutoRoute !== undefined) {
+      payload = withProvenAutoRoute(thread, run, command.queuedAutoRoute);
+    } else if (run.queueAutoBlockedAt === undefined || !run.queueWaitingForQuota) {
+      payload = withAutoBlocked(run, now);
+    }
+    if (payload === undefined) return;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "run.updated",
+      threadId: command.threadId,
+      runId: run.id,
+      providerInstanceId: payload.providerInstanceId,
+      occurredAt: now,
+      payload,
+    });
   });
 
   /**
@@ -23508,6 +23640,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
       readonly cancelUnsettledEffects?: EffectOutbox.UnsettledEffectsCancellation;
       readonly repoCapAdmitOutcome?: "admit" | "draining" | "busy";
+      readonly changedRouteWait?: true;
     },
     OrchestratorV2Error
   > {
@@ -23521,6 +23654,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
     let cancelUnsettledEffects: EffectOutbox.UnsettledEffectsCancellation | undefined;
     let repoCapAdmitOutcome: "admit" | "draining" | "busy" | undefined;
+    let changedRouteWait = false;
     switch (command.type) {
       case "thread.create": {
         yield* dispatchThreadCreate(command, events);
@@ -23789,6 +23923,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         repoCapAdmitOutcome = outcome === "skip" ? undefined : outcome;
         break;
       }
+      case "run.auto-route":
+        yield* dispatchRunAutoRoute(command, events);
+        break;
       case "thread.project.adopt-folder":
         yield* dispatchThreadProjectAdoptFolder(command, events);
         break;
@@ -24032,35 +24169,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const proof = command.queuedAutoRoute;
         let routedRun: OrchestrationV2Run | undefined;
         if (proof || nextRun?.queueNeedsAutoRoute) {
-          // Auto selected outside the dispatch lock. An edit, reorder, pin or workspace
-          // change must leave the message held for a fresh selection.
-          if (
-            !proof ||
-            !nextRun?.queueNeedsAutoRoute ||
-            proof.runId !== nextRun.id ||
-            !queuedSelectionsEqual(proof.requested, nextRun.modelSelection) ||
-            !matchesQueuedConstraints(nextRun, proof.decision) ||
-            proof.projectId !== projection.thread.projectId ||
-            proof.runtimeMode !== projection.thread.runtimeMode ||
-            proof.worktreePath !== projection.thread.worktreePath ||
-            proof.decision.selection.quotaAwareAuto === true
-          )
+          routedRun =
+            proof && nextRun ? withProvenAutoRoute(projection.thread, nextRun, proof) : undefined;
+          if (routedRun === undefined)
             return yield* new OrchestratorAutoRouteUnavailableError({
               commandId: command.commandId,
               detail:
                 "Auto needs a fresh account check. Resume again or edit the queued message to choose an account.",
             });
-          const {
-            queueNeedsAutoRoute: _needsRoute,
-            queueRoutingConstraints: _requirements,
-            ...run
-          } = nextRun;
-          routedRun = {
-            ...run,
-            autoRoute: proof.decision,
-            modelSelection: proof.decision.selection,
-            providerInstanceId: proof.decision.selection.instanceId,
-          };
         }
         if (
           usageLimitHoldsQueue(
@@ -24182,9 +24298,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       }
       case "queued-run.reorder":
+        changedRouteWait = yield* queueWaitsForRoute(command);
         yield* dispatchQueuedRunReorder(command, events);
         break;
       case "queued-run.cancel": {
+        changedRouteWait = yield* queueWaitsForRoute(command);
         const settleAsCancelledBeforeStart = yield* dispatchQueuedRunCancel(command, events);
         if (settleAsCancelledBeforeStart) {
           yield* dispatchThreadMutation(
@@ -24201,6 +24319,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       }
       case "queued-run.edit":
+        changedRouteWait = yield* queueWaitsForRoute(command);
         yield* dispatchQueuedRunEdit(command, events, effects);
         break;
       case "run.review.refuse":
@@ -24289,6 +24408,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       effects: yield* Ref.get(effects),
       ...(cancelUnsettledEffects === undefined ? {} : { cancelUnsettledEffects }),
       ...(repoCapAdmitOutcome === undefined ? {} : { repoCapAdmitOutcome }),
+      ...(changedRouteWait ? { changedRouteWait } : {}),
     };
   });
 
@@ -24527,6 +24647,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.type === "run.memory-wait" ||
               // A person's Send or Stop, or a delete, got to the held run first.
               command.type === "run.repo-cap-admit" ||
+              // The run changed, or started, while its account was checked.
+              command.type === "run.auto-route" ||
               // A repeated wake request re-offers the parent's open deliveries after the plan.
               command.type === "delegated_task.wake-policy" ||
               (command.type === "thread.delete" && command.onlyIfUnused === true),
@@ -24743,7 +24865,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             result: yield* replayCommandReceipt(command, committed.receipt, committed.storedEvents),
           };
         }
-        return { _tag: "committed" as const, committed };
+        return {
+          _tag: "committed" as const,
+          committed,
+          changedRouteWait: plan.changedRouteWait === true,
+        };
       }),
     );
     if (committedOrResult._tag !== "committed") yield* reofferRepeatedWake(command);
@@ -24828,6 +24954,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
         }),
       );
+    }
+    if (
+      (command.type === "run.auto-route" && command.queuedAutoRoute !== undefined) ||
+      // Nothing else starts an idle chat whose next message no longer waits for a route.
+      committedOrResult.changedRouteWait
+    ) {
+      yield* mapDispatchError(command)(startNextQueuedRun(commandThreadId(command)));
     }
     if (
       command.type === "notification.delivery.accept" ||

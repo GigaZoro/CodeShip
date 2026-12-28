@@ -2708,6 +2708,8 @@ it.effect(
         .pipe(Effect.flip);
       expect(rejected._tag).toBe("OrchestratorAutoRouteUnavailableError");
       expect(dispatched).toHaveLength(5);
+      // The chat's own account is looked at first, then every other one.
+      expect(destinations).toHaveLength(6);
       runs = [stale, latest];
       for (const type of ["queue.resume", "queued-run.start"] as const) {
         const request = {
@@ -2719,7 +2721,7 @@ it.effect(
         yield* threads.dispatch(command);
         expect(dispatched.at(-1)).toEqual(command);
       }
-      expect(destinations).toHaveLength(5);
+      expect(destinations).toHaveLength(6);
       funded = true;
       runs = [latest, { ...waiting, manualContinuationOfRunId: latest.id }];
       yield* threads.dispatch({
