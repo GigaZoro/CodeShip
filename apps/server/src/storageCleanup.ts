@@ -4156,11 +4156,7 @@ const make = Effect.gen(function* () {
               }
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
-              const changed = yield* localChangesReason(
-                worktreePath,
-                true,
-                project.workspaceRoot,
-              );
+              const changed = yield* localChangesReason(worktreePath, true, project.workspaceRoot);
               if (changed !== null) return keep(changed, bytes);
             }
             const repository = yield* worktreeRepository(worktreePath);

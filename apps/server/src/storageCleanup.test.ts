@@ -1864,7 +1864,7 @@ const leaveIgnoredFiles = Effect.fn("test.leaveIgnoredFiles")(function* (
 ) {
   yield* fs.writeFileString(
     NodePath.join(repo, ".git", "info", "exclude"),
-    ".t3/\n*.tsbuildinfo\ncoverage/\n",
+    ".t3/\n*.tsbuildinfo\ncoverage/\ndist/\n",
   );
   yield* fs.writeFileString(
     NodePath.join(repo, "t3.json"),
@@ -1940,7 +1940,7 @@ it.live.each(["failed", "cancelled", "interrupted"] as const)(
 
         const states = yield* yield* startSavedWork(fixture);
 
-        expect(states).toMatchObject({ [owner.id]: "saved", [open.id]: "parked" });
+        expect(states).toMatchObject({ [owner.id]: "saved", [open.id]: "local" });
         expect(yield* fs.exists(worktree)).toBe(false);
         expect(yield* fs.exists(open.worktreePath)).toBe(true);
       }),

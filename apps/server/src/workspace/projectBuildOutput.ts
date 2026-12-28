@@ -1,4 +1,4 @@
-import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -11,7 +11,8 @@ const MAX_INSPECTED_ENTRIES = 200_000;
 
 /** An example holds no secret; every other environment file may be the only copy of one. */
 const isPrivateName = (name: string) =>
-  name === ".git" || (/^\.env(?:$|[.-])/.test(name) && !/\.(?:example|sample|template)$/.test(name));
+  name === ".git" ||
+  (/^\.env(?:$|[.-])/.test(name) && !/\.(?:example|sample|template)$/.test(name));
 
 const trimSlash = (name: string) => name.replace(/\/$/, "");
 
