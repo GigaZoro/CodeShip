@@ -616,6 +616,23 @@ it.skipIf(isWindowsHost)(
   },
 );
 
+it.skipIf(isWindowsHost)("keeps an idle install whose link escapes its checkout", async () => {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-link-"));
+  onTestFinished(() => NodeFSP.rm(root, { recursive: true, force: true }));
+  await NodeFSP.mkdir(NodePath.join(root, "node_modules"));
+  await NodeFSP.symlink("../../outside", NodePath.join(root, "node_modules/link"));
+  const signal = AbortSignal.timeout(30_000);
+  const proof = {
+    root,
+    checkout: "v2/2/3/4/5/6",
+    head: "a".repeat(40),
+    marker: "3fde450a-8182-405c-aab1-551634a00013\n",
+    links: [],
+    ...(await setup.sealSetupTrees(root, ["node_modules"], signal)),
+  };
+  expect(await setup.inspectInstallCopy(root, proof, signal, true)).toBeNull();
+});
+
 it.runIf(isWindowsHost)("releases the files it reads before it reports a timeout", async () => {
   const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "seal-timeout-"));
   onTestFinished(() => NodeFSP.rm(root, { recursive: true, force: true }));
