@@ -6,6 +6,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { isWindowsHost } from "./testing/hostPlatform.ts";
 import {
   type WindowsProcessTreeRoot,
+  windowsProcessTreeRunningArgs,
   windowsStopTreeArgs,
   windowsTreeRootFromNow,
 } from "./windowsProcessTreeScript.ts";
@@ -564,6 +565,36 @@ describe.runIf(isWindowsHost)("a Windows process tree", () => {
       .trim()
       .split(/\r?\n/);
     assert.deepEqual(report, [`left 4 ${ticks}`, "5"]);
+  });
+});
+
+describe.runIf(isWindowsHost)("windowsProcessTreeRunningArgs", () => {
+  const check = (root: WindowsProcessTreeRoot) =>
+    NodeChildProcess.execFileSync("powershell.exe", windowsProcessTreeRunningArgs(root), {
+      encoding: "utf8",
+    }).trim();
+
+  it("tells a root that runs from one that ended", async () => {
+    const rootOf = windowsTreeRootFromNow();
+    const child = NodeChildProcess.spawn(
+      process.execPath,
+      ["-e", "process.stdin.on('end', () => process.exit(0)).resume()"],
+      { stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
+    );
+    const exited = new Promise((resolve, reject) => {
+      child.once("exit", resolve);
+      child.once("error", reject);
+    });
+    try {
+      const root = rootOf(child.pid ?? 0);
+      const unrecorded = { ...root, created: "unknown" as const };
+      assert.deepStrictEqual([check(root), check(unrecorded)], ["running", "running"]);
+      child.stdin.end();
+      await exited;
+      assert.deepStrictEqual([check(root), check(unrecorded)], ["stopped", "stopped"]);
+    } finally {
+      child.kill();
+    }
   });
 });
 

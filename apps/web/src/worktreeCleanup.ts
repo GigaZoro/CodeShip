@@ -40,3 +40,22 @@ export function formatWorktreePathForDisplay(worktreePath: string): string {
   const lastPart = parts[parts.length - 1]?.trim() ?? "";
   return lastPart.length > 0 ? lastPart : trimmed;
 }
+
+export function isManagedWorktreePathInConfig(
+  worktreePath: string,
+  managedRoots: ReadonlyArray<string> | undefined,
+): boolean {
+  if (!managedRoots || managedRoots.length === 0) {
+    return false;
+  }
+  const targetKey = normalizeProjectPathForComparison(worktreePath);
+  return managedRoots.some((root) => {
+    const rootKey = normalizeProjectPathForComparison(root);
+    if (rootKey.length === 0) {
+      return false;
+    }
+    const separator = rootKey.includes("\\") ? "\\" : "/";
+    const prefix = rootKey.endsWith(separator) ? rootKey : `${rootKey}${separator}`;
+    return targetKey.length > prefix.length && targetKey.startsWith(prefix);
+  });
+}
