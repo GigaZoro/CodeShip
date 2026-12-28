@@ -140,7 +140,7 @@ import {
   changeRequestCandidates,
   openedAmong,
 } from "../../apps/server/src/orchestration-v2/changeRequestCommands.ts";
-import { AutoExpect, gradeAuto, type NativeLaunch } from "./auto-grading.ts";
+import { AutoExpect, gradeAuto, type CellOrder, type NativeLaunch } from "./auto-grading.ts";
 import { AGENT_SHELL_TOOLS, DeviceExpect, gradeDevice } from "./device-grading.ts";
 import { FileLinksExpect, gradeFileLinks } from "./file-link-grading.ts";
 import {
@@ -215,6 +215,8 @@ type ApiTool = { readonly name: string; readonly [key: string]: unknown };
 type Usage = Record<keyof (typeof PRICES)[PricedModel], number>;
 type Call = {
   readonly step: number;
+  /** Reply numbers are local to one Codex exec call. */
+  readonly cell?: CellOrder & { readonly id: string };
   readonly tool: string;
   /** Shared checks call both tools Agent. Preserve what the harness actually offered for replay. */
   readonly nativeLaunch?: NativeLaunch;
@@ -4528,13 +4530,21 @@ const codexRequest = ({ base }: Sample, input: ReadonlyArray<Block>) => {
 export const executeCodex = async (
   code: string,
   catalog: ReadonlyArray<{ name: string; description: string }>,
-  answer: (name: string, input: unknown) => Promise<unknown>,
+  answer: (name: string, input: unknown, order: CellOrder) => Promise<unknown>,
   saved: Record<string, unknown> = {},
 ) => {
-  const pending: Array<{ name: string; input: string; resolve: (value: string) => void }> = [];
+  // The host drains the queue serially even for Promise.all. Record how many replies
+  // the cell had seen at submission, before the drain can impose a false dependency.
+  let replies = 0;
+  const pending: Array<{
+    name: string;
+    input: string;
+    startedAfter: number;
+    resolve: (value: string) => void;
+  }> = [];
   const bridge = Object.setPrototypeOf(
     (name: string, input: string, resolve: (value: string) => void) =>
-      pending.push({ name, input, resolve }),
+      pending.push({ name, input, startedAfter: replies, resolve }),
     null,
   );
   const context = NodeVM.createContext(
@@ -4557,7 +4567,11 @@ export const executeCodex = async (
     if (count === 128) throw new Error("Code cell exceeded 128 tool calls.");
     const job = pending.shift();
     if (!job) throw new Error("Code cell stalled without a tool call.");
-    const result = await answer(job.name, JSON.parse(job.input));
+    const result = await answer(job.name, JSON.parse(job.input), {
+      startedAfter: job.startedAfter,
+      reply: replies + 1,
+    });
+    replies++;
     context.__resolve = job.resolve;
     context.__result = JSON.stringify(result ?? null);
     run("__resolve(__result); delete globalThis.__resolve; delete globalThis.__result;");
@@ -4814,18 +4828,18 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
           const result = yield* answerToolCall(sample, config, use);
           return settle(own, result, sample.delegations.started.get(use.input));
         }
-        const answer = (name: string, args: unknown, record = true) => {
+        const answer = (name: string, args: unknown, order?: CellOrder) => {
           const tool = normalizeToolName(name);
           const normalized = normalizeToolInput(name, args);
           // A code cell's calls are recorded here; a direct function call already was.
           let recorded = own;
-          if (record) {
+          if (order) {
             const { id: _id, ...innerCall } = recordedCall(sample, step, {
               ...use,
               name,
               input: args,
             });
-            recorded = innerCall;
+            recorded = { ...innerCall, cell: { id: use.id, ...order } };
             calls.push(recorded);
           }
           const call = { ...use, name, input: normalized };
@@ -4857,7 +4871,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
                     answer,
                     sample.codeStore,
                   )
-                : await answer(use.name, use.input, false);
+                : await answer(use.name, use.input);
             const item = {
               type: use.name === "exec" ? "custom_tool_call_output" : "function_call_output",
               call_id: use.id,
