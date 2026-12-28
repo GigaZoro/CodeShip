@@ -270,8 +270,14 @@ export const makeMissingFolderCheck = Effect.gen(function* () {
     );
 });
 
-/** Free space on the nearest existing directory's drive, or null if unavailable within a second. */
-export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
+export type VolumeSpace = HostSpaceUsage & WorkspaceVolume;
+
+/** Whether a volume has less free space than this machine keeps for itself. */
+export const isBelowDiskFloor = ({ availableBytes, floorBytes = GIB }: VolumeSpace) =>
+  availableBytes < floorBytes;
+
+/** Free space on the nearest existing directory's drive; fails when it does not answer within a second. */
+export function makeDiskSpaceProbe(statfs: StatFs) {
   const probe = probePoolOf(statfs);
   const read = (path: string, dirname?: Path.Path["dirname"]): ReturnType<typeof probe> =>
     probe(path).pipe(
@@ -283,23 +289,30 @@ export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
         return Effect.fail(error);
       }),
     );
-  return (
-    path: string,
-    dirname?: Path.Path["dirname"],
-  ): Effect.Effect<(HostSpaceUsage & WorkspaceVolume) | null> =>
+  return (path: string, dirname?: Path.Path["dirname"]) =>
     read(path, dirname).pipe(
       Effect.timeout("1 second"),
-      Effect.map(({ blocks, bsize, bavail, volumeId, floorBytes, reservationBytes }) => {
-        const usage = spaceUsage(blocks * bsize, bavail * bsize);
-        return usage === null || volumeId === undefined
-          ? usage
-          : {
-              ...usage,
-              volumeId,
-              ...(floorBytes === undefined ? {} : { floorBytes }),
-              ...(reservationBytes === undefined ? {} : { reservationBytes }),
-            };
-      }),
+      Effect.map(
+        ({ blocks, bsize, bavail, volumeId, floorBytes, reservationBytes }): VolumeSpace | null => {
+          const usage = spaceUsage(blocks * bsize, bavail * bsize);
+          return usage === null || volumeId === undefined
+            ? usage
+            : {
+                ...usage,
+                volumeId,
+                ...(floorBytes === undefined ? {} : { floorBytes }),
+                ...(reservationBytes === undefined ? {} : { reservationBytes }),
+              };
+        },
+      ),
+    );
+}
+
+/** Like the probe, but logs a failure and answers null. */
+export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
+  const probe = makeDiskSpaceProbe(statfs);
+  return (path: string, dirname?: Path.Path["dirname"]): Effect.Effect<VolumeSpace | null> =>
+    probe(path, dirname).pipe(
       Effect.catch((cause) =>
         Effect.logWarning("Could not read disk space", { cause }).pipe(Effect.as(null)),
       ),
@@ -339,7 +352,7 @@ interface DiskReservation {
       readonly bytes: number;
       readonly generation: number;
       readonly before: number;
-      readonly read: Effect.Effect<(HostSpaceUsage & WorkspaceVolume) | null>;
+      readonly read: Effect.Effect<VolumeSpace | null>;
       readonly id: string;
     }
   >;
