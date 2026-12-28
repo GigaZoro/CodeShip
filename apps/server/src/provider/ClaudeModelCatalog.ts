@@ -262,6 +262,13 @@ function stripClaudeBackendDecoration(wireModel: string): string {
 const CLAUDE_RELEASE_ID =
   /^(?:(?:[a-z]+(?:-[a-z]+)*\.)?anthropic\.)?claude-([a-z]+)-(\d{1,3}(?:[.-]\d{1,3})*)(?:(?:-\d{8})?(?:-v\d+(?::\d+)?)?|@(?:\d{8}|default|latest))(?:\[1m\])?$/;
 
+function readClaudeRelease(id: string | undefined) {
+  const [, family, digits] = CLAUDE_RELEASE_ID.exec(id?.trim() ?? "") ?? [];
+  if (!family || !digits) return undefined;
+  const version = digits.replaceAll("-", ".");
+  return { family, version, slug: `claude-${family}-${version.replaceAll(".", "-")}` };
+}
+
 /**
  * The releases Claude Code's family aliases run that the catalog does not list yet, at most one a
  * family. Other ids Claude Code reports directly stay choices of their own.
@@ -282,19 +289,23 @@ function readAliasReleases(
     if (info.value === family || !byFamily.has(family)) byFamily.set(family, info);
   }
   return [...byFamily].flatMap(([family, info]) => {
-    const [, resolvedFamily, version] = CLAUDE_RELEASE_ID.exec(info.resolvedModel ?? "") ?? [];
-    if (!version || resolvedFamily !== family) return [];
-    const slug = `claude-${family}-${version.replaceAll(".", "-")}`;
+    const release = readClaudeRelease(info.resolvedModel);
+    if (release?.family !== family) return [];
+    const { slug, version } = release;
     if (resolveClaudeCatalogModel(catalog.unscoped ?? catalog, slug)) return [];
-    // Reported by its own id too, it launches as that id with the options reported for it.
-    const source = reportedModels.find(({ value }) => value.trim() === slug) ?? info;
+    // Reported by its own id too, it launches as that id, unless settings point the id elsewhere.
+    const source =
+      reportedModels.find(
+        ({ value, resolvedModel }) =>
+          value.trim() === slug && readClaudeRelease(resolvedModel ?? value)?.slug === slug,
+      ) ?? info;
     const customCapabilities = custom.find((entry) => entry.slug === slug)?.capabilities;
     const familyName = `${family[0]!.toUpperCase()}${family.slice(1)}`;
     return [
       {
         model: {
           ...reportedModel(slug, source),
-          name: `Claude ${familyName} ${version.replaceAll("-", ".")}`,
+          name: `Claude ${familyName} ${version}`,
           aliases: [family],
           // A turn verifies its options against the user's own entry, so offer those options.
           ...(customCapabilities ? { capabilities: withUltracodeToggle(customCapabilities) } : {}),

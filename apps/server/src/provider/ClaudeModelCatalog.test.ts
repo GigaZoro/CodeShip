@@ -368,6 +368,23 @@ describe("Claude model catalog", () => {
       }
     });
 
+    it.each(["claude-sonnet-5-5", current, "claude-opus-9-9", `${us}-extra`])(
+      "launches by the alias when the release's own id is reported to run another model (%s)",
+      (elsewhere) => {
+        const alias = row("opus", us);
+        const redirected = { ...row(latest, elsewhere), supportsEffort: false };
+        for (const rows of [
+          [alias, redirected],
+          [redirected, alias],
+        ]) {
+          assert.strictEqual(auto(rows), latest);
+          assert.strictEqual(sent(latest, rows), "opus");
+          const release = listed(rows).find(({ slug }) => slug === latest);
+          assert.lengthOf(release?.capabilities?.optionDescriptors ?? [], 1);
+        }
+      },
+    );
+
     it.each(["opus", "sonnet"])(
       "adds no release for a manifest alias the user also added as a custom model (%s)",
       (family) => {
