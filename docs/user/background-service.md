@@ -354,3 +354,19 @@ is gone, a version before 0.1.0 starts with no threads or settings. It does
 not offer to delete it while any project or thread you have not deleted is
 missing from the current database, so the old file stays available for
 recovery.
+
+### When the database could fill the disk
+
+When the database's growth over the past week would fill the disk within 7 days,
+web and desktop show one notice with its size, its growth a day and the days
+left. **Machines** and Settings > Maintenance show the same warning on web,
+desktop and mobile until at least 8 days are left. It then goes away, and a new
+notice comes only if the growth speeds up again. To make room, free disk space
+on that machine or let
+[Storage cleanup](./project-settings.md#storage-cleanup) remove old data.
+
+A database that shrinks automatically returns up to 16 MiB of freed space a
+minute. While the disk has less free space than the machine's low-disk limit, it
+returns up to 128 MiB a minute, in steps that get shorter when the disk is slow
+so chats stay responsive, and it goes back to the normal pace above the limit.
+Each pass leaves at least half of the free space unused for its write-ahead log.
