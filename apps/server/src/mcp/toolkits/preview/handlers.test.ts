@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -114,14 +114,16 @@ it.effect("preview_evaluate gives a script the time its caller asks for", () =>
       const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
       const connected = yield* Deferred.make<void>();
       const given: Array<number> = [];
+      const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+      yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
       const events = yield* broker.connect({
         clientId: "client-1",
         environmentId: scope.environmentId,
       });
       yield* Stream.runForEach(events, (event) => {
         if (event.type === "connected") return Deferred.succeed(connected, undefined);
-        const { operation, requestId, tabId, timeoutMs } = event.request;
-        if (operation === "evaluate") given.push(timeoutMs);
+        const { operation, requestId, tabId, deadlineMs } = event.request;
+        if (operation === "evaluate") given.push(deadlineMs);
         return broker.respond({
           clientId: "client-1",
           connectionId: event.connectionId,

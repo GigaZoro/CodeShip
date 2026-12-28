@@ -643,7 +643,8 @@ export const PreviewAutomationRequest = Schema.Struct({
   agentSessionId: Schema.optional(Schema.String),
   operation: PreviewAutomationOperation,
   input: Schema.Unknown,
-  timeoutMs: Schema.Int.check(Schema.isGreaterThan(0)),
+  /** When its caller's time is up, on the `performance.now()` that broker and browser share. */
+  deadlineMs: Schema.Finite,
 });
 export type PreviewAutomationRequest = typeof PreviewAutomationRequest.Type;
 

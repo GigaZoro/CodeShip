@@ -1105,6 +1105,7 @@ const selectIn = async (
   input: PreviewAutomationSelectInput,
 ): Promise<PreviewAutomationSelectResult> => {
   const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const deadline = performance.now() + timeout;
   const options = await locator.evaluate(
     (element) =>
       element.tagName === "SELECT"
@@ -1131,7 +1132,8 @@ const selectIn = async (
       tag: "PreviewAutomationTargetNotEditableError",
       message: "This element is not a <select>. Click a custom dropdown, then click its option.",
     });
-  return { selected: await locator.selectOption(values, { timeout }) };
+  const remaining = Math.max(1, deadline - performance.now());
+  return { selected: await locator.selectOption(values, { timeout: remaining }) };
 };
 
 export const drag = async (
@@ -1172,7 +1174,11 @@ export const press = async (page: Page, input: PreviewAutomationPressInput) => {
   await page.keyboard.press([...(input.modifiers ?? []), input.key].join("+"));
 };
 
-export const scroll = async (page: Page, input: PreviewAutomationScrollInput) => {
+export const scroll = async (
+  page: Page,
+  input: PreviewAutomationScrollInput,
+  timeoutMs: number,
+) => {
   const delta = [input.deltaX ?? 0, input.deltaY ?? 0] as const;
   const locator = targetLocator(page, input);
   if (locator === null) {
@@ -1180,7 +1186,9 @@ export const scroll = async (page: Page, input: PreviewAutomationScrollInput) =>
     await page.evaluate(`scrollBy(${delta[0]}, ${delta[1]})`);
     return;
   }
-  await locator.evaluate((element, [x, y]) => element.scrollBy(x, y), delta);
+  await locator.evaluate((element, [x, y]) => element.scrollBy(x, y), delta, {
+    timeout: timeoutMs,
+  });
 };
 
 const UNRESPONSIVE_SCRIPT_PROBE_MS = 1_000;

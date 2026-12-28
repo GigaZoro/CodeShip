@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PreviewTabId } from "@t3tools/contracts/preview";
 import {
@@ -401,6 +401,38 @@ it.effect("distinguishes malformed remote failures", () =>
       timeoutMs: 2_000,
     });
   }),
+);
+
+it.effect("counts a request's way to the browser as its caller's time", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      let now = 1_000;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
+      const broker = yield* makeBroker;
+      const requests = yield* Queue.unbounded<RoutedRequest>();
+      const delivers = yield* Deferred.make<void>();
+      yield* requestsFrom(yield* broker.connect(makeHost())).pipe(
+        Stream.tap(() => Deferred.await(delivers)),
+        Stream.runForEach((request) => Queue.offer(requests, request)),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      const waiting = yield* broker
+        .invoke<void>({ scope, operation: "press", input: {}, timeoutMs: 2_000 })
+        .pipe(Effect.flip, Effect.forkScoped({ startImmediately: true }));
+      now += 1_200;
+      yield* TestClock.adjust("1200 millis");
+      yield* Deferred.succeed(delivers, undefined);
+      expect((yield* Queue.take(requests)).deadlineMs).toBe(3_000);
+
+      const grace = PreviewAutomationBroker.HOST_RESPONSE_GRACE_MS;
+      yield* TestClock.adjust(800 + grace - 1);
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust(1);
+      expect((yield* Fiber.join(waiting))._tag).toBe("PreviewAutomationTimeoutError");
+    }),
+  ),
 );
 
 it.effect("reports the capture deadline and pending stage instead of the request timeout", () =>

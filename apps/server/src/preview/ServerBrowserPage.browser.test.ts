@@ -943,6 +943,25 @@ describe("server browser drag", () => {
 
 describe("server browser action timeout", () => {
   type StepOptions = { readonly timeout?: number };
+  it("gives the select's steps one shared timeout", async () => {
+    let now = 0;
+    using _now = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const steps: Array<string> = [];
+    const page = {
+      locator: () => ({
+        evaluate: async (_read: unknown, _arg: unknown, options: StepOptions) => {
+          steps.push(`evaluate ${options.timeout}`);
+          now += 5_000;
+          return [{ value: "b", label: "b" }];
+        },
+        selectOption: async (_values: unknown, options: StepOptions) =>
+          steps.push(`selectOption ${options.timeout}`),
+      }),
+    } as unknown as Page;
+    await ServerBrowserPage.select(page, { locator: "#a", values: ["b"], timeoutMs: 9_000 });
+    expect(steps).toEqual(["evaluate 9000", "selectOption 4000"]);
+  });
+
   it.each([
     {
       action: "hover",

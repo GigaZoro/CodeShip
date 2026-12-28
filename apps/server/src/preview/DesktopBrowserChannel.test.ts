@@ -144,6 +144,57 @@ describe("DesktopBrowserChannel", () => {
     }),
   );
 
+  describe("the start of an agent's step whose caller waits two seconds", () => {
+    const key = tab("tab-1");
+    const start = (beforeWrite: Effect.Effect<void>) =>
+      Effect.gen(function* () {
+        const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+        yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
+        const connection = yield* connect({
+          beforeWrite: (type) => (type === "agentStep" ? beforeWrite : Effect.void),
+        });
+        const starting = yield* Effect.forkChild(connection.channel.agentStep(key, true, 2_000), {
+          startImmediately: true,
+        });
+        return { ...connection, starting, clock };
+      });
+
+    it.effect("tells whether the desktop knows of it", () =>
+      Effect.gen(function* () {
+        const { channel, starting, clock, takeWrites, written } = yield* start(Effect.void);
+        expect(yield* Fiber.join(starting)).toBe(true);
+        expect(yield* takeWrites(1)).toEqual([{ type: "agentStep", ...key, active: true }]);
+        clock.mockReturnValue(2_000);
+        expect(yield* channel.agentStep(key, true, 2_000)).toBe(false);
+        expect(yield* Queue.size(written)).toBe(0);
+
+        const broken = yield* connect({ refuse: "agentStep" });
+        expect(yield* broken.channel.agentStep(key, true, 9_000)).toBe(false);
+      }),
+    );
+
+    it.effect("is taken back before anything else when its own way outlasts that caller", () =>
+      Effect.gen(function* () {
+        const drains = yield* Deferred.make<void>();
+        const { channel, starting, clock, takeWrites } = yield* start(Deferred.await(drains));
+        // The desktop would count this, such as the read of a title, as the agent's.
+        const pointer = { phase: "move", x: 0, y: 0 } as const;
+        const reading = yield* Effect.forkChild(channel.pointer(key, pointer), {
+          startImmediately: true,
+        });
+        clock.mockReturnValue(2_000);
+        yield* Deferred.succeed(drains, undefined);
+        expect(yield* Fiber.join(starting)).toBe(false);
+        yield* Fiber.join(reading);
+        expect(yield* takeWrites(3)).toEqual([
+          { type: "agentStep", ...key, active: true },
+          { type: "agentStep", ...key, active: false },
+          { type: "pointer", ...key, ...pointer },
+        ]);
+      }),
+    );
+  });
+
   describe("the word that someone acts on a page", () => {
     const CALLER_WAIT_MS = 2_000;
     /** Tells the desktop so for a tab it has, and what it wrote of that. `clock` starts at 0. */

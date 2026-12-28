@@ -1844,8 +1844,10 @@ const make = Effect.gen(function* () {
         try {
           await acts(tab, "viewer");
         } catch (cause) {
-          // Nothing was sent. The viewer's client put the picker away as it answered.
-          pushFileChooser(tab);
+          // Nothing was sent. The viewer's client put the picker away as it answered. A new picker,
+          // or a new viewer in control, has its own offer.
+          if (tab.fileChooser === open && tab.control.controller === open.offeredTo)
+            pushFileChooser(tab);
           throw cause;
         }
         if (tab.fileChooser !== open) return false;
@@ -2324,6 +2326,12 @@ const make = Effect.gen(function* () {
 
   const desktopKey = ({ threadId, tabId }: ServerTab) => ({ threadId, tabId });
 
+  const desktopSilent = () =>
+    new ServerBrowserPage.ServerBrowserOperationError({
+      tag: "PreviewAutomationExecutionError",
+      message: "The desktop app did not answer. Check the page before trying again.",
+    });
+
   /**
    * Tells the desktop, which keeps a page quiet while the agent leads it, that what this step sends
    * the page is the agent's. A step refused before it sends anything leaves the page as it was, as
@@ -2331,9 +2339,11 @@ const make = Effect.gen(function* () {
    */
   const asAgentStep = async <A>(tab: ServerTab, deadlineMs: number, run: () => Promise<A>) => {
     if (!tab.desktop) return run();
-    try {
-      await runPromise(desktopChannel.agentStep(desktopKey(tab), true));
+    if (!(await runPromise(desktopChannel.agentStep(desktopKey(tab), true, deadlineMs)))) {
       refuseExpired(deadlineMs);
+      throw desktopSilent();
+    }
+    try {
       return await run();
     } finally {
       await runPromise(desktopChannel.agentStep(desktopKey(tab), false));
@@ -2350,28 +2360,29 @@ const make = Effect.gen(function* () {
     tab: ServerTab,
     ...[by, untilMs]: readonly ["viewer", untilMs?: undefined] | readonly ["agent", untilMs: number]
   ) => {
-    if (!tab.desktop || (await runPromise(desktopChannel.acted(desktopKey(tab), by, untilMs))))
-      return;
-    throw new ServerBrowserPage.ServerBrowserOperationError({
-      tag: "PreviewAutomationExecutionError",
-      message: "The desktop app did not answer. Check the page before trying again.",
-    });
+    if (tab.desktop && !(await runPromise(desktopChannel.acted(desktopKey(tab), by, untilMs))))
+      throw desktopSilent();
   };
 
   /** A pending dialog also leaves the probe unanswered, but its script is waiting, not stuck. */
   const leaveBusyPage = (tab: ServerTab, cdp: CDPSession, budgetMs?: number) =>
     tab.dialog ? Promise.resolve() : ServerBrowserPage.stopUnresponsiveScript(cdp, budgetMs);
 
+  /** What is left of a caller's time. At least 1, as Playwright takes 0 for no limit. */
+  const timeLeftMs = (deadlineMs: number) =>
+    Math.max(1, Math.floor(deadlineMs - performance.now()));
+
   const navigate = async (
     tab: ServerTab,
     url: string,
     readiness: "load" | "domContentLoaded" | "none",
-    timeout: number,
+    deadlineMs: number,
+    limitMs = Infinity,
   ) => {
     tab.pendingInitialRequestUrl = null;
-    const startedAt = performance.now();
-    const remaining = () => Math.max(1, timeout - (performance.now() - startedAt));
-    await leaveBusyPage(tab, tab.cdp, timeout / 2);
+    const untilMs = Math.min(deadlineMs, performance.now() + limitMs);
+    const remaining = () => timeLeftMs(untilMs);
+    await leaveBusyPage(tab, tab.cdp, remaining() / 2);
     const navigation = tab.page.goto(url, { timeout: remaining(), waitUntil: "commit" });
     if (readiness === "none") {
       tab.control.track(navigation);
@@ -2400,7 +2411,8 @@ const make = Effect.gen(function* () {
           message: `Navigation to ${url} failed: ${ServerBrowserPage.parseNetError(message).description}`,
         });
       }
-      throw ServerBrowserPage.toOperationError(cause, timeout);
+      // The broker reports the time its caller gave.
+      throw ServerBrowserPage.toOperationError(cause, untilMs < deadlineMs ? limitMs : undefined);
     });
     assertNavigationSucceeded(tab);
   };
@@ -2765,10 +2777,12 @@ const make = Effect.gen(function* () {
 
   const runOperation = async (
     request: PreviewAutomationRequest,
-    deadlineMs: number,
     ran: { headless?: true },
   ): Promise<unknown> => {
-    const input = request.input;
+    const { input, deadlineMs } = request;
+    // What comes too late starts nothing, but still ends what it was to end.
+    if (request.operation !== "close" && request.operation !== "recordingStop")
+      refuseExpired(deadlineMs);
     switch (request.operation) {
       case "status":
         return statusWithTitle(
@@ -2821,7 +2835,6 @@ const make = Effect.gen(function* () {
           found && (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
             ? found
             : undefined;
-        const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
         const profileId = existing
           ? undefined
           : await runPromise(profiles.resolveOpen(open.profileId));
@@ -2849,7 +2862,7 @@ const make = Effect.gen(function* () {
             if (existing) {
               if (url)
                 await asAgentStep(tab, deadlineMs, () =>
-                  navigate(tab, url, "load", navigationTimeout),
+                  navigate(tab, url, "load", deadlineMs, NAVIGATION_TIMEOUT_MS),
                 );
             } else {
               // A failed open returns no tabId; a leftover hidden tab would block later reuse.
@@ -2857,7 +2870,9 @@ const make = Effect.gen(function* () {
                 .then(async () => {
                   if (url) {
                     await tab.page
-                      .waitForLoadState("load", { timeout: navigationTimeout })
+                      .waitForLoadState("load", {
+                        timeout: Math.min(timeLeftMs(deadlineMs), NAVIGATION_TIMEOUT_MS),
+                      })
                       .catch(constVoid);
                   }
                   assertNavigationSucceeded(tab);
@@ -3001,7 +3016,7 @@ const make = Effect.gen(function* () {
     ) {
       return tab.control.observe(async () => {
         refuseBehindDialog(tab);
-        return executeTabOperation(tab, request, deadlineMs);
+        return executeTabOperation(tab, request);
       });
     }
     return tab.control.agent(
@@ -3009,7 +3024,7 @@ const make = Effect.gen(function* () {
       async () => {
         refuseBehindDialog(tab);
         const generation = tab.control.generation;
-        const step = () => executeTabOperation(tab, request, deadlineMs);
+        const step = () => executeTabOperation(tab, request);
         try {
           return await (READ_OPERATIONS.has(request.operation)
             ? step()
@@ -3022,12 +3037,11 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const executeTabOperation = async (
-    tab: ServerTab,
-    request: PreviewAutomationRequest,
-    deadlineMs: number,
-  ) => {
-    const input = request.input;
+  const executeTabOperation = async (tab: ServerTab, request: PreviewAutomationRequest) => {
+    const { deadlineMs } = request;
+    // Time spent on the way here and behind other work on this tab was the caller's as well.
+    const timeoutMs = timeLeftMs(deadlineMs);
+    const input: unknown = { ...(request.input as object | undefined), timeoutMs };
     switch (request.operation) {
       case "navigate": {
         const navigateInput = input as PreviewAutomationNavigateInput;
@@ -3036,7 +3050,7 @@ const make = Effect.gen(function* () {
             tab,
             resolveNavigationUrl(navigateInput),
             navigateInput.readiness ?? "load",
-            navigateInput.timeoutMs ?? request.timeoutMs,
+            deadlineMs,
           ),
         );
         return statusWithTitle(tab, request.agentSessionId);
@@ -3124,31 +3138,25 @@ const make = Effect.gen(function* () {
         return { tabId: tab.tabId, colorScheme };
       }
       case "snapshot": {
-        const snapshotInput = input as PreviewAutomationSnapshotInput | undefined;
+        const snapshotInput = input as PreviewAutomationSnapshotInput;
         const rendering = {
           ...tab,
           renderScale: tab.desktop ? "display" : RENDER_SCALE,
-          fullScreenshot: snapshotInput?.fullScreenshot,
+          fullScreenshot: snapshotInput.fullScreenshot,
         } as const;
         const snapshot = await withScreencastsPaused(tab, () =>
-          snapshotInput?.pixelsRequired === false
+          snapshotInput.pixelsRequired === false
             ? ServerBrowserPage.snapshotMetadata(rendering)
             : ServerBrowserPage.snapshot(rendering),
         );
         const loadError = loadErrorOf(tab);
         return loadError ? { ...snapshot, url: loadError.url, loadError } : snapshot;
       }
-      case "click": {
-        // Time spent queued behind other work on this tab counts against the broker's deadline.
-        const clickInput = {
-          ...(input as PreviewAutomationClickInput),
-          timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
-        };
+      case "click":
         await recordAction(tab, "click", () =>
-          ServerBrowserPage.click(tab.page, clickInput, pointerFor(tab)),
+          ServerBrowserPage.click(tab.page, input as PreviewAutomationClickInput, pointerFor(tab)),
         );
         return undefined;
-      }
       case "hover":
         return recordAction(tab, "hover", () =>
           ServerBrowserPage.hover(tab.page, input as PreviewAutomationHoverInput, pointerFor(tab)),
@@ -3165,27 +3173,23 @@ const make = Effect.gen(function* () {
         return recordAction(tab, "upload", () =>
           uploadFiles(tab, input as PreviewAutomationUploadInput),
         );
-      case "type": {
-        // As for click: typing stops at the broker's deadline instead of running on after the reply.
-        const typeInput = {
-          ...(input as PreviewAutomationTypeInput),
-          timeoutMs: Math.max(1, Math.floor(deadlineMs - performance.now())),
-        };
-        return recordAction(tab, "type", () => ServerBrowserPage.type(tab.page, typeInput));
-      }
+      case "type":
+        return recordAction(tab, "type", () =>
+          ServerBrowserPage.type(tab.page, input as PreviewAutomationTypeInput),
+        );
       case "press":
         return recordAction(tab, "press", () =>
           ServerBrowserPage.press(tab.page, input as PreviewAutomationPressInput),
         );
       case "scroll":
         return recordAction(tab, "scroll", () =>
-          ServerBrowserPage.scroll(tab.page, input as PreviewAutomationScrollInput),
+          ServerBrowserPage.scroll(tab.page, input as PreviewAutomationScrollInput, timeoutMs),
         );
       case "evaluate":
         return ServerBrowserPage.evaluate(
           tab.cdp,
           input as PreviewAutomationEvaluateInput,
-          request.timeoutMs,
+          timeoutMs,
         );
       case "waitFor":
         return ServerBrowserPage.waitFor(tab.page, input as PreviewAutomationWaitForInput);
@@ -3199,10 +3203,7 @@ const make = Effect.gen(function* () {
   const handleRequest = (connectionId: string, request: PreviewAutomationRequest) => {
     const ran: { headless?: true } = {};
     return Effect.tryPromise({
-      try: () =>
-        runOperation(request, performance.now() + request.timeoutMs, ran).finally(() =>
-          markUsed(request),
-        ),
+      try: () => runOperation(request, ran).finally(() => markUsed(request)),
       catch: ServerBrowserPage.toOperationError,
     }).pipe(
       Effect.match({

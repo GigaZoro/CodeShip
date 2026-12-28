@@ -82,9 +82,14 @@ export class DesktopBrowserChannel extends Context.Service<
     readonly turn: (threadId: string, active: boolean) => Effect.Effect<void>;
     /**
      * An agent's step on the page starts or ends: what is sent to the page between the two is the
-     * agent's, and every other use of the page is the server's own.
+     * agent's, and every other use of the page is the server's own. True once the desktop is told.
+     * Past `untilMs` on `performance.now()` no step starts any more: false, with no end to tell.
      */
-    readonly agentStep: (key: DesktopTabKey, active: boolean) => Effect.Effect<void>;
+    readonly agentStep: (
+      key: DesktopTabKey,
+      active: boolean,
+      untilMs?: number,
+    ) => Effect.Effect<boolean>;
     /**
      * Says whose the next thing on the page is, where the relayed commands do not. True once the
      * page follows them. False if the desktop has no such tab, or does not answer in time. Once
@@ -126,7 +131,7 @@ const noDesktop = DesktopBrowserChannel.of({
     return Effect.void;
   }),
   agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function () {
-    return Effect.void;
+    return Effect.succeed(false);
   }),
   acted: Effect.fn("DesktopBrowserChannel.acted")(function () {
     return Effect.succeed(false);
@@ -169,21 +174,18 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
   const writeLock = yield* Semaphore.make(1);
   const closed = yield* Deferred.make<void>();
 
-  const command = (
-    message: DesktopBrowserCommandType,
-    onFailure: Effect.Effect<unknown> = Effect.void,
-  ) =>
+  /** Gives whether the line was written. Its caller holds `writeLock`. */
+  const writeCommand = (message: DesktopBrowserCommandType) =>
     encodeCommand(message).pipe(
       Effect.flatMap((line) => pipes.write(`${line}\n`)),
+      Effect.as(true),
       Effect.catchCause((cause) =>
-        Effect.logWarning("desktop browser command failed", { cause }).pipe(
-          Effect.andThen(onFailure),
-        ),
+        Effect.as(Effect.logWarning("desktop browser command failed", { cause }), false),
       ),
-      // Asked once the pipe is free: what a wait gave up on meanwhile must not reach the desktop.
-      Effect.when(Effect.sync(() => message.type !== "acted" || awaited(message.id) !== undefined)),
-      writeLock.withPermits(1),
     );
+
+  const command = (message: DesktopBrowserCommandType) =>
+    writeCommand(message).pipe(Effect.asVoid, writeLock.withPermits(1));
 
   const detach = Effect.fnUntraced(function* (id: string, key: DesktopTabKey) {
     attachedTabs.delete(id);
@@ -394,9 +396,19 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     pointer: Effect.fn("DesktopBrowserChannel.pointer")(function (key, pointer) {
       return command({ type: "pointer", ...key, ...pointer });
     }),
-    agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function (key, active) {
-      return command({ type: "agentStep", ...key, active });
-    }),
+    agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function* (
+      key,
+      active,
+      untilMs = Infinity,
+    ) {
+      // Asked once the pipe is free: what a wait gave up on meanwhile must not reach the desktop.
+      if (performance.now() >= untilMs) return false;
+      if (!(yield* writeCommand({ type: "agentStep", ...key, active }))) return false;
+      if (!active || performance.now() < untilMs) return true;
+      // A full pipe held up this very line. Nothing that waits behind it may count as the agent's.
+      yield* writeCommand({ type: "agentStep", ...key, active: false });
+      return false;
+    }, writeLock.withPermits(1)),
     acted: Effect.fn("DesktopBrowserChannel.acted")(function* (key, by, untilMs = Infinity) {
       const tab = keyOf(key);
       if (!attachedTabs.has(tab)) return false;
@@ -404,7 +416,11 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       const heard = Deferred.makeUnsafe<boolean>();
       unheard.set(id, { tab, heard, untilMs });
       // On the channel's scope: a wait that ends must not cut a line that is half written.
-      return yield* command({ type: "acted", ...key, by, id }, Deferred.succeed(heard, false)).pipe(
+      return yield* Effect.suspend(() =>
+        awaited(id) ? writeCommand({ type: "acted", ...key, by, id }) : Effect.succeed(false),
+      ).pipe(
+        writeLock.withPermits(1),
+        Effect.andThen((sent) => (sent ? Effect.void : Deferred.succeed(heard, false))),
         Effect.forkIn(channelScope, { startImmediately: true }),
         Effect.andThen(Deferred.await(heard)),
         Effect.timeoutOption(Math.min(HEARD_WAIT_MS, Math.max(0, untilMs - performance.now()))),

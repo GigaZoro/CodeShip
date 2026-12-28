@@ -679,7 +679,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             agentSessionId: hostAssignmentKey(input.scope),
             operation: input.operation,
             input: input.input,
-            timeoutMs,
+            // Set here, so the way to the browser and its queues count as the caller's time.
+            deadlineMs: performance.now() + timeoutMs,
           },
         }).pipe(Effect.map((offered) => [offered, current] as const));
       });
@@ -690,7 +691,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         }
         return yield* new PreviewAutomationRequestQueueClosedError(requestContext);
       }
-      // The browser timer starts on delivery; allow its own timeout response to arrive first.
+      // Allow the browser's own timeout response, sent at the deadline, to arrive first.
       // A slow request never evicts the host: other threads' requests share it.
       const responseTimeoutMs =
         input.updateCurrentTab === false ? timeoutMs : timeoutMs + HOST_RESPONSE_GRACE_MS;
