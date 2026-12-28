@@ -4163,6 +4163,32 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     );
   });
 
+  it("selects every server test that checks a query plan when a migration changes", () => {
+    const persistence = "apps/server/src/persistence";
+    const sources: Record<string, string> = {
+      [`${persistence}/CodeShipMigrations/114_Index.ts`]: "CREATE INDEX a ON b(c);\n",
+      [`${persistence}/Migrations/099_Index.ts`]: "CREATE INDEX d ON b(c);\n",
+      [`${persistence}/Migrations/Store/Indexes.ts`]: "CREATE INDEX e ON b(c);\n",
+      [`${persistence}/Migrations/099_Index.test.ts`]: "sql`SELECT c FROM b`;\n",
+      [`${persistence}/Sqlite.ts`]: "export const open = 1;\n",
+      "apps/server/src/store/Store.test.ts": "sql.unsafe(`EXPLAIN QUERY PLAN ${read}`);\n",
+      "apps/server/src/store/Rows.test.ts": "sql`SELECT c FROM b`;\n",
+    };
+    const reaching = (changed: string) =>
+      testsReaching({
+        changed: [`${persistence}/${changed}`],
+        files: new Set(Object.keys(sources)),
+        packages: [],
+        read: (file) => sources[file] ?? "",
+      });
+    const planTests = ["apps/server/src/store/Store.test.ts"];
+    assert.deepStrictEqual(reaching("CodeShipMigrations/114_Index.ts"), planTests);
+    assert.deepStrictEqual(reaching("Migrations/099_Index.ts"), planTests);
+    assert.deepStrictEqual(reaching("Migrations/Store/Indexes.ts"), planTests);
+    assert.notInclude(reaching("Migrations/099_Index.test.ts"), planTests[0]);
+    assert.deepStrictEqual(reaching("Sqlite.ts"), []);
+  });
+
   it("opens the built desktop app only for startup, settlement, and sidebar changes", () => {
     const packages = readWorkspace();
     const launches = (file: string) => decide([file], packages, false).outputs.desktop_launch;
