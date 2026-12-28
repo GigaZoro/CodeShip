@@ -136,7 +136,12 @@ export const layerExecutor: Layer.Layer<
     ) =>
       providerTurnStart.start({ threadId: effect.threadId, runId, willRetry }).pipe(
         Effect.catchCauseIf(
-          (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            !willRetry &&
+            !Cause.hasInterruptsOnly(cause) &&
+            !ProviderTurnStartService.isWorkspaceCapacityWait(
+              Option.getOrUndefined(Cause.findErrorOption(cause)),
+            ),
           (cause) =>
             Effect.logWarning(
               "Last run start attempt failed",
@@ -1066,13 +1071,19 @@ export const layerWithOptions = (
 
           const error = Cause.pretty(exit.cause);
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
-          yield* Effect.logWarning("Orchestration effect execution failed", {
-            effectId: effect.id,
-            effectType: effect.request.type,
-            attemptCount: effect.attemptCount,
-            nonRetryable,
-            error,
-          });
+          const capacityWait =
+            ownsStartingRun(effect.request.type) &&
+            ProviderTurnStartService.isWorkspaceCapacityWait(
+              Option.getOrUndefined(Cause.findErrorOption(exit.cause)),
+            );
+          if (!capacityWait || effect.attemptCount === 1)
+            yield* Effect.logWarning("Orchestration effect execution failed", {
+              effectId: effect.id,
+              effectType: effect.request.type,
+              attemptCount: effect.attemptCount,
+              nonRetryable,
+              error,
+            });
           const updated = nonRetryable
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
@@ -1087,7 +1098,10 @@ export const layerWithOptions = (
                     effectId: effect.id,
                     workerId,
                     error,
-                    delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
+                    delayMs: Math.min(
+                      30_000,
+                      (capacityWait ? 1_000 : 100) * 2 ** Math.max(0, effect.attemptCount - 1),
+                    ),
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {
