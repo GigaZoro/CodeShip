@@ -4373,20 +4373,43 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
   });
 
   it.each([
-    ".github/scripts/added.md",
-    "docs/.added.md",
-    ".github/.hidden/.added.md",
-    "docs/.md",
-    "docs/..hidden/added.md",
-  ])("selects a test whose declared glob covers the hidden path %s", (changed) => {
-    const guard = "scripts/guard.test.ts";
-    const input = {
-      changed: [changed],
-      files: new Set([changed, guard]),
-      packages: [],
-      read: (file: string) => (file === guard ? "// @test-input ../**/*.md\n" : ""),
-    };
-    assert.deepStrictEqual([testsReaching(input), directTests(input)], [[guard], [guard]]);
+    ["scripts/worktree-release-suites.test.ts", "apps/server/src/added.test.ts"],
+    ["scripts/worktree-release-suites.test.ts", "apps/web/src/added.spec.tsx"],
+    ["scripts/worktree-release-suites.test.ts", ".github/scripts/added.test.mjs"],
+    ["scripts/worktree-release-suites.test.ts", "scripts/.test.ts"],
+    ["scripts/worktree-release-suites.test.ts", "scripts/..hidden/added.test.ts"],
+    ["scripts/worktree-release-suites.test.ts", "scripts/**/added.test.ts"],
+    ["scripts/testkit-names.test.ts", "scripts/added.testkit.ts"],
+    ["scripts/testkit-names.test.ts", ".github/scripts/added.TESTKIT.cjs"],
+    ["scripts/testkit-names.test.ts", "scripts/.testkit.ts"],
+    ["scripts/testkit-names.test.ts", "scripts/..hidden/addedTestKit.ts"],
+  ])("selects %s when a file it lists, %s, is added or deleted", (reader, changed) => {
+    const select = (files: ReadonlyArray<string>) =>
+      testsReaching({
+        changed: [changed],
+        files: new Set(files),
+        packages: [],
+        read: () => "",
+      }).filter((test) => test !== changed);
+    assert.deepStrictEqual([select([reader, changed]), select([reader])], [[reader], [reader]]);
+  });
+
+  it.each([
+    ["scripts/worktree-release-suites.test.ts", "apps/server/src/added.ts"],
+    ["scripts/worktree-release-suites.test.ts", ".repos/vendor/added.test.ts"],
+    ["scripts/testkit-names.test.ts", "scripts/added.testkit.md"],
+    ["scripts/testkit-names.test.ts", "scripts/added.testkit.test.ts"],
+    ["scripts/testkit-names.test.ts", ".repos/vendor/added.testkit.ts"],
+  ])("does not select %s for %s, which it does not list", (reader, changed) => {
+    assert.notInclude(
+      testsReaching({
+        changed: [changed],
+        files: new Set([reader, changed]),
+        packages: [],
+        read: () => "",
+      }),
+      reader,
+    );
   });
 
   it.each([
@@ -5356,7 +5379,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   `,
   );
   // Select the Windows launcher without changing the Effect runtime's host platform, and read the
-  // host's capabilities from a file outside the checkout that a test can change.
+  // host's capabilities from a file outside the checkout that a test can change. Every changed test
+  // selects the worktree-release check, whose empty stand-in here would join each run.
   const host = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-check-host-"));
   const capabilities = NodePath.join(host, "capabilities.json");
   NodeFS.writeFileSync(capabilities, JSON.stringify({ symlinks: true, ipv6Loopback: true }));
@@ -5364,7 +5388,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/check-changed.ts",
     NodeFS.readFileSync(NodePath.join(import.meta.dirname, "check-changed.ts"), "utf8")
       .replace("vitePlusCommand(args, platform)", 'vitePlusCommand(args, "win32")')
-      .replace('"@t3tools/shared/testing/hostCapabilityProbe"', '"./fixture-host.ts"'),
+      .replace('"@t3tools/shared/testing/hostCapabilityProbe"', '"./fixture-host.ts"')
+      .replace('["scripts/worktree-release-suites.test.ts", isTestFile],', ""),
   );
   write(
     "scripts/fixture-host.ts",

@@ -1419,16 +1419,21 @@ export const isTestSupport = (file: string) => {
       parts.slice(0, -1).some((part) => SUPPORT_DIR.test(part)))
   );
 };
+/** Whether `file` is a testkit of this repository, by its name. */
+export const isTestkitName = (file: string) =>
+  /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !/\.test\./.test(file) && !isReferenceRepoPath(file);
+// Tests that list the checkout's files, each with the filter it lists them by. A glob beside the test
+// would state that filter a second time, and passes over hidden names.
+const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: string) => boolean]> = [
+  [
+    "scripts/command-arguments.test.ts",
+    (file) => isRepositoryCommandSource(file) || isRepositoryCommandManifest(file),
+  ],
+  ["scripts/testkit-names.test.ts", isTestkitName],
+  ["scripts/worktree-release-suites.test.ts", isTestFile],
+];
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
-// A glob passes over names that start with a dot, which the Git listings those tests read hold. With
-// one more character before every name, in the path and the glob alike, none does.
-const prefixNames = (path: string) => path.replace(/(^|\/)(?!\*\*(?:\/|$))/g, "$1_");
-const declaresInput = (test: string, text: string, changed: ReadonlyArray<string>) =>
-  [...text.matchAll(TEST_INPUT)].some(([, pattern]) => {
-    const glob = prefixNames(NodePath.posix.join(NodePath.posix.dirname(test), pattern!));
-    return changed.some((file) => NodePath.posix.matchesGlob(prefixNames(file), glob));
-  });
 // Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
 // omits `require.resolve(` so path-reading helpers stay classified as source readers.
 const MODULE_SPECIFIER_PREFIX =
@@ -1453,14 +1458,8 @@ export const testsReaching = (input: {
   const { resolvePath, resolvePackage } = importResolver(input);
 
   const tests = new Set<string>();
-  const argumentGuard = "scripts/command-arguments.test.ts";
-  if (
-    input.files.has(argumentGuard) &&
-    input.changed.some(
-      (file) => isRepositoryCommandSource(file) || isRepositoryCommandManifest(file),
-    )
-  ) {
-    tests.add(argumentGuard);
+  for (const [test, lists] of CHECKOUT_LISTERS) {
+    if (input.files.has(test) && input.changed.some(lists)) tests.add(test);
   }
   const importers = new Map<string, Array<string>>();
   const sourceReaders = new Map<string, Array<string>>();
@@ -1474,7 +1473,12 @@ export const testsReaching = (input: {
     const readerTargets = trackErased ? new Set<string>() : undefined;
     if (TEST.test(file)) {
       if (trackErased && (TYPE_TEST.test(file) || TYPE_ASSERTION.test(text))) typeTests.add(file);
-      if (declaresInput(file, text, input.changed)) tests.add(file);
+      for (const [, pattern] of text.matchAll(TEST_INPUT)) {
+        const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
+        if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
+          tests.add(file);
+        }
+      }
     }
     if (readerTargets !== undefined && (TEST.test(file) || isTestSupport(file))) {
       // Preserve tests and helpers referencing an erased file by quoted repo-relative path.
@@ -1590,7 +1594,14 @@ export const directTests = (input: {
   for (const file of testFiles) {
     if (tests.has(file)) continue;
     const text = input.read(file);
-    let matched = declaresInput(file, text, input.changed);
+    let matched = false;
+    for (const [, pattern] of text.matchAll(TEST_INPUT)) {
+      const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
+      if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
+        matched = true;
+        break;
+      }
+    }
     if (!matched) {
       for (const match of text.matchAll(RELATIVE_REFERENCE)) {
         const specifier = match[1]!;
