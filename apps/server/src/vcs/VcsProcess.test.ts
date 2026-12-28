@@ -597,7 +597,7 @@ describe("VcsProcess.run", () => {
       yield* TestClock.adjust("1 second");
 
       expect(
-        Option.map(yield* Fiber.join(next), (args) => args.includes("--source-branch opened ")),
+        Option.map(yield* Fiber.join(next), (args) => args.includes("--source-branch=opened ")),
         "the az run waited for background pull request lookups to free an az slot",
       ).toEqual(Option.some(true));
       yield* Deferred.succeed(gate, undefined);

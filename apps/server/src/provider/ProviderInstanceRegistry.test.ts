@@ -875,8 +875,9 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
   const makeClaudeAccount = Effect.fn("ProviderInstanceRegistry.test.makeClaudeAccount")(function* (
     homePath: string,
     name: string,
-    token?: string,
+    options: { readonly token?: string; readonly usageAccess?: "allowed" },
   ) {
+    const { token, usageAccess } = options;
     const id = ProviderInstanceId.make(name);
     const { registry } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
       drivers: [ClaudeDriver],
@@ -884,6 +885,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         [id]: {
           driver: ClaudeDriver.driverKind,
           enabled: true,
+          ...(usageAccess === undefined ? {} : { usageAccess }),
           environment: [
             ...(token === undefined
               ? []
@@ -903,7 +905,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     name: string,
     token: string,
   ) {
-    const instance = yield* makeClaudeAccount(homePath, name, token);
+    const instance = yield* makeClaudeAccount(homePath, name, { token });
     const snapshot = yield* instance.snapshot.refresh;
     return { instance, snapshot };
   });
@@ -914,7 +916,9 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const { homePath } = yield* setupTokenFixture;
-      const instance = yield* makeClaudeAccount(homePath, "browser_account");
+      const instance = yield* makeClaudeAccount(homePath, "browser_account", {
+        usageAccess: "allowed",
+      });
       const snapshot = yield* instance.snapshot.getSnapshot;
       const funding = (workspaceId: string) =>
         instance.fundingForWorkspace!({

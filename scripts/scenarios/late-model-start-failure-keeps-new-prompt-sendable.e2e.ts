@@ -97,7 +97,10 @@ test(
     });
     await screen.getByText("First comparison launch outcome unknown.", { exact: true }).waitFor();
     await send("Third comparison");
-    const thirdThreads = screen.getByRole("button", /^Third comparison(?:,|$)/);
+    // The sidebar keeps running threads in its collapsed Working group.
+    const thirdThreads = screen
+      .getByRole("region", "Recent threads", { exact: true })
+      .getByRole("button", /^Third comparison\b/);
     await thirdThreads.first().waitFor();
     await app.screenshot("third-comparison-threads");
     await expect.poll(() => thirdThreads.count()).toBe(2);
