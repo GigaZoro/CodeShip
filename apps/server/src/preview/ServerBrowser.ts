@@ -6,6 +6,7 @@ import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile"
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import {
   DESKTOP_BROWSER_ATTACH_WAIT_MS,
+  DESKTOP_VIEWER_METHOD,
   type DesktopDialogAnswer,
   type DesktopDialogOpening,
 } from "@t3tools/contracts/desktopBrowser";
@@ -3617,6 +3618,13 @@ const make = Effect.gen(function* () {
             .catch(constVoid),
         ),
     );
+    if (tab.desktop) {
+      // Before any input. Their picture cannot tell the desktop, as a screenshot can hold it back.
+      yield* Effect.tryPromise({
+        try: () => session.send(DESKTOP_VIEWER_METHOD as Parameters<typeof session.send>[0]),
+        catch: (cause) => new ServerBrowserLaunchError({ cause }),
+      });
+    }
     const quality = Math.min(100, Math.max(1, Math.round(input.quality)));
     // Chromium may drop the final frame during a burst; send a still when it settles.
     let framesInFlight = 0;

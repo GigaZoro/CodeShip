@@ -62,6 +62,12 @@ export interface DesktopDialogAnswer extends DesktopDialogOpening {
 }
 
 /**
+ * What a viewer's own CDP session sends the desktop first: whatever it sends is a person's, while
+ * every other session is the agent's or the server's own.
+ */
+export const DESKTOP_VIEWER_METHOD = "T3.viewer";
+
+/**
  * How long the server waits for a desktop tab to attach. The desktop keeps its window rendering
  * meanwhile, and a renderer still loading after a restart needs the margin. The desktop also ends
  * its hold after this long, so an `awaiting: false` lost with its pipe cannot keep the hold.

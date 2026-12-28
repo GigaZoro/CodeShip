@@ -33,7 +33,14 @@ import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts"
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
-import { agentStep, firstPage, settle } from "./DesktopBrowserHost.testing.ts";
+import {
+  agentStep,
+  encodeCommand,
+  firstPage,
+  joinViewer,
+  relay,
+  settle,
+} from "./DesktopBrowserHost.testing.ts";
 import * as PreviewManager from "./Manager.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 
@@ -391,9 +398,7 @@ const hearDialogs = (
       { id: 2, method: "Page.getFrameTree", sessionId: "t3-preview-page" },
     ];
     for (const message of messages) {
-      yield* host.handleCommandLine(
-        JSON.stringify({ type: "cdp", ...page, message: JSON.stringify(message) }),
-      );
+      yield* relay(host, page, message);
       yield* settle;
     }
   });
@@ -2319,11 +2324,18 @@ describe("PreviewManager", () => {
       manager,
       guest,
       agentStep: (active: boolean) => agentStep(host, firstPage(serverTab), active),
-      /** Sends one of the server's words about the tab. */
-      say: (command: Record<string, unknown>) =>
-        host
-          .handleCommandLine(JSON.stringify({ ...firstPage(serverTab), ...command }))
-          .pipe(Effect.andThen(settle)),
+      /** The server says that a viewer does something on the page. */
+      viewerActs: host
+        .handleCommandLine(
+          encodeCommand({ type: "acted", ...firstPage(serverTab), by: "viewer", id: 1 }),
+        )
+        .pipe(Effect.andThen(settle)),
+      /** Sends the page something over the agent's own session. */
+      agentSends: (message: Readonly<Record<string, unknown>>) =>
+        relay(host, firstPage(serverTab), { ...message, sessionId: "t3-preview-page" }).pipe(
+          Effect.andThen(settle),
+        ),
+      joinViewer: joinViewer(host, firstPage(serverTab)),
     };
   });
 
@@ -2331,7 +2343,7 @@ describe("PreviewManager", () => {
     Effect.gen(function* () {
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const { manager, guest, agentStep, say } = yield* openSharedTab;
+      const { manager, guest, agentStep, viewerActs } = yield* openSharedTab;
       let shownMuted: boolean | undefined;
       yield* manager.subscribeStateChanges((_tabId, { audioMuted }) =>
         Effect.sync(() => {
@@ -2379,7 +2391,7 @@ describe("PreviewManager", () => {
       now.mockReturnValue(performance.now() + 60_000);
       plays(true);
       expect(yield* muted).toBe(true);
-      yield* say({ type: "acted", by: "viewer", id: 1 });
+      yield* viewerActs;
       expect(yield* muted).toBe(true);
       yield* personPresses;
       expect(yield* muted).toBe(false);
@@ -2409,10 +2421,29 @@ describe("PreviewManager", () => {
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
+  effectIt.effect("leaves the sound on for a viewer whose picture has yet to start", () =>
+    Effect.gen(function* () {
+      const { guest, agentStep, joinViewer } = yield* openSharedTab;
+      Object.assign(guest.wc, { focusedFrame: {} });
+      const muted = () => guest.setAudioMuted.mock.lastCall?.[0];
+      const viewerSends = yield* joinViewer;
+      const params = { type: "rawKeyDown", key: "Enter", code: "Enter" };
+      yield* viewerSends({ id: 3, method: "Input.dispatchKeyEvent", params });
+      yield* settle;
+      const relayed = guest.debugger.sendCommand.mock.calls.map(([method]) => method);
+      expect(relayed).toContain("Input.dispatchKeyEvent");
+      expect(muted()).toBe(false);
+
+      yield* agentStep(true);
+      yield* agentStep(false);
+      expect(muted()).toBe(true);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
   /** A shared tab in an app with shortcuts of its own, whose page stays busy with an agent's keys. */
   const openTabWithShortcuts = Effect.gen(function* () {
     const shared = yield* openSharedTab;
-    const { manager, guest, say } = shared;
+    const { manager, guest, agentSends } = shared;
     const app = { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() };
     const reload = vi.fn();
     const hears = (input: Partial<Electron.Input>) => {
@@ -2461,14 +2492,10 @@ describe("PreviewManager", () => {
       personPresses: (held: Held, key: string, more: Partial<Electron.Input> = {}) =>
         hears({ key, code: `Key${key.toUpperCase()}`, [held]: true, ...more }),
       agentPresses: (held: Held, key: string) =>
-        say({
-          type: "cdp",
-          message: JSON.stringify({
-            id: 1,
-            method: "Input.dispatchKeyEvent",
-            params: { type: "keyDown", key, modifiers: held === "meta" ? 4 : 2 },
-            sessionId: "t3-preview-page",
-          }),
+        agentSends({
+          id: 1,
+          method: "Input.dispatchKeyEvent",
+          params: { type: "keyDown", key, modifiers: held === "meta" ? 4 : 2 },
         }),
       /** The page says that it left a press unused, but not whose it was. */
       pageLeaves: (held: Held, key: string) =>
@@ -2917,18 +2944,12 @@ describe("PreviewManager", () => {
 
       guest.events.emit(event, { preventDefault: vi.fn() }, input);
       expect(guest.showBox.mock.calls.length > 0).toBe(takes);
-      yield* host.handleCommandLine(
-        JSON.stringify({
-          type: "cdp",
-          ...firstPage(serverTab),
-          message: JSON.stringify({
-            id: 9,
-            method: "Page.handleJavaScriptDialog",
-            params: { accept: true },
-            sessionId: "t3-preview-page",
-          }),
-        }),
-      );
+      yield* relay(host, firstPage(serverTab), {
+        id: 9,
+        method: "Page.handleJavaScriptDialog",
+        params: { accept: true },
+        sessionId: "t3-preview-page",
+      });
       yield* settle;
       expect(persons).toEqual(takes ? [true] : []);
       expect(refusals).toEqual([takes ? "A person answers this dialog." : undefined]);
@@ -3863,13 +3884,8 @@ describe("PreviewManager", () => {
           hear();
           return answer.promise;
         });
-        yield* host.handleCommandLine(
-          JSON.stringify({
-            type: "cdp",
-            ...firstPage(serverTab),
-            message: JSON.stringify({ id: 3, method, params, sessionId: "t3-preview-page" }),
-          }),
-        );
+        const message = { id: 3, method, params, sessionId: "t3-preview-page" };
+        yield* relay(host, firstPage(serverTab), message);
         yield* settle;
         expect(hear, act).toHaveBeenCalled();
         expect(host.agentLedPage(guest.wc)).toBe(true);
@@ -4045,18 +4061,12 @@ describe("PreviewManager", () => {
       yield* manager.registerWebview("tab_1", 42);
       expect(yield* Queue.take(lines)).toContain('"type":"attached"');
       const typeText = (id: number) =>
-        host.handleCommandLine(
-          JSON.stringify({
-            type: "cdp",
-            ...firstPage(serverTab),
-            message: JSON.stringify({
-              id,
-              method: "Input.insertText",
-              params: { text: "x" },
-              sessionId: "t3-preview-page",
-            }),
-          }),
-        );
+        relay(host, firstPage(serverTab), {
+          id,
+          method: "Input.insertText",
+          params: { text: "x" },
+          sessionId: "t3-preview-page",
+        });
       const typed = () =>
         vi
           .mocked(contents.debugger.sendCommand)
@@ -4133,17 +4143,11 @@ describe("PreviewManager", () => {
         yield* manager.navigate("tab_1", "https://example.com/next");
         yield* Queue.clear(capturing);
 
-        yield* host.handleCommandLine(
-          JSON.stringify({
-            type: "cdp",
-            ...firstPage(serverTab),
-            message: JSON.stringify({
-              id: 1,
-              method: "Page.captureScreenshot",
-              sessionId: "t3-preview-page",
-            }),
-          }),
-        );
+        yield* relay(host, firstPage(serverTab), {
+          id: 1,
+          method: "Page.captureScreenshot",
+          sessionId: "t3-preview-page",
+        });
         expect(yield* Queue.take(capturing)).toBe(true);
         // A locked or covered window paints a guest it had hidden only while unthrottled.
         expect(windowThrottling.mock.calls).toEqual([[false]]);
@@ -4202,13 +4206,7 @@ describe("PreviewManager", () => {
         });
 
         const agentSends = (id: number, method: string, params: Record<string, unknown>) =>
-          host.handleCommandLine(
-            JSON.stringify({
-              type: "cdp",
-              ...firstPage(serverTab),
-              message: JSON.stringify({ id, method, params, sessionId: "t3-preview-page" }),
-            }),
-          );
+          relay(host, firstPage(serverTab), { id, method, params, sessionId: "t3-preview-page" });
 
         expect(yield* openBlankLink).toBe(false);
 

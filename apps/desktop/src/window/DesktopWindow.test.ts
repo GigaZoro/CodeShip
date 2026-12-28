@@ -61,7 +61,7 @@ import {
   PRIMARY_PASTE_DISABLED_ARGUMENT,
 } from "../preview/GuestProtocol.ts";
 import * as DesktopBrowserHost from "../preview/DesktopBrowserHost.ts";
-import { settle } from "../preview/DesktopBrowserHost.testing.ts";
+import { firstPage, joinViewer, relay, settle } from "../preview/DesktopBrowserHost.testing.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
 
@@ -76,8 +76,6 @@ const environmentInput = {
   resourcesPath: "/repo/resources",
   runningUnderArm64Translation: false,
 } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
-
-const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 let nextWebContentsId = 1;
 
@@ -1061,10 +1059,6 @@ describe("DesktopWindow", () => {
             },
           } as never,
         });
-        const send = (message: Record<string, unknown>) =>
-          browserHost.handleCommandLine(
-            encodeJson({ type: "cdp", ...key, message: encodeJson(message) }),
-          );
         const opened = () => ({
           menus: menus.length,
           focused: [guest, popup].map(
@@ -1078,20 +1072,14 @@ describe("DesktopWindow", () => {
           main.webContentsListeners.get("did-attach-webview")?.({}, page);
           guest.webContentsListeners.get("did-create-window")?.(popup.window);
 
-          let sessionId = "t3-preview-page";
-          if (sender !== "an agent") {
-            sessionId = "t3-preview-page-1";
-            yield* send({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
-            // A client knows the session, and the relay too, only once that is answered.
-            yield* settle;
-            yield* send({ id: 2, method: "Page.startScreencast", sessionId });
-          }
-          yield* send({
+          const press = {
             id: 3,
             method: "Input.dispatchMouseEvent",
             params: { type: "mousePressed", x: 1, y: 1, button: "right", clickCount: 1 },
-            sessionId,
-          });
+          };
+          yield* sender === "an agent"
+            ? relay(browserHost, firstPage(key), { ...press, sessionId: "t3-preview-page" })
+            : Effect.flatMap(joinViewer(browserHost, firstPage(key)), (send) => send(press));
           yield* Effect.promise(() => pressed.promise);
           assert.equal(rightClick(guest).preventDefault.mock.calls.length, 1);
           assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
