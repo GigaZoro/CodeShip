@@ -1088,7 +1088,7 @@ export const make = Effect.gen(function* () {
       const turnCut = runs.some((run) => run.status !== "queued");
       const resultBehindCutTurn =
         (turnCut || requeued) &&
-        heldRuns.some((run) => run.deliversResult === true && run.queueHeldByRepoCap === true);
+        heldRuns.some((run) => run.deliversResult === true && run.queueHeld === true);
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);

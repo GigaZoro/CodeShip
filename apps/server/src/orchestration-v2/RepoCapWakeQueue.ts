@@ -11,6 +11,7 @@ import type {
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -31,6 +32,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   intendedQueuedRun,
+  isSupersededResume,
   pendingWorkspacePreparation,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
@@ -342,6 +344,18 @@ export const make = Effect.gen(function* () {
       const opened = yield* openThread(result);
       if (opened === "busy") return false;
       if (opened === undefined) return true;
+      const latest = latestExecutedRun(opened.runs);
+      if (
+        opened.runs.some(
+          (candidate) =>
+            candidate.status === "queued" &&
+            candidate.queueHeld === true &&
+            candidate.queueHeldByRepoCap !== true &&
+            !isSupersededResume(candidate, latest),
+        )
+      ) {
+        return true;
+      }
       const { projectId } = opened.thread;
       if (isBackingOff(result)) {
         stillWaiting = true;

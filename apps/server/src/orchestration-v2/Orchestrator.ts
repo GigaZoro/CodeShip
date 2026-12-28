@@ -1998,12 +1998,47 @@ const withRepoCapHold = (run: OrchestrationV2Run): OrchestrationV2Run => ({
   queueHeldByRepoCap: true,
 });
 
-/** Whether a command or delegate result on this chat is waiting in line for a machine seat. */
-function hasHeldResult(runs: ReadonlyArray<OrchestrationV2Run>): boolean {
-  return runs.some(
-    (run) =>
-      run.status === "queued" && run.deliversResult === true && run.queueHeldByRepoCap === true,
-  );
+/** A queued hold outside the repo-cap seat line (person/Stop, failure, or restart-cut turn). */
+const isActiveOffRepoCapHold = (
+  run: OrchestrationV2Run,
+  latest: OrchestrationV2Run | null,
+): boolean =>
+  run.status === "queued" &&
+  run.queueHeld === true &&
+  run.queueHeldByRepoCap !== true &&
+  !isSupersededResume(run, latest);
+
+/**
+ * The hold barrier a chat's queued results currently sit behind, or `undefined` when none wait.
+ * An off-repo-cap hold (restart, failure, or plain Stop hold) takes precedence over the repo-cap
+ * line so later messages and later results cannot jump past it.
+ */
+type HeldResultBarrier =
+  | { readonly kind: "off_repo_cap"; readonly run: OrchestrationV2Run }
+  | { readonly kind: "repo_cap"; readonly run: OrchestrationV2Run };
+
+function heldResultBarrier(runs: ReadonlyArray<OrchestrationV2Run>): HeldResultBarrier | undefined {
+  let repoCap: OrchestrationV2Run | undefined;
+  for (const run of runs) {
+    if (run.status !== "queued" || run.deliversResult !== true || run.queueHeld !== true) continue;
+    if (run.queueHeldByRepoCap !== true) return { kind: "off_repo_cap", run };
+    repoCap ??= run;
+  }
+  return repoCap === undefined ? undefined : { kind: "repo_cap", run: repoCap };
+}
+
+/** Applies the hold of a non-repo-cap result barrier (`restart`, `failure`, or plain hold). */
+function withOffRepoCapHold(
+  run: OrchestrationV2Run,
+  barrier: OrchestrationV2Run,
+): OrchestrationV2Run {
+  if (barrier.queueHeldByRestart === true) {
+    return { ...withQueueHold(run, true), queueHeldByRestart: true };
+  }
+  if (barrier.queueHeldByFailure !== undefined) {
+    return withFailureQueueHold(run, barrier.queueHeldByFailure);
+  }
+  return withQueueHold(run, true);
 }
 
 /** Whether a queued run waits behind a held result on its chat instead of starting ahead of it. */
@@ -4284,8 +4319,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection = yield* readCommandProjection(threadId);
         }
         // A waiting message never starts ahead of a result that reached the same chat, unless a
-        // person starts it: place unheld unattended runs into the repo-cap line with the result.
-        if (options?.admitRepoCapRun !== true && hasHeldResult(projection.runs)) {
+        // person starts it: place unheld unattended runs behind the chat's result barrier.
+        const resultBarrier =
+          options?.admitRepoCapRun === true ? undefined : heldResultBarrier(projection.runs);
+        if (resultBarrier !== undefined) {
           const unheldBehindResult = projection.runs.filter(
             (run) =>
               run.status === "queued" &&
@@ -4301,7 +4338,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
-                payload: withRepoCapHold(run),
+                payload:
+                  resultBarrier.kind === "repo_cap"
+                    ? withRepoCapHold(run)
+                    : withOffRepoCapHold(run, resultBarrier.run),
               })),
             );
             projection = yield* readCommandProjection(threadId);
@@ -6092,14 +6132,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (cancellations.length > 0) yield* writeSystemEvents(cancellations);
     // A restart's resume goes first; what the restart held waits until it has run. A resume whose
     // run a later one superseded will stand down, so it holds nothing.
-    const resumeSources = projection.runs.filter(
-      (run) =>
-        (run.status === "cancelled" ||
-          (run.status === "failed" && run.restartContinuationOfRunId !== undefined) ||
-          (isSettledRun(run) && (run.restartCancelledBackgroundWork?.length ?? 0) > 0)) &&
-        !supersededRun(run, projection.runs),
-    );
-    if ((yield* Effect.forEach(resumeSources, awaitsRestartContinuation)).includes(true)) return;
+    if (yield* hasPendingRestartContinuation(projection.runs)) return;
     const { messages } = projection;
     const unattended = new Set(
       messages
@@ -12795,12 +12828,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreeMissingRun !== undefined ||
       stoppedSteerRun !== undefined ||
       steerFollowUpSource?.status === "cancelled";
+    const resultBarrier = heldResultBarrier(projection.runs);
+    const offRepoCapResult = resultBarrier?.kind === "off_repo_cap" ? resultBarrier.run : undefined;
+    const offRepoCapHoldRun =
+      offRepoCapResult ??
+      projection.runs.find((candidate) => isActiveOffRepoCapHold(candidate, latestRun));
+    const hasOffRepoCapHold = offRepoCapHoldRun !== undefined;
+    const pendingRestartContinuation =
+      command.deliversResult === true &&
+      !hasOffRepoCapHold &&
+      (yield* hasPendingRestartContinuation(projection.runs).pipe(mapDispatchError(command)));
     // A result waits in line for its seat behind a running turn too: the turn's seat is given up
-    // when it ends. In a queue a person must release, it waits for them like the rest.
+    // when it ends. Behind a person/failure/restart hold or pending restart continuation, it waits
+    // behind that hold rather than joining the repo-cap line ahead of it.
     const joinsResultLine =
       command.deliversResult === true &&
       !waitsForPerson &&
-      (activeRun === undefined || !projection.runs.some(awaitsPersonsRelease));
+      !hasOffRepoCapHold &&
+      !pendingRestartContinuation;
+    const queueForOffRepoCapResult =
+      startsOrQueuesRun &&
+      !sentByUserFromClient &&
+      !waitsForPerson &&
+      ((command.deliversResult === true && (hasOffRepoCapHold || pendingRestartContinuation)) ||
+        (offRepoCapResult !== undefined &&
+          !answersStop(abortRecovery, latestRun) &&
+          isUnattendedWork({ ...command, delegatedCompletion })));
     // At the repository's cap an agent's message waits, held, unless a run it queues behind holds a
     // slot. A failed worktree setup holds none, and its retry needs one; a setup the person
     // cancelled waits for them instead. Later agent messages join the line, in order.
@@ -12810,7 +12863,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (joinsResultLine ||
         (queueBehindRun === undefined && awaitsRepoCapLaunch(projection.runs)) ||
         (!waitsForPerson &&
-          hasHeldResult(projection.runs) &&
+          resultBarrier?.kind === "repo_cap" &&
           isUnattendedWork({ ...command, delegatedCompletion })) ||
         (command.createdBy === "agent" &&
           command.creationSource === "mcp" &&
@@ -12887,6 +12940,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       waitsForQueue ||
       (queueBehindRun !== undefined && startsOrQueuesRun) ||
       queueForUpdateDrain ||
+      queueForOffRepoCapResult ||
       joinsRepoCapQueue;
     const heldRunsToRelease: Array<OrchestrationV2Run> = [];
     for (const run of projection.runs) {
@@ -13191,24 +13245,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? { queueHeld: true }
           : queueForProviderRecovery
             ? { queueHeld: true, queueHeldByFailure: latestRun.id }
-            : joinsRepoCapQueue
-              ? {
-                  queueHeld: true,
-                  queueHeldByRepoCap: true,
-                  ...(command.holdForRepoCap === true
-                    ? { repoCapLaunch: options?.waitsForMemory ? "slot_and_memory" : "slot" }
+            : queueForOffRepoCapResult
+              ? offRepoCapHoldRun !== undefined
+                ? offRepoCapHoldRun.queueHeldByRestart === true
+                  ? { queueHeld: true, queueHeldByRestart: true }
+                  : offRepoCapHoldRun.queueHeldByFailure !== undefined
+                    ? { queueHeld: true, queueHeldByFailure: offRepoCapHoldRun.queueHeldByFailure }
+                    : { queueHeld: true }
+                : { queueHeld: true, queueHeldByRestart: true }
+              : joinsRepoCapQueue
+                ? {
+                    queueHeld: true,
+                    queueHeldByRepoCap: true,
+                    ...(command.holdForRepoCap === true
+                      ? { repoCapLaunch: options?.waitsForMemory ? "slot_and_memory" : "slot" }
+                      : {}),
+                  }
+                : waitsForPerson ||
+                    (heldRunsToRelease.length === 0 &&
+                      queueIsHeld &&
+                      !wakeSkipsHold &&
+                      !answersStop(abortRecovery, latestRun) &&
+                      queuedRunStop?.skipsHeldQueue !== true)
+                  ? { queueHeld: true }
+                  : updateDraining
+                    ? { queueHeldByUpdateDrain: true }
                     : {}),
-                }
-              : waitsForPerson ||
-                  (heldRunsToRelease.length === 0 &&
-                    queueIsHeld &&
-                    !wakeSkipsHold &&
-                    !answersStop(abortRecovery, latestRun) &&
-                    queuedRunStop?.skipsHeldQueue !== true)
-                ? { queueHeld: true }
-                : updateDraining
-                  ? { queueHeldByUpdateDrain: true }
-                  : {}),
         ...(personQueuesOnHeldLaunch && existingPersonLaunchPickId === undefined
           ? { repoCapStartedByPerson: true as const }
           : {}),
@@ -19261,6 +19323,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return "busy";
     }
+    // A result in line for a seat never overtakes a cut turn's pending continuation or an active
+    // hold outside the repo-cap line (Stop, failure, restart, or an older off-repo-cap result).
+    if (
+      run.deliversResult === true &&
+      (projection.runs.some((candidate) => isActiveOffRepoCapHold(candidate, latest)) ||
+        (yield* hasPendingRestartContinuation(projection.runs).pipe(mapDispatchError(command))))
+    ) {
+      return "busy";
+    }
     const followRestartedRun = Effect.gen(function* () {
       const now = yield* DateTime.now;
       const remaining = remainingQueuedRuns(repoCapHeld, yield* Ref.get(events));
@@ -22357,6 +22428,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           Option.exists((effect) => effect.status === "pending" || effect.status === "running"),
         ),
       );
+
+  const hasPendingRestartContinuation = (runs: ReadonlyArray<OrchestrationV2Run>) => {
+    const resumeSources = runs.filter(
+      (run) =>
+        (run.status === "cancelled" ||
+          (run.status === "failed" && run.restartContinuationOfRunId !== undefined) ||
+          (isSettledRun(run) && (run.restartCancelledBackgroundWork?.length ?? 0) > 0)) &&
+        !supersededRun(run, runs),
+    );
+    return Effect.forEach(resumeSources, awaitsRestartContinuation).pipe(
+      Effect.map((pending) => pending.includes(true)),
+    );
+  };
 
   const childAwaitsRestartContinuation = (
     runs: ReadonlyArray<OrchestrationV2Run>,

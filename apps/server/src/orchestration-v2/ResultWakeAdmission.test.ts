@@ -45,16 +45,21 @@ import { isActiveRun } from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
+const otherInstanceId = ProviderInstanceId.make("codex-other");
 const driver = ProviderDriverKind.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.4" };
+const otherModelSelection = { instanceId: otherInstanceId, model: "gpt-5.4" };
 const projectId = ProjectId.make("project:result-wake");
-const adapter = {
-  instanceId,
-  driver,
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-  openSession: () => Effect.die("No provider process is needed to admit a result"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+const makeAdapter = (id: ProviderInstanceId) =>
+  ({
+    instanceId: id,
+    driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("No provider process is needed to admit a result"),
+  }) as ProviderAdapter.ProviderAdapterV2["Service"];
+const adapter = makeAdapter(instanceId);
+const otherAdapter = makeAdapter(otherInstanceId);
 
 const repository: RepositoryIdentity = {
   canonicalKey: "github.com/gigazoro/codeship",
@@ -158,7 +163,7 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
     ProviderContinuationRequests.layer,
     ProviderReplayHarness.layerWithRegistry(
       { name: "result-wake-admission" },
-      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      ProviderAdapterRegistry.layerFromAdapters([adapter, otherAdapter]),
       { databaseLayer: layerDatabase, runEffectWorker: false, runContinuationWorker: true },
     ),
     layerProjections,
@@ -1106,6 +1111,152 @@ it.effect(
       assert.deepEqual(
         [newWork.allowed, newWork.gateFailure, newWork.resultsAhead],
         [false, "machine_full", 1],
+      );
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect.each([
+  { label: "restart hold", hold: { queueHeld: true, queueHeldByRestart: true as const } },
+  { label: "plain hold", hold: { queueHeld: true } },
+] as const)(
+  "unattended messages and later results wait behind a result on a $label instead of overtaking it",
+  ({ hold }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const busy = yield* runningChat("busy");
+      const chat = yield* chatWaitingForCommand("off-cap-barrier");
+      yield* endCommand(chat);
+      const firstResult = yield* runOf(chat);
+      const { queueHeldByRepoCap: _drop, ...unowned } = firstResult;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:off-cap:${firstResult.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: firstResult.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...unowned, ...hold },
+          },
+        ],
+      });
+
+      // Server wake, unheld agent send, and cap-held agent send must all wait behind firstResult
+      // with the same off-repo-cap hold instead of starting ahead of it without a seat.
+      yield* send(chat, "server-behind-off-cap", "server wake");
+      yield* send(chat, "agent-behind-off-cap", "agent queued");
+      yield* send(chat, "cap-agent-behind-off-cap", "agent at a full machine");
+      assert.deepEqual(yield* running([busy, chat]), [busy]);
+
+      // A second result arriving while firstResult is held off the repo-cap line also waits behind
+      // it (never taking queueHeldByRepoCap and never waking ahead of firstResult).
+      yield* offerProviderResult(chat);
+      const queued = (yield* orchestrator.getThreadProjection(chat)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      assert.lengthOf(queued, 5);
+      assert.isTrue(queued.every((run) => run.queueHeld === true));
+      assert.isTrue(queued.every((run) => run.queueHeldByRepoCap === undefined));
+      if ("queueHeldByRestart" in hold) {
+        assert.isTrue(queued.every((run) => run.queueHeldByRestart === true));
+      }
+
+      // Even if a second result already carried queueHeldByRepoCap alongside firstResult, the wake
+      // queue must not admit it ahead of firstResult.
+      const secondResult = queued.at(-1)!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:legacy-cap-result:${secondResult.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: secondResult.id,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...secondResult,
+              queueHeld: true,
+              queueHeldByRepoCap: true,
+              queueHeldByRestart: undefined,
+            },
+          },
+        ],
+      });
+      yield* endTurn(busy);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* running([busy, chat]), []);
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "an unheld cross-provider message does not dequeue ahead of a failure-held result without a seat",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const busy = yield* runningChat("busy");
+      const chat = yield* runningChat("failure-held-result");
+      const activeRun = yield* runOf(chat);
+      yield* startCommand(chat, "failure-held-result");
+      // Unattended message targeting another provider queues unheld while activeRun is running.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:send:cross-provider"),
+        threadId: chat,
+        messageId: MessageId.make("message:cross-provider"),
+        text: "Cross-provider unattended follow-up",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        modelSelection: otherModelSelection,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* TestClock.adjust("1 millis");
+      yield* endCommand(chat);
+      const resultRun = yield* runOf(chat);
+
+      // activeRun fails and failure-hold takeover moves resultRun off queueHeldByRepoCap.
+      const { queueHeldByRepoCap: _drop, ...resultBase } = resultRun;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:fail:${activeRun.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: {
+              ...activeRun,
+              status: "failed",
+              startedAt: now,
+              completedAt: now,
+            },
+          },
+          {
+            id: EventId.make(`event:failure-hold:${resultRun.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: resultRun.id,
+            occurredAt: now,
+            payload: {
+              ...resultBase,
+              queueHeld: true,
+              queueHeldByFailure: activeRun.id,
+            },
+          },
+        ],
+      });
+
+      yield* orchestrator.resumeQueuedRuns;
+      assert.deepEqual(yield* running([busy, chat]), [busy]);
+      const queued = (yield* orchestrator.getThreadProjection(chat)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      assert.lengthOf(queued, 2);
+      assert.isTrue(
+        queued.every((run) => run.queueHeld === true && run.queueHeldByFailure === activeRun.id),
       );
     }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
 );
