@@ -104,6 +104,12 @@ it("resets a subagent child's snooze, title job and remote delegation but keeps 
       title: "Linked parent",
     },
     launchedFrom: { threadId: ThreadId.make("thread:parent-launcher") },
+    autoRouteOwnerRunId: RunId.make("run:parent-auto-owner"),
+    limitRecovery: {
+      runId: RunId.make("run:parent-limited"),
+      resetAt: "2026-07-24T12:00:00.000Z",
+      autoResume: true,
+    },
   };
   const childProviderThreadId = ProviderThreadId.make("provider-thread:subagent-awake-child");
   const parentNodeId = NodeId.make("node:subagent-parent");
@@ -124,6 +130,8 @@ it("resets a subagent child's snooze, title job and remote delegation but keeps 
   assert.isNull(childThread.snoozedAt);
   assert.isNull(childThread.titleRegeneration);
   assert.isUndefined(childThread.delegatedFrom);
+  assert.notProperty(childThread, "autoRouteOwnerRunId");
+  assert.notProperty(childThread, "limitRecovery");
   assert.equal(childThread.workKey, "AB#9452");
   assert.isUndefined(childThread.kind);
   assert.isUndefined(childThread.round);

@@ -55,6 +55,115 @@ export function subagentThreadTitle(input: {
   return `${detail.slice(0, end)}...`;
 }
 
+/** Whether a new thread copies each field of the thread it comes from; a new field must choose. */
+type ThreadInheritancePolicy = Readonly<
+  Record<keyof OrchestrationV2AppThread, "inherit" | "reset">
+>;
+
+type InheritedKey<Policy extends ThreadInheritancePolicy> = {
+  [Key in keyof OrchestrationV2AppThread]-?: Policy[Key] extends "inherit" ? Key : never;
+}[keyof OrchestrationV2AppThread];
+
+/** The fields `policy` inherits, with an absent one left absent. */
+export function inheritedThreadFields<const Policy extends ThreadInheritancePolicy>(
+  thread: OrchestrationV2AppThread,
+  policy: Policy,
+): Pick<OrchestrationV2AppThread, InheritedKey<Policy>> {
+  return Object.fromEntries(
+    Object.entries(thread).filter(
+      ([key]) => policy[key as keyof OrchestrationV2AppThread] === "inherit",
+    ),
+  ) as Pick<OrchestrationV2AppThread, InheritedKey<Policy>>;
+}
+
+/**
+ * A subagent works on its parent's work, in its checkout and with its permissions. What names one
+ * of the parent's runs, its launch, its links or what a person did with it stays with the parent.
+ */
+const SUBAGENT_THREAD_INHERITANCE = {
+  workKey: "inherit",
+  kind: "reset",
+  round: "reset",
+  createdBy: "reset",
+  creationSource: "reset",
+  id: "reset",
+  projectId: "inherit",
+  title: "reset",
+  providerInstanceId: "reset",
+  modelSelection: "reset",
+  // Names a run of the parent. A child holding it counts as Auto without a route of its own.
+  autoRouteOwnerRunId: "reset",
+  runtimeMode: "inherit",
+  interactionMode: "inherit",
+  branch: "inherit",
+  worktreePath: "inherit",
+  linkedPullRequest: "reset",
+  pullRequests: "reset",
+  branchPullRequest: "inherit",
+  issues: "reset",
+  activeProviderThreadId: "reset",
+  historyOrigin: "reset",
+  linkOrigin: "inherit",
+  delegatedFrom: "reset",
+  workflowRun: "inherit",
+  launchedFrom: "reset",
+  repoCapBypass: "reset",
+  scopeKey: "reset",
+  // Limits a reviewer to reading its assignment, so its children keep that limit.
+  reviewAssignment: "inherit",
+  lineage: "reset",
+  forkedFrom: "reset",
+  createdAt: "reset",
+  updatedAt: "reset",
+  archivedAt: "reset",
+  incidentFixRetired: "reset",
+  settledOverride: "reset",
+  settledAt: "reset",
+  settledReason: "reset",
+  parkedWork: "reset",
+  unsettledAt: "reset",
+  snoozedUntil: "reset",
+  snoozedAt: "reset",
+  lastSnoozeWakeAt: "reset",
+  limitRecovery: "reset",
+  guestShare: "reset",
+  pinnedAt: "reset",
+  autoSettleDisabledAt: "reset",
+  laterAt: "reset",
+  pinOrderKey: "reset",
+  activeOrderKey: "reset",
+  tags: "inherit",
+  notificationLevel: "inherit",
+  color: "inherit",
+  folder: "inherit",
+  hiddenArtifacts: "reset",
+  starredMessageIds: "reset",
+  lastVisitedAt: "reset",
+  opens: "reset",
+  titleRegeneration: "reset",
+  lastTitleRegeneration: "reset",
+  titleRenamed: "reset",
+  organizeAfterRun: "reset",
+  rollbackRequestId: "reset",
+  rollbackFailure: "reset",
+  rollbackUnrestored: "reset",
+  deletedAt: "reset",
+} as const satisfies ThreadInheritancePolicy;
+
+/**
+ * A fork continues the source's conversation, so it also keeps its model, origin and links. It is
+ * not a step of the source's workflow run.
+ */
+export const FORK_THREAD_INHERITANCE = {
+  ...SUBAGENT_THREAD_INHERITANCE,
+  providerInstanceId: "inherit",
+  modelSelection: "inherit",
+  linkedPullRequest: "inherit",
+  issues: "inherit",
+  historyOrigin: "inherit",
+  workflowRun: "reset",
+} as const satisfies ThreadInheritancePolicy;
+
 export function makeSubagentChildThread(input: {
   readonly parentThread: OrchestrationV2AppThread;
   readonly childThreadId: ThreadId;
@@ -67,17 +176,7 @@ export function makeSubagentChildThread(input: {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
-  // The remote parent delegated the parent thread, not its subagents, a cap bypass and the work's
-  // scope key belong to the launch that took them, and an issue link to the thread that linked it.
-  const {
-    delegatedFrom: _delegatedFrom,
-    repoCapBypass: _launchBypass,
-    kind: _workKind,
-    round: _workRound,
-    scopeKey: _launchScopeKey,
-    issues: _parentIssues,
-    ...inherited
-  } = input.parentThread;
+  const inherited = inheritedThreadFields(input.parentThread, SUBAGENT_THREAD_INHERITANCE);
   return {
     ...inherited,
     ...launchWork({ title: input.title }, inherited),
@@ -90,10 +189,6 @@ export function makeSubagentChildThread(input: {
     organizeAfterRun: null,
     linkedPullRequest: null,
     pullRequests: [],
-    historyOrigin: undefined,
-    // The launch started the parent, not its subagents.
-    launchedFrom: undefined,
-    starredMessageIds: undefined,
     providerInstanceId: input.providerInstanceId,
     modelSelection: input.modelSelection,
     activeProviderThreadId: input.activeProviderThreadId,
@@ -116,7 +211,6 @@ export function makeSubagentChildThread(input: {
     pinnedAt: null,
     pinOrderKey: null,
     autoSettleDisabledAt: null,
-    // A guest link belongs to the thread it was made for.
     guestShare: null,
     lastVisitedAt: null,
     deletedAt: null,

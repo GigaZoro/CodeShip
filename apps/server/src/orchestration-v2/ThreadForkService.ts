@@ -11,6 +11,10 @@ import {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import {
+  FORK_THREAD_INHERITANCE,
+  inheritedThreadFields,
+} from "@t3tools/provider-core/server/subagentProjection";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -145,31 +149,22 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           cause: forkableSourceRunStatusError(sourceRun),
         });
       }
-      // The remote parent delegated the source thread, not its forks, and its scope key names the
-      // source as that work's owner. Stars bookmark the source's messages, and those past the
-      // fork point are not in the fork.
-      const {
-        delegatedFrom: _delegatedFrom,
-        launchedFrom: _launchedFrom,
-        repoCapBypass: _repoCapBypass,
-        kind: _workKind,
-        round: _workRound,
-        scopeKey: _scopeKey,
-        starredMessageIds: _starredMessageIds,
-        workflowRun: _workflowRun,
-        ...inherited
-      } = input.sourceProjection.thread;
+      const source = input.sourceProjection.thread;
+      const inherited = inheritedThreadFields(source, FORK_THREAD_INHERITANCE);
       const title = input.title ?? `${input.sourceProjection.thread.title} fork`;
       const targetThread: OrchestrationV2AppThread = {
         ...inherited,
         ...launchWork(
-          { title, issues: inherited.issues, pullRequests: inherited.pullRequests },
+          { title, issues: source.issues, pullRequests: source.pullRequests },
           inherited,
         ),
+        // The source's route names a run the fork does not have, so a fork of an Auto chat asks Auto
+        // for its own.
+        ...(source.autoRouteOwnerRunId === undefined
+          ? {}
+          : { modelSelection: { ...source.modelSelection, quotaAwareAuto: true } }),
         // PR context follows the conversation; watching remains the source thread's responsibility.
-        pullRequests: input.sourceProjection.thread.pullRequests?.map(
-          ({ watch: _watch, ...link }) => link,
-        ),
+        pullRequests: source.pullRequests?.map(({ watch: _watch, ...link }) => link),
         createdBy: input.createdBy,
         creationSource: input.creationSource,
         id: input.targetThreadId,
@@ -203,10 +198,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         pinOrderKey: null,
         activeOrderKey: null,
         autoSettleDisabledAt: null,
-        // A guest link belongs to the thread it was made for.
         guestShare: null,
         lastVisitedAt: null,
-        // A fork is a new thread; it does not inherit how often the source was opened.
         opens: null,
         deletedAt: null,
       };
