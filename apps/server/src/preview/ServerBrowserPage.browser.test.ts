@@ -334,16 +334,17 @@ describe("server browser element refs", () => {
   });
 
   it("never says nothing was clicked once the target was found", async () => {
-    const failure = (selector: string) =>
-      ServerBrowserPage.click(page, { selector, timeoutMs: 1_000 }).then(
+    const failure = (selector: string, beforeClick?: ServerBrowserPage.PointerReporter) =>
+      ServerBrowserPage.click(page, { selector, timeoutMs: 1_000 }, beforeClick).then(
         () => expect.unreachable(),
         ServerBrowserPage.toOperationError,
       );
-    await page.setContent(
-      `<button disabled>Gone</button><script>setTimeout(() => document.querySelector("button").remove(), 300)</script>`,
-    );
-    expect((await failure("button")).message).toBe(
-      'The click may have happened and removed its target or navigated; check the page before retrying. No element matches "button" after the timeout; take a fresh snapshot and use its locator. Playwright last saw: element is not enabled.',
+    await page.setContent(`<button id="gone" disabled>Gone</button>`);
+    // Only its id goes: Playwright calls a button "not stable" that is taken out as it measures it.
+    const leave = () =>
+      page.evaluate<void>(`void setTimeout(() => window.gone.removeAttribute("id"), 300)`);
+    expect((await failure("#gone", leave)).message).toBe(
+      'The click may have happened and removed its target or navigated; check the page before retrying. No element matches "#gone" after the timeout; take a fresh snapshot and use its locator. Playwright last saw: element is not enabled.',
     );
 
     // The click lands, then waits for a page that never answers.
