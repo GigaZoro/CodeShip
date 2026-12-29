@@ -34,7 +34,7 @@ import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.t
 import * as AccountRouting from "./AccountRouting.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
-import type { WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
+import { workflowRetryFingerprint, type WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
 import {
   chooseQuotaDestination,
   excludesQuotaVendor,
@@ -197,6 +197,11 @@ export class AutoQuotaRouting extends Context.Service<
     readonly select: (
       request: QuotaDestinationRequest,
     ) => Effect.Effect<AutoRouteDecision, QuotaRouteError>;
+    /** The accepted state of a workflow, or null once it is no longer active. */
+    readonly workflowFingerprint: (
+      projectId: ProjectId,
+      declarationId: NodeId,
+    ) => Effect.Effect<string | null, QuotaRouteError>;
     readonly withAdmission: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   }
 >()("t3/orchestration-v2/AutoQuotaRouting") {}
@@ -293,6 +298,10 @@ export const layer = Layer.effect(
     );
     return {
       withAdmission: gate.withPermit,
+      workflowFingerprint: Effect.fn("AutoQuotaRouting.workflowFingerprint")(
+        workflowRetryFingerprint,
+        Effect.provideService(SqlClient.SqlClient, ledger),
+      ),
       availability: Effect.fn("AutoQuotaRouting.availability")(function* (input) {
         const { context, chosen } = yield* candidates(input, input.cachedOnly === true);
         if (chosen.kind === "selected")

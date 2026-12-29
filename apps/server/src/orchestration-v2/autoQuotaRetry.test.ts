@@ -19,6 +19,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import { workflowRetryFingerprint } from "./AutoWorkflowDemand.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -250,6 +251,10 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             routes: {
               // Another Auto start can hold the permit after the account refused.
               withAdmission: (effect) => TestClock.adjust("1 minute").pipe(Effect.andThen(effect)),
+              workflowFingerprint: (projectId, declarationId) =>
+                workflowRetryFingerprint(projectId, declarationId).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                ),
               select: (request) => {
                 assert.notEqual(
                   scenario,

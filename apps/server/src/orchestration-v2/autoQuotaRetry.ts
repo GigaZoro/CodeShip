@@ -232,14 +232,17 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
   readonly root: OrchestrationV2ExecutionNode;
   readonly previousThread: OrchestrationV2ProviderThread;
   readonly cwd: string;
-  readonly routes: Pick<AutoQuotaRouting["Service"], "withAdmission" | "select">;
+  readonly routes: Pick<
+    AutoQuotaRouting["Service"],
+    "withAdmission" | "select" | "workflowFingerprint"
+  >;
   readonly adapters: Pick<ProviderAdapterRegistryV2["Service"], "get">;
   readonly parentTask?: OrchestrationV2Subagent;
   readonly role?: DelegatedTaskRole;
   readonly workflow?: ProviderWorkflowParticipation;
   readonly declarationTaskId?: NodeId;
   readonly runtimeMode: RuntimeMode;
-  readonly sink: Pick<EventSinkV2["Service"], "writeIfRunCurrent" | "workflowRetryFingerprint">;
+  readonly sink: Pick<EventSinkV2["Service"], "writeIfRunCurrent">;
   readonly ids: IdAllocatorV2["Service"];
 }) {
   const { run, attempt, root, thread, previousThread, ids } = input;
@@ -281,10 +284,9 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
     Effect.gen(function* () {
       const declarationId =
         parent?.workflowParticipation && (parent.workflowParticipation.declaredBy ?? parent.id);
-      const snapshot =
-        declarationId && input.sink.workflowRetryFingerprint
-          ? yield* input.sink.workflowRetryFingerprint(thread.projectId, declarationId)
-          : null;
+      const snapshot = declarationId
+        ? yield* input.routes.workflowFingerprint(thread.projectId, declarationId)
+        : null;
       if (declarationId && !snapshot) return false;
       const replacement = yield* input.routes
         .select({
