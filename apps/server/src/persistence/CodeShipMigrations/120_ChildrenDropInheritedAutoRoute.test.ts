@@ -3,6 +3,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   AutoRouteDecision,
   OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
@@ -142,11 +143,33 @@ const parkedChild = (
   name: string,
   created: Partial<OrchestrationV2Run> = {},
   meanwhile: ReadonlyArray<Partial<OrchestrationV2Run>> = [],
+  createdBy: OrchestrationV2ConversationMessage["createdBy"] = "agent",
 ): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const id = ThreadId.make(`thread:${name}`);
   const { queueHeldByRepoCap: _line, ...parked } = queuedRun(id);
   return [
     ...threadEvents(thread(id, "subagent", rootRun)),
+    {
+      id: EventId.make(`event:${id}:message`),
+      type: "message.updated",
+      threadId: id,
+      runId: parked.id,
+      occurredAt: at,
+      payload: {
+        id: parked.userMessageId,
+        threadId: id,
+        runId: parked.id,
+        nodeId: null,
+        role: "user",
+        text: name,
+        attachments: [],
+        streaming: false,
+        createdBy,
+        creationSource: createdBy === "user" ? "web" : "mcp",
+        createdAt: at,
+        updatedAt: at,
+      },
+    },
     runEvent("run.created", { ...queuedRun(id), ...created }),
     ...meanwhile.map((change, index) =>
       runEvent("run.updated", { ...parked, ...change }, `change-${index}`),
@@ -173,6 +196,7 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
           ...threadEvents(thread(ownRoute, "subagent", ownRun.id)),
           runEvent("run.created", { ...ownRun, autoRoute }),
           ...parkedChild("named"),
+          ...parkedChild("named-typed", {}, [], "user"),
           ...parkedChild("asked-for-auto", { autoRoute }),
           ...parkedChild("stopped"),
           ...parkedChild("compacted"),
@@ -205,7 +229,7 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
             ),
       );
       const readHolds = Effect.forEach(
-        ["named", "asked-for-auto", "stopped", "compacted", "stopped-then-edited"],
+        ["named", "named-typed", "asked-for-auto", "stopped", "compacted", "stopped-then-edited"],
         (name) =>
           store
             .getThreadRecords(ThreadId.make(`thread:${name}`), ["runs"])
@@ -228,7 +252,15 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
         [undefined, false],
       ];
       const parked = [true, undefined, true];
-      const holds = [[true, true, undefined], parked, parked, parked, parked];
+      const holds = [
+        [true, true, undefined],
+        // A person who typed the message was told to resume it. It then starts on the named model.
+        [true, undefined, undefined],
+        parked,
+        parked,
+        parked,
+        parked,
+      ];
       assert.deepEqual(yield* readThreads, threads);
       assert.deepEqual(yield* readHolds, holds);
 

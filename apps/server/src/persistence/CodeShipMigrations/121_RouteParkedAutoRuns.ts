@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import { readServerParking } from "../serverParkedRuns.ts";
+import { patchParkedRun, readParkedRunHistory } from "../serverParkedRuns.ts";
 
 // The server used to put a queued Auto message without a valid route on hold, as if a person had
 // paused it. It now finds the route itself, but only for messages nobody holds.
@@ -11,7 +11,6 @@ export default Effect.gen(function* () {
     readonly threadId: string;
     readonly parentThreadId: string | null;
     readonly auto: number | null;
-    readonly typed: number | null;
   }>`
     SELECT run.run_id AS "runId", run.thread_id AS "threadId",
       CASE WHEN json_valid(thread.payload_json)
@@ -22,16 +21,9 @@ export default Effect.gen(function* () {
         OR json_extract(run.payload_json, '$.modelSelection.quotaAwareAuto') IS 1
         OR json_extract(thread.payload_json, '$.modelSelection.quotaAwareAuto') IS 1
         OR json_type(thread.payload_json, '$.autoRouteOwnerRunId') IS 'text'
-      END AS auto,
-      CASE WHEN json_valid(message.payload_json) THEN
-        json_extract(message.payload_json, '$.createdBy') IS 'user'
-        AND json_type(message.payload_json, '$.scheduledTaskId') IS NOT 'text'
-      END AS typed
+      END AS auto
     FROM orchestration_v2_projection_runs run
     JOIN orchestration_v2_projection_threads thread ON thread.thread_id = run.thread_id
-    LEFT JOIN orchestration_v2_projection_messages message
-      ON message.message_id = CASE WHEN json_valid(run.payload_json)
-        THEN json_extract(run.payload_json, '$.userMessageId') END
     WHERE run.status = 'queued'
       AND CASE WHEN json_valid(run.payload_json) THEN
         json_extract(run.payload_json, '$.queueHeld') IS 1
@@ -42,34 +34,26 @@ export default Effect.gen(function* () {
       END
   `;
   const undecided: Array<string> = [];
-  for (const { runId, threadId, parentThreadId, auto, typed } of parked) {
-    // A person who typed the message was told to resume it, and may have left it paused on purpose.
-    if (auto === 0 || typed === 1) continue;
-    // Null means its chat or message cannot be read, so nothing shows whose the hold is.
-    const parking =
-      auto === null || typed === null
-        ? null
-        : yield* readServerParking({ runId, threadId, parentThreadId });
-    if (parking === null) {
-      undecided.push(runId);
-      continue;
+  for (const { runId, threadId, parentThreadId, auto } of parked) {
+    const history = yield* readParkedRunHistory({ runId, threadId, parentThreadId });
+    // An account switch of the server's own left no sign of Auto on the run or on its chat.
+    const wantsAuto = auto === 1 || (auto === 0 && history?.request != null);
+    const released = wantsAuto && history?.typed === false ? history.parking : null;
+    if (history !== null && wantsAuto) {
+      const patch = {
+        ...history.request,
+        // A run parked out of the repository line goes back into it, and still needs a slot.
+        ...(released &&
+          (released.fromRepoLine ? { queueHeldByRepoCap: true } : { queueHeld: false })),
+      };
+      if (Object.keys(patch).length > 0) yield* patchParkedRun(runId, history.sequence, patch);
     }
-    // A run parked out of the repository line goes back into it, and still needs a slot to start.
-    const released = parking.fromRepoLine
-      ? sql`json_set(payload_json, '$.queueHeldByRepoCap', json('true'))`
-      : sql`json_set(payload_json, '$.queueHeld', json('false'))`;
-    yield* sql`
-      UPDATE orchestration_events SET payload_json = ${released}
-      WHERE sequence = ${parking.sequence}
-    `;
-    yield* sql`
-      UPDATE orchestration_v2_projection_runs SET payload_json = ${released}
-      WHERE run_id = ${runId}
-    `;
+    // A person who typed the message was told to resume it, and may have paused it on purpose.
+    if (released === null && history?.typed !== true) undecided.push(runId);
   }
   if (undecided.length > 0) {
     yield* Effect.logWarning(
-      "Queued Auto runs stay held: their history does not show that only the server held them",
+      "Queued runs stay held: their history does not show that they asked for Auto and only the server held them",
       { runIds: undecided },
     );
   }
