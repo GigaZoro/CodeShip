@@ -38,6 +38,7 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { layerLiftedProcessDeadlines } from "../../testUtils/liftedProcessDeadlines.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { normalizeAntigravityToolCall } from "../../provider/acp/AntigravityProtocol.ts";
 import { antigravityEditChunks } from "../../provider/acp/AntigravityEditLocation.ts";
@@ -16248,7 +16249,11 @@ describe("AcpAdapterV2", () => {
         });
         yield* runtime.startTurn(turnInput);
         return turnInput.runId;
-      }).pipe(Effect.scoped, Effect.provideService(HostProcess.Environment, hostEnvironment));
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+        Effect.provide(layerLiftedProcessDeadlines),
+      );
       const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
         stateDir: host.paths.stateDir,
         threadId,

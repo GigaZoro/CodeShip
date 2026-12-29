@@ -44,6 +44,7 @@ import * as NodeStream from "node:stream";
 
 import * as NodeURL from "node:url";
 
+import { layerLiftedProcessDeadlines } from "../../testUtils/liftedProcessDeadlines.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { confirmTestBilling, layerWithSpend } from "../../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
@@ -38648,6 +38649,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const { previousResolveSettings, serverConfigLayer } = cases;
       yield* body(cases).pipe(
         Effect.scoped,
+        Effect.provide(layerLiftedProcessDeadlines),
         Effect.ensuring(
           Effect.sync(() => {
             if (previousResolveSettings !== undefined) {

@@ -90,6 +90,7 @@ import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { layerLiftedProcessDeadlines } from "../../testUtils/liftedProcessDeadlines.ts";
 import { CHATGPT_TOKEN_REVOKED } from "../../provider/CodexLoginRejected.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
@@ -1673,6 +1674,7 @@ describe("CodexAdapterV2 per-turn T3 context", () => {
   });
   const provideCodexGitTrace = Effect.provide(
     Layer.mergeAll(
+      layerLiftedProcessDeadlines,
       IdAllocator.layer,
       McpProviderSessions.layer,
       NodeServices.layer,
@@ -1923,137 +1925,138 @@ describe("CodexAdapterV2 per-turn T3 context", () => {
       }).pipe(Effect.scoped, provideCodexGitTrace),
   );
 
-  it.live("trusts a Codex thread's Git traces only when every load asked for its folder", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const { threadGitTracePaths } = yield* Effect.promise(
-        () => import("@t3tools/provider-core/server/threadGitTrace"),
-      );
-      const {
-        control,
-        emitClosed,
-        loadedThreads,
-        runTurn,
-        runtime,
-        scratchPolicy,
-        serverConfig,
-        startThread,
-      } = yield* openCodexGitTraceSession();
-
-      type StepError = ProviderAdapter.ProviderAdapterV2Error | PlatformError.PlatformError;
-      type Step = Effect.Effect<unknown, StepError>;
-      interface LoadRace {
-        readonly nativeThreadId: string;
-        readonly resumeWithPolicy: Step;
-        readonly resumeWithoutPolicy: Step;
-        /** An MCP app's request, which resumes a thread Codex does not hold. */
-        readonly listTools: Step;
-      }
-      const races: ReadonlyArray<
-        readonly [
-          label: string,
-          race: (race: LoadRace) => Effect.Effect<unknown, StepError, Scope.Scope>,
-        ]
-      > = [
-        [
-          "app-resume-overtakes",
-          ({ resumeWithPolicy, listTools }) =>
-            Effect.gen(function* () {
-              const waiting = yield* Deferred.make<void>();
-              const release = yield* Deferred.make<void>();
-              control.beforeRequest = (frame) => {
-                if (frame.method !== "config/read") return undefined;
-                control.beforeRequest = () => undefined;
-                return Deferred.succeed(waiting, undefined).pipe(
-                  Effect.andThen(Deferred.await(release)),
-                );
-              };
-              const resuming = yield* Effect.forkScoped(resumeWithPolicy);
-              yield* Deferred.await(waiting);
-              yield* listTools;
-              yield* Deferred.succeed(release, undefined);
-              yield* Fiber.join(resuming);
-            }),
-        ],
-        [
-          "app-resume-answer-lost",
-          ({ resumeWithPolicy, listTools }) =>
-            Effect.gen(function* () {
-              control.afterResumeLoad = () => Effect.succeed(true);
-              assert.isTrue(Exit.isFailure(yield* Effect.exit(listTools)));
+  describe("trusts a Codex thread's Git traces only when every load asked for its folder", () => {
+    type StepError = ProviderAdapter.ProviderAdapterV2Error | PlatformError.PlatformError;
+    type Step = Effect.Effect<unknown, StepError>;
+    type LoadRace = Pick<
+      Effect.Success<ReturnType<typeof openCodexGitTraceSession>>,
+      "control" | "emitClosed" | "loadedThreads"
+    > & {
+      readonly nativeThreadId: string;
+      readonly resumeWithPolicy: Step;
+      readonly resumeWithoutPolicy: Step;
+      /** An MCP app's request, which resumes a thread Codex does not hold. */
+      readonly listTools: Step;
+    };
+    const races: ReadonlyArray<
+      readonly [
+        label: string,
+        race: (race: LoadRace) => Effect.Effect<unknown, StepError, Scope.Scope>,
+      ]
+    > = [
+      [
+        "app-resume-overtakes",
+        ({ control, resumeWithPolicy, listTools }) =>
+          Effect.gen(function* () {
+            const waiting = yield* Deferred.make<void>();
+            const release = yield* Deferred.make<void>();
+            control.beforeRequest = (frame) => {
+              if (frame.method !== "config/read") return undefined;
+              control.beforeRequest = () => undefined;
+              return Deferred.succeed(waiting, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+              );
+            };
+            const resuming = yield* Effect.forkScoped(resumeWithPolicy);
+            yield* Deferred.await(waiting);
+            yield* listTools;
+            yield* Deferred.succeed(release, undefined);
+            yield* Fiber.join(resuming);
+          }),
+      ],
+      [
+        "app-resume-answer-lost",
+        ({ control, resumeWithPolicy, listTools }) =>
+          Effect.gen(function* () {
+            control.afterResumeLoad = () => Effect.succeed(true);
+            assert.isTrue(Exit.isFailure(yield* Effect.exit(listTools)));
+            control.afterResumeLoad = () => Effect.succeed(false);
+            yield* resumeWithPolicy;
+          }),
+      ],
+      [
+        "codex-dropped-the-thread-before-the-app-resume",
+        ({ loadedThreads, nativeThreadId, resumeWithPolicy, listTools }) =>
+          Effect.gen(function* () {
+            yield* resumeWithPolicy;
+            loadedThreads.delete(nativeThreadId);
+            yield* listTools;
+            yield* resumeWithPolicy;
+          }),
+      ],
+      [
+        "codex-dropped-the-thread-before-a-resume-without-policy",
+        ({ loadedThreads, nativeThreadId, resumeWithPolicy, resumeWithoutPolicy }) =>
+          Effect.gen(function* () {
+            yield* resumeWithPolicy;
+            loadedThreads.delete(nativeThreadId);
+            yield* resumeWithoutPolicy;
+          }),
+      ],
+      [
+        "late-close-before-the-app-resume-answer",
+        ({ control, emitClosed, loadedThreads, nativeThreadId, resumeWithPolicy, listTools }) =>
+          Effect.gen(function* () {
+            yield* resumeWithPolicy;
+            loadedThreads.delete(nativeThreadId);
+            control.afterResumeLoad = () => {
               control.afterResumeLoad = () => Effect.succeed(false);
-              yield* resumeWithPolicy;
-            }),
-        ],
-        [
-          "codex-dropped-the-thread-before-the-app-resume",
-          ({ nativeThreadId, resumeWithPolicy, listTools }) =>
-            Effect.gen(function* () {
-              yield* resumeWithPolicy;
-              loadedThreads.delete(nativeThreadId);
-              yield* listTools;
-              yield* resumeWithPolicy;
-            }),
-        ],
-        [
-          "codex-dropped-the-thread-before-a-resume-without-policy",
-          ({ nativeThreadId, resumeWithPolicy, resumeWithoutPolicy }) =>
-            Effect.gen(function* () {
-              yield* resumeWithPolicy;
-              loadedThreads.delete(nativeThreadId);
-              yield* resumeWithoutPolicy;
-            }),
-        ],
-        [
-          "late-close-before-the-app-resume-answer",
-          ({ nativeThreadId, resumeWithPolicy, listTools }) =>
-            Effect.gen(function* () {
-              yield* resumeWithPolicy;
-              loadedThreads.delete(nativeThreadId);
-              control.afterResumeLoad = () => {
-                control.afterResumeLoad = () => Effect.succeed(false);
-                return emitClosed(nativeThreadId).pipe(Effect.as(false));
-              };
-              yield* listTools;
-              yield* resumeWithPolicy;
-            }),
-        ],
-        [
-          "late-close-and-a-whole-resume-before-the-app-resume-answer",
-          ({ nativeThreadId, resumeWithPolicy, listTools }) =>
-            Effect.gen(function* () {
-              yield* resumeWithPolicy;
-              loadedThreads.delete(nativeThreadId);
-              const loaded = yield* Deferred.make<void>();
-              const release = yield* Deferred.make<void>();
-              // An effect here takes the held resume off the reading loop, so later requests get through.
-              control.beforeRequest = (frame) => {
-                if (frame.method !== "thread/resume") return undefined;
-                control.beforeRequest = () => undefined;
-                return Effect.void;
-              };
-              control.afterResumeLoad = () => {
-                control.afterResumeLoad = () => Effect.succeed(false);
-                return emitClosed(nativeThreadId).pipe(
-                  Effect.andThen(Deferred.succeed(loaded, undefined)),
-                  Effect.andThen(Deferred.await(release)),
-                  Effect.as(false),
-                );
-              };
-              const listing = yield* Effect.forkScoped(listTools);
-              yield* Deferred.await(loaded);
-              // Its answer comes after the close, so the adapter has read the close by then.
-              yield* listTools;
-              yield* resumeWithPolicy;
-              yield* Deferred.succeed(release, undefined);
-              yield* Fiber.join(listing);
-            }),
-        ],
-      ];
+              return emitClosed(nativeThreadId).pipe(Effect.as(false));
+            };
+            yield* listTools;
+            yield* resumeWithPolicy;
+          }),
+      ],
+      [
+        "late-close-and-a-whole-resume-before-the-app-resume-answer",
+        ({ control, emitClosed, loadedThreads, nativeThreadId, resumeWithPolicy, listTools }) =>
+          Effect.gen(function* () {
+            yield* resumeWithPolicy;
+            loadedThreads.delete(nativeThreadId);
+            const loaded = yield* Deferred.make<void>();
+            const release = yield* Deferred.make<void>();
+            // An effect here takes the held resume off the reading loop, so later requests get through.
+            control.beforeRequest = (frame) => {
+              if (frame.method !== "thread/resume") return undefined;
+              control.beforeRequest = () => undefined;
+              return Effect.void;
+            };
+            control.afterResumeLoad = () => {
+              control.afterResumeLoad = () => Effect.succeed(false);
+              return emitClosed(nativeThreadId).pipe(
+                Effect.andThen(Deferred.succeed(loaded, undefined)),
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(false),
+              );
+            };
+            const listing = yield* Effect.forkScoped(listTools);
+            yield* Deferred.await(loaded);
+            // Its answer comes after the close, so the adapter has read the close by then.
+            yield* listTools;
+            yield* resumeWithPolicy;
+            yield* Deferred.succeed(release, undefined);
+            yield* Fiber.join(listing);
+          }),
+      ],
+    ];
 
-      const outcomes: Array<string> = [];
-      const expected: Array<string> = [];
-      for (const [race, run] of races) {
+    it.live.each(races.map(([race, run]) => ({ race, run })))("$race", ({ race, run }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { threadGitTracePaths } = yield* Effect.promise(
+          () => import("@t3tools/provider-core/server/threadGitTrace"),
+        );
+        const {
+          control,
+          emitClosed,
+          loadedThreads,
+          runTurn,
+          runtime,
+          scratchPolicy,
+          serverConfig,
+          startThread,
+        } = yield* openCodexGitTraceSession();
+
         for (const folder of ["kept", "missing"] as const) {
           const label = `${race}: folder ${folder}`;
           const threadId = ThreadId.make(`thread-codex-${race}-${folder}`);
@@ -2070,6 +2073,9 @@ describe("CodexAdapterV2 per-turn T3 context", () => {
           const resume = { threadId, providerThread, modelSelection: CODEX_TEST_MODEL_SELECTION };
           yield* runtime.unloadThread!({ providerThread, awaitRelease: true });
           yield* run({
+            control,
+            emitClosed,
+            loadedThreads,
             nativeThreadId,
             resumeWithPolicy: runtime.resumeThread({ ...resume, runtimePolicy: scratchPolicy }),
             resumeWithoutPolicy: withFolder(runtime.resumeThread(resume)),
@@ -2077,14 +2083,12 @@ describe("CodexAdapterV2 per-turn T3 context", () => {
           });
           const loadedFolder = loadedThreads.get(nativeThreadId)?.[GIT_TRACE2_EVENT_KEY];
           const turn = yield* runTurn({ label, threadId, providerThread });
-          const loaded = loadedFolder === eventsDir ? "traced" : "untraced";
-          outcomes.push(`${label}: ${loaded}, ${turn.allowed ? "trusted" : "refused"}`);
-          expected.push(`${label}: ${folder === "kept" ? "traced, trusted" : "untraced, refused"}`);
+          assert.equal(loadedFolder, folder === "kept" ? eventsDir : undefined, label);
+          assert.equal(turn.allowed, folder === "kept", label);
         }
-      }
-      assert.deepEqual(outcomes, expected);
-    }).pipe(Effect.scoped, provideCodexGitTrace),
-  );
+      }).pipe(Effect.scoped, provideCodexGitTrace),
+    );
+  });
 
   it.live("trusts a taken-over app-server's thread only once this adapter had it unloaded", () =>
     Effect.gen(function* () {

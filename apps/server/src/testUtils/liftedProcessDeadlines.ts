@@ -1,3 +1,4 @@
+import { GitTraceProbeTimeoutFloor } from "@t3tools/provider-core/server/threadGitTrace";
 import { WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,7 @@ import { DiskMetadataTimeout } from "../worktreesDirectory.ts";
  * tests assert.
  */
 export const layerLiftedProcessDeadlines = Layer.mergeAll(
+  Layer.succeed(GitTraceProbeTimeoutFloor, Duration.infinity),
   Layer.succeed(GitVcsDriver.DefaultCommandTimeout, Duration.infinity),
   Layer.succeed(WindowsJobStartTimeout, Duration.infinity),
   Layer.succeed(DiskMetadataTimeout, Duration.infinity),

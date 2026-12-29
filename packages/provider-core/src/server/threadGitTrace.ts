@@ -49,6 +49,11 @@ const TRACE2_POSIX_TOTAL_PROBE_BUDGET_MS = 10_000;
 const TRACE2_WINDOWS_TOTAL_PROBE_BUDGET_MS = 30_000;
 const SHELL_PROBE_CONCURRENCY = 4;
 const TRACE2_EXIT_DRAIN_MS = 150;
+/** Live adapter tests lift all three deadlines so a stalled host cannot change the verdict. */
+export const GitTraceProbeTimeoutFloor = Context.Reference<Duration.Duration>(
+  "@t3tools/provider-core/server/threadGitTrace/GitTraceProbeTimeoutFloor",
+  { defaultValue: () => Duration.zero },
+);
 const TRACE2_SHELL_PROBE_MAX_STDOUT_BYTES = 256 * 1024;
 type StartableShellKind = "sh" | "bash" | "zsh" | "fish";
 const POSIX_MODE_ENV_NAMES = ["POSIXLY_CORRECT", "POSIX_PEDANTIC", "SHELLOPTS"];
@@ -468,6 +473,7 @@ const runWindowsTreeProbe = Effect.fnUntraced(function* (
     readonly cwd: string;
     readonly env?: Readonly<NodeJS.ProcessEnv>;
     readonly timeoutMs: number;
+    readonly drain: Duration.Duration;
   },
 ): Effect.fn.Return<{ readonly ok: boolean; readonly stdout: string }> {
   const liveClock = Clock.Clock.defaultValue();
@@ -506,7 +512,7 @@ const runWindowsTreeProbe = Effect.fnUntraced(function* (
           })),
         ),
         exitCodeEffect.pipe(
-          Effect.andThen(Effect.sleep(Duration.millis(TRACE2_EXIT_DRAIN_MS))),
+          Effect.andThen(Effect.sleep(options.drain)),
           Effect.as({ ok: false, stdout: "" }),
         ),
       ).pipe(
@@ -529,7 +535,12 @@ const runProcessProbe = Effect.fnUntraced(function* (
   },
 ): Effect.fn.Return<{ readonly ok: boolean; readonly stdout: string }> {
   const platform = options.platform ?? (yield* HostProcess.Platform);
-  const timeoutMs = options.timeoutMs ?? TRACE2_GIT_PROBE_TIMEOUT_MS;
+  const floor = yield* GitTraceProbeTimeoutFloor;
+  const drain = Duration.max(floor, Duration.millis(TRACE2_EXIT_DRAIN_MS));
+  const timeoutMs = Math.max(
+    Duration.toMillis(floor),
+    options.timeoutMs ?? TRACE2_GIT_PROBE_TIMEOUT_MS,
+  );
   if (timeoutMs <= 0) return { ok: false, stdout: "" };
   if (platform === "win32") {
     const spawnerOption = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
@@ -538,6 +549,7 @@ const runProcessProbe = Effect.fnUntraced(function* (
         cwd: options.cwd,
         ...(options.env === undefined ? {} : { env: options.env }),
         timeoutMs,
+        drain,
       });
     }
   }
@@ -628,7 +640,7 @@ const runProcessProbe = Effect.fnUntraced(function* (
           })),
         ),
         Deferred.await(exited).pipe(
-          Effect.andThen(Effect.sleep(Duration.millis(TRACE2_EXIT_DRAIN_MS))),
+          Effect.andThen(Effect.sleep(drain)),
           Effect.as({ ok: false, stdout: "" }),
         ),
       ).pipe(
@@ -1377,8 +1389,12 @@ export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recor
         ? TRACE2_WINDOWS_TOTAL_PROBE_BUDGET_MS
         : TRACE2_POSIX_TOTAL_PROBE_BUDGET_MS);
     const deadlineNanos = liveClock.monotonicTimeNanosUnsafe() + BigInt(totalBudgetMs) * 1_000_000n;
+    const floorMs = Duration.toMillis(yield* GitTraceProbeTimeoutFloor);
     const remainingBudgetMs = () =>
-      Math.max(0, Number((deadlineNanos - liveClock.monotonicTimeNanosUnsafe()) / 1_000_000n));
+      Math.max(
+        floorMs,
+        Number((deadlineNanos - liveClock.monotonicTimeNanosUnsafe()) / 1_000_000n),
+      );
 
     const { rootDir, eventsDir, runsDir } = threadGitTracePaths(input.stateDir, input.threadId);
     const runKey = threadGitTraceKey(input.runId);

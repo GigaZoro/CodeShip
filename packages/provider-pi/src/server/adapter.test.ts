@@ -49,10 +49,15 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { GitTraceProbeTimeoutFloor } from "@t3tools/provider-core/server/threadGitTrace";
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
-import { markWindowsJobSpawner, owningWindowsJobs } from "@t3tools/shared/windowsJobSpawner";
+import {
+  markWindowsJobSpawner,
+  owningWindowsJobs,
+  WindowsJobStartTimeout,
+} from "@t3tools/shared/windowsJobSpawner";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import {
@@ -7920,6 +7925,11 @@ describe("PiRpc early process exit", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  const layerPiGitTrace = Layer.mergeAll(
+    layerTest,
+    Layer.succeed(GitTraceProbeTimeoutFloor, Duration.infinity),
+    Layer.succeed(WindowsJobStartTimeout, Duration.infinity),
+  );
   const openPiGitTraceCases = Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -8053,7 +8063,7 @@ describe("PiRpc early process exit", () => {
             ),
           ),
         );
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+      }).pipe(Effect.scoped, Effect.provide(layerPiGitTrace)),
   );
 
   it.live.skipIf(isWindowsHost)(
@@ -8075,7 +8085,7 @@ describe("PiRpc early process exit", () => {
           if (allowed) allowedCases.push(name);
         }
         assert.deepEqual(allowedCases, ["harmless-startup"]);
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+      }).pipe(Effect.scoped, Effect.provide(layerPiGitTrace)),
   );
 });
 
