@@ -478,9 +478,26 @@ export const CHANGED_TEST_GROUP_SIZE = 4;
 // Cap concurrent apps/server test chains so parallel Vitest processes do not contend on CPU or RAM.
 export const MAX_SERVER_CHAINS = 4;
 
-/** How many independent serial apps/server test chains fit in `slots`. */
-export function serverTestChainCount(slots: number): number {
-  return Math.max(1, Math.min(MAX_SERVER_CHAINS, Math.floor(slots / 2)));
+/**
+ * How the test step of check:changed shares its slots. A group running alone keeps about one core
+ * busy, so up to three slots each run a group of their own; more slots give each group several workers.
+ */
+export function shareTestSlots(
+  slots: number,
+  groups: { readonly server: number; readonly other: number },
+) {
+  const serverChains = Math.max(
+    1,
+    Math.min(MAX_SERVER_CHAINS, slots, Math.max(2, Math.floor(slots / 2))),
+  );
+  const runningServerGroups = Math.min(groups.server, serverChains);
+  const wanted = slots <= 3 ? slots : Math.max(2, Math.floor(slots / 3), runningServerGroups);
+  const groupsAtOnce = Math.max(1, Math.min(wanted, runningServerGroups + groups.other));
+  return {
+    serverChains,
+    groupsAtOnce,
+    workers: Math.max(1, Math.floor(slots / groupsAtOnce)),
+  };
 }
 
 // Windows cannot start a process whose command line passes 32,767 characters, and vp passes
@@ -682,10 +699,10 @@ function groupPackageTestFiles(
 }
 
 /**
- * Count how many `apps/server` test groups `cachedTestTasks` will produce for `request`.
+ * Count the test groups `cachedTestTasks` will produce for `request`, those of `apps/server` apart.
  * Shares the exact package resolution and grouping logic so slot budgets match runnable groups.
  */
-export function countServerTestGroups(
+export function countTestGroups(
   request: {
     readonly files: ReadonlyArray<string>;
     readonly groupSize: number;
@@ -694,11 +711,10 @@ export function countServerTestGroups(
   root = workspaceRoot,
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite loads this before dependency installation; tests supply the platform directly.
   platform: NodeJS.Platform = process.platform,
-): number {
+) {
   if (!Number.isSafeInteger(request.groupSize) || request.groupSize < 1) {
     throw new Error("Invalid cached test request");
   }
-  if (request.files.length === 0) return 0;
   const normalizedRoot = NodePath.resolve(root);
   const { packages, uncachedFiles } = resolveTestPackages(
     normalizedRoot,
@@ -707,15 +723,17 @@ export function countServerTestGroups(
     platform,
   );
   const serverDirectory = NodePath.join(normalizedRoot, "apps", "server");
-  const serverEntries = packages.get(serverDirectory);
-  if (!serverEntries || serverEntries.length === 0) return 0;
-  return groupPackageTestFiles(
-    normalizedRoot,
-    serverDirectory,
-    serverEntries,
-    request.groupSize,
-    uncachedFiles,
-  ).length;
+  const count = { server: 0, other: 0 };
+  for (const [directory, entries] of packages) {
+    count[directory === serverDirectory ? "server" : "other"] += groupPackageTestFiles(
+      normalizedRoot,
+      directory,
+      entries,
+      request.groupSize,
+      uncachedFiles,
+    ).length;
+  }
+  return count;
 }
 
 // Workspaces whose unused exports `knip:check` reports.

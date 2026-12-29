@@ -76,6 +76,7 @@ import {
   webScenarioSteps,
   tempDirEnv,
   testStepTimeoutSeconds,
+  timeoutSummary,
   translationsStepArgs,
   type Step,
   invalidUncachedTests,
@@ -93,6 +94,7 @@ import {
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
+import { formatTestFailureMarker } from "../.github/scripts/check-test-failures.cjs";
 import { recordPass, workingTree } from "../.github/scripts/check-changed-receipt.cjs";
 import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 
@@ -2516,6 +2518,45 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       yield* TestClock.adjust("10 seconds");
       yield* Fiber.join(fiber);
       assert.isTrue(logs.some((line) => line.includes("FAIL apps/server/x.test.ts")));
+    }),
+  );
+
+  it.effect("names the tests that failed in a step its time limit killed", () =>
+    Effect.gen(function* () {
+      const hung = (name: string, output: string): Step<never> => ({
+        name,
+        run: (_slots, collect) =>
+          Effect.sync(() => collect(output)).pipe(Effect.andThen(Effect.never)),
+      });
+      const failed = (file: string) => formatTestFailureMarker({ file, name: "breaks" });
+      const summarize = Effect.fnUntraced(function* (steps: ReadonlyArray<Step<never>>) {
+        const fiber = yield* runSteps(steps, {
+          concurrency: 2,
+          timeoutSeconds: 10,
+          slotDirectory: yield* slotDirectory,
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("10 seconds");
+        return timeoutSummary(yield* Fiber.join(fiber));
+      });
+      const noFailure =
+        "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
+        "Raise --timeout or lower --concurrency.";
+
+      assert.deepStrictEqual(
+        yield* summarize([
+          hung("node --test (2 files)", failed(".github/scripts/a.test.cjs")),
+          hung("test (3 files)", failed("apps/server/x.test.ts")),
+        ]),
+        [
+          "  TIMEOUT: node --test (2 files) had failed tests when its time limit killed it. Fix them first:",
+          "        .github/scripts/a.test.cjs > breaks",
+          "  TIMEOUT: test (3 files) had failed tests when its time limit killed it. Fix them first:",
+          "        apps/server/x.test.ts > breaks",
+        ],
+      );
+      assert.deepStrictEqual(yield* summarize([hung("node --test (2 files)", "running\n")]), [
+        noFailure,
+      ]);
     }),
   );
 
@@ -6208,6 +6249,30 @@ it("runs every test file a Windows job names, past a failure, and nothing else",
   });
 });
 
+it("gives each node --test file to one numbered Windows part, none to its checks, and all to a whole run", () => {
+  using project = launcherFixture();
+  const files = ["a", "b", "c", "d", "e"].map((name) => `.github/scripts/${name}.test.cjs`);
+  for (const file of files) project.write(file, "");
+  const planned = (part?: string) => {
+    const before = project.calls().length;
+    const result = project.run("", "", project.source, [], {
+      T3_WINDOWS_CHECK_PART: part,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(project.calls().length).toBeGreaterThan(before);
+    return /node --test \((\d+) files\)/.exec(result.stdout)?.[1];
+  };
+  expect(["1/2", "2/2", "checks"].map(planned)).toEqual(["3", "2", undefined]);
+  const ran = () =>
+    project
+      .calls()
+      .filter(({ args }) => args.slice(0, 3).join(" ") === "exec node --test")
+      .flatMap(({ args }) => args.filter((arg) => arg.endsWith(".test.cjs")))
+      .toSorted();
+  expect(ran()).toEqual(files);
+  expect(planned()).toBe("5");
+});
+
 it("fails a Windows job whose named test file its package leaves out, and runs the others", () => {
   using project = launcherFixture();
   project.write(
@@ -6802,8 +6867,9 @@ it("sizes serverGroups slots and concurrency-limit by actual apps/server group c
 
 it("reuses passes in another worktree with the same inputs and tracked environment, at another worker count", () => {
   using project = launcherFixture();
+  // These two names hash into one group, which alone gets both workers.
   project.write(
-    "fixture.test.ts",
+    "clean.test.ts",
     `import { execSync } from "node:child_process";
      import { readFileSync } from "node:fs";
      import { isAbsolute } from "node:path";
@@ -6825,7 +6891,7 @@ it("reuses passes in another worktree with the same inputs and tracked environme
   project.write("node_modules/.bin/fixture-tool.cmd", "@echo tool\r\n");
 
   const passthrough = { INVOCATION_ID: "first", PLAYWRIGHT_CACHE_FIXTURE: "present", TZ: "UTC" };
-  const files = ["fixture.test.ts", "second.test.ts", "input.txt"];
+  const files = ["clean.test.ts", "second.test.ts", "input.txt"];
   project.write(
     "node_modules/.modules.yaml",
     JSON.stringify({ layoutVersion: 5, prunedAt: "first" }),
@@ -7021,7 +7087,7 @@ describe.skipIf(isWindowsHost)("checkoutState", () => {
       "the resource monitor's build output, which the first dev server writes",
       "native/resource-monitor/target/release/build/probe/build-script-build",
     ],
-  ])("leaves out %s", ([, written]) =>
+  ] as const)("leaves out %s", ([, written]) =>
     Effect.gen(function* () {
       isolateGit();
       const project = yield* Effect.acquireDisposable(Effect.sync(() => fixture({})));
@@ -7613,6 +7679,26 @@ describe.skipIf(isWindowsHost)("web scenarios", () => {
       `exec node ${scriptsPlaywright} install --only-shell chromium`,
       "run --filter @t3tools/scripts scenarios --target=web --retries=1 --video=retain-on-failure --trace=retain-on-failure scenarios/rename.e2e.ts",
     ]);
+  });
+
+  it("runs the web scenarios before the test step, which a failing one saves in fail-fast mode", () => {
+    using project = launcherFixture();
+    project.write("scripts/scenarios/rename.e2e.ts", scenario("await screen.reload();"));
+    project.write(
+      "packages/example/passing.test.ts",
+      `import { it } from "vite-plus/test";\nit("passes", () => {});\n`,
+    );
+    const result = project.run(
+      "run --filter @t3tools/scripts scenarios",
+      "",
+      project.source,
+      ["--concurrency", "1"],
+      { CHECK_CHANGED_FAIL_FAST: "1" },
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain("FAIL  web scenarios (1 files)");
+    expect(result.stdout).toContain("STOPPED  test (1 files)");
+    expect(project.calls().filter(({ args }) => args.includes("test-cache"))).toEqual([]);
   });
 
   it("ends a hung web scenario at the limit a landing gives its test steps", () => {

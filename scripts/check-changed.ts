@@ -90,7 +90,7 @@ import {
   CHANGED_TEST_GROUP_SIZE,
   changedTestRequestEnv,
   changedTestRuntime,
-  countServerTestGroups,
+  countTestGroups,
   gitEnvironment,
   gitEnvironmentChanges,
   type GitEnvironment,
@@ -103,7 +103,7 @@ import {
   isTestFile,
   MAX_SERVER_CHAINS,
   nameKey,
-  serverTestChainCount,
+  shareTestSlots,
   TEST_FILE,
   TEST_FILES_MARKER,
   type TestFileResult,
@@ -1053,6 +1053,25 @@ const failedStepsOf = (
       ? [{ name, outcome, ...(failedTests?.length ? { failedTests } : {}) }]
       : [],
   );
+// A longer limit cannot turn a step green that already had a failed test.
+export const timeoutSummary = (results: Parameters<typeof failedStepsOf>[0]): Array<string> => {
+  const killed = results.filter(({ outcome }) => outcome === "TIMEOUT");
+  const lines = killed.flatMap(({ name, failedTests = [] }) =>
+    failedTests.length === 0
+      ? []
+      : [
+          `  TIMEOUT: ${name} had failed tests when its time limit killed it. Fix them first:`,
+          ...failedTests.map((test) => `        ${test.file} > ${test.name}`),
+        ],
+  );
+  if (killed.some(({ failedTests = [] }) => failedTests.length === 0)) {
+    lines.push(
+      "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
+        "Raise --timeout or lower --concurrency.",
+    );
+  }
+  return lines;
+};
 const TestRequest = Schema.Struct({
   files: Schema.Array(Schema.String),
   groupSize: Schema.Number,
@@ -3154,22 +3173,24 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const wantedTests = namedTests ?? [...tests];
   yield* requireOnDisk(wantedTests);
   // A test the change deletes has nothing to run.
-  const { vitestTests: selectedTests, nodeTests } = splitTests(
-    yield* Effect.filter(wantedTests, isFile),
-  );
-  const vitestTests =
+  const selected = splitTests(yield* Effect.filter(wantedTests, isFile));
+  const inPart = (files: ReadonlyArray<string>) =>
     shard === undefined || namedTests !== undefined
-      ? selectedTests
+      ? files
       : shard === "checks"
         ? []
         : shardFiles(
-            selectedTests,
+            files,
             Number(shard.split("/")[0]),
             Number(shard.split("/")[1]),
             durations,
             "win32",
             (file) => file,
           );
+  // Each kind on its own: the duration table measures no node --test file, so mixed in they would
+  // weigh as little as a typical server test and gather in a few parts.
+  const vitestTests = inPart(selected.vitestTests);
+  const nodeTests = inPart(selected.nodeTests);
   const vitestSet = new Set(vitestTests);
   const priorityTests = directTests({
     changed: files,
@@ -3179,7 +3200,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   }).filter((file) => vitestSet.has(file));
   if (shard !== undefined)
     yield* Console.log(
-      `Windows ${shard}: ${vitestTests.length} of ${selectedTests.length} selected Vitest files`,
+      `Windows ${shard}: ${vitestTests.length} of ${selected.vitestTests.length} selected Vitest files, ` +
+        `${nodeTests.length} of ${selected.nodeTests.length} node --test files`,
     );
   const allVitestTests = splitTests(
     [...workspaceFiles].filter(
@@ -3353,7 +3375,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       : [...uncachedTests, "packages/provider-cursor/src/server/adapter.test.ts"];
   // Each apps/server Vitest runs one file at a time (fileParallelism in apps/server/vite.config.ts),
   // so check:changed runs up to MAX_SERVER_CHAINS independent chains concurrently when slots allow.
-  const serverGroups = countServerTestGroups(
+  const testGroups = countTestGroups(
     {
       files: vitestTests,
       groupSize: CHANGED_TEST_GROUP_SIZE,
@@ -3363,11 +3385,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     platform,
   );
   const nonServerTests =
-    serverGroups === 0
+    testGroups.server === 0
       ? vitestTests.length
       : vitestTests.length - vitestTests.filter((file) => file.startsWith("apps/server/")).length;
   const serverSlots =
-    serverGroups <= 1 ? serverGroups : Math.min(serverGroups, MAX_SERVER_CHAINS) * 2;
+    testGroups.server <= 1 ? testGroups.server : Math.min(testGroups.server, MAX_SERVER_CHAINS) * 2;
   const testWorkers = nonServerTests + serverSlots;
 
   const cacheDirectory = yield* budgetDirectory(root);
@@ -3403,13 +3425,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             }),
           );
           const request = path.join(temp, "tests.json");
-          const serverChains = serverTestChainCount(slots);
-          const concurrencyLimit = Math.max(
-            1,
-            Math.floor(slots / 3),
-            Math.min(serverGroups, serverChains),
-          );
-          const workers = Math.max(1, Math.floor(slots / concurrencyLimit));
+          const { serverChains, groupsAtOnce, workers } = shareTestSlots(slots, testGroups);
           const env = {
             ...changedTestRequestEnv(
               request,
@@ -3435,7 +3451,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               ...(namedTests !== undefined ? { requireAll: true } : {}),
               ...(priorityTests.length > 0 ? { priority: priorityTests } : {}),
             },
-            concurrencyLimit,
+            groupsAtOnce,
             platform,
             (limit) =>
               noticingSleep(
@@ -3554,6 +3570,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
     ),
     ...nodeSteps,
+    // Most changes select no scenario and none selects many, so a failure need not wait for the tests.
+    ...scenarios.steps,
     ...(vitestTests.length > 0 ? [testStep] : []),
     // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.
     ...(files.some(movesRenderBudget)
@@ -3566,7 +3584,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           },
         ]
       : []),
-    ...scenarios.steps,
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
@@ -3584,14 +3601,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ),
   ];
 
+  // The `checks` part selects no test file, so its steps hold no test step to leave out.
   const stepsToRun =
-    namedTests !== undefined
+    shard !== undefined && shard !== "checks"
       ? steps.filter((step) => step === testStep || nodeSteps.includes(step))
-      : shard !== undefined
-        ? steps.filter((step) => (shard === "checks" ? step !== testStep : step === testStep))
-        : Option.isSome(previousPass)
-          ? steps.filter((step) => step === testStep)
-          : steps;
+      : shard === undefined && Option.isSome(previousPass)
+        ? steps.filter((step) => step === testStep)
+        : steps;
   const results = yield* runSteps(stepsToRun, {
     concurrency,
     slotBudget,
@@ -3615,12 +3631,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   summary.push(
     ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
   );
-  if (results.some((result) => result.outcome === "TIMEOUT")) {
-    summary.push(
-      "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
-        "Raise --timeout or lower --concurrency.",
-    );
-  }
+  summary.push(...timeoutSummary(results));
   if (results.some((result) => result.outcome === "STOPPED")) {
     const slowStepNames = new Set(
       stepsToRun.filter((step) => step.slowTest).map((step) => step.name),

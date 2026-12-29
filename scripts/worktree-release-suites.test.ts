@@ -5,12 +5,7 @@ import * as NodePath from "node:path";
 import { expect, it } from "vite-plus/test";
 
 import { checkoutFiles } from "./checkout-files.testkit.ts";
-import {
-  cachedTestTasks,
-  countServerTestGroups,
-  isFileAt,
-  isTestFile,
-} from "./lib/cached-tests.ts";
+import { cachedTestTasks, countTestGroups, isFileAt, isTestFile } from "./lib/cached-tests.ts";
 
 const cleanup = "storageCleanup.ts";
 const release = "worktreeRelease.ts";
@@ -46,7 +41,7 @@ it("isolates new worktree release suites only on macOS without registering their
       );
       expect(groups).toHaveLength(3);
     }
-    expect(countServerTestGroups(request, root.path, platform)).toBe(groups.length);
+    expect(countTestGroups(request, root.path, platform).server).toBe(groups.length);
   }
 });
 
