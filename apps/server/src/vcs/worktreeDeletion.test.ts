@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- These tests write to files between two steps of a removal, as another process would.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { assert, it } from "@effect/vitest";
@@ -22,10 +23,11 @@ import {
   writeTextFile,
 } from "./GitVcsDriverCore.testkit.ts";
 import {
-  deleteInstallRemains,
   DeletionFiles,
   isWorktreeDeletionError,
   prepareUnattendedRemoval,
+  recoverRemovals,
+  undoStoppedRemovals,
 } from "./worktreeDeletion.ts";
 
 const COMMITTED = {
@@ -76,6 +78,8 @@ const exists = (target: string) =>
       () => false,
     ),
   );
+
+const LEFTOVERS = "Holds files that changed during the removal or could not be deleted";
 
 const makeCheckout = Effect.fn("test.makeCheckout")(function* (
   options: { readonly submodule?: "linked" | "embedded"; readonly copies?: boolean } = {},
@@ -137,14 +141,16 @@ const makeCheckout = Effect.fn("test.makeCheckout")(function* (
     Effect.promise(() => NodeFSP.realpath(folder)),
   );
   const driver = yield* GitVcsDriver.GitVcsDriver;
+  const records = yield* makeTmpDir("deletion-records-");
   const target = {
     operation: "test.deletion",
     worktreePath: root,
     backup: { root: backup, copies },
+    records,
     execute: driver.execute,
     awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
   };
-  return { repo, parent, root, library, metadata, backup, target };
+  return { repo, parent, root, library, metadata, backup, records, target };
 });
 type Checkout = Effect.Success<ReturnType<typeof makeCheckout>>;
 
@@ -154,26 +160,51 @@ const stateOf = async ({ root, metadata }: Checkout) => ({
   metadata: await listTree(metadata),
 });
 
+/** What a removal left: folders beside the checkout, the Git metadata it moved, and its record. */
+const leftOf = ({ repo, parent, records }: Checkout) =>
+  Effect.promise(async () => [
+    ...(await NodeFSP.readdir(parent)).filter((name) => name.includes(".t3-removed-")),
+    ...(await NodeFSP.readdir(NodePath.join(repo, ".git"))).filter((name) =>
+      name.startsWith("t3-removed-"),
+    ),
+    ...(await NodeFSP.readdir(records)),
+  ]);
+
 type Hook = (from: string, to: string) => Promise<unknown> | void;
 interface Hooks {
   readonly beforeRename?: Hook;
   readonly afterRename?: Hook;
   readonly beforeUnlink?: (target: string) => Promise<unknown> | void;
 }
-const prepare = ({ target }: Checkout, hooks: Hooks = {}) =>
-  prepareUnattendedRemoval(target).pipe(
-    Effect.provideService(DeletionFiles, {
-      rename: async (from, to) => {
-        await hooks.beforeRename?.(String(from), String(to));
-        await NodeFSP.rename(from, to);
-        await hooks.afterRename?.(String(from), String(to));
-      },
-      unlink: async (target) => {
-        await hooks.beforeUnlink?.(String(target));
-        await NodeFSP.unlink(target);
-      },
-    }),
-  );
+const withHooks = (hooks: Hooks) => {
+  const files: typeof DeletionFiles.Service = {
+    rename: async (from, to) => {
+      await hooks.beforeRename?.(String(from), String(to));
+      await NodeFSP.rename(from, to);
+      await hooks.afterRename?.(String(from), String(to));
+    },
+    unlink: async (target) => {
+      await hooks.beforeUnlink?.(String(target));
+      await NodeFSP.unlink(target);
+    },
+  };
+  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.provideService(effect, DeletionFiles, files);
+};
+/** `aside` names where the two folders went, from the moment each of them moves. */
+const prepare = Effect.fn("test.prepare")(function* (checkout: Checkout, hooks: Hooks = {}) {
+  const aside = { checkout: "", metadata: "" };
+  const hooked = withHooks({
+    ...hooks,
+    beforeRename: async (from, to) => {
+      if (from === checkout.root) aside.checkout = to;
+      if (from === checkout.metadata) aside.metadata = to;
+      await hooks.beforeRename?.(from, to);
+    },
+  });
+  const { submodules, remove } = yield* hooked(prepareUnattendedRemoval(checkout.target));
+  return { submodules, remove: hooked(remove), aside };
+});
 
 const failureOf = (exit: Exit.Exit<unknown, unknown>) => {
   const failure = Exit.isFailure(exit) ? Exit.findErrorOption(exit) : undefined;
@@ -194,12 +225,12 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       const checkout = yield* makeCheckout(options);
       const removal = yield* prepare(checkout);
 
-      yield* removal.remove;
+      assert.isNull(yield* removal.remove);
 
       assert.deepEqual(removal.submodules, "submodule" in options ? [checkout.library] : []);
       assert.deepEqual(yield* Effect.promise(() => NodeFSP.readdir(checkout.parent)), ["backup"]);
       assert.isFalse(yield* exists(checkout.metadata));
-      assert.isFalse(yield* exists(removal.aside.metadata));
+      assert.deepEqual(yield* leftOf(checkout), []);
       assert.notInclude(yield* git(checkout.repo, ["worktree", "list", "--porcelain"]), "feature");
       for (const [relative, contents] of Object.entries(SAVED))
         assert.equal(yield* readText(NodePath.join(checkout.backup, relative)), contents);
@@ -264,10 +295,7 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
         restored: true,
       });
       assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), expected);
-      assert.deepEqual((yield* Effect.promise(() => NodeFSP.readdir(checkout.parent))).sort(), [
-        "backup",
-        "feature",
-      ]);
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 
@@ -387,7 +415,7 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       yield* removal.remove;
 
       assert.isFalse(yield* exists(checkout.root));
-      assert.isFalse(yield* exists(removal.aside.checkout));
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 
@@ -432,7 +460,7 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       yield* removal.remove;
 
       assert.equal(yield* readText(elsewhere("after")), REBUILDABLE["node_modules/other/index.js"]);
-      assert.isFalse(yield* exists(removal.aside.checkout));
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 
@@ -451,7 +479,7 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
 
       yield* removal.remove;
 
-      assert.isFalse(yield* exists(removal.aside.checkout));
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 
@@ -459,18 +487,24 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
   it.effect("leaves what was written after the comparison in the folder it moved aside", () =>
     Effect.gen(function* () {
       const checkout = yield* makeCheckout();
-      let aside = "";
       const removal = yield* prepare(checkout, {
         beforeUnlink: async (target) => {
           if (!target.endsWith(deepest)) return;
+          const { checkout: aside } = removal.aside;
           await NodeFSP.writeFile(NodePath.join(aside, "notes/private/late.txt"), "late\n");
           await NodeFSP.writeFile(NodePath.join(aside, "src/a.ts"), "edited\n");
         },
       });
-      aside = removal.aside.checkout;
 
-      yield* removal.remove;
+      const left = yield* removal.remove;
 
+      const { checkout: aside } = removal.aside;
+      assert.deepEqual(left, {
+        worktreePath: checkout.root,
+        whole: false,
+        places: [aside],
+        reason: LEFTOVERS,
+      });
       assert.deepEqual((yield* namesIn(aside)).sort(), [
         "notes",
         "notes/private",
@@ -487,16 +521,15 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
     Effect.gen(function* () {
       const checkout = yield* makeCheckout();
       const moved = NodePath.join(checkout.parent, "moved");
-      let aside = "";
       const removal = yield* prepare(checkout, {
         beforeUnlink: async (target) => {
           if (!target.endsWith(deepest)) return;
+          const { checkout: aside } = removal.aside;
           await NodeFSP.rename(NodePath.join(aside, "src"), moved);
           // Only Windows reads the type: a junction needs no extra rights there.
           await NodeFSP.symlink(moved, NodePath.join(aside, "src"), "junction");
         },
       });
-      aside = removal.aside.checkout;
 
       yield* removal.remove;
 
@@ -556,7 +589,7 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       yield* removal.remove;
 
       assert.deepEqual(yield* namesIn(checkout.root), [".env"]);
-      assert.isFalse(yield* exists(removal.aside.checkout));
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 
@@ -583,8 +616,7 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
         yield* Fiber.join(interruption);
 
         assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), expected);
-        assert.isFalse(yield* exists(removal.aside.checkout));
-        assert.isFalse(yield* exists(removal.aside.metadata));
+        assert.deepEqual(yield* leftOf(checkout), []);
       }),
   );
 
@@ -608,35 +640,46 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       yield* Fiber.join(interruption);
 
       assert.isFalse(yield* exists(checkout.root));
-      assert.isFalse(yield* exists(removal.aside.checkout));
-      assert.isFalse(yield* exists(removal.aside.metadata));
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 
-  it.effect("deletes the installs an earlier removal left, and nothing else", () =>
+  it.effect("says what is left when a file of the installed packages stays", () =>
     Effect.gen(function* () {
-      const parent = yield* makeTmpDir("deletion-remains-");
-      yield* writeTextFile(parent, "one.t3-removed-installs-0a1b2c3d/0/dep/index.js", "1\n");
-      yield* writeTextFile(parent, "two.t3-removed-0a1b2c3d/src/a.ts", "only copy\n");
+      const checkout = yield* makeCheckout();
+      const removal = yield* prepare(checkout, {
+        beforeUnlink: (target) => {
+          if (target.endsWith(NodePath.join("other", "index.js"))) throw new Error("denied");
+        },
+      });
 
-      yield* deleteInstallRemains(parent);
+      const left = yield* removal.remove;
 
-      assert.deepEqual(yield* Effect.promise(() => NodeFSP.readdir(parent)), [
-        "two.t3-removed-0a1b2c3d",
-      ]);
+      const [installs, record, ...others] = yield* leftOf(checkout);
+      assert.lengthOf(others, 0);
+      assert.deepEqual(left, {
+        worktreePath: checkout.root,
+        whole: false,
+        places: [NodePath.join(checkout.parent, installs!)],
+        reason: LEFTOVERS,
+      });
+      assert.match(record!, /\.json$/);
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 
   it.effect("deletes installed packages a few files at a time", () =>
     Effect.gen(function* () {
-      const parent = yield* makeTmpDir("deletion-remains-");
-      const files = Array.from({ length: 40 }, (_, index) => `${index % 5}/${index}.js`);
-      for (const file of files)
-        yield* writeTextFile(parent, `one.t3-removed-installs-0a1b2c3d/${file}`, "1\n");
+      const checkout = yield* makeCheckout();
+      for (let index = 0; index < 40; index++)
+        yield* writeTextFile(checkout.root, `node_modules/${index % 5}/${index}.js`, "1\n");
       let running = 0;
       const counts: number[] = [];
 
-      yield* deleteInstallRemains(parent).pipe(
+      yield* prepareUnattendedRemoval(checkout.target).pipe(
+        Effect.flatMap(({ remove }) => remove),
         Effect.provideService(DeletionFiles, {
           rename: NodeFSP.rename,
           unlink: async (target) => {
@@ -647,50 +690,537 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
         }),
       );
 
-      assert.lengthOf(counts, files.length);
+      assert.isAtLeast(counts.length, 40);
       assert.isAtMost(Math.max(...counts), 8);
     }),
   );
 
-  it.effect("deletes the next install when a file of the first one stays", () =>
+  it.effect("deletes nothing through a link that replaced the installed packages", () =>
     Effect.gen(function* () {
-      const parent = yield* makeTmpDir("deletion-remains-");
-      yield* writeTextFile(parent, "one.t3-removed-installs-0a1b2c3d/0/busy.js", "1\n");
-      yield* writeTextFile(parent, "two.t3-removed-installs-0a1b2c3d/0/index.js", "2\n");
+      const checkout = yield* makeCheckout();
+      const elsewhere = NodePath.join(checkout.parent, "elsewhere");
+      for (const name of ["0/dep/index.js", "0/other/index.js"])
+        yield* writeTextFile(elsewhere, `t3-removed-packages/${name}`, "only copy\n");
+      const expected = yield* namesIn(elsewhere);
+      const removal = yield* prepare(checkout, {
+        beforeUnlink: async (target) => {
+          const nested = NodePath.join("t3-removed-packages", "0", "dep", "lib", "deep.js");
+          if (!target.endsWith(nested)) return;
+          const installs = target.slice(0, -nested.length - 1);
+          await NodeFSP.rename(installs, NodePath.join(checkout.parent, "moved"));
+          await NodeFSP.symlink(elsewhere, installs, "junction");
+        },
+      });
 
-      yield* deleteInstallRemains(parent).pipe(
-        Effect.provideService(DeletionFiles, {
-          rename: NodeFSP.rename,
-          unlink: async (target) => {
-            if (String(target).endsWith("busy.js"))
-              throw Object.assign(new Error("busy"), { code: "EBUSY" });
-            await NodeFSP.unlink(target);
-          },
-        }),
-      );
+      yield* removal.remove;
 
-      assert.deepEqual(yield* Effect.promise(() => NodeFSP.readdir(parent)), [
-        "one.t3-removed-installs-0a1b2c3d",
-      ]);
+      assert.deepEqual(yield* namesIn(elsewhere), expected);
     }),
   );
 
-  it.effect.runIf(symlinksSupported)("deletes nothing behind a link named like an install", () =>
+  const ignoresPermissions = isWindowsHost || process.getuid?.() === 0;
+  for (const folder of [".", "bin", "node_modules/dep/lib", ".git/logs"])
+    it.effect.skipIf(isWindowsHost)(`moves nothing when ${folder} is read-only`, () =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const target = folder.startsWith(".git/")
+          ? NodePath.join(checkout.metadata, folder.slice(".git/".length))
+          : NodePath.join(checkout.root, folder);
+        yield* Effect.promise(() => NodeFSP.chmod(target, 0o555));
+        const expected = yield* Effect.promise(() => stateOf(checkout));
+
+        const exit = yield* Effect.exit(prepare(checkout));
+
+        const found = yield* Effect.promise(() => stateOf(checkout));
+        yield* Effect.promise(() => NodeFSP.chmod(target, 0o755));
+        assert.deepInclude(failureOf(exit), {
+          reason: `has a read-only folder (${folder})`,
+          refused: true,
+          restored: true,
+        });
+        assert.deepEqual(found, expected);
+      }),
+    );
+
+  it.effect.each(["new folder", "link to it"] as const)(
+    "deletes nothing in a folder that a %s replaced during the deletion",
+    (kind) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const moved = NodePath.join(checkout.parent, "moved");
+        const removal = yield* prepare(checkout, {
+          beforeUnlink: async (target) => {
+            if (!target.endsWith(deepest)) return;
+            const bin = NodePath.join(removal.aside.checkout, "bin");
+            await NodeFSP.rename(bin, moved);
+            if (kind === "link to it") await NodeFSP.symlink(moved, bin, "junction");
+            else await NodeFSP.mkdir(bin);
+          },
+        });
+
+        const left = yield* removal.remove;
+
+        assert.deepEqual(left?.places, [removal.aside.checkout]);
+        assert.deepEqual(yield* namesIn(removal.aside.checkout), ["bin"]);
+        assert.deepEqual(yield* namesIn(moved), ["run.sh"]);
+      }),
+  );
+
+  it.effect.skipIf(ignoresPermissions)("changes no folder outside the checkout to delete it", () =>
     Effect.gen(function* () {
-      const parent = yield* makeTmpDir("deletion-remains-");
+      const checkout = yield* makeCheckout();
+      const parentMode = Effect.promise(async () => (await NodeFSP.stat(checkout.parent)).mode);
+      const before = yield* parentMode;
+      const removal = yield* prepare(checkout, {
+        beforeUnlink: () => NodeFSP.chmod(checkout.parent, 0o555),
+      });
+
+      const left = yield* removal.remove;
+      const during = yield* parentMode;
+      yield* Effect.promise(() => NodeFSP.chmod(checkout.parent, before));
+
+      assert.equal(during & 0o777, 0o555);
+      assert.deepInclude(left, { worktreePath: checkout.root, whole: false });
+    }),
+  );
+
+  it.effect("keeps a file whose backup goes while the checkout is deleted", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const removal = yield* prepare(checkout, {
+        beforeUnlink: async (target) => {
+          if (target.endsWith(deepest))
+            await NodeFSP.unlink(NodePath.join(checkout.backup, ".env"));
+        },
+      });
+
+      const left = yield* removal.remove;
+
+      assert.deepEqual(left?.places, [removal.aside.checkout]);
+      assert.deepEqual(yield* namesIn(removal.aside.checkout), [".env"]);
+    }),
+  );
+
+  it.effect("keeps a checkout that is locked at any step of the inspection", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      for (let step = 1; step === 1 || calls >= step; step++) {
+        const checkout = yield* makeCheckout();
+        const { execute } = checkout.target;
+        const lock = execute({
+          operation: "test.lock",
+          cwd: checkout.repo,
+          args: ["worktree", "lock", checkout.root],
+        });
+        calls = 0;
+        const target: Checkout["target"] = {
+          ...checkout.target,
+          execute: (input) =>
+            execute(input).pipe(Effect.tap(() => (++calls === step ? lock : Effect.void))),
+        };
+
+        const exit = yield* prepare({ ...checkout, target }).pipe(
+          Effect.flatMap(({ remove }) => remove),
+          Effect.exit,
+        );
+
+        if (calls < step) assert.isTrue(Exit.isSuccess(exit));
+        else {
+          assert.deepInclude(failureOf(exit), { restored: true });
+          assert.include(yield* namesIn(checkout.root), "src/a.ts");
+          assert.include(yield* namesIn(checkout.metadata), "locked");
+        }
+      }
+    }),
+  );
+
+  it.effect("refuses a checkout whose Git settings name another folder", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      yield* git(checkout.repo, ["config", "extensions.worktreeConfig", "true"]);
+      yield* git(checkout.root, ["config", "--worktree", "core.worktree", checkout.repo]);
+      yield* writeTextFile(checkout.root, "src/a.ts", "edited\n");
+
+      const exit = yield* Effect.exit(prepare(checkout));
+
+      const { reason, refused } = failureOf(exit);
+      assert.include(reason, "Git reads another folder in its place");
+      assert.isTrue(refused);
+    }),
+  );
+
+  it.effect("refuses a submodule whose Git settings name another folder", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout({ submodule: "linked" });
       const elsewhere = yield* makeTmpDir("deletion-elsewhere-");
-      yield* writeTextFile(elsewhere, "index.js", "only copy\n");
-      yield* Effect.promise(() =>
-        NodeFSP.symlink(
-          elsewhere,
-          NodePath.join(parent, "one.t3-removed-installs-0a1b2c3d"),
-          "junction",
-        ),
+      yield* git(checkout.library, ["config", "core.worktree", elsewhere]);
+
+      const exit = yield* Effect.exit(prepare(checkout));
+
+      assert.include(failureOf(exit).reason, "Git reads another folder in its place");
+    }).pipe(withGitFileProtocol),
+  );
+
+  it.effect.runIf(symlinksSupported)(
+    "refuses a folder that uses the .git of another worktree",
+    () =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const original = NodePath.join(checkout.parent, "original");
+        yield* git(checkout.repo, ["worktree", "move", checkout.root, original]);
+        yield* Effect.promise(async () => {
+          await NodeFSP.cp(original, checkout.root, { recursive: true });
+          await NodeFSP.unlink(NodePath.join(checkout.root, ".git"));
+          await NodeFSP.symlink(
+            NodePath.join(original, ".git"),
+            NodePath.join(checkout.root, ".git"),
+          );
+        });
+
+        const exit = yield* Effect.exit(prepare(checkout));
+
+        assert.include(failureOf(exit).reason, "Git does not list this folder as a worktree");
+      }),
+  );
+
+  it.effect("moves nothing when it cannot keep a record", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const records = NodePath.join(checkout.repo, "src/a.ts");
+      const removal = yield* prepare({ ...checkout, target: { ...checkout.target, records } });
+      const expected = yield* Effect.promise(() => stateOf(checkout));
+
+      const exit = yield* Effect.exit(removal.remove);
+
+      assert.deepInclude(failureOf(exit), { refused: false, restored: true });
+      assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), expected);
+      assert.equal(removal.aside.metadata, "");
+    }),
+  );
+
+  it.effect("says where the metadata is when an interrupted removal cannot move it back", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const reached = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const removal = yield* prepare(checkout, {
+        beforeRename: async (from, to) => {
+          if (to === checkout.metadata) throw new Error("denied");
+          if (from !== checkout.root) return;
+          reached.resolve();
+          await resume.promise;
+        },
+      });
+      const expected = yield* Effect.promise(() => stateOf(checkout));
+      const running = yield* Effect.forkChild(removal.remove);
+      yield* Effect.promise(() => reached.promise);
+      const interruption = yield* Effect.forkChild(Fiber.interrupt(running));
+      yield* Effect.yieldNow;
+      resume.resolve();
+      yield* Fiber.join(interruption);
+
+      const failure = failureOf(yield* Fiber.await(running));
+      assert.isFalse(failure.restored);
+      assert.include(failure.reason, removal.aside.metadata);
+      assert.isTrue(yield* exists(checkout.root));
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), expected);
+    }),
+  );
+
+  /** Stops a removal for good at one step, as a server that dies there does. */
+  const cutRemoval = Effect.fn("test.cutRemoval")(function* (
+    checkout: Checkout,
+    dies: { readonly afterRename?: string; readonly beforeUnlink?: string },
+  ) {
+    const reached = Promise.withResolvers<void>();
+    let dead = false;
+    const stepOrDie = (last: boolean) => {
+      dead ||= last;
+      if (!dead) return;
+      reached.resolve();
+      return new Promise<never>(() => {});
+    };
+    const removal = yield* prepare(checkout, {
+      beforeRename: () => stepOrDie(false),
+      afterRename: (from) => stepOrDie(from === dies.afterRename),
+      beforeUnlink: (target) =>
+        stepOrDie(dies.beforeUnlink !== undefined && target.includes(dies.beforeUnlink)),
+    });
+    const before = yield* Effect.promise(() => stateOf(checkout));
+    yield* Effect.forkDetach(removal.remove);
+    yield* Effect.promise(() => reached.promise);
+    return { ...removal.aside, before };
+  });
+
+  it.effect.each(["metadata", "root"] as const)(
+    "puts everything back after the server died right after it moved the %s folder",
+    (folder) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const { before } = yield* cutRemoval(checkout, { afterRename: checkout[folder] });
+        assert.isFalse(yield* exists(checkout.metadata));
+
+        assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+
+        assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), before);
+        assert.deepEqual(yield* leftOf(checkout), []);
+        yield* git(checkout.root, ["status"]);
+      }),
+  );
+
+  it.effect("deletes the installed packages that a dead server left", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const stranger = `${checkout.root}.t3-removed-installs-0a1b2c3d`;
+      yield* writeTextFile(stranger, "notes.txt", "only copy\n");
+      yield* cutRemoval(checkout, { beforeUnlink: ".t3-removed-installs-" });
+
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+
+      assert.deepEqual(yield* leftOf(checkout), [NodePath.basename(stranger)]);
+      assert.deepEqual(yield* namesIn(stranger), ["notes.txt"]);
+    }),
+  );
+
+  it.effect("keeps what somebody put beside the installed packages as it is", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      yield* cutRemoval(checkout, { beforeUnlink: ".t3-removed-installs-" });
+      const installs = NodePath.join(checkout.parent, (yield* leftOf(checkout))[0]!);
+      yield* writeTextFile(installs, "notes.txt", "only copy\n");
+      yield* writeTextFile(installs, "drafts/plan.txt", "only copy\n");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(NodePath.join(installs, "drafts/empty"));
+        await NodeFSP.chmod(NodePath.join(installs, "drafts"), 0o555);
+      });
+      const theirs = Effect.promise(async () =>
+        Object.entries(await listTree(installs)).filter(([name]) => !name.startsWith("t3-")),
+      );
+      const before = yield* theirs;
+
+      const left = yield* recoverRemovals(checkout.records);
+
+      assert.deepEqual(
+        left.map(({ whole, places }) => ({ whole, places })),
+        [{ whole: false, places: [installs] }],
+      );
+      assert.deepEqual(yield* theirs, before);
+      assert.isFalse(yield* exists(NodePath.join(installs, "t3-removed-packages")));
+      yield* Effect.promise(() => NodeFSP.chmod(NodePath.join(installs, "drafts"), 0o755));
+    }),
+  );
+
+  // Some file systems give the new folder the inode of the deleted one.
+  it.effect("keeps a new folder that has the name of the deleted packages", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      yield* cutRemoval(checkout, { beforeUnlink: ".t3-removed-installs-" });
+      const installs = NodePath.join(checkout.parent, (yield* leftOf(checkout))[0]!);
+      yield* Effect.promise(async () => {
+        await NodeFSP.rm(installs, { recursive: true });
+        await NodeFSP.mkdir(installs);
+        await NodeFSP.writeFile(NodePath.join(installs, "notes.txt"), "only copy\n");
+      });
+
+      const left = yield* recoverRemovals(checkout.records);
+
+      assert.equal(yield* readText(NodePath.join(installs, "notes.txt")), "only copy\n");
+      assert.deepEqual(
+        left.map(({ places }) => places),
+        [[installs]],
+      );
+    }),
+  );
+
+  it.effect.each(["folder", "link"] as const)(
+    "deletes nothing in a %s that took the place of the installed packages",
+    (kind) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        yield* cutRemoval(checkout, { beforeUnlink: ".t3-removed-installs-" });
+        const installs = NodePath.join(checkout.parent, (yield* leftOf(checkout))[0]!);
+        const elsewhere = NodePath.join(checkout.parent, "elsewhere");
+        yield* writeTextFile(elsewhere, "0/dep/index.js", "only copy\n");
+        yield* Effect.promise(async () => {
+          await NodeFSP.rename(installs, NodePath.join(checkout.parent, "moved"));
+          if (kind === "link") await NodeFSP.symlink(elsewhere, installs, "junction");
+          else await NodeFSP.rename(elsewhere, installs);
+        });
+
+        const left = yield* recoverRemovals(checkout.records);
+
+        assert.deepEqual(
+          left.map(({ whole, places }) => ({ whole, places })),
+          [{ whole: false, places: [installs] }],
+        );
+        assert.equal(yield* readText(NodePath.join(installs, "0/dep/index.js")), "only copy\n");
+      }),
+  );
+
+  it.effect.each(["file", "folder", "link"] as const)(
+    "keeps a %s that took the name of the packages folder",
+    (kind) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        yield* cutRemoval(checkout, { beforeUnlink: ".t3-removed-installs-" });
+        const installs = NodePath.join(checkout.parent, (yield* leftOf(checkout))[0]!);
+        const packages = NodePath.join(installs, "t3-removed-packages");
+        const elsewhere = NodePath.join(checkout.parent, "elsewhere");
+        yield* writeTextFile(elsewhere, "0/dep/index.js", "only copy\n");
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(packages, { recursive: true });
+          if (kind === "file") await NodeFSP.writeFile(packages, "only copy\n");
+          else if (kind === "link") await NodeFSP.symlink(elsewhere, packages, "junction");
+          else await NodeFSP.rename(elsewhere, packages);
+        });
+        const expected = yield* Effect.promise(() => listTree(installs));
+
+        const left = yield* recoverRemovals(checkout.records);
+
+        assert.deepEqual(
+          left.map(({ places }) => places),
+          [[installs]],
+        );
+        assert.deepEqual(yield* Effect.promise(() => listTree(installs)), expected);
+        if (kind === "link")
+          assert.equal(yield* readText(NodePath.join(elsewhere, "0/dep/index.js")), "only copy\n");
+      }),
+  );
+
+  it.effect(
+    "reports a checkout that a dead server left half deleted until somebody removes it",
+    () =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const aside = yield* cutRemoval(checkout, { beforeUnlink: deepest });
+        const places = [aside.metadata, aside.checkout];
+        const expected = [{ worktreePath: checkout.root, whole: false, places, reason: LEFTOVERS }];
+
+        assert.deepEqual(yield* recoverRemovals(checkout.records), expected);
+        assert.deepEqual(yield* recoverRemovals(checkout.records), expected);
+
+        assert.include(yield* namesIn(aside.checkout), "src/a.ts");
+        yield* Effect.promise(async () => {
+          for (const place of places) await NodeFSP.rm(place, { recursive: true });
+        });
+        assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+        assert.deepEqual(yield* leftOf(checkout), []);
+      }),
+  );
+
+  it.effect.each(["nothing", "an empty mount point"] as const)(
+    "waits for the disk of a checkout that a dead server left aside when it leaves %s",
+    (place) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const { before } = yield* cutRemoval(checkout, { afterRename: checkout.root });
+        const unplugged = `${checkout.parent}-unplugged`;
+        yield* Effect.promise(async () => {
+          await NodeFSP.rename(checkout.parent, unplugged);
+          if (place !== "nothing") await NodeFSP.mkdir(checkout.parent);
+        });
+
+        const [left] = yield* recoverRemovals(checkout.records);
+
+        yield* Effect.promise(async () => {
+          if (place !== "nothing") await NodeFSP.rmdir(checkout.parent);
+          await NodeFSP.rename(unplugged, checkout.parent);
+        });
+        assert.deepInclude(left, { worktreePath: checkout.root, whole: true });
+        assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+        assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), before);
+      }),
+  );
+
+  it.effect("moves a checkout back when its disk returns during the check", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const { before, checkout: aside } = yield* cutRemoval(checkout, {
+        afterRename: checkout.root,
+      });
+      const unplugged = `${checkout.parent}-unplugged`;
+      yield* Effect.promise(() => NodeFSP.rename(checkout.parent, unplugged));
+      const files: typeof NodeFSP = NodeModule.createRequire(import.meta.url)("node:fs/promises");
+      const { lstat } = files;
+      const plugIn = async (error: unknown) => {
+        await NodeFSP.rename(unplugged, checkout.parent);
+        throw error;
+      };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          files.lstat = ((target: string, options?: { readonly bigint: true }) => {
+            const found = lstat(target, options);
+            return target === aside ? found.catch(plugIn) : found;
+          }) as typeof lstat;
+          NodeModule.syncBuiltinESMExports();
+        }),
+        () =>
+          Effect.sync(() => {
+            files.lstat = lstat;
+            NodeModule.syncBuiltinESMExports();
+          }),
       );
 
-      yield* deleteInstallRemains(parent);
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
 
-      assert.deepEqual(yield* namesIn(elsewhere), ["index.js"]);
+      assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), before);
+      assert.deepEqual(yield* leftOf(checkout), []);
+    }),
+  );
+
+  it.effect("waits for the disk of the packages that a dead server left", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      yield* cutRemoval(checkout, { beforeUnlink: ".t3-removed-installs-" });
+      const unplugged = `${checkout.parent}-unplugged`;
+      yield* Effect.promise(async () => {
+        await NodeFSP.rename(checkout.parent, unplugged);
+        await NodeFSP.mkdir(checkout.parent);
+      });
+
+      const [left] = yield* recoverRemovals(checkout.records);
+
+      yield* Effect.promise(async () => {
+        await NodeFSP.rmdir(checkout.parent);
+        await NodeFSP.rename(unplugged, checkout.parent);
+      });
+      assert.deepInclude(left, { worktreePath: checkout.root, whole: false });
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.deepEqual(yield* leftOf(checkout), []);
+    }),
+  );
+
+  it.effect("reports a record it cannot read and recovers the others", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      yield* cutRemoval(checkout, { afterRename: checkout.root });
+      yield* writeTextFile(checkout.records, "0-broken.json", "{");
+
+      const left = yield* recoverRemovals(checkout.records);
+
+      const file = NodePath.join(checkout.records, "0-broken.json");
+      assert.lengthOf(left, 1);
+      assert.deepInclude(left[0], { worktreePath: null, whole: true, places: [file] });
+      assert.include(left[0]!.reason, "Could not read the record of a removal");
+      assert.isTrue(yield* exists(checkout.root));
+      assert.isTrue(yield* exists(file));
+    }),
+  );
+
+  it.effect("only moves back what a dead server left when it must not delete", () =>
+    Effect.gen(function* () {
+      const stopped = yield* makeCheckout();
+      const { before } = yield* cutRemoval(stopped, { afterRename: stopped.root });
+      const deleting = yield* makeCheckout();
+      yield* cutRemoval(deleting, { beforeUnlink: ".t3-removed-installs-" });
+      const left = yield* leftOf(deleting);
+
+      yield* undoStoppedRemovals(stopped.records);
+      yield* undoStoppedRemovals(deleting.records);
+
+      assert.deepEqual(yield* Effect.promise(() => stateOf(stopped)), before);
+      assert.deepEqual(yield* leftOf(deleting), left);
     }),
   );
 });
@@ -718,6 +1248,50 @@ it.layer(layerTest, { excludeTestServices: true })("a checkout that cannot be mo
       assert.include(failure.reason, removal.aside.metadata);
       assert.deepEqual(yield* namesIn(checkout.root), [".env"]);
       assert.deepEqual(yield* namesIn(removal.aside.checkout), Object.keys(before));
+
+      const [left] = yield* recoverRemovals(checkout.records);
+      assert.deepInclude(left, { worktreePath: checkout.root, whole: true });
+      assert.deepEqual(yield* namesIn(checkout.root), [".env"]);
+
+      yield* Effect.promise(() => NodeFSP.rm(checkout.root, { recursive: true }));
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.deepEqual(yield* namesIn(checkout.root), Object.keys(before));
+      assert.deepEqual(yield* leftOf(checkout), []);
+    }),
+  );
+
+  it.effect("does not move a checkout back onto the branch of a newer one", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const newer = NodePath.join(yield* makeTmpDir("deletion-newer-"), "feature");
+      const moved = Promise.withResolvers<void>();
+      const added = Promise.withResolvers<void>();
+      const removal = yield* prepare(checkout, {
+        afterRename: async (from, to) => {
+          if (from !== checkout.root) return;
+          await NodeFSP.writeFile(NodePath.join(to, "late.txt"), "late\n");
+          moved.resolve();
+          await added.promise;
+        },
+      });
+
+      const removing = yield* Effect.forkChild(removal.remove);
+      yield* Effect.promise(() => moved.promise);
+      // Git gives it the name of the metadata that the removal moved away.
+      yield* git(checkout.repo, ["worktree", "add", "-b", "newer", newer]);
+      added.resolve();
+      const failure = failureOf(yield* Fiber.await(removing));
+
+      assert.isFalse(failure.restored);
+      assert.include(failure.reason, removal.aside.checkout);
+      assert.include(failure.reason, removal.aside.metadata);
+      assert.isFalse(yield* exists(checkout.root));
+      assert.equal(yield* readText(NodePath.join(removal.aside.checkout, "late.txt")), "late\n");
+
+      yield* git(checkout.repo, ["worktree", "remove", newer]);
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.equal(yield* git(checkout.root, ["branch", "--show-current"]), "feature");
+      assert.equal(yield* git(checkout.root, ["status", "--short"]), "?? late.txt");
     }),
   );
 
