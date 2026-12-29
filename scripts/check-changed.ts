@@ -889,14 +889,16 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           : Effect.asSome(effect);
       const isStopped =
         stopSignal !== undefined ? Deferred.isDone(stopSignal) : Effect.succeed(false);
-      const stoppedResult = () => ({
+      const stoppedResult = (retried: ReadonlyArray<string> = []) => ({
         name: step.name,
         outcome: "STOPPED" as const,
         time: "",
-        note:
-          !options.landing && slowStopCause !== undefined
+        note: [
+          ...(!options.landing && slowStopCause !== undefined
             ? [`stopped after ${slowStopCause.name} ended ${slowStopCause.outcome}`]
-            : [],
+            : []),
+          ...retried,
+        ],
         slowTests: [] as ReadonlyArray<SlowPassingTest>,
         checkedRun: undefined,
       });
@@ -912,7 +914,9 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             timeoutSeconds,
           ),
         );
-        if (Option.isNone(ran)) return stoppedResult();
+        // Read from what the step wrote: one that is stopped or ends in an error does not return it.
+        const retried = extractRetriedTests(collected).note;
+        if (Option.isNone(ran)) return stoppedResult(retried);
         const result = ran.value;
         const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
         const outcome: Outcome = Option.match(result, {
@@ -939,9 +943,8 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             };
           },
         });
-        const retried = extractRetriedTests(output);
         const { entries, cleanedOutput } = extractOutputMarkers(
-          retried.cleanedOutput,
+          extractRetriedTests(output).cleanedOutput,
           FAILURE_MARKER,
           decodeOutputMarker,
         );
@@ -951,7 +954,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           name: step.name,
           outcome,
           time,
-          note: [...note, ...retried.note],
+          note: [...note, ...retried],
           slowTests,
           checkedRun,
           failedTests,

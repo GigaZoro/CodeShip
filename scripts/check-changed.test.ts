@@ -2571,6 +2571,66 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     }),
   );
 
+  it.effect("names the files a step ran a second time however the step ends", () =>
+    Effect.gen(function* () {
+      const retried = "ran a second time, as nothing started it in time at first: late.test.ts";
+      const retrying = (
+        name: string,
+        end: Effect.Effect<{ readonly ok: boolean; readonly output: string }>,
+      ): Step<never> => ({
+        name,
+        slowTest: true,
+        run: (_slots, collect) =>
+          Effect.sync(() => collect(`${RETRIED_TEST_MARKER}"late.test.ts"\n`)).pipe(
+            Effect.andThen(end),
+          ),
+      });
+      const notes = (
+        results: ReadonlyArray<{
+          readonly name: string;
+          readonly outcome: string;
+          readonly note: ReadonlyArray<string>;
+        }>,
+      ) => results.map(({ name, outcome, note }) => [name, outcome, note]);
+
+      for (const landing of [false, true]) {
+        const written = yield* Deferred.make<void>();
+        const stopped = yield* runSteps(
+          [
+            retrying(
+              "test",
+              Deferred.succeed(written, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+            {
+              name: "lint",
+              run: () =>
+                Deferred.await(written).pipe(Effect.as({ ok: false, output: "lint error" })),
+            },
+          ],
+          { concurrency: 2, timeoutSeconds: 60, slotDirectory: yield* slotDirectory, landing },
+        );
+        assert.deepStrictEqual(notes(stopped), [
+          ["test", "STOPPED", landing ? [retried] : ["stopped after lint ended FAIL", retried]],
+          ["lint", "FAIL", []],
+        ]);
+      }
+
+      const fiber = yield* runSteps(
+        [
+          retrying("hangs", Effect.never),
+          // A step that ends in an error returns only that error.
+          retrying("errors", Effect.succeed({ ok: false, output: "git failed" })),
+        ],
+        { concurrency: 2, timeoutSeconds: 10, slotDirectory: yield* slotDirectory },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      assert.deepStrictEqual(notes(yield* Fiber.join(fiber)), [
+        ["hangs", "TIMEOUT", [retried]],
+        ["errors", "FAIL", [retried]],
+      ]);
+    }),
+  );
+
   it.effect("records exact slotWaitMs when another run holds every budget slot", () =>
     Effect.gen(function* () {
       const dir = yield* slotDirectory;

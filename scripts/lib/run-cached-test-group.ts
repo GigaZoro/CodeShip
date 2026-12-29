@@ -620,6 +620,12 @@ async function runCachedTestGroup(args: string[]) {
   let completed = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));
   const checkoutPath = (file: string) => relativeTestPath(checkout, NodePath.resolve(file));
+  // The second run names its files as it starts, so the summary has them only if it ran and however it ends.
+  if (isRetry) {
+    for (const file of files) {
+      process.stdout.write(`\n${RETRIED_TEST_MARKER}${JSON.stringify(checkoutPath(file))}\n`);
+    }
+  }
   function observeModule(module: TestModule) {
     const spec = module.toTestSpecification();
     const key = identity(spec);
@@ -807,11 +813,6 @@ async function runCachedTestGroup(args: string[]) {
     if (retryFiles.length > 0 && undiscovered.length === 0 && !process.exitCode) {
       await context.close();
       process.stderr.write(`Never started in time: retrying ${retryFiles.join(", ")} once\n`);
-      // Before the second run, so the summary names its files however it ends.
-      const retried = retryFiles.map(checkoutPath);
-      for (const name of retried) {
-        process.stdout.write(`\n${RETRIED_TEST_MARKER}${JSON.stringify(name)}\n`);
-      }
       const retry = NodeChildProcess.spawnSync(
         process.execPath,
         [import.meta.filename, args[0]!, ...retryFiles, "--", ...packageArgs],
@@ -824,7 +825,7 @@ async function runCachedTestGroup(args: string[]) {
       if (retry.status === 0) {
         const receipt = process.env.T3_CI_WINDOWS_RECEIPT;
         if (receipt) {
-          for (const name of retried) {
+          for (const name of retryFiles.map(checkoutPath)) {
             NodeFS.appendFileSync(
               receipt,
               JSON.stringify({ name, owner: "AB#9533", classification: "passed-on-retry" }) + "\n",
@@ -833,7 +834,10 @@ async function runCachedTestGroup(args: string[]) {
         }
         process.stdout.write(`\n${finishedFilesMarker}\n`);
         completed = true;
-      } else process.exitCode = 1;
+      } else {
+        if (retry.error) process.stderr.write(`The second run failed: ${retry.error.message}\n`);
+        process.exitCode = 1;
+      }
     } else if (startErrors.length > 0) {
       process.stderr.write("Never started in time, but not retried: the run had other problems\n");
       for (const { message } of startErrors) annotateFailure(message);

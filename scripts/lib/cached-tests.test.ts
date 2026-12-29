@@ -1616,6 +1616,28 @@ describe("cachedTestTasks", () => {
       expect(await groupRuns(directory)).toBe(2);
     }));
 
+  it("names no file when the second run could not start, and says why", () =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write(
+        "pkg/vite.config.ts",
+        `import childProcess from "node:child_process"; import {syncBuiltinESMExports} from "node:module";
+        const {spawnSync} = childProcess;
+        childProcess.spawnSync = (command, args, options) =>
+          String(args?.[0]).endsWith("run-cached-test-group.ts")
+            ? {status: null, error: new Error("spawn EAGAIN")}
+            : spawnSync(command, args, options);
+        syncBuiltinESMExports();
+        ${lateStart("{}", 1)}`,
+      );
+      await writeLateFiles(write);
+
+      const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(await groupRuns(directory)).toBe(1);
+      expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
+      expect(result.stderr).toContain("spawn EAGAIN");
+    }));
+
   it("runs no file again when the package config leaves out a file that has to run", () =>
     withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
       await write("pkg/vite.config.ts", lateStart("{}", 1));
