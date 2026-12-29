@@ -874,6 +874,75 @@ test("warm rebuild and legacy sweep recover folders left without .git", async (t
   });
 });
 
+/** Leaves warm slot 0 dirty, as a landing whose check was stopped does, after `prepare` filled its checkout. */
+async function stoppedWarmCheckout(cwd, commit, prepare = () => {}) {
+  const controller = new AbortController();
+  let stopped;
+  await withPrivateCheckout(
+    { cwd, commit, warmLimit: 1, signal: controller.signal },
+    (directory) => {
+      prepare(directory);
+      stopped = directory;
+      controller.abort();
+    },
+  );
+  assert.ok(fs.existsSync(path.join(stopped, ".git")));
+  assert.ok(fs.existsSync(`${stopped}.dirty`));
+  return stopped;
+}
+
+test("a stopped warm checkout is rebuilt past the folder links in it, and what they point at outside is kept", async (t) => {
+  const { root, dir, first } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, "kept.txt"), "kept");
+  const stopped = await stoppedWarmCheckout(dir, first, (directory) => {
+    const modules = path.join(directory, "node_modules");
+    fs.mkdirSync(path.join(modules, "a"), { recursive: true });
+    fs.writeFileSync(path.join(modules, "a", "index.js"), "");
+    fs.mkdirSync(path.join(modules, "b"));
+    // Deleting in name order removes the first link's target before the link, as in every pnpm install.
+    fs.symlinkSync(path.join(modules, "a"), path.join(modules, "b", "inside"), "junction");
+    fs.symlinkSync(outside, path.join(modules, "b", "outside"), "junction");
+  });
+  await withPrivateCheckout({ cwd: dir, commit: first, warmLimit: 1 }, (directory, { reused }) => {
+    assert.equal(directory, stopped);
+    assert.equal(reused, false);
+    assert.equal(fs.existsSync(path.join(directory, "node_modules")), false);
+    assert.ok(fs.existsSync(path.join(directory, "base.txt")));
+  });
+  assert.equal(fs.readFileSync(path.join(outside, "kept.txt"), "utf8"), "kept");
+});
+
+for (const [call, step] of [
+  [1, "lists the registrations"],
+  [2, "drops the registration"],
+]) {
+  test(`a rebuild cancelled while Git ${step} ends without an error, and the next landing rebuilds`, async (t) => {
+    const { root, dir, first } = checkoutFixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const stopped = await stoppedWarmCheckout(dir, first);
+    const controller = new AbortController();
+    const { signal } = controller;
+    // Each Git call listens for the abort once it runs, so this cancels the rebuild in its chosen call.
+    let calls = 0;
+    signal.addEventListener = (...listener) => {
+      EventTarget.prototype.addEventListener.apply(signal, listener);
+      calls += 1;
+      if (calls === call) controller.abort();
+    };
+    await withPrivateCheckout({ cwd: dir, commit: first, warmLimit: 1, signal }, () =>
+      assert.fail("a cancelled rebuild ran its check"),
+    );
+    assert.equal(calls, call);
+    await withPrivateCheckout({ cwd: dir, commit: first, warmLimit: 1 }, (directory) => {
+      assert.equal(directory, stopped);
+      assert.ok(fs.existsSync(path.join(directory, "base.txt")));
+    });
+  });
+}
+
 test(
   "a cancelled warm checkout releases the slot without a Git initialization lock",
   POSIX_ONLY,

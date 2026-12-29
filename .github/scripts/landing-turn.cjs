@@ -3321,10 +3321,9 @@ async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, i
   if (stopped()) return;
   const registered = registrations.find((entry) => path.relative(target, entry.directory) === "");
   if (registered?.locked) throw new Error(`landing: ${target} is ${registered.locked}`);
-  // Git refuses to remove a checkout whose .git file vanished during an interrupted teardown.
-  if (!registered || !fs.existsSync(path.join(target, ".git"))) {
-    await fs.promises.rm(directory, RM_OPTIONS);
-  }
+  // Git only drops the registration. Git for Windows deletes through folder links: it empties what they point at, and
+  // stops with "Directory not empty" on a link whose target it deleted first, which every pnpm install holds.
+  await fs.promises.rm(directory, RM_OPTIONS);
   if (registered && !stopped()) {
     await gitAsync(cwd, ["worktree", "remove", "--force", target], options);
   }
@@ -3410,13 +3409,13 @@ function holdsNodeModules(folder) {
 
 async function rebuildCheckout(cwd, directory, commit, { trackChild, signal, isStopping } = {}) {
   if (isStopping?.() || signal?.aborted) return;
-  await removeCheckout(cwd, directory, { trackChild, signal, isStopping });
-  if (isStopping?.() || signal?.aborted) return;
   const warm = !EXTRA_SLOT_NAME.test(path.basename(directory));
   // Git holds its initialization lock throughout a normal checkout, including slow smudge filters.
   const args = ["worktree", "add", "--quiet", "--detach"];
   if (warm) args.push("--no-checkout");
   try {
+    await removeCheckout(cwd, directory, { trackChild, signal, isStopping });
+    if (isStopping?.() || signal?.aborted) return;
     await gitAsync(cwd, [...args, directory, commit], { trackChild, signal });
     if (warm && !isStopping?.() && !signal?.aborted) {
       await gitAsync(directory, ["reset", "--hard", "--quiet", commit], { trackChild, signal });
