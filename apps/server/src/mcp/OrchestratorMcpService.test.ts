@@ -5917,7 +5917,13 @@ describe("OrchestratorMcpService provider resolution", () => {
       status: "queued",
       reason: "disk_full",
     },
-    { memory: "free", waitForMemory: undefined, status: "running", reason: undefined },
+    {
+      memory: "free",
+      waitForMemory: undefined,
+      waits: {},
+      status: "running",
+      reason: undefined,
+    },
     {
       memory: "free",
       waitForMemory: undefined,
@@ -5932,7 +5938,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       status: "queued",
       reason: "Auto finds no account with verified room",
     },
-  ])(
+  ] as const)(
     "a delegation asked for while memory is $memory is sent with waitForMemory $waitForMemory, and is $status because: $reason",
     ({ memory, waitForMemory, waits, status, reason }) =>
       Effect.gen(function* () {
