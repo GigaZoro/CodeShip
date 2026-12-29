@@ -61,6 +61,7 @@ interface FakeUnit {
   result: string;
   controlGroup?: string;
   memoryPeak?: number;
+  cpuWeight?: string;
 }
 
 const withFakeSystemd = <A, E>(
@@ -80,22 +81,30 @@ const withFakeSystemd = <A, E>(
     oomPolicy = true,
     stopFails = false,
     showFails = false,
+    setPropertyFails = false,
     runtimeDir = "/run/user/1",
     memoryPolicy,
     leftovers = false,
     liveOwner = false,
     noBinSh = false,
     noScopes = false,
+    selfCgroup,
+    selfCpuWeight,
+    existingParentCpuWeight,
   }: {
     readonly oomPolicy?: boolean;
     readonly stopFails?: boolean;
     readonly showFails?: boolean;
+    readonly setPropertyFails?: boolean;
     readonly runtimeDir?: string;
     readonly memoryPolicy?: string;
     readonly leftovers?: boolean;
     readonly liveOwner?: boolean;
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
+    readonly selfCgroup?: string | undefined;
+    readonly selfCpuWeight?: string | undefined;
+    readonly existingParentCpuWeight?: string | undefined;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -107,7 +116,7 @@ const withFakeSystemd = <A, E>(
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
     let scopesBroken = false;
-    const failingVerbs = new Set<string>();
+    const failingVerbs = new Set(setPropertyFails ? ["set-property"] : []);
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
       stdout,
       stderr: "",
@@ -148,10 +157,11 @@ const withFakeSystemd = <A, E>(
           const state = units.get(unit);
           return output(
             state === undefined
-              ? "LoadState=not-found\nActiveState=inactive\nResult=success\n"
+              ? "LoadState=not-found\nActiveState=inactive\nResult=success\nCPUWeight=[not set]\n"
               : `LoadState=loaded\nActiveState=${state.activeState}\nResult=${state.result}\n` +
                   `ControlGroup=${state.controlGroup ?? ""}\n` +
-                  `MemoryPeak=${state.memoryPeak ?? "[not set]"}\n`,
+                  `MemoryPeak=${state.memoryPeak ?? "[not set]"}\n` +
+                  `CPUWeight=${state.cpuWeight ?? "[not set]"}\n`,
           );
         }),
     });
@@ -159,6 +169,25 @@ const withFakeSystemd = <A, E>(
     const { stateDir } = yield* ServerConfig.ServerConfig;
     if (leftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
+    }
+    if (existingParentCpuWeight !== undefined) {
+      units.set("app-t3code.slice", {
+        activeState: "active",
+        result: "success",
+        cpuWeight: existingParentCpuWeight,
+      });
+    }
+    if (selfCgroup !== undefined && selfCpuWeight !== undefined) {
+      const cgroupLine = selfCgroup
+        .split(/\r?\n/)
+        .find((line) => line.startsWith("0::"))
+        ?.slice(3)
+        .trim();
+      if (cgroupLine) {
+        const dir = NodePath.join(cgroupRoot, cgroupLine);
+        NodeFS.mkdirSync(dir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, "cpu.weight"), selfCpuWeight);
+      }
     }
     const toFakeCgroup = (path: string) =>
       path.replaceAll("\\", "/").replace("/sys/fs/cgroup", cgroupRoot);
@@ -181,7 +210,12 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) => (path === "/bin/sh" ? Effect.succeed(!noBinSh) : fileSystem.exists(path)),
-        readFileString: (path, encoding) => fileSystem.readFileString(toFakeCgroup(path), encoding),
+        readFileString: (path, encoding) =>
+          path === "/proc/self/cgroup"
+            ? selfCgroup === undefined
+              ? fileSystem.readFileString(NodePath.join(bin, "missing-proc-cgroup"), encoding)
+              : Effect.succeed(selfCgroup)
+            : fileSystem.readFileString(toFakeCgroup(path), encoding),
         writeFileString: (path, data, options) =>
           fileSystem.writeFileString(toFakeCgroup(path), data, options),
       }),
@@ -256,6 +290,17 @@ const exitedAgent = (
   units.set(unit, { activeState: "active", result: "success", controlGroup });
 };
 
+const SERVICE_CGROUP =
+  "0::/user.slice/user-1001.slice/user@1001.service/app.slice/t3code.service\n";
+const DESKTOP_CGROUP =
+  "0::/user.slice/user-1001.slice/user@1001.service/app.slice/t3code-desktop.scope\n";
+// What a server sees in a cgroup namespace rooted at its own user manager.
+const NAMESPACED_SERVICE_CGROUP = "0::/app.slice/t3code.service\n";
+const NAMESPACED_DESKTOP_CGROUP = "0::/app.slice/t3code-desktop.scope\n";
+const parentSliceWrites = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
+  calls
+    .filter(([, verb, , slice]) => verb === "set-property" && slice === "app-t3code.slice")
+    .map((args) => args.slice(4));
 const stopsOf = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
   calls.filter(([, verb]) => verb === "stop");
 const launchCodex = (
@@ -495,6 +540,253 @@ describe("AgentScope service", () => {
         ]);
       }),
     ),
+  );
+
+  it.effect.each([
+    {
+      label: "service at weight 1000 yields 100",
+      selfCgroup: SERVICE_CGROUP,
+      selfCpuWeight: "1000\n",
+      expected: ["CPUWeight=100", "IOWeight=10", "TasksMax=25%"],
+    },
+    {
+      label: "container user manager service at weight 1000 yields 100",
+      selfCgroup: "0::/user@1000.service/app.slice/t3code.service\n",
+      selfCpuWeight: "1000\n",
+      expected: ["CPUWeight=100", "IOWeight=10", "TasksMax=25%"],
+    },
+    {
+      label: "service in a user manager's own cgroup namespace at weight 1000 yields 100",
+      selfCgroup: NAMESPACED_SERVICE_CGROUP,
+      selfCpuWeight: "1000\n",
+      expected: ["CPUWeight=100", "IOWeight=10", "TasksMax=25%"],
+    },
+    {
+      label: "desktop app in a user manager's own cgroup namespace at weight 1000 yields 100",
+      selfCgroup: NAMESPACED_DESKTOP_CGROUP,
+      selfCpuWeight: "1000\n",
+      expected: ["CPUWeight=100", "IOWeight=10", "TasksMax=25%"],
+    },
+    {
+      label: "service at default weight 100 yields 10",
+      selfCgroup: SERVICE_CGROUP,
+      selfCpuWeight: "100\n",
+      expected: ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"],
+    },
+    {
+      label: "service below 100 floors at 10",
+      selfCgroup: SERVICE_CGROUP,
+      selfCpuWeight: "50\n",
+      expected: ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"],
+    },
+    {
+      label: "hybrid cgroup file with 0:: before v1 lines reads weight",
+      selfCgroup:
+        "0::/user.slice/user-1001.slice/user@1001.service/app.slice/t3code.service\n1:name=systemd:/user.slice\n",
+      selfCpuWeight: "1000\n",
+      expected: ["CPUWeight=100", "IOWeight=10", "TasksMax=25%"],
+    },
+  ])(
+    "scales app-t3code.slice CPUWeight from a direct app.slice server unit ($label)",
+    ({ selfCgroup, selfCpuWeight, expected }) =>
+      withFakeSystemd(
+        ({ calls }) =>
+          Effect.sync(() => {
+            expect(parentSliceWrites(calls)[0]).toEqual(expected);
+          }),
+        { selfCgroup, selfCpuWeight },
+      ),
+  );
+
+  it.effect.each([
+    {
+      label: "dev server nested inside an agent scope",
+      selfCgroup:
+        "0::/user.slice/user-1001.slice/user@1001.service/app.slice/app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-2d16ab2d1e51.slice/t3code-acp-1.scope\n",
+      selfCpuWeight: "1000\n",
+    },
+    {
+      label: "dev server nested inside an agent scope of a user manager's own cgroup namespace",
+      selfCgroup:
+        "0::/app.slice/app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-2d16ab2d1e51.slice/t3code-acp-1.scope\n",
+      selfCpuWeight: "1000\n",
+    },
+    {
+      label: "slice directly in app.slice",
+      selfCgroup: "0::/app.slice/app-t3code.slice\n",
+      selfCpuWeight: "1000\n",
+    },
+    {
+      label: "container's own app.slice below another root",
+      selfCgroup: "0::/machine.slice/app.slice/t3code.service\n",
+      selfCpuWeight: "1000\n",
+    },
+    {
+      label: "SSH session scope",
+      selfCgroup: "0::/user.slice/user-1001.slice/session-3.scope\n",
+      selfCpuWeight: "1000\n",
+    },
+    {
+      label: "container root cgroup",
+      selfCgroup: "0::/\n",
+      selfCpuWeight: "1000\n",
+    },
+    {
+      label: "missing cpu.weight file",
+      selfCgroup: SERVICE_CGROUP,
+      selfCpuWeight: undefined,
+    },
+    {
+      label: "invalid cpu.weight value",
+      selfCgroup: SERVICE_CGROUP,
+      selfCpuWeight: "not-a-number\n",
+    },
+    {
+      label: "out-of-range cpu.weight value",
+      selfCgroup: SERVICE_CGROUP,
+      selfCpuWeight: "10001\n",
+    },
+  ])(
+    "preserves an existing app-t3code.slice CPUWeight when server weight is unknown ($label)",
+    ({ selfCgroup, selfCpuWeight }) =>
+      Effect.gen(function* () {
+        yield* withFakeSystemd(
+          ({ calls }) =>
+            Effect.sync(() => {
+              expect(parentSliceWrites(calls)[0]).toEqual(["IOWeight=10", "TasksMax=25%"]);
+            }),
+          { selfCgroup, selfCpuWeight, existingParentCpuWeight: "100" },
+        );
+        yield* withFakeSystemd(
+          ({ calls }) =>
+            Effect.sync(() => {
+              expect(parentSliceWrites(calls)[0]).toEqual([
+                "CPUWeight=10",
+                "IOWeight=10",
+                "TasksMax=25%",
+              ]);
+            }),
+          { selfCgroup, selfCpuWeight },
+        );
+      }),
+  );
+
+  it.effect(
+    "preserves a higher existing app-t3code.slice CPUWeight across separate stateDirs and raises a lower one",
+    () =>
+      Effect.gen(function* () {
+        for (const liveOwner of [true, false]) {
+          yield* withFakeSystemd(
+            ({ calls }) =>
+              Effect.sync(() => {
+                expect(parentSliceWrites(calls)[0]).toEqual(["IOWeight=10", "TasksMax=25%"]);
+              }),
+            {
+              selfCgroup: DESKTOP_CGROUP,
+              selfCpuWeight: "100\n",
+              existingParentCpuWeight: "100",
+              liveOwner,
+            },
+          );
+        }
+        for (const selfCgroup of [
+          SERVICE_CGROUP,
+          DESKTOP_CGROUP,
+          NAMESPACED_SERVICE_CGROUP,
+          NAMESPACED_DESKTOP_CGROUP,
+        ]) {
+          yield* withFakeSystemd(
+            ({ calls }) =>
+              Effect.sync(() => {
+                expect(parentSliceWrites(calls)[0]).toEqual([
+                  "CPUWeight=100",
+                  "IOWeight=10",
+                  "TasksMax=25%",
+                ]);
+              }),
+            {
+              selfCgroup,
+              selfCpuWeight: "1000\n",
+              existingParentCpuWeight: "10",
+              liveOwner: false,
+            },
+          );
+        }
+      }),
+  );
+
+  it.effect.each([
+    { label: "idle", existingParentCpuWeight: "idle" },
+    { label: "empty", existingParentCpuWeight: "" },
+    { label: "out of range", existingParentCpuWeight: "10001" },
+  ])(
+    "leaves an app-t3code.slice CPUWeight it cannot compare alone ($label)",
+    ({ existingParentCpuWeight }) =>
+      Effect.gen(function* () {
+        for (const selfCpuWeight of ["1000\n", undefined]) {
+          yield* withFakeSystemd(
+            ({ calls }) =>
+              Effect.sync(() => {
+                expect(parentSliceWrites(calls)[0]).toEqual(["IOWeight=10", "TasksMax=25%"]);
+              }),
+            { selfCgroup: SERVICE_CGROUP, selfCpuWeight, existingParentCpuWeight },
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "omits CPUWeight when reading existing app-t3code.slice weight fails, even with a known server weight",
+    () =>
+      Effect.gen(function* () {
+        for (const liveOwner of [true, false]) {
+          yield* withFakeSystemd(
+            ({ calls }) =>
+              Effect.sync(() => {
+                expect(parentSliceWrites(calls)[0]).toEqual(["IOWeight=10", "TasksMax=25%"]);
+              }),
+            {
+              selfCgroup: SERVICE_CGROUP,
+              selfCpuWeight: "100\n",
+              showFails: true,
+              liveOwner,
+            },
+          );
+        }
+      }),
+  );
+
+  it.effect.each([
+    { label: "written", options: {}, reported: 100 },
+    { label: "refused by systemd", options: { setPropertyFails: true }, reported: "not applied" },
+    {
+      label: "already high enough",
+      options: { existingParentCpuWeight: "100" },
+      reported: "preserved",
+    },
+  ])(
+    "logs the app-t3code.slice CPUWeight a start really applied ($label)",
+    ({ options, reported }) => {
+      const messages: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        messages.push(message);
+      });
+      return withFakeSystemd(() => Effect.void, {
+        selfCgroup: SERVICE_CGROUP,
+        selfCpuWeight: "1000\n",
+        ...options,
+      }).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            expect(messages).toContainEqual([
+              "Agent scopes are on",
+              expect.objectContaining({ parentCpuWeight: reported }),
+            ]);
+          }),
+        ),
+        Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+      );
+    },
   );
 
   it.effect("follows a live memory change at the next launch", () => {

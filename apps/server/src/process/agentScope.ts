@@ -28,10 +28,13 @@ import * as ProviderProcesses from "./providerProcesses.ts";
 const AGENT_SLICE = "app-t3code-agents.slice";
 // Owns every agent slice and competes with the server's unit or scope under app.slice.
 const AGENTS_PARENT_SLICE = "app-t3code.slice";
+const DEFAULT_AGENTS_PARENT_CPU_WEIGHT = 10;
+const MIN_CPU_WEIGHT = 1;
+const MAX_CPU_WEIGHT = 10_000;
 // Low weights yield CPU and disk to the server under contention, where the user manager
 // has those controllers: current systemd delegates cpu, rarely io. TasksMax keeps agents
 // below logind's 33% per-user task limit, leaving forks for the server.
-const AGENTS_PARENT_PROPERTIES = ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"];
+const AGENTS_PARENT_BASE_PROPERTIES = ["IOWeight=10", "TasksMax=25%"];
 
 export function ownedAgentSlice(stateDir: string): string {
   const hash = NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 12);
@@ -118,6 +121,36 @@ function parseCgroupCounter(text: string, key: string): number | undefined {
 
 const parseBytes = (value: string | undefined) =>
   value !== undefined && /^\d+$/.test(value.trim()) ? Number(value.trim()) : undefined;
+
+/**
+ * The server's cgroup when its unit sits directly in app.slice, beside the agents' parent slice.
+ * The path starts at app.slice when the user manager is the root of its own cgroup namespace.
+ */
+function directAppSliceGroup(procSelfCgroup: string): string | undefined {
+  const group = /^0::((?:\/(?:.+\/)?user@\d+\.service)?\/app\.slice\/[^/\s]+)$/m.exec(
+    procSelfCgroup,
+  )?.[1];
+  return group?.endsWith(".slice") === true ? undefined : group;
+}
+
+function parseCpuWeight(text: string): number | undefined {
+  const weight = /^\d+$/.test(text.trim()) ? Number(text) : 0;
+  return weight >= MIN_CPU_WEIGHT && weight <= MAX_CPU_WEIGHT ? weight : undefined;
+}
+
+/** The weight to write, if any. The slice is shared by every server of the user, so none lowers it. */
+function parentCpuWeightToSet(
+  shown: Option.Option<ProcessRunner.ProcessRunOutput>,
+  wanted: number | undefined,
+): number | undefined {
+  if (shown._tag === "None" || shown.value.code !== 0) return undefined;
+  const configured = parseKeyValues(shown.value.stdout).get("CPUWeight") ?? "";
+  if (configured === "[not set]") return wanted ?? DEFAULT_AGENTS_PARENT_CPU_WEIGHT;
+  // An unreadable weight may be a higher one, and `idle` is a policy no server sets.
+  const existing = parseCpuWeight(configured);
+  if (existing === undefined || wanted === undefined) return undefined;
+  return wanted > existing ? wanted : undefined;
+}
 
 /**
  * How long systemd gives a scope's processes to stop before it kills what is left. Its default
@@ -297,9 +330,29 @@ export const make = Effect.gen(function* () {
         }),
       );
       yield* applyMemoryLimits;
-      yield* setProperties(AGENTS_PARENT_SLICE, AGENTS_PARENT_PROPERTIES);
+      const serverGroup = directAppSliceGroup(
+        yield* fileSystem.readFileString("/proc/self/cgroup").pipe(Effect.orElseSucceed(() => "")),
+      );
+      const serverWeight =
+        serverGroup === undefined
+          ? undefined
+          : parseCpuWeight(yield* readCgroupFile(serverGroup, "cpu.weight"));
+      const wantedWeight =
+        serverWeight === undefined
+          ? undefined
+          : Math.max(DEFAULT_AGENTS_PARENT_CPU_WEIGHT, Math.floor(serverWeight / 10));
+      const parentWeight = parentCpuWeightToSet(
+        yield* run(systemctl, ["--user", "show", AGENTS_PARENT_SLICE, "--property=CPUWeight"]),
+        wantedWeight,
+      );
+      const parentApplied = yield* setProperties(AGENTS_PARENT_SLICE, [
+        ...(parentWeight === undefined ? [] : [`CPUWeight=${parentWeight}`]),
+        ...AGENTS_PARENT_BASE_PROPERTIES,
+      ]);
       yield* Effect.logInfo("Agent scopes are on", {
         slice: AGENT_SLICE,
+        parentCpuWeight:
+          parentWeight === undefined ? "preserved" : parentApplied ? parentWeight : "not applied",
         memoryPolicy: memoryPolicy === "host-managed" ? "host-managed" : "automatic",
         ...(memoryPolicy === "host-managed"
           ? {}
