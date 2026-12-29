@@ -303,6 +303,10 @@ it.effect.each([{ writerWorker: true }, { writerWorker: false }])(
         assert.include(String(error.reason.cause), "database or disk is full");
         yield* insert(10);
         assert.deepEqual(yield* sql`SELECT count(*) AS total FROM filler`, [{ total: 1 }]);
+        // Only the client's own cleanup may find no transaction.
+        yield* sql`ROLLBACK`.pipe(Effect.flip);
+        yield* sql.unsafe("ROLLBACK", [42]).pipe(Effect.flip);
+        yield* sql.unsafe("ROLLBACK", [42]).unprepared.pipe(Effect.flip);
       }).pipe(
         Effect.provide(
           SqliteClient.layer({ filename: path.join(directory, "state.sqlite"), writerWorker }),
