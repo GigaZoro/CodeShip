@@ -1703,6 +1703,13 @@ const NULLABLE_PROJECT_SETTINGS_OVERRIDES: ReadonlySet<ProjectScopedServerSettin
 /** Reclaimable bytes from which the offline `t3 doctor` repair is worth suggesting. */
 export const DATABASE_COMPACTION_RECOMMENDED_BYTES = 1024 ** 3;
 
+export const DatabaseGrowthWarning = Schema.Struct({
+  /** Epoch milliseconds; identifies the episode, so a client tells of each one once. */
+  startedAt: Schema.Number,
+  /** Whole days until the disk is full at the current pace; zero means less than one. */
+  daysLeft: Schema.Number,
+});
+
 export const DatabaseStorageStatus = Schema.Struct({
   databaseBytes: Schema.Number,
   /** Free pages inside the file that an offline VACUUM (or incremental auto_vacuum) returns to disk. */
@@ -1722,14 +1729,7 @@ export const DatabaseStorageStatus = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   /** Present while growth at `dailyGrowthBytes` would soon fill the disk. */
-  growthWarning: Schema.optionalKey(
-    Schema.Struct({
-      /** Epoch milliseconds; identifies the episode, so a client tells of each one once. */
-      startedAt: Schema.Number,
-      /** Whole days until the disk is full at the current pace; zero means less than one. */
-      daysLeft: Schema.Number,
-    }),
-  ),
+  growthWarning: Schema.optionalKey(DatabaseGrowthWarning),
 });
 export type DatabaseStorageStatus = typeof DatabaseStorageStatus.Type;
 

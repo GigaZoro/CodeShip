@@ -1,14 +1,18 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { DatabaseStorageStatus } from "@t3tools/contracts/settings";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
@@ -51,6 +55,24 @@ const growthLayer = DatabaseStorage.layer.pipe(
   Layer.provide(ServerSettings.layerTest()),
 );
 
+const gib = 1024 ** 3;
+const diskFloorBytes = 10 * gib;
+
+/** The server's disk check, reading the free bytes a test sets; it fails on null. */
+const volumeWith =
+  (freeBytes: () => number | null): HostResources.StatFs =>
+  async () => {
+    const bavail = freeBytes();
+    if (bavail === null) throw new Error("EIO");
+    return {
+      blocks: 1000 * gib,
+      bsize: 1,
+      bavail,
+      volumeId: "database",
+      floorBytes: diskFloorBytes,
+    };
+  };
+
 it.effect("a new database returns freed pages online without losing data", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -82,22 +104,14 @@ it.effect("a new database returns freed pages online without losing data", () =>
     yield* storage.reclaim;
     assert.equal(yield* freePages, 0);
     assert.deepEqual(yield* sql`SELECT value FROM retained`, [{ value: "keep" }]);
-  }).pipe(Effect.provide(storageLayer(testConfig))),
+  }).pipe(
+    Effect.provide(storageLayer(testConfig)),
+    Effect.provideService(
+      HostResources.WorkspaceStatFs,
+      volumeWith(() => 300 * gib),
+    ),
+  ),
 );
-
-const gib = 1024 ** 3;
-const diskFloorBytes = 10 * gib;
-
-/** The server's disk check, reading the free bytes a test sets. */
-const volumeWith =
-  (freeBytes: () => number): HostResources.StatFs =>
-  async () => ({
-    blocks: 1000 * gib,
-    bsize: 1,
-    bavail: freeBytes(),
-    volumeId: "database",
-    floorBytes: diskFloorBytes,
-  });
 
 /** Leaves `pages` free pages at least, as a large deletion does. */
 const leaveFreePages = (pages: number) =>
@@ -130,17 +144,14 @@ it.effect("returns pages faster below the machine's disk limit and slows down ab
     yield* leaveFreePages(45_000);
     const returned = Effect.gen(function* () {
       const before = yield* freePages;
-      const { batches, transformer } = recordBatches();
-      yield* storage.reclaim.pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
-      return { pages: before - (yield* freePages), largestBatch: Math.max(...batches) };
+      yield* storage.reclaim;
+      return before - (yield* freePages);
     });
-    assert.deepEqual(yield* returned, { pages: 4096, largestBatch: 16 });
+    assert.equal(yield* returned, 4096);
     freeBytes = diskFloorBytes - 1;
-    const low = yield* returned;
-    assert.isAtLeast(low.pages, 4 * 4096);
-    assert.isAbove(low.largestBatch, 16);
+    assert.equal(yield* returned, 8 * 4096);
     freeBytes = diskFloorBytes;
-    assert.deepEqual(yield* returned, { pages: 4096, largestBatch: 16 });
+    assert.equal(yield* returned, 4096);
   }).pipe(
     Effect.provide(storageLayer(testConfig)),
     Effect.provideService(
@@ -176,33 +187,91 @@ it.effect("stops a fast pass as soon as the disk is back above its limit", () =>
   );
 });
 
-it.effect("halves the batch while the database is held too long and grows it again", () =>
+it.effect("a disk that turns slow halves the batch and delays a chat write 250 ms at most", () =>
   Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
     const storage = yield* DatabaseStorage.DatabaseStorage;
     yield* leaveFreePages(10_000);
+    yield* sql`CREATE TABLE chat_writes (value INTEGER)`;
+    const writeAskedAt = yield* Queue.unbounded<number>();
+    const waits: Array<number> = [];
+    yield* Queue.take(writeAskedAt).pipe(
+      Effect.tap(() => sql`INSERT INTO chat_writes VALUES (1)`),
+      Effect.flatMap((askedAt) =>
+        Effect.map(Clock.currentTimeMillis, (now) => waits.push(now - askedAt)),
+      ),
+      Effect.forever,
+      Effect.forkScoped,
+    );
     let returning = 0;
     const { batches, transformer } = recordBatches((pages) =>
-      Effect.suspend(() => {
+      Effect.gen(function* () {
         returning += pages;
         // 256 pages into the pass, each page takes 10 ms for a while.
-        const slow = returning > 256 && returning <= 1000;
-        return slow ? TestClock.adjust(10 * pages) : Effect.void;
+        if (returning <= 256 || returning > 1000) return;
+        yield* Queue.offer(writeAskedAt, yield* Clock.currentTimeMillis);
+        yield* TestClock.adjust(10 * pages);
       }),
     );
     yield* storage.reclaim.pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
-    assert.isAbove(Math.max(...batches), 16);
-    const slowest = batches.indexOf(Math.min(...batches.filter((size) => size > 0)));
-    assert.isAbove(Math.max(...batches.slice(0, slowest)), 16);
+    assert.isAbove(waits.length, 10);
+    assert.isAtMost(Math.max(...waits), 250);
     // 2 pages at 10 ms each are neither slow enough to halve nor quick enough to double.
-    assert.equal(batches[slowest], 2);
-    assert.equal(Math.max(...batches.slice(slowest)), 256);
+    const slowest = batches.indexOf(2);
+    assert.isAbove(slowest, 0);
+    assert.equal(Math.min(...batches.filter((size) => size > 0)), 2);
+    assert.equal(Math.max(...batches.slice(slowest)), batches[0]);
   }).pipe(
+    Effect.scoped,
     Effect.provide(storageLayer(testConfig)),
     Effect.provideService(
       HostResources.WorkspaceStatFs,
       volumeWith(() => diskFloorBytes - 1),
     ),
   ),
+);
+
+it.effect("stops a pass on a low disk once its free space cannot be read", () => {
+  let freeBytes: number | null = 24 * 1024 ** 2;
+  return Effect.gen(function* () {
+    const storage = yield* DatabaseStorage.DatabaseStorage;
+    yield* leaveFreePages(10_000);
+    const before = yield* freePages;
+    const { batches, transformer } = recordBatches(() =>
+      Effect.sync(() => {
+        freeBytes = null;
+      }),
+    );
+    yield* storage.reclaim.pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
+    assert.equal(before - (yield* freePages), batches[0]);
+    assert.lengthOf(batches, 1);
+  }).pipe(
+    Effect.provide(storageLayer(testConfig)),
+    Effect.provideService(
+      HostResources.WorkspaceStatFs,
+      volumeWith(() => freeBytes),
+    ),
+  );
+});
+
+it.effect("a full disk ends the pass and leaves the next one working", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const storage = yield* DatabaseStorage.DatabaseStorage;
+    yield* sql`CREATE TABLE retained (value BLOB)`;
+    yield* leaveFreePages(100);
+    const [size] = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
+    yield* sql.unsafe(`PRAGMA max_page_count = ${size!.page_count}`);
+    // SQLite answers a full disk by rolling the open transaction back itself.
+    const overflow = sql`INSERT INTO retained VALUES (zeroblob(100000000))`;
+    const fullDisk: Statement.Transformer = (statement) =>
+      Effect.succeed(statement.compile()[0].includes("incremental_vacuum(") ? overflow : statement);
+    const before = yield* freePages;
+    yield* storage.reclaim.pipe(Effect.provideService(Statement.CurrentTransformer, fullDisk));
+    assert.equal(yield* freePages, before);
+    yield* storage.reclaim;
+    assert.equal(yield* freePages, 0);
+  }).pipe(Effect.provide(storageLayer(testConfig))),
 );
 
 it.effect("leaves room for the log when the disk is almost full", () => {
@@ -261,10 +330,31 @@ const startupTime = Date.UTC(2026, 9, 19);
 
 /** Lets a pass finish its disk check, a real promise the test clock does not wait for. */
 const settle = Effect.repeat(Effect.yieldNow, { times: 5 });
+/** Lets a pass finish saving a changed warning, file work the test clock does not wait for either. */
+const warningSaved = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = path.dirname((yield* ServerConfig.ServerConfig).dbPath);
+  const storage = yield* DatabaseStorage.DatabaseStorage;
+  const saving = Effect.gen(function* () {
+    const status = Option.getOrThrow(yield* Stream.runHead(storage.status));
+    const files = yield* fs.readDirectory(directory);
+    if (files.some((file) => file.startsWith("t3-write-"))) return true;
+    const saved = files.includes("database-growth-warning.json")
+      ? JSON.parse(yield* fs.readFileString(path.join(directory, "database-growth-warning.json")))
+      : undefined;
+    return !Equal.equals(saved, status?.growthWarning);
+  });
+  yield* settle;
+  yield* Effect.repeat(saving, { while: (busy) => busy });
+  yield* settle;
+});
 const passMinutes = (minutes: number) =>
-  Effect.repeat(TestClock.adjust(minute).pipe(Effect.andThen(settle)), { times: minutes - 1 });
+  Effect.repeat(TestClock.adjust(minute).pipe(Effect.andThen(warningSaved)), {
+    times: minutes - 1,
+  });
 
-/** Waits for the published status to match: an episode's first and last pass also write a file. */
+/** Waits for the published status to match, and for its pass to end. */
 const statusWhere = (matches: (status: DatabaseStorageStatus) => boolean = () => true) =>
   Effect.gen(function* () {
     const storage = yield* DatabaseStorage.DatabaseStorage;
@@ -273,7 +363,7 @@ const statusWhere = (matches: (status: DatabaseStorageStatus) => boolean = () =>
       Stream.filter(matches),
       Stream.runHead,
     );
-    yield* settle;
+    yield* warningSaved;
     return Option.getOrThrow(status);
   });
 const emptyCompaction = {
@@ -900,10 +990,7 @@ it.effect(
         ),
         Effect.provideService(
           HostResources.WorkspaceStatFs,
-          volumeWith(() => {
-            if (!probeState.ok) throw new Error("EACCES");
-            return probeState.freeBytes;
-          }),
+          volumeWith(() => (probeState.ok ? probeState.freeBytes : null)),
         ),
       );
     }).pipe(
@@ -915,7 +1002,7 @@ it.effect(
 
 it.effect("reports one growth warning per episode in the status, across restarts", () => {
   const day = 24 * 60 * minute;
-  let freeBytes = 20 * gib;
+  let freeBytes: number | null = 20 * gib;
   return Effect.gen(function* () {
     yield* TestClock.setTime(startupTime);
     const sql = yield* SqlClient.SqlClient;
@@ -943,7 +1030,18 @@ it.effect("reports one growth warning per episode in the status, across restarts
       assert.deepEqual(yield* warning(true), { startedAt: startupTime, daysLeft: 2 });
     }).pipe(Effect.provide(growthLayer));
 
+    // A restarted server that cannot read the disk yet still knows the warning, or every client
+    // would take its notice back for good.
+    freeBytes = null;
+    yield* Effect.gen(function* () {
+      assert.deepEqual((yield* statusWhere()).growthWarning, {
+        startedAt: startupTime,
+        daysLeft: 2,
+      });
+    }).pipe(Effect.provide(growthLayer));
+
     // A restarted server continues the same episode, so nobody is told twice.
+    freeBytes = 14 * gib;
     yield* Effect.gen(function* () {
       assert.deepEqual(yield* warning(true), { startedAt: startupTime, daysLeft: 2 });
       // Just past the seven days is not over yet: free space moves around that line all day.
@@ -972,6 +1070,61 @@ it.effect("reports one growth warning per episode in the status, across restarts
     Effect.provideService(
       HostResources.WorkspaceStatFs,
       volumeWith(() => freeBytes),
+    ),
+    Effect.provide(
+      Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  );
+});
+
+it.effect("saves a warning that a full disk refused as soon as there is room", () => {
+  const day = 24 * 60 * minute;
+  let diskFull = true;
+  const refused = PlatformError.systemError({
+    _tag: "Unknown",
+    module: "FileSystem",
+    method: "write",
+    description: "ENOSPC: no space left on device",
+  });
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(startupTime);
+    const fs = yield* FileSystem.FileSystem;
+    const sql = yield* SqlClient.SqlClient;
+    const [layout] = yield* sql<{ readonly bytes: number }>`
+      SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
+    `;
+    yield* sql`
+      INSERT INTO database_size_samples (sampled_at, database_bytes)
+      VALUES (${startupTime - 1.5 * day}, ${layout!.bytes - 5 * gib}),
+             (${startupTime - 0.5 * day}, ${layout!.bytes})
+    `;
+    const saveRefused = yield* Deferred.make<void>();
+    const refuse = Deferred.succeed(saveRefused, undefined).pipe(
+      Effect.andThen(Effect.fail(refused)),
+    );
+    const server = Layer.provide(
+      growthLayer,
+      Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        makeTempDirectory: (options) => (diskFull ? refuse : fs.makeTempDirectory(options)),
+        writeFileString: (path, data, options) =>
+          diskFull ? refuse : fs.writeFileString(path, data, options),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      yield* Deferred.await(saveRefused);
+      yield* settle;
+      diskFull = false;
+      yield* passMinutes(1);
+    }).pipe(Effect.provide(server));
+    yield* Effect.gen(function* () {
+      const { growthWarning } = yield* statusWhere();
+      assert.deepEqual(growthWarning, { startedAt: startupTime, daysLeft: 4 });
+    }).pipe(Effect.provide(server));
+  }).pipe(
+    Effect.provideService(
+      HostResources.WorkspaceStatFs,
+      volumeWith(() => 20 * gib),
     ),
     Effect.provide(
       Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
