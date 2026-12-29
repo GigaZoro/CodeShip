@@ -3237,6 +3237,15 @@ async function stopDirtyGroup(
   return true;
 }
 
+function realPathIfPresent(target) {
+  try {
+    return fs.realpathSync.native(target);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 // Interrupted overflow adds can leave an incomplete entry that Git cannot list or remove by checkout path.
 async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal }) {
   const name = path.basename(directory);
@@ -3255,21 +3264,13 @@ async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChil
   }
   // Git writes `locked` before the gitdir, and the gitdir with a final newline; without one, the add was cut off.
   if (gitdir.endsWith("\n")) {
-    const real = (target) => {
-      try {
-        return fs.realpathSync.native(target);
-      } catch (error) {
-        if (error?.code === "ENOENT") return null;
-        throw error;
-      }
-    };
-    const own = real(entry);
-    const slots = real(path.dirname(directory));
+    const own = realPathIfPresent(entry);
+    const slots = realPathIfPresent(path.dirname(directory));
     if (own === null || slots === null) return;
     // A relative gitdir (worktree.useRelativePaths) is relative to the entry itself.
     const named = path.resolve(own, gitdir.trimEnd());
     if (path.basename(named) !== ".git" || path.basename(path.dirname(named)) !== name) return;
-    if (real(path.dirname(path.dirname(named))) !== slots) return;
+    if (realPathIfPresent(path.dirname(path.dirname(named))) !== slots) return;
   }
   // Keep the ownership record until last so a later retry can still identify a partial deletion.
   let files;
@@ -3303,6 +3304,28 @@ async function checkoutRegistrations(cwd, options) {
     });
 }
 
+/**
+ * Throws unless the `.git` still at `target` is the linked checkout this clone registered there, as Git required while it
+ * deleted the files. A repository or another checkout can take over the path of a stale registration.
+ */
+function requireOwnCheckout(cwd, target) {
+  const pointer = path.join(target, ".git");
+  const found = fs.statSync(pointer, { throwIfNoEntry: false });
+  if (!found) return;
+  const named = found.isFile() && /^gitdir: (.+)$/.exec(fs.readFileSync(pointer, "utf8").trimEnd());
+  const entry = named && realPathIfPresent(path.resolve(target, named[1]));
+  if (entry) {
+    const entries = realPathIfPresent(path.join(commonGitDir(cwd), "worktrees"));
+    if (path.dirname(entry) === entries) {
+      const back = fs.readFileSync(path.join(entry, "gitdir"), "utf8").trimEnd();
+      if (realPathIfPresent(path.resolve(entry, back)) === realPathIfPresent(pointer)) return;
+    }
+  }
+  throw new Error(
+    `landing: ${target} holds a .git that is not this clone's checkout; move it away, then run \`git worktree prune\``,
+  );
+}
+
 async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
   const stopped = () => isStopping?.() || signal?.aborted;
   if (stopped()) return;
@@ -3321,6 +3344,7 @@ async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, i
   if (stopped()) return;
   const registered = registrations.find((entry) => path.relative(target, entry.directory) === "");
   if (registered?.locked) throw new Error(`landing: ${target} is ${registered.locked}`);
+  if (registered) requireOwnCheckout(cwd, target);
   // Git only drops the registration. Git for Windows deletes through folder links: it empties what they point at, and
   // stops with "Directory not empty" on a link whose target it deleted first, which every pnpm install holds.
   await fs.promises.rm(directory, RM_OPTIONS);
