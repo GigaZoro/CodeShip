@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the repository's Vite configs on disk.
-import { loadConfigFromFile, type ViteUserConfig } from "vite-plus";
+import { loadConfigFromFile, mergeConfig, type ViteUserConfig } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -31,7 +31,18 @@ const configOf = (script: string) => {
   return option ? (option[1] ?? "") : "vite.config.ts";
 };
 
-type VitestConfig = NonNullable<ViteUserConfig["test"]>;
+/** The projects `config` runs: itself when it names none, and one that extends it merged with it. */
+const projectsOf = async (config: ViteUserConfig) => {
+  const { projects, ...test } = config.test ?? {};
+  const own: ViteUserConfig = { ...config, test };
+  const all = await Promise.all(projects ?? [own]);
+  return all.map((project) => {
+    if (typeof project !== "object" || !("extends" in project) || project.extends !== true)
+      return project;
+    const merged: ViteUserConfig = mergeConfig(own, project);
+    return merged;
+  });
+};
 
 /**
  * The projects of `folder`'s tests that do not list `setupFile`, and those this cannot read. A project
@@ -41,23 +52,34 @@ type VitestConfig = NonNullable<ViteUserConfig["test"]>;
 const projectsWithout = async (
   setupFile: string,
   folder: string,
-  { projects, setupFiles = [], ...test }: VitestConfig,
+  config: ViteUserConfig,
   packages: ReadonlyArray<string>,
-) => {
-  const all = await Promise.all(projects ?? [{ test: { ...test, setupFiles } }]);
-  return all.flatMap((project) => {
+) =>
+  (await projectsOf(config)).flatMap((project) => {
     if (typeof project === "string" && packages.includes(project)) return [];
     if (typeof project !== "object") return [`${folder}: cannot read the project ${project}`];
     if (setupFile === timeoutReport && project.test?.browser?.enabled) return [];
-    const inherited = "extends" in project && project.extends === true ? setupFiles : [];
-    const files = [inherited, project.test?.setupFiles ?? []]
+    const files = [project.test?.setupFiles ?? []]
       .flat()
       .map((file) => NodePath.resolve(root, folder, file));
     return files.includes(setupFile) ? [] : [`${folder} ${project.test?.name ?? ""}`.trim()];
   });
-};
 
-/** The test config of every package whose test script runs Vitest. */
+/** The browser projects of `folder`'s tests, and whether each one's bundler names that folder. */
+const browserProjects = async (folder: string, config: ViteUserConfig) =>
+  (await projectsOf(config)).flatMap((project) =>
+    typeof project === "object" && project.test?.browser?.enabled
+      ? [
+          {
+            project: `${folder} ${project.test.name ?? ""}`.trim(),
+            bundlesFromFolder:
+              project.optimizeDeps?.rolldownOptions?.cwd === NodePath.join(root, folder),
+          },
+        ]
+      : [],
+  );
+
+/** The Vite config of every package whose test script runs Vitest. */
 const loadTestedConfigs = () => {
   const manifests = NodeFS.globSync(
     "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
@@ -75,8 +97,7 @@ const loadTestedConfigs = () => {
     tested.map(async ({ folder, config }) => {
       const file = NodePath.join(root, folder, config);
       const found = await loadConfigFromFile({ command: "serve", mode: "test" }, file);
-      const test: VitestConfig = found?.config.test ?? {};
-      return { folder, test };
+      return { folder, config: found?.config ?? {} };
     }),
   );
 };
@@ -133,7 +154,7 @@ describe("vitest configs", () => {
   ])("reports a project given as %s, which it cannot read", async (_kind, project) => {
     const projects = ["apps/web", project, { test: { setupFiles: [timeoutReport] } }];
     expect(
-      await projectsWithout(timeoutReport, "apps/desktop", { projects }, ["apps/web"]),
+      await projectsWithout(timeoutReport, "apps/desktop", { test: { projects } }, ["apps/web"]),
     ).toEqual([`apps/desktop: cannot read the project ${project}`]);
   });
 
@@ -141,8 +162,8 @@ describe("vitest configs", () => {
     const tested = await testedConfigs();
     const packages = tested.map(({ folder }) => folder);
     const missing = async (setupFile: string) => {
-      const checks = tested.map(({ folder, test }) =>
-        projectsWithout(setupFile, folder, test, packages),
+      const checks = tested.map(({ folder, config }) =>
+        projectsWithout(setupFile, folder, config, packages),
       );
       return (await Promise.all(checks)).flat();
     };
@@ -153,18 +174,46 @@ describe("vitest configs", () => {
     expect(await missing(waitLimit)).toEqual(["packages/client-runtime"]);
   });
 
+  const browser = { name: "browser", browser: { enabled: true } };
+  const fromWeb = { rolldownOptions: { cwd: NodePath.join(root, "apps/web") } };
+  it.each<[string, ViteUserConfig]>([
+    ["standalone", { test: browser }],
+    ["listed", { test: { projects: [{ test: browser }] } }],
+    ["promised", { test: { projects: [Promise.resolve({ test: browser })] } }],
+    [
+      "listed beside a setting it does not extend",
+      { optimizeDeps: fromWeb, test: { projects: [{ test: browser }] } },
+    ],
+  ])(
+    "reports a browser project given as %s whose bundler names no folder",
+    async (_kind, config) => {
+      expect(await browserProjects("apps/web", config)).toEqual([
+        { project: "apps/web browser", bundlesFromFolder: false },
+      ]);
+    },
+  );
+
+  it.each<[string, ViteUserConfig]>([
+    ["itself", { optimizeDeps: fromWeb, test: browser }],
+    [
+      "the config it extends",
+      { optimizeDeps: fromWeb, test: { projects: [{ extends: true, test: browser }] } },
+    ],
+  ])("accepts a browser project whose bundler gets its folder from %s", async (_kind, config) => {
+    expect(await browserProjects("apps/web", config)).toEqual([
+      { project: "apps/web browser", bundlesFromFolder: true },
+    ]);
+  });
+
   // Rolldown names files after their content, which holds paths relative to `cwd`: by default the folder the
   // run started in. A root run would then replace the bundle a package run is using with other file names.
   it("every browser project bundles its packages the same from any folder", async () => {
-    const browsers = (await testedConfigs()).flatMap(({ folder, test }) =>
-      (test.projects ?? []).flatMap((project) =>
-        typeof project === "object" && "test" in project && project.test?.browser?.enabled
-          ? [{ folder, name: project.test.name, cwd: project.optimizeDeps?.rolldownOptions?.cwd }]
-          : [],
-      ),
+    const checks = (await testedConfigs()).map(({ folder, config }) =>
+      browserProjects(folder, config),
     );
+    const browsers = (await Promise.all(checks)).flat();
     expect(browsers.length).toBeGreaterThan(1);
-    expect(browsers.filter(({ folder, cwd }) => cwd !== NodePath.join(root, folder))).toEqual([]);
+    expect(browsers.filter(({ bundlesFromFolder }) => !bundlesFromFolder)).toEqual([]);
   });
 
   // Without a config beside it, `vp test run <file>` from the package folder uses Vitest's defaults

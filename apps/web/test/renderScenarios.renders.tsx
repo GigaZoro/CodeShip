@@ -152,7 +152,7 @@ async function quiet() {
       seen = now;
       expect(settled).toBe(true);
     },
-    { interval: 100, timeout: 10_000 },
+    { interval: 100 },
   );
 }
 
