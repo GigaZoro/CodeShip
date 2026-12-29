@@ -104,8 +104,10 @@ import {
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
 import {
+  followsCurrentConversation,
   intendedQueuedRun,
   isSupersededResume,
+  queuedAutoPick,
   queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
@@ -612,6 +614,18 @@ export type ThreadManagementError = typeof ThreadManagementError.Type;
 
 type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
 
+/** What a queued Auto run asks a route for. Any difference makes it a new question to the accounts. */
+export interface QueuedRouteRequest {
+  readonly runId: RunId;
+  /** When its message was last edited, which can change the account or model it asks for. */
+  readonly editedAt: DateTime.Utc | undefined;
+  readonly projectId: ProjectId;
+  readonly worktreePath: string | null;
+  readonly runtimeMode: OrchestrationV2AppThread["runtimeMode"];
+  /** The chat's pick, for a message that follows it. */
+  readonly followedPick: ModelSelection | undefined;
+}
+
 export interface ThreadManagementServiceShape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -632,12 +646,12 @@ export interface ThreadManagementServiceShape {
   >;
   /**
    * Gives the queued Auto run that would start next a verified route, or records that no account
-   * has room. Answers the run it checked: null when none needs a route now or it is not due.
+   * has room. Does nothing when none needs a route now, or `isDue` refuses its request.
    */
   readonly routeQueuedRun: (
     threadId: ThreadId,
-    isDue: (runId: RunId) => boolean,
-  ) => Effect.Effect<RunId | null, Orchestrator.OrchestratorV2Error>;
+    isDue: (request: QueuedRouteRequest) => boolean,
+  ) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
   readonly getThreadHistoryPage: Orchestrator.OrchestratorV2["Service"]["getThreadHistoryPage"];
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
@@ -2008,6 +2022,7 @@ const make = Effect.gen(function* () {
           ),
         );
 
+  let queuedRouteChecks = 0;
   /** The verified route a queued Auto message can start on, chosen outside its thread's lock. */
   const selectQueuedRoute = Effect.fn("ThreadManagementService.selectQueuedRoute")(function* (
     request: { readonly commandId: CommandId; readonly requestedAtMs: number },
@@ -2015,11 +2030,12 @@ const make = Effect.gen(function* () {
       readonly thread: OrchestrationV2AppThread;
       readonly queued: OrchestrationV2Run;
       readonly message: OrchestrationV2ConversationMessage | undefined;
+      /** What to route for: `queuedAutoPick` of the run. */
+      readonly requested: ModelSelection;
     },
   ) {
-    const { thread, queued, message } = target;
+    const { thread, queued, message, requested } = target;
     const background = isBackgroundRun(thread, queued, message);
-    const requested = queued.modelSelection;
     const binding = requested.quotaBinding;
     const routingConstraints = yield* readRoutingConstraints(
       request.commandId,
@@ -2108,8 +2124,7 @@ const make = Effect.gen(function* () {
       runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
       includeLatestExecutedRun: true,
     });
-    if (thread.archivedAt !== null || thread.deletedAt !== null || runs.some(isActiveRun))
-      return null;
+    if (thread.archivedAt !== null || thread.deletedAt !== null || runs.some(isActiveRun)) return;
     const latest = latestExecutedRun(runs);
     const waiting = runs.filter(
       (run) => run.status === "queued" && !isSupersededResume(run, latest),
@@ -2119,17 +2134,38 @@ const make = Effect.gen(function* () {
       messageIds: waiting.map((run) => run.userMessageId),
     });
     const queued = queuedRunAwaitingRoute({ runs: waiting, messages });
-    if (queued === undefined || !isDue(queued.id)) return null;
+    if (queued === undefined) return;
+    const message = messages.find((entry) => entry.id === queued.userMessageId);
+    const pick = queuedAutoPick(thread, queued, message);
+    const due = isDue({
+      runId: queued.id,
+      editedAt: message?.updatedAt,
+      projectId: thread.projectId,
+      worktreePath: thread.worktreePath,
+      runtimeMode: thread.runtimeMode,
+      followedPick: followsCurrentConversation(message) ? thread.modelSelection : undefined,
+    });
+    if (!due) return;
     const requestedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const commandId = CommandId.make(`server:queued-auto-route:${queued.id}:${requestedAtMs}`);
+    // An edit or a new pick can bring a second check within the same millisecond.
+    const commandId = CommandId.make(
+      `server:queued-auto-route:${queued.id}:${requestedAtMs}:${++queuedRouteChecks}`,
+    );
+    if (pick === null) {
+      // Its chat left Auto. This ends the wait, and the message starts on the account picked there.
+      yield* orchestrator.dispatch({
+        type: "run.auto-route",
+        commandId,
+        threadId,
+        runId: queued.id,
+        requested: queued.modelSelection,
+      });
+      return;
+    }
     const check = Effect.gen(function* () {
       const route = yield* selectQueuedRoute(
         { commandId, requestedAtMs },
-        {
-          thread,
-          queued,
-          message: messages.find((entry) => entry.id === queued.userMessageId),
-        },
+        { thread, queued, message, requested: pick },
       ).pipe(
         // Neither lets the message start; both are looked at again later.
         Effect.catchTags({
@@ -2142,12 +2178,11 @@ const make = Effect.gen(function* () {
         commandId,
         threadId,
         runId: queued.id,
-        requested: queued.modelSelection,
+        requested: pick,
         ...(route === undefined ? {} : { queuedAutoRoute: route }),
       });
     });
     yield* quotaRouting ? quotaRouting.withAdmission(check) : check;
-    return queued.id;
   });
 
   const dispatchRouted = Effect.fn("ThreadManagementService.dispatchRouted")(function* (
@@ -2242,11 +2277,13 @@ const make = Effect.gen(function* () {
       );
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
+      const requested = queuedAutoPick(thread, queued, message);
+      if (requested === null) return yield* run;
       return yield* quotaRouting.withAdmission(
         Effect.gen(function* () {
           const queuedAutoRoute = yield* selectQueuedRoute(
             { commandId: sent.commandId, requestedAtMs },
-            { thread, queued, message },
+            { thread, queued, message, requested },
           );
           return yield* dispatchRouted({ ...sent, queuedAutoRoute }, recorder, requestedAtMs);
         }),

@@ -1,9 +1,14 @@
-import { MessageId, type RunId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, type NodeId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
+  OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
+import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 
 /** A restart can retain a run's start time for background work without proving delivery. */
 export function hasConfirmedProviderStart(
@@ -76,6 +81,43 @@ export function intendedQueuedRun(
     return ordered.find((run) => run.id === selectedRunId);
   }
   return ordered.find((run) => run.repoCapStartedByPerson === true) ?? ordered[0];
+}
+
+// Delegated completions, monitor notifications and queued messages that name no model never choose a
+// model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
+export function followsCurrentConversation(
+  message:
+    | Pick<
+        OrchestrationV2ConversationMessage,
+        | "createdBy"
+        | "creationSource"
+        | "notification"
+        | "delegatedCompletion"
+        | "followsThreadSelection"
+      >
+    | undefined,
+): boolean {
+  return (
+    message?.delegatedCompletion !== undefined ||
+    message?.followsThreadSelection === true ||
+    (message?.notification?.source.kind === "monitor" && !isBufferedProviderNotification(message))
+  );
+}
+
+export function threadIsAuto(
+  thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
+): boolean {
+  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+}
+
+/** What Auto has to find a queued run's route for, or null when the chat it follows left Auto. */
+export function queuedAutoPick(
+  thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
+  run: Pick<OrchestrationV2Run, "modelSelection">,
+  message: Parameters<typeof followsCurrentConversation>[0],
+): ModelSelection | null {
+  if (!followsCurrentConversation(message)) return run.modelSelection;
+  return threadIsAuto(thread) ? thread.modelSelection : null;
 }
 
 /**
@@ -174,6 +216,45 @@ export function autoBlockedWaitKey(run: OrchestrationV2Run): string | undefined 
   return run.queueAutoBlockedAt === undefined
     ? undefined
     : `${run.id}:${DateTime.toEpochMillis(run.queueAutoBlockedAt)}`;
+}
+
+/** The task a run carries out for the chat that delegated it: a follow-up, or the one its chat began with. */
+export function delegatedTaskIdOf(
+  thread: Pick<OrchestrationV2AppThread, "lineage" | "forkedFrom">,
+  run: Pick<OrchestrationV2Run, "delegatedTaskId" | "ordinal">,
+): NodeId | undefined {
+  return (
+    run.delegatedTaskId ??
+    (thread.lineage.relationshipToParent === "subagent" &&
+    thread.forkedFrom?.type === "node" &&
+    run.ordinal === 1
+      ? thread.forkedFrom.nodeId
+      : undefined)
+  );
+}
+
+export const isEndedTask = (task: Pick<OrchestrationV2Subagent, "status">) =>
+  ["completed", "failed", "cancelled", "interrupted"].includes(task.status);
+
+/** Whether a chat still awaits a task it delegated. News of a wait must not reopen a settled chat. */
+export function delegatorAwaitsTask(
+  delegator: Pick<
+    OrchestrationV2AppThread,
+    "archivedAt" | "deletedAt" | "settledAt" | "settledOverride"
+  >,
+  task: Pick<OrchestrationV2Subagent, "origin" | "status" | "childThreadId" | "completionDelivery">,
+  childThreadId: ThreadId,
+): boolean {
+  return (
+    delegator.archivedAt === null &&
+    delegator.deletedAt === null &&
+    delegator.settledAt === null &&
+    delegator.settledOverride !== "settled" &&
+    task.origin === "app_owned" &&
+    task.childThreadId === childThreadId &&
+    !isEndedTask(task) &&
+    task.completionDelivery?.state !== "disposed"
+  );
 }
 
 /** The message that tells a delegating chat about that wait. */

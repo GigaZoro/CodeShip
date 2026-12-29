@@ -162,6 +162,26 @@ const runsOf = (threadId: ThreadId) =>
     return (yield* orchestrator.getThreadProjection(threadId)).runs;
   });
 
+/** Ends a turn as its provider would, without a provider. */
+const endTurn = (run: OrchestrationV2Run) =>
+  Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make(`${run.id}:ended`),
+          type: "run.updated",
+          threadId: run.threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+  });
+
 const writeCompletedRun = (input: {
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -2907,7 +2927,7 @@ const reroutedSelection = { ...modelSelection, model: "gpt-5.5" };
  * with Auto's account check, which finds room while `accounts.haveRoom`.
  */
 const layerAutoRoutes = (
-  accounts: { haveRoom: boolean; checks: number },
+  accounts: { haveRoom: boolean; checks: number; finds?: ModelSelection },
   slots: { free: number },
   whileChecking: Effect.Effect<void> = Effect.void,
 ) =>
@@ -2948,7 +2968,7 @@ const layerAutoRoutes = (
               Effect.gen(function* () {
                 accounts.checks++;
                 yield* whileChecking;
-                if (accounts.haveRoom) return autoDecisionFor(reroutedSelection);
+                if (accounts.haveRoom) return autoDecisionFor(accounts.finds ?? reroutedSelection);
                 return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
                   message: "No account has verified room.",
                 });
@@ -3018,7 +3038,7 @@ it.effect(
       assert.isDefined(blockedAt);
       const told = yield* blockedNoticesIn(parentThreadId);
       assert.equal(told.length, 1);
-      assert.include(told[0]!.text, "is still waiting to start");
+      assert.include(told[0]!.text, "is waiting for an account");
       assert.equal(told[0]!.status, "queued");
 
       accounts.haveRoom = true;
@@ -3138,6 +3158,318 @@ it.effect.each(["cancelled", "edited", "stopped"] as const)(
         ),
       ),
     );
+  },
+);
+
+const lapsedParent = Effect.fn("test.repoCapWakeQueue.lapsedParent")(function* (name: string) {
+  const { childThreadId } = yield* delegateWithLapsedRoute(name);
+  yield* (yield* RepoCapWakeQueue.make).queueChanged;
+  const parentThreadId = ThreadId.make(`thread:${name}`);
+  yield* endTurn((yield* runsOf(parentThreadId))[0]!);
+  return { parentThreadId, childThreadId };
+});
+
+// regression: AB#14894 the notice of a wait reopened a chat its person had settled
+it.effect(
+  "a settled chat stays settled while its task waits for an account, and is told once it is open again",
+  () => {
+    const accounts = { haveRoom: false, checks: 0 };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { parentThreadId: threadId, childThreadId } = yield* lapsedParent("parent-settled");
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make(`command:settle:${threadId}`),
+        threadId,
+      });
+      const routes = yield* QueuedAutoRouteWorker.make;
+
+      yield* Effect.repeat(routes.queueChanged, { times: 2 });
+      assert.isDefined((yield* runsOf(childThreadId))[0]?.queueAutoBlockedAt);
+      assert.deepEqual(yield* blockedNoticesIn(threadId), []);
+      assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+
+      const { storedEvents } = yield* orchestrator.dispatch({
+        type: "thread.unsettle",
+        commandId: CommandId.make(`command:open:${threadId}`),
+        threadId,
+        reason: "user",
+      });
+      assert.isTrue(storedEvents.some(({ event }) => routes.affectedBy(event)));
+      yield* Effect.repeat(routes.queueChanged, { times: 2 });
+      assert.equal((yield* blockedNoticesIn(threadId)).length, 1);
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
+
+it.effect("a chat settled while its notice is on the way stays settled", () => {
+  const accounts = { haveRoom: false, checks: 0 };
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { parentThreadId: threadId } = yield* lapsedParent("parent-settling");
+    let sent = 0;
+    const settledFirst: Orchestrator.OrchestratorV2["Service"] = {
+      ...orchestrator,
+      dispatch: (command) =>
+        command.type !== "message.dispatch"
+          ? orchestrator.dispatch(command)
+          : Effect.gen(function* () {
+              sent++;
+              yield* orchestrator.dispatch({
+                type: "thread.settle",
+                commandId: CommandId.make(`command:settle:${threadId}`),
+                threadId,
+              });
+              return yield* orchestrator.dispatch(command);
+            }),
+    };
+    const routes = yield* QueuedAutoRouteWorker.make.pipe(
+      Effect.provideService(Orchestrator.OrchestratorV2, settledFirst),
+    );
+    yield* Effect.repeat(routes.queueChanged, { times: 3 });
+    assert.equal(sent, 1);
+    assert.deepEqual(yield* blockedNoticesIn(threadId), []);
+    assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt);
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+// regression: AB#14894 only the oldest 500 waiting messages ever got a route
+it.effect("a wait behind 500 older ones keeps its notice, and gets its route", () => {
+  const accounts = { haveRoom: false, checks: 0 };
+  return Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const waitingSince = yield* DateTime.now;
+    // A turn runs in the older chat, so none of its messages is checked for a route.
+    const olderThreadId = yield* createIdleThread("older-waits");
+    const [template] = yield* agentSend(olderThreadId, "older-turn", false);
+    yield* TestClock.adjust("1 minute");
+    const { childThreadId, held } = yield* delegateWithLapsedRoute("behind-a-page");
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const routes = yield* QueuedAutoRouteWorker.make;
+    yield* Effect.repeat(routes.queueChanged, { times: 2 });
+    const statuses = Effect.map(blockedNoticesIn(ThreadId.make("thread:behind-a-page")), (told) =>
+      told.map(({ status }) => status),
+    );
+    assert.deepEqual(yield* statuses, ["queued"]);
+
+    yield* eventSink.write({
+      events: Array.from({ length: 500 }, (_, index) => {
+        const runId = RunId.make(`run:older:${index}`);
+        return {
+          id: EventId.make(`${runId}:queued`),
+          type: "run.created" as const,
+          threadId: olderThreadId,
+          runId,
+          providerInstanceId: instanceId,
+          occurredAt: waitingSince,
+          payload: {
+            ...template!,
+            id: runId,
+            ordinal: index + 2,
+            userMessageId: MessageId.make(`${runId}:message`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "queued" as const,
+            queuePosition: index + 1,
+            queueNeedsAutoRoute: true as const,
+            requestedAt: waitingSince,
+            startedAt: null,
+          },
+        };
+      }),
+    });
+    yield* routes.queueChanged;
+    assert.deepEqual(yield* statuses, ["queued"]);
+
+    accounts.haveRoom = true;
+    yield* TestClock.adjust("5 minutes");
+    yield* routes.sweep;
+    assert.deepEqual(
+      (yield* runsOf(childThreadId)).map((run) => [run.id, run.autoRoute]),
+      [[held.id, autoDecisionFor(reroutedSelection)]],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+// regression: AB#14894 a slow or failed check was repeated at once, for as long as it kept failing
+it.effect.each([
+  { check: "slow", whileChecking: TestClock.adjust("40 seconds") },
+  { check: "failed", whileChecking: Effect.die(new Error("The account check broke.")) },
+])("a $check account check waits its whole delay before the next one", ({ whileChecking }) => {
+  const accounts = { haveRoom: false, checks: 0 };
+  return Effect.gen(function* () {
+    yield* delegateWithLapsedRoute("delay-after-check");
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const routes = yield* QueuedAutoRouteWorker.make;
+    const checksAfter = (seconds: number) =>
+      TestClock.adjust(`${seconds} seconds`).pipe(
+        Effect.andThen(routes.queueChanged),
+        Effect.andThen(Effect.sync(() => accounts.checks)),
+      );
+    assert.deepEqual(yield* Effect.forEach([0, 0, 29, 1, 59, 1], checksAfter), [1, 1, 1, 2, 2, 3]);
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 }, whileChecking)));
+});
+
+it.effect("an edited message is checked at once, whatever the delay of the one before", () => {
+  const accounts = { haveRoom: false, checks: 0 };
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { childThreadId, held } = yield* delegateWithLapsedRoute("edited-wait");
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const routes = yield* QueuedAutoRouteWorker.make;
+    yield* Effect.repeat(routes.queueChanged, { times: 2 });
+    assert.equal(accounts.checks, 1);
+    yield* TestClock.adjust("1 second");
+    const { storedEvents } = yield* orchestrator.dispatch({
+      type: "queued-run.edit",
+      commandId: CommandId.make("command:edit:edited-wait"),
+      threadId: childThreadId,
+      runId: held.id,
+      text: "On any other account",
+      modelSelection: { ...reroutedSelection, quotaAwareAuto: true },
+    });
+    assert.isTrue(storedEvents.some(({ event }) => routes.affectedBy(event)));
+    yield* Effect.repeat(routes.queueChanged, { times: 2 });
+    assert.equal(accounts.checks, 2);
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+/** An Auto chat whose account ran out behind a queued message that names no model. */
+const followerWithLapsedRoute = Effect.fn("test.repoCapWakeQueue.followerWithLapsedRoute")(
+  function* (name: string) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread(name);
+    const sent = { type: "message.dispatch", threadId, attachments: [] } as const;
+    const byPerson = { createdBy: "user", creationSource: "web" } as const;
+    yield* orchestrator.dispatch({
+      ...sent,
+      ...byPerson,
+      commandId: CommandId.make(`command:turn:${name}`),
+      messageId: MessageId.make(`message:turn:${name}`),
+      text: "Work",
+      dispatchMode: { type: "start_immediately" },
+      modelSelection,
+      requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+      autoRoute: autoDecisionFor(modelSelection),
+    });
+    yield* orchestrator.dispatch({
+      ...sent,
+      ...byPerson,
+      commandId: CommandId.make(`command:follow:${name}`),
+      messageId: MessageId.make(`message:follow:${name}`),
+      text: "And then this",
+      dispatchMode: { type: "queue_after_active" },
+    });
+    yield* endTurn((yield* runsOf(threadId))[0]!);
+    yield* orchestrator.resumeQueuedRuns;
+    const follower = Effect.map(runsOf(threadId), (runs) => runs[1]!);
+    const waiting = yield* follower;
+    assert.deepEqual([waiting.status, waiting.queueNeedsAutoRoute], ["queued", true]);
+    const pick = (selection: ModelSelection) =>
+      orchestrator.dispatch({
+        type: "thread.model-selection.set",
+        commandId: CommandId.make(`command:pick:${name}:${selection.model}`),
+        threadId,
+        modelSelection: selection,
+      });
+    return { threadId, follower, pick };
+  },
+);
+
+const newPick = { ...modelSelection, model: "gpt-5.6" };
+
+// regression: AB#14894 a route found for the chat's former pick started the message on it
+it.effect.each(["while its route is looked for", "before its routed message starts"] as const)(
+  "a new Auto pick in the chat %s gets its own route for the message that follows it",
+  (when) => {
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = { haveRoom: true, checks: 0 };
+    let whileChecking: Effect.Effect<void> = Effect.void;
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { follower, pick } = yield* followerWithLapsedRoute(`new-pick ${when}`);
+      const routes = yield* QueuedAutoRouteWorker.make;
+      const repick = Effect.suspend(() => {
+        accounts.finds = newPick;
+        whileChecking = Effect.void;
+        return pick({ ...newPick, quotaAwareAuto: true });
+      }).pipe(Effect.asVoid, Effect.orDie);
+      if (when === "while its route is looked for") {
+        whileChecking = repick;
+        yield* routes.queueChanged;
+      } else {
+        const context = yield* Effect.context<
+          Effect.Services<ReturnType<typeof takeDrains>> | Scope.Scope
+        >();
+        const drains: Array<Scope.Closeable> = [];
+        whileChecking = takeDrains(["everything"]).pipe(
+          Effect.tap((taken) => Effect.sync(() => drains.push(...taken))),
+          Effect.asVoid,
+          Effect.provide(context),
+          Effect.orDie,
+        );
+        yield* routes.queueChanged;
+        assert.deepEqual(
+          [(yield* follower).status, (yield* follower).autoRoute],
+          ["queued", autoDecisionFor(reroutedSelection)],
+        );
+        yield* repick;
+        while (drains.length > 0) yield* endInnermostDrain(drains);
+        yield* orchestrator.resumeQueuedRuns;
+      }
+      const waiting = yield* follower;
+      assert.deepEqual(
+        [waiting.status, waiting.queueNeedsAutoRoute, waiting.autoRoute],
+        ["queued", true, undefined],
+      );
+
+      yield* routes.queueChanged;
+      assert.equal(accounts.checks, 2);
+      const started = yield* follower;
+      assert.deepEqual(
+        [started.status, started.modelSelection, started.autoRoute],
+        ["starting", newPick, autoDecisionFor(newPick)],
+      );
+    }).pipe(
+      Effect.provide(
+        layerAutoRoutes(
+          accounts,
+          { free: 5 },
+          Effect.suspend(() => whileChecking),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect.each(["by itself", "by Resume", "by Send now"] as const)(
+  "a message that follows its chat starts %s on the model picked there, once the chat leaves Auto",
+  (how) => {
+    const accounts = { haveRoom: false, checks: 0 };
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { threadId, follower, pick } = yield* followerWithLapsedRoute(`left-auto ${how}`);
+      const routes = yield* QueuedAutoRouteWorker.make;
+      yield* routes.queueChanged;
+      assert.isDefined((yield* follower).queueAutoBlockedAt);
+
+      const { storedEvents } = yield* pick(newPick);
+      assert.isTrue(storedEvents.some(({ event }) => routes.affectedBy(event)));
+      const commandId = CommandId.make(`command:start:${threadId}`);
+      if (how === "by itself") yield* routes.queueChanged;
+      else if (how === "by Resume")
+        yield* threads.dispatch({ type: "queue.resume", commandId, threadId });
+      else {
+        const { id: runId } = yield* follower;
+        yield* threads.dispatch({ type: "queued-run.start", commandId, threadId, runId });
+      }
+
+      const started = yield* follower;
+      assert.deepEqual(
+        [started.status, started.modelSelection, started.autoRoute, started.queueAutoBlockedAt],
+        ["starting", newPick, undefined, undefined],
+      );
+      assert.equal(accounts.checks, 1);
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
   },
 );
 

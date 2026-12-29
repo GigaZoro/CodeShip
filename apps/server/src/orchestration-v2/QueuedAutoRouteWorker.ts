@@ -1,9 +1,4 @@
-import {
-  CommandId,
-  type MessageId,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts/baseSchemas";
+import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
@@ -13,6 +8,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -25,22 +21,34 @@ import { forkParked } from "../serverActivation.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { autoBlockedNoticeId, autoBlockedWaitKey } from "./QueuedRunOrder.ts";
+import { autoBlockedNoticeId, autoBlockedWaitKey, delegatorAwaitsTask } from "./QueuedRunOrder.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
-/** The first wait after a try, doubled up to the maximum while the run keeps needing a route. */
+/** The first wait after a try, doubled up to the maximum while the chat keeps asking for the same. */
 const RETRY_MIN_MS = 30_000;
 const RETRY_MAX_MS = 5 * 60_000;
 
 /** A route can start provider processes to verify funding, so few threads get one at a time. */
 const ROUTING_CONCURRENCY = 4;
 
-const settledTaskStatuses: ReadonlySet<string> = new Set([
-  "completed",
-  "failed",
-  "cancelled",
-  "interrupted",
+/** What changes the route a waiting chat asks for, or which of its messages starts next. */
+const ROUTE_CHANGES: ReadonlySet<OrchestrationV2DomainEvent["type"]> = new Set([
+  "run.created",
+  "run.updated",
+  "thread.metadata-updated",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
+  "thread.runtime-mode-updated",
 ]);
+
+/** A chat's last try, timed from its end. `request` is unknown while its chat cannot be read. */
+interface Attempt {
+  readonly request: ThreadManagementService.QueuedRouteRequest | undefined;
+  readonly delayMs: number;
+  readonly atMs: number;
+}
+
+const currentTimeMs = Effect.map(DateTime.now, DateTime.toEpochMillis);
 
 /**
  * Gives queued Auto messages the route they need before they can start: their account changed, or
@@ -54,13 +62,31 @@ export const make = Effect.gen(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const due = DueHint.make();
   const permit = yield* Semaphore.make(1);
-  const retries = new Map<RunId, { readonly delayMs: number; readonly atMs: number }>();
-  const notices = new Map<
-    string,
-    { readonly parentThreadId: ThreadId; readonly messageId: MessageId } | null
-  >();
+  const attempts = new Map<ThreadId, Attempt>();
+  /** The chat told about each wait, or null for a wait that nobody delegated. */
+  const told = new Map<string, ThreadId | null>();
   let watched: ReadonlySet<ThreadId> = new Set();
+  /** Chats that want no notice now, until a person opens them again. */
+  let closedParents = new Set<ThreadId>();
 
+  /** Every waiting run, since a run behind a full page needs its turn as much as the first. */
+  const readWaiting = Effect.fn("QueuedAutoRouteWorker.readWaiting")(function* () {
+    const waiting: Array<OrchestrationV2Run> = [];
+    for (;;) {
+      const last = waiting.at(-1);
+      const page = yield* projections
+        .getQueuedAutoRuns(
+          last && {
+            after: { requestedAt: last.requestedAt, ordinal: last.ordinal, runId: last.id },
+          },
+        )
+        .pipe(NodeSqliteClient.inBackground);
+      waiting.push(...page);
+      if (page.length < ProjectionStore.QUEUED_AUTO_RUNS_LIMIT) return waiting;
+    }
+  });
+
+  /** Tells the chat that delegated the work, once per wait. Nothing while that chat is closed. */
   const tellParent = Effect.fn("QueuedAutoRouteWorker.tellParent")(function* (
     run: OrchestrationV2Run,
     key: string,
@@ -75,36 +101,32 @@ export const make = Effect.gen(function* () {
       taskId === undefined ||
       child.lineage.relationshipToParent !== "subagent"
     ) {
-      return null;
+      told.set(key, null);
+      return;
     }
-    const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents"], {
+    const messageId = autoBlockedNoticeId(key);
+    const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "messages"], {
       subagentIds: [taskId],
+      messageIds: [messageId],
     });
-    const task = parent.subagents.find(
-      (candidate) =>
-        candidate.id === taskId &&
-        candidate.origin === "app_owned" &&
-        candidate.childThreadId === child.id,
-    );
-    if (
-      task === undefined ||
-      settledTaskStatuses.has(task.status) ||
-      task.completionDelivery?.state === "disposed" ||
-      parent.thread.archivedAt !== null ||
-      parent.thread.deletedAt !== null
-    ) {
-      return null;
+    if (parent.messages.some((message) => message.id === messageId)) {
+      told.set(key, parentThreadId);
+      return;
+    }
+    const task = parent.subagents.find((candidate) => candidate.id === taskId);
+    if (task === undefined || !delegatorAwaitsTask(parent.thread, task, child.id)) {
+      closedParents.add(parentThreadId);
+      return;
     }
     const label = reportLabel(task.title?.trim() || task.prompt);
-    const messageId = autoBlockedNoticeId(key);
-    // The ids are the wait's own, so a restart that repeats the notice adds nothing.
-    yield* orchestrator.dispatch({
+    const { storedEvents } = yield* orchestrator.dispatch({
       type: "message.dispatch",
-      commandId: CommandId.make(`server:queued-auto-blocked:${key}`),
+      // A notice the chat turned down is sent again later, which an equal id would not do.
+      commandId: CommandId.make(`server:queued-auto-blocked:${key}:${yield* currentTimeMs}`),
       threadId: parentThreadId,
       demandId: run.demandId ?? null,
       messageId,
-      text: `Delegated task ${task.id} is still waiting to start: Auto finds no account with verified room for it. It starts by itself once an account has room, and holds no slot until then. You need to do nothing. If it cannot wait, stop it with task_cancel and delegate it again on a model you name.`,
+      text: `Delegated task ${task.id} is waiting for an account: Auto finds none with verified room for its next message. It goes on by itself once an account has room, and holds no slot until then. You need to do nothing. If it cannot wait, stop it with task_cancel and delegate it again on a model you name.`,
       notification: {
         wakeEventIds: [messageId],
         source: { kind: "delegated_task", taskIds: [task.id], childThreadId: child.id },
@@ -116,130 +138,145 @@ export const make = Effect.gen(function* () {
       createdBy: "agent",
       creationSource: "server",
     });
-    return { parentThreadId, messageId };
+    const delivered = storedEvents.some(
+      ({ event }) => event.type === "message.updated" && event.payload.id === messageId,
+    );
+    if (delivered) told.set(key, parentThreadId);
+    else closedParents.add(parentThreadId);
   });
 
   /** A notice the parent has not read yet is wrong once the wait is over. */
   const withdrawNotice = Effect.fn("QueuedAutoRouteWorker.withdrawNotice")(function* (
     key: string,
-    notice: { readonly parentThreadId: ThreadId; readonly messageId: MessageId },
+    parentThreadId: ThreadId,
   ) {
-    const { runs } = yield* projections.getThreadRecords(notice.parentThreadId, ["runs"], {
+    const { runs } = yield* projections.getThreadRecords(parentThreadId, ["runs"], {
       runStatuses: ["queued"],
     });
-    const queued = runs.find((run) => run.userMessageId === notice.messageId);
+    const queued = runs.find((run) => run.userMessageId === autoBlockedNoticeId(key));
     if (queued === undefined) return;
     yield* orchestrator.dispatch({
       type: "queued-run.cancel",
       commandId: CommandId.make(`server:queued-auto-blocked-cancel:${key}`),
-      threadId: notice.parentThreadId,
+      threadId: parentThreadId,
       runId: queued.id,
     });
   });
 
-  const logged =
+  /** Whether it worked. A failure is logged, and leaves the rest of the sweep to go on. */
+  const succeeds =
     (message: string, fields: Record<string, unknown>) =>
     <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(
+        Effect.as(true),
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
-          (cause) => Effect.logWarning(message, { ...fields, cause }).pipe(Effect.as(undefined)),
+          (cause) => Effect.logWarning(message, { ...fields, cause }).pipe(Effect.as(false)),
         ),
       );
 
+  /**
+   * Asks for a route for the chat's next message, unless the same question waits out its delay. A
+   * failed check waits like a refused one, or every change in the queue would repeat it at once.
+   */
+  const tryRoute = Effect.fn("QueuedAutoRouteWorker.tryRoute")(function* (threadId: ThreadId) {
+    const last = attempts.get(threadId);
+    const waits = last !== undefined && last.atMs > (yield* currentTimeMs);
+    if (waits && last.request === undefined) return;
+    const asked: { request?: ThreadManagementService.QueuedRouteRequest } = {};
+    const succeeded = yield* threads
+      .routeQueuedRun(threadId, (request) => {
+        if (waits && Equal.equals(request, last.request)) return false;
+        asked.request = request;
+        return true;
+      })
+      .pipe(succeeds("orchestration-v2.queued-auto-route.route-failed", { threadId }));
+    if (succeeded && asked.request === undefined) {
+      // Its next message is behind a turn or another message, whose end wakes this worker.
+      if (!waits) attempts.delete(threadId);
+      return;
+    }
+    const sameRequest =
+      last !== undefined &&
+      (asked.request === undefined ||
+        last.request === undefined ||
+        Equal.equals(asked.request, last.request));
+    const delayMs = sameRequest ? Math.min(last.delayMs * 2, RETRY_MAX_MS) : RETRY_MIN_MS;
+    attempts.set(threadId, {
+      request: asked.request ?? last?.request,
+      delayMs,
+      atMs: (yield* currentTimeMs) + delayMs,
+    });
+  });
+
   const sweepDue = Effect.fn("QueuedAutoRouteWorker.sweep")(function* () {
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (yield* due.isIdle(nowMs)) return;
+    const startedMs = yield* currentTimeMs;
+    if (yield* due.isIdle(startedMs)) return;
     const readVersion = yield* due.version;
-    const runs = yield* projections.getQueuedAutoRuns().pipe(NodeSqliteClient.inBackground);
+    const runs = yield* readWaiting();
     watched = new Set(runs.map((run) => run.threadId));
-    const waitingIds = new Set(runs.map((run) => run.id));
-    // A run that lost its new route at once waits out the delay before the next check too.
-    for (const [runId, retry] of retries)
-      if (!waitingIds.has(runId) && retry.atMs <= nowMs) retries.delete(runId);
+    closedParents = new Set();
+    // A chat that loses its new route at once waits out the delay before the next check too.
+    for (const [threadId, attempt] of attempts)
+      if (!watched.has(threadId) && attempt.atMs <= startedMs) attempts.delete(threadId);
 
     const blocked = new Map<string, OrchestrationV2Run>();
     for (const run of runs) {
       const key = autoBlockedWaitKey(run);
       if (key !== undefined) blocked.set(key, run);
     }
-    for (const [key, notice] of notices) {
+    for (const [key, parentThreadId] of told) {
       if (blocked.has(key)) continue;
-      notices.delete(key);
-      if (notice !== null)
-        yield* withdrawNotice(key, notice).pipe(
-          logged("orchestration-v2.queued-auto-route.withdraw-notice-failed", { key }),
+      told.delete(key);
+      if (parentThreadId !== null)
+        yield* withdrawNotice(key, parentThreadId).pipe(
+          succeeds("orchestration-v2.queued-auto-route.withdraw-notice-failed", { key }),
         );
     }
     // A draining server starts nothing, and its end wakes this worker.
     if (runs.length === 0 || (yield* UpdateDrain.isDraining())) {
-      yield* due.record(readVersion, Infinity, nowMs);
+      yield* due.record(readVersion, Infinity, startedMs);
       return;
     }
     let noticeFailed = false;
     for (const [key, run] of blocked) {
-      if (notices.has(key)) continue;
-      const notice = yield* tellParent(run, key).pipe(
-        logged("orchestration-v2.queued-auto-route.notice-failed", {
+      if (told.has(key)) continue;
+      const succeeded = yield* tellParent(run, key).pipe(
+        succeeds("orchestration-v2.queued-auto-route.notice-failed", {
           threadId: run.threadId,
           runId: run.id,
         }),
       );
-      if (notice === undefined) noticeFailed = true;
-      else notices.set(key, notice);
+      noticeFailed ||= !succeeded;
     }
-    const needRoute = runs.filter((run) => run.queueNeedsAutoRoute === true);
-    let checkFailed = false;
-    yield* Effect.forEach(
-      new Set(needRoute.map((run) => run.threadId)),
-      (threadId) =>
-        threads
-          .routeQueuedRun(threadId, (runId) => (retries.get(runId)?.atMs ?? 0) <= nowMs)
-          .pipe(
-            Effect.map((runId) => {
-              if (runId === null) return;
-              const last = retries.get(runId)?.delayMs;
-              const delayMs = last === undefined ? RETRY_MIN_MS : Math.min(last * 2, RETRY_MAX_MS);
-              retries.set(runId, { delayMs, atMs: nowMs + delayMs });
-            }),
-            Effect.catchCauseIf(
-              (cause) => !Cause.hasInterruptsOnly(cause),
-              (cause) =>
-                Effect.logWarning("orchestration-v2.queued-auto-route.route-failed", {
-                  threadId,
-                  cause,
-                }).pipe(
-                  Effect.andThen(
-                    Effect.sync(() => {
-                      checkFailed = true;
-                    }),
-                  ),
-                ),
-            ),
-          ),
-      { concurrency: ROUTING_CONCURRENCY, discard: true },
+    const needRoute = new Set(
+      runs.filter((run) => run.queueNeedsAutoRoute === true).map((run) => run.threadId),
     );
-    // A run behind a turn, or behind another message, has no retry: the change that lets it start
-    // wakes this worker.
+    yield* Effect.forEach(needRoute, tryRoute, {
+      concurrency: ROUTING_CONCURRENCY,
+      discard: true,
+    });
+    const endedMs = yield* currentTimeMs;
     const nextMs = Math.min(
-      noticeFailed || checkFailed ? nowMs + RETRY_MIN_MS : Infinity,
-      ...needRoute.map((run) => retries.get(run.id)?.atMs ?? Infinity),
+      noticeFailed ? endedMs + RETRY_MIN_MS : Infinity,
+      ...Array.from(needRoute, (threadId) => attempts.get(threadId)?.atMs ?? Infinity),
     );
-    yield* due.record(readVersion, nextMs, nowMs);
+    yield* due.record(readVersion, nextMs, endedMs);
   });
   // A change during an older read must get its own sweep, even before the next scheduler tick.
   const sweep = permit.withPermit(sweepDue());
   return {
-    /** Sweeps when a run is due for another try by now. */
+    /** Sweeps when a chat is due for another try by now. */
     sweep,
     /** Sweeps at once, for a change to a queued Auto run or to a thread one waits on. */
     queueChanged: due.invalidate.pipe(Effect.andThen(sweep)),
     affectedBy: (event: OrchestrationV2DomainEvent) =>
-      (event.type === "run.created" || event.type === "run.updated") &&
-      (watched.has(event.threadId) ||
-        (event.payload.status === "queued" &&
-          (event.payload.queueNeedsAutoRoute === true ||
-            event.payload.queueAutoBlockedAt !== undefined))),
+      (watched.has(event.threadId) && ROUTE_CHANGES.has(event.type)) ||
+      ((event.type === "run.created" || event.type === "run.updated") &&
+        event.payload.status === "queued" &&
+        (event.payload.queueNeedsAutoRoute === true ||
+          event.payload.queueAutoBlockedAt !== undefined)) ||
+      (event.type === "thread.unsettled" && closedParents.has(event.threadId)),
   };
 });
 

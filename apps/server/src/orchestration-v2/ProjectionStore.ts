@@ -1478,16 +1478,15 @@ export interface ProjectionStoreV2Shape {
    * queue starts them in the order they were sent.
    */
   readonly getRepoCapHeldRuns: (
-    options?: RepoCapHeldRunsPageOptions,
+    options?: QueuedRunsPageOptions,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   /**
    * The queued runs that wait for an Auto route, or for an account Auto can use, and that only the
    * server keeps waiting, across threads, oldest request first.
    */
-  readonly getQueuedAutoRuns: () => Effect.Effect<
-    ReadonlyArray<OrchestrationV2Run>,
-    ProjectionStoreV2Error
-  >;
+  readonly getQueuedAutoRuns: (
+    options?: QueuedRunsPageOptions,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   /** The turns running or waiting on the user on these accounts, in chats not deleted. */
   readonly getRunsUnderwayOn: (
     instanceIds: ReadonlyArray<ProviderInstanceId>,
@@ -2523,20 +2522,20 @@ const RECOVERY_WORK_ITEM_TYPES = [
   "thread_created",
 ] as const satisfies ReadonlyArray<OrchestrationV2TurnItem["type"]>;
 
-/** Queued runs waiting for an Auto route, across threads; far beyond any real backlog. */
-const QUEUED_AUTO_RUNS_LIMIT = 500;
+/** One page of the queued runs waiting for an Auto route, across threads. */
+export const QUEUED_AUTO_RUNS_LIMIT = 500;
 
 /** Sends waiting on the repository cap, across threads; far beyond any real backlog. */
 export const REPO_CAP_HELD_RUNS_LIMIT = 500;
 
-export interface RepoCapHeldRunsCursor {
+export interface QueuedRunsCursor {
   readonly requestedAt: DateTime.Utc;
   readonly ordinal: number;
   readonly runId: RunId;
 }
 
-export interface RepoCapHeldRunsPageOptions {
-  readonly after?: RepoCapHeldRunsCursor | undefined;
+export interface QueuedRunsPageOptions {
+  readonly after?: QueuedRunsCursor | undefined;
   readonly limit?: number | undefined;
 }
 
@@ -9262,7 +9261,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       );
 
     const getRepoCapHeldRuns = Effect.fn("ProjectionStore.getRepoCapHeldRuns")(
-      function* (options?: RepoCapHeldRunsPageOptions) {
+      function* (options?: QueuedRunsPageOptions) {
         const limit = Math.max(
           1,
           Math.min(
@@ -9308,7 +9307,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     );
 
     const getQueuedAutoRuns = Effect.fn("ProjectionStore.getQueuedAutoRuns")(
-      function* () {
+      function* (options?: QueuedRunsPageOptions) {
+        const limit = Math.max(
+          1,
+          Math.min(QUEUED_AUTO_RUNS_LIMIT, Math.trunc(options?.limit ?? QUEUED_AUTO_RUNS_LIMIT)),
+        );
+        const after = options?.after;
         // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
         const rows = yield* sql<PayloadRow>`
           SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
@@ -9324,8 +9328,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               OR json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
             )
             AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+            ${
+              after === undefined
+                ? sql``
+                : sql`AND (run.requested_at, run.ordinal, run.run_id) > (
+                    ${DateTime.formatIso(after.requestedAt)}, ${after.ordinal}, ${after.runId})`
+            }
           ORDER BY run.requested_at, run.ordinal, run.run_id
-          LIMIT ${QUEUED_AUTO_RUNS_LIMIT}
+          LIMIT ${limit}
         `;
         return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
       },
