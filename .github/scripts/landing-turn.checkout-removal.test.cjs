@@ -8,11 +8,21 @@ const {
   testing: { removeCheckout, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 
 // What a landing's checkout removal deletes, what it must keep, and how a cancelled rebuild ends.
 
-// Git refused each of these while it still deleted the files itself.
-for (const [replacement, put] of [
+/** A second checkout of the clone, and an empty folder at `target`. */
+function otherCheckout({ root, dir, git, first }, target) {
+  const other = path.join(root, "other");
+  git(dir, "worktree", "add", "-q", "--detach", other, first);
+  fs.mkdirSync(target);
+  return other;
+}
+
+// Nothing here may be deleted: Git refused these while it still deleted the files itself, or never wrote them.
+// Only a privileged process links a file on Windows, but any process makes a junction there.
+for (const [replacement, put, options = {}] of [
   ["an independent repository", ({ root, git }, target) => git(root, "init", "-q", target)],
   [
     "another clone's checkout",
@@ -27,8 +37,32 @@ for (const [replacement, put] of [
       fs.renameSync(moved, target);
     },
   ],
+  [
+    "a link to another checkout's .git",
+    (fixture, target) => {
+      const other = otherCheckout(fixture, target);
+      fs.symlinkSync(path.join(other, ".git"), path.join(target, ".git"), "file");
+    },
+    POSIX_ONLY,
+  ],
+  [
+    "a .git that another checkout links to",
+    (fixture, target) => {
+      const other = otherCheckout(fixture, target);
+      fs.renameSync(path.join(other, ".git"), path.join(target, ".git"));
+      fs.symlinkSync(path.join(target, ".git"), path.join(other, ".git"), "file");
+    },
+    POSIX_ONLY,
+  ],
+  [
+    "a .git link that leads nowhere",
+    ({ root }, target) => {
+      fs.mkdirSync(target);
+      fs.symlinkSync(path.join(root, "gone"), path.join(target, ".git"), "junction");
+    },
+  ],
 ]) {
-  test(`checkout removal keeps ${replacement} put at a registered path`, async (t) => {
+  test(`checkout removal keeps ${replacement} put at a registered path`, options, async (t) => {
     const fixture = checkoutFixture();
     const { root, dir, git, first } = fixture;
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -3309,8 +3309,9 @@ async function checkoutRegistrations(cwd, options) {
  * deleted the files. A repository or another checkout can take over the path of a stale registration.
  */
 function requireOwnCheckout(cwd, target) {
+  // Git writes a checkout's `.git` as a plain file, so a link there is not followed.
   const pointer = path.join(target, ".git");
-  const found = fs.statSync(pointer, { throwIfNoEntry: false });
+  const found = fs.lstatSync(pointer, { throwIfNoEntry: false });
   if (!found) return;
   const named = found.isFile() && /^gitdir: (.+)$/.exec(fs.readFileSync(pointer, "utf8").trimEnd());
   const entry = named && realPathIfPresent(path.resolve(target, named[1]));
@@ -3318,7 +3319,9 @@ function requireOwnCheckout(cwd, target) {
     const entries = realPathIfPresent(path.join(commonGitDir(cwd), "worktrees"));
     if (path.dirname(entry) === entries) {
       const back = fs.readFileSync(path.join(entry, "gitdir"), "utf8").trimEnd();
-      if (realPathIfPresent(path.resolve(entry, back)) === realPathIfPresent(pointer)) return;
+      // The registration must name this folder. Its `.git` is not resolved: a link there stands for any other file.
+      const folder = path.dirname(path.resolve(entry, back));
+      if (realPathIfPresent(folder) === realPathIfPresent(target)) return;
     }
   }
   throw new Error(
