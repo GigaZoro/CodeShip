@@ -2388,6 +2388,12 @@ const gitNames = (root: string, objects: string, args: ReadonlyArray<string>) =>
     (stdout) => Effect.try({ try: () => gitPaths(stdout), catch: String }),
   );
 
+interface CheckoutState {
+  readonly hash: string;
+  /** Each on-disk executable's execute bits, by path, so that a change can name its file. */
+  readonly executables: ReadonlyMap<string, string>;
+}
+
 // Cached passes key on the files tests read, which leave out modes, link targets and gitlink
 // commits. Git's modes leave out the execute bits of files it trusts the index for, of symlinks it
 // checks out as files, and of files in embedded repositories, so also key on the on-disk execute
@@ -2400,7 +2406,14 @@ export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (
   const { root, objects, tree } = input;
   const inRoot = (file: string) => NodePath.join(root, file);
   const names = (args: ReadonlyArray<string>) => gitNames(root, objects, args);
+  const executables = new Map<string, string>();
   const hash = NodeCrypto.createHash("sha256");
+  const state = (): CheckoutState => {
+    for (const [file, bits] of [...executables].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      hash.update(`executable on disk\0${bits}\0${file}\0`);
+    }
+    return { hash: hash.digest("hex"), executables };
+  };
   for (const entry of yield* names(["ls-tree", "-r", "-z", tree])) {
     const tab = entry.indexOf("\t");
     if (tab < 0) continue;
@@ -2410,12 +2423,11 @@ export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (
     hash.update(`${mode}\0${content}\0${entry.slice(tab + 1)}\0`);
   }
   // Windows files carry no execute bits.
-  if ((yield* HostProcess.Platform) === "win32") return hash.digest("hex");
+  if ((yield* HostProcess.Platform) === "win32") return state();
   const target = Option.liftThrowable((file: string) => NodeFS.statSync(inRoot(file)));
   const runnable = Option.liftThrowable((file: string) =>
     NodeFS.accessSync(inRoot(file), NodeFS.constants.X_OK),
   );
-  const executables: Array<string> = [];
   // Git lists an embedded repository, and checks out a gitlink, as one directory.
   const add = (file: string): void => {
     const entry = unlessAbsent(() => NodeFS.lstatSync(inRoot(file)));
@@ -2436,8 +2448,9 @@ export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (
     // A runner in the file's group, or outside it, may run a file its owner may not, so any
     // execute bit is an input, beside whether this runner may.
     if (info?.isFile() && (info.mode & 0o111) !== 0) {
-      const bits = (info.mode & 0o111).toString(8);
-      executables.push(`executable on disk\0${bits}\0${Option.isSome(runnable(file))}\0${file}\0`);
+      const bits = (info.mode & 0o111).toString(8).padStart(3, "0");
+      const mayRun = Option.isSome(runnable(file));
+      executables.set(file, mayRun ? bits : `${bits}, not for this user`);
     }
   };
   // Where core.ignoreCase is on, Git's listings leave out an untracked file whose name differs from
@@ -2452,6 +2465,8 @@ export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (
     ":(exclude,glob)**/node_modules/**",
     // A dev server's home: its agents write and delete programs there while tests run.
     ":(exclude,glob).t3/**",
+    // The first dev server or web scenario in a checkout builds the monitor here.
+    ":(exclude,glob)native/resource-monitor/target/**",
   ]);
   const listed = new Set([...(yield* names(["ls-files", "-z"])), ...others].filter(Boolean));
   yield* Effect.try({
@@ -2460,8 +2475,7 @@ export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (
     },
     catch: (cause) => `check:changed cannot read the checkout's files: ${String(cause)}`,
   });
-  for (const entry of executables.sort()) hash.update(entry);
-  return hash.digest("hex");
+  return state();
 });
 
 // Enough to find what wrote inside the checkout without burying the summary under a mass edit.
@@ -2510,7 +2524,7 @@ interface TestInputs {
   readonly sources: ReadonlyMap<string, string>;
   readonly ignored: ReadonlyMap<string, string>;
   readonly install: string;
-  readonly state: string;
+  readonly state: CheckoutState;
   readonly git: GitEnvironment | null;
 }
 
@@ -2519,6 +2533,15 @@ const differingFiles = (before: ReadonlyMap<string, string>, after: ReadonlyMap<
     .filter((file) => before.get(file) !== after.get(file))
     .sort();
 
+const checkoutStateChanges = (before: CheckoutState, after: CheckoutState) => {
+  if (before.hash === after.hash) return [];
+  const files = differingFiles(before.executables, after.executables).map((file) => {
+    const [was, now] = [before, after].map(({ executables }) => executables.get(file) ?? "none");
+    return `${file} (execute bits ${was}, now ${now})`;
+  });
+  return files.length > 0 ? files : ["the checked tree's modes, link targets or gitlinks"];
+};
+
 const testInputChanges = (before: TestInputs, after: TestInputs) => {
   const sources = differingFiles(before.sources, after.sources);
   return [
@@ -2526,7 +2549,7 @@ const testInputChanges = (before: TestInputs, after: TestInputs) => {
     ...(sources.length === 0 && before.source !== after.source ? ["the checked tree"] : []),
     ...differingFiles(before.ignored, after.ignored).map((file) => `${file} (ignored input)`),
     ...(before.install !== after.install ? ["the installed dependencies"] : []),
-    ...(before.state !== after.state ? ["the checkout's file modes or untracked names"] : []),
+    ...checkoutStateChanges(before.state, after.state),
     ...gitEnvironmentChanges(before.git, after.git),
   ];
 };
@@ -3388,7 +3411,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           );
           const workers = Math.max(1, Math.floor(slots / concurrencyLimit));
           const env = {
-            ...changedTestRequestEnv(request, testRuntime, workers, cache, state, head, install),
+            ...changedTestRequestEnv(
+              request,
+              testRuntime,
+              workers,
+              cache,
+              state.hash,
+              head,
+              install,
+            ),
             ...hostCapabilitiesEnv(hostCapabilities),
             ...tempDirEnv(stepTmp),
           };

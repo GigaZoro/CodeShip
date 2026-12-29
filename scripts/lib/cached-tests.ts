@@ -289,13 +289,18 @@ const testEnv = [
   "!VP_SHIM_TOOL",
   "!VP_EMIT_MILESTONES",
   "!VP_RESOLVING_CONFIG_METADATA",
-  "*_TOKEN",
   "LC_*",
   "NODE_ENV",
   "VITE_*",
   "!VITE_CACHE_PATH",
   "VITEST*",
+  // A slot wrapper sets it to the machine's width at that moment, and Vitest reads it over the worker
+  // count check:changed gives each group.
+  "!VITEST_MAX_WORKERS",
   "T3_TEST_*",
+  // Sign-ins and run ids differ per chat and per run. Withheld, not untracked, so no test depends on
+  // one that its key does not hold. Last, so that it also covers the patterns above.
+  "!*_TOKEN",
 ];
 
 export function changedTestRuntime(
