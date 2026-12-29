@@ -16151,15 +16151,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         cutBy: "a crash" as const,
       })),
       { cutWhile, resumedBy: "recovery" as const, cutBy: "a stop already under way" as const },
-      ...(cutWhile === "running"
-        ? []
-        : [
-            {
-              cutWhile,
-              resumedBy: "recovery" as const,
-              cutBy: "a remote delegate shutdown" as const,
-            },
-          ]),
+      { cutWhile, resumedBy: "recovery" as const, cutBy: "a remote delegate shutdown" as const },
     ]),
   )(
     "sends a run cut while $cutWhile by $cutBy again after a restart, on $resumedBy, then the messages behind it",

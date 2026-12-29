@@ -298,8 +298,9 @@ resume identity. A run cut before any provider turn recorded its prompt (prepari
 workspace, waiting on `provider-turn.start`, or running before its first turn) needs none
 of that. `prepared-run.retry` reuses the same run, message, model and workspace, so the
 timeline gains no duplicate and scheduled-occurrence links stay intact. Between cancellation
-and retry, the pending or running continuation in the outbox keeps the unstarted run's seat
-and prevents automatic settlement, even if a later queued message is the latest run. If the repository
+and retry, the pending or running continuation in the outbox keeps the run's seat until
+the retry decision, even if delivery was uncertain or a queued message came later.
+Automatic settlement waits for the same decision. If the repository
 cap held the launch and no attempt reached the provider, automatic recovery returns it
 to the repository queue. It must regain a slot and pass memory admission before preparing
 a workspace or sending the prompt. A later attempt that fails before sending cannot undo

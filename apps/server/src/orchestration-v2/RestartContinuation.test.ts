@@ -776,6 +776,18 @@ const devServer = {
   work: { kind: "shell" as const, label: "vp run dev", id: "turn-item:dev-server" },
 };
 
+const retryDecisions = (entries: Array<unknown>, warningsOnly = false) =>
+  Logger.layer([
+    Logger.make(({ logLevel, message }) => {
+      if (
+        (!warningsOnly || logLevel === "Warn") &&
+        Array.isArray(message) &&
+        message[0] === "orchestration-v2.restart-retry.decision"
+      )
+        entries.push(message[1]);
+    }),
+  ]);
+
 const unacceptedFollowUp = {
   id: RunId.make("run:follow-up"),
   ordinal: 2,
@@ -882,7 +894,13 @@ it.effect.each([
           ),
         );
         if (trigger === "shutdown") yield* recovery.prepareForShutdown;
-        yield* recovery.reconcile(trigger);
+        const decisions: Array<unknown> = [];
+        yield* recovery.reconcile(trigger).pipe(Effect.provide(retryDecisions(decisions)));
+        if (followUp !== "" && !continues) {
+          assert.deepEqual(decisions, [
+            { threadId, sourceRunId: unacceptedFollowUp.id, reason: "disabled" },
+          ]);
+        }
         const recorded = [...writes.flatMap((write) => write.effects), ...commits[0]!.effects];
         // Both shutdown steps queue a prompt sent again; the outbox keeps one row per effect id.
         const queuedTwice = trigger === "shutdown" && followUp !== "";
@@ -1837,16 +1855,14 @@ it.effect.each(["queued", "stopped", "settled"] as const)(
     Effect.gen(function* () {
       const cut = cutBeforePrompt({ startedAt: null, cancelledByRestart: true });
       const decisions: Array<unknown> = [];
-      const logger = Logger.make(({ message }) => {
-        if (Array.isArray(message) && message[0] === "orchestration-v2.restart-retry.decision")
-          decisions.push(message[1]);
-      });
       yield* resumeCommands({
         ...cut,
         thread: { ...cut.thread, settledOverride: reason === "settled" ? "settled" : null },
         turnItems:
           reason === "stopped" ? [{ id: "stop", runId, type: "run_interrupt_request" }] : [],
-      } as unknown as OrchestrationV2ThreadProjection).pipe(Effect.provide(Logger.layer([logger])));
+      } as unknown as OrchestrationV2ThreadProjection).pipe(
+        Effect.provide(retryDecisions(decisions)),
+      );
       assert.deepEqual(decisions, [{ threadId, sourceRunId: runId, reason }]);
     }),
 );
@@ -1860,10 +1876,14 @@ it.effect("stops starting a run again after three restarts in five minutes", () 
         runId,
         updatedAt: DateTime.subtract(now, { minutes: minutesBefore }),
       }));
+    const warnings: Array<unknown> = [];
     const looping = yield* resumeCommands({
       ...cutBeforePrompt({ completedAt: now }),
       turnItems: notices(1),
-    } as unknown as OrchestrationV2ThreadProjection);
+    } as unknown as OrchestrationV2ThreadProjection).pipe(
+      Effect.provide(retryDecisions(warnings, true)),
+    );
+    assert.deepEqual(warnings, [{ threadId, sourceRunId: runId, reason: "restart-limit" }]);
     assert.deepEqual(looping.commands, []);
     const later = yield* resumeCommands({
       ...cutBeforePrompt({ completedAt: now }),

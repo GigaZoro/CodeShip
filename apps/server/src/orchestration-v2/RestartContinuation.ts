@@ -62,7 +62,8 @@ export function logRestartRetryDecision(
   reason: string,
   cause?: unknown,
 ) {
-  return Effect.logInfo("orchestration-v2.restart-retry.decision", {
+  const log = reason === "restart-limit" ? Effect.logWarning : Effect.logInfo;
+  return log("orchestration-v2.restart-retry.decision", {
     threadId,
     sourceRunId,
     reason,

@@ -1716,7 +1716,8 @@ export const make = Effect.gen(function* () {
             if (
               run.status === "queued" ||
               run.id === continuationRun?.id ||
-              !neverStarted(run) ||
+              run.restartContinuationOfRunId !== undefined ||
+              hasConfirmedProviderStart([run]) ||
               !promptNeverDelivered(run, projection.providerTurns)
             )
               continue;

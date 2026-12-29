@@ -11964,7 +11964,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         AND retry.effect_type = 'provider-runtime.continue'
         AND cut.thread_id = t.thread_id AND cut.status = 'cancelled'
         AND json_extract(cut.payload_json, '$.cancelledByRestart') IS 1
-        AND json_type(cut.payload_json, '$.startedAt') = 'null'
+        -- As in hasConfirmedProviderStart, a timestamp can precede provider acceptance.
+        AND (json_type(cut.payload_json, '$.startedAt') = 'null'
+          OR json_extract(cut.payload_json, '$.restartDeliveryUnconfirmed') IS 1)
     )`;
 
     const getSettlementCandidates: ProjectionStoreV2Shape["getSettlementCandidates"] = (threadId) =>
