@@ -14,6 +14,7 @@ import * as NodeFS from "node:fs";
 import type * as NodeNet from "node:net";
 
 import * as HostProcess from "./HostProcess.ts";
+import { protectStart } from "./protectedStart.ts";
 
 const noGroup = (detail: string, cause?: unknown) =>
   Object.assign(new Error(`kill ESRCH: ${detail}`, { cause }), { code: "ESRCH" });
@@ -816,7 +817,7 @@ const spawnHeld = Effect.fnUntraced(function* (
   );
   // The pipe holds the group where no FIFO can be made. A spawn whose child started always installs
   // its release, which an interrupt before the spawner returned would skip.
-  const handle = yield* Effect.uninterruptible(
+  const handle = yield* protectStart(
     spawner
       .spawn(
         ChildProcess.make(held.command, held.args, {

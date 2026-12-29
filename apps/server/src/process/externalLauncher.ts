@@ -36,6 +36,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeStaleWhileRevalidate } from "../environment/staleWhileRevalidate.ts";
+import * as ProcessLauncher from "./ProcessLauncher.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
 export {
   ExternalLauncherError,
@@ -922,6 +923,7 @@ const launchProcess = Effect.fn("externalLauncher.launchProcess")(function* (
   }
 
   yield* spawner.spawn(command).pipe(
+    Effect.provideService(ProcessLauncher.OutlivesServer, true),
     Effect.flatMap((handle) => handle.unref),
     Effect.asVoid,
     Effect.scoped,

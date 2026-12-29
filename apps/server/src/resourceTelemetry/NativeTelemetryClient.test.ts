@@ -1,15 +1,25 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { HostPowerSnapshot } from "@t3tools/contracts/background";
+import { beforeStart } from "@t3tools/shared/protectedStart";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerConfig from "../config.ts";
+import * as ResourceMonitorBinary from "./ResourceMonitorBinary.ts";
 import {
+  make,
   requestProcessTable,
   commitCollectionControlUpdate,
   synchronizeCollectionControlOnStart,
@@ -156,4 +166,44 @@ it.effect("bounds a process-table write that outlasts the deadline", () =>
     expect(fiber.pollUnsafe()?._tag).toBe("Success");
     expect((yield* Fiber.join(fiber)).timeoutMs).toBe(250);
   }),
+);
+
+it.effect("starts no monitor that still waits for its start when the server stops", () =>
+  Effect.gen(function* () {
+    const isWaiting = yield* Deferred.make<void>();
+    const wait = yield* Deferred.make<void>();
+    let hasStarted = false;
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.andThen(
+        beforeStart(Effect.andThen(Deferred.succeed(isWaiting, undefined), Deferred.await(wait))),
+        Effect.suspend(() => {
+          hasStarted = true;
+          return Effect.die("This monitor does nothing.");
+        }),
+      ),
+    );
+    const server = yield* Scope.fork(yield* Effect.scope);
+    yield* make().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(ResourceMonitorBinary.ResourceMonitorBinary, {
+        resolve: Effect.succeed("resource-monitor"),
+      }),
+      Scope.provide(server),
+    );
+    yield* Deferred.await(isWaiting);
+
+    const stopping = yield* Effect.forkChild(Scope.close(server, Exit.void), {
+      startImmediately: true,
+    });
+    yield* Deferred.succeed(wait, undefined);
+    yield* Fiber.join(stopping);
+
+    expect(hasStarted).toBe(false);
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-native-telemetry-test-" }).pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );

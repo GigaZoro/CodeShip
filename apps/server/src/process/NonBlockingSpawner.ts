@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { beforeStart } from "@t3tools/shared/protectedStart";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -97,6 +98,12 @@ const cwdFailure = (cwd: string, cause: NodeJS.ErrnoException) =>
     cause,
   });
 
+/** Fails as Effect's Node spawner does when `cwd`, which `directory` is resolved from, is missing. */
+export const checkCwd = Effect.fnUntraced(function* (directory: string, cwd: string) {
+  const error = yield* check(directory, cwd, NodeFS.constants.F_OK);
+  if (error !== undefined) return yield* cwdFailure(cwd, error);
+});
+
 /**
  * Fails as a native spawn does when the command is missing or not executable: callers read
  * that error to tell a CLI that is not installed from one that failed. execvp reports EACCES
@@ -147,10 +154,7 @@ const make = Effect.gen(function* () {
     const cwd = givenCwd === undefined ? undefined : path.resolve(givenCwd);
     const trampoline = envTrampoline(command.command, command.args, cwd);
     if (trampoline === undefined) return input;
-    if (givenCwd !== undefined && cwd !== undefined) {
-      const error = yield* check(cwd, givenCwd, NodeFS.constants.F_OK);
-      if (error !== undefined) return yield* cwdFailure(givenCwd, error);
-    }
+    if (givenCwd !== undefined && cwd !== undefined) yield* checkCwd(cwd, givenCwd);
     yield* findExecutable(ChildProcess.make(command.command, command.args, options), cwd);
     return ChildProcess.make(trampoline.command, trampoline.args, options);
   });
@@ -166,7 +170,7 @@ const make = Effect.gen(function* () {
 
   return ChildProcessSpawner.make(
     Effect.fn("NonBlockingSpawner.spawn")(function* (command) {
-      return yield* native.spawn(yield* prepare(command));
+      return yield* native.spawn(yield* beforeStart(prepare(command)));
     }),
   );
 });

@@ -3,12 +3,14 @@ import { assert, describe, it } from "@effect/vitest";
 import { ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { beforeStart } from "@t3tools/shared/protectedStart";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import * as CursorAgentSdkProcessRunner from "./CursorAgentSdkProcessRunner.ts";
@@ -594,6 +596,49 @@ describe("CursorAgentSdkProcessRunner", () => {
         yield* Deferred.await(cancelled);
         assert.isTrue(session.isAlive?.());
         yield* session.close;
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("starts no worker for a text generation that gives up while the worker waits", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const isWaiting = yield* Deferred.make<void>();
+        const wait = yield* Deferred.make<void>();
+        let hasStarted = false;
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.andThen(
+            beforeStart(
+              Effect.andThen(Deferred.succeed(isWaiting, undefined), Deferred.await(wait)),
+            ),
+            Effect.suspend(() => {
+              hasStarted = true;
+              return Effect.die("This worker does nothing.");
+            }),
+          ),
+        );
+        const runner = yield* CursorAgentSdkProcessRunner.makeCursorAgentSdkProcessRunner({
+          resolveLaunch: Effect.succeed({ command: "cursor-worker", args: [] }),
+          protocolLoggerFor: () => undefined,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const generating = yield* Effect.forkChild(
+          runner.textGenerate!({
+            prompt: "title",
+            apiKey: "key",
+            model: { id: "default" },
+            cwd: "/tmp",
+            stateRoot: "/tmp",
+          }),
+        );
+        yield* Deferred.await(isWaiting);
+
+        const interrupting = yield* Effect.forkChild(Fiber.interrupt(generating), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(wait, undefined);
+        yield* Fiber.join(interrupting);
+
+        assert.isFalse(hasStarted);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
   );

@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { protectStart } from "@t3tools/shared/protectedStart";
 import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { timeoutProcessOption } from "./process/processDeadline.ts";
 import * as WorkerProcessSpawner from "./process/WorkerProcessSpawner.ts";
@@ -313,7 +314,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       ? spawn
       : spawn.pipe(
           Effect.tap(() => Effect.sync(() => input.onSpawn?.())),
-          Effect.uninterruptible,
+          protectStart,
         );
   });
   // Starting the process and running it each get the whole timeout.

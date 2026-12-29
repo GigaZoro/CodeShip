@@ -444,6 +444,10 @@
       "types": "./src/processGroup.ts",
       "import": "./src/processGroup.ts"
     },
+    "./protectedStart": {
+      "types": "./src/protectedStart.ts",
+      "import": "./src/protectedStart.ts"
+    },
     "./processStartTime": {
       "types": "./src/processStartTime.ts",
       "import": "./src/processStartTime.ts"

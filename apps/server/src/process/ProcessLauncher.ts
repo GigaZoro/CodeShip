@@ -9,18 +9,30 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import type * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { beforeStart } from "@t3tools/shared/protectedStart";
 
 import * as NonBlockingSpawner from "./NonBlockingSpawner.ts";
-import type { LauncherEvent, LauncherSpawnRequest } from "./processLauncherWorker.ts";
+import type {
+  LauncherEvent,
+  LauncherSignal,
+  LauncherSpawnRequest,
+} from "./processLauncherWorker.ts";
 
-// A launcher that misses either is treated as hung; neither happens to a healthy one.
-const READY_TIMEOUT = "10 seconds";
-const SPAWN_REPLY_TIMEOUT = "10 seconds";
+// A launcher silent for this long is treated as hung, which does not happen to a healthy one.
+const SILENCE_LIMIT = "10 seconds";
+// A healthy launcher ends in milliseconds. Short, as whoever stops the server waits too.
+const STOP_TIMEOUT = "2 seconds";
+const NOT_HANDED_OVER = "The process launcher did not hand over the command.";
 
 /**
  * Exposes the active Linux process-launcher helper PID so callers such as port discovery can
@@ -31,6 +43,17 @@ export class ProcessLauncher extends Context.Reference<{
 }>("t3/process/ProcessLauncher", {
   defaultValue: () => ({ currentPid: Effect.undefined }),
 }) {}
+
+/**
+ * Provide `true` to start a command that is then left running with `unref`. The launcher ends each
+ * command it runs when the server ends, so the server starts such a command itself.
+ */
+export const OutlivesServer = Context.Reference<boolean>(
+  "t3/process/ProcessLauncher/OutlivesServer",
+  { defaultValue: () => false },
+);
+
+type StartProcess = Parameters<typeof NodeChildProcessSpawner.layerWithSpawn>[0];
 
 /** A child of the launcher, presented to the native spawner as a Node ChildProcess. */
 class HostedChild
@@ -44,19 +67,19 @@ class HostedChild
   stdout: NodeStream.Readable | null = null;
   stderr: NodeStream.Readable | null = null;
   readonly stdio: Array<NodeStream.Readable | NodeStream.Writable | null | undefined> = [];
-  referenced = true;
   /** Its pipes are handed over and the native spawner owns it. */
   started = false;
-  /** No longer awaited: its spawn failed, timed out or it exited. */
+  /** Its launcher has no more to say: its spawn failed, it exited or its launcher is gone. */
   settled = false;
-  readonly launcher: Launcher;
   /** The fds requested as pipes, each of which must arrive before the child counts as started. */
   readonly pipes: ReadonlyArray<number>;
+  /** It leads a process group of its own. Otherwise it is in the server's, as its launcher is. */
+  readonly leadsGroup: boolean;
 
-  constructor(launcher: Launcher, stdio: NodeChildProcess.SpawnOptions["stdio"]) {
+  constructor({ stdio, detached = false }: NodeChildProcess.SpawnOptions) {
     super();
-    this.launcher = launcher;
     this.pipes = stdioModes(stdio).flatMap((mode, fd) => (isPipe(mode) ? [fd] : []));
+    this.leadsGroup = detached;
   }
 
   kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
@@ -69,18 +92,25 @@ class HostedChild
     }
   }
 
-  ref(): void {
-    this.referenced = true;
-    syncRef(this.launcher);
-  }
+  // Part of the native spawner's interface, for `unref` alone, which `refuseUnref` replaces.
+  ref(): void {}
+  unref(): void {}
 
-  unref(): void {
-    this.referenced = false;
-    syncRef(this.launcher);
+  /** Ends the child when its launcher cannot, as the launcher would have. */
+  end(): void {
+    if (this.pid === undefined) return;
+    try {
+      // oxlint-disable-next-line t3code/no-raw-process-group-signal -- only for tracked live children whose launcher died or lost their pipes
+      if (this.leadsGroup) process.kill(-this.pid, "SIGKILL");
+      else process.kill(this.pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
   }
 
   fail(error: Error): void {
     this.settled = true;
+    for (const stream of this.stdio) stream?.destroy();
     this.emit("error", error);
   }
 
@@ -117,29 +147,37 @@ const isHostable = (stdio: NodeChildProcess.SpawnOptions["stdio"]) =>
 
 interface Launcher {
   readonly worker: NodeChildProcess.ChildProcess;
+  /** The commands it was asked for and has not been seen to end. */
   readonly children: Map<number, HostedChild>;
-  readonly ready: Deferred.Deferred<boolean>;
-  closed: boolean;
+  /** Done once it has started, or never will. */
+  readonly ready: Deferred.Deferred<void>;
+  /** Done once its channel is read to its end, so nothing it wrote about its commands is missed. */
+  readonly ended: Deferred.Deferred<void>;
   /** Counts messages from the launcher, so a slow server is not mistaken for a hung launcher. */
   heard: number;
 }
 
+/** Keeps this process alive for a started launcher only while it has commands. */
 const syncRef = (launcher: Launcher) => {
-  if ([...launcher.children.values()].some((child) => child.referenced)) {
+  if (launcher.children.values().some((child) => !child.settled)) {
     launcher.worker.channel?.ref();
   } else {
     launcher.worker.channel?.unref();
   }
 };
 
-const killGroup = (pid: number) => {
-  try {
-    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ProcessLauncher only kills tracked live children when its worker dies
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    // The group is already gone.
-  }
-};
+/** The native `unref` would leave the command running only until the server ends. */
+const refuseUnref = (handle: ChildProcessSpawner.ChildProcessHandle) =>
+  ChildProcessSpawner.makeHandle({
+    ...handle,
+    unref: Effect.fail(
+      PlatformError.badArgument({
+        module: "ProcessLauncher",
+        method: "unref",
+        description: "A command that is left running must be started with OutlivesServer",
+      }),
+    ),
+  });
 
 const launcherArguments = Effect.fn("ProcessLauncher.launcherArguments")(function* () {
   // A single executable has no sibling script, so it hosts the launcher as a hidden subcommand.
@@ -156,15 +194,24 @@ const launcherArguments = Effect.fn("ProcessLauncher.launcherArguments")(functio
   ];
 });
 
+/** Checks the folders that the look-up left to the native spawner. */
+const checkCwds = (path: Path.Path, command: ChildProcess.Command) =>
+  Effect.forEach(
+    NodeChildProcessSpawner.flattenCommand(command).commands,
+    ({ options: { cwd } }) =>
+      cwd === undefined ? Effect.void : NonBlockingSpawner.checkCwd(path.resolve(cwd), cwd),
+    { discard: true },
+  );
+
 // On Linux, libuv forks the whole server for every spawn and blocks the event loop while the
 // kernel copies its page tables, so commands are launched by a small long-lived helper instead.
 // The helper passes each child's pipes back, so the native spawner keeps all of its semantics.
 export const make = Effect.fn("ProcessLauncher.make")(function* (
-  replyTimeout: Duration.Input = SPAWN_REPLY_TIMEOUT,
+  silenceLimit: Duration.Input = SILENCE_LIMIT,
 ) {
-  const fallback = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const native = yield* ChildProcessSpawner.ChildProcessSpawner;
   if ((yield* HostProcess.Platform) !== "linux") {
-    return Context.make(ChildProcessSpawner.ChildProcessSpawner, fallback).pipe(
+    return Context.make(ChildProcessSpawner.ChildProcessSpawner, native).pipe(
       Context.add(ProcessLauncher, { currentPid: Effect.undefined }),
     );
   }
@@ -173,36 +220,46 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
   const args = yield* launcherArguments();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   let current: Launcher | undefined;
+  // With those replaced whose channel is not read to its end yet.
+  const launchers = new Set<Launcher>();
   // A launcher that never starts will not start next time either; stop forking for it.
   let unavailable = false;
   let warned = false;
   let shutDown = false;
   let nextId = 0;
 
-  const close = (launcher: Launcher, hung = false) => {
-    if (launcher.closed) return;
-    launcher.closed = true;
+  /**
+   * Gives the launcher no more commands. Those it has are settled once its channel has ended: until
+   * then, what it wrote about them may still be unread.
+   */
+  const retire = (launcher: Launcher) => {
     if (current === launcher) current = undefined;
-    const ready = Deferred.isDoneUnsafe(launcher.ready);
-    if (!ready) unavailable = true;
-    Deferred.doneUnsafe(launcher.ready, Exit.succeed(false));
-    const error = new Error(
-      hung ? "The process launcher did not respond." : "The process launcher exited.",
-    );
-    for (const child of launcher.children.values()) {
+    if (!Deferred.isDoneUnsafe(launcher.ready)) unavailable = true;
+    Deferred.doneUnsafe(launcher.ready, Exit.void);
+  };
+
+  const kill = (launcher: Launcher) => {
+    retire(launcher);
+    launcher.worker.kill("SIGKILL");
+  };
+
+  /** A launcher that misses a message would leave this server waiting for its answer. */
+  const tell = (launcher: Launcher, request: LauncherSpawnRequest | LauncherSignal) =>
+    void launcher.worker.send(request, (error) => {
+      if (error) kill(launcher);
+    });
+
+  /** Reports the launcher's commands and ends them. One without a pid stays, to be ended once it has. */
+  const settle = (launcher: Launcher, reason: string) => {
+    retire(launcher);
+    for (const [id, child] of launcher.children) {
+      if (child.pid !== undefined) launcher.children.delete(id);
+      child.end();
       if (child.settled) continue;
-      if (child.pid !== undefined) killGroup(child.pid);
-      if (child.started) {
-        child.exit(null, "SIGKILL");
-      } else {
-        for (const stream of child.stdio) stream?.destroy();
-        child.fail(error);
-      }
+      if (child.started) child.exit(null, "SIGKILL");
+      else child.fail(new Error(reason));
     }
-    launcher.children.clear();
-    if (launcher.worker.connected) launcher.worker.disconnect();
-    // A started launcher kills its children and exits once disconnected; a hung one never reads that.
-    if (hung || !ready) launcher.worker.kill("SIGKILL");
+    syncRef(launcher);
   };
 
   const onEvent = (
@@ -211,9 +268,24 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
     socket: NodeNet.Socket | undefined,
   ) => {
     launcher.heard++;
-    if (event.type === "ready") {
-      Deferred.doneUnsafe(launcher.ready, Exit.succeed(true));
-      return;
+    switch (event.type) {
+      case "ready":
+        Deferred.doneUnsafe(launcher.ready, Exit.void);
+        syncRef(launcher);
+        return;
+      case "alive":
+        return;
+      case "exits":
+        tell(launcher, { type: "exits-read" });
+        for (const { id, code, signal } of event.exits) {
+          const child = launcher.children.get(id);
+          launcher.children.delete(id);
+          if (child === undefined || child.settled) continue;
+          if (child.started) child.exit(code, signal);
+          else child.fail(new Error(NOT_HANDED_OVER));
+        }
+        syncRef(launcher);
+        return;
     }
     const child = launcher.children.get(event.id);
     if (child === undefined) {
@@ -246,30 +318,48 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
         break;
       case "pid":
         child.pid = event.pid;
+        // At once: the server may be killed before the launcher's channel ends.
+        if (child.settled) {
+          launcher.children.delete(event.id);
+          child.end();
+        }
         break;
       case "spawn":
-        // A lost handle would otherwise read as a command that printed nothing.
-        if (child.pipes.some((fd) => child.stdio[fd] == null)) {
-          if (child.pid !== undefined) killGroup(child.pid);
-          for (const stream of child.stdio) stream?.destroy();
-          child.fail(new Error("The process launcher did not hand over the command's pipes."));
+        if (child.settled) break;
+        // Without its pid nobody could end it, and a lost pipe would read as one that printed nothing.
+        if (child.pid === undefined || child.pipes.some((fd) => child.stdio[fd] == null)) {
+          child.end();
+          child.fail(new Error(NOT_HANDED_OVER));
           break;
         }
         child.started = true;
         child.emit("spawn");
         break;
-      case "exit":
-        launcher.children.delete(event.id);
-        syncRef(launcher);
-        if (!child.settled) child.exit(event.code, event.signal);
-        break;
       case "error":
-        if (child.pid !== undefined || child.settled) break;
         launcher.children.delete(event.id);
         syncRef(launcher);
-        child.fail(Object.assign(new Error(event.error.message), event.error));
+        if (!child.settled) child.fail(Object.assign(new Error(event.error.message), event.error));
         break;
     }
+  };
+
+  // Whoever waits for it to start, or for a command to start or end, waits for as long as it says
+  // nothing. It is silent at two checks in a row: before the first, this server may have been too
+  // busy to read an answer, or suspended, and it reads that between the two.
+  const supervise = (launcher: Launcher, wasSilent = false) => {
+    const { heard } = launcher;
+    tell(launcher, { type: "ping" });
+    setTimeout(
+      () => {
+        if (!launcher.worker.connected) return;
+        const isSilent = launcher.heard === heard;
+        if (!isSilent || !wasSilent) return supervise(launcher, isSilent);
+        kill(launcher);
+        // One stuck in the kernel does not end yet.
+        settle(launcher, "The process launcher did not respond.");
+      },
+      Duration.toMillis(silenceLimit) / 2,
+    ).unref();
   };
 
   const launch = (): Launcher | undefined => {
@@ -295,77 +385,57 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
       worker,
       children: new Map(),
       ready: Deferred.makeUnsafe(),
-      closed: false,
+      ended: Deferred.makeUnsafe(),
       heard: 0,
     };
     worker.unref();
-    worker.channel?.unref();
+    worker.on("error", () => retire(launcher));
+    // Node gives one it had no descriptors for no channel, so nothing would ever tell of its end.
+    if (worker.channel === undefined) {
+      retire(launcher);
+      return undefined;
+    }
     worker.on("message", (event: LauncherEvent, socket: NodeNet.Socket | undefined) =>
       onEvent(launcher, event, socket),
     );
-    worker.on("error", () => close(launcher));
-    worker.once("disconnect", () => close(launcher));
-    worker.once("exit", () => close(launcher));
+    worker.once("exit", () => retire(launcher));
+    worker.once("disconnect", () => {
+      settle(launcher, "The process launcher exited.");
+      launchers.delete(launcher);
+      Deferred.doneUnsafe(launcher.ended, Exit.void);
+    });
+    launchers.add(launcher);
+    supervise(launcher);
     current = launcher;
     return launcher;
   };
 
-  const spawnProcess = (
-    command: string,
-    commandArgs: ReadonlyArray<string>,
-    options: NodeChildProcess.SpawnOptions,
-  ): NodeChildProcessSpawner.SpawnedChildProcess => {
-    const launcher = current;
-    // Lost or replaced between the readiness check and the spawn; rare enough to fork for.
-    if (
-      launcher === undefined ||
-      launcher.closed ||
-      !Deferred.isDoneUnsafe(launcher.ready) ||
-      !isHostable(options.stdio)
-    ) {
-      return NodeChildProcess.spawn(command, [...commandArgs], options);
-    }
+  /** Starts a command as the server's own child. A stopped server, which could not end it, does not. */
+  const startItself: StartProcess = (command, commandArgs, options) => {
+    if (!shutDown) return NodeChildProcess.spawn(command, [...commandArgs], options);
+    const child = new HostedChild(options);
+    process.nextTick(() => child.fail(new Error("The server stopped.")));
+    return child;
+  };
+
+  // Decided here alone, as the launcher or the server may end while a command is looked up.
+  const startHosted: StartProcess = (command, commandArgs, options) => {
+    const launcher = isHostable(options.stdio) ? launch() : undefined;
+    if (launcher === undefined) return startItself(command, commandArgs, options);
     const id = ++nextId;
-    const child = new HostedChild(launcher, options.stdio);
+    const child = new HostedChild(options);
     launcher.children.set(id, child);
     syncRef(launcher);
-    const request: LauncherSpawnRequest = {
+    tell(launcher, {
       type: "spawn",
       id,
       command,
       args: commandArgs,
       // The launcher runs in `/` with its own environment; children inherit the server's.
       options: { ...options, cwd: options.cwd ?? process.cwd(), env: options.env ?? process.env },
-    };
-    launcher.worker.send(request, (error) => {
-      if (error) close(launcher);
     });
-    // The native spawner waits for the reply uninterruptibly, so a hung launcher must not hold it.
-    // Hung means silent for a whole window; replies queued behind a busy server count once read.
-    const watch = (heard: number) =>
-      setTimeout(
-        () =>
-          setImmediate(() => {
-            if (child.started || child.settled) return;
-            if (launcher.heard === heard) close(launcher, true);
-            else watch(launcher.heard);
-          }),
-        Duration.toMillis(replyTimeout),
-      ).unref();
-    watch(launcher.heard);
     return child;
   };
-
-  // The trampoline keeps a hung cwd or PATH entry from stalling the launcher, and with it every command.
-  // Fresh: the server has already built this layer around the forking spawner.
-  const hosted = Context.get(
-    yield* Layer.build(
-      Layer.fresh(NonBlockingSpawner.layer).pipe(
-        Layer.provide(NodeChildProcessSpawner.layerWithSpawn(spawnProcess)),
-      ),
-    ),
-    ChildProcessSpawner.ChildProcessSpawner,
-  );
 
   const warnUnavailable = Effect.suspend(() => {
     if (!unavailable || warned || shutDown) return Effect.void;
@@ -373,37 +443,80 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
     return Effect.logWarning("The process launcher did not start; commands fork the server.");
   });
 
-  const isReady = Effect.suspend(() => {
+  // A command given to a launcher that never starts fails, so it waits until it has or cannot.
+  const awaitLauncher = Effect.suspend(() => {
     const launcher = launch();
-    if (launcher === undefined) return Effect.as(warnUnavailable, false);
-    return Deferred.await(launcher.ready).pipe(
-      Effect.timeoutOption(READY_TIMEOUT),
-      Effect.map(Option.getOrElse(() => false)),
-      Effect.tap((ready) => {
-        if (ready) return Effect.void;
-        close(launcher);
-        return warnUnavailable;
-      }),
-    );
-  });
+    return launcher === undefined ? Effect.void : Deferred.await(launcher.ready);
+  }).pipe(Effect.andThen(warnUnavailable));
 
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
+  const path = yield* Path.Path;
+  // The launcher is asked for a command only when all it said about the one before has been read. So
+  // a pid goes out as its command starts, and is not lost in the launcher behind other messages.
+  // The start itself cannot be cancelled, so whatever may take long comes before it.
+  const turn = yield* Semaphore.make(1);
+  const inTurn = Layer.effect(
+    ChildProcessSpawner.ChildProcessSpawner,
+    Effect.map(ChildProcessSpawner.ChildProcessSpawner, ({ spawn }) =>
+      ChildProcessSpawner.make((command) =>
+        Effect.scopedWith((turnScope) =>
+          checkCwds(path, command).pipe(
+            Effect.andThen(Scope.provide(turn.takeScoped(1), turnScope)),
+            Effect.andThen(awaitLauncher),
+            beforeStart,
+            Effect.andThen(spawn(command)),
+          ),
+        ),
+      ),
+    ),
+  ).pipe(
+    Layer.provide(NodeChildProcessSpawner.layerWithSpawn(startHosted)),
+    // It would check the folder in turn, where a hung mount holds up every command.
+    Layer.updateService(FileSystem.FileSystem, (fs) => ({ ...fs, access: () => Effect.void })),
+  );
+
+  // The look-up keeps a hung cwd or PATH entry from stalling the launcher, and with it every command.
+  // Fresh: the server has already built this layer around the forking spawner.
+  const withLookUp = (spawner: typeof NodeChildProcessSpawner.layer) =>
+    Effect.map(
+      Layer.build(Layer.fresh(NonBlockingSpawner.layer).pipe(Layer.provide(spawner))),
+      Context.get(ChildProcessSpawner.ChildProcessSpawner),
+    );
+  const hosted = yield* withLookUp(inTurn);
+  const outliving = yield* withLookUp(NodeChildProcessSpawner.layerWithSpawn(startItself));
+
+  yield* Effect.addFinalizer(
+    Effect.fnUntraced(function* () {
       shutDown = true;
-      if (current) close(current);
+      const stopping = [...launchers];
+      const ended = Effect.forEach(stopping, (launcher) => Deferred.await(launcher.ended)).pipe(
+        Effect.timeoutOption(STOP_TIMEOUT),
+      );
+      for (const launcher of stopping) {
+        // Before any wait, during which the server may be killed.
+        settle(launcher, "The server stopped.");
+        // Only it can end a command whose pid the server has not read.
+        if (launcher.children.size > 0) tell(launcher, { type: "stop" });
+        else launcher.worker.kill("SIGKILL");
+      }
+      if (Option.isSome(yield* ended)) return;
+      for (const launcher of stopping) launcher.worker.kill("SIGKILL");
+      yield* ended;
     }),
   );
   // Start while the server is still small; the launcher's own fork is the last full-size one.
   launch();
   const spawner = ChildProcessSpawner.make((command) =>
-    Effect.flatMap(isReady, (ready) => (ready ? hosted : fallback).spawn(command)),
+    Effect.gen(function* () {
+      if (yield* OutlivesServer) return yield* outliving.spawn(command);
+      return refuseUnref(yield* hosted.spawn(command));
+    }),
   );
   return Context.make(ChildProcessSpawner.ChildProcessSpawner, spawner).pipe(
     Context.add(ProcessLauncher, { currentPid: Effect.sync(() => current?.worker.pid) }),
   );
 });
 
-/** Replaces the ChildProcessSpawner in context, which stays the fallback when the launcher cannot start. */
+/** Replaces the ChildProcessSpawner in context, on Linux. */
 export const layer = Layer.effectContext(make());
 
 /** The server's one spawner: memoized, so every build site shares a single launcher. */

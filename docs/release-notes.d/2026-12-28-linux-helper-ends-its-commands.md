@@ -1,0 +1,5 @@
+## 2026-12-28 — On Linux, commands are cleaned up more reliably when the server or its helper ends
+
+- On Linux, T3.CodeShip can start commands through a small helper process. When that helper ended or hung, or the server stopped or crashed just as a command started, the command could go on running with nobody to end it. The server and the helper now watch each other, and either one ends the commands the other leaves behind. A command that is cancelled while it waits to start no longer starts, and one that was still waiting when the server began to stop has ended by the time the server has stopped. An editor you opened from T3.CodeShip still keeps running.
+- Three rare cases stay open. A command can still go on if the helper dies in the instant between starting it and noting its process ID, or if something kills the server and the helper at the same moment. The same can happen if the server crashes while the helper is frozen, until the helper goes on.
+- The server does not use this helper at the moment, because of a mistake from late November that a separate change corrects. This one comes first, so that commands are safe with the helper from the start.

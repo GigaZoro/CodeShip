@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the launcher loads only Node builtins so it starts in milliseconds.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - the launcher loads only Node builtins so it starts in milliseconds.
 import * as NodeChildProcess from "node:child_process";
 import type * as NodeNet from "node:net";
 
@@ -10,6 +10,16 @@ export interface LauncherSpawnRequest {
   readonly options: NodeChildProcess.SpawnOptions;
 }
 
+/**
+ * `ping` asks for an `alive`. `exits-read` tells that the last `exits` was read. `stop` ends the
+ * launcher and every command it runs.
+ */
+export interface LauncherSignal {
+  readonly type: "ping" | "exits-read" | "stop";
+}
+
+type LauncherRequest = LauncherSpawnRequest | LauncherSignal;
+
 export interface LauncherError {
   readonly message: string;
   readonly code?: string | undefined;
@@ -18,19 +28,27 @@ export interface LauncherError {
   readonly path?: string | undefined;
 }
 
-/** Per child, in order: `pid`, `stdio` per piped fd (carrying its socket), `spawn`, then `exit`; or `error`. */
+interface LauncherExit {
+  readonly id: number;
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
+/**
+ * Per child, in order: `pid`, `stdio` per piped fd (carrying its socket), `spawn`, then its part of
+ * an `exits`; or `error`.
+ */
 export type LauncherEvent =
-  | { readonly type: "ready" }
+  | { readonly type: "ready" | "alive" }
   | { readonly type: "pid"; readonly id: number; readonly pid: number }
   | { readonly type: "stdio"; readonly id: number; readonly fd: number }
   | { readonly type: "spawn"; readonly id: number }
-  | {
-      readonly type: "exit";
-      readonly id: number;
-      readonly code: number | null;
-      readonly signal: NodeJS.Signals | null;
-    }
+  | { readonly type: "exits"; readonly exits: ReadonlyArray<LauncherExit> }
   | { readonly type: "error"; readonly id: number; readonly error: LauncherError };
+
+const SERVER_CHECK_MS = 200;
+// Some 5 KB, of the 200 KB or 170 messages that a channel holds.
+const EXITS_PER_MESSAGE = 100;
 
 // Leaves out spawnargs; the server's spawner redacts its own copy.
 const toLauncherError = (cause: unknown): LauncherError => {
@@ -56,13 +74,11 @@ export function runProcessLauncher(): void {
     process.exitCode = 1;
     return;
   }
-  const send = (event: LauncherEvent, socket?: NodeNet.Socket) =>
-    channel(event, socket, undefined, () => {});
   const children = new Map<number, NodeChildProcess.ChildProcess>();
 
   // Group signals target the server; this process exits when the server's channel closes.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
-  process.on("disconnect", () => {
+  const stop = () => {
     for (const child of children.values()) {
       try {
         // oxlint-disable-next-line t3code/no-raw-process-group-signal -- worker deletes each child on exit, so its leader still owns the group
@@ -72,17 +88,42 @@ export function runProcessLauncher(): void {
       }
     }
     process.exit(0);
-  });
+  };
+  process.on("disconnect", stop);
+  // A server that misses an event would wait for it, so it gets the end of the channel instead.
+  const send = (event: LauncherEvent, sent?: () => void) =>
+    channel(event, undefined, undefined, (error) => {
+      if (error) stop();
+      sent?.();
+    });
 
-  process.on("message", (request: LauncherSpawnRequest) => {
-    const { id } = request;
+  // One message at a time, so that a server that reads nothing leaves room for a command's pid: one
+  // that does not fit waits in this process, and is lost if it dies.
+  const exits: Array<LauncherExit> = [];
+  let areExitsUnread = false;
+  const reportExits = () => {
+    areExitsUnread = exits.length > 0;
+    if (areExitsUnread) send({ type: "exits", exits: exits.splice(0, EXITS_PER_MESSAGE) });
+  };
+
+  const start = ({ id, command, args, options }: LauncherSpawnRequest) => {
     let child: NodeChildProcess.ChildProcess;
     try {
-      child = NodeChildProcess.spawn(request.command, [...request.args], request.options);
+      child = NodeChildProcess.spawn(command, [...args], options);
     } catch (cause) {
       send({ type: "error", id, error: toLauncherError(cause) });
       return;
     }
+    child.on("error", (cause) => {
+      // A running one has an error only when it may not be signalled, once the server is gone.
+      if (child.pid !== undefined) return;
+      send({ type: "error", id, error: toLauncherError(cause) });
+    });
+    // Its error says why, later. One that failed for want of descriptors has no stdio at all.
+    if (child.pid === undefined) return;
+    children.set(id, child);
+    // Before all else: once it is written, the server can end the child if this process dies.
+    send({ type: "pid", id, pid: child.pid });
     const stdio = child.stdio.map((socket) => socket as NodeNet.Socket | null);
     // The server reads and writes these pipes itself, so no byte may be consumed here.
     for (const socket of stdio) if (socket) stopReading(socket);
@@ -91,23 +132,38 @@ export function runProcessLauncher(): void {
     child.stdout = null;
     child.stderr = null;
     child.stdio.fill(null);
-    child.on("error", (cause) => {
-      if (child.pid === undefined) for (const socket of stdio) socket?.destroy();
-      send({ type: "error", id, error: toLauncherError(cause) });
+    stdio.forEach((socket, fd) => {
+      // One that is not sent fails this command alone: `spawn` shows the server that it is missing.
+      if (socket)
+        channel({ type: "stdio", id, fd } satisfies LauncherEvent, socket, undefined, () => {});
     });
-    child.once("spawn", () => {
-      children.set(id, child);
-      // First, so the server can kill the child if this process dies while handing over its pipes.
-      send({ type: "pid", id, pid: child.pid! });
-      stdio.forEach((socket, fd) => {
-        if (socket) send({ type: "stdio", id, fd }, socket);
-      });
-      send({ type: "spawn", id });
-    });
+    // Node holds back all it sends behind a pipe until the server has taken that pipe. It holds back
+    // "disconnect" as well, for good once the server is gone.
+    const serverCheck = setInterval(() => {
+      if (!process.connected) stop();
+    }, SERVER_CHECK_MS);
+    send({ type: "spawn", id }, () => clearInterval(serverCheck));
     child.once("exit", (code, signal) => {
       children.delete(id);
-      send({ type: "exit", id, code, signal });
+      exits.push({ id, code, signal });
+      if (!areExitsUnread) reportExits();
     });
+  };
+
+  process.on("message", (request: LauncherRequest) => {
+    switch (request.type) {
+      case "spawn":
+        start(request);
+        break;
+      case "ping":
+        send({ type: "alive" });
+        break;
+      case "exits-read":
+        reportExits();
+        break;
+      case "stop":
+        stop();
+    }
   });
   send({ type: "ready" });
 }
