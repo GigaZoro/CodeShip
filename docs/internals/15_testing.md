@@ -56,6 +56,7 @@ Rules for writing tests, and for asking for them in review.
   ```
 
 - A test whose component measures itself imports `~/index.css`. Without it `absolute` and `flex-1` do nothing, so an overlay pushes the page apart and the component reacts to a size it never has in the app, often only on a slow runner.
+- A test that an object is released polls: collect with `HeapProfiler.collectGarbage`, then read its `WeakRef`, inside `expect.poll`. One collection can miss an object the browser is only just done with; a leaked one survives them all.
 - A test that mounts `lazy()` components imports them statically at the top of the file. Otherwise its timed wait includes one dev-server round trip per import level, which fails on a congested runner. `expectNoColdModules()` from `apps/web/test/coldModules.ts` enforces this in a file that calls it.
 
 ## Traps
