@@ -1847,6 +1847,30 @@ describe("cachedTestTasks", () => {
       expect(await hits()).toBe(0);
     }));
 
+  it("reuses cached check:changed test groups across sign-in tokens and a slot wrapper's worker count", () =>
+    withFixture(async ({ write, runChanged, hits }) => {
+      const names = [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GITHUB_TOKEN",
+        "AGENT_HEAVY_RUN_TOKEN",
+        "VITEST_MAX_WORKERS",
+      ];
+      // A test that could read a value outside the key would be replayed for a value it never saw.
+      await write(
+        "env.test.ts",
+        `import { expect, it } from "vite-plus/test";
+it("receives none of them", () => {
+  expect(${JSON.stringify(names)}.filter((name) => name in process.env)).toEqual([]);
+});
+`,
+      );
+      const env = (value: string) => Object.fromEntries(names.map((name) => [name, value]));
+      expect(await runChanged(["env.test.ts"], env("1"))).toBe(0);
+      expect(await hits()).toBe(0);
+      expect(await runChanged(["env.test.ts"], env("2"))).toBe(0);
+      expect(await hits()).toBe(1);
+    }));
+
   it("gives check:changed's test groups the Windows job's report files outside the cache key", () =>
     withFixture(async ({ directory, write, runChanged, hits }) => {
       await write(

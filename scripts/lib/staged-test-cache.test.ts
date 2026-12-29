@@ -8,7 +8,12 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 
-import { PARTITION_BYTES_LIMIT, stageTestCache, testCachePartition } from "./staged-test-cache.ts";
+import {
+  PARTITION_BYTES_LIMIT,
+  rolloverKeptBytes,
+  stageTestCache,
+  testCachePartition,
+} from "./staged-test-cache.ts";
 
 const withTempDir = Effect.acquireRelease(
   Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "staged-test-cache-"))),
@@ -63,14 +68,17 @@ const readViteCacheDb = (file: string) => {
 };
 
 describe("staged-test-cache", () => {
-  it.effect("keeps a full-repo cache below the 1 GiB partition limit without rolling over", () =>
+  it.effect("keeps what one full-repo run wrote, now and after the next rollover", () =>
     Effect.gen(function* () {
-      assert.isAtLeast(PARTITION_BYTES_LIMIT, 1024 * 1024 * 1024);
       const partitions = NodePath.join(yield* withTempDir, "tests");
       const oldPartition = NodePath.join(partitions, "install.0");
-      createViteCacheDb(oldPartition, "v23", [
+      const file = createViteCacheDb(oldPartition, "v23", [
         { task: "task-1", key: "entry-1", value: Buffer.alloc(64 * 1024, 0x41) },
       ]);
+      // The largest partition one full run has filled: 868 groups, each entry listing its inputs.
+      const fullRunBytes = 2050 * 1024 * 1024;
+      NodeFS.truncateSync(file, fullRunBytes);
+      assert.isAtLeast(rolloverKeptBytes(PARTITION_BYTES_LIMIT), fullRunBytes);
 
       const selected = yield* testCachePartition(partitions, "install");
       assert.strictEqual(selected, oldPartition);
@@ -103,10 +111,7 @@ describe("staged-test-cache", () => {
         const sourceBytes = NodeFS.statSync(sourceFile).size;
         assert.isAbove(sourceBytes, 150 * 1024);
 
-        // Trigger rollover with limit slightly below sourceBytes (~170 KiB) so target budget
-        // (~85 KiB) fits all 4 active entries (~80 KiB) or the newest active ones, prioritizing
-        // active task_fingerprints entries over unreferenced stale entries even when a stale
-        // entry has a higher rowid.
+        // What a rollover keeps (~135 KiB) fits all 4 active entries (~80 KiB) and 2 stale ones.
         const limit = sourceBytes;
         const next = yield* testCachePartition(partitions, "install", limit);
         assert.strictEqual(next, NodePath.join(partitions, "install.1"));
@@ -122,8 +127,15 @@ describe("staged-test-cache", () => {
 
         const { entries, fingerprints } = readViteCacheDb(nextFile);
         const keptKeys = entries.map((entry) => entry.key);
-        // Active task entries are prioritized over stale-newest despite stale-newest having higher rowid.
-        assert.deepStrictEqual(keptKeys, ["active-a", "active-b", "active-c", "active-d"]);
+        // Active entries go before stale ones: active-a stays, and the newer stale-mid does not.
+        assert.deepStrictEqual(keptKeys, [
+          "active-a",
+          "active-b",
+          "active-c",
+          "stale-recent-1",
+          "active-d",
+          "stale-newest",
+        ]);
         // Relative recency order (rowid ASC) is preserved across rollover.
         assert.deepStrictEqual(
           fingerprints.map((fp) => [fp.task, fp.entryKey]),
@@ -161,7 +173,7 @@ describe("staged-test-cache", () => {
 
         const { entries, fingerprints } = readViteCacheDb(NodePath.join(next!, "v23", "cache.db"));
         const keptKeySet = new Set(entries.map((entry) => entry.key));
-        // Only the newest entries that fit in ~50% of limit are retained.
+        // Only the newest entries that fit in what a rollover keeps are retained.
         assert.isAbove(entries.length, 0);
         assert.isBelow(entries.length, 4);
         assert.isTrue(keptKeySet.has("entry-4"));
@@ -188,7 +200,7 @@ describe("staged-test-cache", () => {
           { key: "branch-new", value: payload("3") },
           { key: "branch-newest", value: payload("4") },
         ]);
-        // ~100 KiB source -> target budget ~50 KiB fits active-a (~20 KiB) + branch-newest (~20 KiB).
+        // Of a ~100 KiB source, active-a and the newest of the others fit; branch-old does not.
         const limit = NodeFS.statSync(sourceFile).size;
         const next = yield* testCachePartition(partitions, "install", limit);
         assert.strictEqual(next, NodePath.join(partitions, "install.1"));

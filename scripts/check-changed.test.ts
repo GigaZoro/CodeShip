@@ -6983,7 +6983,10 @@ const stateChangesWithMode = (
     NodeFS.mkdirSync(objects);
     const state = Effect.suspend(() =>
       checkoutState({ root, objects, tree: workingTree(root, objects) }),
-    ).pipe(Effect.provide(NodeServices.layer));
+    ).pipe(
+      Effect.map(({ hash }) => hash),
+      Effect.provide(NodeServices.layer),
+    );
     const before = yield* state;
     expect(yield* state).toBe(before);
     NodeFS.chmodSync(tool, mode);
@@ -7006,7 +7009,10 @@ it.effect("keys the checkout state on the checked tree's link targets, not on it
     NodeFS.mkdirSync(objects);
     const state = Effect.suspend(() =>
       checkoutState({ root, objects, tree: workingTree(root, objects) }),
-    ).pipe(Effect.provide(NodeServices.layer));
+    ).pipe(
+      Effect.map(({ hash }) => hash),
+      Effect.provide(NodeServices.layer),
+    );
     const before = yield* state;
     git("commit", "--allow-empty", "-m", "same tree");
     expect(yield* state).toBe(before);
@@ -7036,12 +7042,21 @@ describe.skipIf(isWindowsHost)("checkoutState", () => {
     ([kind, mode, fileMode, name]) => stateChangesWithMode(kind, mode, fileMode, name),
   );
 
-  it.effect("leaves out the .t3 home, where a running dev server's agents write programs", () =>
+  it.effect.each([
+    [
+      "the .t3 home, where a running dev server's agents write programs",
+      ".t3/homes/codex/tmp/tool",
+    ],
+    [
+      "the resource monitor's build output, which the first dev server writes",
+      "native/resource-monitor/target/release/build/probe/build-script-build",
+    ],
+  ])("leaves out %s", ([, written]) =>
     Effect.gen(function* () {
       isolateGit();
       const project = yield* Effect.acquireDisposable(Effect.sync(() => fixture({})));
       const { git, root, write } = project;
-      write(".gitignore", ".t3\n");
+      write(".gitignore", ".t3\nnative/**/target/\n");
       git("add", ".gitignore");
       git("commit", "-m", "ignore");
       const objects = NodePath.join(root, ".git", "checked-objects");
@@ -7050,9 +7065,13 @@ describe.skipIf(isWindowsHost)("checkoutState", () => {
         checkoutState({ root, objects, tree: workingTree(root, objects) }),
       ).pipe(Effect.provide(NodeServices.layer));
       const before = yield* state;
-      write(".t3/provider-homes/codex/tmp/tool.sh", "#!/bin/sh\n");
-      NodeFS.chmodSync(NodePath.join(root, ".t3/provider-homes/codex/tmp/tool.sh"), 0o755);
-      expect(yield* state).toBe(before);
+      write(written, "#!/bin/sh\n");
+      NodeFS.chmodSync(NodePath.join(root, written), 0o755);
+      expect(yield* state).toStrictEqual(before);
+      const source = "native/resource-monitor/build.sh";
+      write(source, "#!/bin/sh\n");
+      NodeFS.chmodSync(NodePath.join(root, source), 0o755);
+      expect([...(yield* state).executables.keys()]).toEqual([source]);
     }),
   );
 
@@ -7323,7 +7342,28 @@ it.skipIf(isWindowsHost)(
 
     const result = project.run();
     expect(result.status, result.stdout + result.stderr).toBe(1);
-    expect(summaryOf(result.stdout)).toContain("the checkout's file modes or untracked names");
+    expect(summaryOf(result.stdout)).toContain(".env.tool (execute bits 111, now none)");
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "names an executable a test leaves in an ignored folder when it discards the results",
+  () => {
+    using project = launcherFixture();
+    project.write(
+      "fixture.test.ts",
+      `import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+       import { it } from "vite-plus/test";
+       it("leaves a tool behind", () => {
+         mkdirSync("records", { recursive: true });
+         writeFileSync("records/made.sh", "#!/bin/sh\\n");
+         chmodSync("records/made.sh", 0o755);
+       });`,
+    );
+
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(summaryOf(result.stdout)).toContain("records/made.sh (execute bits none, now 111)");
   },
 );
 
