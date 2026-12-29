@@ -69,7 +69,8 @@ const withFakeSystemd = <A, E>(
     readonly scope: Effect.Success<typeof make>;
     readonly units: Map<string, FakeUnit>;
     readonly calls: ReadonlyArray<ReadonlyArray<string>>;
-    readonly failingVerbs: Set<string>;
+    /** systemctl verbs that fail, each with the reason it prints. */
+    readonly failingVerbs: Map<string, string>;
     readonly stateDir: string;
     readonly cgroupRoot: string;
     readonly agentPath: string;
@@ -116,7 +117,9 @@ const withFakeSystemd = <A, E>(
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
     let scopesBroken = false;
-    const failingVerbs = new Set(setPropertyFails ? ["set-property"] : []);
+    const failingVerbs = new Map<string, string>();
+    if (showFails) failingVerbs.set("show", "");
+    if (setPropertyFails) failingVerbs.set("set-property", "");
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
       stdout,
       stderr: "",
@@ -143,8 +146,8 @@ const withFakeSystemd = <A, E>(
             return output("", 1);
           }
           const [, verb, unit = ""] = args;
-          if (failingVerbs.has(verb!)) return output("", 1);
-          if (showFails && verb === "show") return output("", 1);
+          const refusal = failingVerbs.get(verb!);
+          if (refusal !== undefined) return { ...output("", 1), stderr: refusal };
           if (stopFails && verb === "stop") {
             return {
               ...output(""),
@@ -153,6 +156,16 @@ const withFakeSystemd = <A, E>(
             };
           }
           if (verb === "reset-failed") units.delete(unit);
+          if (verb === "set-property") {
+            const slice = args[3]!;
+            const cpuWeight = args.find((arg) => arg.startsWith("CPUWeight="))?.split("=")[1];
+            if (cpuWeight !== undefined) {
+              units.set(slice, {
+                ...(units.get(slice) ?? { activeState: "active", result: "success" }),
+                cpuWeight,
+              });
+            }
+          }
           if (verb !== "show") return output("");
           const state = units.get(unit);
           return output(
@@ -789,6 +802,144 @@ describe("AgentScope service", () => {
     },
   );
 
+  it.effect(
+    "raises the shared slice's CPUWeight at the next launch only when its configured weight is lower",
+    () =>
+      withFakeSystemd(
+        ({ scope, calls, cgroupRoot, failingVerbs, units }) =>
+          Effect.gen(function* () {
+            const parentGroup = NodePath.join(
+              cgroupRoot,
+              "user.slice/user-1001.slice/user@1001.service/app.slice/app-t3code.slice",
+            );
+            NodeFS.mkdirSync(parentGroup, { recursive: true });
+            const launchAt = Effect.fn(function* (cpuWeight: string, liveWeight = cpuWeight) {
+              units.set("app-t3code.slice", {
+                activeState: "active",
+                result: "success",
+                cpuWeight,
+              });
+              NodeFS.writeFileSync(NodePath.join(parentGroup, "cpu.weight"), `${liveWeight}\n`);
+              const before = calls.length;
+              yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+              return parentSliceWrites(calls.slice(before));
+            });
+            expect(yield* launchAt("100")).toEqual([]);
+            expect(yield* launchAt("10")).toEqual([["CPUWeight=100"]]);
+            expect(yield* launchAt("200")).toEqual([]);
+            // While systemd starts up, StartupCPUWeight replaces the configured weight in the cgroup.
+            expect(yield* launchAt("200", "10")).toEqual([]);
+            expect(yield* launchAt("10", "200")).toEqual([["CPUWeight=100"]]);
+            expect(yield* launchAt("idle", "0")).toEqual([]);
+
+            failingVerbs.set("set-property", "");
+            expect(yield* launchAt("10")).toEqual([["CPUWeight=100"]]);
+            failingVerbs.delete("set-property");
+            expect(yield* launchAt("10")).toEqual([["CPUWeight=100"]]);
+          }),
+        {
+          selfCgroup: SERVICE_CGROUP,
+          selfCpuWeight: "1000\n",
+        },
+      ),
+  );
+
+  it.effect(
+    "gives an unset shared slice its default CPUWeight at the next launch when the server's own weight is unknown",
+    () =>
+      withFakeSystemd(
+        ({ scope, calls, units }) =>
+          Effect.gen(function* () {
+            const launchAt = Effect.fn(function* (cpuWeight?: string) {
+              units.set("app-t3code.slice", {
+                activeState: "active",
+                result: "success",
+                ...(cpuWeight === undefined ? {} : { cpuWeight }),
+              });
+              const before = calls.length;
+              yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+              return parentSliceWrites(calls.slice(before));
+            });
+            expect(yield* launchAt()).toEqual([["CPUWeight=10"]]);
+            expect(yield* launchAt("5")).toEqual([]);
+            expect(yield* launchAt("100")).toEqual([]);
+            expect(yield* launchAt("idle")).toEqual([]);
+          }),
+        { selfCgroup: "0::/user.slice/user-1001.slice/session-3.scope\n" },
+      ),
+  );
+
+  it.effect.each([
+    { label: "known", selfCpuWeight: "1000\n", expected: "CPUWeight=100" },
+    { label: "unknown", selfCpuWeight: undefined, expected: "CPUWeight=10" },
+  ])(
+    "sets the shared slice's CPUWeight at the next launch after the start could not read it (own weight $label)",
+    ({ selfCpuWeight, expected }) =>
+      withFakeSystemd(
+        ({ scope, calls, failingVerbs }) =>
+          Effect.gen(function* () {
+            const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+            yield* launch;
+            expect(parentSliceWrites(calls)).toEqual([["IOWeight=10", "TasksMax=25%"]]);
+            failingVerbs.delete("show");
+            yield* launch;
+            yield* launch;
+            expect(parentSliceWrites(calls).slice(1)).toEqual([[expected]]);
+          }),
+        { selfCgroup: SERVICE_CGROUP, selfCpuWeight, showFails: true },
+      ),
+  );
+
+  it.effect("logs a refused slice limit once per reason while every launch retries it", () => {
+    const refusals: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => {
+      const [text, details] = Array.isArray(message) ? message : [message];
+      if (text === "Could not set resource limits on an agents slice") refusals.push(details);
+    });
+    return withFakeSystemd(
+      ({ scope, calls, failingVerbs, units }) =>
+        Effect.gen(function* () {
+          const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          const takeRefusals = () => refusals.splice(0);
+          const parent = (stderr: string) =>
+            expect.objectContaining({ slice: "app-t3code.slice", stderr });
+          const agents = (stderr: string) =>
+            expect.objectContaining({ slice: "app-t3code-agents.slice", stderr });
+          expect(takeRefusals()).toEqual([agents(""), parent("")]);
+
+          const before = calls.length;
+          yield* launch;
+          yield* launch;
+          const retries = calls.slice(before).filter(([, verb]) => verb === "set-property");
+          expect(retries.map(([, , , slice]) => slice)).toEqual([
+            "app-t3code-agents.slice",
+            "app-t3code.slice",
+            "app-t3code-agents.slice",
+            "app-t3code.slice",
+          ]);
+          expect(takeRefusals()).toEqual([]);
+
+          failingVerbs.set("set-property", "Access denied");
+          yield* launch;
+          yield* launch;
+          expect(takeRefusals()).toEqual([agents("Access denied"), parent("Access denied")]);
+
+          failingVerbs.delete("set-property");
+          yield* launch;
+          units.set("app-t3code.slice", {
+            activeState: "active",
+            result: "success",
+            cpuWeight: "10",
+          });
+          failingVerbs.set("set-property", "Access denied");
+          yield* launch;
+          yield* launch;
+          expect(takeRefusals()).toEqual([parent("Access denied")]);
+        }),
+      { selfCgroup: SERVICE_CGROUP, selfCpuWeight: "1000\n", setPropertyFails: true },
+    ).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+  });
+
   it.effect("follows a live memory change at the next launch", () => {
     memory.total = 16 * GiB;
     return withFakeSystemd(({ scope, calls, failingVerbs }) =>
@@ -806,7 +957,7 @@ describe("AgentScope service", () => {
 
         // A VM balloon or `pct set --memory` grows RAM while the server keeps running.
         memory.total = 22 * GiB;
-        failingVerbs.add("set-property");
+        failingVerbs.set("set-property", "");
         yield* launch;
         yield* launch;
         failingVerbs.delete("set-property");

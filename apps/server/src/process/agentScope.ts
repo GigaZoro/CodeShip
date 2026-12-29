@@ -275,6 +275,9 @@ export const make = Effect.gen(function* () {
         yield* Effect.logInfo("Agent scopes are off: no systemd user manager");
         return undefined;
       }
+      // Every launch retries a refused limit, so a lasting refusal warns once per slice and
+      // reason until a write to that slice works again.
+      const warnedRefusals = new Map<string, string | undefined>();
       const setProperties = Effect.fn("agentScope.setProperties")(function* (
         slice: string,
         properties: ReadonlyArray<string>,
@@ -286,11 +289,17 @@ export const make = Effect.gen(function* () {
           slice,
           ...properties,
         ]);
-        if (result._tag === "Some" && result.value.code === 0) return true;
+        if (result._tag === "Some" && result.value.code === 0) {
+          warnedRefusals.delete(slice);
+          return true;
+        }
+        const stderr = result._tag === "Some" ? result.value.stderr.trim() : undefined;
+        if (warnedRefusals.has(slice) && warnedRefusals.get(slice) === stderr) return false;
+        warnedRefusals.set(slice, stderr);
         yield* Effect.logWarning("Could not set resource limits on an agents slice", {
           slice,
           properties,
-          stderr: result._tag === "Some" ? result.value.stderr.trim() : undefined,
+          stderr,
         });
         return false;
       });
@@ -341,14 +350,26 @@ export const make = Effect.gen(function* () {
         serverWeight === undefined
           ? undefined
           : Math.max(DEFAULT_AGENTS_PARENT_CPU_WEIGHT, Math.floor(serverWeight / 10));
-      const parentWeight = parentCpuWeightToSet(
-        yield* run(systemctl, ["--user", "show", AGENTS_PARENT_SLICE, "--property=CPUWeight"]),
-        wantedWeight,
-      );
+      const readParentWeightToSet = run(systemctl, [
+        "--user",
+        "show",
+        AGENTS_PARENT_SLICE,
+        "--property=CPUWeight",
+      ]).pipe(Effect.map((shown) => parentCpuWeightToSet(shown, wantedWeight)));
+      const parentWeight = yield* readParentWeightToSet;
       const parentApplied = yield* setProperties(AGENTS_PARENT_SLICE, [
         ...(parentWeight === undefined ? [] : [`CPUWeight=${parentWeight}`]),
         ...AGENTS_PARENT_BASE_PROPERTIES,
       ]);
+      // Servers that start or launch together can each read the shared slice before the other
+      // writes it, leaving the lower weight, and a start can fail to read it, so every launch
+      // decides again. The cgroup's live weight cannot decide this: StartupCPUWeight replaces it
+      // while systemd starts up.
+      const applyParentCpuWeight = Effect.gen(function* () {
+        const weight = yield* readParentWeightToSet;
+        if (weight === undefined) return;
+        yield* setProperties(AGENTS_PARENT_SLICE, [`CPUWeight=${weight}`]);
+      });
       yield* Effect.logInfo("Agent scopes are on", {
         slice: AGENT_SLICE,
         parentCpuWeight:
@@ -369,6 +390,7 @@ export const make = Effect.gen(function* () {
         runtimeDir,
         supportsOomPolicy,
         applyMemoryLimits,
+        applyParentCpuWeight,
         // Without scope OOMPolicy, a cap would kill one process and leave its agent running.
         capsScopes: memoryPolicy !== "host-managed" && supportsOomPolicy,
       };
@@ -716,6 +738,7 @@ export const make = Effect.gen(function* () {
         return agentScopeCommand({ command: resolved, args });
       }
       yield* scope.applyMemoryLimits;
+      yield* scope.applyParentCpuWeight;
       const unit = `t3code-${name}-${NodeCrypto.randomUUID().slice(0, 8)}.scope`;
       const continuing = shared === true && scope.supportsOomPolicy;
       const owned = threadId !== undefined && !continuing;
