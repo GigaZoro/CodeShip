@@ -33,6 +33,7 @@ const storesLayer = ProjectionReplay.layer.pipe(
 const providerInstanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.5" };
 const otherSelection = { ...modelSelection, model: "gpt-5.5-mini" };
+const lowSelection = { ...modelSelection, options: [{ id: "reasoningEffort", value: "low" }] };
 const at = DateTime.makeUnsafe("2026-12-28T00:00:00.000Z");
 const requiredOptions = [{ id: "reasoningEffort", value: "high" }];
 const reviewOfInstanceId = ProviderInstanceId.make("author");
@@ -55,12 +56,14 @@ const reviewRoute: AutoRouteDecision = {
   routingConstraints,
 };
 
-/** An Auto chat whose queued message the server parked, after it waited as `waited` says. */
+/** An Auto chat whose queued message the server parked, after it waited as `waited` says. It then
+ * changed as `afterwards` says. */
 const parkedChat = (
   name: string,
   waited: Partial<OrchestrationV2Run> | ReadonlyArray<Partial<OrchestrationV2Run>>,
   createdBy: OrchestrationV2ConversationMessage["createdBy"] = "agent",
   chat: Partial<OrchestrationV2AppThread> = {},
+  afterwards: ReadonlyArray<Partial<OrchestrationV2Run>> = [],
 ): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const threadId = ThreadId.make(`thread:${name}`);
   const runId = RunId.make(`run:${name}`);
@@ -119,6 +122,7 @@ const parkedChat = (
   });
   const steps = [waited].flat();
   const { autoRoute: _route, queueHeldByRepoCap: _line, ...kept } = steps.at(-1) ?? {};
+  const parked = { ...kept, queueHeld: true, queueNeedsAutoRoute: true as const };
   return [
     {
       id: EventId.make(`event:${name}:thread`),
@@ -148,7 +152,7 @@ const parkedChat = (
         updatedAt: at,
       },
     },
-    ...[...steps, { ...kept, queueHeld: true, queueNeedsAutoRoute: true as const }].map(
+    ...[...steps, parked, ...afterwards.map((change) => ({ ...parked, ...change }))].map(
       (change, step) => runEvent(step, { ...queued, ...change }),
     ),
   ];
@@ -290,13 +294,18 @@ it.effect("116 and 117 together leave each parked child what it asked for, also 
         name: string,
         waited: ReadonlyArray<Partial<OrchestrationV2Run>>,
         createdBy: OrchestrationV2ConversationMessage["createdBy"] = "agent",
-        chat: Partial<OrchestrationV2AppThread> = {},
+        afterwards: ReadonlyArray<Partial<OrchestrationV2Run>> = [],
       ) =>
-        parkedChat(name, waited, createdBy, {
-          autoRouteOwnerRunId: RunId.make("run:root"),
-          lineage: { parentThreadId: root, relationshipToParent: "subagent", rootThreadId: root },
-          ...chat,
-        });
+        parkedChat(
+          name,
+          waited,
+          createdBy,
+          {
+            autoRouteOwnerRunId: RunId.make("run:root"),
+            lineage: { parentThreadId: root, relationshipToParent: "subagent", rootThreadId: root },
+          },
+          afterwards,
+        );
       // The server moved each to another account, which dropped its decision.
       const switched = [{ ...inLine, autoRoute: reviewRoute }, inLine];
       yield* (yield* EventSink.EventSinkV2).write({
@@ -319,10 +328,55 @@ it.effect("116 and 117 together leave each parked child what it asked for, also 
           ]),
           // A setting changed by a command, such as its place in the queue, is no other pick.
           ...child("auto-then-moved", switched),
+          ...child("named-stopped", [inLine]),
+          // Its account ran out while it waited, so the server parked it on another one.
+          ...child("named-switched", [
+            inLine,
+            {
+              ...inLine,
+              modelSelection: { ...lowSelection, instanceId: reviewOfInstanceId },
+              providerInstanceId: reviewOfInstanceId,
+              crossProviderFailoverFrom: providerInstanceId,
+            },
+          ]),
+          ...child("named-moved", [inLine], "agent", [{ queuePosition: 2 }]),
+          // Someone chose Auto for it after the server had parked it.
+          ...child("named-then-auto", [inLine], "agent", [{}]),
+          ...child("auto-stopped", [{ ...inLine, autoRoute: reviewRoute }]),
+          // Someone chose Auto again, with a lower effort than its decision had been asked for.
+          ...child("auto-parked-then-lower", [{ ...inLine, autoRoute: reviewRoute }], "agent", [
+            { modelSelection: lowSelection, queueRoutingConstraints: routingConstraints },
+          ]),
         ],
       });
-      yield* sql`UPDATE orchestration_events SET command_id = 'command:' || event_id
-        WHERE event_id IN ('event:auto-then-named:run-1', 'event:auto-then-moved:run-1')`;
+      const byCommand = (type: string, eventIds: ReadonlyArray<string>) =>
+        Effect.forEach(
+          eventIds,
+          (eventId) =>
+            sql`UPDATE orchestration_events SET command_id = ${`command:${eventId}`}
+            WHERE event_id = ${eventId}`.pipe(
+              Effect.andThen(sql`INSERT INTO orchestration_command_receipts
+              (command_id, command_type, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+              VALUES (${`command:${eventId}`}, ${type}, 'thread', ${eventId.split(":")[1]!},
+                '2026-12-28T00:00:00.000Z', 1, 'accepted')`),
+            ),
+          { discard: true },
+        );
+      yield* byCommand("queued-run.edit", [
+        "event:auto-then-named:run-1",
+        "event:named-then-auto:run-2",
+        "event:auto-parked-then-lower:run-2",
+      ]);
+      yield* byCommand("queued-run.reorder", [
+        "event:auto-then-moved:run-1",
+        "event:named-moved:run-2",
+      ]);
+      yield* sql`INSERT INTO orchestration_command_receipts
+        (command_id, command_type, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+        VALUES ('command:stop-named', 'thread.stop', 'thread', 'thread:named-stopped',
+            '2026-12-28T00:00:01.000Z', 1, 'accepted'),
+          ('command:stop-auto', 'thread.stop', 'thread', 'thread:auto-stopped',
+            '2026-12-28T00:00:01.000Z', 1, 'accepted')`;
 
       yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
 
@@ -337,6 +391,12 @@ it.effect("116 and 117 together leave each parked child what it asked for, also 
           "own-constraints",
           "auto-then-named",
           "auto-then-moved",
+          "named-stopped",
+          "named-switched",
+          "named-moved",
+          "named-then-auto",
+          "auto-stopped",
+          "auto-parked-then-lower",
         ],
         (name) =>
           store.getThreadRecords(ThreadId.make(`thread:${name}`), ["runs"]).pipe(
@@ -370,20 +430,48 @@ it.effect("116 and 117 together leave each parked child what it asked for, also 
           ...asked,
           constraints: ownConstraints,
         },
+        { name: "auto-then-named", held: true, inLine: true, ...named },
+        { name: "auto-then-moved", held: true, inLine: true, ...asked },
+        // A hold that is not the server's alone stays. It says nothing about the model asked for.
+        { name: "named-stopped", held: true, inLine: undefined, ...named },
+        { name: "named-switched", held: true, inLine: true, ...named },
+        { name: "named-moved", held: true, inLine: undefined, ...named },
         {
-          name: "auto-then-named",
+          name: "named-then-auto",
           held: true,
           inLine: undefined,
           ...named,
           needsRoute: true as const,
         },
-        { name: "auto-then-moved", held: true, inLine: true, ...asked },
+        { name: "auto-stopped", held: true, inLine: undefined, ...asked },
+        {
+          name: "auto-parked-then-lower",
+          held: true,
+          inLine: undefined,
+          ...asked,
+          // The newer choice replaces the options asked for, not whose work is reviewed.
+          request: { requiredOptions: lowSelection.options, reviewOfInstanceId },
+        },
       ];
       assert.deepEqual(yield* readRuns, runs);
+      const readSwitched = sql`SELECT provider, provider_instance_id AS instance,
+          json_extract(payload_json, '$.providerInstanceId') AS account,
+          json_extract(payload_json, '$.modelSelection') AS selection,
+          json_extract(payload_json, '$.crossProviderFailoverFrom') AS "switchedFrom"
+        FROM orchestration_v2_projection_runs WHERE run_id = 'run:named-switched'`;
+      const back = {
+        provider: providerInstanceId,
+        instance: providerInstanceId,
+        account: providerInstanceId,
+        selection: JSON.stringify(modelSelection),
+        switchedFrom: null,
+      };
+      assert.deepEqual(yield* readSwitched, [back]);
 
       const replay = yield* ProjectionReplay.ProjectionReplay;
       assert.isTrue((yield* replay.rebuild).valid);
       assert.deepEqual(yield* readRuns, runs);
+      assert.deepEqual(yield* readSwitched, [back]);
     }).pipe(Effect.provide(storesLayer));
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

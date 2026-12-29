@@ -69,12 +69,14 @@ export default Effect.gen(function* () {
     for (const { runId } of parked) {
       const history = yield* readParkedRunHistory({ runId, threadId, parentThreadId });
       // Migration 117 looks at every other run, and names those that stay held.
-      if (!history?.parking || !history.named) continue;
+      if (history?.asked?.for !== "named") continue;
       yield* patchParkedRun(runId, history.sequence, {
+        ...history.asked.patch,
         queueNeedsAutoRoute: null,
         // Back in the line it was parked from, whose queue still asks for a slot before it starts.
-        // A message a person typed waits for them, and then starts on the named model.
-        ...(history.typed ? {} : { queueHeldByRepoCap: true }),
+        // It stays held if a person typed it, or anything else held it since. Its Resume then
+        // starts it on the named model.
+        ...(history.typed || history.parking === null ? {} : { queueHeldByRepoCap: true }),
       });
     }
   }

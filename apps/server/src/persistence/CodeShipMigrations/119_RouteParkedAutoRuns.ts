@@ -36,12 +36,13 @@ export default Effect.gen(function* () {
   const undecided: Array<string> = [];
   for (const { runId, threadId, parentThreadId, auto } of parked) {
     const history = yield* readParkedRunHistory({ runId, threadId, parentThreadId });
+    const asked = history?.asked?.for === "auto" ? history.asked : null;
     // An account switch of the server's own left no sign of Auto on the run or on its chat.
-    const wantsAuto = auto === 1 || (auto === 0 && history?.request != null);
+    const wantsAuto = auto === 1 || (auto === 0 && asked !== null);
     const released = wantsAuto && history?.typed === false ? history.parking : null;
     if (history !== null && wantsAuto) {
       const patch = {
-        ...history.request,
+        ...asked?.request,
         // A run parked out of the repository line goes back into it, and still needs a slot.
         ...(released &&
           (released.fromRepoLine ? { queueHeldByRepoCap: true } : { queueHeld: false })),
