@@ -831,7 +831,8 @@ then send your message again.
 
 On macOS and Linux, cleanup keeps a checkout when a tracked file or directory has metadata
 that Git cannot restore, such as a resource fork, a custom extended attribute or an access
-control list. This also applies to tracked files inside populated submodules.
+control list. This also applies to tracked files inside populated submodules. It also keeps a
+checkout with a read-only folder and names the folder: make it writable or delete it yourself.
 For an explicitly requested cleanup, merge and inactivity preferences also apply.
 They cannot override file or ownership checks. **Delete worktrees with deleted threads**
 is on unless you turn it off. It allows cleanup of eligible checkouts after their last chat
@@ -997,6 +998,9 @@ already performed some of its actions.
 
 Choose **Delete now** to run the enabled rules immediately. The latest results show which
 worktrees were removed or kept and why, plus any failures.
+If the server stops while it removes a worktree, it puts the worktree back at the next start.
+If files were already being deleted, it finishes the removal instead. Files that changed in the
+meantime stay, and the results name their folder until you move or delete it.
 Results also list folders in the worktree folder that no thread uses, with their sizes; cleanup never removes them, so remove them manually if you want.
 
 The inactive and settled retention periods also apply to the folders of
