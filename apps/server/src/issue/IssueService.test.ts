@@ -548,7 +548,7 @@ describe("IssueService", () => {
     }),
   );
 
-  it.effect.each(["answers", "fails"] as const)(
+  it.effect.each(["answers", "fails", "answers a caller that left"] as const)(
     "reads the linked issues asked for during a read together once it %s",
     (outcome) =>
       Effect.gen(function* () {
@@ -588,6 +588,7 @@ describe("IssueService", () => {
           );
 
         const first = yield* ask("web", ["1"]);
+        if (outcome === "answers a caller that left") yield* Fiber.interrupt(first);
         const second = yield* ask("web", ["2"]);
         // Fills the waiting read and leaves one issue for the read after it.
         const rest = Array.from({ length: ISSUE_SUMMARY_BATCH_LIMIT }, (_, index) =>
@@ -600,9 +601,8 @@ describe("IssueService", () => {
         expect((yield* Fiber.join(docs)).map((row) => row.title)).toEqual(["Issue 7"]);
         expect(reads).toEqual([["acme/web#1"], ["acme/docs#7"]]);
 
-        yield* outcome === "answers"
-          ? Deferred.succeed(held, undefined)
-          : Deferred.fail(
+        yield* outcome === "fails"
+          ? Deferred.fail(
               held,
               new IssueTrackerError({
                 tracker: GITHUB,
@@ -610,7 +610,8 @@ describe("IssueService", () => {
                 reason: "timed-out",
                 detail: "GitHub did not answer in time.",
               }),
-            );
+            )
+          : Deferred.succeed(held, undefined);
         yield* TestClock.adjust("1 second");
         expect((yield* Fiber.await(first))._tag).toBe(
           outcome === "answers" ? "Success" : "Failure",

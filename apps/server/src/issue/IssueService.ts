@@ -300,7 +300,7 @@ const make = Effect.gen(function* () {
    * Reads one scope's linked issues, one read at a time. The CLI behind a tracker runs its background
    * calls one by one, so a second read would only queue; what is asked for meanwhile shares the next.
    */
-  const makeSummaryResolver = () => {
+  const makeSummaryResolver = (scope: string) => {
     const reading = Semaphore.makeUnsafe(1);
     return RequestResolver.make<SummaryRequest>(
       Effect.fn("IssueService.readSummaries")(
@@ -327,6 +327,8 @@ const make = Effect.gen(function* () {
         Effect.provideService(VcsProcess.Background, true),
         // Also here: a full batch starts without waiting out its delay.
         reading.withPermit,
+        // A read outlives callers that leave, and the next one still has to wait for it.
+        (read) => Effect.scoped(Effect.andThen(RcMap.get(summaryResolvers, scope), read)),
       ),
     ).pipe(
       RequestResolver.setDelayEffect(
@@ -336,8 +338,11 @@ const make = Effect.gen(function* () {
     );
   };
   // A client can name any scope on a tracker's host, so a scope is held only while something reads it.
-  const summaryResolvers = yield* RcMap.make({
-    lookup: (_scope: string) => Effect.sync(makeSummaryResolver),
+  const summaryResolvers: RcMap.RcMap<
+    string,
+    RequestResolver.RequestResolver<SummaryRequest>
+  > = yield* RcMap.make({
+    lookup: (scope: string) => Effect.sync(() => makeSummaryResolver(scope)),
   });
   /** Only a finished read: one still queued would hold its caller behind it. */
   const finishedDetail = (project: ProjectTrackerBinding, key: string) =>
