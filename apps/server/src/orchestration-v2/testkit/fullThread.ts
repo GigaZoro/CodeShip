@@ -1,0 +1,142 @@
+import {
+  CommandId,
+  EnvironmentId,
+  GuestShareId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderThreadId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as DateTime from "effect/DateTime";
+
+const at = DateTime.makeUnsafe("2026-07-24T09:00:00.000Z");
+const isoAt = DateTime.formatIso(at);
+const projectId = ProjectId.make("project:full");
+const instanceId = ProviderInstanceId.make("codex");
+const runId = RunId.make("run:full");
+const requestId = CommandId.make("command:full");
+const pullRequest = {
+  projectId,
+  repository: "example/repo",
+  number: 7,
+  url: "https://github.com/example/repo/pull/7",
+};
+
+/** A thread with a value in every field, so a new field cannot miss the tests that copy one. */
+export const fullThread: Required<OrchestrationV2AppThread> = {
+  workKey: "AB#1",
+  kind: "review",
+  round: 2,
+  createdBy: "user",
+  creationSource: "web",
+  id: ThreadId.make("thread:full"),
+  projectId,
+  title: "Full thread",
+  providerInstanceId: instanceId,
+  modelSelection: { instanceId, model: "gpt-5.4" },
+  autoRouteOwnerRunId: runId,
+  runtimeMode: "approval-required",
+  interactionMode: "plan",
+  branch: "feature/full",
+  worktreePath: "/tmp/full-worktree",
+  linkedPullRequest: pullRequest,
+  pullRequests: [
+    {
+      host: "github.com",
+      repository: pullRequest.repository,
+      number: pullRequest.number,
+      url: pullRequest.url,
+      source: "agent",
+      linkedAt: isoAt,
+      snapshot: null,
+      stack: null,
+    },
+  ],
+  branchPullRequest: { ...pullRequest, number: 8, url: "https://github.com/example/repo/pull/8" },
+  issues: [
+    {
+      tracker: IssueTrackerKind.make("azure-devops"),
+      host: "dev.azure.com",
+      scope: "org/project",
+      key: "1",
+      projectId,
+      url: "https://dev.azure.com/org/project/_workitems/edit/1",
+      source: "agent",
+      linkedAt: isoAt,
+      displayKey: "AB#1",
+      title: "Full issue",
+    },
+  ],
+  activeProviderThreadId: ProviderThreadId.make("provider-thread:full"),
+  historyOrigin: "v1_import",
+  linkOrigin: { sessionId: "mcp-session:full", label: "Linked laptop" },
+  delegatedFrom: {
+    environmentId: EnvironmentId.make("environment:full"),
+    threadId: ThreadId.make("thread:linked-parent"),
+    title: "Linked parent",
+  },
+  workflowRun: {
+    environmentId: EnvironmentId.make("environment:full"),
+    runId: "workflow-run:full",
+    workflow: "release",
+    step: "verify",
+  },
+  launchedFrom: { threadId: ThreadId.make("thread:launcher") },
+  repoCapBypass: "user_requested",
+  scopeKey: "AB#1",
+  reviewAssignment: { handle: "assignment-full" },
+  lineage: {
+    parentThreadId: ThreadId.make("thread:full-parent"),
+    relationshipToParent: "fork",
+    rootThreadId: ThreadId.make("thread:full-root"),
+  },
+  forkedFrom: { type: "node", nodeId: NodeId.make("node:full-parent") },
+  createdAt: at,
+  updatedAt: at,
+  archivedAt: at,
+  incidentFixRetired: true,
+  settledOverride: "settled",
+  settledAt: at,
+  settledReason: "parked",
+  parkedWork: { ref: "refs/t3/parked/full", sha: "a".repeat(40) },
+  unsettledAt: at,
+  snoozedUntil: at,
+  snoozedAt: at,
+  lastSnoozeWakeAt: at,
+  limitRecovery: { runId, resetAt: isoAt, autoResume: true },
+  guestShare: {
+    id: GuestShareId.make("guest-share-full"),
+    host: "full.example.com",
+    createdAt: isoAt,
+    expiresAt: isoAt,
+    guestName: "Guest",
+    messages: [],
+    access: "approve",
+  },
+  pinnedAt: at,
+  autoSettleDisabledAt: at,
+  laterAt: at,
+  pinOrderKey: "a0",
+  activeOrderKey: "a1",
+  tags: ["private"],
+  notificationLevel: "muted",
+  color: "blue",
+  folder: "Machine care",
+  hiddenArtifacts: ["attachment-full"],
+  starredMessageIds: [MessageId.make("message:full")],
+  lastVisitedAt: at,
+  opens: { openedAt: 1, score: 1, picks: [] },
+  titleRegeneration: { requestId, startedAt: at },
+  lastTitleRegeneration: { requestId, status: "failed", completedAt: at },
+  titleRenamed: true,
+  organizeAfterRun: { runId, action: "settle" },
+  rollbackRequestId: requestId,
+  rollbackFailure: { requestId, message: "Rewind failed" },
+  rollbackUnrestored: { requestId, repositories: ["/tmp/full-worktree"] },
+  deletedAt: at,
+};

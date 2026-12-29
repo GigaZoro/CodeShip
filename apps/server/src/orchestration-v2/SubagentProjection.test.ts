@@ -39,6 +39,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { fullThread } from "./testkit/fullThread.ts";
 import { resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
 
 const parentThreadId = ThreadId.make("thread:subagent-snoozed-parent");
@@ -153,6 +154,72 @@ it("resets a subagent child's snooze, title job and remote delegation but keeps 
   assert.deepEqual(childThread.forkedFrom, {
     type: "node",
     nodeId: parentNodeId,
+  });
+});
+
+// regression: AB#14886 a child kept state that named its parent's runs
+it("gives a subagent child its parent's work and none of its parent's own state", () => {
+  const parentNodeId = NodeId.make("node:subagent-parent");
+  const child = makeSubagentChildThread({
+    parentThread: fullThread,
+    childThreadId,
+    parentNodeId,
+    activeProviderThreadId: null,
+    providerInstanceId: childProviderInstanceId,
+    modelSelection: childModelSelection,
+    title: "Child",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  assert.deepEqual(child, {
+    // From the parent.
+    workKey: fullThread.workKey,
+    projectId: fullThread.projectId,
+    runtimeMode: fullThread.runtimeMode,
+    interactionMode: fullThread.interactionMode,
+    branch: fullThread.branch,
+    worktreePath: fullThread.worktreePath,
+    branchPullRequest: fullThread.branchPullRequest,
+    linkOrigin: fullThread.linkOrigin,
+    workflowRun: fullThread.workflowRun,
+    reviewAssignment: fullThread.reviewAssignment,
+    tags: fullThread.tags,
+    notificationLevel: fullThread.notificationLevel,
+    color: fullThread.color,
+    folder: fullThread.folder,
+    // Its own.
+    createdBy: "agent",
+    creationSource: "mcp",
+    id: childThreadId,
+    title: "Child",
+    providerInstanceId: childProviderInstanceId,
+    modelSelection: childModelSelection,
+    linkedPullRequest: null,
+    pullRequests: [],
+    activeProviderThreadId: null,
+    lineage: {
+      parentThreadId: fullThread.id,
+      relationshipToParent: "subagent",
+      rootThreadId: fullThread.lineage.rootThreadId,
+    },
+    forkedFrom: { type: "node", nodeId: parentNodeId },
+    createdAt: childCreatedAt,
+    updatedAt: childCreatedAt,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    guestShare: null,
+    pinnedAt: null,
+    autoSettleDisabledAt: null,
+    pinOrderKey: null,
+    lastVisitedAt: null,
+    titleRegeneration: null,
+    titleRenamed: false,
+    organizeAfterRun: null,
+    deletedAt: null,
   });
 });
 
