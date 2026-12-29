@@ -512,6 +512,10 @@
       "types": "./src/testing/hostSleep.ts",
       "import": "./src/testing/hostSleep.ts"
     },
+    "./testing/waitLimitMs": {
+      "types": "./src/testing/waitLimitMs.ts",
+      "import": "./src/testing/waitLimitMs.ts"
+    },
     "./testing/finishedLines": {
       "types": "./src/testing/finishedLines.ts",
       "import": "./src/testing/finishedLines.ts"

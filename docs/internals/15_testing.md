@@ -29,6 +29,7 @@ Rules for writing tests, and for asking for them in review.
   - Read a line log that another process still writes, such as a mock agent's request log, with `readFinishedLines` (`@t3tools/shared/testing/finishedLines`). On Linux a read during an append can end mid-line. Read lines from a live stream, such as a child's stdout or a socket, with `createLineReader` (`@t3tools/shared/testing/lineReader`): it fails as soon as the stream ends, where a bare `data` listener waits for the test's time limit.
   - No `performance.now()` or `Date.now()` deltas. Assert on events and counts, not elapsed time.
   - Browser tests assert through `expect.element` or `vi.waitFor`, never `requestAnimationFrame` or `transitionend`.
+  - `vi.waitFor` and `vi.waitUntil` get the limit in [`waitLimitMs.ts`](../../packages/shared/src/testing/waitLimitMs.ts) from a setup file, not Vitest's 1 s, so do not give a wait its own.
   - Browser tests on the fake environment (`apps/web/test/fakeEnvironment.ts`) reach an element with `await locator.findElement()`, never `.element()`, which throws when the control is not there yet. The session and each RPC answer separately, so a control gated on permissions can appear after the list it sits in.
   - `vi.mock` factories must not spread a real module that pulls in Shiki or the diff workers.
   - `it.skip` and friends, a scenario's `test.skip` included, need a tracking issue on the line above: `// quarantine: #1234 <why>`.

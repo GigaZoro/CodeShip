@@ -14,6 +14,7 @@ import pkg from "./package.json" with { type: "json" };
 import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 
 import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
+import { TEST_WAIT_LIMIT_MS } from "@t3tools/shared/testing/waitLimitMs";
 
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
@@ -102,6 +103,7 @@ const unitTestProject = {
       "../../packages/shared/src/testing/providerEnv.ts",
       "../../packages/shared/src/testing/gitEnv.ts",
       "../../packages/shared/src/testing/timeoutReport.ts",
+      "../../packages/shared/src/testing/waitLimit.ts",
       "../../packages/shared/src/testing/locale.ts",
     ],
   },
@@ -144,15 +146,15 @@ const browserTestProject = {
   test: {
     name: "browser",
     include: ["src/**/*.browser.test.{ts,tsx}"],
-    // Rendering tests wait on real pdf.js, office workers and fonts. On a loaded machine (the
-    // dev box often runs dozens of agents) one cold worker outlasts the 1s default poll.
+    // Rendering tests wait on real pdf.js, office workers and fonts, which start slowly on a loaded machine.
     hookTimeout: 30_000,
     testTimeout: 30_000,
-    expect: { poll: { timeout: 10_000 } },
+    expect: { poll: { timeout: TEST_WAIT_LIMIT_MS } },
     // In order, so a script that a later setup file or a test imports is already watched.
     sequence: { setupFiles: "list" },
     setupFiles: [
       "./test/watchFailedScripts.setup.ts",
+      "../../packages/shared/src/testing/waitLimit.ts",
       "../../packages/shared/src/testing/locale.ts",
       "./test/browserSetup.ts",
     ],

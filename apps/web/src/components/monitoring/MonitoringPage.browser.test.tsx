@@ -356,15 +356,11 @@ it("keeps the environment notices live region mounted from loading to the loaded
   // every other test's clock gives this test a period of its own, still holding the seeded day.
   vi.setSystemTime(NOW + 24 * 60 * 60 * 1000);
   await using _app = await openApp("/monitoring?days=90");
-  const skeletons = await vi.waitFor(
-    () => {
-      const busy = document.querySelector("main div[aria-busy=true]");
-      if (!busy) throw new Error("Monitoring is not loading yet");
-      return busy;
-    },
-    // The app boots before Monitoring asks for its overview.
-    { timeout: 10_000 },
-  );
+  const skeletons = await vi.waitFor(() => {
+    const busy = document.querySelector("main div[aria-busy=true]");
+    if (!busy) throw new Error("Monitoring is not loading yet");
+    return busy;
+  });
   // A region mounted already holding a notice is not announced, so it must outlive loading.
   const region = skeletons.previousElementSibling!;
   expect(region.getAttribute("role")).toBe("status");

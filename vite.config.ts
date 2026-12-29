@@ -181,6 +181,7 @@ export default defineConfig({
       NodeURL.fileURLToPath(
         new URL("./packages/shared/src/testing/timeoutReport.ts", import.meta.url),
       ),
+      NodeURL.fileURLToPath(new URL("./packages/shared/src/testing/waitLimit.ts", import.meta.url)),
     ],
     ...(isRepoRootTestRun
       ? {

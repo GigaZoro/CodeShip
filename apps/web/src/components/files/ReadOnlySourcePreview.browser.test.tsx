@@ -241,10 +241,7 @@ describe("ReadOnlySourcePreview", () => {
     await mouse("mouseMoved", start.left + 30, edge - 5);
     // Held below the preview, the pointer is over no row while the browser scrolls the drag on.
     await mouse("mouseMoved", start.left + 30, edge + 60);
-    await vi.waitFor(
-      () => expect(Number(rows()[0]?.getAttribute("data-line"))).toBeGreaterThan(5),
-      { timeout: 10_000 },
-    );
+    await vi.waitFor(() => expect(Number(rows()[0]?.getAttribute("data-line"))).toBeGreaterThan(5));
     await mouse("mouseReleased", start.left + 30, edge + 60);
 
     const copied = copiedText(rows()[0]!)!;

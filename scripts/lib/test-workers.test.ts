@@ -23,6 +23,7 @@ describe("resolveTestMaxWorkers", () => {
 });
 
 const timeoutReport = NodePath.join(root, "packages/shared/src/testing/timeoutReport.ts");
+const waitLimit = NodePath.join(root, "packages/shared/src/testing/waitLimit.ts");
 
 /** The config a test script names, "" for one named in a way this cannot read. */
 const configOf = (script: string) => {
@@ -33,11 +34,12 @@ const configOf = (script: string) => {
 type VitestConfig = NonNullable<ViteUserConfig["test"]>;
 
 /**
- * The projects of `folder`'s tests that do not set up the timeout report, and those this cannot read. A
- * project named by one of `packages` is checked with that package's own config. Browser projects run
- * outside Node, where the setup file cannot work.
+ * The projects of `folder`'s tests that do not list `setupFile`, and those this cannot read. A project
+ * named by one of `packages` is checked with that package's own config. Browser projects run outside
+ * Node, where the timeout report cannot work.
  */
-const unexplainedProjects = async (
+const projectsWithout = async (
+  setupFile: string,
   folder: string,
   { projects, setupFiles = [], ...test }: VitestConfig,
   packages: ReadonlyArray<string>,
@@ -46,12 +48,12 @@ const unexplainedProjects = async (
   return all.flatMap((project) => {
     if (typeof project === "string" && packages.includes(project)) return [];
     if (typeof project !== "object") return [`${folder}: cannot read the project ${project}`];
-    if (project.test?.browser?.enabled) return [];
+    if (setupFile === timeoutReport && project.test?.browser?.enabled) return [];
     const inherited = "extends" in project && project.extends === true ? setupFiles : [];
     const files = [inherited, project.test?.setupFiles ?? []]
       .flat()
       .map((file) => NodePath.resolve(root, folder, file));
-    return files.includes(timeoutReport) ? [] : [`${folder} ${project.test?.name ?? ""}`];
+    return files.includes(setupFile) ? [] : [`${folder} ${project.test?.name ?? ""}`.trim()];
   });
 };
 
@@ -103,12 +105,12 @@ describe("vitest configs", () => {
     ["a function", () => ({ test: { setupFiles: [timeoutReport] } })],
   ])("reports a project given as %s, which it cannot read", async (_kind, project) => {
     const projects = ["apps/web", project, { test: { setupFiles: [timeoutReport] } }];
-    expect(await unexplainedProjects("apps/desktop", { projects }, ["apps/web"])).toEqual([
-      `apps/desktop: cannot read the project ${project}`,
-    ]);
+    expect(
+      await projectsWithout(timeoutReport, "apps/desktop", { projects }, ["apps/web"]),
+    ).toEqual([`apps/desktop: cannot read the project ${project}`]);
   });
 
-  it("every package whose test script runs vitest explains its timeouts", async () => {
+  it("every package whose test script runs vitest explains its timeouts and shares one wait limit", async () => {
     const manifests = NodeFS.globSync(
       "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
       { cwd: root },
@@ -122,17 +124,24 @@ describe("vitest configs", () => {
       return [{ folder, config: configOf(script) }];
     });
     const packages = tested.map(({ folder }) => folder);
-    const unexplained = await Promise.all(
+    const loaded = await Promise.all(
       tested.map(async ({ folder, config }) => {
-        const loaded = await loadConfigFromFile(
-          { command: "serve", mode: "test" },
-          NodePath.join(root, folder, config),
-        );
-        return unexplainedProjects(folder, loaded?.config.test ?? {}, packages);
+        const file = NodePath.join(root, folder, config);
+        const found = await loadConfigFromFile({ command: "serve", mode: "test" }, file);
+        return { folder, test: found?.config.test ?? {} };
       }),
     );
+    const missing = async (setupFile: string) => {
+      const checks = loaded.map(({ folder, test }) =>
+        projectsWithout(setupFile, folder, test, packages),
+      );
+      return (await Promise.all(checks)).flat();
+    };
     expect(tested.length).toBeGreaterThan(30);
-    expect(unexplained.flat()).toEqual([]);
+    expect(await missing(timeoutReport)).toEqual([]);
+    // client-runtime's tests end after Vitest's 5 s, which would hide what a longer wait saw last.
+    // It leaves this list with AB#20921, which gives those tests more time.
+    expect(await missing(waitLimit)).toEqual(["packages/client-runtime"]);
   });
 
   // Without a config beside it, `vp test run <file>` from the package folder uses Vitest's defaults

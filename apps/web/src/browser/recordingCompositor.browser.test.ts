@@ -80,9 +80,7 @@ describe("recording compositor", () => {
     output.requestVideoFrameCallback(countFrame);
     try {
       await output.play();
-      await vi.waitFor(() => expect(presentedFrames).toBeGreaterThanOrEqual(15), {
-        timeout: 3000,
-      });
+      await vi.waitFor(() => expect(presentedFrames).toBeGreaterThanOrEqual(15));
     } finally {
       output.srcObject = null;
       compositor.dispose();

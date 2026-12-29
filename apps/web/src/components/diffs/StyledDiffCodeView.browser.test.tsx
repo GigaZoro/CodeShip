@@ -258,17 +258,12 @@ async function expectAddedRowAndGutterPaint(expected: number[]) {
       '[data-line][data-line-type="change-addition"]',
       '[data-column-number][data-line-type="change-addition"]',
     ].map((selector) => pixel(getComputedStyle(findInShadow(selector)!).backgroundColor));
-  await vi.waitFor(
-    () => {
-      for (const actual of painted()) {
-        const off = Math.max(
-          ...actual.map((channel, index) => Math.abs(channel - expected[index]!)),
-        );
-        expect(off).toBeLessThanOrEqual(1);
-      }
-    },
-    { timeout: 10_000 },
-  );
+  await vi.waitFor(() => {
+    for (const actual of painted()) {
+      const off = Math.max(...actual.map((channel, index) => Math.abs(channel - expected[index]!)));
+      expect(off).toBeLessThanOrEqual(1);
+    }
+  });
 }
 
 function tintViewer() {
@@ -313,22 +308,19 @@ describe("StyledDiffCodeView row tints", () => {
     expect(expectedDeletion[3]).toBe(255);
     // This viewer fixture does not navigate or read router state.
     await using _screen = await render(tintViewer(), { router: false });
-    await vi.waitFor(
-      () => {
-        for (const [selector, expected] of [
-          ['[data-line-type="change-addition"] [data-diff-span]', expectedAddition],
-          ['[data-line-type="change-deletion"] [data-diff-span]', expectedDeletion],
-        ] as const) {
-          const span = findInShadow(selector);
-          expect(span).not.toBeNull();
-          const actual = pixel(getComputedStyle(span!).backgroundColor);
-          const off = Math.max(
-            ...actual.map((channel, index) => Math.abs(channel - expected[index]!)),
-          );
-          expect(off).toBeLessThanOrEqual(1);
-        }
-      },
-      { timeout: 10_000 },
-    );
+    await vi.waitFor(() => {
+      for (const [selector, expected] of [
+        ['[data-line-type="change-addition"] [data-diff-span]', expectedAddition],
+        ['[data-line-type="change-deletion"] [data-diff-span]', expectedDeletion],
+      ] as const) {
+        const span = findInShadow(selector);
+        expect(span).not.toBeNull();
+        const actual = pixel(getComputedStyle(span!).backgroundColor);
+        const off = Math.max(
+          ...actual.map((channel, index) => Math.abs(channel - expected[index]!)),
+        );
+        expect(off).toBeLessThanOrEqual(1);
+      }
+    });
   });
 });

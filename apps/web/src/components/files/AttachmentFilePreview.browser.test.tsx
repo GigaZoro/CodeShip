@@ -292,14 +292,14 @@ describe("bounded binary previews", () => {
       const back = () =>
         screen.container.querySelector<HTMLButtonElement>('[aria-label="Back to archive"]')!;
       const preview = () => screen.container.querySelector("pre")?.textContent;
-      await vi.waitFor(() => expect(rows()).toEqual(["a"]), 10_000);
+      await vi.waitFor(() => expect(rows()).toEqual(["a"]));
       await act(() => buttons()[0]!.click());
       await vi.waitFor(() => expect(rows()).toEqual(["hello.txt", "hello.txt"]));
       await act(() => buttons()[0]!.click());
-      await vi.waitFor(() => expect(preview()).toContain("nested hello"), 10_000);
+      await vi.waitFor(() => expect(preview()).toContain("nested hello"));
       await act(() => back().click());
       await act(() => buttons()[1]!.click());
-      await vi.waitFor(() => expect(preview()).toContain("plain hello"), 10_000);
+      await vi.waitFor(() => expect(preview()).toContain("plain hello"));
       await act(() => back().click());
       await vi.waitFor(() => expect(rows()).toEqual(["hello.txt", "hello.txt"]));
       const parent = () =>
@@ -333,7 +333,7 @@ describe("bounded binary previews", () => {
           ["empty.txt", "0 bytes"],
           ["readme.txt", "1 KB"],
         ]);
-      }, 10_000);
+      });
     } finally {
       URL.revokeObjectURL(src);
     }
@@ -373,25 +373,20 @@ describe("bounded binary previews", () => {
       try {
         await using screen = await render(<BinaryViewer src={src} name="pax.tar" kind="archive" />);
         if (size === "5") {
-          await vi.waitFor(
-            () =>
-              expect(screen.container.querySelector("tbody button")?.textContent).toBe("hello.txt"),
-            10_000,
+          await vi.waitFor(() =>
+            expect(screen.container.querySelector("tbody button")?.textContent).toBe("hello.txt"),
           );
           await act(() =>
             screen.container.querySelector<HTMLButtonElement>("tbody button")!.click(),
           );
-          await vi.waitFor(
-            () => expect(screen.container.querySelector("pre")?.textContent).toBe("hello"),
-            10_000,
+          await vi.waitFor(() =>
+            expect(screen.container.querySelector("pre")?.textContent).toBe("hello"),
           );
         } else {
-          await vi.waitFor(
-            () =>
-              expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
-                "too large or damaged",
-              ),
-            10_000,
+          await vi.waitFor(() =>
+            expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
+              "too large or damaged",
+            ),
           );
         }
       } finally {
@@ -419,15 +414,13 @@ describe("bounded binary previews", () => {
         await using screen = await render(
           <BinaryViewer src={src} name="orders.sqlite" kind="sqlite" />,
         );
-        await vi.waitFor(
-          () =>
-            expect([...screen.container.querySelectorAll("th")].map((x) => x.textContent)).toEqual([
-              "price",
-              "quantity",
-              "total",
-              "doubled",
-            ]),
-          10_000,
+        await vi.waitFor(() =>
+          expect([...screen.container.querySelectorAll("th")].map((x) => x.textContent)).toEqual([
+            "price",
+            "quantity",
+            "total",
+            "doubled",
+          ]),
         );
         expect([...screen.container.querySelectorAll("td")].map((x) => x.textContent)).toEqual([
           "7",
@@ -551,14 +544,13 @@ describe("bounded binary previews", () => {
     const src = URL.createObjectURL(new Blob([bytes]));
     try {
       await using screen = await render(<BinaryViewer src={src} name="names.zip" kind="archive" />);
-      await vi.waitFor(
-        () => expect(screen.container.querySelectorAll("tbody button")).toHaveLength(2),
-        10_000,
+      await vi.waitFor(() =>
+        expect(screen.container.querySelectorAll("tbody button")).toHaveLength(2),
       );
       const buttons = [...screen.container.querySelectorAll<HTMLButtonElement>("tbody button")];
       expect(buttons.map((button) => button.textContent)).toEqual(["foo.txt", "foo.txt"]);
       await act(() => buttons[1]!.click());
-      await vi.waitFor(() => expect(screen.container.textContent).toContain("root file"), 10_000);
+      await vi.waitFor(() => expect(screen.container.textContent).toContain("root file"));
     } finally {
       URL.revokeObjectURL(src);
     }
@@ -870,9 +862,8 @@ describe("large text preview recovery", () => {
       await using screen = await render(
         <LargeTextViewer src={src} name="latin.txt" delimiter={null} />,
       );
-      await vi.waitFor(
-        () => expect(screen.container.querySelector('[role="alert"]')).not.toBeNull(),
-        10_000,
+      await vi.waitFor(() =>
+        expect(screen.container.querySelector('[role="alert"]')).not.toBeNull(),
       );
     } finally {
       URL.revokeObjectURL(src);
@@ -901,7 +892,7 @@ describe("large text preview recovery", () => {
           <LargeTextViewer src={src} name="log.txt" delimiter={null} />
         </div>,
       );
-      await vi.waitFor(() => expect(screen.container.textContent).toContain("current-40"), 10_000);
+      await vi.waitFor(() => expect(screen.container.textContent).toContain("current-40"));
       expect(screen.container.textContent).not.toContain("old-");
     } finally {
       URL.revokeObjectURL(src);
@@ -1164,15 +1155,11 @@ describe("large text preview recovery", () => {
     await using screen = await render(
       <LargeTextViewer name="log.txt" text={"bad\0text"} delimiter={null} />,
     );
-    await vi.waitFor(
-      () => expect(screen.container.textContent).toContain("This file contains binary data."),
-      10_000,
+    await vi.waitFor(() =>
+      expect(screen.container.textContent).toContain("This file contains binary data."),
     );
     await screen.rerender(<LargeTextViewer name="log.txt" text="" delimiter={null} />);
-    await vi.waitFor(
-      () => expect(screen.container.textContent).toContain("This file is empty."),
-      10_000,
-    );
+    await vi.waitFor(() => expect(screen.container.textContent).toContain("This file is empty."));
     expect(screen.container.querySelector('[role="alert"]')).toBeNull();
   });
 
@@ -1190,7 +1177,7 @@ describe("large text preview recovery", () => {
         screen.container.textContent?.includes("Showing the first 1,024 columns") ?? false;
       expect(hasBanner()).toBe(truncated);
       const status = () => screen.container.querySelector('[role="status"]')?.textContent ?? "";
-      await vi.waitFor(() => expect(status()).toContain("1 row · 1,024 columns"), 10_000);
+      await vi.waitFor(() => expect(status()).toContain("1 row · 1,024 columns"));
       expect(hasBanner()).toBe(truncated);
     },
   );
@@ -1229,12 +1216,10 @@ describe("standalone Mermaid previews", () => {
       .mockImplementation(() => {});
     await using screen = await render(<MermaidFilePreview text={`flowchart LR\n${node}`} />);
     // The first case loads the Mermaid viewer chunk, which can take over a second on a slow runner.
-    await vi.waitFor(
-      () =>
-        expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
-          "Show Mermaid source",
-        ),
-      { timeout: 10_000 },
+    await vi.waitFor(() =>
+      expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Show Mermaid source",
+      ),
     );
     expect(imageSource).not.toHaveBeenCalled();
     expect(screen.container.querySelector("svg")).toBeNull();
@@ -1242,15 +1227,12 @@ describe("standalone Mermaid previews", () => {
 
   it.each(["<-->", "<==>", "<-.->", "-->"])("renders the %s arrow", async (arrow) => {
     await using screen = await render(<MermaidFilePreview text={`flowchart LR\nA ${arrow} B`} />);
-    await vi.waitFor(
-      () => {
-        const diagram = screen.container.querySelector("svg");
-        expect(diagram?.querySelector("path")).not.toBeNull();
-        expect(diagram?.textContent).toContain("A");
-        expect(diagram?.textContent).toContain("B");
-      },
-      { timeout: 10_000 },
-    );
+    await vi.waitFor(() => {
+      const diagram = screen.container.querySelector("svg");
+      expect(diagram?.querySelector("path")).not.toBeNull();
+      expect(diagram?.textContent).toContain("A");
+      expect(diagram?.textContent).toContain("B");
+    });
     expect(screen.container.querySelector('[role="alert"]')).toBeNull();
   });
 });
@@ -1279,9 +1261,7 @@ it("reloads a workspace Word file after a preview remount", async () => {
       asset={asset}
     />,
   );
-  await vi.waitFor(() => expect(screen.container.textContent).toContain("Original outlook"), {
-    timeout: 10_000,
-  });
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("Original outlook"));
   heading = "Revised outlook";
   await screen.rerender(
     <AttachmentFilePreview
@@ -1292,9 +1272,7 @@ it("reloads a workspace Word file after a preview remount", async () => {
       asset={asset}
     />,
   );
-  await vi.waitFor(() => expect(screen.container.textContent).toContain("Revised outlook"), {
-    timeout: 10_000,
-  });
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("Revised outlook"));
   expect(screen.container.textContent).not.toContain("Original outlook");
   // Each document starts its own preparation worker, which compiles everything it imports again.
   const modules = loadedModules();
@@ -1324,9 +1302,7 @@ it("clears an Office metadata error when the same URL becomes previewable", asyn
   );
   expect(screen.container.textContent).not.toContain("under 50 MB");
   resolveBody("invalid-office-file");
-  await vi.waitFor(() => expect(screen.container.textContent).toContain("not a readable ZIP"), {
-    timeout: 10_000,
-  });
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("not a readable ZIP"));
 });
 
 describe("attachment HTML preview recovery", () => {
@@ -1503,10 +1479,7 @@ it("opens a known empty attachment even when its range response is inaccessible"
       asset={{ environmentId: EnvironmentId.make("test"), attachmentId: "empty" }}
     />,
   );
-  await vi.waitFor(
-    () => expect(screen.container.textContent).toContain("This file is empty."),
-    10_000,
-  );
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("This file is empty."));
 });
 
 it.each(["draft", "thread"] as const)(
@@ -1555,9 +1528,8 @@ it("refreshes authorization and retries a failed streamed attachment", async () 
       />,
     );
     // A cold large-text worker can take longer than waitFor's default to boot on CI.
-    await vi.waitFor(
-      () => expect(screen.container.textContent).toContain("This file contains binary data."),
-      { timeout: 10_000 },
+    await vi.waitFor(() =>
+      expect(screen.container.textContent).toContain("This file contains binary data."),
     );
     await act(() =>
       screen.container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click(),
@@ -1613,9 +1585,7 @@ it("copies every indexed line rather than the mounted preview rows", async () =>
   );
   await vi.waitFor(() => expect(screen.container.textContent).toContain("line-0"));
   // Copy rejects until the worker finishes indexing, which a cold worker can delay past waitFor's default on CI.
-  await vi.waitFor(async () => expect(await copyContents.current!()).toBe(text), {
-    timeout: 10_000,
-  });
+  await vi.waitFor(async () => expect(await copyContents.current!()).toBe(text));
   const first = copyContents.current!();
   await expect(copyContents.current!()).rejects.toThrow("Another copy is in progress.");
   expect(await first).toBe(text);
@@ -1636,7 +1606,7 @@ it.each([
   );
   const status = () => screen.container.querySelector('[role="status"]')?.textContent ?? "";
   // A cold large-text worker can take longer than waitFor's default to boot on CI.
-  await vi.waitFor(() => expect(status()).toMatch(/ [KM]?B$/), { timeout: 10_000 });
+  await vi.waitFor(() => expect(status()).toMatch(/ [KM]?B$/));
   expect(status()).toContain(label);
 });
 
@@ -1673,19 +1643,16 @@ it.each(["archive", "sqlite"] as const)(
           asset={{ environmentId: EnvironmentId.make("test"), attachmentId: "retry" }}
         />,
       );
-      await vi.waitFor(
-        () => expect(screen.container.querySelector('[role="alert"] button')).not.toBeNull(),
-        10_000,
+      await vi.waitFor(() =>
+        expect(screen.container.querySelector('[role="alert"] button')).not.toBeNull(),
       );
       await act(() =>
         screen.container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click(),
       );
-      await vi.waitFor(
-        () =>
-          expect(screen.container.textContent).toContain(
-            kind === "archive" ? "recovered.txt" : "retry succeeded",
-          ),
-        10_000,
+      await vi.waitFor(() =>
+        expect(screen.container.textContent).toContain(
+          kind === "archive" ? "recovered.txt" : "retry succeeded",
+        ),
       );
       expect(refresh).toHaveBeenCalledTimes(2);
     } finally {
@@ -1708,15 +1675,12 @@ it("loads a font attachment through the lazy preview", async () => {
     />,
   );
   // Decoding a 600 KB font can take longer than waitFor's default on CI.
-  await vi.waitFor(
-    () => {
-      const frame = screen.container.querySelector("iframe");
-      expect(frame?.title).toBe("Carlito.ttf");
-      expect(frame?.srcdoc).toContain("@font-face");
-      expect(frame?.srcdoc).toContain("The quick brown fox");
-    },
-    { timeout: 10_000 },
-  );
+  await vi.waitFor(() => {
+    const frame = screen.container.querySelector("iframe");
+    expect(frame?.title).toBe("Carlito.ttf");
+    expect(frame?.srcdoc).toContain("@font-face");
+    expect(frame?.srcdoc).toContain("The quick brown fox");
+  });
   expect(screen.container.querySelector('[role="alert"]')).toBeNull();
 });
 
@@ -2067,9 +2031,8 @@ it("mounts a bounded set of saved notebook outputs as the reader scrolls", async
     </div>,
   );
   // The first outputs wait on the conversion worker, not on a frame.
-  await vi.waitFor(
-    () => expect(screen.container.querySelectorAll("iframe").length).toBeGreaterThan(0),
-    { timeout: 10_000 },
+  await vi.waitFor(() =>
+    expect(screen.container.querySelectorAll("iframe").length).toBeGreaterThan(0),
   );
   expect(screen.container.querySelectorAll("iframe").length).toBeLessThanOrEqual(16);
   const first = screen.container.querySelector("iframe")!;
@@ -2240,22 +2203,19 @@ it.each(["rtf", "epub", "ods"] as const)(
         />
       </div>,
     );
-    await vi.waitFor(
-      () => {
-        if (kind === "ods") {
-          expect(screen.container.textContent).toContain("North");
-          expect(screen.container.textContent).toContain("150");
-          expect(screen.container.textContent).not.toContain("private note");
-          expect(screen.container.textContent).toContain("1 row · 2 columns");
-          expect(screen.container.textContent).not.toContain("Limited to 500");
-        } else {
-          const frame = screen.container.querySelector("iframe");
-          expect(frame?.srcdoc).toContain(kind === "rtf" ? "10–20" : "first<br>second<br>third");
-        }
-        // The viewer starts its own conversion worker.
-      },
-      { timeout: 10_000 },
-    );
+    await vi.waitFor(() => {
+      if (kind === "ods") {
+        expect(screen.container.textContent).toContain("North");
+        expect(screen.container.textContent).toContain("150");
+        expect(screen.container.textContent).not.toContain("private note");
+        expect(screen.container.textContent).toContain("1 row · 2 columns");
+        expect(screen.container.textContent).not.toContain("Limited to 500");
+      } else {
+        const frame = screen.container.querySelector("iframe");
+        expect(frame?.srcdoc).toContain(kind === "rtf" ? "10–20" : "first<br>second<br>third");
+      }
+      // The viewer starts its own conversion worker.
+    });
     expect(screen.container.querySelector('[role="alert"]')).toBeNull();
   },
 );

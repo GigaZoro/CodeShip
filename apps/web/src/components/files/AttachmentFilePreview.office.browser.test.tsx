@@ -1091,9 +1091,7 @@ it.each([60, 100])("prepares all %i pages of a table-heavy Word report", async (
     />,
   );
   // The preparation worker starts and reads the whole report before any text shows.
-  await vi.waitFor(() => expect(screen.container.textContent).toContain("page " + pages), {
-    timeout: 10_000,
-  });
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("page " + pages));
   expect(screen.container.textContent).not.toContain("Preview limited");
   expect(screen.container.querySelector('[role="alert"]')).toBeNull();
 });
