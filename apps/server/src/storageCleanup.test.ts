@@ -11314,31 +11314,33 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.effect("keeps files in an idle No project thread's scratch folder past the retention", () =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW_MS);
-        const fixture = yield* cleanupFixture();
-        const scratchRoot = NodePath.join(fixture.config.baseDir, "scratch");
-        const folder = NodePath.join(scratchRoot, "quiet-otter");
-        yield* fixture.fs.makeDirectory(folder, { recursive: true });
-        yield* fixture.fs.writeFileString(NodePath.join(folder, "notes.md"), "scratch\n");
-        fixture.setProjectRoots([scratchRoot]);
-        fixture.setStoredWorktreePaths([]);
-        fixture.setThreads([
-          shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
-        ]);
-        const report = yield* fixture.service.runNow;
-        expect(report.entries).toEqual([
-          expect.objectContaining({
-            path: folder,
-            outcome: "kept",
-            reason: "Has local files (notes.md)",
-          }),
-        ]);
-        expect(yield* fixture.fs.exists(folder)).toBe(true);
-      }),
-    ),
+  it.effect.each([
+    { found: "is empty", file: null, outcome: "removed", reason: "Inactive for 30 days" },
+    { found: "has files", file: "notes.md", outcome: "kept", reason: "Has local files (notes.md)" },
+  ] as const)(
+    "removes an idle No project thread's scratch folder past the retention only when it is empty ($found)",
+    ({ file, outcome, reason }) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture();
+          const scratchRoot = NodePath.join(fixture.config.baseDir, "scratch");
+          const folder = NodePath.join(scratchRoot, "quiet-otter");
+          yield* fixture.fs.makeDirectory(folder, { recursive: true });
+          if (file !== null)
+            yield* fixture.fs.writeFileString(NodePath.join(folder, file), "scratch\n");
+          fixture.setProjectRoots([scratchRoot]);
+          fixture.setStoredWorktreePaths([]);
+          fixture.setThreads([
+            shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
+          ]);
+          const report = yield* fixture.service.runNow;
+          expect(report.entries).toEqual([
+            expect.objectContaining({ path: folder, outcome, reason }),
+          ]);
+          expect(yield* fixture.fs.exists(folder)).toBe(file !== null);
+        }),
+      ),
   );
   it.effect.each([
     {
@@ -11351,7 +11353,6 @@ describe("storage cleanup reports and local file policies", () => {
       repository: ".git",
       reason: "Contains a nested Git repository",
     },
-    { name: "local files", reason: "Has local files (notes.md)" },
     {
       name: "a scheduled task",
       scheduled: true,
