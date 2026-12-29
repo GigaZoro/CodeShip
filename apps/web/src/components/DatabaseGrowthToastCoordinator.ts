@@ -24,35 +24,35 @@ interface Episode {
 }
 
 /**
- * True in one tab at a time, until `signal` aborts: tabs that see an episode at once cannot see yet
- * what the other stored. Also true where the browser has no locks, such as over plain HTTP: two
- * notices beat none.
+ * Runs `tell` in one tab at a time. A tab keeps its turn until `signal` aborts, as the others cannot
+ * see at once what it stored; if it closes, the next one's turn comes. Runs right away where the
+ * browser has no locks, such as over plain HTTP: two notices beat none.
  */
-const claimInThisTab = (name: string, signal: AbortSignal): Promise<boolean> =>
-  new Promise((resolve) => {
-    const locks = navigator.locks as LockManager | undefined;
-    if (locks === undefined) {
-      resolve(true);
-      return;
-    }
-    locks
-      .request(name, { ifAvailable: true }, (lock) => {
-        resolve(lock !== null);
-        if (lock === null || signal.aborted) return;
-        return new Promise<void>((release) => {
-          signal.addEventListener("abort", () => release(), { once: true });
-        });
-      })
-      .catch(() => resolve(true));
-  });
+const inTurn = (name: string, signal: AbortSignal, tell: () => void): void => {
+  const locks = navigator.locks as LockManager | undefined;
+  if (locks === undefined) {
+    tell();
+    return;
+  }
+  locks
+    .request(name, { signal }, () => {
+      if (signal.aborted) return;
+      tell();
+      return new Promise<void>((release) => {
+        signal.addEventListener("abort", () => release(), { once: true });
+      });
+    })
+    .catch(() => {
+      if (!signal.aborted) tell();
+    });
+};
 
 /** Says once per episode that a machine's database could soon fill its disk. */
 export function startDatabaseGrowthToasts(router: AnyRouter): () => void {
   const episodes = new Map<EnvironmentId, Episode>();
 
-  const tell = async (environmentId: EnvironmentId, episode: Episode) => {
-    const { startedAt, noticeId, ended } = episode;
-    if (!(await claimInThisTab(noticeId, ended.signal)) || ended.signal.aborted) return;
+  const tell = (environmentId: EnvironmentId, episode: Episode) => {
+    const { startedAt, noticeId } = episode;
     const storageKey = notifiedStorageKey(environmentId);
     if (readLocalStorageValue(storageKey, 0, Schema.Number) === startedAt) return;
     // Storage can be full or blocked; the notice must still come.
@@ -109,7 +109,7 @@ export function startDatabaseGrowthToasts(router: AnyRouter): () => void {
           description,
         };
         episodes.set(environmentId, episode);
-        void tell(environmentId, episode);
+        inTurn(episode.noticeId, episode.ended.signal, () => tell(environmentId, episode));
       }
     },
     { immediate: true },
