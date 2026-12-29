@@ -70,6 +70,8 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
   it.effect.each([
     "starting",
     "running",
+    // regression: AB#14894 a delegated turn that goes on after a restart got no other account
+    "continued-after-restart",
     "refusal-limit",
     "isolated-review",
     "isolated-research",
@@ -183,6 +185,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
           status,
           activeAttemptId: attempt.id,
           autoRoute: decision,
+          ...(scenario === "continued-after-restart" ? { ordinal: 2 } : {}),
           ...(scenario === "refusal-limit"
             ? { autoRouteRefusals: Array.from({ length: MAX_AUTO_ROUTE_REFUSALS }, () => decision) }
             : {}),
@@ -377,7 +380,8 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         }
         yield* TestClock.adjust("3 minutes");
         const refusedAt = yield* DateTime.now;
-        const accepted = scenario === "starting" || scenario === "running" || rebindFirst;
+        const accepted =
+          ["starting", "running", "continued-after-restart"].includes(scenario) || rebindFirst;
         if (racesAcceptance) {
           const commandId = CommandId.make(`downstream-${scenario}`);
           const review = {

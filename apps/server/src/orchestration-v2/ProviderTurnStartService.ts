@@ -124,7 +124,7 @@ import {
   codexWorkspaceRoutingReplyFailure,
   isCodexWorkspaceRoutingFailure,
 } from "../provider/CodexWorkspaceRouting.ts";
-import { delegatedTaskIdOf, isEndedTask, taskOfChild } from "./QueuedRunOrder.ts";
+import { delegatedTaskIdOf, isEndedTask, taskOfRun } from "./QueuedRunOrder.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import {
   latestExecutedRun,
@@ -3225,12 +3225,12 @@ export const layer: Layer.Layer<
                 const taskId = delegatedTaskIdOf(projection.thread, run);
                 const task =
                   delegated && parentId !== null && taskId !== undefined
-                    ? taskOfChild(
+                    ? taskOfRun(
                         (yield* projectionStore.getThreadRecords(parentId, ["subagents"], {
                           subagentIds: [taskId],
                         })).subagents,
-                        taskId,
-                        projection.thread.id,
+                        projection.thread,
+                        run,
                       )
                     : undefined;
                 const owner = task && task.runId !== null && !isEndedTask(task) ? task : undefined;

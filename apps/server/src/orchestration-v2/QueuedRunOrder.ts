@@ -218,52 +218,69 @@ export function autoBlockedWaitKey(run: OrchestrationV2Run): string | undefined 
     : `${run.id}:${DateTime.toEpochMillis(run.queueAutoBlockedAt)}`;
 }
 
-/** The task a run carries out for the chat that delegated it: a follow-up, or the one its chat began with. */
+/** The task a run can carry out for the chat that delegated it: its own follow-up, or the one its chat began with. */
 export function delegatedTaskIdOf(
   thread: Pick<OrchestrationV2AppThread, "lineage" | "forkedFrom">,
-  run: Pick<OrchestrationV2Run, "delegatedTaskId" | "ordinal">,
+  run: Pick<OrchestrationV2Run, "delegatedTaskId">,
 ): NodeId | undefined {
   return (
     run.delegatedTaskId ??
-    (thread.lineage.relationshipToParent === "subagent" &&
-    thread.forkedFrom?.type === "node" &&
-    run.ordinal === 1
+    (thread.lineage.relationshipToParent === "subagent" && thread.forkedFrom?.type === "node"
       ? thread.forkedFrom.nodeId
       : undefined)
   );
 }
 
-/** The task a child on this machine carries out, as the chat that delegated it records it. */
-export const taskOfChild = (
-  tasks: ReadonlyArray<OrchestrationV2Subagent>,
-  taskId: NodeId,
-  childThreadId: ThreadId,
-) =>
-  tasks.find(
-    (task) =>
-      task.id === taskId &&
-      task.childThreadId === childThreadId &&
-      task.origin === "app_owned" &&
-      !task.remoteChild,
-  );
-
 export const isEndedTask = (task: { readonly status: string }) =>
   ["completed", "failed", "cancelled", "interrupted"].includes(task.status);
 
-/** Whether a chat still awaits a task it delegated. News of a wait must not reopen a settled chat. */
+/**
+ * The task a run in a child on this machine carries out, as the chat that delegated it records it.
+ * Until the task its chat began with ends, each run that names no other works on it, such as the
+ * one that goes on after a restart. A later message in that chat is no delegated work.
+ */
+export function taskOfRun(
+  tasks: ReadonlyArray<OrchestrationV2Subagent>,
+  thread: Pick<OrchestrationV2AppThread, "id" | "lineage" | "forkedFrom">,
+  run: Pick<OrchestrationV2Run, "delegatedTaskId" | "ordinal">,
+): OrchestrationV2Subagent | undefined {
+  const taskId = delegatedTaskIdOf(thread, run);
+  return tasks.find(
+    (task) =>
+      task.id === taskId &&
+      task.childThreadId === thread.id &&
+      task.origin === "app_owned" &&
+      !task.remoteChild &&
+      (run.delegatedTaskId !== undefined || run.ordinal === 1 || !isEndedTask(task)),
+  );
+}
+
+/** What a run's next Auto route must meet besides its constraints, which outlives its last decision. */
+export const queuedRouteRequest = (
+  run: Pick<OrchestrationV2Run, "queueRouteRequest" | "autoRoute">,
+): Pick<NonNullable<OrchestrationV2Run["autoRoute"]>, "requiredOptions" | "reviewOfInstanceId"> =>
+  run.queueRouteRequest ?? run.autoRoute ?? {};
+
+type ChatOpenness = Pick<
+  OrchestrationV2AppThread,
+  "archivedAt" | "deletedAt" | "settledAt" | "settledOverride"
+>;
+
+/** Whether news may reach a chat. It must not reopen one that is settled. */
+export const isOpenChat = (thread: ChatOpenness): boolean =>
+  thread.archivedAt === null &&
+  thread.deletedAt === null &&
+  thread.settledAt === null &&
+  thread.settledOverride !== "settled";
+
+/** Whether a chat still awaits a task it delegated. */
 export function delegatorAwaitsTask(
-  delegator: Pick<
-    OrchestrationV2AppThread,
-    "archivedAt" | "deletedAt" | "settledAt" | "settledOverride"
-  >,
+  delegator: ChatOpenness,
   task: Pick<OrchestrationV2Subagent, "origin" | "status" | "childThreadId" | "completionDelivery">,
   childThreadId: ThreadId,
 ): boolean {
   return (
-    delegator.archivedAt === null &&
-    delegator.deletedAt === null &&
-    delegator.settledAt === null &&
-    delegator.settledOverride !== "settled" &&
+    isOpenChat(delegator) &&
     task.origin === "app_owned" &&
     task.childThreadId === childThreadId &&
     !isEndedTask(task) &&

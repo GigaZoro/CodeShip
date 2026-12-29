@@ -5551,6 +5551,8 @@ export interface QueuedAutoRoute {
   readonly worktreePath: string | null;
   readonly runtimeMode: RuntimeMode;
   readonly decision: AutoRouteDecision;
+  /** What else the run asked of its route, as it was then. */
+  readonly request?: NonNullable<OrchestrationV2Run["queueRouteRequest"]>;
   /** The delegating chat's record of this work, which moves to the new route with it. */
   readonly assignment?: {
     readonly task: OrchestrationV2Subagent;
