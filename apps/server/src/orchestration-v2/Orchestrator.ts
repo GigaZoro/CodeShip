@@ -71,7 +71,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RemoteTaskChild,
   OrchestrationV2ReviewTargetProblem,
-  type OrchestrationV2Run,
+  OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   orchestrationV2RunAwaitsMemory,
   orchestrationV2RunWorkStartedAt,
@@ -386,6 +386,7 @@ import {
   pendingMemoryWait,
   pendingWorkspacePreparation,
   queuedAutoPick,
+  queuedRouteRequest,
   queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
   threadIsAuto,
@@ -1162,13 +1163,18 @@ function threadSelectionAfterPick(current: ModelSelection, pick: ModelSelection)
 }
 
 /** Auto offers a person no options, but a composer saves an edit with those of the model it shows.
- * A message keeps the exact selection its route proved, even before the chat has started a run. */
+ * A message keeps the exact selection its route proved, even before the chat has started a run.
+ * Options an agent names are its own, as in `threadSelectionAfterPick`. */
 function queuedSelectionAfterEdit(
   current: ModelSelection,
   keepsAuto: boolean,
   edited: ModelSelection,
+  byPerson: boolean,
 ): ModelSelection {
-  return picksAutoAgain(threadSelectionWithAuto(current, keepsAuto), edited) ? current : edited;
+  return (byPerson || edited.options === undefined) &&
+    picksAutoAgain(threadSelectionWithAuto(current, keepsAuto), edited)
+    ? current
+    : edited;
 }
 
 function dispatchKeepsAuto(
@@ -1200,6 +1206,7 @@ const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLin
 // Resume must match the whole selection that Auto checked, including the linked allowance.
 const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
 const routingConstraintsEqual = Schema.toEquivalence(AutoRoutingConstraints);
+const routeRequestsEqual = Schema.toEquivalence(OrchestrationV2Run.fields.queueRouteRequest);
 
 function routeRequest(
   request: Pick<
@@ -1223,7 +1230,7 @@ function routingRequirements(run: OrchestrationV2Run) {
   const constraints = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
   return {
     ...(constraints === undefined ? {} : { queueRoutingConstraints: constraints }),
-    ...routeRequest(run.queueRouteRequest ?? run.autoRoute ?? {}),
+    ...routeRequest(queuedRouteRequest(run)),
   };
 }
 
@@ -1275,6 +1282,7 @@ function withProvenAutoRoute(
     proof.runId !== queued.id ||
     !queuedSelectionsEqual(proof.requested, pick) ||
     !matchesQueuedConstraints(queued, proof.decision) ||
+    !routeRequestsEqual(proof.request, queued.queueRouteRequest) ||
     proof.projectId !== thread.projectId ||
     proof.runtimeMode !== thread.runtimeMode ||
     proof.worktreePath !== thread.worktreePath ||
@@ -2284,8 +2292,8 @@ function onCurrentPick(
   }
   if (
     run.autoRoute !== undefined &&
-    (run.queueRoutedPick === undefined ||
-      modelSelectionsEqual(run.queueRoutedPick, thread.modelSelection))
+    run.queueRoutedPick !== undefined &&
+    modelSelectionsEqual(run.queueRoutedPick, thread.modelSelection)
   ) {
     return { ...run, modelSelection: pinnedModelSelection(run.modelSelection) };
   }
@@ -18555,6 +18563,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               queuedSelection,
               queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage),
               command.modelSelection,
+              command.editedBy !== undefined && typedByPersonInClient(command.editedBy),
             ),
           );
     const modelSelection = editedSelection ?? queuedSelection;

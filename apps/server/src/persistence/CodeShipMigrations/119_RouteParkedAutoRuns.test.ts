@@ -370,7 +370,13 @@ it.effect("116 and 117 together leave each parked child what it asked for, also 
           ...asked,
           constraints: ownConstraints,
         },
-        { name: "auto-then-named", held: true, inLine: undefined, ...named, needsRoute: true },
+        {
+          name: "auto-then-named",
+          held: true,
+          inLine: undefined,
+          ...named,
+          needsRoute: true as const,
+        },
         { name: "auto-then-moved", held: true, inLine: true, ...asked },
       ];
       assert.deepEqual(yield* readRuns, runs);

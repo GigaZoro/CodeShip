@@ -110,9 +110,10 @@ import {
   isEndedTask,
   isSupersededResume,
   queuedAutoPick,
+  queuedRouteRequest,
   queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
-  taskOfChild,
+  taskOfRun,
 } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
@@ -2037,13 +2038,13 @@ const make = Effect.gen(function* () {
     const parent = yield* orchestrator.getThreadRecords(parentId, ["subagents"], {
       subagentIds: [taskId],
     });
-    const task = taskOfChild(parent.subagents, taskId, thread.id);
+    const task = taskOfRun(parent.subagents, thread, queued);
     if (task === undefined) return undefined;
     const role = task.workflowRole;
     const reviewOfInstanceId =
       role !== "review"
         ? undefined
-        : (queued.queueRouteRequest?.reviewOfInstanceId ??
+        : (queuedRouteRequest(queued).reviewOfInstanceId ??
           (task.runId === null
             ? parent.thread.modelSelection.instanceId
             : yield* authorInstanceId(parent.thread, task.runId)));
@@ -2107,7 +2108,7 @@ const make = Effect.gen(function* () {
       ? requested.options
       : followsCurrentConversation(message) || (message && typedByPersonInClient(message))
         ? undefined
-        : queued.queueRouteRequest?.requiredOptions;
+        : queuedRouteRequest(queued).requiredOptions;
     const destination: AutoQuotaRouting.QuotaDestinationRequest = {
       requestId: request.commandId,
       requestedAtMs: request.requestedAtMs,
@@ -2120,7 +2121,7 @@ const make = Effect.gen(function* () {
       ...delegated?.demand,
       ...(asked === undefined ? {} : { requiredOptions: asked }),
       workClass:
-        binding || thread.delegatedFrom || delegatedTaskIdOf(thread, queued)
+        binding || thread.delegatedFrom || delegated !== undefined
           ? "delegated"
           : scheduled
             ? "scheduled"
@@ -2187,6 +2188,7 @@ const make = Effect.gen(function* () {
       worktreePath: thread.worktreePath,
       runtimeMode: thread.runtimeMode,
       decision,
+      ...(queued.queueRouteRequest === undefined ? {} : { request: queued.queueRouteRequest }),
       ...(delegated?.assignment === undefined ? {} : { assignment: delegated.assignment }),
     } satisfies QueuedAutoRoute;
   });

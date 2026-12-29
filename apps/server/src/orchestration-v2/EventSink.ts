@@ -806,6 +806,7 @@ const layerBase: Layer.Layer<
         return yield* commitThenPublish(
           [input.threadId, ...projectedThreadIds(input.events)],
           Effect.gen(function* () {
+            // The task as `delegatedTaskIdOf` tells it. A rebind refuses one that has ended.
             const rows = yield* sql<{
               readonly status: string;
               readonly active_attempt_id: string | null;
@@ -817,8 +818,7 @@ const layerBase: Layer.Layer<
               COALESCE(
                 json_extract(r.payload_json, '$.delegatedTaskId'),
                 CASE
-                  WHEN r.ordinal = 1
-                   AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                  WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                    AND json_extract(t.payload_json, '$.forkedFrom.type') = 'node'
                   THEN json_extract(t.payload_json, '$.forkedFrom.nodeId')
                 END

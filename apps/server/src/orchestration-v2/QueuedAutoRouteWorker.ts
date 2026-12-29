@@ -21,7 +21,13 @@ import { forkParked } from "../serverActivation.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { autoBlockedNoticeId, autoBlockedWaitKey, delegatorAwaitsTask } from "./QueuedRunOrder.ts";
+import {
+  autoBlockedNoticeId,
+  autoBlockedWaitKey,
+  delegatedTaskIdOf,
+  delegatorAwaitsTask,
+  isOpenChat,
+} from "./QueuedRunOrder.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 /** The first wait after a try, doubled up to the maximum while the chat keeps asking for the same. */
@@ -66,7 +72,7 @@ export const make = Effect.gen(function* () {
   /** The chat told about each wait, or null for a wait that nobody delegated. */
   const told = new Map<string, ThreadId | null>();
   let watched: ReadonlySet<ThreadId> = new Set();
-  /** Chats that want no notice now, until a person opens them again. */
+  /** Chats that get no notice while they are closed. */
   let closedParents = new Set<ThreadId>();
 
   /** Every waiting run, since a run behind a full page needs its turn as much as the first. */
@@ -93,31 +99,25 @@ export const make = Effect.gen(function* () {
   ) {
     const child = yield* projections.getThread(run.threadId);
     const parentThreadId = child.lineage.parentThreadId;
-    const taskId =
-      run.delegatedTaskId ??
-      (child.forkedFrom?.type === "node" ? child.forkedFrom.nodeId : undefined);
-    if (
-      parentThreadId === null ||
-      taskId === undefined ||
-      child.lineage.relationshipToParent !== "subagent"
-    ) {
+    const taskId = delegatedTaskIdOf(child, run);
+    if (parentThreadId === null || taskId === undefined) {
       told.set(key, null);
       return;
     }
     const messageId = autoBlockedNoticeId(key);
+    // Watched before it is read, so a chat that opens in between still wakes this worker.
+    closedParents.add(parentThreadId);
     const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "messages"], {
       subagentIds: [taskId],
       messageIds: [messageId],
     });
+    if (isOpenChat(parent.thread)) closedParents.delete(parentThreadId);
     if (parent.messages.some((message) => message.id === messageId)) {
       told.set(key, parentThreadId);
       return;
     }
     const task = parent.subagents.find((candidate) => candidate.id === taskId);
-    if (task === undefined || !delegatorAwaitsTask(parent.thread, task, child.id)) {
-      closedParents.add(parentThreadId);
-      return;
-    }
+    if (task === undefined || !delegatorAwaitsTask(parent.thread, task, child.id)) return;
     const label = reportLabel(task.title?.trim() || task.prompt);
     const { storedEvents } = yield* orchestrator.dispatch({
       type: "message.dispatch",
@@ -141,8 +141,14 @@ export const make = Effect.gen(function* () {
     const delivered = storedEvents.some(
       ({ event }) => event.type === "message.updated" && event.payload.id === messageId,
     );
-    if (delivered) told.set(key, parentThreadId);
-    else closedParents.add(parentThreadId);
+    if (delivered) {
+      told.set(key, parentThreadId);
+      return;
+    }
+    // It turned the notice down because it closed, or no longer awaits the task, meanwhile.
+    closedParents.add(parentThreadId);
+    if (isOpenChat(yield* projections.getThread(parentThreadId)))
+      closedParents.delete(parentThreadId);
   });
 
   /** A notice the parent has not read yet is wrong once the wait is over. */
@@ -177,7 +183,8 @@ export const make = Effect.gen(function* () {
 
   /**
    * Asks for a route for the chat's next message, unless the same question waits out its delay. A
-   * failed check waits like a refused one, or every change in the queue would repeat it at once.
+   * failed check waits like a refused one, or every change in the queue would repeat it at once. A
+   * failure before the question is known waits too, whatever the chat asked the last time.
    */
   const tryRoute = Effect.fn("QueuedAutoRouteWorker.tryRoute")(function* (threadId: ThreadId) {
     const last = attempts.get(threadId);
@@ -203,7 +210,7 @@ export const make = Effect.gen(function* () {
         Equal.equals(asked.request, last.request));
     const delayMs = sameRequest ? Math.min(last.delayMs * 2, RETRY_MAX_MS) : RETRY_MIN_MS;
     attempts.set(threadId, {
-      request: asked.request ?? last?.request,
+      request: asked.request,
       delayMs,
       atMs: (yield* currentTimeMs) + delayMs,
     });
@@ -276,7 +283,9 @@ export const make = Effect.gen(function* () {
         event.payload.status === "queued" &&
         (event.payload.queueNeedsAutoRoute === true ||
           event.payload.queueAutoBlockedAt !== undefined)) ||
-      (event.type === "thread.unsettled" && closedParents.has(event.threadId)),
+      (closedParents.has(event.threadId) &&
+        "settledOverride" in event.payload &&
+        isOpenChat(event.payload)),
   };
 });
 
