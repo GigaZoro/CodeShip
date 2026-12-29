@@ -20,6 +20,7 @@ import { writeReport } from "./report.ts";
 import { receiptPage } from "./receipts.ts";
 import { identifyFailureCause } from "./causeKey.ts";
 import { landingAttemptRef } from "./requiredOperation.ts";
+import { withFailureLedgerDb } from "./sqliteBusy.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
@@ -281,7 +282,5 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
 }
 
 export function captureAudit(path: string, now: number) {
-  using db = new NodeSqlite.DatabaseSync(path, { readOnly: true, timeout: 5000 });
-  db.exec("PRAGMA temp_store = MEMORY;");
-  return checkCapture(db, now);
+  return withFailureLedgerDb(path, { readOnly: true }, (db) => checkCapture(db, now));
 }

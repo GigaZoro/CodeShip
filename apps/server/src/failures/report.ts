@@ -1,9 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Local producers can also report before the server starts.
 import * as NodeCrypto from "node:crypto";
-import * as NodeSqlite from "node:sqlite";
-import * as NodeURL from "node:url";
+import type * as NodeSqlite from "node:sqlite";
 import * as Schema from "effect/Schema";
 import { isoTime } from "./failureExport.ts";
+import { withFailureLedgerDb } from "./sqliteBusy.ts";
 
 const token = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,255}$/));
 const dimension = token.check(Schema.isMaxLength(128));
@@ -50,11 +50,12 @@ const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Report), {
 });
 
 export function dailyFailureVolume(path: string) {
-  using db = new NodeSqlite.DatabaseSync(path, { readOnly: true, timeout: 5000 });
-  return db
-    .prepare(`SELECT day,sum(events) AS events,count(*) AS signatures,sum(overflow) AS overflow
+  return withFailureLedgerDb(path, { readOnly: true }, (db) =>
+    db
+      .prepare(`SELECT day,sum(events) AS events,count(*) AS signatures,sum(overflow) AS overflow
     FROM failure_daily WHERE day>=date('now','-6 days') GROUP BY day ORDER BY day`)
-    .all();
+      .all(),
+  );
 }
 
 export async function reportFailure(path: string, input: AsyncIterable<Uint8Array>) {
@@ -66,13 +67,16 @@ export async function reportFailure(path: string, input: AsyncIterable<Uint8Arra
     digest.update(chunk);
     if (bytes <= 32768) chunks.push(Buffer.from(chunk));
   }
-  const database = NodeURL.pathToFileURL(path);
-  database.searchParams.set("mode", "rw");
-  using db = new NodeSqlite.DatabaseSync(database.href, { timeout: 5000 });
-
   const result = bytes <= 32768 ? decode(Buffer.concat(chunks).toString("utf8")) : undefined;
-  if (result?._tag !== "Some") {
-    const key = digest.digest("hex");
+  if (result?._tag === "Some") {
+    withFailureLedgerDb(path, { readOnly: false }, (db) => {
+      writeReport(db, result.value);
+    });
+    return;
+  }
+
+  const key = digest.digest("hex");
+  withFailureLedgerDb(path, { readOnly: false }, (db) => {
     db.exec("BEGIN IMMEDIATE");
     try {
       db.prepare(`INSERT INTO failure_invalid VALUES(?,1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -87,12 +91,17 @@ export async function reportFailure(path: string, input: AsyncIterable<Uint8Arra
       );
       db.exec("COMMIT");
     } catch (error) {
-      db.exec("ROLLBACK");
+      if (db.isTransaction) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Preserve the triggering error if SQLite already aborted the transaction.
+        }
+      }
       throw error;
     }
-    throw new Error(bytes > 32768 ? "Failure report exceeds 32 KiB." : "Invalid failure report.");
-  }
-  writeReport(db, result.value);
+  });
+  throw new Error(bytes > 32768 ? "Failure report exceeds 32 KiB." : "Invalid failure report.");
 }
 
 export function writeReport(db: NodeSqlite.DatabaseSync, row: typeof Report.Type) {

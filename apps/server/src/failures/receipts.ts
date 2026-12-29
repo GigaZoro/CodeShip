@@ -1,9 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A read-only local CLI also works when the daemon has stopped.
 import * as NodeCrypto from "node:crypto";
-import * as NodeSqlite from "node:sqlite";
+import type * as NodeSqlite from "node:sqlite";
 import { classifyEffortRefusal } from "../provider/CodexEffortRefusal.ts";
 import { exportFailure } from "./failureExport.ts";
 import type { FailureCauseKey } from "./causeKey.ts";
+import { withFailureLedgerDb } from "./sqliteBusy.ts";
 
 const digest = (domain: string, value: string) =>
   NodeCrypto.createHash("sha256")
@@ -219,6 +220,5 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
 
 /** Reads one page from the ledger file, which a running or stopped server may own. */
 export function readReceipts(dbPath: string, after: number) {
-  using db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
-  return receiptPage(db, after);
+  return withFailureLedgerDb(dbPath, { readOnly: true }, (db) => receiptPage(db, after));
 }
