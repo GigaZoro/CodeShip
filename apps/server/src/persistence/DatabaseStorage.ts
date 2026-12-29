@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -33,9 +34,9 @@ import * as Settings from "../serverSettings.ts";
 const RECLAIM_PAGES_PER_PASS = 4096;
 // ~128 MiB/min: 5 GiB of free pages is back within an hour.
 const LOW_DISK_RECLAIM_PAGES_PER_PASS = 32_768;
-// A batch holds the write lock, so chat writes wait for it. A disk can turn slow at any batch, so
-// even the largest holds it for 160 ms at 10 ms a page. Larger ones are no faster.
-const RECLAIM_BATCH_PAGES = 16;
+// A batch holds the write lock, so chat writes wait for it. It ends at the first page past the slow
+// limit, and its size bounds what the commit then writes: 160 ms at 20 ms a page.
+const RECLAIM_BATCH_PAGES = 8;
 const RECLAIM_QUICK_BATCH_NANOS = 10_000_000n;
 const RECLAIM_SLOW_BATCH_NANOS = 25_000_000n;
 // Moving a page rewrites its parent, pointer map and freelist pages too. Measured: at most 3.3.
@@ -279,11 +280,14 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const publishing = yield* Semaphore.make(1);
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
     const { databaseBytes, reclaimableBytes, incrementalVacuum } = yield* readPages;
     const growth = yield* dailyGrowthBytes(databaseBytes);
     yield* updateGrowthWarning(databaseBytes, growth);
+    // Saved before anyone is told: a server that stops in between must not tell of it twice.
+    yield* saveGrowthWarning;
     const next: DatabaseStorageStatus = {
       databaseBytes,
       reclaimableBytes,
@@ -299,22 +303,28 @@ const make = Effect.gen(function* () {
     if (!Equal.equals(yield* SubscriptionRef.get(statusRef), next)) {
       yield* SubscriptionRef.set(statusRef, next);
     }
-    yield* saveGrowthWarning;
   }).pipe(
+    publishing.withPermit,
     Effect.catch((cause) => Effect.logWarning("Database storage inspection failed", { cause })),
   );
 
-  /** Returns pages in one transaction and answers how long it held the write lock. */
+  /** Returns up to `pages` pages in one transaction; `heldNanos` is how long it held the write lock. */
   const reclaimBatch = Effect.fnUntraced(function* (pages: number) {
-    const lockedAt = yield* sql.withTransaction(
+    const { lockedAt, returned } = yield* sql.withTransaction(
       Effect.gen(function* () {
-        const startedAt = yield* Clock.monotonicTimeNanos;
-        // PRAGMAs take no bindings.
-        yield* sql.unsafe(`PRAGMA incremental_vacuum(${pages})`);
-        return startedAt;
+        const lockedAt = yield* Clock.monotonicTimeNanos;
+        let returned = 0;
+        do {
+          yield* sql`PRAGMA incremental_vacuum(1)`;
+          returned += 1;
+        } while (
+          returned < pages &&
+          (yield* Clock.monotonicTimeNanos) - lockedAt <= RECLAIM_SLOW_BATCH_NANOS
+        );
+        return { lockedAt, returned };
       }),
     );
-    return (yield* Clock.monotonicTimeNanos) - lockedAt;
+    return { returned, heldNanos: (yield* Clock.monotonicTimeNanos) - lockedAt };
   });
 
   const reclaim = Effect.suspend(() => {
@@ -329,13 +339,16 @@ const make = Effect.gen(function* () {
       while (true) {
         const lowDisk = space !== null && HostResources.isBelowDiskFloor(space);
         const passPages = lowDisk ? LOW_DISK_RECLAIM_PAGES_PER_PASS : RECLAIM_PAGES_PER_PASS;
+        // An unreadable disk counts as full, in this pass and the next ones.
         const logRoomPages =
-          lowDisk && space !== null
-            ? Math.floor(
-                (space.availableBytes - reservedBytes) /
-                  (pageSize * MAX_LOG_PAGES_PER_RECLAIMED_PAGE),
-              )
-            : Infinity;
+          space === null
+            ? 0
+            : lowDisk
+              ? Math.floor(
+                  (space.availableBytes - reservedBytes) /
+                    (pageSize * MAX_LOG_PAGES_PER_RECLAIMED_PAGE),
+                )
+              : Infinity;
         if (reclaimed >= passPages) break;
         // A pass without any room still tries one small batch: a full disk rolls it back.
         if (reclaimed > 0 && logRoomPages < 1) break;
@@ -348,8 +361,8 @@ const make = Effect.gen(function* () {
           available,
           reclaimed === 0 ? RECLAIM_BATCH_PAGES : logRoomPages,
         );
-        const heldNanos = yield* reclaimBatch(pages);
-        reclaimed += pages;
+        const { returned, heldNanos } = yield* reclaimBatch(pages);
+        reclaimed += returned;
         if (heldNanos > RECLAIM_SLOW_BATCH_NANOS) {
           batchPages = Math.max(1, Math.floor(batchPages / 2));
         } else if (heldNanos <= RECLAIM_QUICK_BATCH_NANOS) {
@@ -357,10 +370,7 @@ const make = Effect.gen(function* () {
         }
         // Waiting writers go before the next batch.
         yield* Effect.yieldNow;
-        if (!lowDisk) continue;
-        space = yield* readDiskSpace;
-        // Without a reading, the pass could take the room it leaves for everything else.
-        if (space === null) break;
+        if (lowDisk) space = yield* readDiskSpace;
       }
     }).pipe(
       Effect.ensuring(
