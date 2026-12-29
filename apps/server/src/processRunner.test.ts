@@ -6,6 +6,8 @@ import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
 import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -17,7 +19,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
-import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -26,6 +27,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isFifoHolderHeld, layerHeldProcessGroups } from "@t3tools/shared/processGroup";
 import { hostHoldsProcessGroups } from "@t3tools/shared/testing/freedProcessGroups";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { createLineReader } from "@t3tools/shared/testing/lineReader";
 
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
@@ -353,19 +355,6 @@ const buildLauncher = Effect.map(
   Context.get(ChildProcessSpawner.ChildProcessSpawner),
 );
 
-// On a busy computer a healthy helper can take more than a second to start.
-const SILENCE_LIMIT_SECONDS = 2;
-const makeImpatientLauncher = ProcessLauncher.make(Duration.seconds(SILENCE_LIMIT_SECONDS));
-
-/** The spawner of a launcher that soon gives up on a silent helper. */
-const buildImpatientLauncher = Effect.map(
-  makeImpatientLauncher,
-  Context.get(ChildProcessSpawner.ChildProcessSpawner),
-);
-
-type Spawn = typeof NodeChildProcess.spawn;
-type StartHelper = (...nodeArguments: ReadonlyArray<string>) => NodeChildProcess.ChildProcess;
-
 const require = NodeModule.createRequire(import.meta.url);
 const childProcess: typeof NodeChildProcess = require("node:child_process");
 const { promises } = NodeFS;
@@ -385,21 +374,90 @@ const replaceBuiltin = <Module extends object, Name extends keyof Module>(
   return Effect.acquireRelease(use(replacement), () => use(original));
 };
 
+/** The next check of each launcher on its helper. */
+const dueChecks: Array<() => void> = [];
+
+/**
+ * Has a launcher check on its helper only when a test makes it. On a busy computer it would otherwise
+ * give up on a helper that is only slow, or on a frozen one before the test is ready for that.
+ */
+const holdChecks = Effect.suspend(() => {
+  const { setTimeout } = globalThis;
+  const interval = Duration.toMillis(ProcessLauncher.CHECK_INTERVAL);
+  return replaceBuiltin(globalThis, "setTimeout", ((run: () => void, ...rest: Array<number>) => {
+    if (rest[0] !== interval) return setTimeout(run, ...rest);
+    dueChecks.push(run);
+    return { unref: () => {} };
+  }) as typeof setTimeout);
+}).pipe(Effect.andThen(Effect.addFinalizer(() => Effect.sync(() => dueChecks.splice(0)))));
+
+/** Has the launcher check on its helper, without reading what that said since the check before. */
+const makeChecks = (count: number) => {
+  for (let made = 0; made < count; made++) dueChecks.splice(0).forEach((check) => check());
+};
+
+/** Freezes a helper for so long that its launcher gives up on it. */
+const hang = (helper: NodeChildProcess.ChildProcess) => {
+  helper.kill("SIGSTOP");
+  // Until the first of them, the launcher may have heard from it.
+  makeChecks(3);
+};
+
+const die = (helper: NodeChildProcess.ChildProcess) => void helper.kill("SIGKILL");
+
+/** Aborts when a launcher test fails or times out, before any of its teardown. */
+class TestStopped extends Context.Service<TestStopped, AbortSignal>()(
+  "t3/processRunner.test/TestStopped",
+) {}
+
+/**
+ * Runs a test that holds something up. A start cannot be interrupted, so the teardown of a stopped
+ * test would wait for ever for a helper that it froze or a message that it kept.
+ */
+const testLauncher = <A, E, R>(test: Effect.Effect<A, E, R>) =>
+  Effect.uninterruptibleMask((restore) => {
+    const controller = new AbortController();
+    const stop = Effect.sync(() => controller.abort());
+    return holdChecks.pipe(
+      Effect.andThen(test),
+      Effect.onError(() => stop),
+      Effect.scoped,
+      Effect.provideService(TestStopped, controller.signal),
+      Effect.forkChild,
+      Effect.flatMap((running) =>
+        Effect.onInterrupt(restore(Fiber.join(running)), () =>
+          Effect.andThen(stop, Fiber.interrupt(running)),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer));
+
+/** Lets go of what a test holds up when the scope closes, or as soon as the test is stopped. */
+const releaseWithTest = Effect.fnUntraced(function* (release: () => void) {
+  (yield* TestStopped).addEventListener("abort", release, { once: true });
+  yield* Effect.addFinalizer(() => Effect.sync(release));
+});
+
+type Spawn = typeof NodeChildProcess.spawn;
+type StartHelper = (...nodeArguments: ReadonlyArray<string>) => NodeChildProcess.ChildProcess;
+
 /** Stands in for Node's own spawn where a launcher starts its helper, until the scope closes. */
 const replaceHelper = Effect.fnUntraced(function* (
   replacement: (start: StartHelper) => NodeChildProcess.ChildProcess,
 ) {
   const { spawn } = childProcess;
-  const helpers: Array<NodeChildProcess.ChildProcess> = [];
-  // One that a test froze and its launcher does not end would keep the test run from ending.
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => helpers.forEach((helper) => helper.kill("SIGKILL"))),
-  );
+  const stopped = yield* TestStopped;
+  const kills: Array<() => void> = [];
+  yield* releaseWithTest(() => kills.forEach((kill) => kill()));
   yield* replaceBuiltin(childProcess, "spawn", ((...[file, args, options]: Parameters<Spawn>) => {
-    if (!args.some((arg) => arg.includes("process-launcher"))) return spawn(file, args, options);
+    // The launcher of a stopped test may replace the helper it lost, which nothing may hold up.
+    if (stopped.aborted || !args.some((arg) => arg.includes("process-launcher"))) {
+      return spawn(file, args, options);
+    }
     return replacement((...nodeArguments) => {
       const helper = spawn(file, [...nodeArguments, ...args], options);
-      helpers.push(helper);
+      // Taken now, because a test can replace the helper's own.
+      kills.push(helper.kill.bind(helper, "SIGKILL"));
       return helper;
     });
   }) as Spawn);
@@ -453,28 +511,81 @@ const makeFifo = Effect.fnUntraced(function* () {
 
 /** Reads a FIFO without waiting for a writer. It ends once the last writer is gone. */
 const readFifo = (fifo: string) =>
-  new NodeNet.Socket({
-    fd: NodeFS.openSync(fifo, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK),
-    readable: true,
-    writable: false,
-  }).setEncoding("utf8");
+  Effect.acquireRelease(
+    Effect.sync(
+      () =>
+        new NodeNet.Socket({
+          fd: NodeFS.openSync(fifo, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK),
+          readable: true,
+          writable: false,
+        }),
+    ),
+    (reader) =>
+      Effect.sync(() => {
+        try {
+          // A command that opened it from now on would wait for a reader for ever.
+          NodeFS.rmSync(fifo);
+        } finally {
+          reader.destroy();
+        }
+      }),
+  );
+
+const openLease = (fifo: string) => {
+  // Without a reader yet, opening it only to write would wait for one.
+  const both = NodeFS.openSync(fifo, "r+");
+  let held: number | undefined;
+  try {
+    held = NodeFS.openSync(fifo, "w");
+  } finally {
+    NodeFS.closeSync(both);
+  }
+  return {
+    fifo,
+    end: (lastWords = "") => {
+      if (held === undefined) return;
+      const fd = held;
+      held = undefined;
+      try {
+        // A command that opened it from now on would wait for a writer for ever.
+        NodeFS.rmSync(fifo);
+        NodeFS.writeSync(fd, lastWords);
+      } finally {
+        NodeFS.closeSync(fd);
+      }
+    },
+  };
+};
+
+/**
+ * A FIFO for a command to read, which ends with the test at the latest. That ends a command too of
+ * which neither the server nor a helper knows any more.
+ */
+const makeLease = Effect.fnUntraced(function* () {
+  const fifo = yield* makeFifo();
+  return yield* Effect.acquireRelease(
+    Effect.sync(() => openLease(fifo)),
+    (lease) => Effect.sync(() => lease.end()),
+  );
+});
 
 /** A command that runs until it is killed, watched from outside its launcher. */
 const makeWatchedCommand = Effect.fnUntraced(function* (options: ChildProcess.CommandOptions) {
+  const lease = yield* makeLease();
   const fifo = yield* makeFifo();
-  const running = yield* Queue.unbounded<string>();
+  const reader = yield* readFifo(fifo);
+  const { nextLine } = createLineReader(reader);
   const gone = Deferred.makeUnsafe<void>();
-  readFifo(fifo)
-    .on("data", (lines: string) => Queue.offerAllUnsafe(running, lines.trim().split("\n")))
-    .once("end", () => Deferred.doneUnsafe(gone, Exit.void));
+  reader.once("end", () => Deferred.doneUnsafe(gone, Exit.void));
   return {
     command: ChildProcess.make(
       "sh",
-      ["-c", `exec 3>"$0"; echo running >&3; exec sleep 1000`, fifo],
+      ["-c", `exec 3>"$0"; echo running >&3; exec cat "$1"`, fifo, lease.fifo],
       options,
     ),
     /** Waits until `count` more of these commands run. */
-    waitForRunning: (count: number) => Queue.takeN(running, count),
+    waitForRunning: (count: number) =>
+      Effect.replicateEffect(Effect.promise(nextLine), count, { discard: true }),
     /** Waits until none of these commands runs. A FIFO that nobody opened to write has no end. */
     gone: Effect.andThen(
       Effect.sync(() => NodeFS.closeSync(NodeFS.openSync(fifo, "r+"))),
@@ -500,7 +611,7 @@ const channelOf = (helper: NodeChildProcess.ChildProcess) => {
 const makeChannelPause = Effect.gen(function* () {
   let channel: ReturnType<typeof channelOf> | undefined;
   const resume = () => channel?.readStart();
-  yield* Effect.addFinalizer(() => Effect.sync(resume));
+  yield* releaseWithTest(resume);
   return {
     pause: (helper: NodeChildProcess.ChildProcess) => {
       channel = channelOf(helper);
@@ -516,10 +627,7 @@ const makeChannelPause = Effect.gen(function* () {
  */
 const makeReport = Effect.fnUntraced(function* () {
   const fifo = yield* makeFifo();
-  const running = Deferred.makeUnsafe<number>();
-  readFifo(fifo).once("data", (count: string) =>
-    Deferred.doneUnsafe(running, Exit.succeed(Number(count))),
-  );
+  const { nextLine } = createLineReader(yield* readFifo(fifo));
   return {
     argument: `--import=data:text/javascript,${encodeURIComponent(`
       import { readFileSync, writeFileSync } from "node:fs";
@@ -530,10 +638,10 @@ const makeReport = Effect.fnUntraced(function* () {
         const running = (children.match(/\\d+/g) ?? []).filter(
           (pid) => readFileSync("/proc/" + pid + "/cmdline").length > 0,
         );
-        writeFileSync("${fifo}", String(running.length));
+        writeFileSync("${fifo}", running.length + "\\n");
       });`)}`,
     request: { isReport: true },
-    running: Deferred.await(running),
+    running: Effect.map(Effect.promise(nextLine), Number),
   };
 });
 
@@ -549,25 +657,14 @@ const failingWrites = (failing?: string) =>
     return true;
   };`)}`;
 
-/** Stops a server. One that waits for its helper for ever does so until the test times out. */
-const stopServer = (server: Scope.Closeable, helper: NodeChildProcess.ChildProcess) =>
-  Effect.flatMap(Effect.forkScoped(Scope.close(server, Exit.void)), (stopping) =>
-    Effect.onInterrupt(Fiber.join(stopping), () => Effect.sync(() => helper.kill("SIGKILL"))),
-  );
-
-/** Starts a command. A start cannot be cancelled, so one that hangs ends with its helper. */
-const forkStart = <A, E, R>(
-  start: Effect.Effect<A, E, R>,
-  helper: () => NodeChildProcess.ChildProcess,
-) =>
-  Effect.tap(Effect.forkScoped(start, { startImmediately: true }), () =>
-    Effect.addFinalizer(() => Effect.sync(() => helper().kill("SIGKILL"))),
-  );
-
-/** Holds up every check of `slow`, which comes before a start, until `finish`. */
+/**
+ * Holds up every check of `slow`, which comes before a start, until `finish` or the end of the test:
+ * all launchers of this process share the few checks that can run at once.
+ */
 const makeSlowCheck = Effect.fnUntraced(function* (slow: string) {
   const begun = Deferred.makeUnsafe<void>();
   const finished = Promise.withResolvers<void>();
+  yield* releaseWithTest(finished.resolve);
   const { access } = promises;
   const holdUp = async (path: unknown) => {
     if (path !== slow) return;
@@ -608,9 +705,8 @@ const makeSlowLookup = Effect.gen(function* () {
 const makeSlowHelper = Effect.fnUntraced(function* (type?: string) {
   const asked: Array<string> = [];
   const heldBack = Deferred.makeUnsafe<() => void>();
-  let helper!: NodeChildProcess.ChildProcess;
   yield* replaceHelper((start) => {
-    helper = start();
+    const helper = start();
     interceptRequests(helper, (request, send) => {
       if (request.type === "spawn") asked.push([request.command, ...request.args!].join(" "));
       return send();
@@ -628,7 +724,6 @@ const makeSlowHelper = Effect.fnUntraced(function* (type?: string) {
   return {
     /** The commands that the server asked its helper for. */
     asked,
-    helper: () => helper,
     heldBack: Deferred.await(heldBack),
   };
 });
@@ -712,27 +807,27 @@ const giveUp = Effect.fnUntraced(function* <A, E>(
 
 /** Ends the helper while a command, which prints its parent's pid, is looked up. */
 const loseHelperInLookup = Effect.fnUntraced(function* ({
-  signal,
+  lose,
   nextStarts = true,
 }: {
-  readonly signal: NodeJS.Signals;
+  readonly lose: (helper: NodeChildProcess.ChildProcess) => void;
   readonly nextStarts?: boolean;
 }) {
   const helpers: Array<NodeChildProcess.ChildProcess> = [];
   const lost = Deferred.makeUnsafe<void>();
   yield* replaceHelper((start) => {
     const helper = start();
-    if (helpers.push(helper) > 1 && !nextStarts) helper.kill("SIGSTOP");
+    if (helpers.push(helper) > 1 && !nextStarts) process.nextTick(hang, helper);
     helper.once("disconnect", () => Deferred.doneUnsafe(lost, Exit.void));
     return helper;
   });
   const lookup = yield* makeSlowLookup;
-  const spawner = yield* buildImpatientLauncher;
+  const spawner = yield* buildLauncher;
   const parent = yield* Effect.forkScoped(spawner.string(ChildProcess.make(lookup.command)));
   yield* lookup.begun;
   // Another command is not held up by that, and shows that the helper has started.
   yield* spawner.exitCode(ChildProcess.make("true"));
-  helpers[0]!.kill(signal);
+  lose(helpers[0]!);
   yield* Deferred.await(lost);
   yield* lookup.finish;
   return { parent, helpers };
@@ -783,9 +878,9 @@ const startUnread = Effect.fnUntraced(function* (options: ChildProcess.CommandOp
   });
   const { spawn } = yield* Scope.provide(buildLauncher, server);
   const channel = yield* Scope.provide(makeChannelPause, server);
-  yield* forkStart(spawn(command), () => helper);
+  yield* Effect.forkScoped(spawn(command), { startImmediately: true });
   yield* waitForRunning(yield* report.running);
-  return { helper, stopServer: stopServer(server, helper), gone };
+  return { helper, stopServer: Scope.close(server, Exit.void), gone };
 });
 
 // A child without a group of its own is in the server's, which must not be signalled.
@@ -794,13 +889,117 @@ const ownGroupOrNot = [
   { where: "in the server's process group", detached: false },
 ];
 
-// A command's $PPID, required to be the helper: signalling a fallback's parent would hit the test runner.
+// A command's $PPID, which is the server's own pid if no helper started it.
 const expectHelperPid = (stdout: string) => {
   expect(stdout.trim()).toMatch(/^[1-9]\d*$/);
   const pid = Number(stdout.trim());
   expect(pid, "the command's parent process is the server process itself").not.toBe(process.pid);
   return pid;
 };
+
+describe.runIf(HostProcess.Platform.defaultValue() === "linux")("testLauncher", () => {
+  const startCat = Effect.gen(function* () {
+    const { spawn } = yield* buildLauncher;
+    yield* Effect.forkScoped(spawn(ChildProcess.make("cat")), { startImmediately: true });
+  });
+
+  // Each would hold up its own teardown, and with that every test after it.
+  it.live.each([
+    {
+      held: "a helper that cannot be ended",
+      hold: Effect.gen(function* () {
+        yield* replaceHelper((start) => {
+          const helper = start();
+          helper.kill("SIGSTOP");
+          helper.kill = () => false;
+          return helper;
+        });
+        yield* startCat;
+      }),
+    },
+    {
+      held: "a message of the helper",
+      hold: Effect.gen(function* () {
+        const { heldBack } = yield* makeSlowHelper("spawn");
+        yield* startCat;
+        yield* heldBack;
+      }),
+    },
+    {
+      held: "all checks that can run at once",
+      hold: Effect.gen(function* () {
+        const { spawn } = yield* buildLauncher;
+        for (let check = 0; check < 2; check++) {
+          const lookup = yield* makeSlowLookup;
+          yield* Effect.forkScoped(spawn(ChildProcess.make(lookup.command)));
+          yield* lookup.begun;
+        }
+      }),
+    },
+    {
+      held: "the channel of the helper",
+      hold: startUnread({ detached: true }),
+    },
+  ])("ends a stopped test that holds up $held", ({ hold }) =>
+    Effect.gen(function* () {
+      const { spawn } = childProcess;
+      const ended: Array<Promise<unknown>> = [];
+      const watchedSpawn = ((...input: Parameters<Spawn>) => {
+        const child = spawn(...input);
+        ended.push(NodeEvents.EventEmitter.once(child, "exit"));
+        return child;
+      }) as Spawn;
+      yield* replaceBuiltin(childProcess, "spawn", watchedSpawn);
+      const { access } = promises;
+      const isHeld = Deferred.makeUnsafe<void>();
+      const test = yield* Effect.forkChild(
+        testLauncher(
+          Effect.andThen(hold, Effect.andThen(Deferred.succeed(isHeld, undefined), Effect.never)),
+        ),
+      );
+      yield* Deferred.await(isHeld);
+
+      yield* Fiber.interrupt(test);
+
+      expect(ended).not.toEqual([]);
+      yield* Effect.promise(() => Promise.all(ended));
+      expect(childProcess.spawn).toBe(watchedSpawn);
+      expect(promises.access).toBe(access);
+      const { exitCode } = yield* buildLauncher;
+      expect(yield* exitCode(ChildProcess.make("true"))).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe.runIf(HostProcess.Platform.defaultValue() === "linux")("a FIFO of a test", () => {
+  it.live.each([
+    {
+      end: "the writing end when nobody reads its last words",
+      error: "EPIPE",
+      close: (fifo: string) => Effect.sync(() => openLease(fifo).end("unread")),
+    },
+    {
+      end: "the reading end when the FIFO is gone already",
+      error: "ENOENT",
+      close: (fifo: string) =>
+        Effect.scoped(
+          Effect.andThen(
+            readFifo(fifo),
+            Effect.sync(() => NodeFS.rmSync(fifo)),
+          ),
+        ),
+    },
+  ])("closes $end", ({ close, error }) =>
+    Effect.gen(function* () {
+      const fifo = yield* makeFifo();
+      const cause = yield* Effect.flip(Effect.sandbox(close(fifo)));
+
+      expect(Cause.pretty(cause)).toContain(error);
+      const { stdout } = NodeChildProcess.spawnSync("ls", ["-l", `/proc/${process.pid}/fd`]);
+      expect(String(stdout)).not.toContain(NodePath.basename(NodePath.dirname(fifo)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
 
 describe("ProcessRunner.layer", () => {
   // Forking the server for every git call stalls its event loop in proportion to its RSS.
@@ -889,7 +1088,7 @@ describe("ProcessRunner.layer", () => {
         // This went on while the server was still handling the message that told of the end.
         yield* Effect.yieldNow;
         expect(channel.hasRef()).toBe(false);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
   );
 
   // The helper ends its commands with the server, and a browser is not the server's to close.
@@ -899,16 +1098,12 @@ describe("ProcessRunner.layer", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const opened = yield* makeFifo();
-        const close = yield* makeFifo();
+        const lease = yield* makeLease();
         const bin = yield* fs.makeTempDirectoryScoped();
         yield* fs.writeFileString(
           `${bin}/xdg-open`,
-          `#!/bin/sh\nexec 3<>"${close}"; echo "$1" >"${opened}"; read -r _ <&3\n`,
+          `#!/bin/sh\nexec 3<"${lease.fifo}"; echo "$1" >"${opened}"; read -r _ <&3\n`,
           { mode: 0o755 },
-        );
-        // Read and write, so closing one that is already gone does not wait for a reader.
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => NodeFS.writeFileSync(close, "close\n", { flag: "r+" })),
         );
         const helperGone = Deferred.makeUnsafe<void>();
         yield* replaceHelper((start) => {
@@ -918,18 +1113,18 @@ describe("ProcessRunner.layer", () => {
         });
 
         yield* Effect.gen(function* () {
-          const target = NodeEvents.EventEmitter.once(readFifo(opened), "data");
+          const { nextLine } = createLineReader(yield* readFifo(opened));
           const { launchBrowser } = yield* ExternalLauncher.ExternalLauncher;
           yield* launchBrowser("https://example.com/");
-          expect(yield* Effect.promise(() => target)).toEqual(["https://example.com/\n"]);
+          expect(yield* Effect.promise(nextLine)).toBe("https://example.com/");
         }).pipe(
           Effect.provide(ExternalLauncher.layer.pipe(Layer.provide(ProcessLauncher.layerServer))),
           Effect.updateService(HostProcess.Environment, ({ PATH }) => ({ PATH: `${bin}:${PATH}` })),
         );
         yield* Deferred.await(helperGone);
 
-        expect(isFifoHolderHeld(close)).toBe(true);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        expect(isFifoHolderHeld(lease.fifo)).toBe(true);
+      }).pipe(testLauncher),
   );
 
   it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
@@ -943,7 +1138,7 @@ describe("ProcessRunner.layer", () => {
           _tag: "BadArgument",
           description: expect.stringContaining("OutlivesServer"),
         });
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
   );
 
   // Node then returns a child without pipes and says why only later.
@@ -999,7 +1194,7 @@ describe("ProcessRunner.layer", () => {
         problem: "hangs as it starts",
         replacement: (start: StartHelper) => {
           const helper = start();
-          helper.kill("SIGSTOP");
+          process.nextTick(hang, helper);
           return helper;
         },
       },
@@ -1010,11 +1205,11 @@ describe("ProcessRunner.layer", () => {
     ])("runs commands natively when it $problem", ({ replacement }) =>
       Effect.gen(function* () {
         yield* replaceHelper(replacement);
-        const spawner = yield* buildImpatientLauncher;
+        const spawner = yield* buildLauncher;
         const parent = yield* spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"]));
 
         expect(Number(parent.trim())).toBe(process.pid);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
   });
 
@@ -1040,17 +1235,17 @@ describe("ProcessRunner.layer", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const runner = yield* ProcessRunner.ProcessRunner;
-        const started = yield* Deferred.make<number>();
+        const stdout = new NodeStream.PassThrough();
+        const { nextLine } = createLineReader(stdout);
         const run = yield* runner
           .run({
             command: "sh",
             // The descendant prints its pid only once it ignores SIGTERM.
             args: ["-c", `sh -c 'trap "" TERM; echo $$; exec sleep 1000' & wait`],
-            onStdoutChunk: (chunk) =>
-              Deferred.doneUnsafe(started, Exit.succeed(Number(new TextDecoder().decode(chunk)))),
+            onStdoutChunk: (chunk) => void stdout.write(chunk),
           })
           .pipe(Effect.forkChild);
-        const descendant = yield* Deferred.await(started);
+        const descendant = Number(yield* Effect.promise(nextLine));
         const ignored = (yield* fs.readFileString(`/proc/${descendant}/status`)).match(
           /^SigIgn:\s*([0-9a-f]+)$/m,
         )?.[1];
@@ -1105,39 +1300,47 @@ describe("ProcessRunner.layer", () => {
     "delivers output written after the helper process dies",
     () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const handle = yield* spawner.spawn(
+        const helperGone = Deferred.makeUnsafe<void>();
+        let helper!: NodeChildProcess.ChildProcess;
+        yield* replaceHelper((start) => {
+          helper = start();
+          helper.on("exit", () => Deferred.doneUnsafe(helperGone, Exit.void));
+          return helper;
+        });
+        const { spawn } = yield* buildLauncher;
+        const lease = yield* makeLease();
+        const handle = yield* spawn(
           ChildProcess.make("sh", [
             "-c",
-            `d=$(mktemp -d); mkfifo "$d/f"; (cat "$d/f"; rm -r "$d") & echo "$PPID $d/f"`,
+            `exec 3<"$0"; cat <&3 & printf 'before, '; test "$PPID" = "$1"`,
+            lease.fifo,
+            `${helper.pid}`,
           ]),
         );
-        expect(yield* handle.exitCode).toBe(0);
+        expect(yield* handle.exitCode, "the helper started the command").toBe(0);
         const output = yield* handle.stdout.pipe(
-          Stream.tap((chunk) => {
-            const [helper = "", fifo] = new TextDecoder().decode(chunk).trim().split(" ");
-            if (fifo === undefined) return Effect.void;
-            process.kill(expectHelperPid(helper), "SIGKILL");
-            return fs.writeFileString(fifo, "complete\n");
-          }),
+          Stream.tap(() =>
+            Effect.gen(function* () {
+              helper.kill("SIGKILL");
+              yield* Deferred.await(helperGone);
+              lease.end("and after\n");
+            }),
+          ),
           Stream.decodeText(),
           Stream.mkString,
         );
 
-        expect(output).toMatch(/ \S+\ncomplete\n$/);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(ProcessLauncher.layer.pipe(Layer.provideMerge(NodeServices.layer))),
-      ),
+        expect(output).toBe("before, and after\n");
+        expect(helper.signalCode).toBe("SIGKILL");
+      }).pipe(testLauncher),
   );
 
   describe.runIf(HostProcess.Platform.defaultValue() === "linux")("when a handoff fails", () => {
     describe.each([
-      { end: "dies", signal: "SIGKILL" as const, canBeKilled: true },
-      { end: "hangs", signal: "SIGSTOP" as const, canBeKilled: true },
-      { end: "hangs in the kernel", signal: "SIGSTOP" as const, canBeKilled: false },
-    ])("because the helper $end", ({ signal, canBeKilled }) => {
+      { end: "dies", lose: die, canBeKilled: true },
+      { end: "hangs", lose: hang, canBeKilled: true },
+      { end: "hangs in the kernel", lose: hang, canBeKilled: false },
+    ])("because the helper $end", ({ lose, canBeKilled }) => {
       it.live.each(ownGroupOrNot)(
         "kills a command $where and gets another helper",
         ({ detached }) =>
@@ -1156,24 +1359,18 @@ describe("ProcessRunner.layer", () => {
               });
               return helper;
             });
-            const spawner = yield* buildImpatientLauncher;
+            const spawner = yield* buildLauncher;
             const spawning = yield* Effect.forkScoped(spawner.spawn(command));
             const helper = yield* Deferred.await(helperPaused);
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => {
-                Reflect.deleteProperty(helper, "kill");
-                helper.kill("SIGKILL");
-              }),
-            );
             yield* waitForRunning(1);
-            helper.kill(signal);
+            lose(helper);
 
             expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
             yield* gone;
             const parent = yield* spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"]));
             expect(expectHelperPid(parent)).not.toBe(helper.pid);
             if (canBeKilled) yield* Deferred.await(helperGone);
-          }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+          }).pipe(testLauncher),
       );
     });
 
@@ -1206,7 +1403,7 @@ describe("ProcessRunner.layer", () => {
             });
             return helper;
           });
-          const spawner = yield* buildImpatientLauncher;
+          const spawner = yield* buildLauncher;
           const running = yield* spawner.spawn(command);
           yield* waitForRunning(1);
           const ending = yield* spawner.spawn(ChildProcess.make("cat"));
@@ -1214,6 +1411,7 @@ describe("ProcessRunner.layer", () => {
           else helpers[0]!.send({ failing: message });
 
           // Between them, these make either side write each of its messages.
+          makeChecks(1);
           yield* Effect.all(
             [
               Effect.exit(ending.kill()),
@@ -1227,7 +1425,7 @@ describe("ProcessRunner.layer", () => {
           yield* Effect.flip(running.exitCode);
           const parent = yield* spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"]));
           expect(expectHelperPid(parent)).toBe(helpers[1]?.pid);
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
     );
 
     // Without pipes, nothing but the missing pid tells the server that something is wrong.
@@ -1243,7 +1441,7 @@ describe("ProcessRunner.layer", () => {
 
         expect((yield* Effect.flip(spawn(command)))._tag).toBe("PlatformError");
         yield* gone;
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     it.live("fails only the command whose output pipe its helper cannot send", () =>
@@ -1260,7 +1458,7 @@ describe("ProcessRunner.layer", () => {
         // Only a helper that goes on can report this end.
         yield* Stream.run(Stream.empty, running.stdin);
         expect(yield* running.exitCode).toBe(0);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     // The helper's channel holds some 170 messages. A pid that does not fit would be lost with it.
@@ -1319,29 +1517,29 @@ describe("ProcessRunner.layer", () => {
           // Those that the helper was not asked for yet go to the next one, until their callers stop.
           yield* Scope.close(callers, Exit.void);
           yield* gone;
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
     });
 
     it.live.each([
-      { end: "dies", signal: "SIGKILL" as const },
-      { end: "hangs", signal: "SIGSTOP" as const },
+      { end: "dies", lose: die },
+      { end: "hangs", lose: hang },
     ])(
       "starts a command through the next helper when the helper $end during its look-up",
-      ({ signal }) =>
+      ({ lose }) =>
         Effect.gen(function* () {
-          const { parent, helpers } = yield* loseHelperInLookup({ signal });
+          const { parent, helpers } = yield* loseHelperInLookup({ lose });
 
           expect(expectHelperPid(yield* Fiber.join(parent))).toBe(helpers[1]?.pid);
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
     );
 
     it.live("starts a command itself when the next helper never starts", () =>
       Effect.gen(function* () {
-        const { parent } = yield* loseHelperInLookup({ signal: "SIGKILL", nextStarts: false });
+        const { parent } = yield* loseHelperInLookup({ lose: die, nextStarts: false });
 
         expect(Number(yield* Fiber.join(parent))).toBe(process.pid);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     it.live("starts the rest of a pipeline through the next helper when the helper dies", () =>
@@ -1352,7 +1550,7 @@ describe("ProcessRunner.layer", () => {
         const parent = yield* Stream.mkString(Stream.decodeText(handle.stdout));
 
         expect(expectHelperPid(parent)).toBe(helpers[1]?.pid);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     // Out of the order in which a helper writes, so nothing else would tell that it never started.
@@ -1368,10 +1566,12 @@ describe("ProcessRunner.layer", () => {
         });
         const { spawn } = yield* buildLauncher;
 
-        const spawning = yield* forkStart(spawn(ChildProcess.make("true")), () => helper);
+        const spawning = yield* Effect.forkScoped(spawn(ChildProcess.make("true")), {
+          startImmediately: true,
+        });
 
         expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     describe.each(waysToStart)("because a caller $caller gives up", ({ start }) => {
@@ -1381,7 +1581,7 @@ describe("ProcessRunner.layer", () => {
           const fs = yield* FileSystem.FileSystem;
           const cwd = yield* fs.makeTempDirectoryScoped();
           const folder = yield* makeSlowCheck(cwd);
-          const { asked, helper } = yield* makeSlowHelper();
+          const { asked } = yield* makeSlowHelper();
           const launched = yield* buildLauncher.pipe(
             Effect.updateService(FileSystem.FileSystem, folder.slowDown),
           );
@@ -1389,7 +1589,9 @@ describe("ProcessRunner.layer", () => {
           const onSpawn = () => {
             hasSpawned = true;
           };
-          const caller = yield* forkStart(start({ launched, command, cwd, onSpawn }), helper);
+          const caller = yield* Effect.forkScoped(start({ launched, command, cwd, onSpawn }), {
+            startImmediately: true,
+          });
           yield* folder.begun;
 
           const hasLeft = yield* giveUp(caller, launched, folder.finish);
@@ -1399,7 +1601,7 @@ describe("ProcessRunner.layer", () => {
             hasLeft: true,
             hasSpawned: false,
           });
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
 
       it.live.each([
@@ -1407,17 +1609,21 @@ describe("ProcessRunner.layer", () => {
         { waitsFor: "the helper to start", type: "ready", running: [] },
       ])("starts no command that waits for $waitsFor", ({ type, running }) =>
         Effect.gen(function* () {
-          const { asked, heldBack, helper } = yield* makeSlowHelper(type);
+          const { asked, heldBack } = yield* makeSlowHelper(type);
           const launched = yield* buildLauncher;
           yield* Effect.forEach(running, (command) =>
-            forkStart(launched.spawn(ChildProcess.make(command)), helper),
+            Effect.forkScoped(launched.spawn(ChildProcess.make(command)), {
+              startImmediately: true,
+            }),
           );
           const endWait = yield* heldBack;
           let hasSpawned = false;
           const onSpawn = () => {
             hasSpawned = true;
           };
-          const caller = yield* forkStart(start({ launched, command: "true", onSpawn }), helper);
+          const caller = yield* Effect.forkScoped(start({ launched, command: "true", onSpawn }), {
+            startImmediately: true,
+          });
           // Looked up after that one, which has begun its wait once this ends.
           yield* runWithoutHelper(launched);
 
@@ -1429,28 +1635,28 @@ describe("ProcessRunner.layer", () => {
             hasSpawned: false,
           });
           expect(yield* launched.exitCode(ChildProcess.make("true"))).toBe(0);
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
     });
 
     it.live("tells a caller of its start that was under way when it gave up", () =>
       Effect.gen(function* () {
-        const { heldBack, helper } = yield* makeSlowHelper("spawn");
+        const { heldBack } = yield* makeSlowHelper("spawn");
         const launched = yield* buildLauncher;
         let hasSpawned = false;
         const onSpawn = () => {
           hasSpawned = true;
         };
-        const caller = yield* forkStart(
+        const caller = yield* Effect.forkScoped(
           runWith(launched)({ command: "cat", args: [], onSpawn }),
-          helper,
+          { startImmediately: true },
         );
         const endWait = yield* heldBack;
 
         yield* giveUp(caller, launched, Effect.sync(endWait));
 
         expect(hasSpawned).toBe(true);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     describe("because the server stops", () => {
@@ -1475,7 +1681,7 @@ describe("ProcessRunner.layer", () => {
             yield* lookup.finish;
 
             expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
-          }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+          }).pipe(testLauncher),
       );
 
       it.live("starts no command that waited for the helper to start", () =>
@@ -1493,45 +1699,49 @@ describe("ProcessRunner.layer", () => {
           yield* Scope.close(server, Exit.void);
 
           expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
 
       // The caller is stopped after that, and the launcher last.
       it.live("ends a command that gets its turn before its caller is stopped", () =>
         Effect.gen(function* () {
           const { command, gone, waitForRunning } = yield* makeWatchedCommand({});
-          const { heldBack, helper } = yield* makeSlowHelper("spawn");
+          const { heldBack } = yield* makeSlowHelper("spawn");
           const server = yield* Scope.fork(yield* Effect.scope);
           const { spawn } = yield* Scope.provide(buildLauncher, server);
-          yield* forkStart(spawn(ChildProcess.make("cat")), helper);
+          yield* Effect.forkScoped(spawn(ChildProcess.make("cat")), { startImmediately: true });
           const endWait = yield* heldBack;
           const caller = yield* Scope.fork(server);
           yield* Effect.forkIn(Scope.provide(spawn(command), caller), caller);
           const isStopping = Deferred.makeUnsafe<void>();
           const hasRun = Deferred.makeUnsafe<void>();
+          yield* releaseWithTest(() => Deferred.doneUnsafe(hasRun, Exit.void));
           yield* Scope.addFinalizer(
             server,
             Effect.andThen(Deferred.succeed(isStopping, undefined), Deferred.await(hasRun)),
           );
 
-          const stopping = yield* Effect.forkScoped(stopServer(server, helper()));
+          const stopping = yield* Effect.forkScoped(Scope.close(server, Exit.void));
           yield* Deferred.await(isStopping);
           endWait();
-          yield* waitForRunning(1).pipe(Effect.ensuring(Deferred.succeed(hasRun, undefined)));
+          yield* waitForRunning(1);
+          yield* Deferred.succeed(hasRun, undefined);
           yield* Fiber.join(stopping);
 
           yield* gone;
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
 
       // Such as the `git reset` without which a cancelled restore leaves a checkout half changed.
       it.live("runs the clean-up command of a caller that gave up before that", () =>
         Effect.gen(function* () {
-          const { heldBack, helper } = yield* makeSlowHelper("spawn");
+          const { heldBack } = yield* makeSlowHelper("spawn");
           const server = yield* Scope.fork(yield* Effect.scope);
           const launched = yield* Scope.provide(buildLauncher, server);
           const { exitCode } = yield* holdGroups(launched);
-          yield* forkStart(launched.spawn(ChildProcess.make("cat")), helper);
+          yield* Effect.forkScoped(launched.spawn(ChildProcess.make("cat")), {
+            startImmediately: true,
+          });
           const endWait = yield* heldBack;
           const cleanUp = Effect.exit(exitCode(ChildProcess.make("sh", ["-c", "exit 3"])));
           const cleanedUp = Deferred.makeUnsafe<Effect.Success<typeof cleanUp>>();
@@ -1548,13 +1758,13 @@ describe("ProcessRunner.layer", () => {
           const isStopping = Deferred.makeUnsafe<void>();
           yield* Scope.addFinalizer(server, Deferred.succeed(isStopping, undefined));
 
-          const stopping = yield* Effect.forkScoped(stopServer(server, helper()));
+          const stopping = yield* Effect.forkScoped(Scope.close(server, Exit.void));
           yield* Deferred.await(isStopping);
           endWait();
           yield* Fiber.join(stopping);
 
           expect(yield* Deferred.await(cleanedUp)).toEqual(Exit.succeed(3));
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
     });
 
@@ -1572,7 +1782,7 @@ describe("ProcessRunner.layer", () => {
           yield* folder.begun;
 
           expect(yield* exitCode(ChildProcess.make("true"))).toBe(0);
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
 
       it.live("starts the command without a second check, which would hold up the others", () =>
@@ -1583,12 +1793,12 @@ describe("ProcessRunner.layer", () => {
           const { string } = yield* buildLauncher.pipe(
             Effect.updateService(FileSystem.FileSystem, (service) => ({
               ...service,
-              access: () => Effect.never,
+              access: () => Effect.die("checked a second time"),
             })),
           );
 
           expect(yield* string(ChildProcess.make("./a=b", [], { cwd }))).toBe(`${cwd}\n`);
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
 
       it.live.each([
@@ -1607,7 +1817,7 @@ describe("ProcessRunner.layer", () => {
             Effect.map(Effect.flip(spawn(command)), ({ message, reason }) => ({ message, reason }));
 
           expect(yield* failure(launched)).toEqual(yield* failure(native));
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
     });
 
@@ -1615,18 +1825,14 @@ describe("ProcessRunner.layer", () => {
       Effect.gen(function* () {
         const { command, gone, waitForRunning } = yield* makeWatchedCommand({});
         const server = yield* Scope.fork(yield* Effect.scope);
-        let helper: NodeChildProcess.ChildProcess | undefined;
-        const start = startThroughNext(command, (next) => {
-          helper = next;
-          interceptMessages(next, () => {});
-        });
-        yield* forkStart(Scope.provide(start, server), () => helper!);
+        const start = startThroughNext(command, (next) => interceptMessages(next, () => {}));
+        yield* Effect.forkScoped(Scope.provide(start, server), { startImmediately: true });
         yield* waitForRunning(1);
 
-        yield* stopServer(server, helper!);
+        yield* Scope.close(server, Exit.void);
 
         yield* gone;
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     // The clean-up of a command waits for its end, and runs before the launcher's own.
@@ -1640,20 +1846,22 @@ describe("ProcessRunner.layer", () => {
         const server = yield* Scope.fork(yield* Effect.scope);
         let helper!: NodeChildProcess.ChildProcess;
         yield* replaceHelper((start) => (helper = start()));
-        const { spawn } = yield* Scope.provide(buildImpatientLauncher, server);
+        const { spawn } = yield* Scope.provide(buildLauncher, server);
         const commands = isNested ? yield* Scope.fork(server) : server;
         for (const { command } of [leaders, member, leaders]) {
           yield* Scope.provide(spawn(command), commands);
         }
         yield* leaders.waitForRunning(2);
         yield* member.waitForRunning(1);
-        helper.kill("SIGSTOP");
-
-        yield* stopServer(server, helper);
+        const stopping = yield* Effect.forkScoped(Scope.close(server, Exit.void), {
+          startImmediately: true,
+        });
+        hang(helper);
+        yield* Fiber.join(stopping);
 
         yield* leaders.gone;
         yield* member.gone;
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
     );
 
     it.live.each(ownGroupOrNot)(
@@ -1680,7 +1888,7 @@ describe("ProcessRunner.layer", () => {
           yield* gone;
           channel.resume();
           yield* Fiber.join(stopping);
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
     );
 
     describe.each([
@@ -1691,7 +1899,7 @@ describe("ProcessRunner.layer", () => {
       },
       {
         cut: "its helper dies and the server stops",
-        act: (helper: NodeChildProcess.ChildProcess) => void helper.kill("SIGKILL"),
+        act: die,
       },
       {
         cut: "its helper hangs and the server stops",
@@ -1699,19 +1907,23 @@ describe("ProcessRunner.layer", () => {
       },
       {
         cut: "the server is gone",
-        act: (helper: NodeChildProcess.ChildProcess) => helper.disconnect(),
+        act: async (helper: NodeChildProcess.ChildProcess) => {
+          helper.disconnect();
+          // Stopped before it knows that, a launcher would kill the helper, which no real one does.
+          await NodeEvents.EventEmitter.once(helper, "disconnect");
+        },
       },
     ])("when $cut before it knows of the command", ({ act }) => {
       it.live.each(ownGroupOrNot)("kills a command $where", ({ detached }) =>
         Effect.gen(function* () {
           const { helper, stopServer, gone } = yield* startUnread({ detached });
-          act(helper);
+          yield* Effect.promise(async () => act(helper));
           yield* stopServer;
 
           // The server's process may end from here on, so it has read all its helper wrote.
           expect(helper.connected).toBe(false);
           yield* gone;
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
       );
     });
 
@@ -1724,12 +1936,10 @@ describe("ProcessRunner.layer", () => {
           helper.kill("SIGSTOP");
           const stopping = yield* Effect.forkScoped(stopServer);
 
-          yield* Effect.ensuring(
-            gone,
-            Effect.sync(() => helper.kill("SIGKILL")),
-          );
+          yield* gone;
+          helper.kill("SIGKILL");
           yield* Fiber.join(stopping);
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
     );
 
     it.live.each(ownGroupOrNot)(
@@ -1763,7 +1973,7 @@ describe("ProcessRunner.layer", () => {
 
           expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
           yield* gone;
-        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        }).pipe(testLauncher),
     );
   });
 
@@ -1771,29 +1981,34 @@ describe("ProcessRunner.layer", () => {
     "replaces a helper that stops answering",
     () =>
       Effect.gen(function* () {
-        const runner = yield* ProcessRunner.ProcessRunner;
-        const launcher = yield* ProcessLauncher.ProcessLauncher;
-        const parentPid = runner
-          .run({ command: "sh", args: ["-c", "echo $PPID"] })
-          .pipe(Effect.map((result) => expectHelperPid(result.stdout)));
-        const helper = yield* parentPid;
-        expect(yield* launcher.currentPid).toBe(helper);
-        process.kill(helper, "SIGSTOP");
-        const error = yield* runner.run({ command: "true", args: [] }).pipe(Effect.flip);
-        const replacement = yield* parentPid;
+        yield* replaceHelper((start) => {
+          const helper = start();
+          let spawns = 0;
+          interceptRequests(helper, (request, send) => {
+            if (request.type === "spawn" && ++spawns === 2) process.nextTick(hang, helper);
+            return send();
+          });
+          return helper;
+        });
+        yield* Effect.gen(function* () {
+          const runner = yield* ProcessRunner.ProcessRunner;
+          const launcher = yield* ProcessLauncher.ProcessLauncher;
+          const parentPid = runner
+            .run({ command: "sh", args: ["-c", "echo $PPID"] })
+            .pipe(Effect.map((result) => expectHelperPid(result.stdout)));
+          const helper = yield* parentPid;
+          expect(yield* launcher.currentPid).toBe(helper);
+          const error = yield* runner.run({ command: "true", args: [] }).pipe(Effect.flip);
+          const replacement = yield* parentPid;
 
-        expect(error._tag).toBe("ProcessSpawnError");
-        expect(replacement).not.toBe(helper);
-        expect(replacement).not.toBe(process.pid);
-        expect(yield* launcher.currentPid).toBe(replacement);
-      }).pipe(
-        Effect.provide(
-          ProcessRunner.layer.pipe(
-            Layer.provideMerge(Layer.effectContext(makeImpatientLauncher)),
-            Layer.provide(NodeServices.layer),
-          ),
-        ),
-      ),
+          expect(error._tag).toBe("ProcessSpawnError");
+          expect(replacement).not.toBe(helper);
+          expect(replacement).not.toBe(process.pid);
+          expect(yield* launcher.currentPid).toBe(replacement);
+        }).pipe(
+          Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(ProcessLauncher.layerServer))),
+        );
+      }).pipe(testLauncher),
   );
 
   // Under load the server reads the helper's replies late; that is not a hung helper.
@@ -1801,33 +2016,20 @@ describe("ProcessRunner.layer", () => {
     "keeps a helper whose replies wait behind a busy server",
     () =>
       Effect.gen(function* () {
-        const wasBusy = yield* Deferred.make<void>();
-        let pings = 0;
-        yield* replaceHelper((start) => {
-          const helper = start();
-          interceptRequests(helper, (request, send) => {
-            if (request.type === "ping" && ++pings <= 3) {
-              // Until the next check is due, which comes before the server reads the reply.
-              setImmediate(() => {
-                NodeChildProcess.execFileSync("sleep", [`${SILENCE_LIMIT_SECONDS / 2 + 0.1}`]);
-                if (pings === 3) Deferred.doneUnsafe(wasBusy, Exit.void);
-              });
-            }
-            return send();
-          });
-          return helper;
-        });
-        const spawner = yield* buildImpatientLauncher;
+        const spawner = yield* buildLauncher;
         const parentPid = Effect.map(
           spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"])),
           expectHelperPid,
         );
         const first = yield* parentPid;
-        yield* Deferred.await(wasBusy);
+        // The server reads nothing between two checks, but something before the next two.
+        makeChecks(2);
         const second = yield* parentPid;
+        makeChecks(2);
+        const third = yield* parentPid;
 
-        expect(second).toBe(first);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        expect([second, third]).toEqual([first, first]);
+      }).pipe(testLauncher),
   );
 
   it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
@@ -1855,7 +2057,7 @@ describe("ProcessRunner.layer", () => {
             cause: { message: expect.stringContaining("SIGKILL") },
           });
         }
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(testLauncher),
   );
 
   describe("in sibling POSIX branches", () => {

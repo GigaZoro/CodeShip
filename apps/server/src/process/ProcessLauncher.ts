@@ -28,8 +28,8 @@ import type {
   LauncherSpawnRequest,
 } from "./processLauncherWorker.ts";
 
-// A launcher silent for this long is treated as hung, which does not happen to a healthy one.
-const SILENCE_LIMIT = "10 seconds";
+// A launcher that is silent at two checks in a row is treated as hung. A healthy one never is.
+export const CHECK_INTERVAL = "5 seconds";
 // A healthy launcher ends in milliseconds. Short, as whoever stops the server waits too.
 const STOP_TIMEOUT = "2 seconds";
 const NOT_HANDED_OVER = "The process launcher did not hand over the command.";
@@ -206,9 +206,7 @@ const checkCwds = (path: Path.Path, command: ChildProcess.Command) =>
 // On Linux, libuv forks the whole server for every spawn and blocks the event loop while the
 // kernel copies its page tables, so commands are launched by a small long-lived helper instead.
 // The helper passes each child's pipes back, so the native spawner keeps all of its semantics.
-export const make = Effect.fn("ProcessLauncher.make")(function* (
-  silenceLimit: Duration.Input = SILENCE_LIMIT,
-) {
+const make = Effect.fn("ProcessLauncher.make")(function* () {
   const native = yield* ChildProcessSpawner.ChildProcessSpawner;
   if ((yield* HostProcess.Platform) !== "linux") {
     return Context.make(ChildProcessSpawner.ChildProcessSpawner, native).pipe(
@@ -349,17 +347,14 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
   const supervise = (launcher: Launcher, wasSilent = false) => {
     const { heard } = launcher;
     tell(launcher, { type: "ping" });
-    setTimeout(
-      () => {
-        if (!launcher.worker.connected) return;
-        const isSilent = launcher.heard === heard;
-        if (!isSilent || !wasSilent) return supervise(launcher, isSilent);
-        kill(launcher);
-        // One stuck in the kernel does not end yet.
-        settle(launcher, "The process launcher did not respond.");
-      },
-      Duration.toMillis(silenceLimit) / 2,
-    ).unref();
+    setTimeout(() => {
+      if (!launcher.worker.connected) return;
+      const isSilent = launcher.heard === heard;
+      if (!isSilent || !wasSilent) return supervise(launcher, isSilent);
+      kill(launcher);
+      // One stuck in the kernel does not end yet.
+      settle(launcher, "The process launcher did not respond.");
+    }, Duration.toMillis(CHECK_INTERVAL)).unref();
   };
 
   const launch = (): Launcher | undefined => {
@@ -517,7 +512,7 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
 });
 
 /** Replaces the ChildProcessSpawner in context, on Linux. */
-export const layer = Layer.effectContext(make());
-
 /** The server's one spawner: memoized, so every build site shares a single launcher. */
-export const layerServer = layer.pipe(Layer.provide(NonBlockingSpawner.layer));
+export const layerServer = Layer.effectContext(make()).pipe(
+  Layer.provide(NonBlockingSpawner.layer),
+);
