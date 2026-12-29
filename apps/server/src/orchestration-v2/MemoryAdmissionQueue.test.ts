@@ -730,3 +730,142 @@ it.effect(
       assert.deepEqual(yield* started([ordinary, repair2, repair3]), [repair2.name]);
     }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "samples memory fresh before repair admission, releases claims on empty admit receipts, and finds queued repairs past 200 ordinary waiters",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const memory = yield* Ref.make<MemoryShortage | null>(short);
+      const returnEmptyAdmitRef = yield* Ref.make(false);
+      const repairGate = yield* MemoryAdmission.makeRepairStartGate;
+
+      const queue = yield* MemoryAdmissionQueue.make.pipe(
+        Effect.provideService(
+          MemoryAdmission.MemoryAdmission,
+          MemoryAdmission.MemoryAdmission.of({
+            shortage: Ref.get(memory),
+            shortageOn: () => Ref.get(memory),
+            largestHolder: Effect.succeed(null),
+            ...repairGate,
+          }),
+        ),
+        Effect.provideService(Orchestrator.OrchestratorV2, {
+          ...orchestrator,
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type === "run.memory-admit" && (yield* Ref.get(returnEmptyAdmitRef))) {
+                return {
+                  commandId: command.commandId,
+                  threadId: command.threadId,
+                  replayed: false,
+                  storedEvents: [],
+                } as never;
+              }
+              return yield* orchestrator.dispatch(command);
+            }),
+        }),
+      );
+
+      // 1. Seed 205 ordinary waiting runs directly in projections (cloned from a real projected
+      //    waiting run so every schema field matches), then queue a repair delegation strictly
+      //    behind all 205 ordinary waiters.
+      const parent = yield* startThread("repair-flood-parent");
+      const templateOrdinary = yield* delegateWhileShort(parent, "Ordinary template waiter.");
+      const [templateRow] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ${templateOrdinary.runId}
+      `;
+      const templatePayload = JSON.parse(templateRow!.payload_json) as Record<string, unknown>;
+      const baseMs = DateTime.toEpochMillis(yield* DateTime.now);
+      for (let i = 0; i < 205; i++) {
+        const waitingSince = DateTime.formatIso(DateTime.makeUnsafe(baseMs + (i + 1) * 10));
+        const runId = `run:ordinary-flood-${i}`;
+        const threadId = `thread:ordinary-flood-${i}`;
+        const payload = JSON.stringify({
+          ...templatePayload,
+          id: runId,
+          threadId,
+          rootNodeId: `node:${runId}`,
+          userMessageId: `msg:${runId}`,
+          requestedAt: waitingSince,
+          updatedAt: waitingSince,
+          memoryAdmission: { waitingSince },
+        });
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES
+            (${runId}, ${threadId}, 1, 'codex', 'starting', ${waitingSince}, NULL, ${payload})
+        `;
+      }
+      yield* TestClock.adjust("5 seconds");
+      const parentRun = (yield* orchestrator.getThreadProjection(parent.threadId)).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-repair:past-200"),
+        parentThreadId: parent.threadId,
+        parentRunId: parent.runId,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Repair behind 205 ordinary runs.",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        waitForMemory: true,
+        repairMemoryExemption: true,
+        ...fromAgent,
+      });
+      const repairThreadId = (yield* orchestrator.getThreadProjection(
+        parent.threadId,
+      )).subagents.find(
+        (candidate) => candidate.prompt === "Repair behind 205 ordinary runs.",
+      )!.childThreadId!;
+      const repairRun = {
+        name: "Repair behind 205 ordinary runs.",
+        threadId: repairThreadId,
+        runId: (yield* orchestrator.getThreadProjection(repairThreadId)).runs[0]!.id,
+      };
+
+      const snapshot = yield* projections.getMemoryAdmissionQueue();
+      assert.equal(snapshot.waiting.length, 200);
+      assert.isFalse(snapshot.waiting.some((candidate) => candidate.id === repairRun.runId));
+      assert.equal(snapshot.nextRepair?.id, repairRun.runId);
+
+      // 2. Cache a reserve reading while an active repair blocks admission, then drop memory to
+      //    256 MiB only 1s later (< 15s recheck window) and free the active repair -> the fresh
+      //    read must block repair admission instead of trusting the stale 1.7 GiB reading.
+      const active1 = yield* Ref.make(true);
+      const claim1 = yield* repairGate.claimRepairStart({
+        isStillActive: () => Ref.get(active1),
+      });
+      yield* claim1.bind("thread:prior-repair-fresh-check");
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), []);
+
+      yield* TestClock.adjust("1 second");
+      yield* Ref.set(active1, false);
+      yield* Ref.set(memory, {
+        kind: "available",
+        totalBytes: 32 * GIB,
+        availableBytes: 256 * 1024 ** 2,
+        reserveBytes: 4 * GIB,
+      });
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), []);
+
+      // 3. Restore reserve memory and simulate an empty run.memory-admit receipt (as during update
+      //    drain): the claim must be released rather than bound so the next sweep admits it.
+      yield* Ref.set(memory, short);
+      yield* Ref.set(returnEmptyAdmitRef, true);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), []);
+      assert.isFalse(yield* repairGate.isRepairBusy);
+
+      // 4. Clear empty-receipt simulation -> repair behind 205 ordinary waiters starts cleanly.
+      yield* Ref.set(returnEmptyAdmitRef, false);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), [repairRun.name]);
+    }).pipe(Effect.provide(layerTest)),
+);

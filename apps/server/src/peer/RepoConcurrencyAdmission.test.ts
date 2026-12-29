@@ -1347,6 +1347,117 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  it.effect(
+    "serializes local seat commits between ordinary and exempt starts and counts pending inFlightUnits seats",
+    () =>
+      Effect.gen(function* () {
+        // 1. On a 2-seat host, an ordinary batch of 2 stalled on a peer probe must not also
+        // commit after a concurrent exempt repair batch of 2 starts and takes both seats.
+        const probeStarted = yield* Deferred.make<void>();
+        const releaseProbe = yield* Deferred.make<void>();
+        const exemptEntered = yield* Deferred.make<void>();
+        const releaseExempt = yield* Deferred.make<void>();
+        const raceLayer = makeAdmissionLayer({
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () =>
+            Deferred.succeed(probeStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseProbe)),
+              Effect.as({
+                capacity: {
+                  activeImplementationThreadsByRepo: {},
+                  occupiedImplementationSeats: 0,
+                  implementationBudget: { limit: 4 },
+                },
+              }),
+            ),
+          options: { probeTimeout: Duration.hours(1) },
+        }).pipe(Layer.provide(gateSettings("enforce", 2)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const ordinary = yield* admission
+            .withReservation({ projectId: TARGET_PROJECT_ID, requestedCount: 2 }, () =>
+              Effect.succeed("ordinary" as const),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(probeStarted);
+
+          const exempt = yield* admission
+            .withReservation(
+              { projectId: TARGET_PROJECT_ID, requestedCount: 2, exempt: true },
+              () =>
+                Deferred.succeed(exemptEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseExempt)),
+                  Effect.as("exempt" as const),
+                ),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(exemptEntered);
+
+          yield* Deferred.succeed(releaseProbe, undefined);
+          const ordinaryResult = yield* Fiber.join(ordinary);
+          assert.isFalse(ordinaryResult.admitted);
+          assert.equal(ordinaryResult.decision.gateFailure, "machine_full");
+          assert.equal(ordinaryResult.decision.activeCount, 2);
+
+          yield* Deferred.succeed(releaseExempt, undefined);
+          const exemptResult = yield* Fiber.join(exempt);
+          assert.isTrue(exemptResult.admitted);
+        }).pipe(Effect.provide(raceLayer));
+
+        // 2. Pending inFlightUnits seat reservations from an ordinary child start count in
+        // checkLocalExemptSeats so concurrent exempt repairs see the true occupied seat count.
+        const parentId = ThreadId.make("thread:unit-seat-parent");
+        const childEntered = yield* Deferred.make<void>();
+        const releaseChild = yield* Deferred.make<void>();
+        const unitLayer = makeAdmissionLayer({
+          activeWorkspaces: [turnIn(parentId)],
+          worktrees: [
+            {
+              threadId: parentId,
+              projectId: TARGET_PROJECT_ID,
+              revision: "initial",
+              wakeReason: "active delegate" as const,
+            },
+          ],
+          threads: new Map([[parentId, gateThread]]),
+        }).pipe(Layer.provide(gateSettings("enforce", 2)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const childFiber = yield* admission
+            .withReservation({ projectId: TARGET_PROJECT_ID, delegatingThreadId: parentId }, () =>
+              Deferred.succeed(childEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseChild)),
+              ),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(childEntered);
+
+          // 1 running parent + 1 pending inFlightUnits child = 2/2 seats occupied.
+          const noExtra = yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            exempt: true,
+            allowOverMachineSeats: false,
+          });
+          assert.isFalse(noExtra.allowed);
+          assert.equal(noExtra.gateFailure, "machine_full");
+          assert.equal(noExtra.activeCount, 2);
+
+          const twoSeats = yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            exempt: true,
+            requestedCount: 2,
+          });
+          assert.isFalse(twoSeats.allowed);
+          assert.equal(twoSeats.gateFailure, "machine_full");
+          assert.equal(twoSeats.activeCount, 2);
+
+          yield* Deferred.succeed(releaseChild, undefined);
+          const childResult = yield* Fiber.join(childFiber);
+          assert.isTrue(childResult.admitted);
+        }).pipe(Effect.provide(unitLayer));
+      }),
+  );
+
   it.effect("refuses no wake for changes waiting to land; only the machine's seats do", () =>
     Effect.gen(function* () {
       const first = ThreadId.make("thread:finished-1");

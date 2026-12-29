@@ -898,6 +898,143 @@ describe("RecoveryResumeGuard pure policy", () => {
       },
     );
 
+    // Bounded repair recovery (`allowUsageReserve: true`) may use reserve headroom (<=15% and
+    // cross-provider spillover), while still deferring on exhaustion, active refusals, or credits.
+    const reserveTarget = makeProvider({
+      instanceId: ANTIGRAVITY_A,
+      driver: ANTIGRAVITY_DRIVER,
+      model: "gemini-4-neon",
+      remainingPercent: 10,
+      usageAllowed: true,
+    });
+    const exhaustedTarget = makeProvider({
+      instanceId: ANTIGRAVITY_A,
+      driver: ANTIGRAVITY_DRIVER,
+      model: "gemini-4-neon",
+      remainingPercent: 0,
+    });
+    const disallowedTarget = makeProvider({
+      instanceId: ANTIGRAVITY_A,
+      driver: ANTIGRAVITY_DRIVER,
+      model: "gemini-4-neon",
+      remainingPercent: 0,
+      usageAllowed: false,
+    });
+    const claudeCreditsTarget: ServerProvider = {
+      ...makeProvider({
+        instanceId: CLAUDE_A,
+        driver: CLAUDE_DRIVER,
+        model: "claude-opus-4-6",
+        remainingPercent: 10,
+        usageAllowed: true,
+      }),
+      billingKind: "payPerUse",
+      auth: { status: "authenticated", type: "apiKey" },
+    };
+    assert.deepEqual(
+      evaluateRecoveryScarcity({
+        providers: [reserveTarget],
+        targetInstanceId: ANTIGRAVITY_A,
+        targetModel: "gemini-4-neon",
+        sourceDriver: CLAUDE_DRIVER,
+        startedByUser: false,
+        allowUsageReserve: true,
+        nowMs: T0_MS,
+        recordedLimits: new Map(),
+      }),
+      { kind: "allow", reason: "sufficient_headroom" },
+    );
+    assert.deepEqual(
+      evaluateRecoveryScarcity({
+        providers: [limitedClaude, spilloverTarget],
+        targetInstanceId: ANTIGRAVITY_A,
+        targetModel: "gemini-4-neon",
+        sourceDriver: CLAUDE_DRIVER,
+        startedByUser: false,
+        allowUsageReserve: true,
+        nowMs: T0_MS,
+        recordedLimits: new Map(),
+      }),
+      { kind: "allow", reason: "sufficient_headroom" },
+    );
+    assert.deepEqual(
+      evaluateRecoveryScarcity({
+        providers: [exhaustedTarget],
+        targetInstanceId: ANTIGRAVITY_A,
+        targetModel: "gemini-4-neon",
+        sourceDriver: CLAUDE_DRIVER,
+        startedByUser: false,
+        allowUsageReserve: true,
+        nowMs: T0_MS,
+        recordedLimits: new Map(),
+      }),
+      { kind: "defer", reason: "low_remaining_headroom", remainingPercent: 0 },
+    );
+    assert.deepEqual(
+      evaluateRecoveryScarcity({
+        providers: [disallowedTarget],
+        targetInstanceId: ANTIGRAVITY_A,
+        targetModel: "gemini-4-neon",
+        sourceDriver: CLAUDE_DRIVER,
+        startedByUser: false,
+        allowUsageReserve: true,
+        nowMs: T0_MS,
+        recordedLimits: new Map(),
+      }),
+      { kind: "defer", reason: "target_allowance_exhausted" },
+    );
+    const refusalTime = DateTime.add(T0, { minutes: 1 });
+    assert.deepEqual(
+      evaluateRecoveryScarcity({
+        providers: [reserveTarget],
+        targetInstanceId: ANTIGRAVITY_A,
+        targetModel: "gemini-4-neon",
+        sourceDriver: CLAUDE_DRIVER,
+        startedByUser: false,
+        allowUsageReserve: true,
+        nowMs: DateTime.toEpochMillis(DateTime.add(T0, { minutes: 2 })),
+        recordedLimits: new Map([
+          [
+            ANTIGRAVITY_A,
+            [
+              {
+                refusedAt: DateTime.formatIso(refusalTime),
+                resetAt: DateTime.formatIso(DateTime.add(T0, { hours: 1 })),
+                modelScope: "gemini-default",
+              },
+            ],
+          ],
+        ]),
+      }),
+      { kind: "defer", reason: "target_usage_limited" },
+    );
+    assert.deepEqual(
+      evaluateRecoveryScarcity({
+        providers: [claudeCreditsTarget],
+        targetInstanceId: CLAUDE_A,
+        targetModel: "claude-opus-4-6",
+        sourceDriver: CODEX_DRIVER,
+        startedByUser: false,
+        allowUsageReserve: true,
+        nowMs: T0_MS,
+        recordedLimits: new Map(),
+      }),
+      { kind: "defer", reason: "target_would_spend_credits" },
+    );
+    assert.equal(
+      evaluateRecoveryScarcity({
+        providers: [reserveTarget],
+        targetInstanceId: ANTIGRAVITY_A,
+        targetModel: "gemini-4-neon",
+        sourceDriver: CLAUDE_DRIVER,
+        startedByUser: false,
+        allowUsageReserve: false,
+        nowMs: T0_MS,
+        recordedLimits: new Map(),
+      }).kind,
+      "defer",
+    );
+
     const rootThread = makeStubThread();
     const userMessage = {
       id: MessageId.make("m:user"),
@@ -2141,6 +2278,95 @@ describe("Orchestrator recovery guards end-to-end", () => {
             })
             .pipe(Effect.flip);
           assert.equal(scarceErr._tag, "OrchestratorRecoveryDeferredError");
+
+          // 2b. A repair scheduled thread explicitly carrying allowUsageReserve: true passes
+          //     Orchestrator's scarcity guard on usage-limit failover at 10% remaining, while
+          //     explicit false or 0% exhaustion defers.
+          const repairThread = ThreadId.make("thread:repair-reserve-recovery");
+          const repairRun1 = yield* createAndFailThread({
+            threadId: repairThread,
+            createdBy: "agent",
+            creationSource: "server",
+            scheduledTaskId: ScheduledTaskId.make("task:repair-incident"),
+            resetAt,
+            demandId: `demand:${"3".repeat(64)}`,
+          });
+          const repairArmId = CommandId.make("repair:recovery:arm");
+          yield* orchestrator.dispatch({
+            type: "thread.limit-recovery.arm",
+            commandId: repairArmId,
+            threadId: repairThread,
+            limitRecovery: { runId: repairRun1.id, resetAt, autoResume: true },
+          });
+          // Explicit allowUsageReserve: false defers at 10%.
+          const repairDeniedFalse = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("repair:recovery:false"),
+              threadId: repairThread,
+              messageId: MessageId.make("msg:repair:recovery:false"),
+              usageLimitContinuationOfRunId: repairRun1.id,
+              usageLimitRecoveryRequestId: repairArmId,
+              modelSelection: { instanceId: ANTIGRAVITY_A, model: "gemini-4-neon" },
+              allowUsageReserve: false,
+              text: "Continue repair.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "agent",
+              creationSource: "server",
+            })
+            .pipe(Effect.flip);
+          assert.equal(repairDeniedFalse._tag, "OrchestratorRecoveryDeferredError");
+
+          // At 0% remaining, even allowUsageReserve: true is deferred.
+          const originalProviders = yield* Ref.get(harness.providersRef);
+          yield* Ref.set(harness.providersRef, [
+            originalProviders[0]!,
+            makeProvider({
+              instanceId: ANTIGRAVITY_A,
+              driver: ANTIGRAVITY_DRIVER,
+              model: "gemini-4-neon",
+              remainingPercent: 0,
+              now: yield* DateTime.now,
+            }),
+          ]);
+          const repairDeniedZero = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("repair:recovery:zero"),
+              threadId: repairThread,
+              messageId: MessageId.make("msg:repair:recovery:zero"),
+              usageLimitContinuationOfRunId: repairRun1.id,
+              usageLimitRecoveryRequestId: repairArmId,
+              modelSelection: { instanceId: ANTIGRAVITY_A, model: "gemini-4-neon" },
+              allowUsageReserve: true,
+              text: "Continue repair.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "agent",
+              creationSource: "server",
+            })
+            .pipe(Effect.flip);
+          assert.equal(repairDeniedZero._tag, "OrchestratorRecoveryDeferredError");
+
+          // Restore 10% remaining -> allowUsageReserve: true recovery dispatches cleanly.
+          yield* Ref.set(harness.providersRef, originalProviders);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("repair:recovery:reserve-ok"),
+            threadId: repairThread,
+            messageId: MessageId.make("msg:repair:recovery:reserve-ok"),
+            usageLimitContinuationOfRunId: repairRun1.id,
+            usageLimitRecoveryRequestId: repairArmId,
+            modelSelection: { instanceId: ANTIGRAVITY_A, model: "gemini-4-neon" },
+            allowUsageReserve: true,
+            text: "Continue repair.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          assert.lengthOf((yield* orchestrator.getThreadProjection(repairThread)).runs, 2);
 
           // 3. User-started thread is EXEMPT from scarcity deferral AND receives a fresh-session
           //    compact summary (checkpoint_summary, history=undefined, 0 raw transcript messages).

@@ -374,6 +374,8 @@ const makeHarness = (options?: {
     readonly cwd: string;
   }) => Effect.Effect<ScheduledTaskRunCheck>;
   readonly getThreadRecordsCalls?: Ref.Ref<Array<ThreadId>>;
+  readonly threadRecordsById?: Ref.Ref<ReadonlyMap<ThreadId, Record<string, unknown>>>;
+  readonly restartContinuationPending?: (run: OrchestrationV2Run) => Effect.Effect<boolean>;
   readonly repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
   readonly peerCheck?: Layer.Layer<SharedTaskPeerCheck.SharedTaskPeerCheck>;
   readonly promptFiles?: Layer.Layer<PromptFileReader.PromptFileReader>;
@@ -485,12 +487,20 @@ const makeHarness = (options?: {
           if (yield* Ref.get(failProjectionReadsRef)) {
             return yield* Effect.fail("projection offline" as never);
           }
+          if (options?.threadRecordsById !== undefined) {
+            const custom = (yield* Ref.get(options.threadRecordsById)).get(threadId);
+            if (custom !== undefined) return custom as never;
+          }
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           const active = (yield* Ref.get(activeThreadsRef)).has(threadId);
           return (
             active ? activeThreadRecords(threadId, nowIso) : idleThreadRecords(threadId, nowIso)
           ) as never;
         }),
+      restartContinuationPending: (run) =>
+        options?.restartContinuationPending !== undefined
+          ? options.restartContinuationPending(run)
+          : Effect.succeed(false),
       sendToThread: (input) =>
         Ref.update(sentRef, (items) => [
           ...items,
@@ -2951,6 +2961,287 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           yield* TestClock.adjust("35 seconds");
           expect((yield* Fiber.join(done))[0]).toMatchObject({ outcome: "succeeded" });
           expect(yield* Ref.get(getThreadRecordsCalls)).toEqual([]);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "preserves pending subagent delivery, background tasks, and restart continuations in repair occupancy while ignoring post-completion human follow-ups",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+        const threadRecordsById = yield* Ref.make<ReadonlyMap<ThreadId, Record<string, unknown>>>(
+          new Map(),
+        );
+        const restartPendingRunIdRef = yield* Ref.make<string | null>(null);
+        const sql = yield* SqlClient.SqlClient;
+        const harness = yield* makeHarness({
+          memory: memoryRef,
+          threadRecordsById,
+          restartContinuationPending: (run) =>
+            Effect.map(Ref.get(restartPendingRunIdRef), (id) => id === run.id),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task: holderTask } = yield* service.upsert(
+            yield* makeTaskInput("Holder Repair", {
+              enabled: false,
+              schedule: { type: "interval", everyMs: 60 * 60_000 },
+              capExemption: "incident",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const seedRepairThread = (
+            threadId: ThreadId,
+            runId: string,
+            runStatus: string,
+            startedAt: string,
+          ) =>
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO scheduled_task_runs
+                  (run_id, task_id, trigger, started_at, completed_at, outcome, thread_id)
+                VALUES
+                  (${`sched:${runId}`}, ${holderTask.id}, 'scheduled', ${startedAt}, ${startedAt}, 'succeeded', ${threadId})
+              `;
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_threads
+                  (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+                VALUES
+                  (${threadId}, ${PROJECT_ID}, 'Holder', 'codex', 'full-access', 'default', ${startedAt}, ${startedAt}, '{}')
+              `;
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_runs
+                  (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+                VALUES
+                  (${runId}, ${threadId}, 1, 'codex', ${runStatus}, ${startedAt}, ${startedAt}, '{}')
+              `;
+            });
+
+          const tryRepairAt = (name: string, runAt: string) =>
+            Effect.gen(function* () {
+              const { task } = yield* service.upsert(
+                yield* makeTaskInput(name, {
+                  schedule: { type: "once", runAt },
+                  capExemption: "incident",
+                }),
+                ScheduledTaskService.CHANGED_IN_APP,
+              );
+              const done = yield* Effect.forkChild(finishedRuns(service, task.id, 1));
+              yield* TestClock.adjust("35 seconds");
+              return (yield* Fiber.join(done))[0]!;
+            });
+
+          // 1. Completed repair run with a completed subagent whose completionDelivery is pending
+          //    MUST NOT be skipped by the SQL prefilter and MUST block a second repair.
+          const deliveryThread = ThreadId.make("thread:repair-pending-delivery");
+          yield* seedRepairThread(
+            deliveryThread,
+            "v2run:delivery",
+            "completed",
+            "2026-11-10T11:50:00.000Z",
+          );
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_subagents
+              (subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at, payload_json)
+            VALUES
+              ('sub:delivery', ${deliveryThread}, 'v2run:delivery', 'node:1', 'codex', 'app_owned', 'completed', '2026-11-10T11:50:00.000Z', '{"completionDelivery":{"state":"pending"}}')
+          `;
+          yield* Ref.set(
+            threadRecordsById,
+            new Map([
+              [
+                deliveryThread,
+                {
+                  ...idleThreadRecords(deliveryThread, BASE_TIME),
+                  runs: [
+                    {
+                      id: RunId.make("v2run:delivery"),
+                      threadId: deliveryThread,
+                      ordinal: 1,
+                      status: "completed",
+                      userMessageId: "msg:task:1",
+                    },
+                  ],
+                  subagents: [
+                    {
+                      id: "sub:delivery",
+                      runId: RunId.make("v2run:delivery"),
+                      status: "completed",
+                      completionDelivery: { state: "pending" },
+                    },
+                  ],
+                },
+              ],
+            ]),
+          );
+          expect(
+            yield* tryRepairAt("Blocked By Pending Delivery", "2026-11-10T12:00:30.000Z"),
+          ).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+          // Mark delivery delivered so it no longer blocks the next check.
+          yield* sql`
+            UPDATE orchestration_v2_projection_subagents
+            SET payload_json = '{"completionDelivery":{"state":"delivered"}}'
+            WHERE subagent_id = 'sub:delivery'
+          `;
+          yield* Ref.set(threadRecordsById, new Map());
+
+          // 2. Completed repair run with pendingBackgroundTasks on its provider thread MUST block.
+          const bgThread = ThreadId.make("thread:repair-pending-bg");
+          yield* seedRepairThread(bgThread, "v2run:bg", "completed", "2026-11-10T11:51:00.000Z");
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_provider_threads
+              (provider_thread_id, thread_id, provider, status, updated_at, payload_json)
+            VALUES
+              ('pt:bg', ${bgThread}, 'codex', 'idle', '2026-11-10T11:51:00.000Z', '{"pendingBackgroundTasks":[{"id":"bg-1","kind":"background_task","awaited":true}]}')
+          `;
+          yield* Ref.set(
+            threadRecordsById,
+            new Map([
+              [
+                bgThread,
+                {
+                  ...idleThreadRecords(bgThread, BASE_TIME),
+                  runs: [
+                    {
+                      id: RunId.make("v2run:bg"),
+                      threadId: bgThread,
+                      ordinal: 1,
+                      status: "completed",
+                      userMessageId: "msg:bg:1",
+                    },
+                  ],
+                  providerThreads: [
+                    {
+                      id: "pt:bg",
+                      pendingBackgroundTasks: [
+                        { id: "bg-1", kind: "background_task", awaited: true },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            ]),
+          );
+          expect(
+            yield* tryRepairAt("Blocked By Background Work", "2026-11-10T12:01:05.000Z"),
+          ).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+          yield* sql`
+            UPDATE orchestration_v2_projection_provider_threads
+            SET payload_json = '{"pendingBackgroundTasks":[]}'
+            WHERE provider_thread_id = 'pt:bg'
+          `;
+          yield* Ref.set(threadRecordsById, new Map());
+
+          // 3. Uncontinued interrupted repair run awaiting restart continuation MUST block.
+          const restartThread = ThreadId.make("thread:repair-restart-pending");
+          yield* seedRepairThread(
+            restartThread,
+            "v2run:restart",
+            "interrupted",
+            "2026-11-10T11:52:00.000Z",
+          );
+          yield* Ref.set(restartPendingRunIdRef, "v2run:restart");
+          yield* Ref.set(
+            threadRecordsById,
+            new Map([
+              [
+                restartThread,
+                {
+                  ...idleThreadRecords(restartThread, BASE_TIME),
+                  runs: [
+                    {
+                      id: RunId.make("v2run:restart"),
+                      threadId: restartThread,
+                      ordinal: 1,
+                      status: "interrupted",
+                      userMessageId: "msg:restart:1",
+                    },
+                  ],
+                },
+              ],
+            ]),
+          );
+          expect(
+            yield* tryRepairAt("Blocked By Restart Continuation", "2026-11-10T12:01:40.000Z"),
+          ).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+          yield* Ref.set(restartPendingRunIdRef, null);
+          yield* Ref.set(threadRecordsById, new Map());
+
+          // 4. Completed repair run followed by a human's own running message in the same thread
+          //    is excluded by workForTask and MUST NOT block a new repair.
+          const humanFollowupThread = ThreadId.make("thread:repair-human-followup");
+          yield* seedRepairThread(
+            humanFollowupThread,
+            "v2run:task-done",
+            "completed",
+            "2026-11-10T11:53:00.000Z",
+          );
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+            VALUES
+              ('v2run:human-later', ${humanFollowupThread}, 2, 'codex', 'running', '2026-11-10T11:54:00.000Z', NULL, '{}')
+          `;
+          yield* Ref.set(
+            threadRecordsById,
+            new Map([
+              [
+                humanFollowupThread,
+                {
+                  ...idleThreadRecords(humanFollowupThread, BASE_TIME),
+                  runs: [
+                    {
+                      id: RunId.make("v2run:task-done"),
+                      threadId: humanFollowupThread,
+                      ordinal: 1,
+                      status: "completed",
+                      demandId: "demand:repair-task",
+                      userMessageId: "msg:task-done",
+                    },
+                    {
+                      id: RunId.make("v2run:human-later"),
+                      threadId: humanFollowupThread,
+                      ordinal: 2,
+                      status: "running",
+                      demandId: "demand:human-followup",
+                      userMessageId: "msg:human-later",
+                    },
+                  ],
+                  messages: [
+                    {
+                      id: "msg:task-done",
+                      createdBy: "agent",
+                      creationSource: "server",
+                      text: "Scheduled repair prompt",
+                    },
+                    {
+                      id: "msg:human-later",
+                      createdBy: "user",
+                      creationSource: "web",
+                      text: "Follow up question from user",
+                    },
+                  ],
+                },
+              ],
+            ]),
+          );
+          expect(
+            yield* tryRepairAt("Allowed After Human Followup", "2026-11-10T12:02:15.000Z"),
+          ).toMatchObject({
+            outcome: "succeeded",
+          });
         }).pipe(Effect.provide(harness.layer));
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );

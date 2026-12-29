@@ -267,8 +267,9 @@ shows the same reason and unit.
 
 When the last 3 scheduled checks on a machine all fail, the task's row shows a
 warning with the latest reason, since each of those runs started anyway (except
-`noModel` tasks, which never start a chat and record non-zero exits as failed
-runs). The next check that answers 0 or 10 clears it.
+`noModel` tasks, which never start a chat: exit 0 succeeds, exit 10 skips for
+no work, and any other non-zero exit records a failed run). The next check that
+answers 0 or 10 clears it.
 
 The command is one program with its arguments, for example
 `node ~/scripts/has-work.mjs --project app`. It does not run in a shell, so the

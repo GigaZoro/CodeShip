@@ -376,6 +376,7 @@ export function evaluateRecoveryScarcity(input: {
   readonly targetModel: string;
   readonly sourceDriver: ProviderDriverKind | null;
   readonly startedByUser: boolean;
+  readonly allowUsageReserve?: boolean | undefined;
   readonly nowMs: number;
   readonly recordedLimits: ReadonlyMap<ProviderInstanceId, ReadonlyArray<RecordedUsageLimit>>;
 }): RecoveryScarcityDecision {
@@ -407,6 +408,11 @@ export function evaluateRecoveryScarcity(input: {
   // This includes API-only accounts and grants that expire before the plan resets.
   if (shouldUseClaudeApiCredits(target, input.nowMs, canonicalTargetModel)) {
     return { kind: "defer", reason: "target_would_spend_credits" };
+  }
+  // Bounded repair work may spend the final reserve once exhaustion, refusals, and paid-credit
+  // protections above have all passed.
+  if (input.allowUsageReserve === true) {
+    return { kind: "allow", reason: "sufficient_headroom" };
   }
   if (!limits || limits.unavailable?.reason === "unsupported" || limits.windows.length === 0) {
     return { kind: "allow", reason: "sufficient_headroom" };

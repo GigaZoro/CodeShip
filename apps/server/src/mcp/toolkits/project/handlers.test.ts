@@ -4087,5 +4087,75 @@ it.effect(
         expect(fullSeatLaunched).toHaveLength(0);
         expect(seatChecks).toMatchObject([{ exempt: true, allowOverMachineSeats: false }]);
       }).pipe(Effect.provide(fullSeatLayer));
+
+      // Local automated capExemption launch (no delegatedFrom) ALSO enforces the single-repair
+      // reserve slot and refuses below the 512 MiB hard floor.
+      const localReserveLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const localFirstEntered = yield* Deferred.make<void>();
+      const localReleaseFirst = yield* Deferred.make<void>();
+      const localReserveHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched: localReserveLaunched,
+        memoryAdmission: MemoryAdmission.layerTest(reserveShortage),
+        onLaunch: () =>
+          localReserveLaunched.length === 1
+            ? Deferred.succeed(localFirstEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(localReleaseFirst)),
+              )
+            : Effect.void,
+      });
+      const localReserveLayer = McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(localReserveHarness.dependencies),
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ProjectToolkit;
+        const invokeLocal = (title: string) =>
+          toolkit
+            .handle("t3_thread_launch", {
+              projectId: localReserveHarness.projectId,
+              title,
+              capExemption: "incident",
+            } as never)
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((chunks) => chunks.at(-1)?.result),
+            );
+        const firstLocal = yield* invokeLocal("Local repair 1").pipe(Effect.forkChild);
+        yield* Deferred.await(localFirstEntered);
+        const secondLocal = yield* invokeLocal("Local repair 2");
+        expect(secondLocal).toMatchObject({ code: "memory_short" });
+        yield* Deferred.succeed(localReleaseFirst, undefined);
+        expect(yield* Fiber.join(firstLocal)).toMatchObject({
+          projectId: localReserveHarness.projectId,
+        });
+        expect(localReserveLaunched).toHaveLength(1);
+      }).pipe(Effect.provide(localReserveLayer));
+
+      const localHardFloorLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const localHardFloorHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched: localHardFloorLaunched,
+        memoryAdmission: MemoryAdmission.layerTest(hardFloorShortage),
+      });
+      const localHardFloorLayer = McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(localHardFloorHarness.dependencies),
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ProjectToolkit;
+        const result = yield* toolkit
+          .handle("t3_thread_launch", {
+            projectId: localHardFloorHarness.projectId,
+            title: "Local repair below hard floor",
+            capExemption: "incident",
+          } as never)
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((chunks) => chunks.at(-1)?.result),
+          );
+        expect(result).toMatchObject({ code: "memory_short" });
+        expect(localHardFloorLaunched).toHaveLength(0);
+      }).pipe(Effect.provide(localHardFloorLayer));
     }),
 );

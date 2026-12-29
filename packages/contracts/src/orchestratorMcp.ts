@@ -1755,7 +1755,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
     description: "The last occurrence its run condition skipped for no work, and why.",
   }),
   failingCheck: Schema.optional(ScheduledTaskFailingCheck).annotate({
-    description: `Its run condition failed on its last ${RUN_CONDITION_FAILING_STREAK} scheduled checks here, so each run started anyway: the latest answer.`,
+    description: `Its run condition failed on its last ${RUN_CONDITION_FAILING_STREAK} scheduled checks here (ordinary tasks still started a chat; noModel tasks recorded failed runs): the latest answer.`,
   }),
   catchUpMissedRun: Schema.optional(Schema.Boolean).annotate({
     description: "fixed_time only: a run missed while the app was off runs once when it is back.",

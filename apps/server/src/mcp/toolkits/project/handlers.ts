@@ -1082,27 +1082,20 @@ const launchThread =
           yield* Effect.serviceOption(AccountRouting.AccountRouting),
           modelSelection.quotaAwareAuto ? context.threads.previewQuotaRoute : undefined,
         );
-      // Another machine's delegate_task child: judged by this machine's memory, which runs it.
-      // Local repair launches also track in-flight starts so a mid-launch drop into reserve counts them.
+      // Remote delegations and local automated repair launches are judged against this machine's
+      // live memory admission so repairs enforce the hard floor and single-repair reserve slot.
       const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
       const isRepairLaunch = MemoryAdmission.isRepairCapExemption(input.capExemption);
       const repairActiveCheck = (id: string) =>
         MemoryAdmission.isActiveRepairThread(context.threads.getThreadShell, ThreadId.make(id));
       const repairMemoryClaim =
-        !replaying && delegatedFrom !== undefined
+        !replaying && (delegatedFrom !== undefined || isRepairLaunch)
           ? yield* OrchestrationMcp.requireMemoryForDelegation(
               memoryAdmission,
               input.capExemption,
               repairActiveCheck,
             )
-          : !replaying && isRepairLaunch
-            ? yield* MemoryAdmission.admitRepairMemoryStart({
-                admission: memoryAdmission,
-                capExemption: input.capExemption,
-                liveShortage: null,
-                isStillActive: repairActiveCheck,
-              }).pipe(Effect.map((decision) => (decision.admitted ? decision.claim : null)))
-            : null;
+          : null;
       return yield* Effect.gen(function* () {
         const nonImplementationDelegatedRole =
           delegatedFrom !== undefined && isNonImplementationDelegatedRole(input.delegatedRole)

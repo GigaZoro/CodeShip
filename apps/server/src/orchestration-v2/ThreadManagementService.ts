@@ -1536,6 +1536,11 @@ const make = Effect.gen(function* () {
       if (threadStartedByUser({ ...projection, messages })) return;
       const source = providerThreads.find((p) => p.id === projection.thread.activeProviderThreadId);
       const previous = projection.runs.find((run) => run.id === targetId);
+      const previousMessage =
+        previous === undefined
+          ? undefined
+          : messages.find((message) => message.id === previous.userMessageId);
+      const allowUsageReserve = command.allowUsageReserve ?? previousMessage?.allowUsageReserve;
       return (
         context: AccountRouting.AccountRoutingContext,
         targetInstanceId: ProviderInstanceId,
@@ -1550,6 +1555,7 @@ const make = Effect.gen(function* () {
             context.providers.find((p) => p.instanceId === previous?.providerInstanceId)?.driver ??
             null,
           startedByUser: false,
+          ...(allowUsageReserve === undefined ? {} : { allowUsageReserve }),
         }).kind === "allow";
     },
   );

@@ -2340,7 +2340,59 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     breakdown: [],
   });
 
-  const exemptSeatLock = yield* Semaphore.make(1);
+  const localSeatCommitLock = yield* Semaphore.make(1);
+  let localSeatAddSeq = 0;
+
+  const pendingUnitSeats = (
+    unitsByHead: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
+    pendingMembers: ReadonlyArray<InFlightUnitMember>,
+  ): number => {
+    let overflow = 0;
+    const heads = new Set(pendingMembers.map((pending) => pending.head));
+    for (const head of heads) {
+      const seats = pendingMembers
+        .filter((pending) => pending.head === head)
+        .map((pending) => pending.seat);
+      overflow += seatsAdded(unitsByHead.get(head)?.members ?? [], [], seats);
+    }
+    return overflow;
+  };
+
+  const readLocalOccupiedSeats = Effect.fnUntraced(function* (options?: {
+    readonly wake?: MachinePlacement.SlotWake | undefined;
+    readonly wakeLeavesPassiveIntent?: boolean | undefined;
+    readonly assumeActiveThreadId?: ThreadId | undefined;
+  }) {
+    // Snapshot in-flight reservations before projections so a start committing mid-read is seen by one.
+    const pendingSeats = machineReservations;
+    const pendingMembers = [...inFlightUnits];
+    return yield* MachinePlacement.readLocalCapacityWithUnits({
+      hostResources,
+      memoryAdmission,
+      projections,
+      projects,
+      readRepositoryIdentity,
+      worktreeCapacity,
+      repoCap: capFor,
+      targetRepoKeys: [],
+      wakeThreadId: options?.wake?.threadId,
+      wakeCheckoutPath: options?.wake?.checkoutPath,
+      wakeResumeCheckouts: options?.wake?.resumeCheckouts,
+      wakeLeavesPassiveIntent: options?.wakeLeavesPassiveIntent,
+      assumeActiveThreadId: options?.assumeActiveThreadId,
+      skipHostProbes: true,
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.map(
+        ({ capacity, unitsByHead }) =>
+          (capacity.occupiedImplementationSeats ?? capacity.activeThreads) +
+          pendingSeats +
+          pendingUnitSeats(unitsByHead, pendingMembers),
+      ),
+      // Unknown local capacity is never overridden on a local seat check.
+      Effect.catchDefect(() => Effect.succeed(budget.limit + 1)),
+    );
+  });
 
   const checkLocalExemptSeats = Effect.fnUntraced(function* (
     input: RepoConcurrencyCheckInput,
@@ -2364,25 +2416,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         : input.allowOverMachineSeats === true
           ? true
           : !(yield* memoryAdmission.isRepairBusy ?? Effect.succeed(false));
-    const occupied = yield* MachinePlacement.readLocalCapacityWithUnits({
-      hostResources,
-      memoryAdmission,
-      projections,
-      projects,
-      readRepositoryIdentity,
-      worktreeCapacity,
-      repoCap: capFor,
-      targetRepoKeys: [],
-      skipHostProbes: true,
-    }).pipe(
-      Effect.provideService(HostProcess.Platform, platform),
-      Effect.map(
-        ({ capacity }) =>
-          (capacity.occupiedImplementationSeats ?? capacity.activeThreads) + machineReservations,
-      ),
-      // Unknown local capacity is never overridden on an exempt repair seat check.
-      Effect.catchDefect(() => Effect.succeed(budget.limit + 1)),
-    );
+    const occupied = yield* readLocalOccupiedSeats();
     if (occupied + requestedCount <= budget.limit) return null;
     if (allowExtraSeat && requestedCount === 1 && occupied <= budget.limit) return null;
     return {
@@ -2409,10 +2443,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         value,
       })),
     );
-    // Held in both modes so a drain counts them, and never behind the machine lock: an ordinary
-    // admission can hold that lock across a slow peer probe.
+    // Held in both modes so a drain or ordinary commit sees them, never behind the machine lock.
     return Effect.acquireUseRelease(
-      Effect.sync(() => void (machineReservations += requestedCount)),
+      localSeatCommitLock.withPermits(1)(
+        Effect.sync(() => {
+          machineReservations += requestedCount;
+          localSeatAddSeq += 1;
+        }),
+      ),
       () => run,
       () => Effect.sync(() => void (machineReservations -= requestedCount)),
     );
@@ -2688,7 +2726,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         let taken: RepoSlotReservations.SlotReservation | undefined;
         return Effect.gen(function* () {
           const refusal = yield* restore(
-            exemptSeatLock.withPermits(1)(
+            localSeatCommitLock.withPermits(1)(
               Effect.uninterruptibleMask((restoreInLock) =>
                 Effect.gen(function* () {
                   const seatRefusal = yield* restoreInLock(
@@ -2696,6 +2734,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                   );
                   if (seatRefusal !== null) return seatRefusal;
                   machineReservations += requestedCount;
+                  localSeatAddSeq += 1;
                   reserved = true;
                   return null;
                 }),
@@ -2740,6 +2779,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           withMachineLock(
             Effect.uninterruptibleMask((restoreInLock) =>
               Effect.gen(function* () {
+                const seatAddSeqBefore = localSeatAddSeq;
                 const {
                   decision: evaluatedDecision,
                   evaluated,
@@ -2776,19 +2816,68 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                 const viaUnit = evaluated.filter((entry) => head !== undefined && entry.viaUnit);
                 // A child is a member of its unit wherever it works: the next child to join must
                 // see it, even when it takes its slots in another repository.
-                if (head !== undefined && (childOf !== undefined || viaUnit.length > 0)) {
-                  reservedUnit = {
-                    head,
-                    member: childOf === undefined ? "heads" : "children",
-                    keys: [...new Set(viaUnit.flatMap(({ target }) => target.keys))],
-                    seat:
-                      evaluated.map((entry) => entry.seat).find((seat) => seat !== undefined) ??
-                      newChild(input.delegatingThreadId),
-                  };
-                  inFlightUnits.add(reservedUnit);
-                } else {
-                  reservedSeats = Math.max(0, ...evaluated.map((entry) => entry.seats));
-                  machineReservations += reservedSeats;
+                const nextUnit: InFlightUnitMember | undefined =
+                  head !== undefined && (childOf !== undefined || viaUnit.length > 0)
+                    ? {
+                        head,
+                        member: childOf === undefined ? "heads" : "children",
+                        keys: [...new Set(viaUnit.flatMap(({ target }) => target.keys))],
+                        seat:
+                          evaluated.map((entry) => entry.seat).find((seat) => seat !== undefined) ??
+                          newChild(input.delegatingThreadId),
+                      }
+                    : undefined;
+                const seatsNeeded = Math.max(0, ...evaluated.map((entry) => entry.seats));
+                const nextSeats = nextUnit === undefined ? seatsNeeded : 0;
+                // Lock order is withMachineLock -> localSeatCommitLock; peer probes stay outside
+                // localSeatCommitLock so exempt starts never wait on peers while commit stays atomic.
+                const seatRefusal = yield* restoreInLock(
+                  localSeatCommitLock.withPermits(1)(
+                    Effect.uninterruptibleMask((restoreInCommit) =>
+                      Effect.gen(function* () {
+                        if (seatsNeeded > 0 && localSeatAddSeq !== seatAddSeqBefore) {
+                          const currentOccupied = yield* restoreInCommit(
+                            readLocalOccupiedSeats({
+                              wake: start.wake,
+                              wakeLeavesPassiveIntent: input.wakeLeavesPassiveIntent,
+                              assumeActiveThreadId: input.assumeActiveThreadId,
+                            }),
+                          );
+                          const heldAhead = evaluatedDecision.reservedAhead ?? 0;
+                          if (currentOccupied + heldAhead + seatsNeeded > budget.limit) {
+                            return {
+                              allowed: false,
+                              activeCount: currentOccupied,
+                              requestedCount: seatsNeeded,
+                              limit: budget.limit,
+                              repoKey: evaluatedDecision.repoKey,
+                              breakdown: [
+                                { environmentId: "local", label: "local", count: currentOccupied },
+                              ],
+                              gateFailure: "machine_full" as const,
+                            } satisfies RepoConcurrencyDecision;
+                          }
+                        }
+                        if (nextUnit !== undefined) {
+                          reservedUnit = nextUnit;
+                          inFlightUnits.add(reservedUnit);
+                          localSeatAddSeq += 1;
+                        } else if (nextSeats > 0) {
+                          reservedSeats = nextSeats;
+                          machineReservations += reservedSeats;
+                          localSeatAddSeq += 1;
+                        }
+                        return null;
+                      }),
+                    ),
+                  ),
+                );
+                if (seatRefusal !== null) {
+                  yield* trackDrain(input, seatRefusal, false);
+                  return {
+                    admitted: false,
+                    decision: yield* holdPlace(input, seatRefusal, start.targets, needed),
+                  } as const;
                 }
                 // One reservation per start, so a checkout known under several keys counts once.
                 const reservation = evaluated

@@ -11779,12 +11779,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               providers.find((provider) => provider.instanceId === targetRun.providerInstanceId)
                 ?.driver ??
               null;
+            const targetMessage = projection.messages.find(
+              (candidate) => candidate.id === targetRun.userMessageId,
+            );
+            const allowUsageReserve = command.allowUsageReserve ?? targetMessage?.allowUsageReserve;
             const scarcity = evaluateRecoveryScarcity({
               providers,
               targetInstanceId: plannedSelection.instanceId,
               targetModel: plannedSelection.model,
               sourceDriver,
               startedByUser,
+              ...(allowUsageReserve === undefined ? {} : { allowUsageReserve }),
               nowMs,
               recordedLimits,
             });

@@ -4536,15 +4536,22 @@ export const layer = Layer.effect(
 
     const isRepairExemption = MemoryAdmission.isRepairCapExemption;
 
-    // Check thread liveness directly (immune to scheduled-task deletion) and fail closed on lookup errors.
+    // Check task-owned thread liveness directly (immune to scheduled-task deletion) and fail closed.
     const isRepairThreadStillActive = Effect.fnUntraced(
       function* (threadId: ThreadId) {
-        const records = yield* threadManagement.getThreadRecords(threadId, [
+        const chat = yield* threadManagement.getThreadRecords(threadId, [
           "runs",
           "subagents",
           "providerThreads",
         ]);
-        if (records.thread.deletedAt !== null) return false;
+        if (chat.thread.deletedAt !== null) return false;
+        const messages =
+          chat.runs.length < 2
+            ? []
+            : (yield* threadManagement.getThreadRecords(threadId, ["messages"], {
+                messageIds: chat.runs.map((run) => run.userMessageId),
+              })).messages;
+        const records = workForTask(chat, messages);
         return yield* ThreadManagementService.threadStillWorking(threadManagement, records);
       },
       Effect.catchIf(Orchestrator.isThreadNotFound, () => Effect.succeed(false)),
@@ -5411,7 +5418,7 @@ export const layer = Layer.effect(
         if (busyInFlight === null || busyInFlight.length > 0) return true;
       }
       // Single bounded candidate query: skip historical threads whose projection proves no active
-      // run or subagent (deleted or all terminal), keeping unprojected threads for direct checks.
+      // run, pending subagent/completion delivery, background work, or uncontinued non-completed run.
       const candidates = yield* sql<{ readonly thread_id: ThreadId }>`
         SELECT r.thread_id
         FROM scheduled_task_cap_exemption ce
@@ -5436,7 +5443,28 @@ export const layer = Layer.effect(
                 OR EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_subagents ps
                   WHERE ps.thread_id = r.thread_id
-                    AND ps.status IN ('pending', 'running', 'waiting')
+                    AND (
+                      ps.status IN ('pending', 'running', 'waiting')
+                      OR (
+                        ps.status <> 'idle'
+                        AND json_extract(ps.payload_json, '$.completionDelivery.state') IN ('pending', 'claimed')
+                      )
+                    )
+                )
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_provider_threads ppt
+                  WHERE ppt.thread_id = r.thread_id
+                    AND json_array_length(json_extract(ppt.payload_json, '$.pendingBackgroundTasks')) > 0
+                )
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs pr
+                  WHERE pr.thread_id = r.thread_id
+                    AND pr.status <> 'completed'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_runs pr2
+                      WHERE pr2.thread_id = r.thread_id
+                        AND json_extract(pr2.payload_json, '$.restartContinuationOfRunId') = pr.run_id
+                    )
                 )
               )
             )

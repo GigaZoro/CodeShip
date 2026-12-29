@@ -16968,6 +16968,194 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.isTrue(brokenMainBatch.dispatched > 0);
         assert.deepEqual(brokenMainBatch.exemptCounts, [2]);
 
+        // Local createThreads with capExemption enforces live memory admission (hard floor and
+        // single-thread reserve cap) and binds committed children immediately even on partial failure.
+        const GIB = 1024 ** 3;
+        const MIB = 1024 ** 2;
+        const reserveShortage = {
+          kind: "available" as const,
+          totalBytes: 8 * GIB,
+          availableBytes: 1 * GIB,
+          reserveBytes: 2 * GIB,
+        };
+        const hardFloorShortage = {
+          kind: "available" as const,
+          totalBytes: 8 * GIB,
+          availableBytes: 256 * MIB,
+          reserveBytes: 2 * GIB,
+        };
+        const runRepairCreateThreads = (options: {
+          readonly memoryRef: Ref.Ref<typeof reserveShortage | typeof hardFloorShortage | null>;
+          readonly gate: Effect.Success<typeof MemoryAdmission.makeRepairStartGate>;
+          readonly threads: ReadonlyArray<{ readonly title: string; readonly prompt?: string }>;
+          readonly failOnCreateNumber?: number;
+        }) =>
+          Effect.gen(function* () {
+            const committedThreadIds: Array<ThreadId> = [];
+            let createCount = 0;
+            const memoryLayer = Layer.succeed(
+              MemoryAdmission.MemoryAdmission,
+              MemoryAdmission.MemoryAdmission.of({
+                shortage: Ref.get(options.memoryRef),
+                shortageOn: () => Ref.get(options.memoryRef),
+                largestHolder: Effect.succeed(null),
+                ...options.gate,
+              }),
+            );
+            const dependencies = Layer.mergeAll(
+              NodeServices.layer,
+              ServerSettings.layerTest(),
+              memoryLayer,
+              RepoConcurrencyAdmission.layerTest(),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([codexProvider]),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([codexInstanceId]),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadEventSequence: () => Effect.succeed(0),
+                getThreadRecords: (id) =>
+                  Effect.succeed(
+                    id === parentThreadId
+                      ? parentProjection()
+                      : ({
+                          ...parentProjection(),
+                          thread: { ...parentProjection().thread, id },
+                          runs: [],
+                        } as never),
+                  ),
+                getThreadShell: (id) =>
+                  Effect.succeed(
+                    committedThreadIds.includes(id)
+                      ? ({
+                          id,
+                          activeRunId: RunId.make(`run:${id}`),
+                          status: "running",
+                        } as unknown as OrchestrationV2ThreadShell)
+                      : null,
+                  ),
+                hasReceipt: () => Effect.succeed(false),
+                assertProviderInstanceEnabled: () => Effect.void,
+                dispatch: (command) =>
+                  Effect.gen(function* () {
+                    if (command.type === "thread.create") {
+                      createCount += 1;
+                      if (options.failOnCreateNumber === createCount) {
+                        return yield* new OrchestratorProjectionError({
+                          threadId: command.threadId,
+                          cause: new Error("second-child-failed"),
+                        });
+                      }
+                      committedThreadIds.push(command.threadId);
+                      return {
+                        commandId: command.commandId,
+                        threadId: command.threadId,
+                        replayed: false,
+                        storedEvents: [{ event: { type: "run.created" } }],
+                      } as never;
+                    }
+                    return {
+                      commandId: command.commandId,
+                      threadId: parentThreadId,
+                      replayed: false,
+                      storedEvents: [],
+                    } as never;
+                  }),
+              }),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () => Effect.succeedSome(projectRecord),
+                getWithRepositoryIdentity: () => Effect.succeedSome(projectRecord),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({
+                runStatus: () => Effect.succeed("running" as const),
+              }),
+              Layer.mock(CommandRunner.CommandRunner)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            );
+            const layer = layerOrchestratorServiceWithGit(
+              { listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]) },
+              memoryLayer,
+            ).pipe(Layer.provideMerge(dependencies));
+            const outcome = yield* Effect.gen(function* () {
+              const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+              return yield* service
+                .createThreads(scope, {
+                  capExemption: "incident",
+                  threads: options.threads,
+                })
+                .pipe(Effect.result);
+            }).pipe(Effect.provide(layer));
+            return { outcome, committedThreadIds };
+          });
+
+        // Below hard floor: refused with memory_short before creating any thread.
+        const hardFloorGate = yield* MemoryAdmission.makeRepairStartGate;
+        const hardFloorRef = yield* Ref.make<
+          typeof reserveShortage | typeof hardFloorShortage | null
+        >(hardFloorShortage);
+        const hardFloorBatch = yield* runRepairCreateThreads({
+          memoryRef: hardFloorRef,
+          gate: hardFloorGate,
+          threads: [{ title: "Repair Hard Floor", prompt: "Fix now" }],
+        });
+        assert.equal(hardFloorBatch.outcome._tag, "Failure");
+        if (hardFloorBatch.outcome._tag === "Failure") {
+          assert.equal(hardFloorBatch.outcome.failure.code, "memory_short");
+        }
+        assert.deepEqual(hardFloorBatch.committedThreadIds, []);
+
+        // In reserve memory: batch of 2 repair threads is refused and releases its claim cleanly.
+        const reserveGate = yield* MemoryAdmission.makeRepairStartGate;
+        const reserveRef = yield* Ref.make<
+          typeof reserveShortage | typeof hardFloorShortage | null
+        >(reserveShortage);
+        const multiReserveBatch = yield* runRepairCreateThreads({
+          memoryRef: reserveRef,
+          gate: reserveGate,
+          threads: [
+            { title: "Repair Reserve 1", prompt: "Fix 1" },
+            { title: "Repair Reserve 2", prompt: "Fix 2" },
+          ],
+        });
+        assert.equal(multiReserveBatch.outcome._tag, "Failure");
+        if (multiReserveBatch.outcome._tag === "Failure") {
+          assert.equal(multiReserveBatch.outcome.failure.code, "memory_short");
+        }
+        assert.deepEqual(multiReserveBatch.committedThreadIds, []);
+        assert.isFalse(yield* reserveGate.isRepairBusy);
+
+        // Partial batch failure under healthy memory: child 1 commits, child 2 fails -> child 1
+        // stays bound in MemoryAdmission so a later repair under reserve memory is refused.
+        const partialGate = yield* MemoryAdmission.makeRepairStartGate;
+        const partialMemoryRef = yield* Ref.make<
+          typeof reserveShortage | typeof hardFloorShortage | null
+        >(null);
+        const partialBatch = yield* runRepairCreateThreads({
+          memoryRef: partialMemoryRef,
+          gate: partialGate,
+          failOnCreateNumber: 2,
+          threads: [
+            { title: "Repair Partial 1", prompt: "Fix 1" },
+            { title: "Repair Partial 2", prompt: "Fix 2" },
+          ],
+        });
+        assert.equal(partialBatch.outcome._tag, "Failure");
+        assert.lengthOf(partialBatch.committedThreadIds, 1);
+        assert.isTrue(yield* partialGate.isRepairBusy);
+        yield* Ref.set(partialMemoryRef, reserveShortage);
+        const blockedAfterPartial = yield* runRepairCreateThreads({
+          memoryRef: partialMemoryRef,
+          gate: partialGate,
+          threads: [{ title: "Repair Blocked By Child 1", prompt: "Fix 3" }],
+        });
+        assert.equal(blockedAfterPartial.outcome._tag, "Failure");
+        if (blockedAfterPartial.outcome._tag === "Failure") {
+          assert.equal(blockedAfterPartial.outcome.failure.code, "memory_short");
+        }
+        assert.deepEqual(blockedAfterPartial.committedThreadIds, []);
+
         const reviewBatch = yield* runCreateThreads({
           activeCount: 4,
           intent: "review",

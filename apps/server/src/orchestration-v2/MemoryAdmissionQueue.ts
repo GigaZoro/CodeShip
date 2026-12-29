@@ -51,10 +51,30 @@ export const make = Effect.gen(function* () {
   // Runs this server already told they wait for memory; a run that stops waiting is told again.
   const told = new Set<RunId>();
   const currentShortage = MemoryAdmission.holdShortage(memory.shortage);
-  /** Whether the command committed; a failure is logged and the next sweep tries again. */
-  const dispatch = (command: QueueCommand) =>
+  /** Whether the wait notification committed; a failure is logged and retried on the next sweep. */
+  const dispatchWait = (command: Extract<QueueCommand, { readonly type: "run.memory-wait" }>) =>
     orchestrator.dispatch(command).pipe(
       Effect.as(true),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("orchestration-v2.memory-admission.dispatch-failed", {
+          threadId: command.threadId,
+          runId: command.runId,
+          commandType: command.type,
+          cause,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+  /** Whether run.memory-admit actually stored an admission update rather than returning empty. */
+  const dispatchAdmit = (command: Extract<QueueCommand, { readonly type: "run.memory-admit" }>) =>
+    orchestrator.dispatch(command).pipe(
+      Effect.map((result) =>
+        result.storedEvents.some(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.runId === command.runId &&
+            event.payload.memoryAdmission?.admittedAt !== undefined,
+        ),
+      ),
       Effect.catchCause((cause) =>
         Effect.logWarning("orchestration-v2.memory-admission.dispatch-failed", {
           threadId: command.threadId,
@@ -68,15 +88,20 @@ export const make = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
-    const { waiting, admittedStarting } = yield* projections
-      .getMemoryAdmissionQueue()
-      .pipe(NodeSqliteClient.inBackground);
+    const {
+      waiting,
+      nextRepair = null,
+      admittedStarting,
+    } = yield* projections.getMemoryAdmissionQueue().pipe(NodeSqliteClient.inBackground);
+    const repairRun =
+      nextRepair ?? waiting.find((run) => run.memoryAdmission?.repair === true) ?? null;
     const waitingIds = new Set(waiting.map((run) => run.id));
+    if (repairRun !== null) waitingIds.add(repairRun.id);
     for (const runId of told) if (!waitingIds.has(runId)) told.delete(runId);
     const [next] = waiting;
     // A start holds the queue until an update of its own ends it. Setup scripts and resumes can
     // outlast any fixed limit; the provider's start limits, Stop or a restart end one that hangs.
-    if (next === undefined || admittedStarting) {
+    if ((next === undefined && repairRun === null) || admittedStarting) {
       yield* due.record(readVersion, Infinity, nowMs);
       return;
     }
@@ -88,8 +113,9 @@ export const make = Effect.gen(function* () {
       MemoryAdmission.isActiveRepairThread(projections.getThreadShell, ThreadId.make(id));
     const shortage = yield* currentShortage(nowMs);
     if (shortage === null) {
+      const target = next ?? repairRun!;
       const repairDecision =
-        next.memoryAdmission?.repair === true
+        target.memoryAdmission?.repair === true
           ? yield* MemoryAdmission.admitRepairMemoryStart({
               admission: memory,
               capExemption: "incident",
@@ -98,30 +124,33 @@ export const make = Effect.gen(function* () {
             })
           : null;
       const claim = repairDecision?.admitted ? repairDecision.claim : null;
-      const committed = yield* dispatch({
+      const committed = yield* dispatchAdmit({
         type: "run.memory-admit",
-        commandId: CommandId.make(`command:memory-admit:${next.id}:${nowMs}`),
-        threadId: next.threadId,
-        runId: next.id,
+        commandId: CommandId.make(`command:memory-admit:${target.id}:${nowMs}`),
+        threadId: target.threadId,
+        runId: target.id,
       });
       if (claim !== null) {
-        if (committed) yield* claim.bind(next.threadId);
+        if (committed) yield* claim.bind(target.threadId);
         else yield* claim.release;
       }
       return;
     }
     let admittedRepairRunId: RunId | undefined;
-    if (!MemoryAdmission.isBelowMemoryHardFloor(shortage.shortage)) {
-      const repairRun = waiting.find((run) => run.memoryAdmission?.repair === true);
-      if (repairRun !== undefined) {
+    let effectiveShortage = shortage.shortage;
+    if (repairRun !== null) {
+      // Never judge a queued repair start against a cached shortage reading: sample memory fresh
+      // so a drop below the hard floor immediately blocks admission.
+      const liveShortage = yield* memory.shortage;
+      if (liveShortage === null) {
         const decision = yield* MemoryAdmission.admitRepairMemoryStart({
           admission: memory,
           capExemption: "incident",
-          liveShortage: shortage.shortage,
+          liveShortage: null,
           isStillActive: repairStillActive,
         });
         if (decision.admitted) {
-          const committed = yield* dispatch({
+          const committed = yield* dispatchAdmit({
             type: "run.memory-admit",
             commandId: CommandId.make(`command:memory-admit:${repairRun.id}:${nowMs}`),
             threadId: repairRun.threadId,
@@ -131,18 +160,45 @@ export const make = Effect.gen(function* () {
             if (committed) yield* decision.claim.bind(repairRun.threadId);
             else yield* decision.claim.release;
           }
-          if (committed) admittedRepairRunId = repairRun.id;
+          if (committed) return;
+        }
+      } else {
+        effectiveShortage = liveShortage;
+        if (!MemoryAdmission.isBelowMemoryHardFloor(liveShortage)) {
+          const decision = yield* MemoryAdmission.admitRepairMemoryStart({
+            admission: memory,
+            capExemption: "incident",
+            liveShortage,
+            isStillActive: repairStillActive,
+          });
+          if (decision.admitted) {
+            const committed = yield* dispatchAdmit({
+              type: "run.memory-admit",
+              commandId: CommandId.make(`command:memory-admit:${repairRun.id}:${nowMs}`),
+              threadId: repairRun.threadId,
+              runId: repairRun.id,
+            });
+            if (decision.claim !== null) {
+              if (committed) yield* decision.claim.bind(repairRun.threadId);
+              else yield* decision.claim.release;
+            }
+            if (committed) admittedRepairRunId = repairRun.id;
+          }
         }
       }
     }
-    for (const run of waiting) {
+    const toNotify =
+      repairRun !== null && !waiting.some((run) => run.id === repairRun.id)
+        ? [...waiting, repairRun]
+        : waiting;
+    for (const run of toNotify) {
       if (run.id === admittedRepairRunId || told.has(run.id)) continue;
-      const committed = yield* dispatch({
+      const committed = yield* dispatchWait({
         type: "run.memory-wait",
         commandId: CommandId.make(`command:memory-wait:${run.id}:${nowMs}`),
         threadId: run.threadId,
         runId: run.id,
-        shortage: MemoryAdmission.describeMemoryShortage(shortage.shortage),
+        shortage: MemoryAdmission.describeMemoryShortage(effectiveShortage),
       });
       if (committed) told.add(run.id);
     }
