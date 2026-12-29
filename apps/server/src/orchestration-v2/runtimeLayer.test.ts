@@ -14620,6 +14620,7 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             const others: { readonly [Part in keyof QueuedRouteDemand]: QueuedRouteDemand[Part] } =
               {
                 requested: modelSelection,
+                typedByPerson: !demand.typedByPerson,
                 requiredOptions: [{ id: "reasoningEffort", value: "other" }],
                 reviewOfInstanceId: ProviderInstanceId.make("another-author"),
                 routingConstraints: undefined,
@@ -23784,7 +23785,7 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
       }, Effect.provide(layerRoutedThreads));
       /** The server's own account check of the queued Auto messages, after a start. */
       const routeQueuedMessages = Effect.gen(function* () {
-        yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+        yield* (yield* QueuedAutoRouteWorker.make).checks.queueChanged;
       }).pipe(Effect.provide(layerRoutedThreads));
       const sendToChat = (
         threadId: ThreadId,

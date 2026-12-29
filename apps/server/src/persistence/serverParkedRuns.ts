@@ -33,6 +33,8 @@ interface ParkedRunHistory {
     /** Whether the run stood in the repository line until then, and so still needs a slot. */
     readonly fromRepoLine: boolean;
   } | null;
+  /** The event of the server's last parking, whatever changed since. Null when it did none. */
+  readonly parkedAt: number | null;
   /** Null when what is left of the history does not show it. */
   readonly asked: Asked | null;
 }
@@ -228,8 +230,42 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
     sequence: last.sequence,
     typed: message.typed === 1,
     parking: parked && stops.length === 0 ? { fromRepoLine: before?.repoCap === 1 } : null,
+    parkedAt:
+      events.findLast((event, index) => parkedByServer(events[index - 1], event))?.sequence ?? null,
     asked: yield* readAsked(events, last),
   } satisfies ParkedRunHistory;
+});
+
+/**
+ * Whether a run parked at this event was in a chat that counted as Auto only for the run of another
+ * chat, which it had copied. Read from the event before, since a later pick for the chat drops it.
+ */
+export const parkedForInheritedRoute = Effect.fn("persistence.parkedForInheritedRoute")(function* (
+  threadId: string,
+  parkedAt: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  // Only an event with the whole thread tells. An unreadable one may be it, and so proves nothing.
+  const [chat] = yield* sql<{ readonly inherited: number | null }>`
+    SELECT CASE WHEN json_valid(event.payload_json) THEN
+      json_type(event.payload_json, '$.autoRouteOwnerRunId') IS 'text'
+      AND json_extract(event.payload_json, '$.modelSelection.quotaAwareAuto') IS NOT 1
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs owner
+        WHERE owner.run_id = json_extract(event.payload_json, '$.autoRouteOwnerRunId')
+          AND owner.thread_id = ${threadId}
+      )
+    END AS inherited
+    FROM orchestration_events event
+    WHERE event.aggregate_kind = 'thread' AND event.stream_id = ${threadId}
+      AND event.event_type LIKE 'thread.%' AND +event.application_event_version = 2
+      AND event.sequence < ${parkedAt}
+      AND CASE WHEN json_valid(event.payload_json)
+        THEN json_type(event.payload_json, '$.lineage') IS 'object' ELSE 1 END
+    ORDER BY event.sequence DESC
+    LIMIT 1
+  `;
+  return chat?.inherited === 1;
 });
 
 /** Changes a parked run in its row and in its newest event. A null removes the field. */

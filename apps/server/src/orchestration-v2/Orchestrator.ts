@@ -1271,6 +1271,23 @@ function pendingAutoRoute(run: OrchestrationV2Run) {
   return { queueNeedsAutoRoute: true as const, ...routingRequirements(run) };
 }
 
+/** Whether an edit by another author changes what a queued Auto run asks of its route, so neither
+ * the route nor the refusal found for the former words holds for the new ones. */
+function editorChangesRouteDemand(
+  thread: OrchestrationV2AppThread,
+  queued: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage,
+  editor: Extract<OrchestrationV2ServerCommand, { readonly type: "queued-run.edit" }>["editedBy"],
+): boolean {
+  return (
+    (queued.autoRoute !== undefined || queued.queueNeedsAutoRoute === true) &&
+    !Equal.equals(
+      queuedRouteDemand(thread, queued, message),
+      queuedRouteDemand(thread, queued, { ...message, ...editor }),
+    )
+  );
+}
+
 /** A queued run that no longer waits for an Auto route, nor keeps what one was found for. */
 function withoutRouteWait(run: OrchestrationV2Run): OrchestrationV2Run {
   const {
@@ -1283,6 +1300,12 @@ function withoutRouteWait(run: OrchestrationV2Run): OrchestrationV2Run {
     ...rest
   } = run;
   return rest;
+}
+
+/** A queued Auto run whose route, or refusal of one, no longer holds for what it asks. */
+function awaitingNewRoute(run: OrchestrationV2Run): OrchestrationV2Run {
+  const { autoRoute: _route, ...unrouted } = withoutRouteWait(run);
+  return { ...unrouted, ...pendingAutoRoute(run) };
 }
 
 function matchesQueuedConstraints(
@@ -1320,6 +1343,8 @@ function withProvenAutoRoute(
     return undefined;
   return {
     ...withoutRouteWait(queued),
+    // A person's route does not have to meet the options asked for, but an agent's rewrite does.
+    ...routeRequest(queuedRouteRequest(queued)),
     ...(followsCurrentConversation(message) ? { queueRoutedPick: demand.requested } : {}),
     autoRoute: proof.decision,
     modelSelection: proof.decision.selection,
@@ -18666,28 +18691,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
+    const needsNewRoute = editorChangesRouteDemand(
+      projection.thread,
+      queuedRun,
+      queuedMessage,
+      command.editedBy,
+    );
     let updatedRun =
       editedSelection === undefined
-        ? queuedRun
+        ? needsNewRoute
+          ? awaitingNewRoute(queuedRun)
+          : queuedRun
         : (() => {
             // Another choice gets its own account check.
             const { autoRoute, ...baseRun } = withoutRouteWait(queuedRun);
             const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
             const { queueRouteRequest: asked, ...pending } = pendingAutoRoute(queuedRun);
-            const decision = wantsAuto
-              ? matchingAutoRoute(
-                  projection.thread.autoRouteOwnerRunId,
-                  {
-                    ordinal: queuedRun.ordinal,
-                    modelSelection: editedSelection,
-                    autoRoute:
-                      autoRoute && modelSelectionsEqual(autoRoute.selection, editedSelection)
-                        ? autoRoute
-                        : undefined,
-                  },
-                  projection.runs,
-                )
-              : null;
+            const decision =
+              wantsAuto && !needsNewRoute
+                ? matchingAutoRoute(
+                    projection.thread.autoRouteOwnerRunId,
+                    {
+                      ordinal: queuedRun.ordinal,
+                      modelSelection: editedSelection,
+                      autoRoute:
+                        autoRoute && modelSelectionsEqual(autoRoute.selection, editedSelection)
+                          ? autoRoute
+                          : undefined,
+                    },
+                    projection.runs,
+                  )
+                : null;
             return {
               ...baseRun,
               ...(decision && matchesQueuedConstraints(queuedRun, decision)
