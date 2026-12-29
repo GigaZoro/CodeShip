@@ -16,6 +16,7 @@ import {
   EnvironmentId,
   ForwardCompatibleNullable,
   ForwardCompatibleOptional,
+  NonNegativeInt,
   OmittedWhenNull,
   PositiveInt,
   ProjectId,
@@ -1705,9 +1706,9 @@ export const DATABASE_COMPACTION_RECOMMENDED_BYTES = 1024 ** 3;
 
 export const DatabaseGrowthWarning = Schema.Struct({
   /** Epoch milliseconds; identifies the episode, so a client tells of each one once. */
-  startedAt: Schema.Number,
+  startedAt: PositiveInt,
   /** Whole days until the disk is full at the current pace; zero means less than one. */
-  daysLeft: Schema.Number,
+  daysLeft: NonNegativeInt,
 });
 
 export const DatabaseStorageStatus = Schema.Struct({
