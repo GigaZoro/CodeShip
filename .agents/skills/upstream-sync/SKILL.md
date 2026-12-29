@@ -8,7 +8,9 @@ description: Merge upstream T3 Code (pingdotgg/t3code) into T3.CodeShip and brin
 T3.CodeShip is a fork of `pingdotgg/t3code`. Upstream writes UI text in plain English, while every
 T3.CodeShip client string goes through the translator (see
 [Interface translation](../../../docs/internals/i18n.md)). A sync is done only when upstream's
-new text is translatable and translated, as well as merged.
+new text is translatable and translated, as well as merged. To size one first,
+`node scripts/upstream-sync-census.ts` prints how many files conflict after each number of upstream
+commits, changing nothing.
 
 ## 1. Merge
 
