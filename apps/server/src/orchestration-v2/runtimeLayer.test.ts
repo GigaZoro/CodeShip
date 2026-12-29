@@ -23796,6 +23796,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                   runId: (yield* runs).find((run) => run.userMessageId === messageIds[0])!.id,
                   text: "edited",
                   modelSelection,
+                  editedBy: byPerson,
                 });
               }
               yield* complete(compaction);
@@ -23851,6 +23852,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                     runId: run.id,
                     text: "edited",
                     modelSelection: composerSelection(run.modelSelection),
+                    editedBy: byPerson,
                   });
                 }
               }
