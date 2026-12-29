@@ -1,5 +1,6 @@
 import type {
   EnvironmentId,
+  OrchestrationV2AppThread,
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadShell,
   ThreadId,
@@ -7,9 +8,13 @@ import type {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { Atom } from "effect/reactivity";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom } from "effect/reactivity";
 
+import { parseThreadKey, threadKey } from "./entities.ts";
 import type { AtomCommand } from "./runtime.ts";
+import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
+import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
 
 interface PendingThreadUpdate {
   /** Undefined applies the update to every thread, as a folder rename does. */
@@ -18,11 +23,45 @@ interface PendingThreadUpdate {
   sequence?: number;
 }
 
+/** What a command changes both on a thread's list row and in the thread's own state. */
+type ThreadChange = <T extends Pick<OrchestrationV2AppThread, "title" | "archivedAt">>(
+  thread: T,
+) => T;
+
+interface OwnThreadUpdate {
+  /** The command that sent it. */
+  readonly source: object;
+  readonly apply: ThreadChange;
+  /** Set once the server accepts the update. */
+  readonly sequence?: number;
+}
+
+/** Whether data at `sequence` still lacks the update. */
+const isAheadOf = (update: { readonly sequence?: number }, sequence: number) =>
+  update.sequence === undefined || update.sequence > sequence;
+
+/** A thread keeps a command's last accepted update, which shows again if a later one is refused. */
+const acceptOwnUpdate = (
+  updates: ReadonlyArray<OwnThreadUpdate>,
+  accepted: OwnThreadUpdate,
+  sequence: number,
+): ReadonlyArray<OwnThreadUpdate> =>
+  updates.flatMap((item) => {
+    if (item === accepted) return [{ ...item, sequence }];
+    const isReplaced = item.source === accepted.source && item.sequence !== undefined;
+    return isReplaced ? [] : [item];
+  });
+
 type SequencedCommand<Input, E> = AtomCommand<
   { readonly environmentId: EnvironmentId; readonly input: Input },
   { readonly sequence: number },
   E
 >;
+
+type ThreadStateAtom<E> = (
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+) => Atom.Atom<AsyncResult.AsyncResult<EnvironmentThreadState, E>>;
 
 /** `C & SequencedCommand` infers the input from the command and still returns it whole. */
 type Wrappable<C, Input, E> = C & SequencedCommand<Input, E>;
@@ -40,9 +79,7 @@ export function createOptimisticThreadLifecycle(
       const snapshot = get(sourceSnapshotAtom(environmentId));
       const pending = get(pendingAtom(environmentId));
       if (snapshot === null || pending.length === 0) return snapshot;
-      const live = pending.filter(
-        (update) => update.sequence === undefined || update.sequence > snapshot.snapshotSequence,
-      );
+      const live = pending.filter((update) => isAheadOf(update, snapshot.snapshotSequence));
       if (live.length === 0) return snapshot;
       return {
         ...snapshot,
@@ -72,6 +109,43 @@ export function createOptimisticThreadLifecycle(
         ),
     ),
   );
+
+  // Apart from the updates above: the list can have a change before the thread's own state does.
+  // Kept as long as a closed thread's snapshot, which can reopen without an accepted update.
+  // Not labelled: a label keeps the stack it was made on, and with it the closed thread's state.
+  const ownUpdatesAtom = Atom.family((_threadKey: string) =>
+    Atom.make<ReadonlyArray<OwnThreadUpdate>>([]).pipe(
+      Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
+    ),
+  );
+
+  /**
+   * A thread's own state with its pending changes, for a thread without a list row (archived).
+   * `Atom.transform` passes a refresh on, which is how Retry starts a failed subscription again.
+   */
+  function withOwnUpdates<E>(stateAtom: ThreadStateAtom<E>): ThreadStateAtom<E> {
+    const family = Atom.family((key: string) => {
+      const { environmentId, threadId } = parseThreadKey(key);
+      const source = stateAtom(environmentId, threadId);
+      const visible = (get: Atom.AtomContext) => {
+        const result = get(source);
+        const { sequence } = AsyncResult.getOrElse(result, () => EMPTY_ENVIRONMENT_THREAD_STATE);
+        const live = get(ownUpdatesAtom(key)).filter((update) => isAheadOf(update, sequence));
+        if (live.length === 0) return result;
+        return AsyncResult.map(result, (state) => ({
+          ...state,
+          data: Option.map(state.data, (data) => ({
+            ...data,
+            thread: live.reduce((thread, update) => update.apply(thread), data.thread),
+          })),
+        }));
+      };
+      return Atom.transform(source, visible, { initialValueTarget: source }).pipe(
+        Atom.withLabel(`environment-thread-own-updates:${key}`),
+      );
+    });
+    return (environmentId, threadId) => family(threadKey({ environmentId, threadId }));
+  }
 
   /** Shows the update until the snapshot reaches the command's sequence; a failure drops it. */
   function track<Input, E, C extends SequencedCommand<Input, E>>(
@@ -139,6 +213,45 @@ export function createOptimisticThreadLifecycle(
     return track(command, (input) => input.threadId, apply);
   }
 
+  /** A command that also shows in the thread's own state. No change means nothing to show early. */
+  function wrapOwn<
+    Input extends { readonly threadId: ThreadId },
+    E,
+    C extends SequencedCommand<Input, E>,
+  >(
+    command: Wrappable<C, Input, E>,
+    changeOf: (input: Input, now: DateTime.Utc) => ThreadChange | undefined,
+  ): C {
+    return {
+      ...command,
+      run: (registry, target) =>
+        Effect.suspend(() => {
+          const apply = changeOf(target.input, DateTime.nowUnsafe());
+          if (apply === undefined) return command.run(registry, target);
+          const { environmentId, input } = target;
+          const updates = ownUpdatesAtom(threadKey({ environmentId, threadId: input.threadId }));
+          const update: OwnThreadUpdate = { source: command, apply };
+          // Closing the thread must not lose an update the server has yet to answer.
+          const release = registry.mount(updates);
+          registry.update(updates, (current) => [...current, update]);
+          return wrap(command, apply)
+            .run(registry, target)
+            .pipe(
+              Effect.onExit((exit) =>
+                Effect.sync(() => {
+                  registry.update(updates, (current) =>
+                    Exit.isSuccess(exit)
+                      ? acceptOwnUpdate(current, update, exit.value.sequence)
+                      : current.filter((item) => item !== update),
+                  );
+                  release();
+                }),
+              ),
+            );
+        }),
+    };
+  }
+
   /** A command that may change any thread of the environment; `apply` leaves the others as they are. */
   function wrapEveryThread<Input, E, C extends SequencedCommand<Input, E>>(
     command: Wrappable<C, Input, E>,
@@ -147,5 +260,12 @@ export function createOptimisticThreadLifecycle(
     return track(command, () => undefined, apply);
   }
 
-  return { snapshotAtom, pendingThreadIdsAtom, wrap, wrapEveryThread };
+  return {
+    snapshotAtom,
+    pendingThreadIdsAtom,
+    withOwnUpdates,
+    wrap,
+    wrapOwn,
+    wrapEveryThread,
+  };
 }

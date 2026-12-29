@@ -1473,6 +1473,56 @@ it.effect(
     }).pipe(Effect.provide(forkCases[0]!.layer)),
 );
 
+it.effect("archiving or unarchiving a chat again changes nothing, its side chats included", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const parentId = ThreadId.make("side-chat-repeat-parent");
+    const sideChatId = ThreadId.make("side-chat-repeat-child");
+    yield* createParent(parentId);
+    yield* writeParentRun({
+      threadId: parentId,
+      runId: RunId.make("side-chat-repeat-parent-run"),
+      ordinal: 1,
+      status: "completed",
+      text: "Parent work",
+      stable: true,
+    });
+    yield* forkSideChat("side-chat-repeat-fork", parentId, sideChatId);
+    const send = (
+      type: "thread.archive" | "thread.unarchive",
+      commandId: string,
+      threadId: ThreadId,
+    ) =>
+      orchestrator.dispatch({
+        type,
+        commandId: CommandId.make(`side-chat-repeat-${commandId}`),
+        threadId,
+      });
+    const archivedAt = (threadId: ThreadId) =>
+      orchestrator
+        .getThreadProjection(threadId)
+        .pipe(Effect.map(({ thread }) => thread.archivedAt));
+
+    yield* send("thread.archive", "archive", parentId);
+    const parentArchivedAt = yield* archivedAt(parentId);
+    assert.isNotNull(parentArchivedAt);
+    // Someone reopens the side chat, then another client archives the parent from an older list.
+    yield* send("thread.unarchive", "reopen-child", sideChatId);
+    yield* TestClock.adjust("1 second");
+    const archivedAgain = yield* send("thread.archive", "archive-again", parentId);
+    assert.isEmpty(archivedAgain.storedEvents);
+    assert.deepEqual(yield* archivedAt(parentId), parentArchivedAt);
+    assert.isNull(yield* archivedAt(sideChatId));
+
+    yield* send("thread.unarchive", "unarchive", parentId);
+    yield* send("thread.archive", "archive-child", sideChatId);
+    const unarchivedAgain = yield* send("thread.unarchive", "unarchive-again", parentId);
+    assert.isEmpty(unarchivedAgain.storedEvents);
+    assert.isNull(yield* archivedAt(parentId));
+    assert.isNotNull(yield* archivedAt(sideChatId));
+  }).pipe(Effect.provide(forkCases[0]!.layer)),
+);
+
 it.effect("a side chat opened during the parent's first turn starts from a digest", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

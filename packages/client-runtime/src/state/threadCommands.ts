@@ -708,6 +708,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     mcpSignedInAtom,
     snapshotAtom: optimistic.snapshotAtom,
     pendingThreadIdsAtom: optimistic.pendingThreadIdsAtom,
+    withOwnUpdates: optimistic.withOwnUpdates,
     pendingSyncAtom: triage.pendingSyncAtom,
     // Queued inside the optimistic update, so it stays shown until the queued entry replaces it.
     settle: optimistic.wrap(
@@ -787,5 +788,15 @@ export function createThreadEnvironmentAtoms<R, E>(
       ...thread,
       modelSelection: input.modelSelection,
     })),
+    updateMetadata: optimistic.wrapOwn(commands.updateMetadata, ({ title }) =>
+      title === undefined ? undefined : (thread) => ({ ...thread, title }),
+    ),
+    // Marked, not removed, so a check that the thread still exists keeps finding it. The reply has
+    // the sequence of the last side chat archived with it; the server's time can show before that.
+    archive: optimistic.wrapOwn(
+      commands.archive,
+      (_input, now) => (thread) =>
+        thread.archivedAt === null ? { ...thread, archivedAt: now } : thread,
+    ),
   };
 }

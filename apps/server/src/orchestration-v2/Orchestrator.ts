@@ -7547,16 +7547,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Artifact ${command.attachmentId} was not published by thread ${command.threadId}.`,
       });
     }
+    // A client can ask again before it hears that another one did, so a repeat is no error.
     if (
-      command.type === "thread.archive" &&
-      thread.archivedAt !== null &&
-      command.retireIncidentFix !== true
+      (command.type === "thread.archive" &&
+        thread.archivedAt !== null &&
+        command.retireIncidentFix !== true) ||
+      (command.type === "thread.unarchive" && thread.archivedAt === null)
     ) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Thread ${command.threadId} is already archived.`,
-      });
+      return;
     }
     if (command.type === "thread.archive") {
       if (command.retireIncidentFix === true && incidentOfFixThread(thread.id) === undefined) {
@@ -7626,13 +7624,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: "This incident fix worker was retired.",
-      });
-    }
-    if (command.type === "thread.unarchive" && thread.archivedAt === null) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Thread ${command.threadId} is not archived.`,
       });
     }
     if (
@@ -23679,6 +23670,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.unarchive": {
         const parentArchivedAt = (yield* findThread(command.threadId))?.archivedAt ?? null;
         yield* dispatchThreadMutation(command, events, effects);
+        // A repeat changed nothing, so a side chat reopened or archived since then keeps its state.
+        if ((yield* Ref.get(events)).length === 0) break;
         // Unarchive restores the side chats this parent's archive took, not ones archived before it.
         for (const threadId of sideChatIds) {
           const sideChatArchivedAt = (yield* findThread(threadId))?.archivedAt ?? null;
@@ -24498,6 +24491,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.type === "runtime-request.decline-unattended" ||
               command.type === "thread.stop" ||
               command.type === "subagent.stop" ||
+              // Another client archived or unarchived the thread first.
+              command.type === "thread.archive" ||
+              command.type === "thread.unarchive" ||
               // A correction or late submission cannot change the opening turn's evidence.
               command.type === "run.review.refuse" ||
               // A report the task already holds, or a stop a newer one superseded, is done; its

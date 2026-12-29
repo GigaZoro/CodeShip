@@ -266,6 +266,29 @@ describe("archive navigation", () => {
     expect(useThreadUndoNotice.getState().notice).toMatchObject({ action: "Archived" });
     expect(router.state.location.href).toBe(route.expected);
   });
+
+  it.each([
+    { next: "an unarchive", stays: true },
+    { next: "a second archive", stays: false },
+  ])("before the archive is answered, $next decides where it ends", async ({ stays }) => {
+    router.state.location.href = "/undo-env/thread";
+    router.state.matches[0]!.params = {
+      environmentId: target.environmentId,
+      threadId: target.threadId,
+    };
+    const answer = Promise.withResolvers<{ _tag: "Success"; value: undefined }>();
+    commands.archive.mockReturnValue(answer.promise);
+    const actions = useThreadActions();
+    const archived = actions.archiveThread(target);
+    const next = stays ? actions.unarchiveThread(target) : actions.archiveThread(target);
+    answer.resolve({ _tag: "Success", value: undefined });
+    expect((await archived)._tag).toBe("Success");
+    expect((await next)._tag).toBe("Success");
+    const { notice } = useThreadUndoNotice.getState();
+    if (stays) expect(notice).toBeNull();
+    else expect(notice).toMatchObject({ action: "Archived", count: 1 });
+    expect(router.state.location.href).toBe(stays ? "/undo-env/thread" : "/draft/project");
+  });
 });
 
 describe("delete navigation", () => {

@@ -111,3 +111,51 @@ export const receiveWholeSocketFrames = (browser: Browser) =>
       }
     };
   }, SOCKET_FRAME_PARTS_QUERY_PARAM);
+
+declare global {
+  interface Window {
+    commandGate?: { readonly hold: () => void; readonly release: () => void };
+  }
+}
+
+/** A server too busy to answer: between `hold` and `release`, commands wait in the browser. */
+export async function installCommandGate(browser: Browser) {
+  await browser.addInitScript(() => {
+    type Frame = { readonly _tag?: string; readonly tag?: string };
+    let held: Array<() => void> | undefined;
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (this: WebSocket, data) {
+      if (held === undefined || typeof data !== "string") return send.call(this, data);
+      const frames: Frame[] = [JSON.parse(data)].flat();
+      const isCommand = (frame: Frame) =>
+        frame._tag === "Request" && frame.tag === "orchestration.dispatchCommand";
+      const commands = frames.filter(isCommand);
+      if (commands.length === 0) return send.call(this, data);
+      const others = frames.filter((frame) => !isCommand(frame));
+      if (others.length > 0) send.call(this, JSON.stringify(others));
+      held.push(() => send.call(this, JSON.stringify(commands)));
+    };
+    window.commandGate = {
+      hold: () => {
+        held = [];
+      },
+      release: () => {
+        const waiting = held ?? [];
+        held = undefined;
+        for (const sendNow of waiting) sendNow();
+      },
+    };
+  });
+  return {
+    hold: () => browser.evaluate(() => (window.commandGate!.hold(), null)),
+    release: () => browser.evaluate(() => (window.commandGate!.release(), null)),
+  };
+}
+
+/** Renames the open chat in its header, which an archived chat allows too. */
+export async function renameOpenThread(screen: Screen, from: string, to: string) {
+  await screen.getByRole("button", `Thread actions for ${from}`).doubleTap();
+  const title = screen.getByRole("textbox", "Thread title");
+  await title.fill(to);
+  await title.press("Enter");
+}

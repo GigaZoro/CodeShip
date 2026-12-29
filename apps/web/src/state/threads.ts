@@ -56,9 +56,11 @@ export const savedThreadFoldersAtom = createAllSavedThreadFoldersAtom({
   foldersAtom: threadEnvironment.savedFoldersAtom,
 });
 const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
-export const environmentThreadStateAtom = environmentThreads.stateAtom;
-export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
+export const environmentThreadStateAtom = threadEnvironment.withOwnUpdates(
   environmentThreads.stateAtom,
+);
+export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
+  environmentThreadStateAtom,
 );
 export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
@@ -87,7 +89,7 @@ export function useEnvironmentThread(
 ): EnvironmentThreadState {
   const result = useAtomValue(
     environmentId !== null && threadId !== null
-      ? environmentThreads.stateAtom(environmentId, threadId)
+      ? environmentThreadStateAtom(environmentId, threadId)
       : EMPTY_THREAD_STATE_ATOM,
   );
   const state = AsyncResult.getOrElse(result, () => EMPTY_ENVIRONMENT_THREAD_STATE);

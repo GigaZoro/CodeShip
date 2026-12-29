@@ -31,7 +31,7 @@ vi.mock("@t3tools/client-runtime/state/threads", async (importOriginal) => {
     ...(await importOriginal<object>()),
     createThreadFamilyAtoms: () => ({}),
     createOlderSettledThreadAtoms: () => ({}),
-    createThreadEnvironmentAtoms: () => ({}),
+    createThreadEnvironmentAtoms: () => ({ withOwnUpdates: (atom: unknown) => atom }),
     createEnvironmentThreadDetailAtoms: () => ({}),
     createEnvironmentThreadShellAtoms: () => ({}),
     createEnvironmentThreadStateAtoms: () => ({

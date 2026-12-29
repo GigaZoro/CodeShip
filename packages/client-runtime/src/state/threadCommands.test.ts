@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   type AuthSessionState,
@@ -41,6 +41,7 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { renameThreadFolderOf } from "../threadFolders.ts";
+import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import { createSavedThreadFolders } from "./savedThreadFolders.ts";
 import { createEnvironmentSessionAtoms } from "./session.ts";
 import {
@@ -51,6 +52,8 @@ import type { EnvironmentShellStatus } from "./shell.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
+import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
+import { EMPTY_ENVIRONMENT_THREAD_STATE } from "./threadState.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("remote");
 const THREAD_ID = ThreadId.make("thread");
@@ -536,12 +539,14 @@ describe("remote thread lifecycle commands", () => {
     ["unsettle", { reason: "user" }, { settledOverride: "active", settledAt: null }],
     ["snooze", { snoozedUntil: "2099-01-01T00:00:00.000Z" }, { snoozedUntil: FUTURE }],
     ["unsnooze", { reason: "user" }, { snoozedUntil: null, snoozedAt: null }],
-    ["pin", { orderKey: "a" }, { pinnedAt: expect.any(Object), pinOrderKey: "a" }],
+    ["pin", { orderKey: "a" }, { pinnedAt: expect.anything(), pinOrderKey: "a" }],
     ["unpin", {}, { pinnedAt: null, pinOrderKey: null }],
-    ["setAutoSettle", { enabled: false }, { autoSettleDisabledAt: expect.any(Object) }],
+    ["setAutoSettle", { enabled: false }, { autoSettleDisabledAt: expect.anything() }],
     ["reorderPin", { orderKey: "b" }, { pinOrderKey: "b" }],
     ["reorderActive", { orderKey: "b" }, { activeOrderKey: "b" }],
     ["setFolder", { folder: "Autopilot" }, { folder: "Autopilot" }],
+    ["archive", {}, { archivedAt: expect.anything() }],
+    ["updateMetadata", { title: "Renamed" }, { title: "Renamed" }],
   ] as const;
 
   it.effect.each(actions)(
@@ -593,6 +598,234 @@ describe("remote thread lifecycle commands", () => {
         expect((yield* Fiber.join(result))._tag).toBe("Failure");
         expect(h.registry.get(h.visibleAtom)).toBe(initial);
       }),
+  );
+
+  it.effect("leaves the threads as they are for a metadata change without a title", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const pendingThreadIds = h.commands.pendingThreadIdsAtom(ENVIRONMENT_ID);
+      const result = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands.updateMetadata.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId: THREAD_ID, branch: "feature" },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      const request = yield* Queue.take(h.requests);
+      expect(request.command).toMatchObject({ threadId: THREAD_ID, branch: "feature" });
+      expect(h.registry.get(h.visibleAtom)).toBe(SNAPSHOT);
+      expect(h.registry.get(pendingThreadIds)).toEqual(new Set());
+      yield* Deferred.succeed(request.reply, { sequence: 2 });
+      expect((yield* Fiber.join(result))._tag).toBe("Success");
+      expect(h.registry.get(h.visibleAtom)).toBe(SNAPSHOT);
+    }),
+  );
+
+  /** A thread's own state and its list row come from two subscriptions, so each can be behind. */
+  const makeOwnState = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const h = yield* makeHarness();
+    const stateAt = (sequence: number, change: { title?: string; archivedAt?: DateTime.Utc }) =>
+      AsyncResult.success({
+        ...EMPTY_ENVIRONMENT_THREAD_STATE,
+        data: Option.some({ ...v2Projection, thread: { ...v2Projection.thread, ...change } }),
+        sequence,
+      });
+    const state = Atom.make(stateAt(1, {}));
+    const visible = h.commands.withOwnUpdates(() => state)(ENVIRONMENT_ID, threadId);
+    let close = h.registry.mount(visible);
+    return {
+      ...h,
+      state,
+      visible,
+      close: () => close(),
+      reopen: () => {
+        close = h.registry.mount(visible);
+      },
+      thread: () => Option.getOrThrow(AsyncResult.getOrThrow(h.registry.get(visible)).data).thread,
+      stateReaches: (...args: Parameters<typeof stateAt>) =>
+        h.registry.set(state, stateAt(...args)),
+      listReaches: (snapshotSequence: number, threads = SNAPSHOT.threads) =>
+        h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), { ...SNAPSHOT, snapshotSequence, threads }),
+      /** Sends a command that the server has yet to answer. */
+      send: Effect.fnUntraced(function* <A, E>(command: Effect.Effect<A, E>) {
+        const result = yield* Effect.forkChild(Effect.exit(command), { startImmediately: true });
+        const { reply } = yield* Queue.take(h.requests);
+        return {
+          accept: (sequence: number) =>
+            Deferred.succeed(reply, { sequence }).pipe(Effect.andThen(Fiber.join(result))),
+          refuse: Deferred.fail(reply, new Error("Remote refused")).pipe(
+            Effect.andThen(Fiber.join(result)),
+          ),
+        };
+      }),
+    };
+  });
+
+  it.effect("shows a rename on a thread without a list row until its own state has it", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("archived");
+      const own = yield* makeOwnState(threadId);
+      let otherReads = 0;
+      const other = own.commands.withOwnUpdates(() => {
+        otherReads += 1;
+        return own.state;
+      })(ENVIRONMENT_ID, THREAD_ID);
+      own.registry.mount(other);
+      const rename = (title: string) =>
+        own.send(
+          own.commands.updateMetadata.run(own.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId, title },
+          }),
+        );
+
+      const refused = yield* rename("Refused");
+      expect(own.thread().title).toBe("Refused");
+      expect(own.registry.get(other)).toBe(own.registry.get(own.state));
+      expect(otherReads).toBe(1);
+      yield* refused.refuse;
+      expect(own.registry.get(own.visible)).toBe(own.registry.get(own.state));
+
+      yield* (yield* rename("New")).accept(5);
+      // The list passes the rename first; the thread's own state still has the old title.
+      own.listReaches(6);
+      expect(own.thread().title).toBe("New");
+      own.stateReaches(4, { title: "Old" });
+      expect(own.thread().title).toBe("New");
+
+      // A refused rename gives way to the one the server took before it.
+      const refusedLater = yield* rename("Refused later");
+      expect(own.thread().title).toBe("Refused later");
+      yield* refusedLater.refuse;
+      expect(own.thread().title).toBe("New");
+      own.stateReaches(7, { title: "Renamed elsewhere" });
+      expect(own.registry.get(own.visible)).toBe(own.registry.get(own.state));
+    }),
+  );
+
+  it.effect("starts a failed subscription again when the state it shows in is refreshed", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      let starts = 0;
+      const source = Atom.make(
+        Stream.suspend(() => {
+          starts += 1;
+          return starts === 1
+            ? Stream.fail("Could not load")
+            : Stream.succeed(EMPTY_ENVIRONMENT_THREAD_STATE);
+        }),
+      );
+      const visible = h.commands.withOwnUpdates(() => source)(ENVIRONMENT_ID, THREAD_ID);
+      h.registry.mount(visible);
+      expect(h.registry.get(visible)._tag).toBe("Failure");
+
+      h.registry.refresh(visible);
+      expect(starts).toBe(2);
+      expect(h.registry.get(visible)._tag).toBe("Success");
+    }),
+  );
+
+  it.effect("keeps a thread archived when the list drops it before its own state has it", () =>
+    Effect.gen(function* () {
+      const own = yield* makeOwnState(THREAD_ID);
+      const target = { environmentId: ENVIRONMENT_ID, input: { threadId: THREAD_ID } };
+      const archive = own.send(own.commands.archive.run(own.registry, target));
+      const unarchive = own.send(own.commands.unarchive.run(own.registry, target));
+      const listed = () => own.registry.get(own.visibleAtom)?.threads[0];
+
+      const refused = yield* archive;
+      expect(listed()?.archivedAt).not.toBeNull();
+      expect(own.thread().archivedAt).not.toBeNull();
+      yield* refused.refuse;
+      expect(listed()?.archivedAt).toBeNull();
+      expect(own.thread().archivedAt).toBeNull();
+
+      // A rename the server took before the archive stays as well.
+      const renamed = yield* own.send(
+        own.commands.updateMetadata.run(own.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, title: "New" },
+        }),
+      );
+      yield* renamed.accept(4);
+      yield* (yield* archive).accept(5);
+      own.listReaches(5, []);
+      expect(own.thread().archivedAt).not.toBeNull();
+      expect(own.thread().title).toBe("New");
+
+      // The server has yet to unarchive it, so it stays archived, refused or not.
+      yield* (yield* unarchive).refuse;
+      expect(own.thread().archivedAt).not.toBeNull();
+      const restored = yield* unarchive;
+      expect(own.thread().archivedAt).not.toBeNull();
+      own.stateReaches(5, { title: "New", archivedAt: NOW });
+      yield* restored.accept(6);
+      own.listReaches(6);
+      expect(listed()?.archivedAt).toBeNull();
+      own.stateReaches(6, { title: "New" });
+      expect(own.registry.get(own.visible)).toBe(own.registry.get(own.state));
+
+      const again = yield* archive;
+      expect(listed()?.archivedAt).not.toBeNull();
+      expect(own.thread().archivedAt).not.toBeNull();
+      yield* again.accept(7);
+      own.stateReaches(7, { title: "New", archivedAt: NOW });
+      expect(own.thread().archivedAt).toBe(NOW);
+    }),
+  );
+
+  it.effect.each(["before", "after"] as const)(
+    "shows the server's archive time when it arrives %s a reply that counts side chats",
+    (order) =>
+      Effect.gen(function* () {
+        const own = yield* makeOwnState(THREAD_ID);
+        const archive = yield* own.send(
+          own.commands.archive.run(own.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId: THREAD_ID },
+          }),
+        );
+        // The thread is archived at 4 and its last side chat at 5, which the reply reports.
+        if (order === "after") yield* archive.accept(5);
+        expect(own.thread().archivedAt).not.toBeNull();
+        own.stateReaches(4, { archivedAt: NOW });
+        expect(own.thread().archivedAt).toBe(NOW);
+        if (order === "before") yield* archive.accept(5);
+        expect(own.thread().archivedAt).toBe(NOW);
+      }),
+  );
+
+  it.effect("forgets a rename once the closed thread's cached state has expired", () =>
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      yield* Effect.addFinalizer(() => Effect.sync(() => vi.useRealTimers()));
+      const threadId = ThreadId.make("archived");
+      const own = yield* makeOwnState(threadId);
+      const stayClosedFor = Effect.fnUntraced(function* (ms: number) {
+        own.close();
+        // The registry starts the idle time in its next scheduled task.
+        yield* Effect.yieldNow;
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(ms));
+        own.reopen();
+      });
+      const rename = yield* own.send(
+        own.commands.updateMetadata.run(own.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId, title: "New" },
+        }),
+      );
+
+      // The server has yet to answer, however long that takes.
+      yield* stayClosedFor(2 * THREAD_SNAPSHOT_IDLE_TTL_MS);
+      expect(own.thread().title).toBe("New");
+      yield* rename.accept(5);
+      yield* stayClosedFor(THREAD_SNAPSHOT_IDLE_TTL_MS / 2);
+      expect(own.thread().title).toBe("New");
+      yield* stayClosedFor(2 * THREAD_SNAPSHOT_IDLE_TTL_MS);
+      expect(own.registry.get(own.visible)).toBe(own.registry.get(own.state));
+    }),
   );
 
   it.effect("shows a folder rename on every thread in it until the shell reaches it", () =>

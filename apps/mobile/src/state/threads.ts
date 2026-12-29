@@ -60,7 +60,11 @@ export const savedThreadFoldersAtom = createAllSavedThreadFoldersAtom({
   environmentIdsAtom: environmentServerConfigsAtom,
   foldersAtom: threadEnvironment.savedFoldersAtom,
 });
-export const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
+export const environmentThreads = {
+  stateAtom: threadEnvironment.withOwnUpdates(
+    createEnvironmentThreadStateAtoms(connectionAtomRuntime).stateAtom,
+  ),
+};
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
 );

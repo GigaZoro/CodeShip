@@ -589,7 +589,12 @@ export function useThreadActions() {
       failureTitle: t("Failed to undo archive"),
     });
 
-    if (shouldNavigateToDraft && router.state.location.href === requestingRouteHref) {
+    // An unarchive sent before this answer ends the action, and the thread stays open.
+    if (
+      shouldNavigateToDraft &&
+      action.isCurrent() &&
+      router.state.location.href === requestingRouteHref
+    ) {
       const navigationResult = await settlePromise(() =>
         handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId)),
       );
