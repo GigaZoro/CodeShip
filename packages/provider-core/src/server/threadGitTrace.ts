@@ -876,7 +876,7 @@ const findOnPath = (
   probeEnv: Readonly<NodeJS.ProcessEnv>,
 ): Effect.Effect<string | undefined> =>
   Effect.flatMap(SpawnExecutableResolution, (resolve) =>
-    Effect.promise(async () => resolve(name, platform, probeEnv)),
+    Effect.promise(async () => resolve(name, platform, probeEnv, undefined, "probe")),
   );
 
 /** Every shell that the provider starts commands in or that a command can start by name. */
@@ -939,6 +939,8 @@ const findOffPathShells = Effect.fnUntraced(function* (
 });
 
 const windowsPathKey = (path: string): string => NodePath.win32.resolve(path).toLowerCase();
+const WSL_BASH_TARGET =
+  /\\WindowsApps\\MicrosoftCorporationII\.WindowsSubsystemForLinux_[^\\]+__8wekyb3d8bbwe\\bash\.exe$/iu;
 
 /** Git for Windows, whose folders hold the Git and the shells that the Git Bash probes cover. */
 const GIT_FOR_WINDOWS_EXEC_PATH_RE =
@@ -952,6 +954,7 @@ const gitForWindowsRoot = (launchCanary: ReportedEnvironment): string | undefine
  * Undefined when a shell that a command can start by name could start others that no probe covers.
  */
 const buildWindowsShellProbes = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
   probeEnv: Readonly<NodeJS.ProcessEnv>,
   launchCanary: ReportedEnvironment,
   shellLaunch: ThreadGitTraceShellLaunch,
@@ -994,7 +997,14 @@ const buildWindowsShellProbes = Effect.fnUntraced(function* (
   const wslBashKey = windowsPathKey(windowsSystem32Path(probeEnv, "bash.exe"));
   for (const name of WINDOWS_SHELL_NAMES) {
     const found = yield* findOnPath(name, "win32", lookupEnv);
-    if (found === undefined || windowsPathKey(found) === wslBashKey) continue;
+    if (found === undefined) continue;
+    const key = windowsPathKey(found);
+    if (key === wslBashKey) continue;
+    // A regular bash in WindowsApps still needs a probe. Only the WSL alias runs Linux commands.
+    if (key.endsWith("\\microsoft\\windowsapps\\bash.exe")) {
+      const target = yield* fileSystem.readLink(found).pipe(Effect.orElseSucceed(() => ""));
+      if (WSL_BASH_TARGET.test(target)) continue;
+    }
     // Any other file by that name is a script, which can start any program.
     if (NodePath.win32.extname(found).toLowerCase() !== ".exe") return undefined;
     (classifyPosixShell(name) === "unknown" ? candidates : posixShellsOnPath).push(found);
@@ -1195,7 +1205,7 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
   let providerShells: ReadonlyArray<string> = [];
   let offPathShells: ReadonlyArray<OffPathShell> = [];
   if (platform === "win32") {
-    probes = yield* buildWindowsShellProbes(probeEnv, input.launchCanary, shellLaunch);
+    probes = yield* buildWindowsShellProbes(fileSystem, probeEnv, input.launchCanary, shellLaunch);
   } else {
     providerShells = yield* collectPosixShells(probeEnv, shellLaunch, platform);
     const foundOffPath = yield* findOffPathShells(providerShells, probeEnv, platform);

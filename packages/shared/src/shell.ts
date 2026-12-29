@@ -96,6 +96,7 @@ export type SpawnExecutableResolver = (
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
   cwd?: string,
+  windowsLookup?: "launch" | "probe",
 ) => string | undefined | Promise<string | undefined>;
 
 export async function resolveSpawnExecutableWithNode(
@@ -103,6 +104,7 @@ export async function resolveSpawnExecutableWithNode(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
   cwd?: string,
+  windowsLookup: "launch" | "probe" = "launch",
 ): Promise<string | undefined> {
   const path = platform === "win32" ? NodePath.win32 : NodePath.posix;
   const windowsPathExtensions = platform === "win32" ? resolveWindowsPathExtensions(env) : [];
@@ -120,8 +122,12 @@ export async function resolveSpawnExecutableWithNode(
       }
       await NodeFS.promises.access(candidate, NodeFS.constants.X_OK);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // Windows can launch a Store alias even when stat cannot follow it. A probe must
+      // try that entry before it can vouch for a command further down PATH.
+      if (platform !== "win32" || windowsLookup !== "probe") return false;
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "EACCES" || code === "EPERM";
     }
   };
 

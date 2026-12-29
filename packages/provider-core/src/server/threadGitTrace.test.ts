@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
@@ -9,6 +10,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   gitForWindowsBash,
   resolveSpawnExecutableWithNode,
+  type SpawnExecutableResolver,
   SpawnExecutableResolution,
 } from "@t3tools/shared/shell";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
@@ -1929,7 +1931,7 @@ exec '${realGit}' "$@"
                     shell === undefined
                       ? String(args[1])
                       : `advice.t3tracecanary=${gitEnv["T3_GIT_TRACE_CANARY_KEY"]}`;
-                  const isGitBash = shell?.endsWith("bash.exe") ?? false;
+                  const isGitBash = shell?.toLowerCase().endsWith("bash.exe") ?? false;
                   if (shell !== undefined) {
                     gitEnv["T3_GIT_TRACE_WINDOWS_PATH"] = isGitBash
                       ? `C:\\Git\\mingw64\\bin;C:\\Git\\usr\\bin;${gitEnv["PATH"]}`
@@ -1999,6 +2001,44 @@ exec '${realGit}' "$@"
         const withGit = yield* folderWith("git.cmd");
         const withBash = yield* folderWith("Bash");
         const withPowerShell = yield* folderWith("pwsh.exe");
+        const directoryStat = yield* Effect.promise(() => NodeFS.promises.stat(tmp));
+        const fileStat = yield* Effect.promise(() =>
+          NodeFS.promises.stat(NodePath.join(withTool, "tool.exe")),
+        );
+        const apps = (user: string) =>
+          "C:\\Users\\" + user + "\\AppData\\Local\\Microsoft\\WindowsApps";
+        const storePowerShell = NodePath.win32.join(apps("store"), "pwsh.EXE");
+        const storeBash = NodePath.win32.join(apps("wsl"), "bash.EXE");
+        const wslTarget =
+          "C:\\Program Files\\WindowsApps\\MicrosoftCorporationII.WindowsSubsystemForLinux_2.0.0.0_x64__8wekyb3d8bbwe\\bash.exe";
+        const resolveInFolder =
+          (
+            folder: string,
+            files: Readonly<Record<string, "file" | "denied">>,
+          ): SpawnExecutableResolver =>
+          async (...args) => {
+            const directory: { readdir(path: string): Promise<string[]> } = NodeFS.promises;
+            using _listing = vi.spyOn(directory, "readdir").mockResolvedValue(Object.keys(files));
+            using _stat = vi
+              .spyOn(NodeFS.promises, "stat")
+              .mockImplementation(async (candidate) => {
+                if (candidate === folder) return directoryStat;
+                const path = String(candidate);
+                const kind =
+                  NodePath.win32.dirname(path) === folder
+                    ? files[NodePath.win32.basename(path).toLowerCase()]
+                    : undefined;
+                if (kind === "file") return fileStat;
+                const code = kind === "denied" ? "EACCES" : "ENOENT";
+                throw Object.assign(new Error(code), { code });
+              });
+            return await resolveSpawnExecutableWithNode(...args);
+          };
+        // A probe must check the alias even though a normal launch looks past it.
+        const resolveAlias = resolveInFolder(apps("store"), { "pwsh.exe": "denied" });
+        expect(
+          yield* Effect.promise(async () => resolveAlias("pwsh", "win32", { PATH: apps("store") })),
+        ).toBeUndefined();
         const cmd = "C:\\Windows\\System32\\cmd.exe";
         const otherCmd = "D:\\tools\\cmd.exe";
         const gitBash = "C:\\Git\\bin\\bash.exe";
@@ -2025,12 +2065,45 @@ exec '${realGit}' "$@"
           readonly shell?: string;
           /** What the machine has, by the name or the path that finds it. */
           readonly programs?: Readonly<Record<string, string>>;
+          readonly pathFiles?: Readonly<Record<string, "file" | "denied">>;
           /** The shells probed, if not cmd, the configured Git Bash and `shell`. */
           readonly probed?: ReadonlyArray<string>;
           readonly recorded: boolean;
         }
         const noConfiguredBash = { CLAUDE_CODE_GIT_BASH_PATH: undefined };
         const cases: Readonly<Record<string, WindowsCase>> = {
+          "store-powershell-redirects": {
+            launch: { PATH: apps("store") },
+            pathFiles: { "pwsh.exe": "denied" },
+            startup: { GIT_TRACE2_MAX_FILES: "1" },
+            onlyShell: storePowerShell,
+            probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, storePowerShell],
+            recorded: false,
+          },
+          "store-powershell-keeps-traces": {
+            launch: { PATH: apps("store") },
+            pathFiles: { "pwsh.exe": "denied" },
+            probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, storePowerShell],
+            recorded: true,
+          },
+          "store-wsl-alias": {
+            launch: { ...noConfiguredBash, PATH: apps("wsl") },
+            pathFiles: { "bash.exe": "denied" },
+            probed: [cmd],
+            recorded: true,
+          },
+          "regular-bash-in-alias-directory": {
+            launch: { ...noConfiguredBash, PATH: apps("regular") },
+            pathFiles: { "bash.exe": "file" },
+            probed: [cmd, NodePath.win32.join(apps("regular"), "bash.EXE")],
+            recorded: true,
+          },
+          "powershell-prefers-a-script-over-the-executable": {
+            launch: { PATH: "D:\\scripts" },
+            pathFiles: { "bash.ps1": "file", "bash.exe": "file" },
+            probed: [],
+            recorded: false,
+          },
           clean: { recorded: true },
           harmless: { startup: { PROMPT: "$G" }, recorded: true },
           "user-shell-is-another-path-of-bash": {
@@ -2205,7 +2278,17 @@ exec '${realGit}' "$@"
           }).pipe(
             Effect.provideService(HostProcess.Platform, "win32"),
             Effect.provideService(HostProcess.Environment, environment),
-            Effect.provideService(SpawnExecutableResolution, (command) => programs?.[command]),
+            Effect.provideService(
+              SpawnExecutableResolution,
+              options.pathFiles === undefined
+                ? (command) => programs?.[command]
+                : resolveInFolder(environment.PATH, options.pathFiles),
+            ),
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              readLink: (path) =>
+                path === storeBash ? Effect.succeed(wslTarget) : fs.readLink(path),
+            }),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner),
           );
           expect(fake.forceKillAfters.length, name).toBeGreaterThan(0);
