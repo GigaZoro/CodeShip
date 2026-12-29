@@ -529,6 +529,12 @@ export function unstartedTestFiles(
   return files.filter((file) => unstarted.has(NodePath.resolve(file)));
 }
 
+/** The caller of a Windows job reads its failures from annotations, as Vitest reports a failed test there. */
+function annotateFailure(message: string) {
+  if (process.env.GITHUB_ACTIONS !== "true") return;
+  process.stdout.write(`\n::error::${message.replaceAll("%", "%25")}\n`);
+}
+
 async function runCachedTestGroup(args: string[]) {
   // check:changed passes the files its package config leaves out, as `vp test run` would, but a file that a
   // Windows job or the render budget names has to run (`--require-all`).
@@ -594,8 +600,7 @@ async function runCachedTestGroup(args: string[]) {
     JSON.stringify([spec.project.name, spec.moduleId, spec.pool]);
   let scheduled: readonly TestSpecification[] = [];
   let retryFiles: string[] = [];
-  // Whether anything had failed the process when Vitest began to judge the run. Unknown allows no rerun.
-  let failedBeforeVerdict: boolean | undefined;
+  const startErrors: Array<RunError & { readonly message: string }> = [];
   let finishedFilesMarker: string | undefined;
   const collected = new Set<string>();
   const active = new Map<string, string>();
@@ -672,13 +677,25 @@ async function runCachedTestGroup(args: string[]) {
       const discover = discovery.globTestSpecifications.bind(discovery);
       discovery.globTestSpecifications = async (filters) =>
         (await discover(filters)).filter((spec) => member(spec.moduleId));
-      // Vitest writes the exit code for a run's own errors from here to the reporters' end of the run,
-      // and nothing else runs in between, unless there is coverage to report.
-      const run = vitest as unknown as { _checkUnhandledErrors: (errors: unknown[]) => void };
-      const judge = run._checkUnhandledErrors.bind(vitest);
-      run._checkUnhandledErrors = (errors) => {
-        failedBeforeVerdict = Boolean(process.exitCode);
-        judge(errors);
+      if (!checkChanged || isRetry) return;
+      // The exit code does not say what failed, so it could not be cleared safely after a second run.
+      // Vitest leaves out an error this callback answers with false, so an exit code it sets is about
+      // something else, and this runner answers for the files that never started.
+      const configured = vitest.state.onUnhandledError;
+      vitest.state.onUnhandledError = (error) => {
+        const covers = startFailure(error);
+        if (covers === undefined) return configured?.(error);
+        startErrors.push(error);
+        vitest.logger.printError(error, { fullStack: true, type: error.type });
+        // Vitest also fails a run over a file without a result, and over a run without files. It queues a
+        // browser's files before their page starts, so take out those that no page reported.
+        for (const spec of scheduled) {
+          if (covers(spec) && !active.has(spec.taskId) && spec.testModule?.state() === "queued")
+            vitest.state.idMap.delete(spec.taskId);
+        }
+        // It reports start errors once every worker has ended, so no test file reads this.
+        vitest.config.passWithNoTests = true;
+        return false;
       };
     },
     onTestRunStart(specs) {
@@ -690,11 +707,6 @@ async function runCachedTestGroup(args: string[]) {
       const extra = [...found].filter((file) => !requested.has(file));
       if (extra.length)
         throw new Error("Unexpected test files in cache group: " + extra.join(", "));
-    },
-    // Reporters run between the reading and the end of the run, so the reading no longer holds. A
-    // reporter can turn coverage on during the run, so the config cannot answer this earlier.
-    onCoverage() {
-      failedBeforeVerdict = undefined;
     },
     onTestModuleQueued: observeModule,
     onTestModuleCollected(module) {
@@ -719,9 +731,7 @@ async function runCachedTestGroup(args: string[]) {
         (scheduled.length > 0 || allowExcluded) &&
         scheduled.every((spec) => finished.has(identity(spec)));
       if (
-        checkChanged &&
-        !isRetry &&
-        failedBeforeVerdict === false &&
+        startErrors.length > 0 &&
         ambiguousModule === undefined &&
         !_modules.some(
           (module) =>
@@ -732,12 +742,9 @@ async function runCachedTestGroup(args: string[]) {
           files,
           scheduled.filter((spec) => !finished.has(identity(spec))),
           collected,
-          errors,
+          [...startErrors, ...errors],
           reason,
         );
-        // Nothing had failed before the verdict, so the code is for these start failures, which the
-        // retry answers for. Whatever fails after this, such as a global teardown, sets it again.
-        if (retryFiles.length > 0) process.exitCode = 0;
       }
       if (checkChanged && slowTests.size > 0) {
         process.stdout.write("\n");
@@ -788,8 +795,7 @@ async function runCachedTestGroup(args: string[]) {
               const reporters = server.config.test?.reporters;
               if (!Array.isArray(reporters))
                 throw new Error("Vitest has not initialized its reporters");
-              // First, so it cannot clear an exit code that another reporter sets at run end.
-              if (!reporters.includes(observer)) reporters.unshift(observer);
+              if (!reporters.includes(observer)) reporters.push(observer);
             },
           },
         ],
@@ -820,14 +826,15 @@ async function runCachedTestGroup(args: string[]) {
         process.stdout.write(`\n${finishedFilesMarker}\n`);
         completed = true;
       } else process.exitCode = 1;
+    } else if (startErrors.length > 0) {
+      process.stderr.write("Never started in time, but not retried: the run had other problems\n");
+      for (const { message } of startErrors) annotateFailure(message);
+      process.exitCode = 1;
     }
     if (undiscovered.length > 0) {
       const names = undiscovered.map((file) => relativeTestPath(checkout, file)).join(", ");
       const message = `Vitest did not discover: ${names}. The package's test config leaves it out.`;
-      // The caller of a Windows job reads its failures from annotations, as Vitest reports a failed test there.
-      if (process.env.GITHUB_ACTIONS === "true") {
-        process.stdout.write(`\n::error::${message.replaceAll("%", "%25")}\n`);
-      }
+      annotateFailure(message);
       throw new Error(message);
     }
     if (!process.exitCode && !completed) {

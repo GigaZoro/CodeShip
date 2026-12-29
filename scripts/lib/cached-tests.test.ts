@@ -1572,6 +1572,23 @@ describe("cachedTestTasks", () => {
       }),
   );
 
+  it.each([
+    { start: "worker", late: "{}" },
+    { start: "browser page", late: latePage },
+  ])("runs a group again when no $start started any of its files in time", ({ late }) =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart(late, 1));
+      await writeLateFiles(write);
+      await write("pkg/runs.txt", "");
+
+      const files = lateFiles.slice(0, 2);
+      const result = runGroup("pkg", "--allow-excluded", ...files, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(await startedFiles(directory)).toEqual(files);
+      expect(result.stdout).toContain(RETRIED_TEST_MARKER);
+    }),
+  );
+
   it("runs an unstarted file no more than twice", () =>
     withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
       await write("pkg/vite.config.ts", lateStart("{}", 3));
@@ -1584,7 +1601,8 @@ describe("cachedTestTasks", () => {
     }));
 
   it("runs no file again when a test of its group failed", () =>
-    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      runtimeEnv.GITHUB_ACTIONS = "true";
       await write("pkg/vite.config.ts", lateStart("{}", 1));
       await writeLateFiles(write);
       await write(
@@ -1596,6 +1614,9 @@ describe("cachedTestTasks", () => {
       const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
       expect(result.status, result.stdout + result.stderr).toBe(1);
       expect(result.stderr).toContain("Timeout waiting for worker to respond");
+      expect(result.stderr).toContain("not retried");
+      // A Windows job's caller sees only what its annotations name.
+      expect(result.stdout).toContain("::error::[vitest-pool]: Failed to start forks worker");
       expect(await groupRuns(directory)).toBe(1);
     }));
 
