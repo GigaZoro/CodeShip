@@ -1,4 +1,4 @@
-import { CommandId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { Project, ProjectTrackedFolder } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Arr from "effect/Array";
@@ -23,6 +23,7 @@ import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import {
   orchestrationCommandDuration,
   orchestrationCommandsTotal,
@@ -38,6 +39,14 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import {
+  encodeRequest,
+  type ReleaseRequest,
+  type ReleaseStage,
+  savedWorkRef,
+  type WorkspaceRow,
+  WorktreeOwnershipStore,
+} from "../workspace/WorktreeOwnershipStore.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -1292,5 +1301,109 @@ it.effect("rejects an update that waited on the lock while its project was delet
       Option.getOrThrow(yield* service.getById(projectId, { includeDeleted: true })).title,
       "Update race",
     );
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("scans the project of a removed checkout only for the chat that can restore it", () =>
+  Effect.gen(function* () {
+    const { worktreesDir } = yield* ServerConfig.ServerConfig;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const path = yield* Path.Path;
+    const cwd = path.join(worktreesDir, "project", "detached");
+    const projectId = ProjectId.make("project:scan");
+    const threadId = ThreadId.make("thread:scan");
+    const forkId = ThreadId.make("thread:scan:fork");
+    const head = "a".repeat(40);
+    const savedWork = {
+      automatic: true as const,
+      detached: true as const,
+      generation: "b".repeat(64),
+      projectId,
+      common: "/work/scan/.git",
+    };
+    const request: ReleaseRequest = {
+      threadId,
+      runId: RunId.make("run:scan"),
+      worktreePath: cwd,
+      branch: "HEAD",
+      savedWork,
+      durableRef: savedWorkRef(savedWork, head),
+      head,
+      identity: "1/2",
+      directoryIdentity: "1/3",
+    };
+    let shell = { ...liveThreadShell(threadId), projectId, worktreePath: cwd };
+    let row: Pick<WorkspaceRow, "releaseStage" | "requestJson"> | null = null;
+    const service = yield* ProjectService.make.pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+        ...projections,
+        readShellSnapshot: () =>
+          Effect.succeed(
+            Effect.succeed({
+              schemaVersion: 1,
+              snapshotSequence: 0,
+              threads: [shell],
+              archivedThreads: [],
+            }),
+          ),
+      }),
+      Effect.provide(
+        Layer.mock(WorktreeOwnershipStore)({
+          schemaVersion: "codeship_worktree_owners_v1",
+          bootEpoch: "scan-test",
+          getWorkspace: () => Effect.succeed(row as WorkspaceRow | null),
+        }),
+      ),
+    );
+    yield* service.create({
+      commandId: CommandId.make("command:scan:create"),
+      projectId,
+      title: "Scan",
+      workspaceRoot: "/work/scan",
+    });
+    const scan = service.workspaceScanDirectory(cwd);
+    const release = Effect.fnUntraced(function* (stage: ReleaseStage, change = {}) {
+      row = { releaseStage: stage, requestJson: yield* encodeRequest({ ...request, ...change }) };
+      return yield* scan;
+    });
+
+    assert.equal(yield* scan, cwd, "no receipt");
+    assert.equal(yield* release("released"), "/work/scan");
+    assert.equal(yield* release("restoring"), "/work/scan");
+    assert.equal(yield* release("queued"), cwd, "not removed yet");
+    assert.equal(yield* release("released", { threadId: forkId }), cwd, "another chat's receipt");
+    assert.equal(
+      yield* release("released", {
+        savedWork: { ...savedWork, projectId: ProjectId.make("project:other") },
+      }),
+      cwd,
+      "another project's receipt",
+    );
+    assert.equal(
+      yield* release("released", {
+        branch: "feature",
+        savedWork: { ...savedWork, detached: undefined },
+      }),
+      cwd,
+      "a receipt for a branch",
+    );
+
+    const { lineage } = shell;
+    shell = { ...shell, id: forkId };
+    assert.equal(yield* release("released"), cwd, "a chat outside the family");
+    const member = { runId: request.runId, projectId, lineage };
+    assert.equal(
+      yield* release("released", {
+        family: [
+          { ...member, threadId },
+          { ...member, threadId: forkId },
+        ],
+      }),
+      "/work/scan",
+    );
+
+    row = null;
+    shell = { ...shell, branch: "feature" };
+    assert.equal(yield* scan, "/work/scan", "a branch needs no receipt");
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
