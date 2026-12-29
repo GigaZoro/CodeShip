@@ -861,6 +861,61 @@ describe("CrashRecorder", () => {
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 
+    it.effect.each([
+      // By the next start macOS has dropped its lines about the kill.
+      ["answer", () => Effect.succeed(KILL), undefined, []],
+      ["open question", () => Effect.fail(new SecurityLogUnreadError({})), KILL, [100]],
+    ] as const)(
+      "keeps the %s of a start whose record later incidents pushed off the disk",
+      ([, readFirst, laterAnswer, expected]) =>
+        Effect.gen(function* () {
+          const host = yield* makeHost;
+          yield* crashedApp(host);
+          yield* TestClock.adjust("3 seconds");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const recorder = yield* start(host, {
+                roots: undefined,
+                pid: 101,
+                readSecurityKill: readFirst,
+                limits: {
+                  maxBytes: { samples: 100_000, events: 100_000, incidents: 2_000 },
+                  segmentBytes: 1_000,
+                  segmentMs: 3_600_000,
+                  maxAgeMs: 7 * 86_400_000,
+                  maxWaitingBytes: 100_000,
+                },
+              });
+              yield* recorder.summary(1);
+              const clients = Array.from({ length: 5 });
+              for (let index = 0; index < 10; index++) {
+                for (const _ of clients) yield* recorder.connectionOpened;
+                for (const _ of clients)
+                  yield* recorder.connectionClosed({ endedBy: "socket-close", closeCode: 1006 });
+                yield* TestClock.adjust(CrashRecorder.DISCONNECT_WINDOW);
+              }
+              yield* recorder.sample;
+              assert.isEmpty(yield* events(host, "server_start", "incidents"));
+            }),
+          );
+          yield* TestClock.adjust("1 second");
+          const { asked, readSecurityKill } = answering(laterAnswer);
+          const next = yield* start(host, { roots: undefined, pid: 102, readSecurityKill });
+
+          const { incidents } = yield* next.summary(20);
+          assert.deepEqual(
+            incidents
+              .filter(({ type }) => type === "server_start")
+              .map(({ at, reason, securityKill }) => [at, reason, securityKill]),
+            [
+              [incidents[0]?.at, "restart", undefined],
+              ["1970-01-01T00:00:03.000Z", "crash", KILL],
+            ],
+          );
+          assert.deepEqual(asked, [...expected]);
+        }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
     it.effect("leaves a kill to the run it ended when an earlier start asks late", () =>
       Effect.gen(function* () {
         const host = yield* makeHost;

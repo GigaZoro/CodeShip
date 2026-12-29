@@ -489,7 +489,8 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       const recorded = yield* guardAsync(async () => {
         if (started === undefined) return false;
         if (await isOnDisk(started)) return true;
-        store.append("incidents", started, nowSync());
+        // Later incidents can push a start off the disk after the log has answered it.
+        store.append("incidents", starts.get(started.at) ?? started, nowSync());
         return isOnDisk(started);
       });
       if (recorded !== true) return;
