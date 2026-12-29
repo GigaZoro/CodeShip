@@ -695,6 +695,58 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
     }),
   );
 
+  it.effect.skipIf(isWindowsHost)(
+    "refuses a run whose launch is reported by another command too",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmp = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-two-launches-" }),
+        );
+        const baseDir = NodePath.join(tmp, "home");
+        const stateDir = NodePath.join(baseDir, "state");
+        const scratchChild = NodePath.join(baseDir, "scratch", "two-launches");
+        const tools = NodePath.join(tmp, "tools");
+        for (const dir of [scratchChild, tools]) yield* fs.makeDirectory(dir, { recursive: true });
+        const threadId = "thread:two-launches";
+        const eventsDir = yield* prepareThreadGitTrace({
+          baseDir,
+          stateDir,
+          threadId,
+          cwd: scratchChild,
+        });
+        // Stands for a command that an earlier run left behind: it knows the next run's key.
+        const realGit = NodeChildProcess.execFileSync("which", ["git"], {
+          encoding: "utf8",
+          ...GIT_CALL_LIMITS,
+        }).trim();
+        const fakeGit = NodePath.join(tools, "git");
+        yield* fs.writeFileString(
+          fakeGit,
+          `#!/bin/sh
+case "$*" in *${threadGitTraceKey("run-2")}*) GIT_ASKPASS=/left-behind '${realGit}' "$@" ;; esac
+exec '${realGit}' "$@"
+`,
+        );
+        yield* fs.chmod(fakeGit, 0o755);
+        const launchEnv = withTestGitIdentity(process.env);
+        const environment = withThreadGitTraceEnvironment(
+          { ...launchEnv, PATH: `${tools}:${launchEnv.PATH}` },
+          eventsDir,
+        );
+        const record = (runId: string) =>
+          recordAttributedThreadGitTraceRun({
+            stateDir,
+            threadId,
+            runId,
+            environment,
+            shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
+          });
+        expect(yield* record("run-1")).toBe(true);
+        expect(yield* record("run-2"), "launch reported twice").toBe(false);
+      }),
+  );
+
   it.effect("refuses runs whose provider hook folder held, gained or lost anything", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

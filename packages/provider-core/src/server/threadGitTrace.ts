@@ -1446,10 +1446,16 @@ export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recor
       });
       return false;
     }
-    const [launchCanary] = yield* readCanariesInDir(fileSystem, eventsDir, runKey, priorEntries);
-    if (launchCanary === undefined) {
+    // A command that an earlier run left behind can report this launch too, with any values.
+    const [launchCanary, ...others] = yield* readCanariesInDir(
+      fileSystem,
+      eventsDir,
+      runKey,
+      priorEntries,
+    );
+    if (launchCanary === undefined || others.length > 0) {
       yield* Effect.logWarning(
-        "canary git trace probe produced no verifiable event file in eventsDir",
+        "canary git trace probe produced no single verifiable event file in eventsDir",
         {
           threadId: input.threadId,
           runId: input.runId,
