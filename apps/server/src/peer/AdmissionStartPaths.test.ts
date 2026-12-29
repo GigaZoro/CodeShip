@@ -1,3 +1,4 @@
+// @test-input ../**/*.{ts,tsx}
 // @effect-diagnostics nodeBuiltinImport:off -- Reads the server source tree synchronously to enumerate start paths.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -40,6 +41,25 @@ const NOT_IMPLEMENTATION_STARTS: Readonly<Record<string, string>> = {
   "peer/MachinePlacement.ts": "reads thread launches; starts none",
 };
 
+// Wrappers outside RepoConcurrencyAdmission that an admitted start path may route through.
+const ADMISSION_WRAPPERS = [
+  {
+    file: "peer/RepoCapUserRequest.ts",
+    symbol: "withRepoSlotOrUserRequest",
+  },
+] as const;
+
+const DIRECT_ADMISSION_CALL =
+  /\b(?:withRepoConcurrencySlot|withRepoSlotOrHold)\s*\(|\.(?:check|withReservation)\s*\(/;
+
+const COMMENTS = /\/\*[\s\S]*?\*\/|(?<!:)\/\/[^\n]*/g;
+const stripComments = (source: string) => source.replace(COMMENTS, "");
+
+const relativeSpecifier = (fromFile: string, toFile: string) => {
+  const relPath = NodePath.posix.relative(NodePath.posix.dirname(fromFile), toFile);
+  return relPath.startsWith(".") ? relPath : `./${relPath}`;
+};
+
 const rel = (file: string) => NodePath.relative(serverSrc, file).split("\\").join("/");
 
 describe("implementation start paths", () => {
@@ -60,12 +80,50 @@ describe("implementation start paths", () => {
   });
 
   it("keeps each admitted start path on the admission service", () => {
-    for (const file of ADMITTED) {
-      const text = NodeFS.readFileSync(NodePath.join(serverSrc, file), "utf8");
-      assert.match(text, /RepoConcurrencyAdmission/, `${file} must use RepoConcurrencyAdmission`);
+    for (const wrapper of ADMISSION_WRAPPERS) {
+      const wrapperSource = NodeFS.readFileSync(NodePath.join(serverSrc, wrapper.file), "utf8");
+      const exportIndex = wrapperSource.indexOf(`export const ${wrapper.symbol}`);
+      assert.notEqual(exportIndex, -1, `${wrapper.file} must export ${wrapper.symbol}`);
+      const nextExport = wrapperSource.indexOf("\nexport ", exportIndex + 1);
+      const body = stripComments(
+        nextExport === -1
+          ? wrapperSource.slice(exportIndex)
+          : wrapperSource.slice(exportIndex, nextExport),
+      );
       assert.match(
-        text,
-        /withRepoConcurrencySlot|withRepoSlotOrHold|\.check\(|\.withReservation\(/,
+        body,
+        /RepoConcurrencyAdmission/,
+        `${wrapper.file}:${wrapper.symbol} must use RepoConcurrencyAdmission`,
+      );
+      for (const required of [
+        /\bwithRepoConcurrencySlot\s*\(/,
+        /\.withReservation\s*\(/,
+        /\.checkDisk\s*\(/,
+      ]) {
+        assert.match(
+          body,
+          required,
+          `${wrapper.file}:${wrapper.symbol} must route through RepoConcurrencyAdmission (${required.source})`,
+        );
+      }
+    }
+
+    for (const file of ADMITTED) {
+      const text = stripComments(NodeFS.readFileSync(NodePath.join(serverSrc, file), "utf8"));
+      assert.match(text, /RepoConcurrencyAdmission/, `${file} must use RepoConcurrencyAdmission`);
+      const callsDirect = DIRECT_ADMISSION_CALL.test(text);
+      const callsVerifiedWrapper = ADMISSION_WRAPPERS.some((wrapper) => {
+        const escapedSpecifier = relativeSpecifier(file, wrapper.file).replace(
+          /[.*+?^${}()|[\]\\]/g,
+          "\\$&",
+        );
+        const importsWrapper = new RegExp(
+          `import\\s*\\{[^}]*\\b${wrapper.symbol}\\b[^}]*\\}\\s*from\\s*["']${escapedSpecifier}["']`,
+        ).test(text);
+        return importsWrapper && new RegExp(`\\b${wrapper.symbol}\\s*\\(`).test(text);
+      });
+      assert.isTrue(
+        callsDirect || callsVerifiedWrapper,
         `${file} must call the admission service before starting`,
       );
     }

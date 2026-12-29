@@ -4523,6 +4523,60 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     );
   });
 
+  it.each([
+    "apps/server/src/ws.ts",
+    "apps/server/src/mcp/toolkits/project/handlers.ts",
+    "apps/server/src/peer/RepoCapUserRequest.ts",
+    "apps/server/src/orchestration-v2/addedStarter.tsx",
+  ])("selects AdmissionStartPaths.test.ts when server source %s changes", (changed) => {
+    const guard = "apps/server/src/peer/AdmissionStartPaths.test.ts";
+    const sources = new Map([
+      [
+        guard,
+        NodeFS.readFileSync(
+          new URL("../apps/server/src/peer/AdmissionStartPaths.test.ts", import.meta.url),
+          "utf8",
+        ),
+      ],
+      [changed, "export const starter = 1;\n"],
+    ]);
+    assert.include(
+      testsReaching({
+        changed: [changed],
+        files: new Set(sources.keys()),
+        packages: [],
+        read: (file) => sources.get(file) ?? "",
+      }),
+      guard,
+    );
+  });
+
+  it("does not select AdmissionStartPaths.test.ts outside apps/server/src and selects check-changed.test.ts when AdmissionStartPaths.test.ts changes", () => {
+    const guard = "apps/server/src/peer/AdmissionStartPaths.test.ts";
+    const selfTest = "scripts/check-changed.test.ts";
+    const sources = new Map([
+      [
+        guard,
+        NodeFS.readFileSync(
+          new URL("../apps/server/src/peer/AdmissionStartPaths.test.ts", import.meta.url),
+          "utf8",
+        ),
+      ],
+      [selfTest, NodeFS.readFileSync(new URL("./check-changed.test.ts", import.meta.url), "utf8")],
+      ["apps/server/scripts/dev.ts", "export const dev = 1;\n"],
+      ["apps/web/src/App.tsx", "export const app = 1;\n"],
+    ]);
+    const select = (changed: ReadonlyArray<string>) =>
+      testsReaching({
+        changed,
+        files: new Set(sources.keys()),
+        packages: [],
+        read: (file) => sources.get(file) ?? "",
+      });
+    assert.notInclude(select(["apps/server/scripts/dev.ts", "apps/web/src/App.tsx"]), guard);
+    assert.include(select([guard]), selfTest);
+  });
+
   // Read from the test configs and from what those files import, so a setup file a config gains, or a module a
   // setup file comes to import, that RUNS_EVERYTHING lacks fails here.
   const repoRoot = NodePath.join(import.meta.dirname, "..");
