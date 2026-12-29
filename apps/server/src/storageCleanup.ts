@@ -85,6 +85,7 @@ import {
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { gitErrorLines, isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
+import { removeEmptyDirectory } from "./vcs/removeEmptyDirectory.ts";
 import {
   deleteInstallRemains,
   isWorktreeDeletionError,
@@ -3847,9 +3848,10 @@ const make = Effect.gen(function* () {
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
-              yield* fs
-                .remove(worktreePath)
-                .pipe(Effect.catch(failNamingFolderHolders(worktreePath)));
+              const removed = yield* removeEmptyDirectory(worktreePath).pipe(
+                Effect.catch(failNamingFolderHolders(worktreePath)),
+              );
+              if (!removed) return keep("has local files");
               entries.push({
                 ...entry,
                 outcome: "removed",
