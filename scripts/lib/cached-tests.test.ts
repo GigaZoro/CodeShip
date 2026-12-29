@@ -1599,21 +1599,36 @@ describe("cachedTestTasks", () => {
       expect(await groupRuns(directory)).toBe(1);
     }));
 
-  // Vitest tears down, and its reporters end the run, after the run's errors are known.
+  // A second run passes in each of these, so only what failed in the first one can fail the group.
+  // Writes `failed-once.txt` and fails the run, the first time it is called.
+  const failOnce = `() => {
+    if (existsSync("failed-once.txt")) return;
+    appendFileSync("failed-once.txt", "x");
+    process.exitCode = 1;
+  }`;
   it.each([
+    { failure: "a global setup", root: `{globalSetup: ["./setup.mjs"]}` },
     { failure: "a global teardown", root: `{globalSetup: ["./teardown.mjs"]}` },
     {
-      failure: "another reporter",
-      root: `{reporters: ["default", {onTestRunEnd: () => {
-        if (existsSync("failed-once.txt")) return;
-        appendFileSync("failed-once.txt", "x");
-        process.exitCode = 1;
-      }}]}`,
+      failure: "a reporter during the run",
+      root: `{reporters: ["default", {onTestModuleEnd: ${failOnce}}]}`,
+    },
+    {
+      failure: "a reporter at the end of the run",
+      root: `{reporters: ["default", {onTestRunEnd: ${failOnce}}]}`,
+    },
+    {
+      failure: "a coverage reporter",
+      root: `{reporters: ["default", {onCoverage: ${failOnce}}],
+        coverage: {enabled: true, provider: "custom", customProviderModule: "./coverage.mjs"}}`,
     },
   ])("runs no file again when $failure fails a run with an unstarted file", ({ root }) =>
     withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
       await write("pkg/vite.config.ts", lateStart("{}", 1, root));
-      // It fails the first run only, so a second run would pass.
+      await write(
+        "pkg/setup.mjs",
+        `import {appendFileSync, existsSync} from "node:fs"; export default ${failOnce};`,
+      );
       await write(
         "pkg/teardown.mjs",
         `import {existsSync, writeFileSync} from "node:fs";
@@ -1623,10 +1638,25 @@ describe("cachedTestTasks", () => {
           throw new Error("left a process behind");
         };`,
       );
+      await write(
+        "pkg/coverage.mjs",
+        `let context;
+        export default {getProvider: () => ({
+          name: "custom",
+          initialize: (vitest) => { context = vitest; },
+          resolveOptions: () => context.config.coverage,
+          clean: () => {}, onAfterSuiteRun: () => {},
+          generateCoverage: () => ({}), reportCoverage: () => {},
+        })};`,
+      );
       await writeLateFiles(write);
 
       const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
       expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(await NodeFSP.readFile(NodePath.join(directory, "pkg/failed-once.txt"), "utf8")).toBe(
+        "x",
+      );
+      expect(result.stderr).toContain("Timeout waiting for worker to respond");
       expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
       expect(await groupRuns(directory)).toBe(1);
     }),

@@ -594,6 +594,8 @@ async function runCachedTestGroup(args: string[]) {
     JSON.stringify([spec.project.name, spec.moduleId, spec.pool]);
   let scheduled: readonly TestSpecification[] = [];
   let retryFiles: string[] = [];
+  // Whether anything had failed the process when Vitest began to judge the run. Unknown allows no rerun.
+  let failedBeforeVerdict: boolean | undefined;
   let finishedFilesMarker: string | undefined;
   const collected = new Set<string>();
   const active = new Map<string, string>();
@@ -670,6 +672,15 @@ async function runCachedTestGroup(args: string[]) {
       const discover = discovery.globTestSpecifications.bind(discovery);
       discovery.globTestSpecifications = async (filters) =>
         (await discover(filters)).filter((spec) => member(spec.moduleId));
+      // Vitest writes the exit code for a run's own errors from here to the reporters' end of the run,
+      // and nothing else runs in between. With coverage its reporters do, so no reading is taken then.
+      if (vitest.config.coverage.enabled) return;
+      const run = vitest as unknown as { _checkUnhandledErrors: (errors: unknown[]) => void };
+      const judge = run._checkUnhandledErrors.bind(vitest);
+      run._checkUnhandledErrors = (errors) => {
+        failedBeforeVerdict = Boolean(process.exitCode);
+        judge(errors);
+      };
     },
     onTestRunStart(specs) {
       scheduled = specs;
@@ -706,6 +717,7 @@ async function runCachedTestGroup(args: string[]) {
       if (
         checkChanged &&
         !isRetry &&
+        failedBeforeVerdict === false &&
         ambiguousModule === undefined &&
         !_modules.some(
           (module) =>
@@ -719,8 +731,8 @@ async function runCachedTestGroup(args: string[]) {
           errors,
           reason,
         );
-        // The retry answers for these start failures. Whatever fails after this, such as another
-        // reporter or a global teardown, sets the exit code again.
+        // Nothing had failed before the verdict, so the code is for these start failures, which the
+        // retry answers for. Whatever fails after this, such as a global teardown, sets it again.
         if (retryFiles.length > 0) process.exitCode = 0;
       }
       if (checkChanged && slowTests.size > 0) {
