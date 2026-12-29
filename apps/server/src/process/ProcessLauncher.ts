@@ -22,10 +22,11 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { beforeStart } from "@t3tools/shared/protectedStart";
 
 import * as NonBlockingSpawner from "./NonBlockingSpawner.ts";
-import type {
-  LauncherEvent,
-  LauncherSignal,
-  LauncherSpawnRequest,
+import {
+  type LauncherEvent,
+  type LauncherSignal,
+  type LauncherSpawnRequest,
+  signalGroup,
 } from "./processLauncherWorker.ts";
 
 // A launcher that is silent at two checks in a row is treated as hung. A healthy one never is.
@@ -73,7 +74,10 @@ class HostedChild
   settled = false;
   /** The fds requested as pipes, each of which must arrive before the child counts as started. */
   readonly pipes: ReadonlyArray<number>;
-  /** It leads a process group of its own. Otherwise it is in the server's, as its launcher is. */
+  /**
+   * It starts as the leader of a process group. Otherwise it starts in the server's, as its launcher
+   * does, and may still make a group of its own.
+   */
   readonly leadsGroup: boolean;
 
   constructor({ stdio, detached = false }: NodeChildProcess.SpawnOptions) {
@@ -99,13 +103,9 @@ class HostedChild
   /** Ends the child when its launcher cannot, as the launcher would have. */
   end(): void {
     if (this.pid === undefined) return;
-    try {
-      // oxlint-disable-next-line t3code/no-raw-process-group-signal -- only for tracked live children whose launcher died or lost their pipes
-      if (this.leadsGroup) process.kill(-this.pid, "SIGKILL");
-      else process.kill(this.pid, "SIGKILL");
-    } catch {
-      // Already gone.
-    }
+    // Before its group, which it may be about to make.
+    if (!this.leadsGroup) this.kill("SIGKILL");
+    signalGroup(this.pid, "SIGKILL");
   }
 
   fail(error: Error): void {
@@ -274,7 +274,6 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
       case "alive":
         return;
       case "exits":
-        tell(launcher, { type: "exits-read" });
         for (const { id, code, signal } of event.exits) {
           const child = launcher.children.get(id);
           launcher.children.delete(id);
@@ -286,6 +285,8 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
           child.end();
           child.fail(new Error(NOT_HANDED_OVER));
         }
+        // Only now: from here on, the launcher no longer ends what these commands left behind.
+        tell(launcher, { type: "exits-read" });
         syncRef(launcher);
         return;
     }
@@ -355,9 +356,9 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
       if (!launcher.worker.connected) return;
       const isSilent = launcher.heard === heard;
       if (!isSilent || !wasSilent) return supervise(launcher, isSilent);
-      kill(launcher);
-      // One stuck in the kernel does not end yet.
+      // Not once it has ended, as one stuck in the kernel does not yet.
       settle(launcher, "The process launcher did not respond.");
+      kill(launcher);
     }, Duration.toMillis(CHECK_INTERVAL)).unref();
   };
 

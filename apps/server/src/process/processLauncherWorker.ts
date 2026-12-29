@@ -66,6 +66,19 @@ const toLauncherError = (cause: unknown): LauncherError => {
 const stopReading = (socket: NodeNet.Socket) =>
   (socket as unknown as { _handle?: { readStop?: () => void } | null })._handle?.readStop?.();
 
+/**
+ * Signals the process group that a command leads, whether it was started as its leader or made the
+ * group itself. Tells whether there is such a group with anybody in it.
+ */
+export const signalGroup = (pid: number, signal: NodeJS.Signals | 0) => {
+  try {
+    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- only for a command that is not known to have ended, or that left others behind, who hold the number of its group
+    return process.kill(-pid, signal);
+  } catch {
+    return false;
+  }
+};
+
 // Bundled import.meta.main is always true; importing this module must have no side effects.
 export function runProcessLauncher(): void {
   const channel = process.send?.bind(process);
@@ -78,21 +91,13 @@ export function runProcessLauncher(): void {
   // read of that end: before then, only this process may know of the group.
   const children = new Map<number, NodeChildProcess.ChildProcess>();
 
-  /** Signals the process group that a command leads. Tells whether it has one with anybody in it. */
-  const signalGroup = ({ pid }: NodeChildProcess.ChildProcess, signal: NodeJS.Signals | 0) => {
-    try {
-      // oxlint-disable-next-line t3code/no-raw-process-group-signal -- a command that ended is kept only while others hold the number of its group
-      return process.kill(-pid!, signal);
-    } catch {
-      return false;
-    }
-  };
-
   // Group signals target the server; this process exits when the server's channel closes.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
   const stop = () => {
     for (const child of children.values()) {
-      if (!signalGroup(child, "SIGKILL")) child.kill("SIGKILL");
+      // Before its group, which it may be about to make.
+      child.kill("SIGKILL");
+      signalGroup(child.pid!, "SIGKILL");
     }
     process.exit(0);
   };
@@ -128,10 +133,11 @@ export function runProcessLauncher(): void {
       send({ type: "error", id, error: toLauncherError(cause) });
     });
     // Its error says why, later. One that failed for want of descriptors has no stdio at all.
-    if (child.pid === undefined) return;
+    const { pid } = child;
+    if (pid === undefined) return;
     children.set(id, child);
     // Before all else: once it is written, the server can end the child if this process dies.
-    send({ type: "pid", id, pid: child.pid });
+    send({ type: "pid", id, pid });
     const stdio = child.stdio.map((socket) => socket as NodeNet.Socket | null);
     // The server reads and writes these pipes itself, so no byte may be consumed here.
     for (const socket of stdio) if (socket) stopReading(socket);
@@ -152,7 +158,7 @@ export function runProcessLauncher(): void {
     }, SERVER_CHECK_MS);
     send({ type: "spawn", id }, () => clearInterval(serverCheck));
     child.once("exit", (code, signal) => {
-      if (!signalGroup(child, 0)) children.delete(id);
+      if (!signalGroup(pid, 0)) children.delete(id);
       exits.push({ id, code, signal });
       if (unread.length === 0) reportExits();
     });

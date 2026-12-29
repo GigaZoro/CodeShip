@@ -384,6 +384,14 @@ const replaceBuiltin = <Module extends object, Name extends keyof Module>(
   return Effect.acquireRelease(use(replacement), () => use(original));
 };
 
+/** What it returns has the server signal nobody from then on, as if it was killed right there. */
+const makeServerCrash = Effect.gen(function* () {
+  const kill = process.kill.bind(process);
+  let isServerGone = false;
+  yield* replaceBuiltin(process, "kill", (...input) => isServerGone || kill(...input));
+  return () => void (isServerGone = true);
+});
+
 /** The next check of each launcher on its helper. */
 const dueChecks: Array<() => void> = [];
 
@@ -595,7 +603,8 @@ const makeWatchedCommand = Effect.fnUntraced(function* (options: ChildProcess.Co
   return {
     command: ChildProcess.make(
       "sh",
-      ["-c", `exec 3>"$0"; echo running >&3; exec cat "$1"`, fifo, lease.fifo],
+      // Opens the lease first: once it says that it runs, the test may end the lease.
+      ["-c", `exec 3>"$0" 4<"$1"; echo running >&3; exec cat <&4`, fifo, lease.fifo],
       options,
     ),
     /** Ends one of these commands, which first prints `lastWords`. */
@@ -622,7 +631,7 @@ const makeLeavingCommand = Effect.fnUntraced(function* () {
     ...leftBehind,
     command: ChildProcess.make(
       "sh",
-      ["-c", `"$@" & read -r _ <"$0"`, lease.fifo, command.command, ...command.args],
+      ["-c", `exec 3<"$0"; "$@" & read -r _ <&3`, lease.fifo, command.command, ...command.args],
       { detached: true },
     ),
     leave: Effect.sync(() => lease.end("\n")),
@@ -933,10 +942,22 @@ const startUnread = Effect.fnUntraced(function* ({
   return { helper, stopServer: Scope.close(server, Exit.void), gone };
 });
 
+/** Starts a command in the server's process group, which then runs in one that it makes itself. */
+const inGroupOfItsMaking = (command: ChildProcess.StandardCommand) =>
+  // Without a limit, it only makes that group and waits. Killed alone, it leaves the command behind.
+  ChildProcess.make("timeout", ["0", command.command, ...command.args], { detached: false });
+
 // A child without a group of its own is in the server's, which must not be signalled.
-const ownGroupOrNot = [
-  { where: "in its own process group", detached: true },
-  { where: "in the server's process group", detached: false },
+const everyGroup = [
+  { where: "in its own process group", make: makeWatchedCommand({ detached: true }) },
+  { where: "in the server's process group", make: makeWatchedCommand({ detached: false }) },
+  {
+    where: "in a process group that it made itself",
+    make: Effect.map(makeWatchedCommand({}), (watched) => ({
+      ...watched,
+      command: inGroupOfItsMaking(watched.command),
+    })),
+  },
 ];
 
 const whatIsStarted: ReadonlyArray<{
@@ -947,11 +968,15 @@ const whatIsStarted: ReadonlyArray<{
     FileSystem.FileSystem | Scope.Scope
   >;
 }> = [
-  ...ownGroupOrNot.map(({ where, detached }) => ({
-    what: `a command ${where}`,
-    make: makeWatchedCommand({ detached }),
-  })),
+  ...everyGroup.map(({ where, make }) => ({ what: `a command ${where}`, make })),
   { what: "what a command left behind", make: makeLeavingCommand() },
+  {
+    what: "what a command left behind in a process group that it made itself",
+    make: Effect.map(makeLeavingCommand(), (leaving) => ({
+      ...leaving,
+      command: inGroupOfItsMaking(leaving.command),
+    })),
+  },
 ];
 
 // A command's $PPID, which is the server's own pid if no helper started it.
@@ -1416,38 +1441,58 @@ describe("ProcessRunner.layer", () => {
       { end: "hangs", lose: hang, canBeKilled: true },
       { end: "hangs in the kernel", lose: hang, canBeKilled: false },
     ])("because the helper $end", ({ lose, canBeKilled }) => {
-      it.live.each(ownGroupOrNot)(
-        "kills a command $where and gets another helper",
-        ({ detached }) =>
-          Effect.gen(function* () {
-            const { command, waitForRunning, gone } = yield* makeWatchedCommand({ detached });
-            const helperPaused = Deferred.makeUnsafe<NodeChildProcess.ChildProcess>();
-            const helperGone = Deferred.makeUnsafe<void>();
-            yield* replaceHelper((start) => {
-              const helper = start();
-              helper.once("exit", () => Deferred.doneUnsafe(helperGone, Exit.void));
-              helper.on("message", (event: { readonly type: string }) => {
-                if (event.type !== "stdio" || Deferred.isDoneUnsafe(helperPaused)) return;
-                helper.kill("SIGSTOP");
-                if (!canBeKilled) helper.kill = () => false;
-                Deferred.doneUnsafe(helperPaused, Exit.succeed(helper));
-              });
-              return helper;
+      it.live.each(everyGroup)("kills a command $where and gets another helper", ({ make }) =>
+        Effect.gen(function* () {
+          const { command, waitForRunning, gone } = yield* make;
+          const helperPaused = Deferred.makeUnsafe<NodeChildProcess.ChildProcess>();
+          const helperGone = Deferred.makeUnsafe<void>();
+          yield* replaceHelper((start) => {
+            const helper = start();
+            helper.once("exit", () => Deferred.doneUnsafe(helperGone, Exit.void));
+            helper.on("message", (event: { readonly type: string }) => {
+              if (event.type !== "stdio" || Deferred.isDoneUnsafe(helperPaused)) return;
+              helper.kill("SIGSTOP");
+              if (!canBeKilled) helper.kill = () => false;
+              Deferred.doneUnsafe(helperPaused, Exit.succeed(helper));
             });
-            const spawner = yield* buildLauncher;
-            const spawning = yield* Effect.forkScoped(spawner.spawn(command));
-            const helper = yield* Deferred.await(helperPaused);
-            yield* waitForRunning(1);
-            lose(helper);
+            return helper;
+          });
+          const spawner = yield* buildLauncher;
+          const spawning = yield* Effect.forkScoped(spawner.spawn(command));
+          const helper = yield* Deferred.await(helperPaused);
+          yield* waitForRunning(1);
+          lose(helper);
 
-            expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
-            yield* gone;
-            const parent = yield* spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"]));
-            expect(expectHelperPid(parent)).not.toBe(helper.pid);
-            if (canBeKilled) yield* Deferred.await(helperGone);
-          }).pipe(testLauncher),
+          expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
+          yield* gone;
+          const parent = yield* spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"]));
+          expect(expectHelperPid(parent)).not.toBe(helper.pid);
+          if (canBeKilled) yield* Deferred.await(helperGone);
+        }).pipe(testLauncher),
       );
     });
+
+    // If the server is killed in between, a helper that goes on after all can still end them.
+    it.live("kills what a hung helper runs before that helper", () =>
+      Effect.gen(function* () {
+        const { command, gone, waitForRunning } = yield* makeWatchedCommand({ detached: true });
+        const crashServer = yield* makeServerCrash;
+        let helper!: NodeChildProcess.ChildProcess;
+        yield* replaceHelper((start) => (helper = start()));
+        const { spawn } = yield* buildLauncher;
+        yield* spawn(command);
+        yield* waitForRunning(1);
+        const kill = helper.kill.bind(helper);
+        helper.kill = (signal) => {
+          if (signal === "SIGKILL") crashServer();
+          return kill(signal);
+        };
+
+        hang(helper);
+
+        yield* gone;
+      }).pipe(testLauncher),
+    );
 
     // The helper goes on answering pings, so its silence never tells.
     it.live.each([
@@ -1542,10 +1587,10 @@ describe("ProcessRunner.layer", () => {
       { unread: "refusals to start others", ended: 1, refused: 200 },
       { unread: "the ends of others", ended: 200, refused: 0 },
     ])("because the helper dies with $unread unread", ({ ended, refused }) => {
-      it.live.each(ownGroupOrNot)("kills every command $where", ({ detached }) =>
+      it.live.each(everyGroup)("kills every command $where", ({ make }) =>
         Effect.gen(function* () {
-          const others = yield* makeWatchedCommand({ detached });
-          const { command, gone, waitForRunning } = yield* makeWatchedCommand({ detached });
+          const others = yield* makeWatchedCommand({});
+          const { command, gone, waitForRunning } = yield* make;
           const report = yield* makeReport();
           const helperGone = Deferred.makeUnsafe<void>();
           let helper!: NodeChildProcess.ChildProcess;
@@ -1630,11 +1675,16 @@ describe("ProcessRunner.layer", () => {
     it.live("fails a command whose end is reported before its start, and ends what it left", () =>
       Effect.gen(function* () {
         const { command, gone, leave, waitForRunning } = yield* makeLeavingCommand();
-        let helper!: NodeChildProcess.ChildProcess;
+        const crashServer = yield* makeServerCrash;
         yield* replaceHelper((start) => {
-          helper = start();
+          const helper = start();
           interceptMessages(helper, (message, socket, deliver) => {
             if (message.type !== "spawn") deliver(message, socket);
+          });
+          interceptRequests(helper, (request, send) => {
+            // From then on the helper leaves that to the server.
+            if (request.type === "exits-read") crashServer();
+            return send();
           });
           return helper;
         });
@@ -1962,11 +2012,11 @@ describe("ProcessRunner.layer", () => {
       }).pipe(testLauncher),
     );
 
-    it.live.each(ownGroupOrNot)(
+    it.live.each(everyGroup)(
       "kills a running command $where when the server stops before it reads that its helper is gone",
-      ({ detached }) =>
+      ({ make }) =>
         Effect.gen(function* () {
-          const { command, gone, waitForRunning } = yield* makeWatchedCommand({ detached });
+          const { command, gone, waitForRunning } = yield* make;
           const server = yield* Scope.fork(yield* Effect.scope);
           const helperGone = Deferred.makeUnsafe<void>();
           let helper!: NodeChildProcess.ChildProcess;
@@ -2040,11 +2090,11 @@ describe("ProcessRunner.layer", () => {
         }).pipe(testLauncher),
     );
 
-    it.live.each(ownGroupOrNot)(
+    it.live.each(everyGroup)(
       "ends and fails a command $where whose output pipe never arrives",
-      ({ detached }) =>
+      ({ make }) =>
         Effect.gen(function* () {
-          const { command, waitForRunning, gone } = yield* makeWatchedCommand({ detached });
+          const { command, waitForRunning, gone } = yield* make;
           const allHandedOver = Deferred.makeUnsafe<() => void>();
           yield* replaceHelper((start) => {
             const helper = start();
