@@ -3,6 +3,7 @@ import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { readCodexAuthDelivery } from "@t3tools/shared/codexAuthHandoff";
 
 import { toastManager } from "./components/ui/toast";
+import { startupReloadState } from "./lib/reloadGuard";
 
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { environmentPresentations } from "./state/presentation";
@@ -24,6 +25,7 @@ export function startProviderAuthDelivery(): void {
     delivery?.returnUrl ?? `${window.location.pathname}${window.location.search}`,
   );
   if (!delivery) return;
+  startupReloadState.credentialCaptured = true;
 
   const presentationAtom = environmentPresentations.presentationAtom(delivery.environmentId);
   if (appAtomRegistry.get(presentationAtom)?.connection.phase === "connected") {

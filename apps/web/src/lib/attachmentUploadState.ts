@@ -1,6 +1,7 @@
 import { resolveMarkedMessage } from "@t3tools/shared/markedMessage";
 import { msg, t } from "~/i18n";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { create } from "zustand";
 
 export type ReadyAttachmentUpload = {
   readonly status: "ready";
@@ -26,6 +27,14 @@ export type AttachmentUploadState =
       readonly attachmentId?: string;
       readonly previous?: ReadyAttachmentUpload;
     };
+
+interface AttachmentUploadStore {
+  readonly uploadsByImageId: Readonly<Record<string, AttachmentUploadState>>;
+}
+
+export const useAttachmentUploadStore = create<AttachmentUploadStore>(() => ({
+  uploadsByImageId: {},
+}));
 
 export function attachmentUploadFailureText(
   upload: Extract<AttachmentUploadState, { status: "failed" }>,

@@ -22,6 +22,7 @@ import {
 } from "@t3tools/shared/remote";
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { startupReloadState } from "../../lib/reloadGuard";
 import { runPrimaryHttp } from "../../lib/runtime";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
@@ -158,6 +159,7 @@ export function stripPairingTokenFromUrl() {
     return;
   }
   window.history.replaceState(window.history.state, document.title, next.toString());
+  startupReloadState.credentialCaptured = true;
 }
 
 export function takePairingTokenFromUrl(): string | null {

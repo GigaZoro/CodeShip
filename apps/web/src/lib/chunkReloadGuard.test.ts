@@ -51,6 +51,14 @@ describe("reloadOnceForChunkLoadError", () => {
     expect(reloadOnceForChunkLoadError(blocked, reload)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
   });
+
+  it("refuses to reload when storage silently drops the guard", () => {
+    const storage = createStorageStub();
+    storage.setItem = () => {};
+    const reload = vi.fn();
+    expect(reloadOnceForChunkLoadError(() => storage, reload, "1.0.0")).toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+  });
 });
 
 describe("isChunkLoadError", () => {
