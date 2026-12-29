@@ -991,12 +991,18 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("a FIFO of a tes
     },
   ])("closes $end", ({ close, error }) =>
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
       const fifo = yield* makeFifo();
       const cause = yield* Effect.flip(Effect.sandbox(close(fifo)));
 
       expect(Cause.pretty(cause)).toContain(error);
-      const { stdout } = NodeChildProcess.spawnSync("ls", ["-l", `/proc/${process.pid}/fd`]);
-      expect(String(stdout)).not.toContain(NodePath.basename(NodePath.dirname(fifo)));
+      const open = yield* Effect.forEach(yield* fs.readDirectory("/proc/self/fd"), (fd) =>
+        fs.readLink(`/proc/self/fd/${fd}`).pipe(
+          // The descriptor that read the folder is in its own list, and closed by now.
+          Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")),
+        ),
+      );
+      expect(open.join("\n")).not.toContain(NodePath.basename(NodePath.dirname(fifo)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
@@ -1244,7 +1250,7 @@ describe("ProcessRunner.layer", () => {
             args: ["-c", `sh -c 'trap "" TERM; echo $$; exec sleep 1000' & wait`],
             onStdoutChunk: (chunk) => void stdout.write(chunk),
           })
-          .pipe(Effect.forkChild);
+          .pipe(Effect.ensuring(Effect.sync(() => stdout.end())), Effect.forkChild);
         const descendant = Number(yield* Effect.promise(nextLine));
         const ignored = (yield* fs.readFileString(`/proc/${descendant}/status`)).match(
           /^SigIgn:\s*([0-9a-f]+)$/m,
