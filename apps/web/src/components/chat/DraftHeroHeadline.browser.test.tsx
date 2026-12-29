@@ -33,11 +33,6 @@ vi.mock(
   },
 );
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 it("the new-thread project picker keeps the manual sidebar project order, even for the draft's own project", async () => {
   using _environment = installFakeEnvironment([], {
     extraProjects: [

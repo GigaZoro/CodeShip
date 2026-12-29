@@ -38,11 +38,6 @@ vi.mock(
   },
 );
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 it("loads fix chats only when opened, shows deleted status, and round-trips Not a fix and Undo", async () => {
   let listCalls = 0;
   let records: MonitoringFixChatRecord[] = [

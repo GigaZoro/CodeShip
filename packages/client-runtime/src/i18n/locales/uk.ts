@@ -973,12 +973,6 @@ const catalog: MessageCatalog = {
     many: "{count} запитів",
     other: "{count} запиту",
   },
-  "{count} requests waiting longer than {seconds}s.": {
-    one: "{count} запит очікує довше ніж {seconds} с.",
-    few: "{count} запити очікують довше ніж {seconds} с.",
-    many: "{count} запитів очікують довше ніж {seconds} с.",
-    other: "{count} запиту очікує довше ніж {seconds} с.",
-  },
   "{count} reset credits": {
     one: "{count} кредит скидання",
     few: "{count} кредити скидання",
@@ -3800,8 +3794,8 @@ const catalog: MessageCatalog = {
   "background task": "фонове завдання",
   "Background task": "Фонове завдання",
   "Background task failed": "Фонове завдання не вдалося",
-  "Background updates such as slow requests and clone progress show here.":
-    "Тут з’являються фонові оновлення, як-от повільні запити та перебіг клонування.",
+  "Background updates such as clone progress show here.":
+    "Тут з’являються фонові оновлення, як-от перебіг клонування.",
   "Background work": "Фонова робота",
   "Backup: {path}": "Резервна копія: {path}",
   "Bad signature": "Хибний підпис",
@@ -8972,7 +8966,6 @@ const catalog: MessageCatalog = {
   "Hide model: {provider}, {model}": "Сховати модель: {provider}, {model}",
   "Hide Others": "Сховати інші програми",
   "Hide queue": "Сховати чергу",
-  "Hide requests": "Приховати запити",
   "Hide routes": "Сховати маршрути",
   "Hide secret": "Сховати секрет",
   "Hide sidebar": "Сховати бічну панель",
@@ -15646,7 +15639,6 @@ const catalog: MessageCatalog = {
   "Show rendered diagram": "Показати діаграму",
   "Show rendered markdown": "Показати відрендерений markdown",
   "Show rendered page": "Показати сторінку",
-  "Show requests": "Показати запити",
   "Show running work": "Показати запущену роботу",
   "Show screenshot": "Показати знімок екрана",
   "Show secret": "Показати секрет",
@@ -16000,7 +15992,6 @@ const catalog: MessageCatalog = {
     "Не вдалося імпортувати деякі проєкти ({label}).",
   "Some queued messages could not be loaded": "Не вдалося завантажити деякі повідомлення в черзі",
   "Some repositories were not rewound": "Деякі репозиторії не вдалося відкотити",
-  "Some requests are slow": "Деякі запити повільні",
   "Some settings are managed by {organizations} and cannot be changed here.":
     "Деякі налаштування керуються організаціями {organizations} і не можуть бути змінені тут.",
   "Some shared content was skipped": "Частину спільного вмісту пропущено",

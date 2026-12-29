@@ -151,11 +151,6 @@ vi.mock(import("~/lib/imageCompression"), async (original) => {
   };
 });
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 /** Lays the app out as a user sees it. */
 function applyStylesheet(): Disposable {
   const style = document.createElement("style");

@@ -31,11 +31,6 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 /** At a phone width the rail sits in a closed sheet, out of the page. */
 async function desktopViewport() {
   const viewport = { width: window.innerWidth, height: window.innerHeight };

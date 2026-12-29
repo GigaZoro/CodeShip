@@ -11,7 +11,6 @@ import {
   type RefObject,
   type CSSProperties,
   type ComponentPropsWithoutRef,
-  type KeyboardEvent,
   type ReactNode,
 } from "react";
 import { type ScopedThreadRef, type ThreadId } from "@t3tools/contracts";
@@ -76,7 +75,6 @@ export type ThreadToastData = Pick<
     | "secondary";
   expandableContent?: ReactNode;
   expandableLabels?: { expand?: string; collapse?: string };
-  expandableDescriptionTrigger?: boolean;
   actionLayout?: "inline" | "stacked-end";
   actionVariant?:
     | "default"
@@ -262,83 +260,20 @@ function ToastDescriptionAndExpandable({
 }) {
   const expandableContent = toastData?.expandableContent;
   const labels = toastData?.expandableLabels ?? {};
-  const descriptionTrigger = toastData?.expandableDescriptionTrigger ?? false;
 
   const descriptionClassName = cn(
     "min-w-0 select-text wrap-break-word text-muted-foreground",
     errorDescriptionClampClass(toastType, toastDescription),
   );
-  const [open, setOpen] = useState(false);
 
   if (!expandableContent) {
     return <Toast.Description className={descriptionClassName} data-slot="toast-description" />;
   }
 
-  if (!descriptionTrigger) {
-    return (
-      <>
-        <Toast.Description className={descriptionClassName} data-slot="toast-description" />
-        <ToastExpandableSection labels={labels}>{expandableContent}</ToastExpandableSection>
-      </>
-    );
-  }
-
-  const expandLabel = labels.expand ?? t("Show details");
-  const collapseLabel = labels.collapse ?? t("Hide details");
-
-  const toggle = () => setOpen((v) => !v);
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      toggle();
-    }
-  };
-
   return (
     <>
-      <SharedTooltipTrigger
-        render={
-          <div
-            aria-label={open ? collapseLabel : expandLabel}
-            aria-expanded={open}
-            className={cn(
-              "group flex min-w-0 w-full cursor-pointer select-none items-start gap-1.5 rounded-sm text-left outline-none ring-offset-background",
-              "transition-colors hover:bg-muted/40",
-              "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
-            )}
-            onClick={toggle}
-            onKeyDown={onKeyDown}
-            role="button"
-            tabIndex={0}
-          />
-        }
-        label={open ? collapseLabel : expandLabel}
-      >
-        <div className="min-w-0 flex-1">
-          <Toast.Description
-            className={cn(
-              "min-w-0 select-none wrap-break-word text-muted-foreground",
-              errorDescriptionClampClass(toastType, toastDescription),
-              "underline-offset-2 decoration-muted-foreground/60 group-hover:underline",
-            )}
-            data-slot="toast-description"
-          />
-        </div>
-        {open ? (
-          <ChevronUpIcon
-            aria-hidden
-            className="size-3.5 h-lh shrink-0 text-muted-foreground opacity-80"
-            strokeWidth={2.25}
-          />
-        ) : (
-          <ChevronDownIcon
-            aria-hidden
-            className="size-3.5 h-lh shrink-0 text-muted-foreground opacity-80"
-            strokeWidth={2.25}
-          />
-        )}
-      </SharedTooltipTrigger>
-      {open ? <div className={toastExpandablePanelClassName}>{expandableContent}</div> : null}
+      <Toast.Description className={descriptionClassName} data-slot="toast-description" />
+      <ToastExpandableSection labels={labels}>{expandableContent}</ToastExpandableSection>
     </>
   );
 }

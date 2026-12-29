@@ -40,6 +40,8 @@ commits, changing nothing.
   only product text says T3.CodeShip.
 - Model-facing text (agent instructions, MCP tool descriptions, prompts) stays English; check
   `evals/README.md` when it changes.
+- A file the fork deleted stays deleted. Before you settle a modify/delete conflict, read why it went:
+  `git log -1 --diff-filter=D -- <file>`. Upstream's later edits to it are no reason to restore it.
 - `apps/server/src/persistence/Migrations/` is upstream's alone. A fork migration found there is
   moved into `CodeShipMigrations/` with an upgrade step, never renumbered: the migrator skips every
   id up to the highest recorded one.

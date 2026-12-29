@@ -27,11 +27,6 @@ vi.mock("../../../packages/client-runtime/src/connection/driver.ts", async (impo
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 const cases: Array<readonly [UiFixtureStateName, UiFixtureTheme]> = UI_FIXTURE_STATE_NAMES.flatMap(
   (state) => UI_FIXTURE_THEMES.map((theme) => [state, theme] as const),
 );

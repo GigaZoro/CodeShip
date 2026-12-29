@@ -82,7 +82,7 @@ describe("withNoticeLog", () => {
   it("keeps only the last notices once the log is full", () => {
     const { log, manager } = setup();
     for (let index = 0; index < NOTICE_LOG_CAPACITY + 5; index += 1) {
-      manager.add({ title: `Notice ${index}`, data: { source: "slow-rpc" } });
+      manager.add({ title: `Notice ${index}`, data: { source: "host-freeze" } });
     }
     const snapshot = log.getSnapshot();
     expect([snapshot.length, snapshot[0]?.title, snapshot.at(-1)?.title]).toEqual([
@@ -119,8 +119,8 @@ describe("withNoticeLog", () => {
 
   it("never merges a quiet notice into a toast or a toast into the log", () => {
     const { log, manager } = setup();
-    manager.add({ title: "Slow", data: { source: "slow-rpc", quiet: true } });
-    manager.add({ title: "Slow", data: { source: "slow-rpc" } });
+    manager.add({ title: "Slow", data: { source: "host-freeze", quiet: true } });
+    manager.add({ title: "Slow", data: { source: "host-freeze" } });
     expect(log.getSnapshot().map((record) => record.delivery)).toEqual(["toast", "activity-log"]);
   });
 
@@ -203,8 +203,11 @@ describe("withNoticeLog", () => {
 
   it("sends quiet notices to the activity log instead of the toast stack", () => {
     const { log, manager, calls } = setup();
-    const id = manager.add({ title: "Slow request", data: { source: "slow-rpc", quiet: true } });
-    manager.update(id, { title: "Slow request (12s)" });
+    const id = manager.add({
+      title: "Machine paused",
+      data: { source: "host-freeze", quiet: true },
+    });
+    manager.update(id, { title: "Machine answers again" });
     manager.close(id);
     expect({
       calls,
@@ -213,7 +216,7 @@ describe("withNoticeLog", () => {
         .map(({ delivery, title, outcome }) => ({ delivery, title, outcome })),
     }).toEqual({
       calls: [],
-      record: [{ delivery: "activity-log", title: "Slow request (12s)", outcome: "closed" }],
+      record: [{ delivery: "activity-log", title: "Machine answers again", outcome: "closed" }],
     });
   });
 
@@ -282,7 +285,7 @@ describe("withNoticeLog", () => {
       data: { source: "project-clone", quiet: true },
     });
     for (let index = 0; index < NOTICE_LOG_CAPACITY; index += 1) {
-      manager.close(manager.add({ title: `Done ${index}`, data: { source: "slow-rpc" } }));
+      manager.close(manager.add({ title: `Done ${index}`, data: { source: "host-freeze" } }));
     }
     expect([log.getSnapshot().length, log.get("ongoing")?.outcome]).toEqual([
       NOTICE_LOG_CAPACITY,
@@ -295,7 +298,7 @@ describe("activityLogEntries", () => {
   it("lists ongoing entries first, newest first, and hides what Clear resolved cleared", () => {
     const { log, manager, advance, clock } = setup();
     const quiet = (title: string, id?: string) =>
-      manager.add({ ...(id ? { id } : {}), title, data: { source: "slow-rpc", quiet: true } });
+      manager.add({ ...(id ? { id } : {}), title, data: { source: "host-freeze", quiet: true } });
     const titles = () => activityLogEntries(log.getSnapshot()).map((record) => record.title);
 
     quiet("Cloning", "clone");
@@ -322,16 +325,16 @@ describe("activityLogEntries", () => {
 describe("summarizeNoticeEmitters", () => {
   it("ranks sources by notices shown, repeats included, and counts their outcomes", () => {
     const { log, manager, advance } = setup();
-    manager.add({ title: "Slow", data: { source: "slow-rpc", quiet: true } });
-    manager.add({ title: "Slow", data: { source: "slow-rpc", quiet: true } });
-    manager.add({ title: "Slow 2", data: { source: "slow-rpc", quiet: true } });
+    manager.add({ title: "Slow", data: { source: "host-freeze", quiet: true } });
+    manager.add({ title: "Slow", data: { source: "host-freeze", quiet: true } });
+    manager.add({ title: "Slow 2", data: { source: "host-freeze", quiet: true } });
     advance(1_000);
     const guide = manager.add({ title: "Ready", data: { source: "guide-run" } });
     log.markClicked(guide);
     manager.close(guide);
     expect(summarizeNoticeEmitters(log.getSnapshot())).toEqual([
       {
-        source: "slow-rpc",
+        source: "host-freeze",
         shown: 3,
         toasts: 0,
         logged: 3,

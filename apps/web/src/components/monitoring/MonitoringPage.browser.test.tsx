@@ -50,11 +50,6 @@ vi.mock(
   },
 );
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 const NO_TIME = {
   agentMs: 0,
   commandMs: 0,

@@ -23,7 +23,6 @@ export type NoticeSource =
   | "permission-update"
   | "project-clone"
   | "security-kill"
-  | "slow-rpc"
   | "thread-incident"
   | "thread-notification";
 
@@ -37,7 +36,6 @@ export interface NoticeData {
   threadId?: string | null;
   /** Identifies a thread notice for coalescing and logging without scoping toast visibility to that route. */
   noticeThreadKey?: string | null;
-  expandableContent?: ReactNode;
 }
 
 export type NoticeDelivery = "toast" | "activity-log";
@@ -58,7 +56,6 @@ export interface NoticeRecord {
   readonly title: ReactNode;
   readonly description: ReactNode;
   readonly actionProps: ComponentPropsWithoutRef<"button"> | undefined;
-  readonly expandableContent: ReactNode;
   readonly firstAt: number;
   readonly lastAt: number;
   readonly count: number;
@@ -201,7 +198,6 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
         title: options.title,
         description: options.description,
         actionProps: options.actionProps,
-        expandableContent: options.data?.expandableContent,
         firstAt: existing?.firstAt ?? at,
         lastAt: at,
         count: 1,
@@ -254,9 +250,6 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
         ...(Object.hasOwn(updates, "description") ? { description: updates.description } : {}),
         ...(Object.hasOwn(updates, "type") ? { type: updates.type ?? record.type } : {}),
         ...(Object.hasOwn(updates, "actionProps") ? { actionProps: updates.actionProps } : {}),
-        ...(updates.data && Object.hasOwn(updates.data, "expandableContent")
-          ? { expandableContent: updates.data.expandableContent }
-          : {}),
       });
       notify();
     },
@@ -382,11 +375,7 @@ export function withNoticeLog<Data extends NoticeData>(
                 title: record.title,
                 description: record.description,
                 actionProps: record.actionProps,
-                data: {
-                  source: record.source,
-                  quiet: true,
-                  expandableContent: record.expandableContent,
-                },
+                data: { source: record.source, quiet: true },
               } as ToastObject<T>)
             : updates;
         log.updateDisplay(id, resolved as ToastManagerUpdateOptions<NoticeData>);

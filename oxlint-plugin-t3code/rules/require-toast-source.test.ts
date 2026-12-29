@@ -19,7 +19,7 @@ describe("t3code/require-toast-source", () => {
       declare const toastManager: { add(options: object): string };
       declare const anchoredToastManager: { add(options: object): string };
       declare function stackedThreadToast<T>(options: T): T;
-      toastManager.add({ type: "info", title: "a", data: { source: "slow-rpc" } });
+      toastManager.add({ type: "info", title: "a", data: { source: "security-kill" } });
       anchoredToastManager.add(stackedThreadToast({ title: "b", data: { source: "guide-run" } }));
       const options = { title: "c", data: { source: "host-freeze" } };
       toastManager.add(options);

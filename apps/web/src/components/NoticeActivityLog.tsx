@@ -75,11 +75,6 @@ function ActivityEntry({ record, isNew }: { record: NoticeRecord; isNew: boolean
         {record.description ? (
           <div className="text-muted-foreground text-xs">{record.description}</div>
         ) : null}
-        {record.expandableContent ? (
-          <div className="max-h-32 overflow-auto rounded-md bg-muted/50 p-2 text-xs">
-            {record.expandableContent}
-          </div>
-        ) : null}
         <div className="flex items-center gap-2 text-muted-foreground text-xs">
           <span>{outcomeLabel(record)}</span>
           {record.count > 1 ? (
@@ -106,9 +101,9 @@ function ActivityEntry({ record, isNew }: { record: NoticeRecord; isNew: boolean
 }
 
 /**
- * Background notices that do not need the user now (slow requests, host recoveries, clone
- * progress) land here instead of the toast stack. No live region: the toast stack announces
- * what matters, and these would only interrupt.
+ * Background notices that do not need the user now (host recoveries, clone progress) land here
+ * instead of the toast stack. No live region: the toast stack announces what matters, and these
+ * would only interrupt.
  */
 export function NoticeActivityLog({ onBackdrop }: { onBackdrop: boolean }) {
   const entries = useActivityEntries();
@@ -179,7 +174,7 @@ export function NoticeActivityLog({ onBackdrop }: { onBackdrop: boolean }) {
           </ul>
         ) : (
           <p className="py-3 text-muted-foreground text-xs">
-            {t("Background updates such as slow requests and clone progress show here.")}
+            {t("Background updates such as clone progress show here.")}
           </p>
         )}
       </PopoverPopup>
