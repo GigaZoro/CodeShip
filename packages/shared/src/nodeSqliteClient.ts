@@ -230,10 +230,6 @@ const hasLargeBinding = (params: ReadonlyArray<unknown>): boolean => {
 // A reader refuses a database outside WAL mode with this code; retrying cannot change that.
 const NOT_WAL = "ERR_SQLITE_NOT_WAL";
 
-// `run` steps once, but a PRAGMA without columns can still have a step for each unit of work:
-// incremental_vacuum(100) would free one page. `exec` steps to the end.
-const PRAGMA_STATEMENT = /^\s*PRAGMA\b/i;
-
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -328,14 +324,12 @@ parentPort.on("message", (request) => {
       }
       if (pendingBatch) Atomics.wait(received, 0, 0);
       parentPort.postMessage({ id, rows });
-    } else if (!raw && ${PRAGMA_STATEMENT}.test(sql)) {
-      db.exec(sql);
-      parentPort.postMessage({ id, rows: [] });
+    } else if (raw) {
+      parentPort.postMessage({ id, rows: statement.run(...params) });
     } else {
-      // A discarded result is read as BigInt: see the same line in the in-process client.
-      if (!raw) statement.setReadBigInts(true);
-      const result = statement.run(...params);
-      parentPort.postMessage({ id, rows: raw ? result : [] });
+      // See the same lines in the in-process client.
+      if (sql !== "ROLLBACK" || db.isTransaction) statement.all(...params);
+      parentPort.postMessage({ id, rows: [] });
     }
   } catch (error) {
     // A step that throws leaves its statement active; an active write blocks every later COMMIT.
@@ -1012,18 +1006,16 @@ const make = Effect.fn("makeWithDatabase")(function* (
             arrays = mode === "values";
             if (arrays) statement.setReturnArrays(true);
             result = Exit.succeed(statement.all(...(params as any)));
-          } else if (mode !== "raw" && PRAGMA_STATEMENT.test(sql)) {
-            db.exec(sql);
-            result = Exit.succeed([]);
-          } else {
-            // `run` reports the connection's last insert rowid even for BEGIN. One above 2^53
-            // throws on conversion after the statement already took effect, so a discarded
-            // result is read as BigInt.
-            if (mode !== "raw") statement.setReadBigInts(true);
+          } else if (mode === "raw") {
             const value = statement.run(...(params as any));
-            result = Exit.succeed(
-              mode === "raw" ? (value as unknown as ReadonlyArray<unknown>) : [],
-            );
+            result = Exit.succeed(value as unknown as ReadonlyArray<unknown>);
+          } else {
+            // `run` steps once, but a PRAGMA without columns has a step for each unit of work, and it
+            // reports the last insert rowid even for BEGIN, which throws above 2^53.
+            // SQLite may have rolled back itself, as on a full disk: a failing ROLLBACK would hide
+            // that error. ROLLBACK TO still fails, so no outer transaction goes on half undone.
+            if (sql !== "ROLLBACK" || db.isTransaction) statement.all(...(params as any));
+            result = Exit.succeed([]);
           }
         } catch (cause) {
           result = Exit.fail(
