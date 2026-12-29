@@ -12,7 +12,6 @@ import {
   ResourceMonitorCommand as ResourceMonitorCommandSchema,
   ResourceMonitorEvent as ResourceMonitorEventSchema,
 } from "@t3tools/contracts/resourceTelemetry";
-import { protectStart } from "@t3tools/shared/protectedStart";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -604,16 +603,13 @@ export const make = Effect.fn("resourceTelemetry.nativeTelemetryClient.make")(fu
         killSignal: "SIGTERM",
         forceKillAfter: Duration.seconds(2),
       });
-      const handle = yield* Effect.acquireRelease(
-        spawner
-          .spawn(command)
-          .pipe(
-            Effect.mapError(
-              (cause) => new NativeTelemetrySpawnFailed({ path: executablePath, cause }),
-            ),
+      const handle = yield* spawner
+        .spawn(command)
+        .pipe(
+          Effect.mapError(
+            (cause) => new NativeTelemetrySpawnFailed({ path: executablePath, cause }),
           ),
-        (child) => child.kill().pipe(Effect.ignore),
-      ).pipe(protectStart);
+        );
       yield* Ref.update(state, (current) => ({
         ...current,
         status: "starting" as const,

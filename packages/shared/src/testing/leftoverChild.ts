@@ -63,6 +63,11 @@ export const processPipe = Effect.gen(function* () {
   };
 });
 
+/** JavaScript of a process that ignores SIGTERM and holds the `processPipe` at `path`, until that is closed. */
+export const ignoringSigterm = (path: string) =>
+  "process.on('SIGTERM', () => {});" +
+  ` const s = require('node:net').connect(${JSON.stringify(path)}, () => s.write(String(process.pid)));`;
+
 /**
  * A leader that starts a child and exits at once, or with `untilInputEnds` once its stdin ends; the
  * child would run for 5 minutes, past every test's timeout. It holds a `processPipe`, and with

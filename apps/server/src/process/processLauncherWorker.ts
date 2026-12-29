@@ -11,8 +11,8 @@ export interface LauncherSpawnRequest {
 }
 
 /**
- * `ping` asks for an `alive`. `exits-read` tells that the last `exits` was read. `stop` ends the
- * launcher and every command it runs.
+ * `ping` asks for an `alive`. `exits-read` tells that the last `exits` was read, so that what those
+ * commands left behind is the server's to end. `stop` ends the launcher and every command it runs.
  */
 export interface LauncherSignal {
   readonly type: "ping" | "exits-read" | "stop";
@@ -74,18 +74,25 @@ export function runProcessLauncher(): void {
     process.exitCode = 1;
     return;
   }
+  // Those that run, and those that ended but left others in their process group, until the server has
+  // read of that end: before then, only this process may know of the group.
   const children = new Map<number, NodeChildProcess.ChildProcess>();
+
+  /** Signals the process group that a command leads. Tells whether it has one with anybody in it. */
+  const signalGroup = ({ pid }: NodeChildProcess.ChildProcess, signal: NodeJS.Signals | 0) => {
+    try {
+      // oxlint-disable-next-line t3code/no-raw-process-group-signal -- a command that ended is kept only while others hold the number of its group
+      return process.kill(-pid!, signal);
+    } catch {
+      return false;
+    }
+  };
 
   // Group signals target the server; this process exits when the server's channel closes.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
   const stop = () => {
     for (const child of children.values()) {
-      try {
-        // oxlint-disable-next-line t3code/no-raw-process-group-signal -- worker deletes each child on exit, so its leader still owns the group
-        process.kill(-child.pid!, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
+      if (!signalGroup(child, "SIGKILL")) child.kill("SIGKILL");
     }
     process.exit(0);
   };
@@ -100,10 +107,11 @@ export function runProcessLauncher(): void {
   // One message at a time, so that a server that reads nothing leaves room for a command's pid: one
   // that does not fit waits in this process, and is lost if it dies.
   const exits: Array<LauncherExit> = [];
-  let areExitsUnread = false;
+  let unread: ReadonlyArray<LauncherExit> = [];
   const reportExits = () => {
-    areExitsUnread = exits.length > 0;
-    if (areExitsUnread) send({ type: "exits", exits: exits.splice(0, EXITS_PER_MESSAGE) });
+    for (const { id } of unread) children.delete(id);
+    unread = exits.splice(0, EXITS_PER_MESSAGE);
+    if (unread.length > 0) send({ type: "exits", exits: unread });
   };
 
   const start = ({ id, command, args, options }: LauncherSpawnRequest) => {
@@ -144,9 +152,9 @@ export function runProcessLauncher(): void {
     }, SERVER_CHECK_MS);
     send({ type: "spawn", id }, () => clearInterval(serverCheck));
     child.once("exit", (code, signal) => {
-      children.delete(id);
+      if (!signalGroup(child, 0)) children.delete(id);
       exits.push({ id, code, signal });
-      if (!areExitsUnread) reportExits();
+      if (unread.length === 0) reportExits();
     });
   };
 

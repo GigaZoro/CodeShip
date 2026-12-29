@@ -1,0 +1,81 @@
+import { assert, describe } from "@effect/vitest";
+
+import { createOxlintRuleHarness } from "../test/utils.ts";
+
+const rule = createOxlintRuleHarness("t3code/no-unbounded-kill");
+
+describe("t3code/no-unbounded-kill", () => {
+  rule.valid(
+    "allows a kill with a limit, by force, or with options it cannot read",
+    `
+      const byForce = "SIGKILL";
+      export const stop = Effect.gen(function* () {
+        yield* handle.kill({ killSignal: "SIGTERM", forceKillAfter: "1 second" });
+        yield* handle.kill({ forceKillAfter }).pipe(Effect.ignore);
+        yield* handle.kill({ killSignal: "SIGKILL" });
+        yield* handle.kill({ killSignal: byForce });
+        yield* handle.kill(options);
+        yield* handle.kill({ ...options });
+        yield* agentScope.kill(threadId);
+      });
+    `,
+  );
+
+  rule.valid(
+    "leaves the kill of a Node process alone",
+    `
+      child.kill();
+      const killed = child.kill();
+      export const kill = () => child.kill();
+      export const port = { kill: () => child.kill("SIGTERM") };
+      export const timer = setTimeout(() => child.kill(), 1_000);
+      export const stop = Effect.sync(() => child.kill()).pipe(Effect.asVoid);
+      export const scoped = Effect.acquireRelease(start, () =>
+        Effect.sync(() => {
+          child.kill();
+        }),
+      );
+      export const closed = Effect.callback((resume) => {
+        child.once("close", () => resume(Effect.void));
+        child.kill();
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports the release that repeats the spawner's own without its limit",
+    `
+      export const start = Effect.acquireRelease(spawner.spawn(command), (child) =>
+        child.kill().pipe(Effect.ignore),
+      );
+    `,
+    (output) => {
+      assert.match(output, /forceKillAfter/);
+    },
+  );
+
+  rule.invalid(
+    "reports a release that is the kill itself",
+    `
+      export const start = Effect.acquireRelease(spawner.spawn(command), (child) => child.kill());
+    `,
+  );
+
+  rule.invalid(
+    "reports a kill in a generator",
+    `
+      export const stop = Effect.gen(function* () {
+        yield* handle.kill({ killSignal: "SIGTERM" });
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports a kill that a step runs as an option",
+    `
+      export const wait = handle.exitCode.pipe(
+        Effect.timeoutOrElse({ duration: "5 seconds", orElse: () => handle.kill() }),
+      );
+    `,
+  );
+});

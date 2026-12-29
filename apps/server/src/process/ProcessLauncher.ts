@@ -279,8 +279,12 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
           const child = launcher.children.get(id);
           launcher.children.delete(id);
           if (child === undefined || child.settled) continue;
-          if (child.started) child.exit(code, signal);
-          else child.fail(new Error(NOT_HANDED_OVER));
+          if (child.started) {
+            child.exit(code, signal);
+            continue;
+          }
+          child.end();
+          child.fail(new Error(NOT_HANDED_OVER));
         }
         syncRef(launcher);
         return;
@@ -511,7 +515,6 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
   );
 });
 
-/** Replaces the ChildProcessSpawner in context, on Linux. */
 /** The server's one spawner: memoized, so every build site shares a single launcher. */
 export const layerServer = Layer.effectContext(make()).pipe(
   Layer.provide(NonBlockingSpawner.layer),

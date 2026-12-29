@@ -2,7 +2,6 @@ import type { AgentMessage, InteractionUpdate, RunResult, SteerAckOutcome } from
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { protectStart } from "@t3tools/shared/protectedStart";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -184,33 +183,27 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           shared: true,
         });
 
-        const handle = yield* Scope.provide(
-          Effect.acquireRelease(
-            spawner.spawn(
-              ChildProcess.make(wrapped.command, wrapped.args, {
-                stdin: { stream: "pipe", endOnDone: false },
-                stdout: "pipe",
-                stderr: "pipe",
-                env,
-                killSignal: "SIGTERM",
-                forceKillAfter: WORKER_EXIT_TIMEOUT,
-              }),
-            ),
-            (child) =>
-              child
-                .kill()
-                .pipe(
-                  Effect.ignore,
-                  Effect.andThen(
-                    wrapped.unit === undefined ? Effect.void : agentScope.stop(wrapped.unit),
-                  ),
-                ),
-          ).pipe(protectStart),
-          workerScope,
-        ).pipe(
-          Effect.onError(() => teardownScope()),
-          Effect.mapError((cause) => toRunnerError("worker.spawn", cause)),
-        );
+        // Finalizers run in reverse order: reap detached work after terminating the worker.
+        if (wrapped.unit !== undefined) {
+          yield* Scope.addFinalizer(workerScope, agentScope.stop(wrapped.unit));
+        }
+
+        const handle = yield* spawner
+          .spawn(
+            ChildProcess.make(wrapped.command, wrapped.args, {
+              stdin: { stream: "pipe", endOnDone: false },
+              stdout: "pipe",
+              stderr: "pipe",
+              env,
+              killSignal: "SIGTERM",
+              forceKillAfter: WORKER_EXIT_TIMEOUT,
+            }),
+          )
+          .pipe(
+            Scope.provide(workerScope),
+            Effect.onError(() => teardownScope()),
+            Effect.mapError((cause) => toRunnerError("worker.spawn", cause)),
+          );
 
         if (launch.registerProcess !== undefined) {
           const unregister = yield* Effect.try({

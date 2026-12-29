@@ -4,12 +4,15 @@ import { ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { beforeStart } from "@t3tools/shared/protectedStart";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { ignoringSigterm, processPipe } from "@t3tools/shared/testing/leftoverChild";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
@@ -641,6 +644,46 @@ describe("CursorAgentSdkProcessRunner", () => {
         assert.isFalse(hasStarted);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(isWindowsHost)(
+    "ends a worker that ignores SIGTERM when the server stops, and then its unit",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const pipe = yield* processPipe;
+          const executable = yield* HostProcess.ExecutablePath;
+          const stoppedUnits: Array<string> = [];
+          const server = yield* Scope.fork(yield* Effect.scope);
+          const runner = yield* CursorAgentSdkProcessRunner.makeCursorAgentSdkProcessRunner({
+            resolveLaunch: Effect.succeed({
+              command: executable,
+              args: ["-e", ignoringSigterm(pipe.path)],
+            }),
+            protocolLoggerFor: () => undefined,
+          }).pipe(
+            Effect.provideService(AgentScope, {
+              ...AgentScope.defaultValue(),
+              wrap: ({ command, args, name }) =>
+                Effect.succeed({ command, args, unit: `unit-${name}` }),
+              // Stopped before the worker has ended, the unit would never be.
+              stop: (unit) =>
+                Effect.andThen(
+                  pipe.ended,
+                  Effect.sync(() => stoppedUnits.push(unit)),
+                ),
+            }),
+            Scope.provide(server),
+          );
+          yield* Effect.forkScoped(Effect.exit(runner.open(openInput)));
+          yield* pipe.started;
+
+          // Detached, as a worker that does not end would hold up the end of this test too.
+          yield* Fiber.join(yield* Effect.forkDetach(Scope.close(server, Exit.void)));
+
+          assert.deepEqual(stoppedUnits, ["unit-cursor-sdk"]);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.live("forwards cancel and runs textGenerate in a disposable child process", () =>

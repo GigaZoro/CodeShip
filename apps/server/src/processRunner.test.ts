@@ -349,15 +349,25 @@ describe("runProcess", () => {
 // The server's spawner stack, as server.ts builds it.
 const layerLaunched = ProcessRunner.layer.pipe(Layer.provide(ProcessLauncher.layerServer));
 
-/** The spawner of a launcher that starts now, such as after `replaceHelper`. */
-const buildLauncher = Effect.map(
-  Layer.build(ProcessLauncher.layerServer),
-  Context.get(ChildProcessSpawner.ChildProcessSpawner),
-);
-
 const require = NodeModule.createRequire(import.meta.url);
 const childProcess: typeof NodeChildProcess = require("node:child_process");
 const { promises } = NodeFS;
+
+/**
+ * The spawner of a launcher that starts now, such as after `replaceHelper`. Effect's own checks keep
+ * the function that Node had when they were loaded, so they first ask the one that a test replaced.
+ */
+const buildLauncher = Layer.build(ProcessLauncher.layerServer).pipe(
+  Effect.map(Context.get(ChildProcessSpawner.ChildProcessSpawner)),
+  Effect.updateService(FileSystem.FileSystem, (fs) => ({
+    ...fs,
+    access: (path, options) =>
+      Effect.andThen(
+        Effect.promise(() => promises.access(path).catch(() => {})),
+        fs.access(path, options),
+      ),
+  })),
+);
 
 /** Replaces a function of a Node module for all who import it, until the scope closes. */
 const replaceBuiltin = <Module extends object, Name extends keyof Module>(
@@ -502,9 +512,14 @@ const interceptRequests = (
     write(request, () => send(request, callback as never), callback)) as typeof helper.send;
 };
 
-const makeFifo = Effect.fnUntraced(function* () {
+/** Named without symlinks, as a command that runs in it names it, wherever TMPDIR leads. */
+const makeTempFolder = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const fifo = `${yield* fs.makeTempDirectoryScoped()}/fifo`;
+  return yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+});
+
+const makeFifo = Effect.fnUntraced(function* () {
+  const fifo = `${yield* makeTempFolder}/fifo`;
   NodeChildProcess.execFileSync("mkfifo", [fifo]);
   return fifo;
 });
@@ -583,6 +598,8 @@ const makeWatchedCommand = Effect.fnUntraced(function* (options: ChildProcess.Co
       ["-c", `exec 3>"$0"; echo running >&3; exec cat "$1"`, fifo, lease.fifo],
       options,
     ),
+    /** Ends one of these commands, which first prints `lastWords`. */
+    end: (lastWords: string) => Effect.sync(() => lease.end(lastWords)),
     /** Waits until `count` more of these commands run. */
     waitForRunning: (count: number) =>
       Effect.replicateEffect(Effect.promise(nextLine), count, { discard: true }),
@@ -591,6 +608,24 @@ const makeWatchedCommand = Effect.fnUntraced(function* (options: ChildProcess.Co
       Effect.sync(() => NodeFS.closeSync(NodeFS.openSync(fifo, "r+"))),
       Deferred.await(gone),
     ),
+  };
+});
+
+/**
+ * A command that starts a watched one in its own process group. It ends once `leave` says so, and
+ * leaves that one behind.
+ */
+const makeLeavingCommand = Effect.fnUntraced(function* () {
+  const { command, ...leftBehind } = yield* makeWatchedCommand({});
+  const lease = yield* makeLease();
+  return {
+    ...leftBehind,
+    command: ChildProcess.make(
+      "sh",
+      ["-c", `"$@" & read -r _ <"$0"`, lease.fifo, command.command, ...command.args],
+      { detached: true },
+    ),
+    leave: Effect.sync(() => lease.end("\n")),
   };
 });
 
@@ -645,6 +680,27 @@ const makeReport = Effect.fnUntraced(function* () {
   };
 });
 
+/** A helper started with `argument` tells `heard` of each command whose end it has handled. */
+const makeEndWatch = Effect.fnUntraced(function* () {
+  const fifo = yield* makeFifo();
+  const { nextLine } = createLineReader(yield* readFifo(fifo));
+  return {
+    argument: `--import=data:text/javascript,${encodeURIComponent(`
+      import childProcess from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const { spawn } = childProcess;
+      childProcess.spawn = (...input) => {
+        const child = spawn(...input);
+        // The helper listens for it too, but only from later on.
+        child.on("exit", () => setImmediate(() => writeFileSync("${fifo}", "ended\\n")));
+        return child;
+      };
+      syncBuiltinESMExports();`)}`,
+    heard: Effect.promise(nextLine),
+  };
+});
+
 /** Starts a helper that cannot write messages of type `failing`, or of the one it is sent later. */
 const failingWrites = (failing?: string) =>
   `--import=data:text/javascript,${encodeURIComponent(`
@@ -658,44 +714,23 @@ const failingWrites = (failing?: string) =>
   };`)}`;
 
 /**
- * Holds up every check of `slow`, which comes before a start, until `finish` or the end of the test:
- * all launchers of this process share the few checks that can run at once.
+ * A folder whose every check, which comes before a start in it, is held up until `finish` or the end
+ * of the test: all launchers of this process share the few checks that can run at once.
  */
-const makeSlowCheck = Effect.fnUntraced(function* (slow: string) {
+const makeSlowFolder = Effect.gen(function* () {
+  const cwd = yield* makeTempFolder;
   const begun = Deferred.makeUnsafe<void>();
   const finished = Promise.withResolvers<void>();
   yield* releaseWithTest(finished.resolve);
   const { access } = promises;
-  const holdUp = async (path: unknown) => {
-    if (path !== slow) return;
-    Deferred.doneUnsafe(begun, Exit.void);
-    await finished.promise;
-  };
   yield* replaceBuiltin(promises, "access", async (path, mode) => {
-    await holdUp(path);
+    if (path === cwd) {
+      Deferred.doneUnsafe(begun, Exit.void);
+      await finished.promise;
+    }
     return access(path, mode);
   });
-  return {
-    begun: Deferred.await(begun),
-    finish: Effect.sync(finished.resolve),
-    /** Effect's own checks, which keep the function that Node had when they were loaded. */
-    slowDown: (fs: FileSystem.FileSystem): FileSystem.FileSystem => ({
-      ...fs,
-      access: (path, options) =>
-        Effect.andThen(
-          Effect.promise(() => holdUp(path)),
-          fs.access(path, options),
-        ),
-    }),
-  };
-});
-
-/** Holds up the look-up of a command, which comes before its start, until `finish`. */
-const makeSlowLookup = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const command = `${yield* fs.makeTempDirectoryScoped()}/slow-to-find`;
-  yield* fs.writeFileString(command, "#!/bin/sh\necho $PPID\n", { mode: 0o755 });
-  return { command, ...(yield* makeSlowCheck(command)) };
+  return { cwd, begun: Deferred.await(begun), finish: Effect.sync(finished.resolve) };
 });
 
 /**
@@ -740,6 +775,9 @@ const holdGroups = (launched: Spawner) =>
     ),
     Context.get(ChildProcessSpawner.ChildProcessSpawner),
   );
+
+/** A command that only its start finds missing: `env` cannot start it, so nothing looks for it. */
+const missing = ChildProcess.make("/t3code=missing");
 
 /** Runs `true` as the server's own child, which waits for no helper. */
 const runWithoutHelper = ({ exitCode }: Spawner) =>
@@ -805,8 +843,8 @@ const giveUp = Effect.fnUntraced(function* <A, E>(
   return hasLeft;
 });
 
-/** Ends the helper while a command, which prints its parent's pid, is looked up. */
-const loseHelperInLookup = Effect.fnUntraced(function* ({
+/** Ends the helper while the folder of a command, which prints its parent's pid, is checked. */
+const loseHelperInCheck = Effect.fnUntraced(function* ({
   lose,
   nextStarts = true,
 }: {
@@ -821,15 +859,17 @@ const loseHelperInLookup = Effect.fnUntraced(function* ({
     helper.once("disconnect", () => Deferred.doneUnsafe(lost, Exit.void));
     return helper;
   });
-  const lookup = yield* makeSlowLookup;
+  const folder = yield* makeSlowFolder;
   const spawner = yield* buildLauncher;
-  const parent = yield* Effect.forkScoped(spawner.string(ChildProcess.make(lookup.command)));
-  yield* lookup.begun;
+  const parent = yield* Effect.forkScoped(
+    spawner.string(ChildProcess.make("sh", ["-c", "echo $PPID"], { cwd: folder.cwd })),
+  );
+  yield* folder.begun;
   // Another command is not held up by that, and shows that the helper has started.
   yield* spawner.exitCode(ChildProcess.make("true"));
   lose(helpers[0]!);
   yield* Deferred.await(lost);
-  yield* lookup.finish;
+  yield* folder.finish;
   return { parent, helpers };
 });
 
@@ -860,14 +900,23 @@ const startThroughNext = Effect.fnUntraced(function* (
   return { handle, helpers };
 });
 
+interface WatchedCommand extends Effect.Success<ReturnType<typeof makeWatchedCommand>> {
+  readonly leave?: Effect.Effect<void>;
+}
+
 /** Runs a command of which the server has read nothing, not even its pid, until it is stopped. */
-const startUnread = Effect.fnUntraced(function* (options: ChildProcess.CommandOptions) {
-  const { command, gone, waitForRunning } = yield* makeWatchedCommand(options);
+const startUnread = Effect.fnUntraced(function* ({
+  command,
+  gone,
+  leave,
+  waitForRunning,
+}: WatchedCommand) {
   const report = yield* makeReport();
+  const ends = yield* makeEndWatch();
   const server = yield* Scope.fork(yield* Effect.scope);
   let helper!: NodeChildProcess.ChildProcess;
   yield* replaceHelper((start) => {
-    helper = start(report.argument);
+    helper = start(report.argument, ends.argument);
     interceptRequests(helper, (request, send) => {
       if (request.type !== "spawn") return send();
       channel.pause(helper);
@@ -880,6 +929,7 @@ const startUnread = Effect.fnUntraced(function* (options: ChildProcess.CommandOp
   const channel = yield* Scope.provide(makeChannelPause, server);
   yield* Effect.forkScoped(spawn(command), { startImmediately: true });
   yield* waitForRunning(yield* report.running);
+  if (leave !== undefined) yield* Effect.andThen(leave, ends.heard);
   return { helper, stopServer: Scope.close(server, Exit.void), gone };
 });
 
@@ -887,6 +937,21 @@ const startUnread = Effect.fnUntraced(function* (options: ChildProcess.CommandOp
 const ownGroupOrNot = [
   { where: "in its own process group", detached: true },
   { where: "in the server's process group", detached: false },
+];
+
+const whatIsStarted: ReadonlyArray<{
+  readonly what: string;
+  readonly make: Effect.Effect<
+    WatchedCommand,
+    PlatformError.PlatformError,
+    FileSystem.FileSystem | Scope.Scope
+  >;
+}> = [
+  ...ownGroupOrNot.map(({ where, detached }) => ({
+    what: `a command ${where}`,
+    make: makeWatchedCommand({ detached }),
+  })),
+  { what: "what a command left behind", make: makeLeavingCommand() },
 ];
 
 // A command's $PPID, which is the server's own pid if no helper started it.
@@ -930,15 +995,15 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("testLauncher", 
       hold: Effect.gen(function* () {
         const { spawn } = yield* buildLauncher;
         for (let check = 0; check < 2; check++) {
-          const lookup = yield* makeSlowLookup;
-          yield* Effect.forkScoped(spawn(ChildProcess.make(lookup.command)));
-          yield* lookup.begun;
+          const { cwd, begun } = yield* makeSlowFolder;
+          yield* Effect.forkScoped(spawn(ChildProcess.make("true", [], { cwd })));
+          yield* begun;
         }
       }),
     },
     {
       held: "the channel of the helper",
-      hold: startUnread({ detached: true }),
+      hold: Effect.flatMap(makeWatchedCommand({ detached: true }), startUnread),
     },
   ])("ends a stopped test that holds up $held", ({ hold }) =>
     Effect.gen(function* () {
@@ -1105,7 +1170,7 @@ describe("ProcessRunner.layer", () => {
         const fs = yield* FileSystem.FileSystem;
         const opened = yield* makeFifo();
         const lease = yield* makeLease();
-        const bin = yield* fs.makeTempDirectoryScoped();
+        const bin = yield* makeTempFolder;
         yield* fs.writeFileString(
           `${bin}/xdg-open`,
           `#!/bin/sh\nexec 3<"${lease.fifo}"; echo "$1" >"${opened}"; read -r _ <&3\n`,
@@ -1263,7 +1328,11 @@ describe("ProcessRunner.layer", () => {
         // A killed process stays a zombie until reaped, and a PID namespace's init may never reap it.
         const state = yield* fs.readFileString(`/proc/${descendant}/stat`).pipe(
           Effect.map((stat) => stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]),
-          Effect.orElseSucceed(() => "gone"),
+          // It can also end between the opening of that file and its reading.
+          Effect.catchIf(
+            ({ reason }) => /^(ENOENT|ESRCH)$/.test((reason.cause as NodeJS.ErrnoException).code!),
+            () => Effect.succeed("gone"),
+          ),
         );
 
         expect(["gone", "Z"]).toContain(state);
@@ -1422,7 +1491,7 @@ describe("ProcessRunner.layer", () => {
             [
               Effect.exit(ending.kill()),
               Effect.exit(spawner.spawn(ChildProcess.make("cat"))),
-              Effect.exit(spawner.spawn(ChildProcess.make("true", ["x".repeat(128 * 1024)]))),
+              Effect.exit(spawner.spawn(missing)),
             ],
             { concurrency: "unbounded" },
           );
@@ -1477,8 +1546,6 @@ describe("ProcessRunner.layer", () => {
         Effect.gen(function* () {
           const others = yield* makeWatchedCommand({ detached });
           const { command, gone, waitForRunning } = yield* makeWatchedCommand({ detached });
-          // Longer than the kernel takes a single argument.
-          const refusedCommand = ChildProcess.make("true", ["x".repeat(128 * 1024)]);
           const report = yield* makeReport();
           const helperGone = Deferred.makeUnsafe<void>();
           let helper!: NodeChildProcess.ChildProcess;
@@ -1502,7 +1569,7 @@ describe("ProcessRunner.layer", () => {
           const callers = yield* Scope.fork(yield* Effect.scope);
           yield* Effect.forEach(
             [
-              ...Array<ChildProcess.Command>(refused).fill(refusedCommand),
+              ...Array<ChildProcess.Command>(refused).fill(missing),
               ...Array<ChildProcess.Command>(3).fill(command),
             ],
             (each) =>
@@ -1531,10 +1598,10 @@ describe("ProcessRunner.layer", () => {
       { end: "dies", lose: die },
       { end: "hangs", lose: hang },
     ])(
-      "starts a command through the next helper when the helper $end during its look-up",
+      "starts a command through the next helper when the helper $end before its turn",
       ({ lose }) =>
         Effect.gen(function* () {
-          const { parent, helpers } = yield* loseHelperInLookup({ lose });
+          const { parent, helpers } = yield* loseHelperInCheck({ lose });
 
           expect(expectHelperPid(yield* Fiber.join(parent))).toBe(helpers[1]?.pid);
         }).pipe(testLauncher),
@@ -1542,7 +1609,7 @@ describe("ProcessRunner.layer", () => {
 
     it.live("starts a command itself when the next helper never starts", () =>
       Effect.gen(function* () {
-        const { parent } = yield* loseHelperInLookup({ lose: die, nextStarts: false });
+        const { parent } = yield* loseHelperInCheck({ lose: die, nextStarts: false });
 
         expect(Number(yield* Fiber.join(parent))).toBe(process.pid);
       }).pipe(testLauncher),
@@ -1560,8 +1627,9 @@ describe("ProcessRunner.layer", () => {
     );
 
     // Out of the order in which a helper writes, so nothing else would tell that it never started.
-    it.live("fails a command whose end is reported before its start", () =>
+    it.live("fails a command whose end is reported before its start, and ends what it left", () =>
       Effect.gen(function* () {
+        const { command, gone, leave, waitForRunning } = yield* makeLeavingCommand();
         let helper!: NodeChildProcess.ChildProcess;
         yield* replaceHelper((start) => {
           helper = start();
@@ -1572,11 +1640,42 @@ describe("ProcessRunner.layer", () => {
         });
         const { spawn } = yield* buildLauncher;
 
-        const spawning = yield* Effect.forkScoped(spawn(ChildProcess.make("true")), {
-          startImmediately: true,
-        });
+        const spawning = yield* Effect.forkScoped(spawn(command), { startImmediately: true });
+        yield* waitForRunning(1);
+        yield* leave;
 
         expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
+        yield* gone;
+      }).pipe(testLauncher),
+    );
+
+    // The number of its process group is anybody's once nothing is left in it.
+    it.live("leaves alone what a command left behind once the server has read of its end", () =>
+      Effect.gen(function* () {
+        const { command, end, leave, waitForRunning } = yield* makeLeavingCommand();
+        const helperGone = Deferred.makeUnsafe<void>();
+        let helper!: NodeChildProcess.ChildProcess;
+        yield* replaceHelper((start) => {
+          helper = start();
+          helper.on("exit", () => Deferred.doneUnsafe(helperGone, Exit.void));
+          return helper;
+        });
+        const { exitCode, spawn } = yield* buildLauncher;
+        const handle = yield* spawn(command);
+        const output = yield* Effect.forkScoped(Stream.mkString(Stream.decodeText(handle.stdout)), {
+          startImmediately: true,
+        });
+        yield* waitForRunning(1);
+        yield* leave;
+        expect(yield* handle.exitCode).toBe(0);
+        // Asked for after the helper was told that the server has read of that.
+        yield* exitCode(ChildProcess.make("true"));
+
+        helper.disconnect();
+        yield* Deferred.await(helperGone);
+        yield* end("still there");
+
+        expect(yield* Fiber.join(output)).toBe("still there");
       }).pipe(testLauncher),
     );
 
@@ -1584,20 +1683,17 @@ describe("ProcessRunner.layer", () => {
       // `env` cannot start the second, so its folder is checked just before its turn.
       it.live.each(["true", "a=b"])("does not start %s, whose folder is still checked", (command) =>
         Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const cwd = yield* fs.makeTempDirectoryScoped();
-          const folder = yield* makeSlowCheck(cwd);
+          const folder = yield* makeSlowFolder;
           const { asked } = yield* makeSlowHelper();
-          const launched = yield* buildLauncher.pipe(
-            Effect.updateService(FileSystem.FileSystem, folder.slowDown),
-          );
+          const launched = yield* buildLauncher;
           let hasSpawned = false;
           const onSpawn = () => {
             hasSpawned = true;
           };
-          const caller = yield* Effect.forkScoped(start({ launched, command, cwd, onSpawn }), {
-            startImmediately: true,
-          });
+          const caller = yield* Effect.forkScoped(
+            start({ launched, command, cwd: folder.cwd, onSpawn }),
+            { startImmediately: true },
+          );
           yield* folder.begun;
 
           const hasLeft = yield* giveUp(caller, launched, folder.finish);
@@ -1671,20 +1767,20 @@ describe("ProcessRunner.layer", () => {
         { where: "itself", options: { stderr: "inherit" as const } },
         { where: "that would be left running", options: {}, outlives: true },
       ])(
-        "starts no command $where whose look-up ends after that",
+        "starts no command $where whose folder is still checked",
         ({ options, outlives = false }) =>
           Effect.gen(function* () {
             const server = yield* Scope.fork(yield* Effect.scope);
-            const lookup = yield* makeSlowLookup;
+            const { cwd, begun, finish } = yield* makeSlowFolder;
             const { spawn } = yield* Scope.provide(buildLauncher, server);
             const spawning = yield* Effect.forkScoped(
-              spawn(ChildProcess.make(lookup.command, [], options)).pipe(
+              spawn(ChildProcess.make("true", [], { ...options, cwd })).pipe(
                 Effect.provideService(ProcessLauncher.OutlivesServer, outlives),
               ),
             );
-            yield* lookup.begun;
+            yield* begun;
             yield* Scope.close(server, Exit.void);
-            yield* lookup.finish;
+            yield* finish;
 
             expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
           }).pipe(testLauncher),
@@ -1778,13 +1874,9 @@ describe("ProcessRunner.layer", () => {
     describe("because of the folder of a command that `env` cannot start", () => {
       it.live("holds up no other command while the folder is checked", () =>
         Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const cwd = yield* fs.makeTempDirectoryScoped();
-          const folder = yield* makeSlowCheck(cwd);
-          const { exitCode, spawn } = yield* buildLauncher.pipe(
-            Effect.updateService(FileSystem.FileSystem, folder.slowDown),
-          );
-          yield* Effect.forkScoped(spawn(ChildProcess.make("a=b", [], { cwd })));
+          const folder = yield* makeSlowFolder;
+          const { exitCode, spawn } = yield* buildLauncher;
+          yield* Effect.forkScoped(spawn(ChildProcess.make("a=b", [], { cwd: folder.cwd })));
           yield* folder.begun;
 
           expect(yield* exitCode(ChildProcess.make("true"))).toBe(0);
@@ -1794,7 +1886,7 @@ describe("ProcessRunner.layer", () => {
       it.live("starts the command without a second check, which would hold up the others", () =>
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
-          const cwd = yield* fs.makeTempDirectoryScoped();
+          const cwd = yield* makeTempFolder;
           yield* fs.writeFileString(`${cwd}/a=b`, "#!/bin/sh\npwd\n", { mode: 0o755 });
           const { string } = yield* buildLauncher.pipe(
             Effect.updateService(FileSystem.FileSystem, (service) => ({
@@ -1920,9 +2012,9 @@ describe("ProcessRunner.layer", () => {
         },
       },
     ])("when $cut before it knows of the command", ({ act }) => {
-      it.live.each(ownGroupOrNot)("kills a command $where", ({ detached }) =>
+      it.live.each(whatIsStarted)("kills $what", ({ make }) =>
         Effect.gen(function* () {
-          const { helper, stopServer, gone } = yield* startUnread({ detached });
+          const { helper, stopServer, gone } = yield* startUnread(yield* make);
           yield* Effect.promise(async () => act(helper));
           yield* stopServer;
 
@@ -1934,11 +2026,11 @@ describe("ProcessRunner.layer", () => {
     });
 
     // On the test clock, the stopping server waits for its hung helper until the test ends that.
-    it.effect.each(ownGroupOrNot)(
-      "kills a command $where as soon as a stopping server learns its pid",
-      ({ detached }) =>
+    it.effect.each(whatIsStarted)(
+      "kills $what as soon as a stopping server learns its pid",
+      ({ make }) =>
         Effect.gen(function* () {
-          const { helper, stopServer, gone } = yield* startUnread({ detached });
+          const { helper, stopServer, gone } = yield* startUnread(yield* make);
           helper.kill("SIGSTOP");
           const stopping = yield* Effect.forkScoped(stopServer);
 

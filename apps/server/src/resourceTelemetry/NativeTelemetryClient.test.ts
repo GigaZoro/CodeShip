@@ -2,6 +2,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { HostPowerSnapshot } from "@t3tools/contracts/background";
 import { beforeStart } from "@t3tools/shared/protectedStart";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { ignoringSigterm, processPipe } from "@t3tools/shared/testing/leftoverChild";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -10,6 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
@@ -168,6 +171,10 @@ it.effect("bounds a process-table write that outlasts the deadline", () =>
   }),
 );
 
+const serverTestLayer = ServerConfig.layerTest(process.cwd(), {
+  prefix: "t3-native-telemetry-test-",
+}).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
 it.effect("starts no monitor that still waits for its start when the server stops", () =>
   Effect.gen(function* () {
     const isWaiting = yield* Deferred.make<void>();
@@ -199,11 +206,31 @@ it.effect("starts no monitor that still waits for its start when the server stop
     yield* Fiber.join(stopping);
 
     expect(hasStarted).toBe(false);
-  }).pipe(
-    Effect.provide(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-native-telemetry-test-" }).pipe(
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
-    ),
-  ),
+  }).pipe(Effect.provide(serverTestLayer)),
+);
+
+it.live.skipIf(isWindowsHost)("ends a monitor that ignores SIGTERM when the server stops", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const pipe = yield* processPipe;
+    const monitor = `${yield* fs.makeTempDirectoryScoped()}/resource-monitor`;
+    yield* fs.writeFileString(
+      monitor,
+      `#!/bin/sh\nexec "${process.execPath}" -e "${ignoringSigterm(pipe.path).replaceAll('"', '\\"')}"\n`,
+      { mode: 0o755 },
+    );
+    const server = yield* Scope.fork(yield* Effect.scope);
+    yield* make().pipe(
+      Effect.provideService(ResourceMonitorBinary.ResourceMonitorBinary, {
+        resolve: Effect.succeed(monitor),
+      }),
+      Scope.provide(server),
+    );
+    yield* pipe.started;
+
+    // Detached, as a monitor that does not end would hold up the end of this test too.
+    yield* Fiber.join(yield* Effect.forkDetach(Scope.close(server, Exit.void)));
+
+    yield* pipe.ended;
+  }).pipe(Effect.provide(serverTestLayer)),
 );

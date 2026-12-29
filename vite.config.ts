@@ -363,6 +363,7 @@ export default defineConfig({
       "t3code/no-test-in-loop": "error",
       "t3code/no-test-timeout-or-unreasoned-skip": "error",
       "t3code/no-rpc-permission-bypass": ["error", { allowRawClientAccess: true }],
+      "t3code/no-unbounded-kill": "error",
       "t3code/no-unscoped-has": "error",
       "t3code/no-wall-clock-duration": "error",
       "t3code/no-wall-clock-in-tests": "error",
@@ -387,7 +388,12 @@ export default defineConfig({
           "**/{test,tests,testkit,testing,fixtures,integration}/**",
           "packages/provider-testing/**",
         ],
-        rules: { "t3code/prefer-effect-fn": "off" },
+        rules: { "t3code/no-unbounded-kill": "off", "t3code/prefer-effect-fn": "off" },
+      },
+      {
+        // It runs on Windows only, where a kill ends the process without asking it.
+        files: ["packages/shared/src/windowsJobSpawner.ts"],
+        rules: { "t3code/no-unbounded-kill": "off" },
       },
       {
         files: ["apps/web/src/**", "apps/mobile/src/**", "apps/desktop/src/**"],
