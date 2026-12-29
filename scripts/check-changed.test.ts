@@ -3326,6 +3326,27 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     assert.strictEqual(testStepTimeoutSeconds(Option.some(600), none), 600);
   });
 
+  it("tells whoever starts a check a caller limit longer than its test step", () => {
+    const guides = [
+      new URL("../AGENTS.md", import.meta.url),
+      new URL("../.agents/skills/ship/SKILL.md", import.meta.url),
+      new URL("../docs/operations/development.md", import.meta.url),
+    ];
+    const none = Option.none<number>();
+    for (const guide of guides) {
+      const text = NodeFS.readFileSync(guide, "utf8").replace(/\s+/g, " ");
+      const told = [...text.matchAll(/Run `vp run check:changed`(.{0,80})/g)];
+      expect(told, guide.pathname).not.toHaveLength(0);
+      for (const [instruction, rest] of told) {
+        const minutes = Number(/`timeoutMinutes: (\d+)`/.exec(rest!)?.[1]);
+        // An hour for the other steps and the wait for a slot.
+        expect(minutes, `${guide.pathname}: ${instruction}`).toBeGreaterThanOrEqual(
+          testStepTimeoutSeconds(none, none) / 60 + 60,
+        );
+      }
+    }
+  });
+
   it("gives each node --test batch the test step's time limit", () => {
     const files = Array.from(
       { length: 36 },
