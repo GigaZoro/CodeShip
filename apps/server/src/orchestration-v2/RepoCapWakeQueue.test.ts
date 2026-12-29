@@ -3994,6 +3994,95 @@ it.effect.each(["by itself", "by Resume", "by Send now"] as const)(
   },
 );
 
+// regression: AB#14894 a person's Auto message waited for a day while later ones of its chat ran
+it.effect.each(["by itself", "by Send now during its account check"] as const)(
+  "a message that waits for a route keeps its place, also behind a later one sent now, and starts once %s",
+  (how) => {
+    const accounts = { haveRoom: false, checks: 0 };
+    let whileChecking: Effect.Effect<void> = Effect.void;
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { threadId, follower } = yield* followerWithLapsedRoute(`keeps-place ${how}`);
+      const runs = Effect.map(runsOf(threadId), (all) =>
+        Object.fromEntries(all.map((run) => [run.userMessageId.split(":")[1]!, run])),
+      );
+      const statuses = Effect.map(runs, ({ follow, second, third }) =>
+        [follow, second, third].map((run) => run?.status),
+      );
+      const send = Effect.fnUntraced(function* (step: string) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          threadId,
+          attachments: [],
+          ...byPerson,
+          commandId: CommandId.make(`command:${step}:${threadId}`),
+          messageId: MessageId.make(`message:${step}:${threadId}`),
+          text: step,
+          dispatchMode: { type: "queue_after_active" },
+          modelSelection: reroutedSelection,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          autoRoute: autoDecisionFor(reroutedSelection),
+          autoRoutePreviousRunId: (yield* runsOf(threadId)).at(-1)!.id,
+        });
+      });
+      const sendNow = (step: string, runId: RunId) =>
+        threads.dispatch({
+          type: "queued-run.start",
+          commandId: CommandId.make(`command:now-${step}:${threadId}`),
+          threadId,
+          runId,
+        });
+
+      yield* (yield* makeRoutes).queueChanged;
+      yield* send("second");
+      yield* send("third");
+      yield* orchestrator.resumeQueuedRuns;
+      // The wait has a reason to show, and nothing behind it starts by itself.
+      assert.isDefined((yield* follower).queueAutoBlockedAt);
+      assert.deepEqual(yield* statuses, ["queued", "queued", "queued"]);
+      yield* sendNow("second", (yield* runs).second!.id);
+      assert.deepEqual(yield* statuses, ["queued", "starting", "queued"]);
+
+      // A server that starts anew finds the wait. It looks for a route once the chat is free, so the
+      // route is new when the message starts, and what came later stays behind it.
+      accounts.haveRoom = true;
+      const routes = yield* makeRoutes;
+      yield* routes.queueChanged;
+      assert.equal(accounts.checks, 1);
+      const working = (yield* runs).second!;
+      yield* endTurn(working);
+      yield* orchestrator.resumeQueuedRuns;
+      assert.deepEqual(yield* statuses, ["queued", "completed", "queued"]);
+      const waiting = (yield* runs).follow!;
+      if (how !== "by itself")
+        whileChecking = Effect.suspend(() => {
+          whileChecking = Effect.void;
+          return sendNow("follow", waiting.id).pipe(Effect.asVoid, Effect.orDie);
+        });
+      yield* Effect.repeat(routes.queueChanged, { times: 2 });
+      const started = (yield* runs).follow!;
+      assert.deepEqual(
+        [started.id, started.queueAutoBlockedAt, started.autoRoute],
+        [waiting.id, undefined, autoDecisionFor(reroutedSelection)],
+      );
+      assert.deepEqual(yield* statuses, ["starting", "completed", "queued"]);
+      yield* endTurn(started);
+      yield* orchestrator.resumeQueuedRuns;
+      yield* routes.queueChanged;
+      assert.deepEqual(yield* statuses, ["completed", "completed", "starting"]);
+    }).pipe(
+      Effect.provide(
+        layerAutoRoutes(
+          accounts,
+          { free: 5 },
+          Effect.suspend(() => whileChecking),
+        ),
+      ),
+    );
+  },
+);
+
 const deepEffort = [{ id: "reasoningEffort", value: "high" }];
 
 /** Rewrites one queued message, as the author named and with a new pick only when one is given. */
