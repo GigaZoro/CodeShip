@@ -1,4 +1,8 @@
-import { DatabaseReclaimError, type DatabaseStorageStatus } from "@t3tools/contracts/settings";
+import {
+  DatabaseGrowthWarning,
+  DatabaseReclaimError,
+  type DatabaseStorageStatus,
+} from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -8,10 +12,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -24,16 +29,13 @@ import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
 
-interface ReclaimPace {
-  readonly pagesPerPass: number;
-  readonly maxBatchPages: number;
-}
 // Bound each reclaim pass to one minute of churn (~16 MiB/min = ~22.5 GiB/day).
-const NORMAL_PACE: ReclaimPace = { pagesPerPass: 4096, maxBatchPages: 16 };
+const RECLAIM_PAGES_PER_PASS = 4096;
 // ~128 MiB/min: 5 GiB of free pages is back within an hour.
-const LOW_DISK_PACE: ReclaimPace = { pagesPerPass: 32_768, maxBatchPages: 256 };
-const RECLAIM_FIRST_BATCH_PAGES = 16;
-// A batch holds the write lock, so chat writes wait for it. A page's cost varies widely with the disk.
+const LOW_DISK_RECLAIM_PAGES_PER_PASS = 32_768;
+// A batch holds the write lock, so chat writes wait for it. A disk can turn slow at any batch, so
+// even the largest holds it for 160 ms at 10 ms a page. Larger ones are no faster.
+const RECLAIM_BATCH_PAGES = 16;
 const RECLAIM_QUICK_BATCH_NANOS = 10_000_000n;
 const RECLAIM_SLOW_BATCH_NANOS = 25_000_000n;
 // Moving a page rewrites its parent, pointer map and freelist pages too. Measured: at most 3.3.
@@ -71,6 +73,10 @@ export const OnlineFragmentationScanMaxBytes = Context.Reference<number>(
   "t3/persistence/DatabaseStorage/OnlineFragmentationScanMaxBytes",
   { defaultValue: () => 512 * 1024 * 1024 },
 );
+
+const GrowthWarningJson = Schema.fromJsonString(DatabaseGrowthWarning);
+const decodeGrowthWarning = Schema.decodeEffect(GrowthWarningJson);
+const encodeGrowthWarning = Schema.encodeSync(GrowthWarningJson);
 
 const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
@@ -194,21 +200,44 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  // The episode outlives restarts, which come several times a day; each would warn again otherwise.
-  const growthWarningPath = path.join(path.dirname(config.dbPath), "database-growth-warning-since");
-  const recordedWarningStart = yield* fs.readFileString(growthWarningPath).pipe(
-    Effect.map(Number),
-    Effect.orElseSucceed(() => 0),
+  // Restarts come several times a day. One that forgot the warning would start another episode, and
+  // one that cannot read the disk yet would take every notice back.
+  const growthWarningPath = path.join(path.dirname(config.dbPath), "database-growth-warning.json");
+  let savedGrowthWarning = Option.getOrUndefined(
+    yield* fs
+      .readFileString(growthWarningPath)
+      .pipe(Effect.flatMap(decodeGrowthWarning), Effect.option),
   );
-  let growthWarningStartedAt = recordedWarningStart > 0 ? recordedWarningStart : null;
-  let growthWarning: DatabaseStorageStatus["growthWarning"];
-  // On a full disk the write fails, exactly when the status must still go out.
-  const recordEpisode = (write: Effect.Effect<void, PlatformError.PlatformError>) =>
-    write.pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("Could not record the database growth warning", { cause }),
+  let growthWarning = savedGrowthWarning;
+  let growthWarningSaveFailed = false;
+  // A full disk refuses the write; the next pass retries.
+  const saveGrowthWarning = Effect.suspend(() => {
+    const next = growthWarning;
+    if (Equal.equals(next, savedGrowthWarning)) return Effect.void;
+    return (
+      next === undefined
+        ? fs.remove(growthWarningPath, { force: true })
+        : writeFileStringAtomically({
+            filePath: growthWarningPath,
+            contents: encodeGrowthWarning(next),
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          )
+    ).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          savedGrowthWarning = next;
+          growthWarningSaveFailed = false;
+        }),
       ),
+      Effect.catch((cause) => {
+        if (growthWarningSaveFailed) return Effect.void;
+        growthWarningSaveFailed = true;
+        return Effect.logWarning("Could not save the database growth warning", { cause });
+      }),
     );
+  });
   const updateGrowthWarning = Effect.fnUntraced(function* (
     databaseBytes: number,
     growth: number | null,
@@ -219,22 +248,19 @@ const make = Effect.gen(function* () {
     if (growing && space === null) return;
     const daysLeft = growing && space !== null ? space.availableBytes / growth : Infinity;
     const warns =
-      growthWarningStartedAt === null
+      growthWarning === undefined
         ? daysLeft <= GROWTH_WARNING_HORIZON_DAYS
         : daysLeft < GROWTH_WARNING_CLEAR_DAYS;
+    growthWarning = warns
+      ? {
+          startedAt: growthWarning?.startedAt ?? (yield* Clock.currentTimeMillis),
+          daysLeft: Math.floor(daysLeft),
+        }
+      : undefined;
     if (!warns) {
       lastGrowthWarningAtNanos = null;
-      growthWarning = undefined;
-      if (growthWarningStartedAt === null) return;
-      growthWarningStartedAt = null;
-      yield* recordEpisode(fs.remove(growthWarningPath, { force: true }));
       return;
     }
-    if (growthWarningStartedAt === null) {
-      growthWarningStartedAt = yield* Clock.currentTimeMillis;
-      yield* recordEpisode(fs.writeFileString(growthWarningPath, String(growthWarningStartedAt)));
-    }
-    growthWarning = { startedAt: growthWarningStartedAt, daysLeft: Math.floor(daysLeft) };
     const nowNanos = yield* Clock.monotonicTimeNanos;
     if (
       daysLeft > GROWTH_WARNING_HORIZON_DAYS ||
@@ -273,6 +299,7 @@ const make = Effect.gen(function* () {
     if (!Equal.equals(yield* SubscriptionRef.get(statusRef), next)) {
       yield* SubscriptionRef.set(statusRef, next);
     }
+    yield* saveGrowthWarning;
   }).pipe(
     Effect.catch((cause) => Effect.logWarning("Database storage inspection failed", { cause })),
   );
@@ -298,10 +325,10 @@ const make = Effect.gen(function* () {
       let space = yield* readDiskSpace;
       // The file shrinks only at a checkpoint and the log grows first, so a pass leaves half of the room.
       const reservedBytes = (space?.availableBytes ?? 0) / 2;
-      let batchPages = RECLAIM_FIRST_BATCH_PAGES;
+      let batchPages = RECLAIM_BATCH_PAGES;
       while (true) {
         const lowDisk = space !== null && HostResources.isBelowDiskFloor(space);
-        const pace = lowDisk ? LOW_DISK_PACE : NORMAL_PACE;
+        const passPages = lowDisk ? LOW_DISK_RECLAIM_PAGES_PER_PASS : RECLAIM_PAGES_PER_PASS;
         const logRoomPages =
           lowDisk && space !== null
             ? Math.floor(
@@ -309,29 +336,31 @@ const make = Effect.gen(function* () {
                   (pageSize * MAX_LOG_PAGES_PER_RECLAIMED_PAGE),
               )
             : Infinity;
-        if (reclaimed >= pace.pagesPerPass) break;
+        if (reclaimed >= passPages) break;
         // A pass without any room still tries one small batch: a full disk rolls it back.
         if (reclaimed > 0 && logRoomPages < 1) break;
         const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const available = free[0]?.freelist_count ?? 0;
         if (available === 0) break;
-        batchPages = Math.min(batchPages, pace.maxBatchPages);
         const pages = Math.min(
           batchPages,
-          pace.pagesPerPass - reclaimed,
+          passPages - reclaimed,
           available,
-          reclaimed === 0 ? RECLAIM_FIRST_BATCH_PAGES : logRoomPages,
+          reclaimed === 0 ? RECLAIM_BATCH_PAGES : logRoomPages,
         );
         const heldNanos = yield* reclaimBatch(pages);
         reclaimed += pages;
         if (heldNanos > RECLAIM_SLOW_BATCH_NANOS) {
           batchPages = Math.max(1, Math.floor(batchPages / 2));
         } else if (heldNanos <= RECLAIM_QUICK_BATCH_NANOS) {
-          batchPages *= 2;
+          batchPages = Math.min(RECLAIM_BATCH_PAGES, batchPages * 2);
         }
         // Waiting writers go before the next batch.
         yield* Effect.yieldNow;
-        if (lowDisk) space = yield* readDiskSpace;
+        if (!lowDisk) continue;
+        space = yield* readDiskSpace;
+        // Without a reading, the pass could take the room it leaves for everything else.
+        if (space === null) break;
       }
     }).pipe(
       Effect.ensuring(
