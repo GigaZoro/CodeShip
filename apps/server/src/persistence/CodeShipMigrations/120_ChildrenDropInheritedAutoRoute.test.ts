@@ -257,7 +257,8 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
         // A person who typed the message was told to resume it. It then starts on the named model.
         [true, undefined, undefined],
         parked,
-        parked,
+        // A Stop keeps the hold. Its Resume then starts it on the named model too.
+        [true, undefined, undefined],
         parked,
         parked,
       ];

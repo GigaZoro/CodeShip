@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-/** What an Auto decision was asked for, as a queued run keeps it for its next route. */
+/** What a message asks of its Auto route, as a queued run keeps it. */
 interface RouteRequest {
   readonly queueRoutingConstraints?: unknown;
   readonly queueRouteRequest?: {
@@ -11,35 +11,46 @@ interface RouteRequest {
   };
 }
 
+/** What a queued run was last asked to run on. Holding it, moving it or a Stop changes none of it. */
+type Asked =
+  | {
+      readonly for: "named";
+      /** Returns it to the named model, if the server had switched its account meanwhile. */
+      readonly patch: Readonly<Record<string, unknown>>;
+    }
+  | { readonly for: "auto"; readonly request: RouteRequest };
+
 interface ParkedRunHistory {
   /** Its newest event. A change to the run's row belongs there too, or a rebuild undoes it. */
   readonly sequence: number;
   /** Whether a person typed the message. They were told to resume it, so the hold is theirs. */
   readonly typed: boolean;
   /**
-   * Set when the one change that parked the run was the server's own. Any other hold stays: a
-   * Stop, a failure or a person's own Auto choice leaves the same two flags.
+   * Set when only the server holds the run, by its own parking. Any other hold stays: a Stop, a
+   * failure or a person's own Auto choice leaves the same two flags.
    */
   readonly parking: {
     /** Whether the run stood in the repository line until then, and so still needs a slot. */
     readonly fromRepoLine: boolean;
   } | null;
-  /** Whether it asked for one named model from its creation on, and never for Auto. */
-  readonly named: boolean;
-  /** What its last Auto decision was asked for, or null if none still applied when it was parked. */
-  readonly request: RouteRequest | null;
+  /** Null when what is left of the history does not show it. */
+  readonly asked: Asked | null;
 }
 
-const AutoRoute = Schema.Struct({
+const RouteTerms = Schema.Struct({
   routingConstraints: Schema.optional(Schema.Unknown),
   requiredOptions: Schema.optional(Schema.Unknown),
   reviewOfInstanceId: Schema.optional(Schema.Unknown),
 });
-const decodeAutoRoute = Schema.decodeEffect(Schema.fromJsonString(AutoRoute));
+type RouteTerms = typeof RouteTerms.Type;
+const decodeAutoRoute = Schema.decodeEffect(Schema.fromJsonString(RouteTerms));
+const decodeSelection = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
 const encodePatch = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 const routeRequest = (
-  { routingConstraints, requiredOptions, reviewOfInstanceId }: typeof AutoRoute.Type,
+  { routingConstraints, requiredOptions, reviewOfInstanceId }: RouteTerms,
   keepsOwnConstraints: boolean,
 ): RouteRequest => ({
   ...(routingConstraints === undefined || keepsOwnConstraints
@@ -55,9 +66,105 @@ const routeRequest = (
       }),
 });
 
+interface ParkedRunEvent {
+  readonly sequence: number;
+  readonly type: string;
+  readonly occurredAt: string;
+  readonly commandId: string | null;
+  readonly commandType: string | null;
+  readonly payload: string | null;
+  readonly messageId: string | null;
+  readonly held: number | null;
+  readonly needsRoute: number | null;
+  readonly repoCap: number | null;
+  readonly constrained: number | null;
+  readonly auto: number | null;
+  readonly selection: string;
+  readonly autoRoute: string | null;
+}
+
+/**
+ * Whether the server itself put the run on hold for a route. It did so without a command, and only
+ * to a run that nobody held. A person's or an agent's change always comes with its command.
+ */
+const parkedByServer = (before: ParkedRunEvent | undefined, event: ParkedRunEvent): boolean =>
+  before !== undefined &&
+  event.commandId === null &&
+  event.held === 1 &&
+  event.needsRoute === 1 &&
+  event.repoCap !== 1 &&
+  before.needsRoute !== 1 &&
+  (before.held !== 1 || before.repoCap === 1);
+
+/** Follows what the run was asked to run on, from its first event to its newest. */
+const readAsked = Effect.fn("persistence.readAsked")(function* (
+  events: ReadonlyArray<ParkedRunEvent>,
+  last: ParkedRunEvent,
+): Effect.fn.Return<Asked | null, Schema.SchemaError> {
+  let asked: { readonly selection: string } | { readonly terms: RouteTerms } | null = null;
+  for (const [index, event] of events.entries()) {
+    if (event.autoRoute !== null) {
+      asked = { terms: yield* decodeAutoRoute(event.autoRoute) };
+      continue;
+    }
+    const before = events[index - 1];
+    const reselected = before !== undefined && event.selection !== before.selection;
+    // A change whose command is not known any more may have been an edit.
+    const edited =
+      event.commandId !== null &&
+      (event.commandType === null || event.commandType === "queued-run.edit");
+    const chosen =
+      (index === 0 && event.type === "run.created") ||
+      // The server's own account switch changes the selection too, but nobody asked for that.
+      (reselected && event.commandId !== null) ||
+      // Auto picked for the model it already names, or that model picked by name in place of Auto.
+      // An edit that leaves the run waiting for Auto counts as a choice of it: the composer showed
+      // Auto and sent it along, and the events do not tell it from a change of the text alone.
+      (edited &&
+        (event.needsRoute === 1 ||
+          (before !== undefined && (before.needsRoute === 1 || before.autoRoute !== null)))) ||
+      (before !== undefined &&
+        event.needsRoute === 1 &&
+        before.needsRoute !== 1 &&
+        !parkedByServer(before, event));
+    if (!chosen) continue;
+    if (event.needsRoute !== 1 && event.auto !== 1 && event.constrained !== 1) {
+      asked = { selection: event.selection };
+      continue;
+    }
+    const earlier: RouteTerms | undefined =
+      asked !== null && "terms" in asked ? asked.terms : undefined;
+    const { options } = yield* decodeSelection(event.selection);
+    // Another pick replaces the options asked for, not whose work is reviewed or its constraints.
+    asked = {
+      terms:
+        earlier !== undefined && !reselected
+          ? earlier
+          : { ...earlier, requiredOptions: event.type === "run.created" ? undefined : options },
+    };
+  }
+  if (asked === null) return null;
+  if ("terms" in asked)
+    return { for: "auto", request: routeRequest(asked.terms, last.constrained === 1) };
+  if (asked.selection === last.selection) return { for: "named", patch: {} };
+  const named = yield* decodeSelection(asked.selection);
+  const switched = yield* decodeSelection(last.selection);
+  return {
+    for: "named",
+    patch: {
+      modelSelection: {
+        ...Object.fromEntries(Object.keys(switched).map((field) => [field, null])),
+        ...named,
+      },
+      providerInstanceId: named.instanceId,
+      crossProviderFailoverFrom: null,
+    },
+  };
+});
+
 /**
  * How a queued run came to be held for an Auto route in an earlier release, which kept neither who
- * parked it nor what its lost decision was asked for. Null for a history that cannot be read.
+ * parked it nor what it had been asked to run on. Null for a history that cannot be read.
  */
 export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory")(function* (run: {
   readonly runId: string;
@@ -67,23 +174,9 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
   const sql = yield* SqlClient.SqlClient;
   // The unary `+` keeps SQLite on the per-stream index instead of walking every v2 event. An
   // unreadable event may be this run's, so it is read too.
-  const events = yield* sql<{
-    readonly sequence: number;
-    readonly type: string;
-    readonly occurredAt: string;
-    readonly commandId: string | null;
-    readonly payload: string | null;
-    readonly messageId: string | null;
-    readonly held: number | null;
-    readonly needsRoute: number | null;
-    readonly repoCap: number | null;
-    readonly constrained: number | null;
-    readonly auto: number | null;
-    readonly selection: string | null;
-    readonly autoRoute: string | null;
-  }>`
-    SELECT sequence, event_type AS type, occurred_at AS "occurredAt", command_id AS "commandId",
-      payload,
+  const events = yield* sql<ParkedRunEvent>`
+    SELECT sequence, event_type AS type, occurred_at AS "occurredAt",
+      event.command_id AS "commandId", receipt.command_type AS "commandType", payload,
       json_extract(payload, '$.userMessageId') AS "messageId",
       json_extract(payload, '$.queueHeld') AS held,
       json_extract(payload, '$.queueNeedsAutoRoute') AS "needsRoute",
@@ -96,13 +189,16 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
       END AS "autoRoute"
     FROM (
       SELECT sequence, event_type, occurred_at, command_id,
-        CASE WHEN json_valid(payload_json) THEN payload_json END AS payload
+        CASE WHEN json_valid(payload_json) THEN
+          CASE WHEN json_type(payload_json, '$.modelSelection') = 'object' THEN payload_json END
+        END AS payload
       FROM orchestration_events
       WHERE aggregate_kind = 'thread' AND stream_id = ${run.threadId}
         AND event_type IN ('run.created', 'run.updated') AND +application_event_version = 2
         AND CASE WHEN json_valid(payload_json)
           THEN json_extract(payload_json, '$.id') = ${run.runId} ELSE 1 END
-    )
+    ) event
+    LEFT JOIN orchestration_command_receipts receipt ON receipt.command_id = event.command_id
     ORDER BY sequence
   `;
   const last = events.at(-1);
@@ -115,19 +211,10 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
   `;
   if (message === undefined) return null;
 
-  const earlier = events.slice(0, -1);
-  const before = earlier.at(-1);
-  const parkedByServer =
-    before !== undefined &&
-    // Every person's or agent's change comes with its command; the server parked without one.
-    last.commandId === null &&
-    last.held === 1 &&
-    last.needsRoute === 1 &&
-    last.repoCap !== 1 &&
-    earlier.every((event) => event.needsRoute !== 1) &&
-    (before.held !== 1 || before.repoCap === 1);
+  const before = events.at(-2);
+  const parked = parkedByServer(before, last);
   // A Stop of a run already held writes no event, only its receipt.
-  const stops = parkedByServer
+  const stops = parked
     ? yield* sql`
         SELECT 1 FROM orchestration_command_receipts
         WHERE aggregate_kind = 'thread'
@@ -137,28 +224,11 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
         LIMIT 1
       `
     : [];
-
-  // The server's own account switch dropped the decision and left the wish for Auto as it was. A
-  // command that picks another selection replaces both.
-  let autoRoute = last.autoRoute;
-  if (autoRoute === null)
-    for (const [index, event] of earlier.entries()) {
-      const picked = event.commandId !== null && event.selection !== earlier[index - 1]?.selection;
-      if (event.autoRoute !== null || picked) autoRoute = event.autoRoute;
-    }
   return {
     sequence: last.sequence,
     typed: message.typed === 1,
-    parking: parkedByServer && stops.length === 0 ? { fromRepoLine: before.repoCap === 1 } : null,
-    named:
-      events[0]?.type === "run.created" &&
-      events[0].selection === last.selection &&
-      events.every((event) => event.autoRoute === null && event.auto !== 1) &&
-      earlier.every((event) => event.needsRoute !== 1 && event.constrained !== 1),
-    request:
-      autoRoute === null
-        ? null
-        : routeRequest(yield* decodeAutoRoute(autoRoute), last.constrained === 1),
+    parking: parked && stops.length === 0 ? { fromRepoLine: before?.repoCap === 1 } : null,
+    asked: yield* readAsked(events, last),
   } satisfies ParkedRunHistory;
 });
 
@@ -174,6 +244,9 @@ export const patchParkedRun = Effect.fn("persistence.patchParkedRun")(function* 
     UPDATE orchestration_events SET payload_json = ${patched} WHERE sequence = ${sequence}
   `;
   yield* sql`
-    UPDATE orchestration_v2_projection_runs SET payload_json = ${patched} WHERE run_id = ${runId}
+    UPDATE orchestration_v2_projection_runs SET payload_json = ${patched},
+      provider = json_extract(${patched}, '$.providerInstanceId'),
+      provider_instance_id = json_extract(${patched}, '$.providerInstanceId')
+    WHERE run_id = ${runId}
   `;
 });
