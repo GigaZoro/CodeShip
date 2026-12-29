@@ -31,7 +31,7 @@ const read = (
     onRun,
   }: { code?: number; onRun?: (input: ProcessRunner.ProcessRunInput) => void } = {},
 ) =>
-  readSecurityKill({ pids: [43500, APP_PID], lastSampleAtMs: Date.parse(LAST_SAMPLE) }).pipe(
+  readSecurityKill({ pids: [43500, APP_PID], lastSeenAtMs: Date.parse(LAST_SAMPLE) }).pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, {
       run: (input) =>
         Effect.sync(() => {
@@ -87,7 +87,7 @@ describe("readSecurityKill", () => {
       assert.isTrue(Exit.isFailure(refused), "a refused log is no answer");
       const failed = yield* readSecurityKill({
         pids: [APP_PID],
-        lastSampleAtMs: Date.parse(LAST_SAMPLE),
+        lastSeenAtMs: Date.parse(LAST_SAMPLE),
       }).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, {
           run: (input) =>

@@ -46,7 +46,7 @@ const parseLogTime = (timestamp: string) =>
 export interface PreviousRun {
   /** The server and what started it: launchd names only the job it runs itself, the desktop app. */
   readonly pids: ReadonlyArray<number>;
-  readonly lastSampleAtMs: number;
+  readonly lastSeenAtMs: number;
 }
 
 /** The log gave no answer: its reader failed, took too long, or was stopped with the server. */
@@ -85,9 +85,9 @@ export const readSecurityKill = Effect.fn("readSecurityKill")(function* (
         "--style",
         "ndjson",
         "--start",
-        seconds(previous.lastSampleAtMs - BEFORE_LAST_SAMPLE_MS),
+        seconds(previous.lastSeenAtMs - BEFORE_LAST_SAMPLE_MS),
         "--end",
-        seconds(previous.lastSampleAtMs + AFTER_LAST_SAMPLE_MS),
+        seconds(previous.lastSeenAtMs + AFTER_LAST_SAMPLE_MS),
         "--predicate",
         KILLED_JOBS,
       ],
