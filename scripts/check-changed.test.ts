@@ -47,6 +47,7 @@ import {
   directTests,
   docReaderTests,
   extractCheckedTests,
+  extractRetriedTests,
   extractSlowPassingTests,
   formatErasedTypeOnlyMessage,
   formatSlowPassingTestsSummary,
@@ -89,6 +90,7 @@ import {
   changedTestRequestEnv,
   hostUncachedTests,
   machineBashTests,
+  RETRIED_TEST_MARKER,
   TEST_FILES_MARKER,
 } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
@@ -2455,6 +2457,20 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       "    apps/server/src/slow.test.ts :: handles heavy integration (7.50s / 10.00s, 75%)",
       "    apps/web/src/medium.test.ts :: renders table (450ms / 1.00s, 45%)",
     ]);
+  });
+
+  it("names each file that passed only on its second run", () => {
+    const retried = (file: string) => `${RETRIED_TEST_MARKER}${JSON.stringify(file)}`;
+    const extracted = extractRetriedTests(
+      ["start", retried("b.test.ts"), retried("a.test.ts"), retried("b.test.ts"), "end"].join("\n"),
+    );
+    assert.deepStrictEqual(extracted, {
+      note: [
+        "passed on its second run, as nothing started it in time at first: a.test.ts",
+        "passed on its second run, as nothing started it in time at first: b.test.ts",
+      ],
+      cleanedOutput: "start\nend",
+    });
   });
 
   it("counts a selected file only by its least covered result, so printed text never adds coverage", () => {

@@ -26,7 +26,9 @@ import {
   MAX_SERVER_CHAINS,
   readRunSummary,
   relativeTestPath,
+  RETRIED_TEST_MARKER,
   serverTestChainCount,
+  TEST_FILES_MARKER,
 } from "./cached-tests.ts";
 import { readsCheckoutGit } from "./run-cached-test-group.ts";
 
@@ -1486,6 +1488,115 @@ describe("cachedTestTasks", () => {
 
       const result = runGroup("pkg", "--allow-excluded", "./Selected.test.ts", "--");
       expect(result.status, result.stdout + result.stderr).toBe(0);
+    }));
+
+  // Vitest gives a worker or a browser page a minute to start. This config ends that minute at once for the
+  // files of project "late", which start only after Prompt.test.ts ran.
+  const lateStart = (late: string, lateRuns: number) => `
+    import {appendFileSync, existsSync, readFileSync} from "node:fs";
+    import {playwright} from "vite-plus/test/browser-playwright";
+    const runs = existsSync("late-runs.txt") ? readFileSync("late-runs.txt", "utf8").length : 0;
+    appendFileSync("late-runs.txt", "x");
+    const isLate = runs < ${lateRuns};
+    globalThis.setTimeout = new Proxy(setTimeout, {
+      apply: (start, self, [callback, ms, ...args]) =>
+        start.call(self, callback, isLate && ms === 60_000 && existsSync("runs.txt") ? 1 : ms, ...args),
+    });
+    const late = isLate ? ${late} : {};
+    export default {test: {projects: [
+      {test: {name: "prompt", include: ["Prompt.test.ts"], sequence: {groupOrder: 0}}},
+      {test: {name: "late", include: ["Late*.test.ts"], sequence: {groupOrder: 1}, ...late}},
+    ]}};`;
+  const latePage = `{browser: {enabled: true, headless: true, screenshotFailures: false,
+    instances: [{browser: "chromium"}],
+    provider: {...playwright(), providerFactory: () => ({
+      name: "playwright", supportsParallelism: true, getCommandsContext: () => ({}),
+      close: async () => {}, openPage: async () => {},
+    })},
+  }}`;
+  const lateFiles = ["./Late1.test.ts", "./Late2.test.ts", "./Prompt.test.ts"];
+  const writeLateFiles = async (write: (file: string, content: string) => Promise<void>) => {
+    for (const file of lateFiles) {
+      await write(
+        `pkg/${file}`,
+        `import {test} from "vite-plus/test"; import {appendFileSync} from "node:fs";
+        test("runs", () => appendFileSync("runs.txt", "${file} "));`,
+      );
+    }
+  };
+  const startedFiles = async (directory: string) =>
+    (await NodeFSP.readFile(NodePath.join(directory, "pkg/runs.txt"), "utf8"))
+      .split(" ")
+      .filter(Boolean)
+      .toSorted();
+  const groupRuns = async (directory: string) =>
+    (await NodeFSP.readFile(NodePath.join(directory, "pkg/late-runs.txt"), "utf8")).length;
+
+  it.each([
+    { start: "worker", inWindowsJob: true, late: "{}" },
+    { start: "worker", inWindowsJob: false, late: "{}" },
+    { start: "browser page", inWindowsJob: false, late: latePage },
+  ])(
+    "runs files again when no $start started them in time (in a Windows job: $inWindowsJob)",
+    ({ inWindowsJob, late }) =>
+      withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+        const receipt = NodePath.join(directory, "receipt.txt");
+        if (inWindowsJob) runtimeEnv.T3_CI_WINDOWS_RECEIPT = receipt;
+        await write("pkg/vite.config.ts", lateStart(late, 1));
+        await writeLateFiles(write);
+
+        const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        // The file that did start is not run twice.
+        expect(await startedFiles(directory)).toEqual(lateFiles);
+        const markers = (marker: string) =>
+          result.stdout.split(/\r?\n/).flatMap((line) => {
+            const [before, payload] = line.split(marker);
+            return before === "" && payload !== undefined ? [JSON.parse(payload)] : [];
+          });
+        const retried = ["pkg/Late1.test.ts", "pkg/Late2.test.ts"];
+        expect(markers(RETRIED_TEST_MARKER).toSorted()).toEqual(retried);
+        // check:changed takes a file's least covered result.
+        expect(markers(TEST_FILES_MARKER)).toEqual([
+          { "pkg/Late1.test.ts": "passed", "pkg/Late2.test.ts": "passed" },
+          { "pkg/Prompt.test.ts": "passed" },
+        ]);
+        const observed = await NodeFSP.readFile(receipt, "utf8").catch(() => "");
+        expect(
+          observed
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line).name)
+            .toSorted(),
+        ).toEqual(inWindowsJob ? retried : []);
+      }),
+  );
+
+  it("runs an unstarted file no more than twice", () =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart("{}", 3));
+      await writeLateFiles(write);
+
+      const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
+      expect(await groupRuns(directory)).toBe(2);
+    }));
+
+  it("runs no file again when a test of its group failed", () =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart("{}", 1));
+      await writeLateFiles(write);
+      await write(
+        "pkg/Prompt.test.ts",
+        `import {expect, test} from "vite-plus/test"; import {writeFileSync} from "node:fs";
+        test("fails", () => { writeFileSync("runs.txt", "Prompt"); expect(1).toBe(2); });`,
+      );
+
+      const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain("Timeout waiting for worker to respond");
+      expect(await groupRuns(directory)).toBe(1);
     }));
 
   const withTestPackage = (test: string, body: Parameters<typeof withFixture>[0]) =>

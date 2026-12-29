@@ -64,16 +64,27 @@ export interface ScenarioReport {
 export type RenderMetrics = Readonly<Record<string, ScenarioReport>>;
 
 const root = NodePath.resolve(import.meta.dirname, "..");
+const web = NodePath.join(root, "apps/web");
 
 export function runOnce(): RenderMetrics {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-renders-"));
   try {
-    const result = NodeChildProcess.spawnSync("vp", ["test", "run", "--project", "renders"], {
-      cwd: NodePath.join(root, "apps/web"),
-      env: { ...process.env, T3CODE_RENDER_REPORT_DIR: directory },
-      stdio: ["ignore", "inherit", "inherit"],
-      timeout: RUN_TIMEOUT_MS,
-    });
+    const scenarios = NodeFS.readdirSync(NodePath.join(web, "test"))
+      .filter((file) => file.endsWith(".renders.tsx"))
+      .toSorted()
+      .map((file) => `./test/${file}`);
+    // The runner of check:changed's test groups, which runs a file again when no browser page started it in time.
+    const runner = NodePath.join(root, "scripts/lib/run-cached-test-group.ts");
+    const result = NodeChildProcess.spawnSync(
+      process.execPath,
+      [runner, "--require-all", ...scenarios, "--", "--project", "renders"],
+      {
+        cwd: web,
+        env: { ...process.env, T3CODE_RENDER_REPORT_DIR: directory },
+        stdio: ["ignore", "inherit", "inherit"],
+        timeout: RUN_TIMEOUT_MS,
+      },
+    );
     if (result.status !== 0) {
       throw new Error(`render scenarios failed (exit ${result.status ?? result.signal})`);
     }

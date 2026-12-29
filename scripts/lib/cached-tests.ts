@@ -116,6 +116,12 @@ export function relativeTestPath(base: string, target: string): string {
  */
 export const TEST_FILES_MARKER = "__T3_TEST_FILES__=";
 
+/**
+ * Names, as a JSON string, one test file that passed only on its second run, because no worker or browser
+ * page started it the first time. check:changed's summary lists them.
+ */
+export const RETRIED_TEST_MARKER = "__T3_RETRIED_TEST__=";
+
 /** `skipped`: ran with no passing test. `excluded`: the package's test config leaves the file out. */
 export type TestFileResult = "passed" | "skipped" | "excluded";
 

@@ -17,6 +17,7 @@ import {
 import {
   CHECKOUT_HEAD_ENV,
   relativeTestPath,
+  RETRIED_TEST_MARKER,
   TEST_FILES_MARKER,
   type TestFileResult,
 } from "./cached-tests.ts";
@@ -472,47 +473,64 @@ function traceCheckoutGit(baseTmp: string) {
   return check;
 }
 
-export function unstartedWindowsFile(
-  files: readonly string[],
-  missing: readonly Pick<TestSpecification, "taskId" | "moduleId">[],
-  collected: ReadonlySet<string>,
-  errors: readonly { message?: string; cause?: unknown }[],
-  reason: TestRunEndReason,
-) {
-  // Vitest can report "passed" when a worker never registers a module.
-  if (reason === "interrupted") return;
+type RunError = { readonly message?: string; readonly cause?: unknown };
+type ScheduledSpec = Pick<TestSpecification, "taskId" | "moduleId" | "pool"> & {
+  readonly project: Pick<TestSpecification["project"], "name">;
+};
 
-  const spec = missing[0];
-  const error = errors[0];
-  if (!spec || missing.length !== 1 || collected.has(spec.taskId) || !error || errors.length !== 1)
-    return;
+const messageOf = (error: unknown) =>
+  typeof error === "object" && error !== null && "message" in error ? error.message : undefined;
 
-  const path = NodePath.win32.resolve(spec.moduleId);
+/** Which specs `error` kept from starting, or nothing when it is about anything but a start. */
+function startFailure(error: RunError): ((spec: ScheduledSpec) => boolean) | undefined {
   const message = error.message ?? "";
-  const workerFile =
+  const workerFiles =
     /^\[vitest-pool\]: Failed to start (?:forks|threads) worker for test files (.+)\.$/.exec(
       message,
     )?.[1];
-  const cause = error.cause;
-  const handshakeTimedOut =
-    workerFile !== undefined &&
-    workerFile.replaceAll("\\", "/") === spec.moduleId.replaceAll("\\", "/") &&
-    typeof cause === "object" &&
-    cause !== null &&
-    "message" in cause &&
-    cause.message === "[vitest-pool-runner]: Timeout waiting for worker to respond";
   if (
-    !handshakeTimedOut &&
-    !/^\[vitest-pool\]: Timeout starting (?:forks|threads) runner\.$/.test(message)
-  )
-    return;
+    workerFiles !== undefined &&
+    messageOf(error.cause) === "[vitest-pool-runner]: Timeout waiting for worker to respond"
+  ) {
+    const named = new Set(workerFiles.split(", ").map((file) => NodePath.resolve(file)));
+    return (spec) => named.has(NodePath.resolve(spec.moduleId));
+  }
+  if (/^\[vitest-pool\]: Timeout starting (?:forks|threads) runner\.$/.test(message))
+    return (spec) => spec.pool !== "browser";
+  const browserProject =
+    /^Failed to connect to the browser session "[^"]*" \[(.*)\] within the timeout\.$/.exec(
+      message,
+    )?.[1];
+  if (browserProject !== undefined)
+    return (spec) => spec.pool === "browser" && spec.project.name === browserProject;
+  return undefined;
+}
 
-  return files.find((file) => NodePath.win32.resolve(file) === path);
+/**
+ * The files of a finished run that no worker or browser page started in time, or none when the run has
+ * any other problem. `missing` holds the scheduled specs that did not finish.
+ */
+export function unstartedTestFiles(
+  files: readonly string[],
+  missing: readonly ScheduledSpec[],
+  collected: ReadonlySet<string>,
+  errors: readonly RunError[],
+  reason: TestRunEndReason,
+): string[] {
+  // Vitest can report "passed" when a worker never registers a module.
+  if (reason === "interrupted" || missing.some((spec) => collected.has(spec.taskId))) return [];
+  const failures = errors.map(startFailure);
+  const explained =
+    failures.every((covers) => covers !== undefined && missing.some(covers)) &&
+    missing.every((spec) => failures.some((covers) => covers?.(spec)));
+  if (!explained) return [];
+  const unstarted = new Set(missing.map((spec) => NodePath.resolve(spec.moduleId)));
+  return files.filter((file) => unstarted.has(NodePath.resolve(file)));
 }
 
 async function runCachedTestGroup(args: string[]) {
-  // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
-  // Windows job names has to run (`--require-all`).
+  // check:changed passes the files its package config leaves out, as `vp test run` would, but a file that a
+  // Windows job or the render budget names has to run (`--require-all`).
   const allowExcluded = args[0] === "--allow-excluded";
   const checkChanged = allowExcluded || args[0] === "--require-all";
   const argv = checkChanged ? args.slice(1) : args;
@@ -574,7 +592,8 @@ async function runCachedTestGroup(args: string[]) {
   const identity = (spec: TestSpecification) =>
     JSON.stringify([spec.project.name, spec.moduleId, spec.pool]);
   let scheduled: readonly TestSpecification[] = [];
-  let retryFile: string | undefined;
+  let retryFiles: string[] = [];
+  let finishedFilesMarker: string | undefined;
   const collected = new Set<string>();
   const active = new Map<string, string>();
   const finished = new Set<string>();
@@ -589,6 +608,7 @@ async function runCachedTestGroup(args: string[]) {
   let undiscovered: Array<string> = [];
   let completed = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));
+  const checkoutPath = (file: string) => relativeTestPath(checkout, NodePath.resolve(file));
   function observeModule(module: TestModule) {
     const spec = module.toTestSpecification();
     const key = identity(spec);
@@ -683,9 +703,7 @@ async function runCachedTestGroup(args: string[]) {
         (scheduled.length > 0 || allowExcluded) &&
         scheduled.every((spec) => finished.has(identity(spec)));
       if (
-        // oxlint-disable-next-line t3code/no-global-process-runtime -- The standalone Vitest reporter runs outside the Effect runtime.
-        NodeOS.platform() === "win32" &&
-        process.env.T3_CI_WINDOWS_RECEIPT &&
+        checkChanged &&
         !isRetry &&
         ambiguousModule === undefined &&
         !_modules.some(
@@ -693,7 +711,7 @@ async function runCachedTestGroup(args: string[]) {
             module.errors().length > 0 || [...module.children.allTests("failed")].length > 0,
         )
       ) {
-        retryFile = unstartedWindowsFile(
+        retryFiles = unstartedTestFiles(
           files,
           scheduled.filter((spec) => !finished.has(identity(spec))),
           collected,
@@ -707,16 +725,19 @@ async function runCachedTestGroup(args: string[]) {
           process.stdout.write(`${formatSlowTestMarker(slow)}\n`);
         }
       }
-      if (checkChanged && completed) {
-        const checkoutPath = (file: string) => relativeTestPath(checkout, NodePath.resolve(file));
-        const marker = formatTestFilesMarker(
-          [...requested].map(checkoutPath),
-          _modules.map((module) => ({
-            file: checkoutPath(module.moduleId),
-            passed: !module.children.allTests("passed").next().done,
-          })),
+      if (checkChanged) {
+        const retried = new Set(retryFiles.map((file) => NodePath.resolve(file)));
+        const hasResult = (file: string) => !retried.has(NodePath.resolve(file));
+        finishedFilesMarker = formatTestFilesMarker(
+          [...requested].filter(hasResult).map(checkoutPath),
+          _modules
+            .filter((module) => hasResult(module.moduleId))
+            .map((module) => ({
+              file: checkoutPath(module.moduleId),
+              passed: !module.children.allTests("passed").next().done,
+            })),
         );
-        process.stdout.write(`\n${marker}\n`);
+        if (completed) process.stdout.write(`\n${finishedFilesMarker}\n`);
       }
       if (checkChanged && reason === "failed") {
         for (const module of _modules) {
@@ -753,14 +774,12 @@ async function runCachedTestGroup(args: string[]) {
         ],
       },
     );
-    if (retryFile && process.exitCode === 1 && checkChanged) {
+    if (retryFiles.length > 0 && process.exitCode === 1) {
       await context.close();
-      process.stderr.write(
-        `Windows worker startup timeout: retrying ${retryFile} once (AB#9533)\n`,
-      );
+      process.stderr.write(`Never started in time: retrying ${retryFiles.join(", ")} once\n`);
       const retry = NodeChildProcess.spawnSync(
         process.execPath,
-        [import.meta.filename, args[0]!, retryFile, "--", ...packageArgs],
+        [import.meta.filename, args[0]!, ...retryFiles, "--", ...packageArgs],
         {
           stdio: "inherit",
           timeout: 15 * 60_000,
@@ -768,14 +787,16 @@ async function runCachedTestGroup(args: string[]) {
         },
       );
       if (retry.status === 0) {
-        NodeFS.appendFileSync(
-          process.env.T3_CI_WINDOWS_RECEIPT!,
-          JSON.stringify({
-            name: relativeTestPath(checkout, NodePath.resolve(retryFile)),
-            owner: "AB#9533",
-            classification: "passed-on-retry",
-          }) + "\n",
-        );
+        const receipt = process.env.T3_CI_WINDOWS_RECEIPT;
+        for (const name of retryFiles.map(checkoutPath)) {
+          process.stdout.write(`\n${RETRIED_TEST_MARKER}${JSON.stringify(name)}\n`);
+          if (!receipt) continue;
+          NodeFS.appendFileSync(
+            receipt,
+            JSON.stringify({ name, owner: "AB#9533", classification: "passed-on-retry" }) + "\n",
+          );
+        }
+        process.stdout.write(`\n${finishedFilesMarker}\n`);
         completed = true;
         process.exitCode = 0;
       }

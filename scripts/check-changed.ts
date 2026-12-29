@@ -103,6 +103,7 @@ import {
   isTestFile,
   MAX_SERVER_CHAINS,
   nameKey,
+  RETRIED_TEST_MARKER,
   serverTestChainCount,
   TEST_FILE,
   TEST_FILES_MARKER,
@@ -734,6 +735,21 @@ export const extractCheckedTests = (
   };
 };
 
+const decodeRetriedTest = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
+
+/** The summary's lines for test files that passed only because their group ran them a second time. */
+export const extractRetriedTests = (output: string) => {
+  const { entries, cleanedOutput } = extractOutputMarkers(
+    output,
+    RETRIED_TEST_MARKER,
+    decodeRetriedTest,
+  );
+  const note = [...new Set(entries)]
+    .toSorted()
+    .map((file) => `passed on its second run, as nothing started it in time at first: ${file}`);
+  return { note, cleanedOutput };
+};
+
 const formatSlowTestDuration = (ms: number) =>
   ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
 
@@ -923,14 +939,23 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             };
           },
         });
+        const retried = extractRetriedTests(output);
         const { entries, cleanedOutput } = extractOutputMarkers(
-          output,
+          retried.cleanedOutput,
           FAILURE_MARKER,
           decodeOutputMarker,
         );
         if (cleanedOutput.trimEnd()) yield* Console.log(cleanedOutput.trimEnd());
         const failedTests = outcome === "pass" ? [] : parseTestFailures(entries);
-        return { name: step.name, outcome, time, note, slowTests, checkedRun, failedTests };
+        return {
+          name: step.name,
+          outcome,
+          time,
+          note: [...note, ...retried.note],
+          slowTests,
+          checkedRun,
+          failedTests,
+        };
       });
       const limited = Effect.scoped(
         Effect.gen(function* () {
