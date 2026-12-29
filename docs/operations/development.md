@@ -72,7 +72,7 @@ knip's exports pass at about 10 s.
 Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
 cap a run's own take (`1` runs its steps one by one) without changing the host's slot pool (`CHECK_CHANGED_SLOT_BUDGET` overrides the pool size in isolated fixtures). A step that runs past `--timeout <seconds>` or
 `CHECK_CHANGED_TIMEOUT` (default 900), counted in time the machine is awake, is killed with every process it started and reported as
-`TIMEOUT`, not as a failing check. On macOS and Windows, whose test timers count sleep, if the machine slept during a failed
+`TIMEOUT`, not as a failing check, unless a test had already failed: the summary then names it. On macOS and Windows, whose test timers count sleep, if the machine slept during a failed
 test attempt, failed and unfinished groups run once more. A run whose checkout changed while it ran fails and lists the
 changed paths. One nobody edited was written inside the checkout by a check or a tool, which should
 write under the system temp folder or a gitignored folder instead. Test groups run concurrently within the test step's worker
@@ -87,7 +87,7 @@ platform for both server shards and these chains. When deleting or renaming a me
 remove or rename its key in the same change. A new file uses the platform median until the
 [weekly refresh](../../automations/server-test-durations.md) measures it. A platform without
 any samples uses Linux timings.
-Selected `node --test` suites run ahead of the Vitest step.
+Selected `node --test` suites and web scenarios run ahead of the Vitest step.
 If Vite+ interrupts an in-flight
 group after another group fails, the test step runs it again and reports failures across the full
 selection.
@@ -98,7 +98,7 @@ Set `CHECK_CHANGED_SLOT_PRIORITY=1` (as a leased upstream-sync check does) to wa
 Those variables, `CHECK_CHANGED_SLOT_BUDGET`, and `CHECK_CHANGED_FAIL_FAST` are stripped from spawned step and test environments.
 A run under the landing turn stops every remaining step at its first failure instead, since it can no longer pass: the first step to end
 `FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
-once that cache reaches 1 GiB, runs start a new one. A replaced cache is removed 13 hours after its last run started,
+once that cache reaches 3 GiB, runs start a new one with its newest results. A replaced cache is removed 13 hours after its last run started,
 and the newest cache of an install after three days without a run.
 While the tests run, the step publishes the groups that passed every 15 seconds whenever HEAD and runtime inputs match,
 and again when it ends, even after a timeout or interruption.

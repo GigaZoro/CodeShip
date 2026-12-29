@@ -16,7 +16,7 @@ import {
   changedTestRequestEnv,
   changedTestRuntime,
   checkoutSearchPath,
-  countServerTestGroups,
+  countTestGroups,
   gitEnvironment,
   gitEnvironmentChanges,
   gitPaths,
@@ -26,7 +26,7 @@ import {
   MAX_SERVER_CHAINS,
   readRunSummary,
   relativeTestPath,
-  serverTestChainCount,
+  shareTestSlots,
 } from "./cached-tests.ts";
 import { readsCheckoutGit } from "./run-cached-test-group.ts";
 
@@ -606,9 +606,40 @@ describe("cachedTestTasks", () => {
 
   it("caps server test chains between 1 and MAX_SERVER_CHAINS by slot budget", () => {
     expect(MAX_SERVER_CHAINS).toBe(4);
-    expect([0, 1, 2, 3, 4, 5, 6, 7, 8, 12].map(serverTestChainCount)).toEqual([
-      1, 1, 1, 1, 2, 2, 3, 3, 4, 4,
+    expect(
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 12].map(
+        (slots) => shareTestSlots(slots, { server: 9, other: 0 }).serverChains,
+      ),
+    ).toEqual([1, 1, 2, 2, 2, 2, 3, 3, 4, 4]);
+  });
+
+  // An agent's cgroup grants two or three slots, where one group at a time took over three hours.
+  it("runs two test groups or more at once on two slots or more, within the slots", () => {
+    const share = (slots: number, server: number, other: number) => {
+      const { groupsAtOnce, workers } = shareTestSlots(slots, { server, other });
+      return [groupsAtOnce, workers];
+    };
+    const slots = [1, 2, 3, 4, 6, 9];
+    expect(slots.map((count) => share(count, 0, 9))).toEqual([
+      [1, 1],
+      [2, 1],
+      [3, 1],
+      [2, 2],
+      [2, 3],
+      [3, 3],
     ]);
+    expect(slots.map((count) => share(count, 9, 9))).toEqual([
+      [1, 1],
+      [2, 1],
+      [3, 1],
+      [2, 2],
+      [3, 2],
+      [4, 2],
+    ]);
+    // Only the server chains can run at once here, and one group alone keeps every worker.
+    expect(share(3, 9, 0)).toEqual([2, 1]);
+    expect(share(3, 1, 0)).toEqual([1, 3]);
+    expect(share(6, 0, 1)).toEqual([1, 6]);
   });
 
   it("splits apps/server groups across K independent serial chains without changing commands", async () => {
@@ -694,7 +725,7 @@ describe("cachedTestTasks", () => {
     }
   });
 
-  it("balances uneven apps/server groups and uncached server files across chains and matches countServerTestGroups", async () => {
+  it("balances uneven apps/server groups and uncached server files across chains and matches countTestGroups", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-balance-"));
     try {
       const request = NodePath.join(directory, "request.json");
@@ -703,31 +734,32 @@ describe("cachedTestTasks", () => {
       const files = [...serverFiles, "apps/web/w1.test.ts", "apps/web/w2.test.ts"];
       const groupSize = 4;
 
-      const expectedCount = countServerTestGroups(
+      const expectedCount = countTestGroups(
         { files, groupSize, uncached: [uncachedFile] },
         undefined,
         "linux",
       );
-      expect(expectedCount).toBeGreaterThanOrEqual(4);
+      expect(expectedCount.server).toBeGreaterThanOrEqual(4);
       const repoRootWithTrailingSlash =
         NodePath.resolve(import.meta.dirname, "../..") + NodePath.sep;
       expect(
-        countServerTestGroups(
+        countTestGroups(
           { files, groupSize, uncached: [uncachedFile] },
           repoRootWithTrailingSlash,
           "linux",
         ),
-      ).toBe(expectedCount);
+      ).toEqual(expectedCount);
       expect(
-        countServerTestGroups(
+        countTestGroups(
           { files: ["apps/web/w1.test.ts"], groupSize, uncached: [] },
           repoRootWithTrailingSlash,
           "linux",
         ),
-      ).toBe(0);
-      expect(
-        countServerTestGroups({ files: [], groupSize, uncached: [] }, undefined, "linux"),
-      ).toBe(0);
+      ).toEqual({ server: 0, other: 1 });
+      expect(countTestGroups({ files: [], groupSize, uncached: [] }, undefined, "linux")).toEqual({
+        server: 0,
+        other: 0,
+      });
 
       await NodeFSP.writeFile(
         request,
@@ -744,9 +776,7 @@ describe("cachedTestTasks", () => {
       const serverKeys = allKeys.filter((key) => tasks[key]!.cwd === "apps/server");
       const webKeys = allKeys.filter((key) => tasks[key]!.cwd === "apps/web");
 
-      expect(serverKeys.length).toBe(
-        countServerTestGroups({ files, groupSize, uncached: [uncachedFile] }, undefined, "linux"),
-      );
+      expect({ server: serverKeys.length, other: webKeys.length }).toEqual(expectedCount);
       expect(webKeys.length).toBeGreaterThanOrEqual(1);
       for (const key of webKeys) expect(tasks[key]!.dependsOn).toBeUndefined();
 
