@@ -854,43 +854,83 @@ export function cutAfterTurnFinished(
   );
 }
 
+type ContinuationProjection = {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly messages: ReadonlyArray<
+    Pick<OrchestrationV2ConversationMessage, "id" | "creationSource" | "scheduledTaskId">
+  >;
+};
+
+/** Index one projection when resolving many continuations under the thread lock. */
+export function indexContinuations({ runs, messages }: ContinuationProjection) {
+  const runsById = new Map(runs.map((run) => [run.id, run]));
+  const messagesById = new Map(messages.map((message) => [message.id, message]));
+  // Match findLast even if the projection is out of order. Among strictly earlier
+  // non-queued runs, the one at the greatest original array index wins.
+  const sorted = runs
+    .map((run, index) => ({ run, index }))
+    .sort((a, b) => a.run.ordinal - b.run.ordinal);
+  const previous = new Map<RunId, OrchestrationV2Run>();
+  let next = 0;
+  let last = -1;
+  for (const { run } of sorted) {
+    while (sorted[next]!.run.ordinal < run.ordinal) {
+      const candidate = sorted[next++]!;
+      if (candidate.run.status !== "queued") last = Math.max(last, candidate.index);
+    }
+    if (last >= 0) previous.set(run.id, runs[last]!);
+  }
+  return { runsById, messagesById, previous, roots: new Map<RunId, OrchestrationV2Run>() };
+}
+
+type ContinuationIndex = ReturnType<typeof indexContinuations>;
+
 // Older recovery runs predate the continuation link; only server continuations inherit earlier work.
 function legacyRecoveredRun(
   run: OrchestrationV2Run,
-  projection: {
-    readonly runs: ReadonlyArray<OrchestrationV2Run>;
-    readonly messages: ReadonlyArray<
-      Pick<OrchestrationV2ConversationMessage, "id" | "creationSource" | "scheduledTaskId">
-    >;
-  },
+  projection: ContinuationProjection,
+  index?: ContinuationIndex,
 ): OrchestrationV2Run | undefined {
-  const message = projection.messages.find((item) => item.id === run.userMessageId);
-  return message?.creationSource === "server" && message.scheduledTaskId === undefined
-    ? projection.runs.findLast(
+  const message = index
+    ? index.messagesById.get(run.userMessageId)
+    : projection.messages.find((item) => item.id === run.userMessageId);
+  if (message?.creationSource !== "server" || message.scheduledTaskId !== undefined) return;
+  return index
+    ? index.previous.get(run.id)
+    : projection.runs.findLast(
         (candidate) => candidate.ordinal < run.ordinal && candidate.status !== "queued",
-      )
-    : undefined;
+      );
 }
 
 /** The run whose message started the work `run` continues, through any server continuations. */
 export function continuationSource(
   run: OrchestrationV2Run,
-  projection: {
-    readonly runs: ReadonlyArray<OrchestrationV2Run>;
-    readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
-  },
+  projection: ContinuationProjection,
+  index?: ContinuationIndex,
 ): OrchestrationV2Run {
   let source = run;
   const visited = new Set<RunId>();
-  while (!visited.has(source.id)) {
+  for (;;) {
+    // A malformed cycle has a different stopping point for each entry. Never cache it.
+    if (visited.has(source.id)) return source;
+    const cached = index?.roots.get(source.id);
+    if (cached) {
+      source = cached;
+      break;
+    }
     visited.add(source.id);
     const previousId = source.automaticContinuationOfRunId ?? source.restartContinuationOfRunId;
     const previous =
-      previousId !== undefined
-        ? projection.runs.find((candidate) => candidate.id === previousId)
-        : legacyRecoveredRun(source, projection);
+      previousId === undefined
+        ? legacyRecoveredRun(source, projection, index)
+        : index
+          ? index.runsById.get(previousId)
+          : projection.runs.find((candidate) => candidate.id === previousId);
     if (previous === undefined) break;
     source = previous;
+  }
+  if (index) {
+    for (const id of visited) index.roots.set(id, source);
   }
   return source;
 }

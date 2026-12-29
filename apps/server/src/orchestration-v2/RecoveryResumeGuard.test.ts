@@ -693,6 +693,281 @@ describe("RecoveryResumeGuard pure policy", () => {
     );
   });
 
+  it("resets the automatic resume budget after a completed run in the same demand", () => {
+    const threadId = ThreadId.make("thread:post-completion-cap");
+    const demandA = `demand:${"a".repeat(64)}`;
+    const demandB = `demand:${"b".repeat(64)}`;
+    const thread = makeStubThread({ id: threadId, createdBy: "agent" });
+    const makeRun = (
+      ordinal: number,
+      overrides: Partial<OrchestrationV2Run> = {},
+    ): OrchestrationV2Run => ({
+      id: RunId.make(`run:${ordinal}`),
+      threadId,
+      ordinal,
+      demandId: demandA,
+      providerInstanceId: CLAUDE_A,
+      modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+      providerThreadId: null,
+      userMessageId: MessageId.make(`msg:${ordinal}`),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "completed",
+      requestedAt: T0,
+      startedAt: T0,
+      completedAt: T0,
+      checkpointId: null,
+      contextHandoffId: null,
+      ...overrides,
+    });
+
+    // Explicit demandId: earlier recovery completed, later turn hits a usage limit.
+    const r1Failed = makeRun(1, { status: "failed" });
+    const r2Recovered = makeRun(2, {
+      status: "completed",
+      automaticContinuationOfRunId: r1Failed.id,
+      recoveryOrigin: true,
+    });
+    const r3Completed = makeRun(3, { status: "completed" });
+    const r4Failed = makeRun(4, { status: "failed" });
+    const explicitRuns = [r1Failed, r2Recovered, r3Completed, r4Failed];
+    assert.equal(
+      countRecoveryResumesForDemand({ thread, runs: explicitRuns, messages: [] }, demandA, 4),
+      0,
+      "completed runs in the demand must reset the automatic resume budget for later turns",
+    );
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: { thread, runs: explicitRuns, messages: [] },
+        targetRun: r4Failed,
+        targetInstanceId: CLAUDE_B,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "allow",
+      "a later usage-limit stop after completed runs must be allowed to fail over",
+    );
+
+    // Consecutive unrecovered failure in the new episode still hits cap_reached at 1/1.
+    const r5FailedRecovery = makeRun(5, {
+      status: "failed",
+      providerInstanceId: CLAUDE_B,
+      automaticContinuationOfRunId: r4Failed.id,
+      recoveryOrigin: true,
+    });
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: { thread, runs: [...explicitRuns, r5FailedRecovery], messages: [] },
+        targetRun: r5FailedRecovery,
+        targetInstanceId: ANTIGRAVITY_A,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "cap_reached",
+    );
+
+    // Failed earlier recovery followed by completed runs still allows a later failure to recover.
+    const d1Failed = makeRun(1, { status: "failed" });
+    const d2FailedRecovery = makeRun(2, {
+      status: "failed",
+      automaticContinuationOfRunId: d1Failed.id,
+      recoveryOrigin: true,
+    });
+    const d3Completed = makeRun(3, { status: "completed" });
+    const d4Failed = makeRun(4, { status: "failed" });
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: {
+          thread,
+          runs: [d1Failed, d2FailedRecovery, d3Completed, d4Failed],
+          messages: [],
+        },
+        targetRun: d4Failed,
+        targetInstanceId: CLAUDE_B,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "allow",
+    );
+
+    // Control: a completed run in a different demand does not reset demandA's cap.
+    const otherDemandCompleted = makeRun(3, { status: "completed", demandId: demandB });
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: {
+          thread,
+          runs: [d1Failed, d2FailedRecovery, otherDemandCompleted],
+          messages: [],
+        },
+        targetRun: d2FailedRecovery,
+        targetInstanceId: CLAUDE_B,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "cap_reached",
+    );
+
+    // Legacy null-demandId server-wake chain (like mcp:launch threads): earlier recovery completed,
+    // later server-wake turn fails -> allowed, while stale targeting of the earlier stop stays capped.
+    const makeNullDemandRun = (
+      ordinal: number,
+      overrides: Partial<OrchestrationV2Run> = {},
+    ): OrchestrationV2Run => ({
+      ...makeRun(ordinal, overrides),
+      demandId: null,
+    });
+    const n1 = makeNullDemandRun(1, { status: "completed" });
+    const n2 = makeNullDemandRun(2, { status: "failed" });
+    const n3 = makeNullDemandRun(3, {
+      status: "completed",
+      automaticContinuationOfRunId: n2.id,
+      recoveryOrigin: true,
+    });
+    const n4 = makeNullDemandRun(4, { status: "completed" });
+    const n5 = makeNullDemandRun(5, { status: "failed" });
+    const nullDemandMessages: ReadonlyArray<OrchestrationV2ConversationMessage> = [
+      {
+        id: n1.userMessageId,
+        threadId,
+        runId: n1.id,
+        nodeId: null,
+        role: "user",
+        text: "Initial launch",
+        attachments: [],
+        streaming: false,
+        createdBy: "agent",
+        creationSource: "mcp",
+        createdAt: T0,
+        updatedAt: T0,
+      },
+      ...[n2, n3, n4, n5].map((r) => ({
+        id: r.userMessageId,
+        threadId,
+        runId: r.id,
+        nodeId: null,
+        role: "user" as const,
+        text: `Server wake ${r.ordinal}`,
+        attachments: [],
+        streaming: false,
+        createdBy: "agent" as const,
+        creationSource: "server" as const,
+        createdAt: T0,
+        updatedAt: T0,
+      })),
+    ];
+    const nullDemandProjection = {
+      thread,
+      runs: [n1, n2, n3, n4, n5],
+      messages: nullDemandMessages,
+    };
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: nullDemandProjection,
+        targetRun: n5,
+        targetInstanceId: CLAUDE_B,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "allow",
+    );
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: nullDemandProjection,
+        targetRun: n2,
+        targetInstanceId: CLAUDE_B,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "cap_reached",
+    );
+
+    // Queued recovery run with ordinal > targetRun.ordinal in the new episode still hits cap_reached.
+    const n6QueuedRecovery = makeNullDemandRun(6, {
+      status: "queued",
+      startedAt: null,
+      completedAt: null,
+      automaticContinuationOfRunId: n5.id,
+      recoveryOrigin: true,
+    });
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: {
+          thread,
+          runs: [...nullDemandProjection.runs, n6QueuedRecovery],
+          messages: [
+            ...nullDemandMessages,
+            {
+              id: n6QueuedRecovery.userMessageId,
+              threadId,
+              runId: n6QueuedRecovery.id,
+              nodeId: null,
+              role: "user",
+              text: "Queued failover",
+              attachments: [],
+              streaming: false,
+              createdBy: "user",
+              creationSource: "server",
+              createdAt: T0,
+              updatedAt: T0,
+            },
+          ],
+        },
+        targetRun: n5,
+        targetInstanceId: CLAUDE_B,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "cap_reached",
+    );
+
+    // Long 300-run multi-demand null-demandId history resolves cleanly and allows post-completion failover.
+    const longRuns: OrchestrationV2Run[] = [];
+    const longMessages: OrchestrationV2ConversationMessage[] = [];
+    for (let ordinal = 1; ordinal <= 300; ordinal += 1) {
+      const isRoot = ordinal === 1 || ordinal === 151;
+      const status = ordinal === 36 || ordinal === 299 ? "failed" : "completed";
+      const run = makeNullDemandRun(ordinal, {
+        status,
+        ...(ordinal === 37 || ordinal === 180
+          ? { automaticContinuationOfRunId: RunId.make(`run:${ordinal - 1}`), recoveryOrigin: true }
+          : {}),
+      });
+      longRuns.push(run);
+      longMessages.push({
+        id: run.userMessageId,
+        threadId,
+        runId: run.id,
+        nodeId: null,
+        role: "user",
+        text: isRoot ? `Root ${ordinal}` : `Wake ${ordinal}`,
+        attachments: [],
+        streaming: false,
+        createdBy: "agent",
+        creationSource: isRoot ? "mcp" : "server",
+        createdAt: T0,
+        updatedAt: T0,
+      });
+    }
+    assert.equal(
+      evaluateRecoveryResumeGuard({
+        projection: { thread, runs: longRuns, messages: longMessages },
+        targetRun: longRuns[298]!,
+        targetInstanceId: CLAUDE_B,
+        targetFailureClass: "usage_limit",
+        targetResetAt: DateTime.formatIso(DateTime.add(T0, { hours: 2 })),
+        nowMs: T0_MS,
+      }).kind,
+      "allow",
+    );
+  });
+
   const weeklyStream = (remainingPercent: number): ServerProvider => {
     const provider = makeProvider({
       instanceId: CLAUDE_A,
@@ -1839,6 +2114,184 @@ describe("Orchestrator recovery guards end-to-end", () => {
           assert.lengthOf(harness.turns, 1);
           assert.equal(harness.turns[0]!.turn.runId, after.runs[1]!.id);
           assert.include(harness.turns[0]!.turn.message.text, next.text);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "allows a later limit-failover in the same demand after an earlier recovery completed, and still caps consecutive unrecovered failures",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeMultiProviderHarness("post-completion-failover", [
+          makeProvider({
+            instanceId: CLAUDE_A,
+            driver: CLAUDE_DRIVER,
+            model: "claude-opus-4-6",
+            remainingPercent: 80,
+          }),
+          makeProvider({
+            instanceId: CODEX_A,
+            driver: CODEX_DRIVER,
+            model: "gpt-5.4",
+            remainingPercent: 80,
+          }),
+          makeProvider({
+            instanceId: ANTIGRAVITY_A,
+            driver: ANTIGRAVITY_DRIVER,
+            model: "gemini-4-neon",
+            remainingPercent: 80,
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const events = yield* EventSink.EventSinkV2;
+          const projectId = ProjectId.make("project:post-completion-failover");
+          const threadId = ThreadId.make("thread:post-completion-failover");
+          const demandId = `demand:${"c".repeat(64)}`;
+          const now = yield* DateTime.now;
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:post-completion"),
+            projectId,
+            threadId,
+            title: "Multi-turn failover",
+            modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: harness.cwd,
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("turn:1"),
+            messageId: MessageId.make("msg:turn:1"),
+            threadId,
+            demandId,
+            text: "Start long work item",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const run1 = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("ev:run1:failed"),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...run1, status: "failed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+
+          // First automatic failover recovers run 1 and completes.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("failover:1"),
+            messageId: MessageId.make("limit-failover:1"),
+            threadId,
+            automaticContinuationOfRunId: run1.id,
+            modelSelection: { instanceId: CODEX_A, model: "gpt-5.4" },
+            text: "Continue where you left off.",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "server",
+          });
+          const run2 = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+          assert.isTrue(run2.recoveryOrigin);
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("ev:run2:completed"),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...run2, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+
+          // Later turn in the same demand fails with a usage limit.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("turn:3"),
+            messageId: MessageId.make("msg:turn:3"),
+            threadId,
+            demandId,
+            text: "Command finished; continue step 2.",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          const run3 = (yield* orchestrator.getThreadProjection(threadId)).runs[2]!;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("ev:run3:failed"),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...run3, status: "failed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+
+          // Second automatic failover in the same demand must succeed because run 2 completed.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("failover:2"),
+            messageId: MessageId.make("limit-failover:2"),
+            threadId,
+            automaticContinuationOfRunId: run3.id,
+            modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+            text: "Continue where you left off.",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "server",
+          });
+          yield* worker.drain();
+          const afterSecondFailover = yield* orchestrator.getThreadProjection(threadId);
+          assert.lengthOf(afterSecondFailover.runs, 4);
+          const run4 = afterSecondFailover.runs[3]!;
+          assert.isTrue(run4.recoveryOrigin);
+
+          // Failing run 4 without completing must still cap a consecutive recovery at 1/1.
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("ev:run4:failed"),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...run4, status: "failed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          const consecutiveCap = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("failover:3"),
+              messageId: MessageId.make("limit-failover:3"),
+              threadId,
+              automaticContinuationOfRunId: run4.id,
+              modelSelection: { instanceId: ANTIGRAVITY_A, model: "gemini-4-neon" },
+              text: "Continue where you left off.",
+              attachments: [],
+              dispatchMode: { type: "defer_start" },
+              createdBy: "user",
+              creationSource: "server",
+            })
+            .pipe(Effect.flip);
+          assert.equal(consecutiveCap._tag, "OrchestratorRecoveryLimitReachedError");
         }).pipe(Effect.provide(harness.layer));
       }),
   );

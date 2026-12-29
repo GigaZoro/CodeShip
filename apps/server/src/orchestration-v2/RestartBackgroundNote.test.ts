@@ -25,6 +25,7 @@ import {
   continuationSource,
   conversationProviderThreadIds,
   delegatedWorkSource,
+  indexContinuations,
   isAwaitedWork,
   isRestartNoteContinuation,
   lostBackgroundWorkRecord,
@@ -640,6 +641,32 @@ it("traces a subagent's completion wake to the run that started it, past a later
     },
     { continuation: followUp.id, delegatedWork: original.id, followUp: followUp.id },
   );
+});
+
+it("keeps indexed continuation roots consistent for reordered wakes, missing links and cycles", () => {
+  const first = run(1, claudeThread);
+  const second = run(2, claudeThread);
+  const queued = run(3, claudeThread, { status: "queued" });
+  const wake = run(4, claudeThread);
+  const restart = run(5, claudeThread, { restartContinuationOfRunId: wake.id });
+  const missing = run(6, claudeThread, { automaticContinuationOfRunId: RunId.make("absent") });
+  const left = run(7, claudeThread, { automaticContinuationOfRunId: RunId.make("run:8") });
+  const right = run(8, claudeThread, { automaticContinuationOfRunId: left.id });
+  const projection = {
+    runs: [second, first, queued, wake, restart, missing, left, right],
+    messages: [wake, missing].map((r) => ({
+      id: r.userMessageId,
+      creationSource: "server" as const,
+    })),
+  };
+  const index = indexContinuations(projection);
+  for (const target of [restart, wake, missing, left, right]) {
+    assert.equal(
+      continuationSource(target, projection, index).id,
+      continuationSource(target, projection).id,
+    );
+  }
+  assert.equal(continuationSource(restart, projection, index).id, first.id);
 });
 
 it("traces an older recovery run without a continuation link to the run it recovered", () => {

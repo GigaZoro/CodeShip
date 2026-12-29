@@ -23,7 +23,7 @@ import { recordedUsageLimitEnd, refusalEnds, refusalHolds } from "./AccountRouti
 import { typedByPersonInClient } from "./CommandPolicy.ts";
 import type { RecordedUsageLimit } from "./ProjectionStore.ts";
 import { ABORT_RECOVERY_WINDOW_MS, abortRecoveryBudget } from "./RunAbort.ts";
-import { continuationSource } from "./RestartBackgroundNote.ts";
+import { continuationSource, indexContinuations } from "./RestartBackgroundNote.ts";
 
 export const MAX_AUTOMATIC_RESUMES_PER_DEMAND = 1;
 
@@ -195,9 +195,10 @@ export function classifyRecoverySend(input: {
 export function demandKeyForRun(
   run: OrchestrationV2Run,
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  index?: ReturnType<typeof indexContinuations>,
 ): string {
   if (run.demandId != null) return run.demandId;
-  const origin = continuationSource(run, projection);
+  const origin = continuationSource(run, projection, index);
   return origin.demandId ?? origin.id;
 }
 
@@ -218,20 +219,48 @@ export function isRecoveryRun(
   return message.createdBy !== "user" && !isSentByThreadDelegator(projection.thread, message);
 }
 
-/** Counts active, queued, and executed recovery runs already admitted for `(threadId, demandKey)`. */
+function makeDemandKeyResolver(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+) {
+  let index: ReturnType<typeof indexContinuations> | undefined;
+  return (run: OrchestrationV2Run) =>
+    run.demandId ?? demandKeyForRun(run, projection, (index ??= indexContinuations(projection)));
+}
+
+/**
+ * Counts active, queued, and executed recovery runs already admitted for `(threadId, demandKey)`
+ * since the last completed run in that demand before `targetOrdinal`. A completed run closes the
+ * previous failure episode so a later turn in a long-running demand can recover again, while
+ * consecutive unrecovered retries still hit the cap.
+ */
 export function countRecoveryResumesForDemand(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
   demandKey: string,
+  targetOrdinal?: number,
+  resolveDemandKey = makeDemandKeyResolver(projection),
 ): number {
+  let lastCompletedOrdinal = -Infinity;
+  for (let i = projection.runs.length - 1; i >= 0; i -= 1) {
+    const run = projection.runs[i]!;
+    if (
+      run.status === "completed" &&
+      run.ordinal > lastCompletedOrdinal &&
+      (targetOrdinal === undefined || run.ordinal < targetOrdinal) &&
+      resolveDemandKey(run) === demandKey
+    ) {
+      lastCompletedOrdinal = run.ordinal;
+    }
+  }
   let count = 0;
   for (const run of projection.runs) {
+    if (run.ordinal <= lastCompletedOrdinal) continue;
     if (run.status === "rolled_back") continue;
     // A resume cancelled before reaching a provider (e.g., cut by server restart) never ran.
     if (run.status === "cancelled" && run.startedAt === null) continue;
     // A restart also records automaticContinuationOfRunId for context. Like classifyRecoverySend,
     // exclude server restarts and workspace routing attempts from the demand's recovery budget.
     if (run.restartContinuationOfRunId !== undefined || !isRecoveryRun(run, projection)) continue;
-    if (demandKeyForRun(run, projection) === demandKey) count += 1;
+    if (resolveDemandKey(run) === demandKey) count += 1;
   }
   return count;
 }
@@ -311,12 +340,18 @@ export function evaluateRecoveryResumeGuard(input: {
   readonly maxResumes?: number;
 }): RecoveryResumeGuardDecision {
   const maxResumes = input.maxResumes ?? MAX_AUTOMATIC_RESUMES_PER_DEMAND;
-  const demandKey = demandKeyForRun(input.targetRun, input.projection);
+  const resolveDemandKey = makeDemandKeyResolver(input.projection);
+  const demandKey = resolveDemandKey(input.targetRun);
   // Guard retries carry a consecutive count even across demand changes. Provider faults keep the demand cap.
   const priorResumes =
     input.targetRun.abort?.cause.kind === "loop_guard"
       ? 0
-      : countRecoveryResumesForDemand(input.projection, demandKey);
+      : countRecoveryResumesForDemand(
+          input.projection,
+          demandKey,
+          input.targetRun.ordinal,
+          resolveDemandKey,
+        );
   if (priorResumes >= maxResumes) {
     return { kind: "cap_reached", demandKey, priorResumes, maxResumes };
   }
