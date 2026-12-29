@@ -50,7 +50,7 @@ const ADMISSION_WRAPPERS = [
 ] as const;
 
 const DIRECT_ADMISSION_CALL =
-  /\b(?:withRepoConcurrencySlot|withRepoSlotOrHold)\s*\(|\.(?:check|withReservation)\s*\(/;
+  /\b(?:withRepoConcurrencySlot|withRepoSlotOrHold)\s*\(|\b(?:repoConcurrencyAdmission|admission)(?:\.value)?\s*\.\s*(?:check|withReservation)\s*\(/;
 
 const COMMENTS = /\/\*[\s\S]*?\*\/|(?<!:)\/\/[^\n]*/g;
 const stripComments = (source: string) => source.replace(COMMENTS, "");
@@ -97,8 +97,8 @@ describe("implementation start paths", () => {
       );
       for (const required of [
         /\bwithRepoConcurrencySlot\s*\(/,
-        /\.withReservation\s*\(/,
-        /\.checkDisk\s*\(/,
+        /\badmission\s*\.\s*withReservation\s*\(/,
+        /\badmission\s*\.\s*checkDisk\s*\(/,
       ]) {
         assert.match(
           body,

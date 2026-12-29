@@ -4523,21 +4523,21 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     );
   });
 
+  const admissionStartPathsTest = "apps/server/src/peer/AdmissionStartPaths.test.ts";
+  const readAdmissionStartPathsTest = () =>
+    NodeFS.readFileSync(
+      new URL("../apps/server/src/peer/AdmissionStartPaths.test.ts", import.meta.url),
+      "utf8",
+    );
+
   it.each([
     "apps/server/src/ws.ts",
     "apps/server/src/mcp/toolkits/project/handlers.ts",
     "apps/server/src/peer/RepoCapUserRequest.ts",
     "apps/server/src/orchestration-v2/addedStarter.tsx",
   ])("selects AdmissionStartPaths.test.ts when server source %s changes", (changed) => {
-    const guard = "apps/server/src/peer/AdmissionStartPaths.test.ts";
     const sources = new Map([
-      [
-        guard,
-        NodeFS.readFileSync(
-          new URL("../apps/server/src/peer/AdmissionStartPaths.test.ts", import.meta.url),
-          "utf8",
-        ),
-      ],
+      [admissionStartPathsTest, readAdmissionStartPathsTest()],
       [changed, "export const starter = 1;\n"],
     ]);
     assert.include(
@@ -4547,34 +4547,42 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         packages: [],
         read: (file) => sources.get(file) ?? "",
       }),
-      guard,
+      admissionStartPathsTest,
     );
   });
 
-  it("does not select AdmissionStartPaths.test.ts outside apps/server/src and selects check-changed.test.ts when AdmissionStartPaths.test.ts changes", () => {
-    const guard = "apps/server/src/peer/AdmissionStartPaths.test.ts";
-    const selfTest = "scripts/check-changed.test.ts";
+  it("does not select AdmissionStartPaths.test.ts for files outside apps/server/src", () => {
     const sources = new Map([
-      [
-        guard,
-        NodeFS.readFileSync(
-          new URL("../apps/server/src/peer/AdmissionStartPaths.test.ts", import.meta.url),
-          "utf8",
-        ),
-      ],
-      [selfTest, NodeFS.readFileSync(new URL("./check-changed.test.ts", import.meta.url), "utf8")],
+      [admissionStartPathsTest, readAdmissionStartPathsTest()],
       ["apps/server/scripts/dev.ts", "export const dev = 1;\n"],
       ["apps/web/src/App.tsx", "export const app = 1;\n"],
     ]);
-    const select = (changed: ReadonlyArray<string>) =>
+    assert.notInclude(
       testsReaching({
-        changed,
+        changed: ["apps/server/scripts/dev.ts", "apps/web/src/App.tsx"],
         files: new Set(sources.keys()),
         packages: [],
         read: (file) => sources.get(file) ?? "",
-      });
-    assert.notInclude(select(["apps/server/scripts/dev.ts", "apps/web/src/App.tsx"]), guard);
-    assert.include(select([guard]), selfTest);
+      }),
+      admissionStartPathsTest,
+    );
+  });
+
+  it("selects check-changed.test.ts when AdmissionStartPaths.test.ts changes", () => {
+    const selfTest = "scripts/check-changed.test.ts";
+    const sources = new Map([
+      [admissionStartPathsTest, readAdmissionStartPathsTest()],
+      [selfTest, NodeFS.readFileSync(new URL("./check-changed.test.ts", import.meta.url), "utf8")],
+    ]);
+    assert.include(
+      testsReaching({
+        changed: [admissionStartPathsTest],
+        files: new Set(sources.keys()),
+        packages: [],
+        read: (file) => sources.get(file) ?? "",
+      }),
+      selfTest,
+    );
   });
 
   // Read from the test configs and from what those files import, so a setup file a config gains, or a module a
