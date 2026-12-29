@@ -97,13 +97,33 @@ function extractDatabaseSyncCallArgs(code: string): Array<string> {
   return calls;
 }
 
+const SQLITE_IDENT = `(?:[A-Za-z_]\\w*|\\\\?"[^"\\\\]+\\\\?"|\\\\?'[^'\\\\]+\\\\?'|\\[[^\\]]+\\]|\`[^\`]+\`)`;
+const SQLITE_BUSY_TIMEOUT_NAME = `(?:busy_timeout|\\\\?"busy_timeout\\\\?"|\\\\?'busy_timeout\\\\?'|\\[busy_timeout\\]|\`busy_timeout\`)`;
+const PRAGMA_BUSY_TIMEOUT_PATTERN = new RegExp(
+  `\\bPRAGMA\\s+(?:${SQLITE_IDENT}\\s*\\.\\s*)?${SQLITE_BUSY_TIMEOUT_NAME}\\s*(?:=\\s*(?:\\\\?'([^'\\\\]*)\\\\?'|\\\\?"([^"\\\\]*)\\\\?"|([^;\\s"'\`)\\r\\n\\\\]+))|\\(([^)]*)\\))`,
+  "giu",
+);
+
+function unwrapQuotedLiteral(raw: string): string {
+  const trimmed = raw
+    .trim()
+    .replace(/^\\(["'])/u, "$1")
+    .replace(/\\(["'])$/u, "$1");
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function findDisallowedBusyTimeoutPragmas(code: string): Array<string> {
   const disallowed: Array<string> = [];
-  const pattern =
-    /\bPRAGMA\s+(?:[A-Za-z_]\w*\s*\.\s*)?busy_timeout\s*(?:=\s*(?:'([^']*)'|"([^"]*)"|([^;\s"'`)\r\n]+))|\(([^)]*)\))/giu;
-  for (const match of code.matchAll(pattern)) {
-    const value = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim();
-    if (value !== "0") disallowed.push(match[0]);
+  for (const match of code.matchAll(PRAGMA_BUSY_TIMEOUT_PATTERN)) {
+    const raw = match[1] ?? match[2] ?? match[3] ?? match[4] ?? "";
+    if (unwrapQuotedLiteral(raw) !== "0") disallowed.push(match[0]);
   }
   return disallowed;
 }
@@ -228,26 +248,16 @@ it("does not silently retry SQLITE_BUSY_SNAPSHOT in place, including on a real W
   writer.exec("INSERT INTO t VALUES(2)");
 
   let realAttempts = 0;
-  try {
-    expect(() =>
-      retrySqliteBusy(
-        () => {
-          realAttempts++;
-          reader.exec("INSERT INTO t VALUES(3)");
-        },
-        { deadline: 5_000, clock: () => 0, wait: noSleep },
-      ),
-    ).toThrow("database is locked");
-    expect(realAttempts).toBe(1);
-  } finally {
-    if (reader.isTransaction !== false) {
-      try {
-        reader.exec("ROLLBACK");
-      } catch {
-        // Ignore if SQLite already ended the transaction.
-      }
-    }
-  }
+  expect(() =>
+    retrySqliteBusy(
+      () => {
+        realAttempts++;
+        reader.exec("INSERT INTO t VALUES(3)");
+      },
+      { deadline: 5_000, clock: () => 0, wait: noSleep },
+    ),
+  ).toThrow("database is locked");
+  expect(realAttempts).toBe(1);
 });
 
 it("always attempts once on zero or elapsed budgets and rejects invalid retry arguments before running", () => {
@@ -467,17 +477,17 @@ function withoutIsTransaction(
   db: NodeSqlite.DatabaseSync,
   onExec: (sql: string, run: () => void) => void,
 ): NodeSqlite.DatabaseSync {
-  return new Proxy(db, {
-    has(target, prop) {
-      return prop === "isTransaction" ? false : Reflect.has(target, prop);
+  return new Proxy({} as NodeSqlite.DatabaseSync, {
+    has(_target, prop) {
+      return prop === "isTransaction" ? false : Reflect.has(db, prop);
     },
-    get(target, prop) {
+    get(_target, prop) {
       if (prop === "isTransaction") return undefined;
       if (prop === "exec") {
-        return (sql: string) => onExec(sql, () => target.exec(sql));
+        return (sql: string) => onExec(sql, () => db.exec(sql));
       }
-      const value: unknown = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      const value: unknown = Reflect.get(db, prop, db);
+      return typeof value === "function" ? value.bind(db) : value;
     },
   });
 }
@@ -513,7 +523,12 @@ it.effect(
                   now += ms;
                 },
               },
-              (db) => operation(withoutIsTransaction(db, (sql, run) => onExec(sql, run))),
+              (db) => {
+                const hidden = withoutIsTransaction(db, (sql, run) => onExec(sql, run));
+                expect("isTransaction" in hidden).toBe(false);
+                expect(hidden.isTransaction).toBeUndefined();
+                return operation(hidden);
+              },
             ),
         }));
 
@@ -608,6 +623,11 @@ it("validates both SQLite busy_timeout pragma forms and rejects non-zero timeout
   expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout = 0");')).toEqual([]);
   expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout =   0");')).toEqual([]);
   expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout(0)");')).toEqual([]);
+  expect(findDisallowedBusyTimeoutPragmas("db.exec(\"PRAGMA busy_timeout('0')\");")).toEqual([]);
+  expect(findDisallowedBusyTimeoutPragmas("db.exec('PRAGMA busy_timeout(\"0\")');")).toEqual([]);
+  expect(
+    findDisallowedBusyTimeoutPragmas("db.exec('PRAGMA \"main\".\"busy_timeout\"(\\'0\\')');"),
+  ).toEqual([]);
   expect(findDisallowedBusyTimeoutPragmas('db.prepare("PRAGMA busy_timeout").get();')).toEqual([]);
   expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout = 5000");')).toHaveLength(
     1,
@@ -615,6 +635,21 @@ it("validates both SQLite busy_timeout pragma forms and rejects non-zero timeout
   expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout(5000)");')).toHaveLength(1);
   expect(
     findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA main.busy_timeout(5000)");'),
+  ).toHaveLength(1);
+  expect(
+    findDisallowedBusyTimeoutPragmas("db.exec('PRAGMA \"main\".busy_timeout(5000)');"),
+  ).toHaveLength(1);
+  expect(
+    findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA \\"main\\".busy_timeout(5000)");'),
+  ).toHaveLength(1);
+  expect(
+    findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA [main].[busy_timeout] = 5000");'),
+  ).toHaveLength(1);
+  expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA `busy_timeout`(5000)");')).toHaveLength(
+    1,
+  );
+  expect(
+    findDisallowedBusyTimeoutPragmas("db.exec(\"PRAGMA busy_timeout('5000')\");"),
   ).toHaveLength(1);
   expect(
     findDisallowedBusyTimeoutPragmas("db.exec(\"PRAGMA busy_timeout = '5000'\");"),
