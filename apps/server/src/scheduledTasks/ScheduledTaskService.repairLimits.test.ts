@@ -364,6 +364,8 @@ const makeHarness = (options?: {
   readonly memory?: Ref.Ref<MemoryShortage | null>;
   readonly providers?: Ref.Ref<ReadonlyArray<ServerProvider>>;
   readonly activeThreads?: Ref.Ref<ReadonlySet<ThreadId>>;
+  readonly failProjectionReads?: Ref.Ref<boolean>;
+  readonly onSelectTarget?: Ref.Ref<Effect.Effect<void> | null>;
   readonly boundThreads?: Ref.Ref<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>;
   readonly checkResult?: Ref.Ref<ScheduledTaskRunCheck>;
   readonly repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
@@ -380,6 +382,9 @@ const makeHarness = (options?: {
       ]));
     const activeThreadsRef =
       options?.activeThreads ?? (yield* Ref.make<ReadonlySet<ThreadId>>(new Set()));
+    const failProjectionReadsRef = options?.failProjectionReads ?? (yield* Ref.make(false));
+    const onSelectTargetRef =
+      options?.onSelectTarget ?? (yield* Ref.make<Effect.Effect<void> | null>(null));
     const boundThreadsRef =
       options?.boundThreads ??
       (yield* Ref.make<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>(new Map()));
@@ -414,13 +419,14 @@ const makeHarness = (options?: {
       },
     ];
 
-    const { claimRepairStart, trackActiveRepair, isRepairBusy } =
+    const { claimRepairStart, trackRepairStart, trackActiveRepair, isRepairBusy } =
       yield* MemoryAdmission.makeRepairStartGate;
     const memoryAdmission = MemoryAdmission.MemoryAdmission.of({
       shortage: Ref.get(memoryRef),
       shortageOn: () => Ref.get(memoryRef),
       largestHolder: Effect.succeed({ pid: 42, bytes: 8 * GIB, name: "node" }),
       claimRepairStart,
+      trackRepairStart,
       trackActiveRepair,
       isRepairBusy,
     });
@@ -461,6 +467,9 @@ const makeHarness = (options?: {
         Effect.map(Ref.get(boundThreadsRef), (map) => map.get(threadId) ?? null),
       getThreadRecords: (threadId) =>
         Effect.gen(function* () {
+          if (yield* Ref.get(failProjectionReadsRef)) {
+            return yield* Effect.fail("projection offline" as never);
+          }
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           const active = (yield* Ref.get(activeThreadsRef)).has(threadId);
           return (
@@ -538,7 +547,22 @@ const makeHarness = (options?: {
 
     const projectionLayer = ProjectionStore.layer.pipe(Layer.provide(baseDeps));
     const routingDeps = Layer.mergeAll(baseDeps, projectionLayer);
-    const accountRoutingLayer = AccountRouting.layer.pipe(Layer.provide(routingDeps));
+    const rawAccountRoutingLayer = AccountRouting.layer.pipe(Layer.provide(routingDeps));
+    const accountRoutingLayer = Layer.effect(
+      AccountRouting.AccountRouting,
+      Effect.gen(function* () {
+        const inner = yield* AccountRouting.AccountRouting;
+        return AccountRouting.AccountRouting.of({
+          ...inner,
+          failoverLaunch: (input) =>
+            Effect.gen(function* () {
+              const hook = yield* Ref.get(onSelectTargetRef);
+              if (hook !== null) yield* hook;
+              return yield* inner.failoverLaunch(input);
+            }),
+        });
+      }),
+    ).pipe(Layer.provide(rawAccountRoutingLayer));
     const autoQuotaLayer = options?.withAutoQuota
       ? AutoQuotaRoutingModule.layer.pipe(
           Layer.provide(Layer.mergeAll(routingDeps, accountRoutingLayer)),
@@ -2514,6 +2538,182 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           );
           expect(mcpAdmittedAfterHealthy?.admitted).toBe(true);
           yield* mcpAdmittedAfterHealthy!.release;
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "fails closed on projection errors during repair occupancy checks, retains bound reservations across task deletion, and tracks healthy-memory in-flight starts",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+        const activeThreadsRef = yield* Ref.make<ReadonlySet<ThreadId>>(new Set());
+        const failProjectionReadsRef = yield* Ref.make(false);
+        const gateRef = yield* Ref.make<{
+          readonly started: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+        } | null>(null);
+        const promptFiles = Layer.mock(PromptFileReader.PromptFileReader)({
+          read: ({ path }) =>
+            Effect.gen(function* () {
+              const gate = yield* Ref.get(gateRef);
+              if (gate !== null) {
+                yield* Deferred.succeed(gate.started, undefined);
+                yield* Deferred.await(gate.release);
+              }
+              return { text: `Prompt from ${path}`, ref: "HEAD", commit: "a".repeat(40) };
+            }),
+        });
+        const harness = yield* makeHarness({
+          memory: memoryRef,
+          activeThreads: activeThreadsRef,
+          failProjectionReads: failProjectionReadsRef,
+          promptFiles,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task: recurring } = yield* service.upsert(
+            yield* makeTaskInput("Fail-Closed Recurring Repair", {
+              schedule: { type: "interval", everyMs: 60_000 },
+              capExemption: "incident",
+              maxLiveRuns: 2,
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+
+          // Launch Run 1 and keep its thread active.
+          const r1 = yield* Effect.forkChild(finishedRuns(service, recurring.id, 1));
+          yield* TestClock.adjust("65 seconds");
+          expect((yield* Fiber.join(r1))[0]).toMatchObject({ outcome: "succeeded" });
+          const thread1 = (yield* Ref.get(harness.launchedRef))[0]!.threadId;
+          yield* Ref.set(activeThreadsRef, new Set([thread1]));
+
+          // 1. Projection failure must NOT drop occupancy: Run 2 skips with memory AND MCP is refused.
+          yield* Ref.set(failProjectionReadsRef, true);
+          const r2 = yield* Effect.forkChild(finishedRuns(service, recurring.id, 2));
+          yield* TestClock.adjust("65 seconds");
+          expect((yield* Fiber.join(r2))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+          const mcpRefusedOnProjError = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "broken_main",
+          ).pipe(Effect.flip);
+          expect(mcpRefusedOnProjError.code).toBe("memory_short");
+          expect(yield* Ref.get(harness.launchedRef)).toHaveLength(1);
+
+          // 2. Deleting the scheduled task while its launched thread still runs must NOT release the reservation.
+          yield* Ref.set(failProjectionReadsRef, false);
+          yield* service.delete({ id: recurring.id });
+          const mcpRefusedAfterDelete = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "broken_main",
+          ).pipe(Effect.flip);
+          expect(mcpRefusedAfterDelete.code).toBe("memory_short");
+
+          // Once the thread actually finishes, MCP is admitted again.
+          yield* Ref.set(activeThreadsRef, new Set());
+          const mcpAfterIdle = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "broken_main",
+          );
+          expect(mcpAfterIdle?.admitted).toBe(true);
+          yield* mcpAfterIdle!.release;
+
+          // 3. Healthy-memory launch race: scheduled repair starts while memory is healthy and pauses
+          // mid-promptFile BEFORE thread registration; memory drops to reserve -> MCP MUST be refused.
+          yield* Ref.set(memoryRef, null);
+          const { task: healthyFlight } = yield* service.upsert(
+            yield* makeTaskInput("Healthy In-Flight Repair", {
+              schedule: { type: "once", runAt: "2026-11-10T12:03:00.000Z" },
+              capExemption: "incident",
+              promptFile: "automations/healthy-flight.md",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const gate = {
+            started: yield* Deferred.make<void>(),
+            release: yield* Deferred.make<void>(),
+          };
+          yield* Ref.set(gateRef, gate);
+          const flightDone = yield* Effect.forkChild(finishedRuns(service, healthyFlight.id, 1));
+          yield* TestClock.adjust("65 seconds");
+          yield* Deferred.await(gate.started);
+
+          // Drop memory into reserve BEFORE thread registration finishes.
+          yield* Ref.set(memoryRef, MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+          const mcpRefusedMidFlight = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "broken_main",
+          ).pipe(Effect.flip);
+          expect(mcpRefusedMidFlight.code).toBe("memory_short");
+
+          yield* Deferred.succeed(gate.release, undefined);
+          expect((yield* Fiber.join(flightDone))[0]).toMatchObject({ outcome: "succeeded" });
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "rechecks fleet pause and memory hard floor after async account selection before launching",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(null);
+        const onSelectTargetRef = yield* Ref.make<Effect.Effect<void> | null>(null);
+        const harness = yield* makeHarness({
+          memory: memoryRef,
+          onSelectTarget: onSelectTargetRef,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+          // 1. Memory drops to 256 MiB hard floor during async selectTarget -> skips with memory, launches nothing.
+          yield* Ref.set(onSelectTargetRef, Ref.set(memoryRef, MEMORY_BELOW_HARD_FLOOR_LINUX));
+          const { task: hardFloorDrift } = yield* service.upsert(
+            yield* makeTaskInput("Hard Floor During SelectTarget", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              capExemption: "incident",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const d1 = yield* Effect.forkChild(finishedRuns(service, hardFloorDrift.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          expect((yield* Fiber.join(d1))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+          expect(yield* Ref.get(harness.launchedRef)).toEqual([]);
+
+          // 2. Fleet pause lands during async selectTarget -> task is held and launches nothing.
+          yield* Ref.set(memoryRef, null);
+          const selectEntered = yield* Deferred.make<void>();
+          const releaseSelect = yield* Deferred.make<void>();
+          yield* Ref.set(
+            onSelectTargetRef,
+            Deferred.succeed(selectEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseSelect)),
+            ),
+          );
+          const { task: pauseDrift } = yield* service.upsert(
+            yield* makeTaskInput("Fleet Pause During SelectTarget", {
+              schedule: { type: "once", runAt: "2026-11-10T12:01:05.000Z" },
+              capExemption: "incident",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const adjustFiber = yield* Effect.forkChild(TestClock.adjust("35 seconds"));
+          yield* Deferred.await(selectEntered);
+          yield* service.holdFleetPause({ pauseId: "pause-mid-select", held: true });
+          yield* Deferred.succeed(releaseSelect, undefined);
+          yield* Fiber.join(adjustFiber);
+          expect(yield* Ref.get(harness.launchedRef)).toEqual([]);
+          const listed = (yield* service.list()).tasks.find((t) => t.id === pauseDrift.id);
+          expect(listed?.runCount).toBe(0);
         }).pipe(Effect.provide(harness.layer));
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );

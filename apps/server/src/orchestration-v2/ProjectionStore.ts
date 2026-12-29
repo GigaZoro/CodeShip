@@ -355,6 +355,8 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunResumeDepth?: number;
   /** The person stopped the limited run; its limit can land after the Stop, before anything records it. */
   readonly latestRunStopRequested?: boolean | undefined;
+  /** Preserves scheduled usage-reserve policy on usage-limit failover and continuation. */
+  readonly allowUsageReserve?: boolean | undefined;
   readonly scheduledFallbacks?: ScheduledRunFallbacks;
   /** What the limited Auto run's task asked Auto for (`getAutoRoutingConstraints`). */
   readonly routingConstraints?: AutoRoutingConstraints;
@@ -6559,6 +6561,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly provider_instance_id: string | null;
           readonly run_model: string | null;
           readonly user_message_id: string | null;
+          readonly allow_usage_reserve: number | null;
           readonly stop_requested: number;
           readonly work_done: number;
           readonly resume_depth: number;
@@ -6611,6 +6614,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )) AS recovery_candidate, t.payload_json, r.run_id, r.completed_at, r.provider_instance_id,
             json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
             json_extract(r.payload_json, '$.userMessageId') AS user_message_id,
+            (
+              SELECT json_extract(msg.payload_json, '$.allowUsageReserve')
+              FROM orchestration_v2_projection_messages msg
+              WHERE msg.thread_id = t.thread_id
+                AND msg.message_id = json_extract(r.payload_json, '$.userMessageId')
+            ) AS allow_usage_reserve,
             ${sql.literal(turnItemPayloadSql("item"))} AS failure_payload_json,
             ${stopRequestedColumn},
             ${workDoneColumn},
@@ -6687,6 +6696,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             readonly provider_instance_id: string | null;
             readonly run_model: string | null;
             readonly user_message_id: string | null;
+            readonly allow_usage_reserve: number | null;
             readonly stop_requested: number;
             readonly work_done: number;
             readonly resume_depth?: number;
@@ -6716,6 +6726,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? { latestRunResumeDepth: row.resume_depth }
             : {}),
           latestRunStopRequested: row.stop_requested === 1,
+          ...(row.allow_usage_reserve === 0
+            ? { allowUsageReserve: false }
+            : row.allow_usage_reserve === 1
+              ? { allowUsageReserve: true }
+              : {}),
           updatedAt: thread.updatedAt,
           archivedAt: thread.archivedAt,
           settledOverride: thread.settledOverride,
@@ -6764,6 +6779,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly provider_instance_id: string | null;
           readonly run_model: string | null;
           readonly user_message_id: string | null;
+          readonly allow_usage_reserve: number | null;
           readonly held_payload_json: string;
           readonly stop_requested: number;
           readonly work_done: number;
@@ -6771,6 +6787,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           SELECT t.payload_json, r.run_id, r.provider_instance_id,
             json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
             json_extract(r.payload_json, '$.userMessageId') AS user_message_id,
+            (
+              SELECT json_extract(msg.payload_json, '$.allowUsageReserve')
+              FROM orchestration_v2_projection_messages msg
+              WHERE msg.thread_id = t.thread_id
+                AND msg.message_id = json_extract(r.payload_json, '$.userMessageId')
+            ) AS allow_usage_reserve,
             json_extract(r.payload_json, '$.activeAttemptId') AS attempt_id,
             ${sql.literal(turnItemPayloadSql("held"))} AS held_payload_json,
             ${stopRequestedColumn},

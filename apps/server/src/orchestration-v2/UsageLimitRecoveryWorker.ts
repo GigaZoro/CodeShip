@@ -122,6 +122,9 @@ function signedOutSearch({ thread, ...input }: SignedOutInput) {
     if (!withinCooldown) return null;
     return {
       ...otherAccountSearch(input, thread, current),
+      ...(thread.message.allowUsageReserve === undefined
+        ? {}
+        : { allowUsageReserve: thread.message.allowUsageReserve }),
       preferEarliestReset: thread.scheduled === true,
     };
   }
@@ -129,6 +132,9 @@ function signedOutSearch({ thread, ...input }: SignedOutInput) {
     ? null
     : {
         ...otherAccountSearch(input, thread, current),
+        ...(thread.message.allowUsageReserve === undefined
+          ? {}
+          : { allowUsageReserve: thread.message.allowUsageReserve }),
         preferEarliestReset: thread.scheduled === true,
       };
 }
@@ -160,6 +166,9 @@ function signedOutFallbackInput(input: SignedOutInput) {
     ),
     projectId: thread.projectId,
     selection: thread.modelSelection,
+    ...(thread.message.allowUsageReserve === undefined
+      ? {}
+      : { allowUsageReserve: thread.message.allowUsageReserve }),
     ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
     fallbackModelSelections,
   };

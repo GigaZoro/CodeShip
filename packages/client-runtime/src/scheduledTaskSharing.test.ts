@@ -253,6 +253,45 @@ describe("planSharedScheduledTaskSync", () => {
         },
       },
     ]);
+    // Order-independent invariant: when same-revision copies both lack runCondition and one carries
+    // noModel: true, no snapshot order may degrade it into an LLM task relayed to a third peer.
+    const thirdPeer = snap(C);
+    const brokenNoModel = { ...legacy, noModel: true };
+    for (const order of [
+      [snap(B, [legacy]), { ...snap(A, [brokenNoModel]), supportsNoModel: true }, thirdPeer],
+      [{ ...snap(A, [brokenNoModel]), supportsNoModel: true }, snap(B, [legacy]), thirdPeer],
+      [thirdPeer, snap(B, [legacy]), { ...snap(A, [brokenNoModel]), supportsNoModel: true }],
+      [
+        snap(B, [legacy]),
+        { ...snap(A, [brokenNoModel]), supportsNoModel: true },
+        { ...thirdPeer, supportsNoModel: true },
+      ],
+    ]) {
+      expect(planSharedScheduledTaskSync(order)).toEqual([]);
+    }
+    // Order-independent merge when one same-revision copy carries runCondition and another carries noModel: true.
+    const legacyWithCommand = { ...legacy, runCondition };
+    for (const order of [
+      [
+        { ...snap(B, [legacyWithCommand]), supportsNoModel: true },
+        { ...snap(A, [brokenNoModel]), supportsNoModel: true },
+        { ...thirdPeer, supportsNoModel: true },
+      ],
+      [
+        { ...snap(A, [brokenNoModel]), supportsNoModel: true },
+        { ...snap(B, [legacyWithCommand]), supportsNoModel: true },
+        { ...thirdPeer, supportsNoModel: true },
+      ],
+    ]) {
+      const ops = planSharedScheduledTaskSync(order);
+      expect(ops.map((op) => op.environmentId).toSorted()).toEqual([A, B, C]);
+      for (const op of ops) {
+        expect(op.input).toMatchObject({
+          type: "upsert",
+          task: { noModel: true, runCondition, workspaceStrategy: { type: "root" } },
+        });
+      }
+    }
   });
 
   it.each([

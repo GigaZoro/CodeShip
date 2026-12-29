@@ -367,6 +367,24 @@ describe("MemoryAdmission", () => {
         const claim3 = yield* gate.claimRepairStart();
         assert.strictEqual(claim3.admitted, true);
         yield* claim3.release;
+
+        // Healthy-memory in-flight start blocks concurrent low-memory claims, excludes only itself in
+        // isOtherRepairBusy, upgrades when solo, and refuses upgrade when another repair is in flight.
+        const healthy1 = yield* gate.trackRepairStart();
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual(yield* healthy1.isOtherRepairBusy!, false);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+
+        const healthy2 = yield* gate.trackRepairStart();
+        assert.strictEqual(yield* healthy1.isOtherRepairBusy!, true);
+        assert.strictEqual(yield* healthy1.upgrade!(), false);
+        yield* healthy2.release;
+        assert.strictEqual(yield* healthy1.isOtherRepairBusy!, false);
+        assert.strictEqual(yield* healthy1.upgrade!(), true);
+        // Once upgraded to exclusive, another claim is still refused until released.
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+        yield* healthy1.release;
+        assert.strictEqual(yield* gate.isRepairBusy, false);
       }),
   );
 

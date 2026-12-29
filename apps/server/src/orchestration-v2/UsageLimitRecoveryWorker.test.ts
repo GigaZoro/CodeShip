@@ -1962,6 +1962,174 @@ describe("signedOutFailoverCommand", () => {
     );
   });
 
+  it("enforces allowUsageReserve on signed-out and usage-limit scheduled failover", () => {
+    // claude_first is at 90% (in reserve) with an earlier weekly reset; claude_second is at 20%
+    // with a later reset. With preferEarliestReset, ordinary scheduled runs (`allowUsageReserve: false`)
+    // must skip claude_first and pick claude_second, while repairs (`allowUsageReserve: true`) may use claude_first.
+    const reserveWindows = {
+      checkedAt: "2026-10-29T11:59:00.000Z",
+      accountReadAt: "2026-10-29T11:59:00.000Z",
+      usageAllowed: true,
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session" as const,
+          label: "5h",
+          usedPercent: 90,
+          resetsAt: "2026-10-29T13:00:00.000Z",
+          windowDurationMins: 300,
+        },
+        {
+          id: "seven_day",
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent: 20,
+          resetsAt: "2026-10-31T12:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    };
+    const openWindows = {
+      ...reserveWindows,
+      windows: [
+        {
+          ...reserveWindows.windows[0]!,
+          usedPercent: 20,
+          resetsAt: "2026-10-29T16:00:00.000Z",
+        },
+        {
+          ...reserveWindows.windows[1]!,
+          resetsAt: "2026-11-05T12:00:00.000Z",
+        },
+      ],
+    };
+    const exhaustedWindows = {
+      ...reserveWindows,
+      usageAllowed: false,
+      windows: [{ ...reserveWindows.windows[0]!, usedPercent: 100 }, reserveWindows.windows[1]!],
+    };
+    const reserveAwareProviders = signedOutProviders.map((candidate) =>
+      candidate.instanceId === "claude_first"
+        ? { ...candidate, usageLimits: reserveWindows }
+        : candidate.instanceId === "claude_second"
+          ? { ...candidate, usageLimits: openWindows }
+          : candidate,
+    );
+    const reserveOnlyProviders = signedOutProviders.map((candidate) =>
+      candidate.instanceId === "claude_first"
+        ? { ...candidate, usageLimits: reserveWindows }
+        : candidate.instanceId === "claude_second"
+          ? { ...candidate, usageLimits: exhaustedWindows }
+          : candidate,
+    );
+    const onlyFirstAndSecond = new Map([[limitedAccount, refusal]]);
+    const ordinarySignedOut = move({
+      providers: reserveAwareProviders,
+      recordedLimits: onlyFirstAndSecond,
+      thread: {
+        ...signedOutThread,
+        scheduled: true,
+        message: {
+          ...signedOutThread.message,
+          scheduledTaskId: ScheduledTaskId.make("task:ordinary"),
+          allowUsageReserve: false,
+        },
+      },
+    });
+    assert.equal(
+      ordinarySignedOut?.modelSelection?.instanceId,
+      ProviderInstanceId.make("claude_second"),
+    );
+    assert.equal(ordinarySignedOut?.allowUsageReserve, false);
+    assert.isNull(
+      move({
+        providers: reserveOnlyProviders,
+        recordedLimits: onlyFirstAndSecond,
+        thread: {
+          ...signedOutThread,
+          scheduled: true,
+          message: {
+            ...signedOutThread.message,
+            scheduledTaskId: ScheduledTaskId.make("task:ordinary"),
+            allowUsageReserve: false,
+          },
+        },
+      }),
+    );
+
+    const repairSignedOut = move({
+      providers: reserveOnlyProviders,
+      recordedLimits: onlyFirstAndSecond,
+      thread: {
+        ...signedOutThread,
+        scheduled: true,
+        message: {
+          ...signedOutThread.message,
+          scheduledTaskId: ScheduledTaskId.make("task:repair"),
+          allowUsageReserve: true,
+        },
+      },
+    });
+    assert.equal(
+      repairSignedOut?.modelSelection?.instanceId,
+      ProviderInstanceId.make("claude_first"),
+    );
+    assert.equal(repairSignedOut?.allowUsageReserve, true);
+
+    // Usage-limit failover also respects allowUsageReserve on the stopped scheduled run.
+    const limitProviders = providers.map((candidate) =>
+      candidate.instanceId === "claude_first"
+        ? { ...candidate, usageLimits: reserveWindows }
+        : candidate.instanceId === "claude_second"
+          ? { ...candidate, usageLimits: openWindows }
+          : candidate,
+    );
+    const limitReserveOnlyProviders = providers.map((candidate) =>
+      candidate.instanceId === "claude_first"
+        ? { ...candidate, usageLimits: reserveWindows }
+        : candidate.instanceId === "claude_second"
+          ? { ...candidate, usageLimits: exhaustedWindows }
+          : candidate,
+    );
+    const ordinaryLimitMove = limitFailoverCommand({
+      mcpSignInsNeeded: new Map(),
+      thread: { ...thread, allowUsageReserve: false },
+      settings,
+      providers: limitProviders,
+      recordedLimits: onlyFirstAndSecond,
+      nowMs: now,
+    });
+    assert.equal(
+      ordinaryLimitMove?.modelSelection?.instanceId,
+      ProviderInstanceId.make("claude_second"),
+    );
+    assert.equal(ordinaryLimitMove?.allowUsageReserve, false);
+    assert.isNull(
+      limitFailoverCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: { ...thread, allowUsageReserve: false },
+        settings,
+        providers: limitReserveOnlyProviders,
+        recordedLimits: onlyFirstAndSecond,
+        nowMs: now,
+      }),
+    );
+
+    const repairLimitMove = limitFailoverCommand({
+      mcpSignInsNeeded: new Map(),
+      thread: { ...thread, allowUsageReserve: true },
+      settings,
+      providers: limitReserveOnlyProviders,
+      recordedLimits: onlyFirstAndSecond,
+      nowMs: now,
+    });
+    assert.equal(
+      repairLimitMove?.modelSelection?.instanceId,
+      ProviderInstanceId.make("claude_first"),
+    );
+    assert.equal(repairLimitMove?.allowUsageReserve, true);
+  });
+
   it.each([
     ["the account signed in again", { providers }],
     [

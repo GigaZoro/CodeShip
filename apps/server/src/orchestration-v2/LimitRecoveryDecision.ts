@@ -251,6 +251,9 @@ function continueLimitedRun(
       ? { manualContinuationOfRunId: runId }
       : { expectedHeldAttemptId: heldAttemptId }),
     ...(target === undefined ? {} : { modelSelection: target }),
+    ...(thread.allowUsageReserve === undefined
+      ? {}
+      : { allowUsageReserve: thread.allowUsageReserve }),
     text: "Continue where you left off.",
     attachments: [],
     dispatchMode:
@@ -320,6 +323,9 @@ export function failoverSearch({ thread, ...input }: LimitRecoveryInput) {
   if (!(limitEndMs > input.nowMs + MIN_FAILOVER_WAIT_MS)) return null;
   return {
     ...otherAccountSearch(input, thread, current),
+    ...(thread.allowUsageReserve === undefined
+      ? {}
+      : { allowUsageReserve: thread.allowUsageReserve }),
     ...(scheduledFallbacksFor(thread) !== undefined ? { preferEarliestReset: true } : {}),
     runId,
   };
@@ -372,6 +378,9 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
           ...input,
           projectId: thread.projectId,
           selection: thread.modelSelection,
+          ...(thread.allowUsageReserve === undefined
+            ? {}
+            : { allowUsageReserve: thread.allowUsageReserve }),
           recheck: {
             threadLimited: false,
             staysOnAccount: false,
@@ -401,6 +410,9 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
               ...input,
               projectId: input.thread.projectId,
               selection: input.thread.modelSelection,
+              ...(input.thread.allowUsageReserve === undefined
+                ? {}
+                : { allowUsageReserve: input.thread.allowUsageReserve }),
               ...(input.thread.runtimeMode === undefined
                 ? {}
                 : { runtimeMode: input.thread.runtimeMode }),
@@ -424,6 +436,9 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
                 ...input,
                 projectId: input.thread.projectId,
                 selection: input.thread.modelSelection,
+                ...(input.thread.allowUsageReserve === undefined
+                  ? {}
+                  : { allowUsageReserve: input.thread.allowUsageReserve }),
                 ...(input.thread.runtimeMode === undefined
                   ? {}
                   : { runtimeMode: input.thread.runtimeMode }),

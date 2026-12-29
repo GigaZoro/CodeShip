@@ -1737,7 +1737,8 @@ function recheckLaunch(
   const { selection } = input;
   const current = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   const canMove = input.settings.failoverLimitedThreads && !staysOnAccount;
-  if (!current || (!canMove && !threadLimited)) return { selection, failover: null };
+  if (!current || (!canMove && !threadLimited && input.allowUsageReserve !== false))
+    return { selection, failover: null };
   const end = accountLimitEnd(current, input, selection.model);
   // The account's own limits decide, not the thread's old failure: it can have room again.
   if (
@@ -4469,7 +4470,8 @@ export const layer = Layer.effect(
             !settings.failoverLimitedThreads &&
             !backgroundDisallowed &&
             !billingPriority &&
-            !input.recheck?.threadLimited
+            !input.recheck?.threadLimited &&
+            input.allowUsageReserve !== false
           ) {
             return stay;
           }

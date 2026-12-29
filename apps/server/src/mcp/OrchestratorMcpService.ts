@@ -990,11 +990,16 @@ export const requireMemoryForDelegation = Effect.fn(
   isStillActive?: (threadId: string) => Effect.Effect<boolean, E>,
 ) {
   const shortage = yield* admission.shortage;
-  if (shortage === null) return null;
-  if (
-    (capExemption === "broken_main" || capExemption === "incident") &&
-    !MemoryAdmission.isBelowMemoryHardFloor(shortage)
-  ) {
+  const isRepair = capExemption === "broken_main" || capExemption === "incident";
+  if (shortage === null) {
+    if (isRepair && admission.trackRepairStart !== undefined) {
+      return yield* admission.trackRepairStart(
+        isStillActive === undefined ? undefined : { isStillActive },
+      );
+    }
+    return null;
+  }
+  if (isRepair && !MemoryAdmission.isBelowMemoryHardFloor(shortage)) {
     if (admission.claimRepairStart === undefined) return null;
     const claim = yield* admission.claimRepairStart(
       isStillActive === undefined ? undefined : { isStillActive },
@@ -5852,18 +5857,25 @@ const make = Effect.gen(function* () {
               const memoryShortage = isRetryOfAcceptedDelegation
                 ? null
                 : yield* memoryAdmission.shortage;
+              const isRepairDelegation =
+                input.capExemption === "broken_main" || input.capExemption === "incident";
               const repairMemoryEligible =
                 !holdForRepoCap &&
                 memoryShortage !== null &&
-                (input.capExemption === "broken_main" || input.capExemption === "incident") &&
+                isRepairDelegation &&
                 !MemoryAdmission.isBelowMemoryHardFloor(memoryShortage);
+              const repairCheck = (id: string) =>
+                isActiveRepairThread(threadManagement.getThreadShell, ThreadId.make(id));
               repairMemoryClaim =
                 repairMemoryEligible && memoryAdmission.claimRepairStart !== undefined
-                  ? yield* memoryAdmission.claimRepairStart({
-                      isStillActive: (id) =>
-                        isActiveRepairThread(threadManagement.getThreadShell, ThreadId.make(id)),
-                    })
-                  : null;
+                  ? yield* memoryAdmission.claimRepairStart({ isStillActive: repairCheck })
+                  : !holdForRepoCap &&
+                      !isRetryOfAcceptedDelegation &&
+                      memoryShortage === null &&
+                      isRepairDelegation &&
+                      memoryAdmission.trackRepairStart !== undefined
+                    ? yield* memoryAdmission.trackRepairStart({ isStillActive: repairCheck })
+                    : null;
               const waitForMemory =
                 memoryShortage !== null &&
                 (!repairMemoryEligible ||

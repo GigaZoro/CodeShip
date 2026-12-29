@@ -1083,18 +1083,22 @@ const launchThread =
           modelSelection.quotaAwareAuto ? context.threads.previewQuotaRoute : undefined,
         );
       // Another machine's delegate_task child: judged by this machine's memory, which runs it.
+      // Local repair launches also track in-flight starts so a mid-launch drop into reserve counts them.
+      const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
+      const isRepairLaunch =
+        input.capExemption === "broken_main" || input.capExemption === "incident";
+      const repairActiveCheck = (id: string) =>
+        OrchestrationMcp.isActiveRepairThread(context.threads.getThreadShell, ThreadId.make(id));
       const repairMemoryClaim =
         !replaying && delegatedFrom !== undefined
           ? yield* OrchestrationMcp.requireMemoryForDelegation(
-              yield* MemoryAdmission.MemoryAdmission,
+              memoryAdmission,
               input.capExemption,
-              (id) =>
-                OrchestrationMcp.isActiveRepairThread(
-                  context.threads.getThreadShell,
-                  ThreadId.make(id),
-                ),
+              repairActiveCheck,
             )
-          : null;
+          : !replaying && isRepairLaunch && memoryAdmission.trackRepairStart !== undefined
+            ? yield* memoryAdmission.trackRepairStart({ isStillActive: repairActiveCheck })
+            : null;
       return yield* Effect.gen(function* () {
         const nonImplementationDelegatedRole =
           delegatedFrom !== undefined && isNonImplementationDelegatedRole(input.delegatedRole)

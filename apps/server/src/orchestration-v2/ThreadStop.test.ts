@@ -2785,9 +2785,30 @@ it.effect.each([
   }).pipe(Effect.provide(excluded === "setting off" ? makeLayerTest(false) : layerTest)),
 );
 
-it.effect(
-  "preserves allowUsageReserve across queued scheduled dispatch so ordinary runs avoid the reserve while repairs may use it",
-  () =>
+it.effect.each([
+  {
+    name: "switch-and-resume (failover on, auto-resume on)",
+    failoverLimitedThreads: true,
+    autoResumeLimitedThreads: true,
+  },
+  {
+    name: "custom (failover on, auto-resume off)",
+    failoverLimitedThreads: true,
+    autoResumeLimitedThreads: false,
+  },
+  {
+    name: "off (failover off, auto-resume off)",
+    failoverLimitedThreads: false,
+    autoResumeLimitedThreads: false,
+  },
+  {
+    name: "resume-only (failover off, auto-resume on)",
+    failoverLimitedThreads: false,
+    autoResumeLimitedThreads: true,
+  },
+] as const)(
+  "preserves allowUsageReserve across queued scheduled dispatch under $name",
+  ({ failoverLimitedThreads, autoResumeLimitedThreads }) =>
     Effect.gen(function* () {
       const nowIso = "2026-12-08T10:00:00.000Z";
       yield* TestClock.setTime(Date.parse(nowIso));
@@ -2856,8 +2877,8 @@ it.effect(
       });
       const db = SqlitePersistence.layerMemory;
       const settings = ServerSettings.layerTest({
-        failoverLimitedThreads: true,
-        autoResumeLimitedThreads: true,
+        failoverLimitedThreads,
+        autoResumeLimitedThreads,
         providerInstances: {
           [reserveAccount]: { driver: "codex", enabled: true },
           [openAccount]: { driver: "codex", enabled: true },
@@ -2881,7 +2902,7 @@ it.effect(
         Layer.orDie,
       );
       const harnessLayer = ProviderReplayHarness.layerWithRegistry(
-        { name: "queued-usage-reserve" },
+        { name: `queued-usage-reserve-${failoverLimitedThreads}-${autoResumeLimitedThreads}` },
         ProviderAdapterRegistry.layerFromAdapters([
           makeAdapter(reserveAccount),
           makeAdapter(openAccount),
@@ -2889,8 +2910,8 @@ it.effect(
         {
           databaseLayer: db,
           runEffectWorker: false,
-          failoverLimitedThreads: true,
-          autoResumeLimitedThreads: true,
+          failoverLimitedThreads,
+          autoResumeLimitedThreads,
           orchestratorAccountRouting: routingLayer,
         },
       ).pipe(Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(db))));
@@ -2901,7 +2922,9 @@ it.effect(
         const runCase = (
           suffix: string,
           allowUsageReserve: boolean,
-          expectedInstance: ProviderInstanceId,
+          expectation:
+            | { readonly kind: "started"; readonly instanceId: ProviderInstanceId }
+            | { readonly kind: "quota_wait" },
         ) =>
           Effect.gen(function* () {
             const threadId = ThreadId.make(`thread:queued-usage-reserve:${suffix}`);
@@ -2966,14 +2989,26 @@ it.effect(
 
             const after = yield* orchestrator.getThreadProjection(threadId);
             const promoted = after.runs.find((r) => r.id === queuedRun.id)!;
-            assert.equal(promoted.status, "starting");
-            assert.equal(promoted.providerInstanceId, expectedInstance);
+            if (expectation.kind === "quota_wait") {
+              assert.equal(promoted.status, "queued");
+              assert.equal(promoted.queueWaitingForQuota, true);
+            } else {
+              assert.equal(promoted.status, "starting");
+              assert.equal(promoted.providerInstanceId, expectation.instanceId);
+            }
           });
 
-        // Ordinary scheduled message (`allowUsageReserve: false`) must avoid the 90% reserve account.
-        yield* runCase("ordinary", false, openAccount);
+        // Ordinary scheduled message (`allowUsageReserve: false`) moves to the open account when
+        // failover is enabled and waits for quota when failover is disabled, never spending reserve.
+        yield* runCase(
+          "ordinary",
+          false,
+          failoverLimitedThreads
+            ? { kind: "started", instanceId: openAccount }
+            : { kind: "quota_wait" },
+        );
         // Exempt repair message (`allowUsageReserve: true`) may remain on the 90% reserve account.
-        yield* runCase("repair", true, reserveAccount);
+        yield* runCase("repair", true, { kind: "started", instanceId: reserveAccount });
       }).pipe(Effect.provide(harnessLayer));
     }),
 );

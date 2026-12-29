@@ -4635,10 +4635,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           isBufferedProviderNotification(storedMessage) ||
           originalRun.autoRoute?.linkedBinding !== undefined;
         // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
+        // An ordinary scheduled run (`allowUsageReserve: false`) must still recheck usage even
+        // when automatic resume is disabled so it never silently spends the repair reserve.
+        const scheduledReserveHold = storedMessage?.allowUsageReserve === false;
         const accountChecked =
           !wake &&
           Option.isSome(accountRouting) &&
-          (threadLimited ? settings.autoResumeLimitedThreads : switching && !staysOnAccount);
+          (threadLimited
+            ? settings.autoResumeLimitedThreads
+            : (switching && !staysOnAccount) || scheduledReserveHold);
         if (accountChecked) {
           const route = yield* accountRouting.value.failoverLaunch({
             selection: originalRun.modelSelection,

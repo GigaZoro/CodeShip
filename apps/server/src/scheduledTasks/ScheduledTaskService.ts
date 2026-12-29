@@ -3732,8 +3732,8 @@ export const layer = Layer.effect(
         // A prompt fetch can take minutes; recheck fleet pause, memory, and usage before routing.
         const prefetched =
           trigger === "scheduled" && active.promptFile != null ? yield* readPrompt : undefined;
-        const heldSinceCheck = yield* heldByFleetPause;
-        if (heldSinceCheck !== undefined) return heldSinceCheck;
+        const heldSincePrefetch = yield* heldByFleetPause;
+        if (heldSincePrefetch !== undefined) return heldSincePrefetch;
         if (fire !== undefined && prefetched !== undefined && Result.isSuccess(prefetched)) {
           if (yield* skippedForMemory(active, fire, fire.checked)) {
             return { task: active, threadId: null, dispatchFailed: false };
@@ -3742,11 +3742,10 @@ export const layer = Layer.effect(
             return { task: active, threadId: null, dispatchFailed: false };
           }
         }
-        const ownsMemoryClaim = fire?.repairMemoryClaim?.current?.admitted === true;
         const allowUsageReserve =
           trigger === "scheduled"
             ? isRepairExemption(active.capExemption) &&
-              !(yield* hasOtherBusyRepair(active.id, { ownsMemoryClaim }))
+              !(yield* hasOtherBusyRepair(active.id, { claim: fire?.repairMemoryClaim?.current }))
             : undefined;
         const selectTarget = Effect.gen(function* () {
           return active.threadId === null
@@ -3759,6 +3758,18 @@ export const layer = Layer.effect(
         const automaticTarget = trigger === "manual" ? undefined : yield* selectTarget;
         if (automaticTarget !== undefined && !(yield* tryAdmitStart))
           return yield* holdAutomaticStart;
+        // Account selection is async and can outlast earlier checks: recheck fleet pause, memory,
+        // and usage right before marking the run started.
+        const heldSinceSelect = yield* heldByFleetPause;
+        if (heldSinceSelect !== undefined) return heldSinceSelect;
+        if (fire !== undefined && (prefetched === undefined || Result.isSuccess(prefetched))) {
+          if (yield* skippedForMemory(active, fire, fire.checked)) {
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+          if (yield* skippedForUsage(active, fire, fire.checked)) {
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+        }
         const scheduledFor =
           trigger === "scheduled" ? (fire?.scheduledFor ?? active.nextRunAt) : null;
         const started = {
@@ -4049,12 +4060,20 @@ export const layer = Layer.effect(
         const runSucceeded = result._tag === "Success";
         if (runSucceeded && isRepairExemption(active.capExemption)) {
           const launchedThreadId = result.value;
-          const isStillActive = () =>
-            workingRunsHere(active.id).pipe(
-              Effect.map((working) => working.includes(launchedThreadId)),
-              // Fail-closed: retain the repair reservation when thread liveness cannot be proven.
-              Effect.catchCause(() => Effect.succeed(true)),
-            );
+          // Check thread liveness directly (immune to scheduled-task deletion) and fail closed on lookup errors.
+          const isStillActive = Effect.fnUntraced(
+            function* () {
+              const records = yield* threadManagement.getThreadRecords(launchedThreadId, [
+                "runs",
+                "subagents",
+                "providerThreads",
+              ]);
+              if (records.thread.deletedAt !== null) return false;
+              return yield* ThreadManagementService.threadStillWorking(threadManagement, records);
+            },
+            Effect.catchIf(Orchestrator.isThreadNotFound, () => Effect.succeed(false)),
+            Effect.catchCause(() => Effect.succeed(true)),
+          );
           if (fire?.repairMemoryClaim?.current?.admitted) {
             yield* fire.repairMemoryClaim.current.bind(launchedThreadId, isStillActive);
           } else if (memoryAdmission.trackActiveRepair !== undefined) {
@@ -4544,17 +4563,37 @@ export const layer = Layer.effect(
 
     const hasOtherBusyRepair = Effect.fnUntraced(function* (
       taskId: ScheduledTaskId,
-      options?: { readonly ownsMemoryClaim?: boolean },
+      options?: { readonly claim?: MemoryAdmission.RepairMemoryStartClaim | null | undefined },
     ) {
       const active = yield* Ref.get(activeRepairStarts);
       for (const other of active) {
         if (other !== taskId) return true;
       }
       if (yield* hasOtherWorkingRepair(taskId)) return true;
-      if (!options?.ownsMemoryClaim && memoryAdmission.isRepairBusy !== undefined) {
+      const claim = options?.claim;
+      if (claim?.admitted === true && claim.isOtherRepairBusy !== undefined) {
+        if (yield* claim.isOtherRepairBusy) return true;
+      } else if (claim?.admitted !== true && memoryAdmission.isRepairBusy !== undefined) {
         if (yield* memoryAdmission.isRepairBusy) return true;
       }
       return false;
+    });
+
+    const ensureRepairStartTracked = Effect.fnUntraced(function* (
+      task: ScheduledTask,
+      fire: ScheduledFire,
+    ) {
+      if (
+        fire.repairMemoryClaim === undefined ||
+        fire.repairMemoryClaim.current !== null ||
+        memoryAdmission.trackRepairStart === undefined
+      ) {
+        return;
+      }
+      if (yield* isNoModelTask(task)) return;
+      const exemption = yield* resolveExemption(task);
+      if (!isRepairExemption(exemption)) return;
+      fire.repairMemoryClaim.current = yield* memoryAdmission.trackRepairStart();
     });
 
     const withSerializedRepairStart = <A, E, R>(
@@ -4591,8 +4630,13 @@ export const layer = Layer.effect(
         if (yield* isNoModelTask(task)) return false;
         const exemption = yield* resolveExemption(task);
         if (isRepairExemption(exemption)) {
-          if (fire.repairMemoryClaim?.current?.admitted === true) return false;
-          if (!(yield* hasOtherBusyRepair(task.id))) {
+          const existing = fire.repairMemoryClaim?.current;
+          if (existing?.admitted === true) {
+            if (existing.upgrade === undefined) return false;
+            if (!(yield* hasOtherBusyRepair(task.id, { claim: existing }))) {
+              if (yield* existing.upgrade()) return false;
+            }
+          } else if (!(yield* hasOtherBusyRepair(task.id))) {
             if (memoryAdmission.claimRepairStart === undefined) return false;
             const claim = yield* memoryAdmission.claimRepairStart();
             if (claim.admitted) {
@@ -4677,8 +4721,9 @@ export const layer = Layer.effect(
         return null;
       const exemption = yield* resolveExemption(task);
       if (isRepairExemption(exemption)) {
-        const ownsMemoryClaim = fire.repairMemoryClaim?.current?.admitted === true;
-        const otherBusy = yield* hasOtherBusyRepair(task.id, { ownsMemoryClaim });
+        const otherBusy = yield* hasOtherBusyRepair(task.id, {
+          claim: fire.repairMemoryClaim?.current,
+        });
         return {
           projectId: task.projectId,
           exempt: true,
@@ -5072,10 +5117,9 @@ export const layer = Layer.effect(
         if (current === null) return false;
         if (current.noModel === true) return false;
         if (checked === undefined && current.runCondition != null) return false;
-        const ownsMemoryClaim = fire.repairMemoryClaim?.current?.admitted === true;
         const allowUsageReserve =
           isRepairExemption(current.capExemption) &&
-          !(yield* hasOtherBusyRepair(current.id, { ownsMemoryClaim }));
+          !(yield* hasOtherBusyRepair(current.id, { claim: fire.repairMemoryClaim?.current }));
         const block = yield* usageBlockFor(current, { cachedOnly: false, allowUsageReserve });
         if (block === null) return false;
         const now = yield* localNow;
@@ -5173,6 +5217,7 @@ export const layer = Layer.effect(
      */
     const liveRunThreads = Effect.fn("ScheduledTaskService.liveRunThreads")(function* (
       taskId: ScheduledTaskId,
+      options?: { readonly failClosed?: boolean },
     ) {
       const rows = yield* sql<{ readonly thread_id: string }>`
         SELECT thread_id FROM scheduled_task_runs
@@ -5235,7 +5280,11 @@ export const layer = Layer.effect(
                 taskId,
                 threadId,
                 cause,
-              }).pipe(Effect.as([])),
+              }).pipe(
+                Effect.andThen(
+                  options?.failClosed === true ? Effect.failCause(cause) : Effect.succeed([]),
+                ),
+              ),
             ),
           ),
         { concurrency: 4 },
@@ -5306,8 +5355,11 @@ export const layer = Layer.effect(
      * One that a person holds has nothing to stop and does not count as working. One this machine
      * holds goes on by itself, so a run started beside it would work at the same time.
      */
-    const workingRunsHere = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
-      const live = yield* liveRunThreads(taskId);
+    const workingRunsHere = Effect.fnUntraced(function* (
+      taskId: ScheduledTaskId,
+      options?: { readonly failClosed?: boolean },
+    ) {
+      const live = yield* liveRunThreads(taskId, options);
       const working: ThreadId[] = [];
       for (const { threadId, stalled, runId } of live) {
         if (
@@ -5338,7 +5390,7 @@ export const layer = Layer.effect(
         if (exemptId !== taskId && (inBackground.has(exemptId) || inActive.has(exemptId))) {
           return true;
         }
-        const working = yield* workingRunsHere(exemptId).pipe(
+        const working = yield* workingRunsHere(exemptId, { failClosed: true }).pipe(
           Effect.catchCause(() => Effect.succeed([ThreadId.make("unknown")])),
         );
         if (working.length > 0) return true;
@@ -5627,6 +5679,7 @@ export const layer = Layer.effect(
             // A check can take minutes. Recheck memory, then judge usage and capacity for the
             // first time. A check that found no work needed neither a model nor a chat seat.
             if (yield* skippedForMemory(task, checkedFire, checked)) return;
+            yield* ensureRepairStartTracked(task, checkedFire);
             if (yield* skippedForUsage(task, checkedFire, checked)) return;
             return yield* runWithRepoCapacitySlot(
               task,
@@ -6392,6 +6445,7 @@ export const layer = Layer.effect(
           const claimAndStart = Effect.gen(function* () {
             // Only the holder runs the check, which needs no model or implementation seat.
             if (yield* skippedForMemoryBeforeCheck(shared, fire)) return;
+            if (shared.runCondition == null) yield* ensureRepairStartTracked(shared, fire);
             if (yield* skippedForUsage(shared, fire)) return;
             if (shared.runCondition == null && (yield* skippedForRepoCapacity(shared, fire)))
               return;
@@ -6536,6 +6590,7 @@ export const layer = Layer.effect(
           )).length > 0;
         const gateAndStart = Effect.gen(function* () {
           if (yield* skippedForMemoryBeforeCheck(task, fire)) return;
+          if (!hasCondition) yield* ensureRepairStartTracked(task, fire);
           if (yield* skippedForUsage(task, fire)) return;
           return yield* startScheduledRun(task, fire);
         }).pipe(

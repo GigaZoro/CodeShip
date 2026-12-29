@@ -177,15 +177,13 @@ export function planSharedScheduledTaskSync(
     if (order > 0 || (order === 0 && candidate.kind === "deletion")) {
       winners.set(id, candidate);
     } else if (order === 0 && candidate.kind === "copy" && current.kind === "copy") {
-      // Older relays can omit different fields of the same revision; keep noModel, runCondition,
-      // and root workspaceStrategy consistent together.
+      // Older relays can omit different fields of the same revision; keep noModel monotonic
+      // regardless of snapshot order so an invalid no-model task (missing runCondition) never
+      // degrades into an LLM task relayed to a third peer.
       const { intent, fallbackModelSelections, capExemption, noModel, runCondition } =
         candidate.copy;
       const mergedRunCondition = current.copy.runCondition ?? runCondition;
-      const promotesNoModel =
-        current.copy.noModel !== true && noModel === true && mergedRunCondition != null;
-      const mergedNoModel =
-        (current.copy.noModel === true && mergedRunCondition != null) || promotesNoModel;
+      const mergedNoModel = current.copy.noModel === true || noModel === true;
       winners.set(id, {
         kind: "copy",
         copy: {
@@ -195,8 +193,9 @@ export function planSharedScheduledTaskSync(
             fallbackModelSelections !== undefined && { fallbackModelSelections }),
           ...(capExemption === "drain" && { capExemption }),
           ...(current.copy.runCondition == null && runCondition != null && { runCondition }),
-          ...(promotesNoModel && { noModel: true }),
-          ...(mergedNoModel && { workspaceStrategy: { type: "root" } }),
+          ...(mergedNoModel && { noModel: true }),
+          ...(mergedNoModel &&
+            mergedRunCondition != null && { workspaceStrategy: { type: "root" } }),
         },
       });
     }
