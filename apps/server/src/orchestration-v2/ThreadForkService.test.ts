@@ -21,6 +21,7 @@ import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
+import { fullThread } from "./testkit/fullThread.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 
 const sourceThreadId = ThreadId.make("thread:fork-snoozed-source");
@@ -260,6 +261,72 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
       type: "run",
       threadId: sourceThreadId,
       runId: sourceRunId,
+    });
+  }),
+);
+
+// regression: AB#14886 a fork kept state that named its source's runs
+it.effect("gives a fork its source's work and none of its source's own state", () =>
+  Effect.gen(function* () {
+    const run = { ...makeSourceRun("completed"), threadId: fullThread.id };
+    const { targetThread } = yield* planFork(run, {
+      ...makeSourceProjection(run),
+      thread: fullThread,
+    });
+    assert.deepEqual(targetThread, {
+      // From the source.
+      workKey: fullThread.workKey,
+      projectId: fullThread.projectId,
+      providerInstanceId: fullThread.providerInstanceId,
+      modelSelection: { ...fullThread.modelSelection, quotaAwareAuto: true },
+      runtimeMode: fullThread.runtimeMode,
+      interactionMode: fullThread.interactionMode,
+      branch: fullThread.branch,
+      worktreePath: fullThread.worktreePath,
+      linkedPullRequest: fullThread.linkedPullRequest,
+      pullRequests: fullThread.pullRequests,
+      branchPullRequest: fullThread.branchPullRequest,
+      issues: fullThread.issues,
+      historyOrigin: fullThread.historyOrigin,
+      linkOrigin: fullThread.linkOrigin,
+      reviewAssignment: fullThread.reviewAssignment,
+      tags: fullThread.tags,
+      notificationLevel: fullThread.notificationLevel,
+      color: fullThread.color,
+      folder: fullThread.folder,
+      // Its own.
+      createdBy: "user",
+      creationSource: "mobile",
+      id: targetThreadId,
+      title: "Full thread fork",
+      activeProviderThreadId: null,
+      lineage: {
+        parentThreadId: fullThread.id,
+        relationshipToParent: "fork",
+        rootThreadId: fullThread.lineage.rootThreadId,
+      },
+      forkedFrom: { type: "run", threadId: fullThread.id, runId: run.id },
+      createdAt: forkCreatedAt,
+      updatedAt: forkCreatedAt,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      settledReason: null,
+      parkedWork: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      lastSnoozeWakeAt: null,
+      guestShare: null,
+      pinnedAt: null,
+      autoSettleDisabledAt: null,
+      pinOrderKey: null,
+      activeOrderKey: null,
+      lastVisitedAt: null,
+      opens: null,
+      titleRegeneration: null,
+      titleRenamed: false,
+      organizeAfterRun: null,
+      deletedAt: null,
     });
   }),
 );
