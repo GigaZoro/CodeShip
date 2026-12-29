@@ -1622,6 +1622,12 @@ describe("cachedTestTasks", () => {
       root: `{reporters: ["default", {onCoverage: ${failOnce}}],
         coverage: {enabled: true, provider: "custom", customProviderModule: "./coverage.mjs"}}`,
     },
+    {
+      failure: "a reporter that turns coverage on",
+      root: `{reporters: ["default", {onInit: (vitest) => vitest.enableCoverage(),
+        onCoverage: ${failOnce}}],
+        coverage: {provider: "custom", customProviderModule: "./coverage.mjs"}}`,
+    },
   ])("runs no file again when $failure fails a run with an unstarted file", ({ root }) =>
     withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
       await write("pkg/vite.config.ts", lateStart("{}", 1, root));

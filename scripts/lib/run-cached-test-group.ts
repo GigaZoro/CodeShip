@@ -673,8 +673,7 @@ async function runCachedTestGroup(args: string[]) {
       discovery.globTestSpecifications = async (filters) =>
         (await discover(filters)).filter((spec) => member(spec.moduleId));
       // Vitest writes the exit code for a run's own errors from here to the reporters' end of the run,
-      // and nothing else runs in between. With coverage its reporters do, so no reading is taken then.
-      if (vitest.config.coverage.enabled) return;
+      // and nothing else runs in between, unless there is coverage to report.
       const run = vitest as unknown as { _checkUnhandledErrors: (errors: unknown[]) => void };
       const judge = run._checkUnhandledErrors.bind(vitest);
       run._checkUnhandledErrors = (errors) => {
@@ -691,6 +690,11 @@ async function runCachedTestGroup(args: string[]) {
       const extra = [...found].filter((file) => !requested.has(file));
       if (extra.length)
         throw new Error("Unexpected test files in cache group: " + extra.join(", "));
+    },
+    // Reporters run between the reading and the end of the run, so the reading no longer holds. A
+    // reporter can turn coverage on during the run, so the config cannot answer this earlier.
+    onCoverage() {
+      failedBeforeVerdict = undefined;
     },
     onTestModuleQueued: observeModule,
     onTestModuleCollected(module) {
