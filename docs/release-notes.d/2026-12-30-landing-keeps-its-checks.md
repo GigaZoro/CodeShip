@@ -7,3 +7,4 @@
 - Maintainers: a checkout in this repository's GitHub workflows whose transfer goes silent is tried again after a minute. One such checkout held a Windows check for 52 minutes.
 - Maintainers: the Windows check before a push now sees the same Git refs as the one after it, so a test that reads the checkout's history fails before the push and not on `main`.
 - Maintainers: the size and time limits of Git calls have their own file, so an edit to the landing's history helpers no longer runs tests of the web app, the server and other packages that only use the limits.
+- Maintainers: the instructions agents follow now give `vp run check:changed` a time limit it can finish in, so a caller no longer stops a check that is still waiting for a slot.
