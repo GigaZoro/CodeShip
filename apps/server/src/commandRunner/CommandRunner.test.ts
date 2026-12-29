@@ -941,13 +941,20 @@ const passDeadline = (taskId: string) =>
     ),
   );
 
-/** When `ps` says a POSIX process started, which tells it from a later one; undefined once it is gone. */
+/**
+ * When `ps` says a POSIX process started, which tells it from a later one; undefined once it ended.
+ * A killed orphan stays listed as a zombie, with its start time, until init collects it.
+ */
 const posixStartOf = (pid: number) => {
   try {
-    return NodeChildProcess.execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-      encoding: "utf8",
-      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-    }).trim();
+    const [state = "", ...started] = NodeChildProcess.execFileSync(
+      "ps",
+      ["-p", String(pid), "-o", "stat=,lstart="],
+      { encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" } },
+    )
+      .trim()
+      .split(/\s+/);
+    return state.startsWith("Z") ? undefined : started.join(" ");
   } catch (cause) {
     // ps exits 1 when no process has the pid.
     if ((cause as { status?: unknown }).status === 1) return undefined;
