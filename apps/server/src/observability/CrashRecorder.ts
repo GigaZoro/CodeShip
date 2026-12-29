@@ -9,6 +9,7 @@ import type {
   ServerCrashSummary,
   ServerSecurityKill,
 } from "@t3tools/contracts/server";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { awaitLastWrites } from "@t3tools/shared/logging";
 import { sqliteInFlight } from "@t3tools/shared/nodeSqliteClient";
@@ -16,7 +17,9 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Socket from "effect/socket/Socket";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -65,7 +68,9 @@ const SNAPSHOT_WINDOW_MS = 60_000;
 const LARGEST_SNAPSHOTS = 5;
 const MAX_SUMMARY_INCIDENTS = 20;
 /** Asking the system log about one takes seconds, and a crash loop leaves one at each start. */
-const MAX_UNEXPLAINED_CRASHES = 3;
+const MAX_UNEXPLAINED_CRASHES = 10;
+/** Longer than the lookup for one crash may take, so only a crash loop or a stuck disk meets it. */
+const PREVIOUS_END_WAIT = "30 seconds";
 /** Short-lived children (git, probes) come and go; one this old has settled in the service. */
 const STRAY_PROCESS_AGE_MS = 60_000;
 
@@ -131,7 +136,7 @@ export class CrashRecorder extends Context.Reference<{
   readonly snapshotSent: (method: string, bytes: number) => void;
   /** One recorder tick, on disk once it returns; the layer ticks every five seconds. */
   readonly sample: Effect.Effect<void>;
-  /** Waits until the start says whether a security agent ended the previous run. */
+  /** Waits, within a limit, until the start says whether a security agent ended the previous run. */
   readonly summary: (limit: number) => Effect.Effect<ServerCrashSummary>;
   /**
    * The security kill that the first such start after `at`, an ISO time, came back from. The start
@@ -159,7 +164,7 @@ interface RunState {
   readonly stoppedAt?: string | undefined;
 }
 
-/** A start after a crash, and the run the system log has yet to be asked about. */
+/** A start after a crash, and the run whose end no record on disk explains yet. */
 interface UnexplainedCrash {
   readonly started: StoredRecord;
   readonly run: PreviousRun;
@@ -198,6 +203,16 @@ const isSummaryRecord = (record: unknown): record is StoredRecord => {
   if (entry.type === "scope_exit" && entry.reason !== "out-of-memory") return false;
   if (entry.type === "ws_disconnect" && entry.reason !== "mass") return false;
   return true;
+};
+
+const isKilledStart = (record: unknown): record is StoredRecord =>
+  isSummaryRecord(record) && record.securityKill !== undefined;
+
+const isUnexplainedCrash = (entry: unknown): entry is UnexplainedCrash => {
+  const { started, run } = (entry ?? {}) as Partial<UnexplainedCrash>;
+  return (
+    isSummaryRecord(started) && Array.isArray(run?.pids) && typeof run.lastSampleAtMs === "number"
+  );
 };
 
 const toSummaryIncident = (record: StoredRecord): ServerCrashIncident | undefined => {
@@ -292,7 +307,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   const stallFile = NodePath.join(options.directory, "stall.json");
   const unexplainedFile = NodePath.join(options.directory, "unexplained-crashes.json");
   const cgroups = findCgroups(roots);
-  const context = yield* Effect.context<never>();
+  const context = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const runFork = Effect.runForkWith(context);
   const nowSync = () => DateTime.toEpochMillis(Effect.runSyncWith(context)(DateTime.now));
   const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -318,6 +333,12 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         return undefined;
       }),
     );
+  /** The next start reads these files, so a stop in the middle of a write must not empty one. */
+  const saveJson = (filePath: string, value: unknown) =>
+    writeFileStringAtomically({ filePath, contents: JSON.stringify(value) }).pipe(
+      Effect.provide(context),
+      Effect.catch((error) => Effect.sync(() => failed(error))),
+    );
   const store = yield* guardAsync(() =>
     openCrashStore(options.directory, { limits: options.limits, onError: failed }),
   );
@@ -325,6 +346,9 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
 
   const evidence = (at = nowSync()) => readEvidence(roots, cgroups.server, iso(at));
   const summaryRing: ServerCrashIncident[] = [];
+  const readSecurityKill = platform === "darwin" ? options.readSecurityKill : undefined;
+  /** Kept apart from the ring, which newer incidents push a start out of. */
+  const killedStarts: StoredRecord[] = [];
   yield* guardAsync(async () => {
     // A start can be stored twice, the second time behind what was recorded since.
     const limit = MAX_SUMMARY_INCIDENTS * 2;
@@ -339,6 +363,9 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     }
     summaryRing.sort((one, other) => Date.parse(other.at) - Date.parse(one.at));
     summaryRing.length = Math.min(summaryRing.length, MAX_SUMMARY_INCIDENTS);
+    if (readSecurityKill === undefined) return;
+    const killed = await store.recent("incidents", MAX_SUMMARY_INCIDENTS, isKilledStart);
+    killedStarts.push(...killed.filter(isKilledStart));
   });
   const incident = (
     type: StoredRecord["type"],
@@ -366,25 +393,18 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       const atMs = nowSync();
       store.append("events", stored, atMs);
       store.append("incidents", stored, atMs);
+      killedStarts.push(stored);
       const projected = toSummaryIncident(stored);
       const index = summaryRing.findIndex((other) => isSameStart(other, stored));
       if (projected !== undefined && index >= 0) summaryRing[index] = projected;
     });
 
-  // The system log takes seconds to answer, and the desktop app can restart a server before that.
-  // What was not answered stays on disk, since the next start sees only that restart.
-  const saveUnexplained = (crashes: ReadonlyArray<UnexplainedCrash>) =>
-    crashes.length === 0
-      ? NodeFSP.rm(unexplainedFile, { force: true })
-      : NodeFSP.writeFile(unexplainedFile, JSON.stringify(crashes), { mode: 0o600 });
-  const readSecurityKill = platform === "darwin" ? options.readSecurityKill : undefined;
-
+  const bootId = guard(() => readBootId(roots));
   // Read what the previous run left before this one writes anything.
-  const unexplained = yield* guardAsync(async () => {
+  const crash = yield* guardAsync(async (): Promise<UnexplainedCrash | undefined> => {
     const previous = await readJson<RunState>(runFile);
     const exitRecord = await readJson<ServerExitRecord>(options.exitFile);
     const exit = exitRecord?.pid === previous?.pid ? exitRecord : undefined;
-    const bootId = readBootId(roots);
     const stallMarker = await readJson<StallMarker>(stallFile);
     const reason = startReason({
       previous,
@@ -423,57 +443,59 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     await store.flush();
     await NodeFSP.rm(stallFile, { force: true });
     await NodeFSP.rm(options.exitFile, { force: true });
-    const crashes: UnexplainedCrash[] = [];
-    if (readSecurityKill !== undefined) {
-      const oldestMs = nowSync() - SYSTEM_LOG_KEPT_MS;
-      const left = (await readJson<ReadonlyArray<UnexplainedCrash>>(unexplainedFile)) ?? [];
-      crashes.push(...left.filter(({ run }) => run.lastSampleAtMs > oldestMs));
-      const lastSampleAtMs = Date.parse(lastSample?.at ?? "");
-      if (
-        reason === "crash" &&
-        previous !== undefined &&
-        started !== undefined &&
-        !Number.isNaN(lastSampleAtMs)
-      ) {
-        // The first ones stay: what began a crash loop explains more than the crashes within it.
-        crashes.splice(MAX_UNEXPLAINED_CRASHES - 1);
-        const pids = [previous.pid, previous.parentPid].filter((id) => id !== undefined);
-        crashes.push({ started, run: { pids, lastSampleAtMs } });
-      }
-      await saveUnexplained(crashes);
-    }
-    await NodeFSP.writeFile(
-      runFile,
-      JSON.stringify({ pid, parentPid, version, bootId } satisfies RunState),
-      { mode: 0o600 },
-    );
-    return crashes;
+    const lastSampleAtMs = Date.parse(lastSample?.at ?? "");
+    if (reason !== "crash" || previous === undefined || started === undefined) return undefined;
+    if (Number.isNaN(lastSampleAtMs)) return undefined;
+    const pids = [previous.pid, previous.parentPid].filter((id) => id !== undefined);
+    return { started, run: { pids, lastSampleAtMs } };
   });
 
-  /** Done once this start names what ended the runs before it, or cannot. */
+  // The desktop app can restart a server before the system log answers, and an answer can miss the
+  // disk. So a crash stays listed until the log names nobody or a start reads its kill back.
+  let unexplained: ReadonlyArray<UnexplainedCrash> = [];
+  if (readSecurityKill !== undefined) {
+    const stored = yield* Effect.promise(() => readJson<unknown>(unexplainedFile));
+    const left: ReadonlyArray<unknown> = Array.isArray(stored) ? stored : [];
+    const oldestMs = nowSync() - SYSTEM_LOG_KEPT_MS;
+    const crashes = left
+      .filter(isUnexplainedCrash)
+      .filter(
+        ({ started, run }) =>
+          run.lastSampleAtMs > oldestMs && !killedStarts.some((kill) => isSameStart(kill, started)),
+      );
+    if (crash !== undefined) crashes.push(crash);
+    // The first ones stay: what began a crash loop explains more than the crashes within it.
+    const excess = crashes.length - MAX_UNEXPLAINED_CRASHES;
+    if (excess > 0) crashes.splice(MAX_UNEXPLAINED_CRASHES - 1, excess);
+    unexplained = crashes;
+    if (crash !== undefined || crashes.length < left.length)
+      yield* saveJson(unexplainedFile, crashes);
+  }
+  // Last, so a stop before this leaves the crash for the next start to find again.
+  yield* saveJson(runFile, { pid, parentPid, version, bootId } satisfies RunState);
+
+  /** Done once this start names what ended the runs before it, cannot, or took too long. */
   const previousEndRead = yield* Deferred.make<void>();
   yield* Effect.gen(function* () {
-    if (readSecurityKill === undefined || !unexplained?.length) return;
-    const unanswered: UnexplainedCrash[] = [];
+    if (readSecurityKill === undefined) return;
     for (const crash of unexplained) {
       yield* readSecurityKill(crash.run).pipe(
-        Effect.map((kill) => {
-          if (kill !== undefined) addSecurityKill(crash.started, kill);
+        Effect.flatMap((kill) => {
+          if (kill !== undefined) return Effect.sync(() => addSecurityKill(crash.started, kill));
+          unexplained = unexplained.filter((other) => other !== crash);
+          return saveJson(unexplainedFile, unexplained);
         }),
-        Effect.catchCause((cause) => {
-          unanswered.push(crash);
-          return Effect.logWarning("security-kill.log-unread", cause);
-        }),
+        Effect.catchCause((cause) => Effect.logWarning("security-kill.log-unread", cause)),
       );
     }
-    if (unanswered.length === unexplained.length) return;
-    yield* guardAsync(async () => {
-      await store.flush();
-      await saveUnexplained(unanswered);
-    });
   }).pipe(
     Effect.ensuring(Deferred.succeed(previousEndRead, undefined)),
     Effect.forkScoped({ startImmediately: true }),
+  );
+  // One limit from the start on, so callers that ask one after another do not each wait it out.
+  yield* Effect.sleep(PREVIOUS_END_WAIT).pipe(
+    Effect.andThen(Deferred.succeed(previousEndRead, undefined)),
+    Effect.forkScoped,
   );
 
   interface TrackedScope {
@@ -770,21 +792,19 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   yield* Effect.addFinalizer(() =>
     awaitLastWrites(
       "crash recorder",
-      guardAsync(async () => {
-        delay.disable();
-        await watcher?.stop();
-        // Sockets closing during server shutdown are expected teardown, not a mass disconnect.
-        pending = undefined;
-        flushSnapshots();
-        for (const scope of scopes.values()) scope.watcher?.close();
-        await store.flush();
-        await NodeFSP.rm(stallFile, { force: true });
-        const run = await readJson<RunState>(runFile);
-        if (run?.pid === pid) {
-          await NodeFSP.writeFile(runFile, JSON.stringify({ ...run, stoppedAt: iso(nowSync()) }), {
-            mode: 0o600,
-          });
-        }
+      Effect.gen(function* () {
+        const run = yield* guardAsync(async () => {
+          delay.disable();
+          await watcher?.stop();
+          // Sockets closing during server shutdown are expected teardown, not a mass disconnect.
+          pending = undefined;
+          flushSnapshots();
+          for (const scope of scopes.values()) scope.watcher?.close();
+          await store.flush();
+          await NodeFSP.rm(stallFile, { force: true });
+          return readJson<RunState>(runFile);
+        });
+        if (run?.pid === pid) yield* saveJson(runFile, { ...run, stoppedAt: iso(nowSync()) });
       }),
     ),
   );
@@ -830,10 +850,11 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     securityKillSince: Effect.fn("CrashRecorder.securityKillSince")((at: string) =>
       Deferred.await(previousEndRead).pipe(
         Effect.map(() => {
-          const sinceMs = Date.parse(at);
-          return summaryRing.findLast(
-            (start) => start.securityKill !== undefined && Date.parse(start.at) > sinceMs,
-          )?.securityKill;
+          const startedMs = (start: StoredRecord) => Date.parse(start.at);
+          const [first] = killedStarts
+            .filter((start) => startedMs(start) > Date.parse(at))
+            .sort((one, other) => startedMs(one) - startedMs(other));
+          return first?.securityKill;
         }),
       ),
     ),
