@@ -273,6 +273,36 @@ it.effect.each([{ writerWorker: true }, { writerWorker: false }])(
         const before = yield* freePages;
         yield* sql`PRAGMA incremental_vacuum(100)`;
         assert.equal(before - (yield* freePages), 100);
+        // Like any prepared statement, it is the only one that runs and rejects stray bindings.
+        yield* sql.unsafe("PRAGMA incremental_vacuum(1); DROP TABLE filler");
+        assert.deepEqual(yield* sql`SELECT count(*) AS total FROM filler`, [{ total: 0 }]);
+        yield* sql.unsafe("PRAGMA incremental_vacuum(1)", [1]).pipe(Effect.flip);
+      }).pipe(
+        Effect.provide(
+          SqliteClient.layer({ filename: path.join(directory, "state.sqlite"), writerWorker }),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([{ writerWorker: true }, { writerWorker: false }])(
+  "a transaction SQLite rolls back itself fails with its own error (writer worker: $writerWorker)",
+  ({ writerWorker }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-full-" });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE filler (content BLOB)`;
+        yield* sql`PRAGMA max_page_count = 10`;
+        const insert = (bytes: number) =>
+          sql.withTransaction(sql`INSERT INTO filler VALUES (zeroblob(${bytes}))`);
+        // SQLite ends the whole transaction when the database or the disk is full.
+        const error = yield* insert(1_000_000).pipe(Effect.flip);
+        assert.include(String(error.reason.cause), "database or disk is full");
+        yield* insert(10);
+        assert.deepEqual(yield* sql`SELECT count(*) AS total FROM filler`, [{ total: 1 }]);
       }).pipe(
         Effect.provide(
           SqliteClient.layer({ filename: path.join(directory, "state.sqlite"), writerWorker }),
