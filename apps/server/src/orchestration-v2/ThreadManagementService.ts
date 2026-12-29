@@ -32,6 +32,7 @@ import {
   type OrchestrationV2SearchThreadResult,
   type OrchestrationV2ServerCommand,
   type QueuedAutoRoute,
+  type QueuedRouteDemand,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
   type OrchestrationV2TerminalRunStatus,
@@ -105,11 +106,11 @@ import {
 } from "./RecoveryResumeGuard.ts";
 import {
   delegatedTaskIdOf,
-  followsCurrentConversation,
   intendedQueuedRun,
+  isBackgroundRun,
   isEndedTask,
   isSupersededResume,
-  queuedAutoPick,
+  queuedRouteDemand,
   queuedRouteRequest,
   queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
@@ -623,11 +624,7 @@ export interface QueuedRouteRequest {
   readonly runId: RunId;
   /** When its message was last edited, which can change the account or model it asks for. */
   readonly editedAt: DateTime.Utc | undefined;
-  readonly projectId: ProjectId;
-  readonly worktreePath: string | null;
-  readonly runtimeMode: OrchestrationV2AppThread["runtimeMode"];
-  /** The chat's pick, for a message that follows it. */
-  readonly followedPick: ModelSelection | undefined;
+  readonly demand: QueuedRouteDemand | null;
 }
 
 export interface ThreadManagementServiceShape {
@@ -1247,17 +1244,6 @@ const make = Effect.gen(function* () {
     thread.lineage?.relationshipToParent === "subagent" ||
     command.demandSourceRunId !== undefined ||
     (command.createdBy === "agent" && command.creationSource !== "provider");
-
-  const isBackgroundRun = (
-    thread: Pick<OrchestrationV2AppThread, "delegatedFrom" | "lineage">,
-    run: OrchestrationV2Run,
-    message: OrchestrationV2ConversationMessage | undefined,
-  ) =>
-    thread.delegatedFrom !== undefined ||
-    thread.lineage?.relationshipToParent === "subagent" ||
-    run.delegatedTaskId !== undefined ||
-    message?.scheduledTaskId !== undefined ||
-    (message?.createdBy === "agent" && message.creationSource !== "provider");
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
@@ -2086,51 +2072,37 @@ const make = Effect.gen(function* () {
     target: {
       readonly thread: OrchestrationV2AppThread;
       readonly queued: OrchestrationV2Run;
-      readonly message: OrchestrationV2ConversationMessage | undefined;
-      /** What to route for: `queuedAutoPick` of the run. */
-      readonly requested: ModelSelection;
+      readonly demand: QueuedRouteDemand;
     },
   ) {
-    const { thread, queued, message, requested } = target;
-    const background = isBackgroundRun(thread, queued, message);
+    const { thread, queued, demand } = target;
+    const { requested, requiredOptions, background, scheduled } = demand;
     const binding = requested.quotaBinding;
-    const routingConstraints = yield* readRoutingConstraints(
-      request.commandId,
-      thread.id,
-      queued.id,
-    );
-    const scheduled = message?.scheduledTaskId !== undefined;
-    const cwd = thread.worktreePath ? { cwd: thread.worktreePath } : {};
+    // A later message of a task also keeps the constraints its chat began with.
+    const routingConstraints =
+      demand.routingConstraints ??
+      (yield* readRoutingConstraints(request.commandId, thread.id, queued.id));
+    const cwd = demand.worktreePath ? { cwd: demand.worktreePath } : {};
     const delegated = yield* queuedTaskDemand(request.commandId, thread, queued);
-    // Only a bound seat requires the old provider's concrete profile on retry. A chat's saved options
-    // can name what only its last provider has, and a composer sends those of the run it shows.
-    const asked = binding
-      ? requested.options
-      : followsCurrentConversation(message) || (message && typedByPersonInClient(message))
-        ? undefined
-        : queuedRouteRequest(queued).requiredOptions;
+    const asked = requiredOptions === undefined ? {} : { requiredOptions };
     const destination: AutoQuotaRouting.QuotaDestinationRequest = {
       requestId: request.commandId,
       requestedAtMs: request.requestedAtMs,
-      projectId: thread.projectId,
+      projectId: demand.projectId,
       requesterThreadId: thread.id,
-      runtimeMode: thread.runtimeMode,
+      runtimeMode: demand.runtimeMode,
       background,
       routingConstraints,
       ...cwd,
       ...delegated?.demand,
-      ...(asked === undefined ? {} : { requiredOptions: asked }),
+      ...asked,
       workClass:
         binding || thread.delegatedFrom || delegated !== undefined
           ? "delegated"
           : scheduled
             ? "scheduled"
             : "interactive",
-      ...autoProfileRequirements(
-        requested,
-        thread.runtimeMode,
-        thread.reviewAssignment !== undefined,
-      ),
+      ...autoProfileRequirements(requested, demand.runtimeMode, demand.restrictedReview),
     };
     const accounts = Option.getOrUndefined(accountRouting);
     // A chat Auto already runs keeps its account while that has room, as a message sent now would.
@@ -2161,7 +2133,7 @@ const make = Effect.gen(function* () {
               destination.accepts(provider, profile) &&
               profile.instanceId === kept.instanceId &&
               profile.model === kept.model,
-            ...(checked?.kind === "stay" && kept.options && asked === undefined
+            ...(checked?.kind === "stay" && kept.options && requiredOptions === undefined
               ? { requiredOptions: kept.options }
               : {}),
           },
@@ -2171,7 +2143,7 @@ const make = Effect.gen(function* () {
           // Saved options held the chat to its account. They are nothing the message asked for.
           Effect.map(({ requiredOptions: _saved, ...decision }) => ({
             ...decision,
-            ...(asked === undefined ? {} : { requiredOptions: asked }),
+            ...asked,
           })),
           Effect.catchTags({ OrchestratorAutoRouteUnavailableError: () => anyAccount }),
         );
@@ -2183,12 +2155,8 @@ const make = Effect.gen(function* () {
     });
     return {
       runId: queued.id,
-      requested,
-      projectId: thread.projectId,
-      worktreePath: thread.worktreePath,
-      runtimeMode: thread.runtimeMode,
+      demand,
       decision,
-      ...(queued.queueRouteRequest === undefined ? {} : { request: queued.queueRouteRequest }),
       ...(delegated?.assignment === undefined ? {} : { assignment: delegated.assignment }),
     } satisfies QueuedAutoRoute;
   });
@@ -2212,36 +2180,28 @@ const make = Effect.gen(function* () {
     const queued = queuedRunAwaitingRoute({ runs: waiting, messages });
     if (queued === undefined) return;
     const message = messages.find((entry) => entry.id === queued.userMessageId);
-    const pick = queuedAutoPick(thread, queued, message);
-    const due = isDue({
-      runId: queued.id,
-      editedAt: message?.updatedAt,
-      projectId: thread.projectId,
-      worktreePath: thread.worktreePath,
-      runtimeMode: thread.runtimeMode,
-      followedPick: followsCurrentConversation(message) ? thread.modelSelection : undefined,
-    });
-    if (!due) return;
+    const demand = queuedRouteDemand(thread, queued, message);
+    if (!isDue({ runId: queued.id, editedAt: message?.updatedAt, demand })) return;
     const requestedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
     // An edit or a new pick can bring a second check within the same millisecond.
     const commandId = CommandId.make(
       `server:queued-auto-route:${queued.id}:${requestedAtMs}:${++queuedRouteChecks}`,
     );
-    if (pick === null) {
+    if (demand === null) {
       // Its chat left Auto. This ends the wait, and the message starts on the account picked there.
       yield* orchestrator.dispatch({
         type: "run.auto-route",
         commandId,
         threadId,
         runId: queued.id,
-        requested: queued.modelSelection,
+        demand,
       });
       return;
     }
     const check = Effect.gen(function* () {
       const route = yield* selectQueuedRoute(
         { commandId, requestedAtMs },
-        { thread, queued, message, requested: pick },
+        { thread, queued, demand },
       ).pipe(
         // Neither lets the message start; both are looked at again later.
         Effect.catchTags({
@@ -2254,7 +2214,7 @@ const make = Effect.gen(function* () {
         commandId,
         threadId,
         runId: queued.id,
-        requested: pick,
+        demand,
         ...(route === undefined ? {} : { queuedAutoRoute: route }),
       });
     });
@@ -2353,13 +2313,13 @@ const make = Effect.gen(function* () {
       );
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
-      const requested = queuedAutoPick(thread, queued, message);
-      if (requested === null) return yield* run;
+      const demand = queuedRouteDemand(thread, queued, message);
+      if (demand === null) return yield* run;
       return yield* quotaRouting.withAdmission(
         Effect.gen(function* () {
           const queuedAutoRoute = yield* selectQueuedRoute(
             { commandId: sent.commandId, requestedAtMs },
-            { thread, queued, message, requested },
+            { thread, queued, demand },
           );
           return yield* dispatchRouted({ ...sent, queuedAutoRoute }, recorder, requestedAtMs);
         }),

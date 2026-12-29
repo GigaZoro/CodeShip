@@ -6,8 +6,10 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
+  QueuedRouteDemand,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
+import { typedByPersonInClient } from "./CommandPolicy.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 
 /** A restart can retain a run's start time for background work without proving delivery. */
@@ -118,6 +120,47 @@ export function queuedAutoPick(
 ): ModelSelection | null {
   if (!followsCurrentConversation(message)) return run.modelSelection;
   return threadIsAuto(thread) ? thread.modelSelection : null;
+}
+
+/** Whether a run is work nobody waits for in the chat, which some accounts do not take. */
+export const isBackgroundRun = (
+  thread: Pick<OrchestrationV2AppThread, "delegatedFrom" | "lineage">,
+  run: Pick<OrchestrationV2Run, "delegatedTaskId">,
+  message: OrchestrationV2ConversationMessage | undefined,
+): boolean =>
+  thread.delegatedFrom !== undefined ||
+  thread.lineage?.relationshipToParent === "subagent" ||
+  run.delegatedTaskId !== undefined ||
+  message?.scheduledTaskId !== undefined ||
+  (message?.createdBy === "agent" && message.creationSource !== "provider");
+
+/** What a queued run asks of its Auto route now, or null when the chat it follows left Auto. */
+export function queuedRouteDemand(
+  thread: OrchestrationV2AppThread,
+  run: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
+): QueuedRouteDemand | null {
+  const requested = queuedAutoPick(thread, run, message);
+  if (requested === null) return null;
+  const { requiredOptions, reviewOfInstanceId } = queuedRouteRequest(run);
+  return {
+    requested,
+    // Only a bound seat requires the old provider's concrete profile on retry. A chat's saved options
+    // can name what only its last provider has, and a composer sends those of the run it shows.
+    requiredOptions: requested.quotaBinding
+      ? requested.options
+      : followsCurrentConversation(message) || (message && typedByPersonInClient(message))
+        ? undefined
+        : requiredOptions,
+    reviewOfInstanceId,
+    routingConstraints: run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints,
+    background: isBackgroundRun(thread, run, message),
+    scheduled: message?.scheduledTaskId !== undefined,
+    restrictedReview: thread.reviewAssignment !== undefined,
+    projectId: thread.projectId,
+    worktreePath: thread.worktreePath,
+    runtimeMode: thread.runtimeMode,
+  };
 }
 
 /**

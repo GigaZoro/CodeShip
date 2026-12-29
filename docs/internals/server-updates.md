@@ -321,7 +321,9 @@ A queued Auto prompt whose route no longer holds carries `queueNeedsAutoRoute` i
 hold. `QueuedAutoRouteWorker` verifies a new route outside the thread lock and records it with
 `run.auto-route`; `queueAutoBlockedAt` marks since when no account has room, for one notice to
 the parent chat. `queueRouteRequest` keeps the options and review author the lapsed route was asked
-for, and the commit that records a new route also moves the parent's task record to it. A message
+for. A route, or the lack of one, counts only while all that the message asks for
+(`queuedRouteDemand`: its pick, author, options, constraints and workspace) is still the same under
+the lock. The commit that records a new route also moves the parent's task record to it. A message
 that follows its chat's pick remembers that pick in `queueRoutedPick`: a newer pick, or none on
 record, ends its route.
 

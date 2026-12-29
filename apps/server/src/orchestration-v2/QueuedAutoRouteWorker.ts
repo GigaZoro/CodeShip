@@ -72,8 +72,8 @@ export const make = Effect.gen(function* () {
   /** The chat told about each wait, or null for a wait that nobody delegated. */
   const told = new Map<string, ThreadId | null>();
   let watched: ReadonlySet<ThreadId> = new Set();
-  /** Chats that get no notice while they are closed. */
-  let closedParents = new Set<ThreadId>();
+  /** The chat each untold wait still has to reach, whose opening is the time to tell it. */
+  let untold = new Map<string, ThreadId>();
 
   /** Every waiting run, since a run behind a full page needs its turn as much as the first. */
   const readWaiting = Effect.fn("QueuedAutoRouteWorker.readWaiting")(function* () {
@@ -92,7 +92,10 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  /** Tells the chat that delegated the work, once per wait. Nothing while that chat is closed. */
+  /**
+   * Tells the chat that delegated the work, once per wait. Nothing while that chat is closed. Answers
+   * whether to try again soon, since the chat turned the notice down and yet awaits the task.
+   */
   const tellParent = Effect.fn("QueuedAutoRouteWorker.tellParent")(function* (
     run: OrchestrationV2Run,
     key: string,
@@ -102,22 +105,30 @@ export const make = Effect.gen(function* () {
     const taskId = delegatedTaskIdOf(child, run);
     if (parentThreadId === null || taskId === undefined) {
       told.set(key, null);
-      return;
+      return false;
     }
     const messageId = autoBlockedNoticeId(key);
-    // Watched before it is read, so a chat that opens in between still wakes this worker.
-    closedParents.add(parentThreadId);
-    const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "messages"], {
-      subagentIds: [taskId],
-      messageIds: [messageId],
-    });
-    if (isOpenChat(parent.thread)) closedParents.delete(parentThreadId);
-    if (parent.messages.some((message) => message.id === messageId)) {
-      told.set(key, parentThreadId);
-      return;
-    }
-    const task = parent.subagents.find((candidate) => candidate.id === taskId);
-    if (task === undefined || !delegatorAwaitsTask(parent.thread, task, child.id)) return;
+    // Watched before it is read, and until the notice is through or not awaited any more, so a chat
+    // that opens at any moment in between still wakes this worker.
+    untold.set(key, parentThreadId);
+    const readTask = projections
+      .getThreadRecords(parentThreadId, ["subagents", "messages"], {
+        subagentIds: [taskId],
+        messageIds: [messageId],
+      })
+      .pipe(
+        Effect.map(({ thread, subagents, messages }) => {
+          const hasNotice = messages.some((message) => message.id === messageId);
+          if (hasNotice) told.set(key, parentThreadId);
+          const awaited = subagents.find(
+            (task) => task.id === taskId && delegatorAwaitsTask(thread, task, child.id),
+          );
+          if (hasNotice || (isOpenChat(thread) && awaited === undefined)) untold.delete(key);
+          return hasNotice ? undefined : awaited;
+        }),
+      );
+    const task = yield* readTask;
+    if (task === undefined) return false;
     const label = reportLabel(task.title?.trim() || task.prompt);
     const { storedEvents } = yield* orchestrator.dispatch({
       type: "message.dispatch",
@@ -143,12 +154,12 @@ export const make = Effect.gen(function* () {
     );
     if (delivered) {
       told.set(key, parentThreadId);
-      return;
+      untold.delete(key);
+      return false;
     }
-    // It turned the notice down because it closed, or no longer awaits the task, meanwhile.
-    closedParents.add(parentThreadId);
-    if (isOpenChat(yield* projections.getThread(parentThreadId)))
-      closedParents.delete(parentThreadId);
+    // It closed, or stopped awaiting the task, meanwhile. If it opened again since, the event of
+    // that may have passed before this worker watched it.
+    return (yield* readTask) !== undefined;
   });
 
   /** A notice the parent has not read yet is wrong once the wait is over. */
@@ -222,7 +233,7 @@ export const make = Effect.gen(function* () {
     const readVersion = yield* due.version;
     const runs = yield* readWaiting();
     watched = new Set(runs.map((run) => run.threadId));
-    closedParents = new Set();
+    untold = new Map();
     // A chat that loses its new route at once waits out the delay before the next check too.
     for (const [threadId, attempt] of attempts)
       if (!watched.has(threadId) && attempt.atMs <= startedMs) attempts.delete(threadId);
@@ -245,16 +256,21 @@ export const make = Effect.gen(function* () {
       yield* due.record(readVersion, Infinity, startedMs);
       return;
     }
-    let noticeFailed = false;
+    let noticeDue = false;
     for (const [key, run] of blocked) {
       if (told.has(key)) continue;
       const succeeded = yield* tellParent(run, key).pipe(
+        Effect.tap((again) =>
+          Effect.sync(() => {
+            noticeDue ||= again;
+          }),
+        ),
         succeeds("orchestration-v2.queued-auto-route.notice-failed", {
           threadId: run.threadId,
           runId: run.id,
         }),
       );
-      noticeFailed ||= !succeeded;
+      noticeDue ||= !succeeded;
     }
     const needRoute = new Set(
       runs.filter((run) => run.queueNeedsAutoRoute === true).map((run) => run.threadId),
@@ -265,7 +281,7 @@ export const make = Effect.gen(function* () {
     });
     const endedMs = yield* currentTimeMs;
     const nextMs = Math.min(
-      noticeFailed ? endedMs + RETRY_MIN_MS : Infinity,
+      noticeDue ? endedMs + RETRY_MIN_MS : Infinity,
       ...Array.from(needRoute, (threadId) => attempts.get(threadId)?.atMs ?? Infinity),
     );
     yield* due.record(readVersion, nextMs, endedMs);
@@ -283,9 +299,9 @@ export const make = Effect.gen(function* () {
         event.payload.status === "queued" &&
         (event.payload.queueNeedsAutoRoute === true ||
           event.payload.queueAutoBlockedAt !== undefined)) ||
-      (closedParents.has(event.threadId) &&
-        "settledOverride" in event.payload &&
-        isOpenChat(event.payload)),
+      ("settledOverride" in event.payload &&
+        isOpenChat(event.payload) &&
+        [...untold.values()].includes(event.threadId)),
   };
 });
 

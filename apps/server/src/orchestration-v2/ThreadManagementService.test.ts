@@ -1766,7 +1766,7 @@ it.effect(
           type,
           queuedAutoRoute: {
             runId: queuedId,
-            requested,
+            demand: { requested },
             decision: { selection: { instanceId: codexWork, model: "test" } },
           },
         });
