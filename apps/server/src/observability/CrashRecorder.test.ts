@@ -67,6 +67,10 @@ const makeHost = Effect.acquireRelease(
 
 type Host = Effect.Success<typeof makeHost>;
 
+/**
+ * Reads what earlier servers left on disk. One that still runs only queues its records, so it has to
+ * be flushed with a sample first.
+ */
 const start = (
   host: Host,
   options: Partial<CrashRecorder.CrashRecorderOptions> = {},
@@ -1054,6 +1058,7 @@ describe("CrashRecorder", () => {
         yield* start(host, { roots: undefined, pid: 102, readSecurityKill: () => Effect.never });
         yield* Deferred.succeed(read, undefined);
         yield* older.summary(1);
+        yield* older.sample;
         yield* TestClock.adjust("1 second");
         const { asked, readSecurityKill } = answering(undefined);
         const next = yield* start(host, { roots: undefined, pid: 103, readSecurityKill });
