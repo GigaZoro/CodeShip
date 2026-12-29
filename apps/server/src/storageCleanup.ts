@@ -83,10 +83,12 @@ import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { gitErrorLines, isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
 import { removeEmptyDirectory } from "./vcs/removeEmptyDirectory.ts";
 import {
-  deleteInstallRemains,
   isWorktreeDeletionError,
   prepareUnattendedRemoval,
+  recoverRemovals,
   setupResults,
+  undoStoppedRemovals,
+  type UnfinishedRemoval,
   type WorktreeDeletionError,
 } from "./vcs/worktreeDeletion.ts";
 import {
@@ -217,6 +219,24 @@ function cleanupFailureReason(error: { readonly message: string }) {
   if (!isGitCommandError(error)) return error.message.split(/\r?\n/)[0] ?? error.message;
   return `${error.command}: ${error.detail.split(/\r?\n/)[0]}${error.reason ? ` (${error.reason})` : ""}`;
 }
+
+function removalStopReason(cause: Cause.Cause<unknown>) {
+  return Cause.hasFails(cause)
+    ? cleanupFailureReason(Cause.squash(cause) as { readonly message: string })
+    : "Interrupted during worktree removal";
+}
+
+const unownedWorktreeEntry: StorageCleanupReportEntry = {
+  kind: "worktree",
+  outcome: "kept",
+  reason: "",
+  path: null,
+  projectPath: null,
+  threadId: null,
+  threadTitle: null,
+  bytes: null,
+  files: null,
+};
 
 const worktreeCleanupEnabled = (rules: WorktreeCleanupRules) =>
   rules.worktreeAfterDays !== null ||
@@ -1125,10 +1145,8 @@ const make = Effect.gen(function* () {
       );
     });
     for (const root of roots) {
-      yield* deleteInstallRemains(root);
       // Worktrees can be <root>/<repository>/<branch> or explicitly <root>/<name>.
       for (const projectDirectory of yield* directories(root, root)) {
-        yield* deleteInstallRemains(projectDirectory);
         yield* Effect.gen(function* () {
           if (referenced.has(pathKey(projectDirectory))) return;
           const gitPath = path.join(projectDirectory, ".git");
@@ -1385,12 +1403,12 @@ const make = Effect.gen(function* () {
   const worktreeRepository = Effect.fn("StorageCleanup.worktreeRepository")(function* (
     worktreePath: string,
   ) {
-    const commonDir = yield* git.execute({
+    const commonDir = yield* executeCleanupGit({
       operation: "StorageCleanup.worktreeRepository",
       cwd: worktreePath,
       args: ["rev-parse", "--git-common-dir"],
     });
-    const resolved = path.resolve(worktreePath, commonDir.stdout.trim());
+    const resolved = path.resolve(worktreePath, gitOutputLine(commonDir.stdout));
     return path.basename(resolved) === ".git" ? path.dirname(resolved) : resolved;
   });
 
@@ -1652,12 +1670,17 @@ const make = Effect.gen(function* () {
       });
   });
 
+  const removalRecords = path.join(config.stateDir, "worktree-removals");
   interface PreparedRemoval {
     /** Submodules that go with the checkout. */
     readonly submodules: ReadonlyArray<string>;
-    /** Where the removal leaves what it did not delete, or null when it stages files its own way. */
-    readonly aside: { readonly checkout: string; readonly metadata: string } | null;
-    readonly remove: Effect.Effect<void, GitCommandError | WorktreeDeletionError>;
+    /** A cut staged removal goes on from the state its release has. The others have a record. */
+    readonly staged: boolean;
+    /** Returns what it left behind, or null. */
+    readonly remove: Effect.Effect<
+      UnfinishedRemoval | null,
+      GitCommandError | WorktreeDeletionError
+    >;
   }
   /** Make the last checks between this and the removal it returns: it deletes only what it listed. */
   const prepareRemoval = Effect.fn("StorageCleanup.prepareRemoval")(function* (
@@ -1678,21 +1701,23 @@ const make = Effect.gen(function* () {
       });
       const staged: PreparedRemoval = {
         submodules: [],
-        aside: null,
-        remove: remove.pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.asVoid),
+        staged: true,
+        remove: remove.pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.as(null)),
       };
       return staged;
     }
-    const prepared: PreparedRemoval = yield* prepareUnattendedRemoval({
+    const prepared = yield* prepareUnattendedRemoval({
       operation: "StorageCleanup.cleanupGit",
       worktreePath,
+      records: removalRecords,
       execute: executeCleanupGit,
       awaitIndexRefresh: git.awaitWorktreeIndexRefresh,
       ...(release?.savedFiles === undefined
         ? {}
         : { backup: { root: release.savedFiles, copies: release.savedCopiesV1 ?? [] } }),
     });
-    return prepared;
+    const recorded: PreparedRemoval = { ...prepared, staged: false };
+    return recorded;
   });
   /** Why a submodule that the removal would delete was not part of the checks, or null. */
   const uncheckedSubmodule = Effect.fnUntraced(function* (
@@ -1703,6 +1728,17 @@ const make = Effect.gen(function* () {
     for (const submodule of checked) known.add(yield* fs.realPath(submodule));
     const missed = listed.find((submodule) => !known.has(submodule));
     return missed === undefined ? null : `submodule was not inspected (${missed})`;
+  });
+  /** Git status says nothing about the metadata of a file, such as its extended attributes. */
+  const fileMetadataHold = Effect.fnUntraced(function* (
+    worktreePath: string,
+    submodules: ReadonlyArray<string>,
+  ) {
+    for (const cwd of [...submodules, worktreePath]) {
+      const hold = yield* trackedPosixMetadataHold(cwd, undefined, { allowFlagged: true });
+      if (hold !== null) return cwd === worktreePath ? hold : `submodule ${hold}`;
+    }
+    return null;
   });
 
   const maybeOwnershipStore = yield* Effect.serviceOption(WorktreeOwnershipStore);
@@ -2440,9 +2476,28 @@ const make = Effect.gen(function* () {
     return null;
   });
 
-  // A removal moves the checkout and its Git metadata aside and deletes what it listed. Metadata
-  // that is still there afterwards has no checkout a sweep could find and Git no longer lists it,
-  // so its path is saved to report it until its owner has looked.
+  let unfinishedRemovals: ReadonlyArray<UnfinishedRemoval> = [];
+  const unfinishedRemovalOf = (worktreePath: string) =>
+    unfinishedRemovals.find(
+      (removal) =>
+        removal.worktreePath === null || pathKey(removal.worktreePath) === pathKey(worktreePath),
+    );
+  const reportUnfinished = (
+    { worktreePath, places, reason }: UnfinishedRemoval,
+    entry: StorageCleanupReportEntry,
+    entries: StorageCleanupReportEntry[],
+  ) => {
+    for (const place of places)
+      entries.push({
+        ...entry,
+        path: place,
+        outcome: worktreePath === null ? "failed" : "kept",
+        reason,
+      });
+  };
+
+  // Released servers listed here the Git metadata of checkouts that went missing. Nothing adds to
+  // it, and an entry stays until its owner has looked.
   const leftoversPath = path.join(config.stateDir, "storage-cleanup-leftovers.json");
   const releaseBackups = path.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
   // Only a missing file is empty: an unreadable one may hold records a write would replace.
@@ -2471,32 +2526,8 @@ const make = Effect.gen(function* () {
       args: ["rev-parse", "--absolute-git-dir"],
       timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
     });
-    return gitDir.stdout.trim();
+    return gitOutputLine(gitDir.stdout);
   });
-  const reportAside = Effect.fn("StorageCleanup.reportAside")(
-    function* (
-      aside: PreparedRemoval["aside"],
-      entry: StorageCleanupReportEntry,
-      entries: StorageCleanupReportEntry[],
-    ) {
-      if (aside === null) return;
-      const left = yield* Effect.filter([aside.checkout, aside.metadata], (folder) =>
-        fs.exists(folder).pipe(Effect.orElseSucceed(() => true)),
-      );
-      for (const folder of left)
-        entries.push({
-          ...entry,
-          path: folder,
-          outcome: "kept",
-          reason: "Holds files that changed during the removal or could not be deleted",
-        });
-      if (left.includes(aside.metadata))
-        yield* writeLeftovers([...(yield* readLeftovers), { adminDir: aside.metadata, entry }]);
-    },
-    Effect.catch((error) =>
-      Effect.logWarning("storage cleanup could not record leftover git metadata", { error }),
-    ),
-  );
   const reportLeftovers = Effect.fn("StorageCleanup.reportLeftovers")(function* (
     entries: StorageCleanupReportEntry[],
   ) {
@@ -2861,12 +2892,14 @@ const make = Effect.gen(function* () {
         // Before anything is deleted: a submodule may be the reason this checkout stays whole.
         const submodules = yield* submoduleRemoval(checkoutPath);
         if (submodules.reason !== null) return { keep: submodules.reason, bytes };
-        const keep = yield* localChangesReason(checkoutPath);
+        const keep =
+          (yield* fileMetadataHold(checkoutPath, submodules.paths)) ??
+          (yield* localChangesReason(checkoutPath));
         if (keep !== null) return { keep, bytes };
-        const { remove, aside, submodules: listed } = yield* Effect.fromResult(prepared);
+        const { remove, submodules: listed } = yield* Effect.fromResult(prepared);
         const unchecked = yield* uncheckedSubmodule(listed, submodules.paths);
         if (unchecked !== null) return { keep: unchecked, bytes };
-        return { keep: null, remove, aside, bytes };
+        return { keep: null, remove, bytes };
       },
       Effect.catch((error) => Effect.succeed({ keep: cleanupFailureReason(error), bytes: null })),
     );
@@ -3108,6 +3141,8 @@ const make = Effect.gen(function* () {
           });
           if (ownershipCheck.hold !== null) return keep(ownershipCheck.hold);
         }
+        const unfinished = release && !exists ? unfinishedRemovalOf(worktreePath) : undefined;
+        if (unfinished?.whole) return keep(unfinished.reason);
         const isWindowsHost = yield* HostProcess.isWindows;
         if (release?.stage === "releasing" && project && (!exists || isWindowsHost)) {
           if (!(yield* releaseStillMatches(release))) return keep(withdrawn);
@@ -3124,9 +3159,7 @@ const make = Effect.gen(function* () {
                   .quarantineRelease({
                     claimToken: resumedClaim.claimToken,
                     worktreePath: release.canonicalPath,
-                    holdReason: Cause.hasFails(cause)
-                      ? cleanupFailureReason(Cause.squash(cause) as { readonly message: string })
-                      : "Interrupted during worktree removal",
+                    holdReason: removalStopReason(cause),
                     expectedRequestJson: release.contents,
                   })
                   .pipe(Effect.ignore({ log: true })),
@@ -3833,6 +3866,13 @@ const make = Effect.gen(function* () {
             taskFolder.repositories.some((child) => leftoverPaths.has(pathKey(child.worktreePath)))
           )
             return keep("a repository has unverified Git metadata");
+          for (const checkout of [
+            ...taskFolder.repositories.map((child) => child.worktreePath),
+            taskFolder.projectPath,
+          ]) {
+            const cut = unfinishedRemovalOf(checkout);
+            if (cut !== undefined) return keep(cut.reason);
+          }
           const blockedTaskFolder = yield* blockedSinceCheck();
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
           return yield* withWorkspaceLease(
@@ -3862,14 +3902,7 @@ const make = Effect.gen(function* () {
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
               const checkoutBytes = new Map<string, number | null>();
-              const asides = new Map<string, PreparedRemoval["aside"]>();
-              const { repositories, projectPath } = taskFolder;
-              for (const parent of new Set(
-                [...repositories.map((repository) => repository.worktreePath), projectPath].map(
-                  (checkout) => path.dirname(checkout),
-                ),
-              ))
-                yield* deleteInstallRemains(parent);
+              const unfinished: UnfinishedRemoval[] = [];
               // Each checkout passes the checks a single worktree does, or it stays.
               const result = yield* taskFolders.remove({
                 root: taskFolder.root,
@@ -3883,14 +3916,17 @@ const make = Effect.gen(function* () {
                     settings,
                     settingsChangedSinceCheck,
                   ).pipe(
-                    Effect.tap((verdict) =>
-                      Effect.sync(() => {
-                        checkoutBytes.set(checkout.worktreePath, verdict.bytes);
-                        if (verdict.keep === null) asides.set(checkout.worktreePath, verdict.aside);
-                      }),
-                    ),
-                    Effect.provideService(FileSystem.FileSystem, fs),
-                    Effect.provideService(Path.Path, path),
+                    Effect.map((verdict) => {
+                      checkoutBytes.set(checkout.worktreePath, verdict.bytes);
+                      if (verdict.keep !== null) return verdict;
+                      const remove = verdict.remove.pipe(
+                        Effect.map((left) => {
+                          if (left !== null) unfinished.push(left);
+                        }),
+                      );
+                      return { keep: null, remove };
+                    }),
+                    Effect.provide(checkoutContext),
                   ),
               });
               for (const removedPath of result.removed) {
@@ -3912,8 +3948,7 @@ const make = Effect.gen(function* () {
                   reason: sentence(keptCheckout.reason),
                 });
               }
-              for (const [checkout, aside] of asides)
-                yield* reportAside(aside, { ...entry, path: checkout }, entries);
+              for (const removal of unfinished) reportUnfinished(removal, entry, entries);
               if (result.kept.length > 0 && deleted && settings.worktreeOnDelete)
                 kept.push(worktreePath);
               yield* gitManager.invalidateStatus(project.workspaceRoot);
@@ -4167,22 +4202,98 @@ const make = Effect.gen(function* () {
               });
               if (ownershipCheck.hold !== null) return keep(ownershipCheck.hold);
               clearedOwnershipRow = ownershipCheck.row;
-              // Git status ignores metadata. Inspect every populated checkout after the history
-              // walk and final status checks, before removal can delete data.
-              for (const cwd of [...submodules.paths, worktreePath]) {
-                const hold = yield* trackedPosixMetadataHold(cwd, undefined, {
-                  allowFlagged: true,
-                });
-                if (hold !== null) return keep(cwd === worktreePath ? hold : `submodule ${hold}`);
-              }
+              const metadataHold = yield* fileMetadataHold(worktreePath, submodules.paths);
+              if (metadataHold !== null) return keep(metadataHold);
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
               const changed = yield* localChangesReason(worktreePath);
               if (changed !== null) return keep(changed, bytes);
             }
             if (release) {
+              const { request, contents, canonicalPath } = release;
+              // A stop of the server after the claim must not leave it with a whole checkout.
+              const removeClaimed = ({ remove, staged }: PreparedRemoval) =>
+                Effect.uninterruptibleMask((interruptible) =>
+                  Effect.gen(function* () {
+                    const claimed = yield* ownershipStore.claimRelease({
+                      worktreePath: canonicalPath,
+                      stage: "releasing",
+                      expectedRequestJson: contents,
+                      allowedOwnerThreadIds: group.map((member) => member.id),
+                    });
+                    if (!claimed.claimed) return claimed.reason;
+                    const { claimToken } = claimed;
+                    const backToQueue = (holdReason: string) =>
+                      ownershipStore.setReleaseStage({
+                        claimToken,
+                        worktreePath: canonicalPath,
+                        state: "active",
+                        releaseStage: "queued",
+                        expectedRequestJson: contents,
+                        holdReason,
+                      });
+                    // A different writer may have replaced the checkout while this claim waited.
+                    const hold = yield* interruptible(
+                      releaseHold(request, project.workspaceRoot, { backups: releaseBackups }).pipe(
+                        Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+                      ),
+                    ).pipe(
+                      Effect.onError((cause) =>
+                        backToQueue(removalStopReason(cause)).pipe(Effect.ignore({ log: true })),
+                      ),
+                    );
+                    const current = yield* ownershipStore.getWorkspace(canonicalPath);
+                    if (
+                      current?.state !== "releasing" ||
+                      current.releaseStage !== "releasing" ||
+                      current.releaseEpoch !== claimed.workspace.releaseEpoch ||
+                      current.releaseClaimToken !== claimToken ||
+                      current.requestJson !== contents
+                    )
+                      return withdrawn;
+                    if (hold !== null) {
+                      yield* backToQueue(hold);
+                      return hold;
+                    }
+                    const { left, stopped } = yield* interruptible(remove).pipe(
+                      Effect.map((left) => ({ left, stopped: null })),
+                      Effect.catchIf(
+                        (error) => isWorktreeDeletionError(error) && error.restored,
+                        (error) =>
+                          Effect.succeed({ left: null, stopped: cleanupFailureReason(error) }),
+                      ),
+                      Effect.onError((cause) => {
+                        const holdReason = removalStopReason(cause);
+                        const quarantine = ownershipStore.quarantineRelease({
+                          claimToken,
+                          worktreePath: canonicalPath,
+                          holdReason,
+                          expectedRequestJson: contents,
+                        });
+                        const whole =
+                          staged || Cause.hasFails(cause)
+                            ? Effect.succeed(false)
+                            : fs.exists(canonicalPath);
+                        return whole.pipe(
+                          Effect.flatMap((back) => (back ? backToQueue(holdReason) : quarantine)),
+                          Effect.ignore({ log: true }),
+                        );
+                      }),
+                    );
+                    if (stopped !== null) {
+                      yield* backToQueue(stopped);
+                      return stopped;
+                    }
+                    if (left !== null) reportUnfinished(left, entry, entries);
+                    const completed = yield* ownershipStore.completeRelease({
+                      claimToken,
+                      worktreePath: canonicalPath,
+                      expectedRequestJson: contents,
+                    });
+                    return completed ? null : withdrawn;
+                  }),
+                );
               const removeApproved = Effect.gen(function* () {
-                const { request, contents, canonicalPath } = release;
                 const prepared = yield* Effect.result(
                   prepareRemoval(request.worktreePath, {
                     ...request,
@@ -4195,7 +4306,7 @@ const make = Effect.gen(function* () {
                 if (lastHold !== null) return lastHold;
                 // The Windows preflight can walk the index and wait for Git status. Verify the
                 // receipt's checkout and local data after that wait, while the family locks are held.
-                const changed = yield* releaseHold(release.request, project.workspaceRoot, {
+                const changed = yield* releaseHold(request, project.workspaceRoot, {
                   backups: releaseBackups,
                 });
                 if (changed !== null) return changed;
@@ -4205,101 +4316,30 @@ const make = Effect.gen(function* () {
                   if (isWorktreeDeletionError(failure) && failure.refused) return failure.reason;
                   return yield* failure;
                 }
-                const { remove, aside } = prepared.success;
                 const unchecked = yield* uncheckedSubmodule(prepared.success.submodules, []);
                 if (unchecked !== null) return unchecked;
                 const admissionHold = yield* beginRemoval;
                 if (admissionHold !== null) return admissionHold;
                 const syncHold = yield* ownershipStore
-                  .syncWorkspaceOwnersFromProjection(release.canonicalPath)
+                  .syncWorkspaceOwnersFromProjection(canonicalPath)
                   .pipe(
                     Effect.as(null),
                     Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
                   );
                 if (syncHold !== null) return syncHold;
-                const claimed = yield* ownershipStore.claimRelease({
-                  worktreePath: release.canonicalPath,
-                  stage: "releasing",
-                  expectedRequestJson: release.contents,
-                  allowedOwnerThreadIds: group.map((member) => member.id),
-                });
-                if (!claimed.claimed) return claimed.reason;
-                // A different writer may have replaced the checkout while this claim waited.
-                const hold = yield* releaseHold(release.request, project.workspaceRoot, {
-                  backups: releaseBackups,
-                }).pipe(Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))));
-                const current = yield* ownershipStore.getWorkspace(release.canonicalPath);
-                if (
-                  current?.state !== "releasing" ||
-                  current.releaseStage !== "releasing" ||
-                  current.releaseEpoch !== claimed.workspace.releaseEpoch ||
-                  current.releaseClaimToken !== claimed.claimToken ||
-                  current.requestJson !== release.contents
-                )
-                  return withdrawn;
-                const backToQueue = (holdReason: string) =>
-                  ownershipStore.setReleaseStage({
-                    claimToken: claimed.claimToken,
-                    worktreePath: canonicalPath,
-                    state: "active",
-                    releaseStage: "queued",
-                    expectedRequestJson: contents,
-                    holdReason,
-                  });
-                if (hold !== null) {
-                  yield* backToQueue(hold);
-                  return hold;
-                }
-                const stopped = yield* remove.pipe(
-                  Effect.as(null),
-                  Effect.ensuring(reportAside(aside, entry, entries)),
-                  Effect.catchIf(
-                    (error) => isWorktreeDeletionError(error) && error.restored,
-                    (error) => Effect.succeed(cleanupFailureReason(error)),
-                  ),
-                  Effect.onError((cause) => {
-                    const holdReason = Cause.hasFails(cause)
-                      ? cleanupFailureReason(Cause.squash(cause) as { readonly message: string })
-                      : "Interrupted during worktree removal";
-                    const quarantine = ownershipStore.quarantineRelease({
-                      claimToken: claimed.claimToken,
-                      worktreePath: release.canonicalPath,
-                      holdReason,
-                      expectedRequestJson: contents,
-                    });
-                    // Without `aside` the removal has a resume of its own, which needs this state.
-                    const whole =
-                      aside === null || Cause.hasFails(cause)
-                        ? Effect.succeed(false)
-                        : fs.exists(canonicalPath);
-                    return whole.pipe(
-                      Effect.flatMap((back) => (back ? backToQueue(holdReason) : quarantine)),
-                      Effect.ignore({ log: true }),
-                    );
-                  }),
-                );
-                if (stopped !== null) {
-                  yield* backToQueue(stopped);
-                  return stopped;
-                }
-                const completed = yield* ownershipStore.completeRelease({
-                  claimToken: claimed.claimToken,
-                  worktreePath: release.canonicalPath,
-                  expectedRequestJson: release.contents,
-                });
-                if (!completed) return withdrawn;
-                if (!deleted && group.length === 1) {
-                  yield* retireIfUnused(release.request, project.workspaceRoot, release.contents);
-                }
-                return null;
+                const stopped = yield* removeClaimed(prepared.success);
+                if (stopped === null && !deleted && group.length === 1)
+                  yield* retireIfUnused(request, project.workspaceRoot, contents);
+                return stopped;
               });
               const removed = yield* withReleaseOwnerLocks(removeApproved);
               if (removed !== null) return keep(removed);
             } else {
-              const { remove, aside, submodules: listed } = yield* Effect.fromResult(ordinary!);
+              const { remove, submodules: listed } = yield* Effect.fromResult(ordinary!);
               const unchecked = yield* uncheckedSubmodule(listed, submodules.paths);
               if (unchecked !== null) return keep(unchecked);
-              yield* remove.pipe(Effect.ensuring(reportAside(aside, entry, entries)));
+              const left = yield* remove;
+              if (left !== null) reportUnfinished(left, entry, entries);
               yield* clearStaleSetupOrRestoringRow(clearedOwnershipRow);
             }
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
@@ -4565,7 +4605,7 @@ const make = Effect.gen(function* () {
           allowNonZeroExit: true,
         });
         if (result.exitCode !== 0) return;
-        const commonDir = yield* fs.realPath(result.stdout.trim());
+        const commonDir = yield* fs.realPath(gitOutputLine(result.stdout));
         const repository = repositories.get(commonDir) ?? { cwd, prefixes: new Set<string>() };
         for (const prefix of prefixes) repository.prefixes.add(prefix);
         repositories.set(commonDir, repository);
@@ -4876,7 +4916,10 @@ const make = Effect.gen(function* () {
     const serverSettings = yield* settingsService.getSettings;
     const settings = serverSettings.storageCleanup;
     const entries: StorageCleanupReportEntry[] = [];
+    unfinishedRemovals = yield* recoverRemovals(removalRecords);
     if (!requestsOnly) {
+      for (const removal of unfinishedRemovals)
+        reportUnfinished(removal, unownedWorktreeEntry, entries);
       yield* cleanCheckpointRefs().pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
@@ -4887,15 +4930,10 @@ const make = Effect.gen(function* () {
         Effect.catch((error) =>
           Effect.gen(function* () {
             entries.push({
-              kind: "worktree",
+              ...unownedWorktreeEntry,
               outcome: "failed",
               reason: `Could not read the record of leftover git metadata: ${cleanupFailureReason(error)}`,
               path: leftoversPath,
-              projectPath: null,
-              threadId: null,
-              threadTitle: null,
-              bytes: null,
-              files: null,
             });
             yield* Effect.logWarning("storage cleanup could not read leftover git metadata", {
               error,
@@ -5080,6 +5118,13 @@ const make = Effect.gen(function* () {
   });
 
   const start = Effect.fn("StorageCleanup.start")(function* () {
+    // Before a chat can use a checkout that a stop of the server left aside.
+    for (const { file, failure } of yield* undoStoppedRemovals(removalRecords))
+      if (failure !== null)
+        yield* Effect.logWarning("storage cleanup could not undo a stopped worktree removal", {
+          file,
+          failure,
+        });
     let activated = false;
     const lastUse = (id: string) =>
       Effect.suspend(() => {

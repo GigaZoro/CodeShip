@@ -977,6 +977,9 @@ already performed some of its actions.
 
 Choose **Delete now** to run the enabled rules immediately. The latest results show which
 worktrees were removed or kept and why, plus any failures.
+If the server stops while it removes a worktree, it puts the worktree back at the next start.
+If files were already being deleted, it finishes the removal instead. Files that changed in the
+meantime stay, and the results name their folder until you move or delete it.
 Results also list folders in the worktree folder that no thread uses, with their sizes; cleanup never removes them, so remove them manually if you want.
 
 The inactive and settled retention periods also apply to the folders of
