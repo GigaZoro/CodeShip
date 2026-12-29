@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the repository's Vite configs on disk.
-import { loadConfigFromFile, mergeConfig, type ViteUserConfig } from "vite-plus";
-import { describe, expect, it } from "vite-plus/test";
+import { playwright } from "vite-plus/test/browser-playwright";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { resolveConfig } from "vite-plus/test/node";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -31,56 +32,23 @@ const configOf = (script: string) => {
   return option ? (option[1] ?? "") : "vite.config.ts";
 };
 
-/** The projects `config` runs: itself when it names none, and one that extends it merged with it. */
-const projectsOf = async (config: ViteUserConfig) => {
-  const { projects, ...test } = config.test ?? {};
-  const own: ViteUserConfig = { ...config, test };
-  const all = await Promise.all(projects ?? [own]);
-  return all.map((project) => {
-    if (typeof project !== "object" || !("extends" in project) || project.extends !== true)
-      return project;
-    const merged: ViteUserConfig = mergeConfig(own, project);
-    return merged;
+/** Every project a config runs, as Vitest itself resolves it, so with the settings it inherits. */
+const projectsOf = async (...config: Parameters<typeof resolveConfig>) => {
+  const { test } = await resolveConfig(...config);
+  return (test?.resolvedProjects ?? []).map(({ projectConfig, viteConfig }) => {
+    const folder = NodePath.resolve(projectConfig.root);
+    const bundler = viteConfig.optimizeDeps.rolldownOptions;
+    return {
+      name: `${NodePath.relative(root, folder).split(NodePath.sep).join("/")} ${projectConfig.name}`.trim(),
+      browser: projectConfig.browser.enabled,
+      setupFiles: projectConfig.setupFiles.map((file) => NodePath.resolve(file)),
+      bundlesFromFolder: bundler?.cwd !== undefined && NodePath.resolve(bundler.cwd) === folder,
+    };
   });
 };
 
-/**
- * The projects of `folder`'s tests that do not list `setupFile`, and those this cannot read. A project
- * named by one of `packages` is checked with that package's own config. Browser projects run outside
- * Node, where the timeout report cannot work.
- */
-const projectsWithout = async (
-  setupFile: string,
-  folder: string,
-  config: ViteUserConfig,
-  packages: ReadonlyArray<string>,
-) =>
-  (await projectsOf(config)).flatMap((project) => {
-    if (typeof project === "string" && packages.includes(project)) return [];
-    if (typeof project !== "object") return [`${folder}: cannot read the project ${project}`];
-    if (setupFile === timeoutReport && project.test?.browser?.enabled) return [];
-    const files = [project.test?.setupFiles ?? []]
-      .flat()
-      .map((file) => NodePath.resolve(root, folder, file));
-    return files.includes(setupFile) ? [] : [`${folder} ${project.test?.name ?? ""}`.trim()];
-  });
-
-/** The browser projects of `folder`'s tests, and whether each one's bundler names that folder. */
-const browserProjects = async (folder: string, config: ViteUserConfig) =>
-  (await projectsOf(config)).flatMap((project) =>
-    typeof project === "object" && project.test?.browser?.enabled
-      ? [
-          {
-            project: `${folder} ${project.test.name ?? ""}`.trim(),
-            bundlesFromFolder:
-              project.optimizeDeps?.rolldownOptions?.cwd === NodePath.join(root, folder),
-          },
-        ]
-      : [],
-  );
-
-/** The Vite config of every package whose test script runs Vitest. */
-const loadTestedConfigs = () => {
+/** The projects of every package whose test script runs Vitest. */
+const loadTestedProjects = () => {
   const manifests = NodeFS.globSync(
     "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
     { cwd: root },
@@ -89,21 +57,20 @@ const loadTestedConfigs = () => {
     const { scripts } = JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8"));
     const script: string = scripts?.test ?? "";
     if (!/\bvp test run\b/.test(script)) return [];
-    // Vitest projects are named with "/", which a glob does not return on Windows.
-    const folder = NodePath.dirname(file).split(NodePath.sep).join("/");
-    return [{ folder, config: configOf(script) }];
+    return [{ folder: NodePath.join(root, NodePath.dirname(file)), config: configOf(script) }];
   });
+  // The root config also lists every package's projects when a run starts at the repository root. A
+  // package's tests start in its own folder; any folder but the root reads the same.
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(import.meta.dirname);
   return Promise.all(
-    tested.map(async ({ folder, config }) => {
-      const file = NodePath.join(root, folder, config);
-      const found = await loadConfigFromFile({ command: "serve", mode: "test" }, file);
-      return { folder, config: found?.config ?? {} };
-    }),
-  );
+    tested.map(({ folder, config }) =>
+      projectsOf({ root: folder, config: NodePath.join(folder, config), watch: false }),
+    ),
+  ).finally(() => cwd.mockRestore());
 };
 
-let loadedConfigs: ReturnType<typeof loadTestedConfigs> | undefined;
-const testedConfigs = () => (loadedConfigs ??= loadTestedConfigs());
+let loadedProjects: ReturnType<typeof loadTestedProjects> | undefined;
+const testedProjects = () => (loadedProjects ??= loadTestedProjects());
 
 describe("vitest configs", () => {
   // A config without `maxWorkers: TEST_MAX_WORKERS` lets vitest start one worker per core, and
@@ -147,71 +114,60 @@ describe("vitest configs", () => {
     expect(configOf(script)).toBe(config);
   });
 
-  it.each([
-    ["a path", "test/vite.config.ts"],
-    ["a glob", "apps/*"],
-    ["a function", () => ({ test: { setupFiles: [timeoutReport] } })],
-  ])("reports a project given as %s, which it cannot read", async (_kind, project) => {
-    const projects = ["apps/web", project, { test: { setupFiles: [timeoutReport] } }];
-    expect(
-      await projectsWithout(timeoutReport, "apps/desktop", { test: { projects } }, ["apps/web"]),
-    ).toEqual([`apps/desktop: cannot read the project ${project}`]);
-  });
-
   it("every package whose test script runs vitest explains its timeouts and shares one wait limit", async () => {
-    const tested = await testedConfigs();
-    const packages = tested.map(({ folder }) => folder);
-    const missing = async (setupFile: string) => {
-      const checks = tested.map(({ folder, config }) =>
-        projectsWithout(setupFile, folder, config, packages),
-      );
-      return (await Promise.all(checks)).flat();
-    };
-    expect(tested.length).toBeGreaterThan(30);
-    expect(await missing(timeoutReport)).toEqual([]);
+    const packages = await testedProjects();
+    const projects = packages.flat();
+    const missing = (setupFile: string) =>
+      projects.filter(({ setupFiles }) => !setupFiles.includes(setupFile));
+    expect(packages.length).toBeGreaterThan(30);
+    expect(packages.filter((each) => each.length === 0)).toEqual([]);
+    // Browser projects run outside Node, where the timeout report cannot work.
+    expect(missing(timeoutReport).filter(({ browser }) => !browser)).toEqual([]);
     // client-runtime's tests end after Vitest's 5 s, which would hide what a longer wait saw last.
     // It leaves this list with AB#20921, which gives those tests more time.
-    expect(await missing(waitLimit)).toEqual(["packages/client-runtime"]);
+    expect(missing(waitLimit).map(({ name }) => name)).toEqual(["packages/client-runtime"]);
   });
 
-  const browser = { name: "browser", browser: { enabled: true } };
-  const fromWeb = { rolldownOptions: { cwd: NodePath.join(root, "apps/web") } };
-  it.each<[string, ViteUserConfig]>([
-    ["standalone", { test: browser }],
-    ["listed", { test: { projects: [{ test: browser }] } }],
-    ["promised", { test: { projects: [Promise.resolve({ test: browser })] } }],
-    [
-      "listed beside a setting it does not extend",
-      { optimizeDeps: fromWeb, test: { projects: [{ test: browser }] } },
-    ],
-  ])(
-    "reports a browser project given as %s whose bundler names no folder",
-    async (_kind, config) => {
-      expect(await browserProjects("apps/web", config)).toEqual([
-        { project: "apps/web browser", bundlesFromFolder: false },
-      ]);
-    },
-  );
-
-  it.each<[string, ViteUserConfig]>([
-    ["itself", { optimizeDeps: fromWeb, test: browser }],
-    [
-      "the config it extends",
-      { optimizeDeps: fromWeb, test: { projects: [{ extends: true, test: browser }] } },
-    ],
-  ])("accepts a browser project whose bundler gets its folder from %s", async (_kind, config) => {
-    expect(await browserProjects("apps/web", config)).toEqual([
-      { project: "apps/web browser", bundlesFromFolder: true },
-    ]);
+  it("reads each project with the settings Vitest gives it", async () => {
+    const named = (name: string) => ({
+      test: {
+        name,
+        browser: {
+          enabled: true,
+          provider: playwright(),
+          instances: [{ browser: "chromium" as const }],
+        },
+      },
+    });
+    const projects = await projectsOf(
+      { root, config: false, watch: false },
+      {
+        optimizeDeps: { rolldownOptions: { cwd: root } },
+        test: {
+          setupFiles: [waitLimit],
+          projects: [
+            named("listed"),
+            { ...named("extending"), extends: true },
+            { ...named("separate"), extends: false },
+            Promise.resolve(named("promised")),
+            () => named("computed"),
+          ],
+        },
+      },
+    );
+    const separate = ["separate", "separate (chromium)"];
+    const names = (found: typeof projects) => found.map(({ name }) => name);
+    expect(projects.filter(({ browser }) => browser)).toHaveLength(10);
+    expect(names(projects.filter(({ setupFiles }) => !setupFiles.includes(waitLimit)))).toEqual(
+      separate,
+    );
+    expect(names(projects.filter(({ bundlesFromFolder }) => !bundlesFromFolder))).toEqual(separate);
   });
 
   // Rolldown names files after their content, which holds paths relative to `cwd`: by default the folder the
   // run started in. A root run would then replace the bundle a package run is using with other file names.
   it("every browser project bundles its packages the same from any folder", async () => {
-    const checks = (await testedConfigs()).map(({ folder, config }) =>
-      browserProjects(folder, config),
-    );
-    const browsers = (await Promise.all(checks)).flat();
+    const browsers = (await testedProjects()).flat().filter(({ browser }) => browser);
     expect(browsers.length).toBeGreaterThan(1);
     expect(browsers.filter(({ bundlesFromFolder }) => !bundlesFromFolder)).toEqual([]);
   });
