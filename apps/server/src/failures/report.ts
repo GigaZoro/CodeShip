@@ -49,6 +49,19 @@ const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Report), {
   onExcessProperty: "error",
 });
 
+function isNoActiveTransactionError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "errcode" in error &&
+    error.errcode === 1 &&
+    /no transaction is active/i.test(error.message)
+  );
+}
+
+// Node 23.11 lacks DatabaseSync.isTransaction, so undefined still attempts rollback.
+const mayBeInTransaction = (db: NodeSqlite.DatabaseSync): boolean =>
+  (db as { readonly isTransaction?: boolean }).isTransaction !== false;
+
 export function dailyFailureVolume(path: string) {
   return withFailureLedgerDb(path, { readOnly: true }, (db) =>
     db
@@ -91,11 +104,15 @@ export async function reportFailure(path: string, input: AsyncIterable<Uint8Arra
       );
       db.exec("COMMIT");
     } catch (error) {
-      if (db.isTransaction) {
+      if (mayBeInTransaction(db)) {
         try {
           db.exec("ROLLBACK");
-        } catch {
-          // Preserve the triggering error if SQLite already aborted the transaction.
+        } catch (rollbackError) {
+          if (mayBeInTransaction(db) && !isNoActiveTransactionError(rollbackError)) {
+            throw new Error("Could not roll back failure report transaction.", {
+              cause: rollbackError,
+            });
+          }
         }
       }
       throw error;

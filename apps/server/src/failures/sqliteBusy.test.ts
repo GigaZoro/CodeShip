@@ -97,6 +97,25 @@ function extractDatabaseSyncCallArgs(code: string): Array<string> {
   return calls;
 }
 
+function findDisallowedBusyTimeoutPragmas(code: string): Array<string> {
+  const disallowed: Array<string> = [];
+  const pattern =
+    /\bPRAGMA\s+(?:[A-Za-z_]\w*\s*\.\s*)?busy_timeout\s*(?:=\s*(?:'([^']*)'|"([^"]*)"|([^;\s"'`)\r\n]+))|\(([^)]*)\))/giu;
+  for (const match of code.matchAll(pattern)) {
+    const value = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim();
+    if (value !== "0") disallowed.push(match[0]);
+  }
+  return disallowed;
+}
+
+function findDisallowedTimeoutOptions(args: string): Array<string> {
+  const disallowed: Array<string> = [];
+  for (const match of args.matchAll(/\btimeout\s*:\s*([^,}]+)/gu)) {
+    if (match[1]!.trim() !== "0") disallowed.push(match[0]);
+  }
+  return disallowed;
+}
+
 function withMigratedLedger<E>(run: (filename: string) => Effect.Effect<void, E>) {
   return Effect.gen(function* () {
     using dir = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "failure-busy-"));
@@ -180,9 +199,8 @@ it("clamps the final wait to remaining time and succeeds when contention clears 
 });
 
 it("does not silently retry SQLITE_BUSY_SNAPSHOT in place, including on a real WAL snapshot conflict", () => {
-  let slept = false;
   const noSleep = () => {
-    slept = true;
+    throw new Error("unexpected busy retry wait");
   };
   const snapshotErr = busyError(SQLITE_BUSY | (2 << 8));
   let attempts = 0;
@@ -197,7 +215,6 @@ it("does not silently retry SQLITE_BUSY_SNAPSHOT in place, including on a real W
     ),
   ).toThrow(snapshotErr);
   expect(attempts).toBe(1);
-  expect(slept).toBe(false);
 
   using dir = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "failure-snapshot-"));
   const file = NodePath.join(dir.path, "wal.sqlite");
@@ -222,22 +239,25 @@ it("does not silently retry SQLITE_BUSY_SNAPSHOT in place, including on a real W
       ),
     ).toThrow("database is locked");
     expect(realAttempts).toBe(1);
-    expect(slept).toBe(false);
   } finally {
-    if (reader.isTransaction) reader.exec("ROLLBACK");
+    if (reader.isTransaction !== false) {
+      try {
+        reader.exec("ROLLBACK");
+      } catch {
+        // Ignore if SQLite already ended the transaction.
+      }
+    }
   }
 });
 
 it("always attempts once on zero or elapsed budgets and rejects invalid retry arguments before running", () => {
-  let slept = false;
   const noSleep = () => {
-    slept = true;
+    throw new Error("unexpected busy retry wait");
   };
 
   expect(retrySqliteBusy(() => "ok", { deadline: 100, clock: () => 200, wait: noSleep })).toBe(
     "ok",
   );
-  expect(slept).toBe(false);
 
   let ran = 0;
   const op = () => {
@@ -270,7 +290,6 @@ it("always attempts once on zero or elapsed budgets and rejects invalid retry ar
     ).toThrow(TypeError);
   }
   expect(ran).toBe(0);
-  expect(slept).toBe(false);
 });
 
 it("opens failure ledger handles with timeout: 0 and PRAGMA temp_store = MEMORY (2), and retries real SQLITE_BUSY", () => {
@@ -340,7 +359,7 @@ it("opens failure ledger handles with timeout: 0 and PRAGMA temp_store = MEMORY 
         db.prepare("INSERT INTO items VALUES(99)").run();
         db.exec("COMMIT");
       } catch (error) {
-        if (db.isTransaction) db.exec("ROLLBACK");
+        if (db.isTransaction !== false) db.exec("ROLLBACK");
         throw error;
       }
     },
@@ -444,7 +463,169 @@ it.effect(
     ),
 );
 
-it("rejects any non-zero SQLite built-in timeout option or busy_timeout pragma across apps/server/src/failures/", () => {
+function withoutIsTransaction(
+  db: NodeSqlite.DatabaseSync,
+  onExec: (sql: string, run: () => void) => void,
+): NodeSqlite.DatabaseSync {
+  return new Proxy(db, {
+    has(target, prop) {
+      return prop === "isTransaction" ? false : Reflect.has(target, prop);
+    },
+    get(target, prop) {
+      if (prop === "isTransaction") return undefined;
+      if (prop === "exec") {
+        return (sql: string) => onExec(sql, () => target.exec(sql));
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+it.effect(
+  "recovers invalid-report quarantine from SQLITE_BUSY at COMMIT without DatabaseSync.isTransaction and aborts on failed rollback",
+  () =>
+    withMigratedLedger((filename) =>
+      Effect.promise(async () => {
+        let onExec: (sql: string, run: () => void) => void = (_sql, run) => run();
+        let now = 0;
+        let waits: Array<number> = [];
+
+        vi.resetModules();
+        vi.doMock("./sqliteBusy.ts", () => ({
+          DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+          SQLITE_BUSY,
+          isSqliteBusy,
+          openFailureLedgerDb,
+          retrySqliteBusy,
+          withFailureLedgerDb: <T>(
+            dbPath: string,
+            options: Parameters<typeof withFailureLedgerDb>[1],
+            operation: (db: NodeSqlite.DatabaseSync) => T,
+          ) =>
+            withFailureLedgerDb(
+              dbPath,
+              {
+                ...options,
+                clock: () => now,
+                wait: (ms) => {
+                  waits.push(ms);
+                  now += ms;
+                },
+              },
+              (db) => operation(withoutIsTransaction(db, (sql, run) => onExec(sql, run))),
+            ),
+        }));
+
+        try {
+          const { reportFailure: reportFailureWithoutGetter } = await import("./report.ts");
+
+          // 1. Busy COMMIT when DatabaseSync.isTransaction is absent (Node 23.11) rolls back and retries cleanly.
+          let commits = 0;
+          let rollbacks = 0;
+          waits = [];
+          now = 0;
+          onExec = (sql, run) => {
+            if (sql === "COMMIT") {
+              commits++;
+              if (commits === 1) throw busyError();
+            }
+            if (sql === "ROLLBACK") rollbacks++;
+            run();
+          };
+          await expect(
+            reportFailureWithoutGetter(
+              filename,
+              NodeStream.Readable.from([Buffer.from("{busy-commit")]),
+            ),
+          ).rejects.toThrow("Invalid failure report.");
+          expect(commits).toBe(2);
+          expect(rollbacks).toBe(1);
+          expect(waits).toEqual([1]);
+
+          using checkDb = openFailureLedgerDb(filename, { readOnly: true });
+          expect(checkDb.prepare("SELECT attempts FROM failure_invalid").all()).toEqual([
+            { attempts: 1 },
+          ]);
+
+          // 2. Non-busy failure after SQLite auto-aborted preserves the original error without isTransaction.
+          const diskFull = Object.assign(new Error("database or disk is full"), {
+            code: "ERR_SQLITE_ERROR",
+            errcode: 13,
+          });
+          waits = [];
+          now = 0;
+          onExec = (sql, run) => {
+            if (sql === "COMMIT") throw diskFull;
+            if (sql === "ROLLBACK") {
+              run();
+              // Run a second ROLLBACK to produce SQLite's real "no transaction is active" error.
+              run();
+              return;
+            }
+            run();
+          };
+          await expect(
+            reportFailureWithoutGetter(
+              filename,
+              NodeStream.Readable.from([Buffer.from("{disk-full")]),
+            ),
+          ).rejects.toThrow(diskFull);
+          expect(waits).toEqual([]);
+
+          // 3. Unexpected rollback failure aborts instead of retrying BEGIN IMMEDIATE on an active transaction.
+          let begins = 0;
+          waits = [];
+          now = 0;
+          onExec = (sql, run) => {
+            if (sql === "BEGIN IMMEDIATE") begins++;
+            if (sql === "COMMIT") throw busyError();
+            if (sql === "ROLLBACK") {
+              throw Object.assign(new Error("disk I/O error"), {
+                code: "ERR_SQLITE_ERROR",
+                errcode: 10,
+              });
+            }
+            run();
+          };
+          await expect(
+            reportFailureWithoutGetter(
+              filename,
+              NodeStream.Readable.from([Buffer.from("{rollback-fail")]),
+            ),
+          ).rejects.toThrow("Could not roll back failure report transaction.");
+          expect(begins).toBe(1);
+          expect(waits).toEqual([]);
+        } finally {
+          vi.doUnmock("./sqliteBusy.ts");
+          vi.resetModules();
+        }
+      }),
+    ),
+);
+
+it("validates both SQLite busy_timeout pragma forms and rejects non-zero timeouts across apps/server/src/failures/", () => {
+  expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout = 0");')).toEqual([]);
+  expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout =   0");')).toEqual([]);
+  expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout(0)");')).toEqual([]);
+  expect(findDisallowedBusyTimeoutPragmas('db.prepare("PRAGMA busy_timeout").get();')).toEqual([]);
+  expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout = 5000");')).toHaveLength(
+    1,
+  );
+  expect(findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA busy_timeout(5000)");')).toHaveLength(1);
+  expect(
+    findDisallowedBusyTimeoutPragmas('db.exec("PRAGMA main.busy_timeout(5000)");'),
+  ).toHaveLength(1);
+  expect(
+    findDisallowedBusyTimeoutPragmas("db.exec(\"PRAGMA busy_timeout = '5000'\");"),
+  ).toHaveLength(1);
+  expect(findDisallowedBusyTimeoutPragmas("db.exec(`PRAGMA busy_timeout = ${ms}`);")).toHaveLength(
+    1,
+  );
+  expect(findDisallowedTimeoutOptions("path, { readOnly: true, timeout: 0 }")).toEqual([]);
+  expect(findDisallowedTimeoutOptions("path, { timeout: 5000 }")).toHaveLength(1);
+  expect(findDisallowedTimeoutOptions("path, { timeout: 0.5 }")).toHaveLength(1);
+
   const dir = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
   const productionFiles = NodeFS.readdirSync(dir)
     .filter(
@@ -459,9 +640,10 @@ it("rejects any non-zero SQLite built-in timeout option or busy_timeout pragma a
 
   for (const file of productionFiles) {
     const code = stripComments(NodeFS.readFileSync(NodePath.join(dir, file), "utf8"));
-    expect(code, `${file} must not set a non-zero PRAGMA busy_timeout`).not.toMatch(
-      /PRAGMA\s+busy_timeout\s*=\s*(?!0\b)/iu,
-    );
+    expect(
+      findDisallowedBusyTimeoutPragmas(code),
+      `${file} must not set a non-zero PRAGMA busy_timeout`,
+    ).toEqual([]);
 
     // Every file-backed DatabaseSync constructor in failures/ must disable SQLite's built-in busy handler.
     for (const args of extractDatabaseSyncCallArgs(code)) {
@@ -469,9 +651,10 @@ it("rejects any non-zero SQLite built-in timeout option or busy_timeout pragma a
       expect(args, `${file} file DatabaseSync must pass timeout: 0`).toMatch(
         /\btimeout\s*:\s*0\b/u,
       );
-      expect(args, `${file} file DatabaseSync must not pass a non-zero timeout`).not.toMatch(
-        /\btimeout\s*:\s*(?!0\b)\S+/u,
-      );
+      expect(
+        findDisallowedTimeoutOptions(args),
+        `${file} file DatabaseSync must not pass a non-zero timeout`,
+      ).toEqual([]);
     }
   }
 });
