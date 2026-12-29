@@ -50,6 +50,11 @@
 
 - Tests that import worktree release or storage cleanup code now run outside the macOS file tracker. Contributors can add or rename these tests without updating a separate list that could break CI on every platform.
 
+## 2026-12-27 — T3 Connect retries a failed sign-in load
+
+- If T3 Connect fails to load at startup, the desktop and web apps can reload once after five seconds. If you're offline, the retry waits for the network to return.
+- The app skips the reload when it detects activity, including previews, recordings, uploads and one-time sign-in links. **Retry T3 Connect** stays available.
+
 ## 2026-12-27 — Steadier Windows checks
 
 - A server test no longer fails when a busy Windows machine starts its SQLite worker slowly, and lint now stops new tests from waiting that way.
