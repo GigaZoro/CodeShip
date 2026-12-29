@@ -2459,15 +2459,15 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     ]);
   });
 
-  it("names each file that passed only on its second run", () => {
+  it("names each file its group ran a second time", () => {
     const retried = (file: string) => `${RETRIED_TEST_MARKER}${JSON.stringify(file)}`;
     const extracted = extractRetriedTests(
       ["start", retried("b.test.ts"), retried("a.test.ts"), retried("b.test.ts"), "end"].join("\n"),
     );
     assert.deepStrictEqual(extracted, {
       note: [
-        "passed on its second run, as nothing started it in time at first: a.test.ts",
-        "passed on its second run, as nothing started it in time at first: b.test.ts",
+        "ran a second time, as nothing started it in time at first: a.test.ts",
+        "ran a second time, as nothing started it in time at first: b.test.ts",
       ],
       cleanedOutput: "start\nend",
     });

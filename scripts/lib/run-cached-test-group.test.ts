@@ -156,7 +156,14 @@ describe("unstartedTestFiles", () => {
     pool,
     project: { name: project },
   });
-  const files = ["./src/one.test.ts", "./src/two.test.ts", "./src/three.test.ts"];
+  // A path can hold the ", " that joins the paths of the pool's message.
+  const comma = spec("four, five.test.ts");
+  const files = [
+    "./src/one.test.ts",
+    "./src/two.test.ts",
+    "./src/three.test.ts",
+    "./src/four, five.test.ts",
+  ];
   const one = spec("one.test.ts");
   const two = spec("two.test.ts");
   const page = (name: string) => spec(name, "browser", "web (chromium)");
@@ -178,7 +185,13 @@ describe("unstartedTestFiles", () => {
     expectFiles(
       [page("two.test.ts"), page("three.test.ts")],
       [session("web (chromium)")],
-      files.slice(1),
+      files.slice(1, 3),
+    );
+    expectFiles([comma], [worker(comma.moduleId)], files.slice(3));
+    expectFiles(
+      [one, comma],
+      [worker(`${comma.moduleId}, ${one.moduleId}`)],
+      [files[0]!, files[3]!],
     );
     expectFiles(
       [one, page("two.test.ts")],

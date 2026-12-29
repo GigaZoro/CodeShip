@@ -492,8 +492,9 @@ function startFailure(error: RunError): ((spec: ScheduledSpec) => boolean) | und
     workerFiles !== undefined &&
     messageOf(error.cause) === "[vitest-pool-runner]: Timeout waiting for worker to respond"
   ) {
-    const named = new Set(workerFiles.split(", ").map((file) => NodePath.resolve(file)));
-    return (spec) => named.has(NodePath.resolve(spec.moduleId));
+    // A path can hold the ", " that joins the list, so look for each whole path instead of splitting.
+    const named = `, ${workerFiles.replaceAll("\\", "/")}, `;
+    return (spec) => named.includes(`, ${spec.moduleId.replaceAll("\\", "/")}, `);
   }
   if (/^\[vitest-pool\]: Timeout starting (?:forks|threads) runner\.$/.test(message))
     return (spec) => spec.pool !== "browser";
@@ -718,6 +719,9 @@ async function runCachedTestGroup(args: string[]) {
           errors,
           reason,
         );
+        // The retry answers for these start failures. Whatever fails after this, such as another
+        // reporter or a global teardown, sets the exit code again.
+        if (retryFiles.length > 0) process.exitCode = 0;
       }
       if (checkChanged && slowTests.size > 0) {
         process.stdout.write("\n");
@@ -768,13 +772,14 @@ async function runCachedTestGroup(args: string[]) {
               const reporters = server.config.test?.reporters;
               if (!Array.isArray(reporters))
                 throw new Error("Vitest has not initialized its reporters");
-              if (!reporters.includes(observer)) reporters.push(observer);
+              // First, so it cannot clear an exit code that another reporter sets at run end.
+              if (!reporters.includes(observer)) reporters.unshift(observer);
             },
           },
         ],
       },
     );
-    if (retryFiles.length > 0 && process.exitCode === 1) {
+    if (retryFiles.length > 0 && !process.exitCode) {
       await context.close();
       process.stderr.write(`Never started in time: retrying ${retryFiles.join(", ")} once\n`);
       const retry = NodeChildProcess.spawnSync(
@@ -798,8 +803,7 @@ async function runCachedTestGroup(args: string[]) {
         }
         process.stdout.write(`\n${finishedFilesMarker}\n`);
         completed = true;
-        process.exitCode = 0;
-      }
+      } else process.exitCode = 1;
     }
     if (undiscovered.length > 0) {
       const names = undiscovered.map((file) => relativeTestPath(checkout, file)).join(", ");

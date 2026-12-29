@@ -1492,7 +1492,7 @@ describe("cachedTestTasks", () => {
 
   // Vitest gives a worker or a browser page a minute to start. This config ends that minute at once for the
   // files of project "late", which start only after Prompt.test.ts ran.
-  const lateStart = (late: string, lateRuns: number) => `
+  const lateStart = (late: string, lateRuns: number, root = "{}") => `
     import {appendFileSync, existsSync, readFileSync} from "node:fs";
     import {playwright} from "vite-plus/test/browser-playwright";
     const runs = existsSync("late-runs.txt") ? readFileSync("late-runs.txt", "utf8").length : 0;
@@ -1503,7 +1503,7 @@ describe("cachedTestTasks", () => {
         start.call(self, callback, isLate && ms === 60_000 && existsSync("runs.txt") ? 1 : ms, ...args),
     });
     const late = isLate ? ${late} : {};
-    export default {test: {projects: [
+    export default {test: {...${root}, projects: [
       {test: {name: "prompt", include: ["Prompt.test.ts"], sequence: {groupOrder: 0}}},
       {test: {name: "late", include: ["Late*.test.ts"], sequence: {groupOrder: 1}, ...late}},
     ]}};`;
@@ -1598,6 +1598,39 @@ describe("cachedTestTasks", () => {
       expect(result.stderr).toContain("Timeout waiting for worker to respond");
       expect(await groupRuns(directory)).toBe(1);
     }));
+
+  // Vitest tears down, and its reporters end the run, after the run's errors are known.
+  it.each([
+    { failure: "a global teardown", root: `{globalSetup: ["./teardown.mjs"]}` },
+    {
+      failure: "another reporter",
+      root: `{reporters: ["default", {onTestRunEnd: () => {
+        if (existsSync("failed-once.txt")) return;
+        appendFileSync("failed-once.txt", "x");
+        process.exitCode = 1;
+      }}]}`,
+    },
+  ])("runs no file again when $failure fails a run with an unstarted file", ({ root }) =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart("{}", 1, root));
+      // It fails the first run only, so a second run would pass.
+      await write(
+        "pkg/teardown.mjs",
+        `import {existsSync, writeFileSync} from "node:fs";
+        export default () => () => {
+          if (existsSync("failed-once.txt")) return;
+          writeFileSync("failed-once.txt", "x");
+          throw new Error("left a process behind");
+        };`,
+      );
+      await writeLateFiles(write);
+
+      const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
+      expect(await groupRuns(directory)).toBe(1);
+    }),
+  );
 
   const withTestPackage = (test: string, body: Parameters<typeof withFixture>[0]) =>
     withFixture(async (fixture) => {

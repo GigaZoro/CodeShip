@@ -737,7 +737,7 @@ export const extractCheckedTests = (
 
 const decodeRetriedTest = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
 
-/** The summary's lines for test files that passed only because their group ran them a second time. */
+/** The summary's lines for test files their group ran a second time, after which it passed. */
 export const extractRetriedTests = (output: string) => {
   const { entries, cleanedOutput } = extractOutputMarkers(
     output,
@@ -746,7 +746,7 @@ export const extractRetriedTests = (output: string) => {
   );
   const note = [...new Set(entries)]
     .toSorted()
-    .map((file) => `passed on its second run, as nothing started it in time at first: ${file}`);
+    .map((file) => `ran a second time, as nothing started it in time at first: ${file}`);
   return { note, cleanedOutput };
 };
 
