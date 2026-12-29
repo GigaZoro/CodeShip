@@ -572,6 +572,18 @@ it("exposes the provider failure rather than a progress message from the failed 
   assert.isNull(result.messageId);
 });
 
+it("reports a refused restart before the child started, distinct from a Stop", () => {
+  const { projection, run } = taskFixture();
+  const cut = { ...run, status: "cancelled" as const, startedAt: null, cancelledByRestart: true };
+  assert.include(subagentResultForRun(projection, cut).text, "before the agent started");
+  for (const other of [
+    { ...cut, cancelledByRestart: false },
+    { ...cut, startedAt: childCreatedAt },
+  ]) {
+    assert.notInclude(subagentResultForRun(projection, other).text, "before the agent started");
+  }
+});
+
 it("reports a provider's stop reason with and without assistant progress", () => {
   const { projection, run } = taskFixture();
   const notice = {

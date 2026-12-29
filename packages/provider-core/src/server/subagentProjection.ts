@@ -302,6 +302,18 @@ export function delegatedTaskReportRuns(
   return end === -1 ? earlier : earlier.slice(0, end);
 }
 
+export const RESTART_BEFORE_START_REPORT =
+  "A server restart interrupted this task before the agent started. No work was done.";
+
+export function restartCutBeforeStart(run: OrchestrationV2Run) {
+  return (
+    run.status === "cancelled" &&
+    run.cancelledByRestart === true &&
+    run.startedAt === null &&
+    run.restartDeliveryUnconfirmed !== true
+  );
+}
+
 export function runAbortReport(
   threadId: ThreadId,
   runId: OrchestrationV2Run["id"],
@@ -417,7 +429,9 @@ function resultOfRun(
         report ??
         (run.status === "completed"
           ? "Child task completed without an assistant result."
-          : `Child task ended with status ${run.status}.`),
+          : restartCutBeforeStart(run)
+            ? RESTART_BEFORE_START_REPORT
+            : `Child task ended with status ${run.status}.`),
     );
   const executedModel = latestProviderTurnForAttempt(
     projection.providerTurns,

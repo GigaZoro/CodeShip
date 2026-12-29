@@ -129,6 +129,7 @@ interface TimelineEntry {
 }
 
 interface BoxThread {
+  readonly cutBeforeStart: Ref.Ref<boolean>;
   readonly timeline: Ref.Ref<ReadonlyArray<TimelineEntry> | null>;
   readonly pageSize: Ref.Ref<number>;
   readonly holdRefill: Ref.Ref<boolean>;
@@ -214,6 +215,7 @@ interface BoxThread {
 
 const makeBoxThread = Effect.gen(function* () {
   return {
+    cutBeforeStart: yield* Ref.make(false),
     timeline: yield* Ref.make<ReadonlyArray<TimelineEntry> | null>(null),
     pageSize: yield* Ref.make(1),
     holdRefill: yield* Ref.make(false),
@@ -569,6 +571,9 @@ const boxToolkitLayer = (
             : [
                 {
                   ...runOf(threadId, status),
+                  ...((yield* Ref.get(state.cutBeforeStart))
+                    ? { startedAt: null, cancelledByRestart: true }
+                    : {}),
                   userMessageId: input.initialMessage.messageId,
                   ...(input.initialMessage.outputSchema === undefined
                     ? {}
@@ -5006,6 +5011,31 @@ it.effect.each([null, "Working before the provider failed."])(
         expect(Option.isSome(offered)).toBe(true);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("tells the parent when a restart cut the delegate before the agent started", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      const delegated = yield* delegateToBox(a);
+      yield* Ref.set(thread.reply, null);
+      yield* Ref.set(thread.cutBeforeStart, true);
+      yield* Ref.set(thread.status, "cancelled");
+      yield* Deferred.succeed(thread.finished, undefined);
+      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+        status: "cancelled",
+        result: expect.stringContaining("before the agent started"),
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect.each([false, true])(

@@ -1157,6 +1157,12 @@ const layerBase: Layer.Layer<
       ) {
         return `Thread ${threadId} changed before automatic settlement.`;
       }
+      if (
+        thread.delegatedFrom != null &&
+        (yield* projectionStore.getSettlementCandidates(threadId)).length === 0
+      ) {
+        return `Thread ${threadId} is no longer eligible for automatic settlement.`;
+      }
       if (thread.lineage.relationshipToParent === "subagent") {
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
         if (!ProjectionStore.autoSettleParentHolds(candidate, guard)) {

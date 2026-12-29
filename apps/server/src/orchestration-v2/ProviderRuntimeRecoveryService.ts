@@ -55,6 +55,7 @@ import type { SessionDetachPreparation } from "./ProviderSessionManager.ts";
 import {
   answerableAfterRestart,
   continuesAfterRestart,
+  logRestartRetryDecision,
   RestartResumeRequest,
   restartRerunRun,
   restartResumeRun,
@@ -80,6 +81,7 @@ import {
   latestStartedRun,
   mergeRestartCancelledBackgroundWork,
   neverStarted,
+  promptNeverDelivered,
   restartLeavesThreadAsIs,
   turnCallWork,
 } from "./RestartBackgroundNote.ts";
@@ -1708,6 +1710,32 @@ export const make = Effect.gen(function* () {
             ),
           );
         retiredEffects = result.cancelledEffectCount;
+        // A continuation logs its own dispatch decision. Runs without one end recovery here.
+        if (result.committed) {
+          for (const run of [...keptRuns, ...runs]) {
+            if (
+              run.status === "queued" ||
+              run.id === continuationRun?.id ||
+              !neverStarted(run) ||
+              !promptNeverDelivered(run, projection.providerTurns)
+            )
+              continue;
+            const reason = retryableRuns.includes(run)
+              ? "held-for-user"
+              : resentRuns.includes(run)
+                ? "resend"
+                : run.usageLimitContinuationOfRunId !== undefined
+                  ? "usage-limit-resume"
+                  : pendingGuards.has(run.id)
+                    ? "guard"
+                    : !continueAfterRestart
+                      ? "disabled"
+                      : rerunRun?.id === run.id
+                        ? "blocked"
+                        : "no-eligible-attempt";
+            yield* logRestartRetryDecision(projection.thread.id, run.id, reason);
+          }
+        }
       }
       return {
         terminalizedRuns: runs.length,

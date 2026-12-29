@@ -1085,6 +1085,8 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
 export type OrchestratorMcpThreadWaitInput = typeof OrchestratorMcpThreadWaitInput.Type;
 
 export const OrchestratorMcpThreadWaitResult = Schema.Struct({
+  /** The result run, or the waited run when there is no result run, never reached its agent. */
+  restartCutBeforeStart: Schema.optional(Schema.Literal(true)),
   abort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),

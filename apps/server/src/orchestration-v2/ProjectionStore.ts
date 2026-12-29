@@ -11954,6 +11954,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
         );
 
+    // Recovery cancels the run and queues its retry in one commit. Until that effect settles,
+    // the same turn still owns its place, even with no checkout or a later queued message.
+    const pendingRestartRetry = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_effect_outbox retry
+      JOIN orchestration_v2_projection_runs cut
+        ON cut.run_id = json_extract(retry.payload_json, '$.sourceRunId')
+      WHERE retry.thread_id = t.thread_id AND retry.status IN ('pending', 'running')
+        AND retry.effect_type = 'provider-runtime.continue'
+        AND cut.thread_id = t.thread_id AND cut.status = 'cancelled'
+        AND json_extract(cut.payload_json, '$.cancelledByRestart') IS 1
+        AND json_type(cut.payload_json, '$.startedAt') = 'null'
+    )`;
+
     const getSettlementCandidates: ProjectionStoreV2Shape["getSettlementCandidates"] = (threadId) =>
       sql
         .withTransaction(
@@ -12141,6 +12154,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE active.thread_id = t.thread_id
                   AND active.status IN ('preparing', 'starting', 'running', 'waiting')
               )
+              AND NOT ${pendingRestartRetry}
               -- A message the repository cap or an update drain holds starts by itself; settling cancels it.
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs held
@@ -13353,10 +13367,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT t.thread_id, t.project_id, json_extract(t.payload_json, '$.worktreePath') AS worktree_path
         FROM orchestration_v2_projection_threads t
         WHERE t.deleted_at IS NULL
-          AND EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_runs r
-            WHERE r.thread_id = t.thread_id
-              AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+          AND (
+            EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs r
+              WHERE r.thread_id = t.thread_id
+                AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+            )
+            OR ${pendingRestartRetry}
           )
       `.pipe(
         Effect.map((rows) =>

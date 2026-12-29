@@ -23,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1827,6 +1828,26 @@ it.effect(
           runId,
         },
       ]);
+    }),
+);
+
+it.effect.each(["queued", "stopped", "settled"] as const)(
+  "logs one restart retry decision when the delegate is %s",
+  (reason) =>
+    Effect.gen(function* () {
+      const cut = cutBeforePrompt({ startedAt: null, cancelledByRestart: true });
+      const decisions: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "orchestration-v2.restart-retry.decision")
+          decisions.push(message[1]);
+      });
+      yield* resumeCommands({
+        ...cut,
+        thread: { ...cut.thread, settledOverride: reason === "settled" ? "settled" : null },
+        turnItems:
+          reason === "stopped" ? [{ id: "stop", runId, type: "run_interrupt_request" }] : [],
+      } as unknown as OrchestrationV2ThreadProjection).pipe(Effect.provide(Logger.layer([logger])));
+      assert.deepEqual(decisions, [{ threadId, sourceRunId: runId, reason }]);
     }),
 );
 

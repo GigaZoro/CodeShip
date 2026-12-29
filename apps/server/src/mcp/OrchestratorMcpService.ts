@@ -195,6 +195,7 @@ import { isUserRequestedLaunch, withRepoSlotOrUserRequest } from "../peer/RepoCa
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
+  restartCutBeforeStart,
   subagentResultForRun,
   subagentStopNotice,
   delegatedTaskProgress,
@@ -7248,6 +7249,9 @@ const make = Effect.gen(function* () {
       return {
         threadId: input.threadId,
         runId: result.run?.id ?? null,
+        ...(!result.timedOut && answered && restartCutBeforeStart(answered)
+          ? { restartCutBeforeStart: true as const }
+          : {}),
         ...(answered?.abort ? { abort: answered.abort } : {}),
         status,
         timedOut: result.timedOut,

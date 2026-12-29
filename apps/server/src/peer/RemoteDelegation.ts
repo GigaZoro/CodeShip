@@ -63,6 +63,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as Tool from "effect/ai/Tool";
 import {
   SUBAGENT_REPLY_TURN_ITEM_TYPES,
+  RESTART_BEFORE_START_REPORT,
   withExecutedModelNote,
 } from "@t3tools/provider-core/server/subagentProjection";
 
@@ -2115,7 +2116,12 @@ const make = Effect.gen(function* () {
       parentThreadId,
       taskId,
       terminalStatus(resultRun.status),
-      result.text ?? noReply,
+      result.text ??
+        (waited.restartCutBeforeStart &&
+        resultRun.status === "cancelled" &&
+        resultRun.runId === (waited.resultRun?.runId ?? waited.runId)
+          ? RESTART_BEFORE_START_REPORT
+          : noReply),
       "ran-out",
       undefined,
       undefined,

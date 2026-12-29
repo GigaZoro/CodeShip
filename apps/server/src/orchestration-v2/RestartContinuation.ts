@@ -56,6 +56,20 @@ import { hasConfirmedProviderStart } from "./QueuedRunOrder.ts";
 export const CONTINUE_PROMPT =
   "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
 
+export function logRestartRetryDecision(
+  threadId: ThreadId,
+  sourceRunId: RunId,
+  reason: string,
+  cause?: unknown,
+) {
+  return Effect.logInfo("orchestration-v2.restart-retry.decision", {
+    threadId,
+    sourceRunId,
+    reason,
+    ...(cause === undefined ? {} : { cause }),
+  });
+}
+
 const MAX_CONTINUATION_CHAIN = 3;
 // Automatic resumes this close together point at a run that crashes the server.
 const RESTART_LOOP_WINDOW_MS = 5 * 60 * 1_000;
@@ -381,7 +395,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const settings = yield* ServerSettings.ServerSettingsService;
     const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const resumeRequested = yield* yield* RestartResumeRequest;
-    if (!enabled && !resumeRequested) return;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const messageId = MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
     const projection = yield* threads.getThreadRecords(
@@ -389,11 +402,20 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
       { messageIds: [messageId], turnItemTypes: ["user_input_request"] },
     );
-    if (projection.messages.some((message) => message.id === messageId)) return;
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
+    if (!source) return;
+    // The provider never saw this run's message, so the run starts again instead of continuing.
+    const retry =
+      source.status === "cancelled" &&
+      source.restartContinuationOfRunId === undefined &&
+      promptNeverDelivered(source, projection.providerTurns);
+    const decision = (reason: string, cause?: unknown) =>
+      retry ? logRestartRetryDecision(input.threadId, source.id, reason, cause) : Effect.void;
+    if (projection.messages.some((message) => message.id === messageId))
+      return yield* decision("already-continued");
     const routingRetry =
       enabled?.retryThreadsAfterNetworkErrors === true &&
-      source?.status === "failed" &&
+      source.status === "failed" &&
       isCodexWorkspaceRoutingFailure(
         latestRootProviderFailure(
           source,
@@ -407,9 +429,8 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       !routingRetry &&
       !continuesAfterRestart(resumeRequested, enabled, projection.thread.projectId)
     )
-      return;
+      return yield* decision("disabled");
     if (
-      !source ||
       !(
         isRestartContinuationSource(source, projection.providerTurns) ||
         continuationFailedBeforePrompt(source, projection.providerTurns) ||
@@ -422,14 +443,12 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         routingRetry || isRestartNoteSource(source, projection.providerTurns),
       )
     )
-      return;
-    if (supersededRun(source, projection.runs)) return;
-    if (projection.thread.providerInstanceId !== source.providerInstanceId) return;
-    // The provider never saw this run's message, so the run starts again instead of continuing.
-    const retry =
-      source.status === "cancelled" &&
-      source.restartContinuationOfRunId === undefined &&
-      promptNeverDelivered(source, projection.providerTurns);
+      return yield* decision(
+        projection.thread.settledOverride === "settled" ? "settled" : "ineligible",
+      );
+    if (supersededRun(source, projection.runs)) return yield* decision("superseded");
+    if (projection.thread.providerInstanceId !== source.providerInstanceId)
+      return yield* decision("provider-changed");
     // A turn that keeps crashing the server would otherwise restart it forever.
     let chainLength = 0;
     const loopWindowStart =
@@ -447,6 +466,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         ? chainLength >= MAX_CONTINUATION_CHAIN
         : input.processLossCount > MAX_CONTINUATION_CHAIN
     ) {
+      if (retry) return yield* decision("restart-limit");
       yield* Effect.logWarning("Not continuing a run restarted too many times in a row", {
         threadId: input.threadId,
         sourceRunId: input.sourceRunId,
@@ -467,7 +487,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         (item) => item.runId === source.id && item.type === "run_interrupt_request",
       )
     )
-      return;
+      return yield* decision("stopped");
     // A parent's Stop reaches its open delegated tasks through an effect a restart can cut short.
     const { lineage, forkedFrom } = projection.thread;
     const taskId =
@@ -492,7 +512,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
           turnItemRunIds: [parentRunId],
         })).turnItems.length > 0
       )
-        return;
+        return yield* decision("parent-stopped");
     }
     if (retry) {
       const retries = restartRetryNotices(source.id, sourceRecords.turnItems);
@@ -500,11 +520,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         retries.filter(({ at }) => DateTime.toEpochMillis(at) >= loopWindowStart).length >=
         MAX_CONTINUATION_CHAIN
       ) {
-        yield* Effect.logWarning("Not starting again a run restarted too many times in a row", {
-          threadId: input.threadId,
-          sourceRunId: input.sourceRunId,
-        });
-        return;
+        return yield* decision("restart-limit");
       }
       const target = {
         commandId: CommandId.make(`command:restart-retry:${source.id}:${retries.length + 1}`),
@@ -522,35 +538,15 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
           ...target,
         })
         .pipe(
+          Effect.tap(() => decision("queued")),
           Effect.catchTags({
             ThreadManagementProviderInstanceDisabledError: (error) =>
-              Effect.logInfo("orchestration-v2.restart-retry.instance-disabled", {
-                threadId: input.threadId,
-                sourceRunId: input.sourceRunId,
-                projectId: error.projectId,
-                instanceId: error.instanceId,
-              }),
-            // The thread moved on before this ran: the run is no longer the one the restart cut.
-            OrchestratorDispatchError: (error) =>
-              Effect.logInfo("orchestration-v2.restart-retry.refused", {
-                threadId: input.threadId,
-                sourceRunId: input.sourceRunId,
-                cause: error.cause,
-              }),
-            // A run no longer cancelled passes the resume gate as an automatic retry instead.
-            OrchestratorResumeRefusedError: (error) =>
-              Effect.logInfo("orchestration-v2.restart-retry.refused", {
-                threadId: input.threadId,
-                sourceRunId: input.sourceRunId,
-                cause: error.detail,
-              }),
-            OrchestratorContinuationSnoozedError: () => Effect.void,
-            OrchestratorRuntimeModeAboveCeilingError: () =>
-              Effect.logInfo("orchestration-v2.restart-retry.above-ceiling", {
-                threadId: input.threadId,
-                sourceRunId: input.sourceRunId,
-              }),
-            OrchestratorCommandPreviouslyRejectedError: () => Effect.void,
+              decision("instance-disabled", error.instanceId),
+            OrchestratorDispatchError: (error) => decision("refused", error.cause),
+            OrchestratorResumeRefusedError: (error) => decision("refused", error.detail),
+            OrchestratorContinuationSnoozedError: () => decision("snoozed"),
+            OrchestratorRuntimeModeAboveCeilingError: () => decision("above-ceiling"),
+            OrchestratorCommandPreviouslyRejectedError: () => decision("previously-rejected"),
           }),
         );
       return;

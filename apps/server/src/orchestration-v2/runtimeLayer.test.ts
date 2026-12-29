@@ -16151,33 +16151,65 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         cutBy: "a crash" as const,
       })),
       { cutWhile, resumedBy: "recovery" as const, cutBy: "a stop already under way" as const },
+      ...(cutWhile === "running"
+        ? []
+        : [
+            {
+              cutWhile,
+              resumedBy: "recovery" as const,
+              cutBy: "a remote delegate shutdown" as const,
+            },
+          ]),
     ]),
   )(
     "sends a run cut while $cutWhile by $cutBy again after a restart, on $resumedBy, then the messages behind it",
     ({ cutWhile, resumedBy, cutBy }) =>
       Effect.gen(function* () {
-        const stopping = cutBy === "a stop already under way";
+        const remote = cutBy === "a remote delegate shutdown";
+        const stopping = cutBy !== "a crash";
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const eventSink = yield* EventSink.EventSinkV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
         const threadId = ThreadId.make(
-          `restart-before-prompt-${cutWhile}-${resumedBy}${stopping ? "-stopping" : ""}`,
+          `restart-before-prompt-${remote ? "remote-" : ""}${cutWhile}-${resumedBy}${stopping ? "-stopping" : ""}`,
         );
         const messageId = (key: string) => MessageId.make(`${threadId}:${key}`);
+        const author = remote
+          ? ({ createdBy: "agent", creationSource: "mcp" } as const)
+          : ({ createdBy: "user", creationSource: "web" } as const);
+        const projectId = ProjectId.make(`${threadId}:project`);
+        if (remote) {
+          yield* seedProject({
+            projectId,
+            title: "Delegated work",
+            workspaceRoot: process.cwd(),
+            defaultModelSelection: modelSelection,
+            createdAt: DateTime.formatIso(yield* DateTime.now),
+          });
+        }
         yield* orchestrator.dispatch({
           type: "thread.create",
-          createdBy: "user",
-          creationSource: "web",
+          ...author,
+          ...(remote
+            ? {
+                linkOrigin: { sessionId: "mcp-session:upstream", label: "Upstream" },
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("environment:upstream"),
+                  threadId: ThreadId.make("thread:upstream"),
+                  title: "upstream",
+                },
+              }
+            : {}),
           commandId: CommandId.make(`${threadId}:create`),
           threadId,
-          projectId: ProjectId.make(`${threadId}:project`),
+          projectId,
           title: "Restart before the prompt",
           modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
-          worktreePath: process.cwd(),
+          worktreePath: remote ? null : process.cwd(),
         });
         const send = (
           key: string,
@@ -16188,8 +16220,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         ) =>
           orchestrator.dispatch({
             type: "message.dispatch",
-            createdBy: "user",
-            creationSource: "web",
+            ...author,
+            ...(remote && key === "queued" ? { explicitQueue: true } : {}),
             commandId: CommandId.make(`${threadId}:message:${key}`),
             threadId,
             messageId: messageId(key),
@@ -16199,15 +16231,16 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             dispatchMode,
           });
         // The scheduler still launches after the stopping server has queued its restarts.
-        if (stopping) yield* recovery.prepareForShutdown;
+        if (stopping && !remote) yield* recovery.prepareForShutdown;
         yield* send(
           "work",
           cutWhile === "preparing"
             ? {
                 type: "defer_start",
-                workspaceStrategy: stopping
-                  ? { type: "existing_worktree", worktreePath: process.cwd() }
-                  : { type: "worktree", baseRef: "main" },
+                workspaceStrategy:
+                  stopping && !remote
+                    ? { type: "existing_worktree", worktreePath: process.cwd() }
+                    : { type: "worktree", baseRef: "main" },
               }
             : { type: "start_immediately" },
         );
@@ -16239,12 +16272,46 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* send("queued", { type: "queue_after_active" });
         const queued = yield* runFor("queued");
 
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        if (remote) {
+          const pending = yield* store.getRuntimeRecoveryProjection(threadId);
+          assert.equal(
+            pending.turnItems.some((item) => item.runId === work.id),
+            cutWhile === "preparing",
+          );
+          assert.isTrue(queued.explicitQueue);
+          yield* recovery.prepareForShutdown;
+        }
         if (stopping) yield* recovery.reconcile("shutdown");
         yield* recovery.reconcile("startup");
         const cut = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(cut.runs.find((run) => run.id === work.id)?.status, "cancelled");
         const resume = yield* outbox.get(`effect:restart-continuation:${work.id}`);
         assert.equal(Option.getOrUndefined(resume)?.status, "pending");
+
+        if (remote) {
+          // A busy server can run settlement and admit other work before the retry worker runs.
+          yield* TestClock.adjust("1 minute");
+          assert.deepEqual(
+            {
+              eligibleToSettle: (yield* store.getSettlementCandidates(threadId)).length > 0,
+              keepsSeat: (yield* store.getActiveTurnWorkspaces()).some(
+                (row) => row.threadId === threadId,
+              ),
+            },
+            { eligibleToSettle: false, keepsSeat: true },
+          );
+          const settle = yield* orchestrator
+            .dispatch({
+              type: "thread.auto-settle",
+              settledReason: "delivered",
+              commandId: CommandId.make(`${threadId}:settle`),
+              threadId,
+              snapshotAt: cut.thread.updatedAt,
+            })
+            .pipe(Effect.flip);
+          assert.instanceOf(settle, Orchestrator.OrchestratorDispatchError);
+        }
 
         // A later send, like an agent's t3_thread_send, must not start ahead of the cut message.
         const laterCommandId = CommandId.make(`${threadId}:message:later`);
