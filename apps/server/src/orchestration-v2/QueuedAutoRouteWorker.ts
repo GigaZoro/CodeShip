@@ -2,6 +2,7 @@ import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
+  OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -47,33 +48,67 @@ const ROUTE_CHANGES: ReadonlySet<OrchestrationV2DomainEvent["type"]> = new Set([
   "thread.runtime-mode-updated",
 ]);
 
-/** A chat's last try, timed from its end. `request` is unknown while its chat cannot be read. */
-interface Attempt {
-  readonly request: ThreadManagementService.QueuedRouteRequest | undefined;
+interface Wait {
   readonly delayMs: number;
   readonly atMs: number;
 }
 
+/** A chat's last try, timed from its end. `request` is unknown while its chat cannot be read. */
+interface Attempt extends Wait {
+  readonly request: ThreadManagementService.QueuedRouteRequest | undefined;
+}
+
 const currentTimeMs = Effect.map(DateTime.now, DateTime.toEpochMillis);
+
+/** How long to wait after an account check that found nothing: longer each time it is repeated. */
+const nextWait = (last: Wait | undefined) =>
+  Effect.map(currentTimeMs, (nowMs): Wait => {
+    const delayMs = last === undefined ? RETRY_MIN_MS : Math.min(last.delayMs * 2, RETRY_MAX_MS);
+    return { delayMs, atMs: nowMs + delayMs };
+  });
+
+/** Runs `work`, which answers when it is due next, one sweep at a time and only once it is due. */
+const makeSweeper = Effect.fnUntraced(function* <E>(
+  due: ReturnType<typeof DueHint.make>,
+  work: Effect.Effect<number, E>,
+) {
+  const permit = yield* Semaphore.make(1);
+  const sweepDue = Effect.gen(function* () {
+    if (yield* due.isIdle(yield* currentTimeMs)) return;
+    const readVersion = yield* due.version;
+    const nextMs = yield* work;
+    yield* due.record(readVersion, nextMs, yield* currentTimeMs);
+  });
+  // A change during an older read must get its own sweep, even before the next scheduler tick.
+  const sweep = permit.withPermit(sweepDue);
+  return {
+    /** Sweeps when something is due by now. */
+    sweep,
+    /** Sweeps at once, for a change to a queued Auto run or to a thread one waits on. */
+    queueChanged: due.invalidate.pipe(Effect.andThen(sweep)),
+  };
+});
 
 /**
  * Gives queued Auto messages the route they need before they can start: their account changed, or
  * ran out, after they were queued. Funding is verified outside the thread's lock, and a message
  * that finds no account keeps its place, holds no repository slot and is tried again. The chat
- * that delegated it is told once per wait.
+ * that delegated it is told once per wait, without waiting for the account checks of other chats.
  */
 export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const due = DueHint.make();
-  const permit = yield* Semaphore.make(1);
   const attempts = new Map<ThreadId, Attempt>();
   /** The chat told about each wait, or null for a wait that nobody delegated. */
   const told = new Map<string, ThreadId | null>();
   let watched: ReadonlySet<ThreadId> = new Set();
   /** The chat each untold wait still has to reach, whose opening is the time to tell it. */
-  let untold = new Map<string, ThreadId>();
+  const untold = new Map<string, ThreadId>();
+  /** The waits whose chat needs a new Auto route of its own to be told, with its last check for one. */
+  const unrouted = new Map<string, Wait | undefined>();
+  const noticesDue = DueHint.make();
+  const checksDue = DueHint.make();
 
   /** Every waiting run, since a run behind a full page needs its turn as much as the first. */
   const readWaiting = Effect.fn("QueuedAutoRouteWorker.readWaiting")(function* () {
@@ -92,6 +127,16 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  /** The waits to tell a chat about, by their key. */
+  const blockedRuns = (runs: ReadonlyArray<OrchestrationV2Run>) => {
+    const blocked = new Map<string, OrchestrationV2Run>();
+    for (const run of runs) {
+      const key = autoBlockedWaitKey(run);
+      if (key !== undefined) blocked.set(key, run);
+    }
+    return blocked;
+  };
+
   /**
    * Tells the chat that delegated the work, once per wait. Nothing while that chat is closed. Answers
    * whether to try again soon, since the chat turned the notice down and yet awaits the task.
@@ -99,6 +144,11 @@ export const make = Effect.gen(function* () {
   const tellParent = Effect.fn("QueuedAutoRouteWorker.tellParent")(function* (
     run: OrchestrationV2Run,
     key: string,
+    /** Its commands get ids of their own, as a refused id stays refused. */
+    sender: string,
+    send: (
+      notice: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
+    ) => ReturnType<ThreadManagementService.ThreadManagementService["Service"]["dispatch"]>,
   ) {
     const child = yield* projections.getThread(run.threadId);
     const parentThreadId = child.lineage.parentThreadId;
@@ -130,10 +180,12 @@ export const make = Effect.gen(function* () {
     const task = yield* readTask;
     if (task === undefined) return false;
     const label = reportLabel(task.title?.trim() || task.prompt);
-    const { storedEvents } = yield* orchestrator.dispatch({
+    const { storedEvents } = yield* send({
       type: "message.dispatch",
       // A notice the chat turned down is sent again later, which an equal id would not do.
-      commandId: CommandId.make(`server:queued-auto-blocked:${key}:${yield* currentTimeMs}`),
+      commandId: CommandId.make(
+        `server:queued-auto-blocked:${key}:${sender}:${yield* currentTimeMs}`,
+      ),
       threadId: parentThreadId,
       demandId: run.demandId ?? null,
       messageId,
@@ -180,17 +232,24 @@ export const make = Effect.gen(function* () {
     });
   });
 
-  /** Whether it worked. A failure is logged, and leaves the rest of the sweep to go on. */
-  const succeeds =
-    (message: string, fields: Record<string, unknown>) =>
+  /** Logs a failure and answers `failed` instead, so the rest of the sweep goes on. */
+  const orLogged =
+    <F>(message: string, fields: Record<string, unknown>, failed: F) =>
     <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(
-        Effect.as(true),
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
-          (cause) => Effect.logWarning(message, { ...fields, cause }).pipe(Effect.as(false)),
+          (cause) => Effect.logWarning(message, { ...fields, cause }).pipe(Effect.as(failed)),
         ),
       );
+
+  /** A chat that could not be told is tried again. */
+  const triedAgain = (run: OrchestrationV2Run) =>
+    orLogged(
+      "orchestration-v2.queued-auto-route.notice-failed",
+      { threadId: run.threadId, runId: run.id },
+      true,
+    );
 
   /**
    * Asks for a route for the chat's next message, unless the same question waits out its delay. A
@@ -208,7 +267,10 @@ export const make = Effect.gen(function* () {
         asked.request = request;
         return true;
       })
-      .pipe(succeeds("orchestration-v2.queued-auto-route.route-failed", { threadId }));
+      .pipe(
+        Effect.as(true),
+        orLogged("orchestration-v2.queued-auto-route.route-failed", { threadId }, false),
+      );
     if (succeeded && asked.request === undefined) {
       // Its next message is behind a turn or another message, whose end wakes this worker.
       if (!waits) attempts.delete(threadId);
@@ -219,80 +281,90 @@ export const make = Effect.gen(function* () {
       (asked.request === undefined ||
         last.request === undefined ||
         Equal.equals(asked.request, last.request));
-    const delayMs = sameRequest ? Math.min(last.delayMs * 2, RETRY_MAX_MS) : RETRY_MIN_MS;
-    attempts.set(threadId, {
-      request: asked.request,
-      delayMs,
-      atMs: (yield* currentTimeMs) + delayMs,
-    });
+    const wait = yield* nextWait(sameRequest ? last : undefined);
+    attempts.set(threadId, { request: asked.request, ...wait });
   });
 
-  const sweepDue = Effect.fn("QueuedAutoRouteWorker.sweep")(function* () {
-    const startedMs = yield* currentTimeMs;
-    if (yield* due.isIdle(startedMs)) return;
-    const readVersion = yield* due.version;
-    const runs = yield* readWaiting();
-    watched = new Set(runs.map((run) => run.threadId));
-    untold = new Map();
-    // A chat that loses its new route at once waits out the delay before the next check too.
-    for (const [threadId, attempt] of attempts)
-      if (!watched.has(threadId) && attempt.atMs <= startedMs) attempts.delete(threadId);
-
-    const blocked = new Map<string, OrchestrationV2Run>();
-    for (const run of runs) {
-      const key = autoBlockedWaitKey(run);
-      if (key !== undefined) blocked.set(key, run);
+  /** Tells a chat that first needs a new Auto route of its own, unless its last check was just now. */
+  const tellOnNewRoute = Effect.fn("QueuedAutoRouteWorker.tellOnNewRoute")(function* (
+    run: OrchestrationV2Run,
+    key: string,
+  ) {
+    const last = unrouted.get(key);
+    if (last !== undefined && last.atMs > (yield* currentTimeMs)) return;
+    const again = yield* tellParent(run, key, "routed", threads.dispatch).pipe(triedAgain(run));
+    if (again) {
+      unrouted.set(key, yield* nextWait(last));
+      return;
     }
+    // The notice sweep takes it from here: the wait may have ended, or the chat opened, meanwhile.
+    unrouted.delete(key);
+    yield* noticesDue.invalidate;
+  });
+
+  const tellParents = Effect.fn("QueuedAutoRouteWorker.tellParents")(function* () {
+    const blocked = blockedRuns(yield* readWaiting());
+    for (const waits of [untold, unrouted])
+      for (const key of waits.keys()) if (!blocked.has(key)) waits.delete(key);
     for (const [key, parentThreadId] of told) {
       if (blocked.has(key)) continue;
       told.delete(key);
       if (parentThreadId !== null)
         yield* withdrawNotice(key, parentThreadId).pipe(
-          succeeds("orchestration-v2.queued-auto-route.withdraw-notice-failed", { key }),
+          orLogged("orchestration-v2.queued-auto-route.withdraw-notice-failed", { key }, undefined),
         );
     }
     // A draining server starts nothing, and its end wakes this worker.
-    if (runs.length === 0 || (yield* UpdateDrain.isDraining())) {
-      yield* due.record(readVersion, Infinity, startedMs);
-      return;
-    }
-    let noticeDue = false;
-    for (const [key, run] of blocked) {
-      if (told.has(key)) continue;
-      const succeeded = yield* tellParent(run, key).pipe(
-        Effect.tap((again) =>
-          Effect.sync(() => {
-            noticeDue ||= again;
-          }),
-        ),
-        succeeds("orchestration-v2.queued-auto-route.notice-failed", {
-          threadId: run.threadId,
-          runId: run.id,
+    if (blocked.size === 0 || (yield* UpdateDrain.isDraining())) return Infinity;
+    const tell = Effect.fnUntraced(function* ([key, run]: readonly [string, OrchestrationV2Run]) {
+      if (told.has(key) || unrouted.has(key)) return Infinity;
+      const again = yield* tellParent(run, key, "direct", orchestrator.dispatch).pipe(
+        Effect.catchTags({
+          OrchestratorAutoRouteUnavailableError: () => {
+            unrouted.set(key, undefined);
+            return Effect.as(checksDue.invalidate, false);
+          },
         }),
+        triedAgain(run),
       );
-      noticeDue ||= !succeeded;
-    }
+      return again ? (yield* currentTimeMs) + RETRY_MIN_MS : Infinity;
+    });
+    return Math.min(
+      Infinity,
+      ...(yield* Effect.forEach(blocked, tell, { concurrency: ROUTING_CONCURRENCY })),
+    );
+  });
+
+  const checkAccounts = Effect.fn("QueuedAutoRouteWorker.checkAccounts")(function* () {
+    const startedMs = yield* currentTimeMs;
+    const runs = yield* readWaiting();
+    watched = new Set(runs.map((run) => run.threadId));
+    // A chat that loses its new route at once waits out the delay before the next check too.
+    for (const [threadId, attempt] of attempts)
+      if (!watched.has(threadId) && attempt.atMs <= startedMs) attempts.delete(threadId);
     const needRoute = new Set(
       runs.filter((run) => run.queueNeedsAutoRoute === true).map((run) => run.threadId),
     );
-    yield* Effect.forEach(needRoute, tryRoute, {
-      concurrency: ROUTING_CONCURRENCY,
-      discard: true,
-    });
-    const endedMs = yield* currentTimeMs;
-    const nextMs = Math.min(
-      noticeDue ? endedMs + RETRY_MIN_MS : Infinity,
-      ...Array.from(needRoute, (threadId) => attempts.get(threadId)?.atMs ?? Infinity),
+    const notices = [...blockedRuns(runs)].filter(([key]) => unrouted.has(key));
+    if (yield* UpdateDrain.isDraining()) return Infinity;
+    yield* Effect.all(
+      [
+        ...Array.from(needRoute, tryRoute),
+        ...notices.map(([key, run]) => tellOnNewRoute(run, key)),
+      ],
+      { concurrency: ROUTING_CONCURRENCY, discard: true },
     );
-    yield* due.record(readVersion, nextMs, endedMs);
+    return Math.min(
+      Infinity,
+      ...Array.from(needRoute, (threadId) => attempts.get(threadId)?.atMs ?? Infinity),
+      ...notices.map(([key]) => unrouted.get(key)?.atMs ?? Infinity),
+    );
   });
-  // A change during an older read must get its own sweep, even before the next scheduler tick.
-  const sweep = permit.withPermit(sweepDue());
+
   return {
-    /** Sweeps when a chat is due for another try by now. */
-    sweep,
-    /** Sweeps at once, for a change to a queued Auto run or to a thread one waits on. */
-    queueChanged: due.invalidate.pipe(Effect.andThen(sweep)),
+    /** Tells chats about waits. No account check holds it back. */
+    notices: yield* makeSweeper(noticesDue, tellParents()),
+    checks: yield* makeSweeper(checksDue, checkAccounts()),
     affectedBy: (event: OrchestrationV2DomainEvent) =>
       (watched.has(event.threadId) && ROUTE_CHANGES.has(event.type)) ||
       ((event.type === "run.created" || event.type === "run.updated") &&
@@ -312,23 +384,41 @@ export const layer = Layer.effectDiscard(
     const sink = yield* EventSink.EventSinkV2;
     // The first sweep can finish before the subscription opens. Replay changes from before that read.
     const afterSequence = yield* sink.latestSequence().pipe(Effect.orDie);
-    yield* scheduler.register("queued-auto-route", worker.sweep);
     // A sweep reads every waiting run. One pending wake covers every change since its last read.
-    const wakes = yield* Queue.dropping<void>(1);
-    const sweepOnWake = worker.queueChanged.pipe(
-      Effect.catchCauseIf(
-        (cause) => !Cause.hasInterruptsOnly(cause),
-        (cause) => Effect.logWarning("orchestration-v2.queued-auto-route.sweep-failed", { cause }),
-      ),
+    // Notices have their own, so a slow account check cannot hold one back.
+    const wakes = yield* Effect.forEach(
+      [
+        ["queued-auto-notice", worker.notices],
+        ["queued-auto-route", worker.checks],
+      ] as const,
+      ([name, sweeper]) =>
+        Effect.gen(function* () {
+          yield* scheduler.register(name, sweeper.sweep);
+          const wake = yield* Queue.dropping<void>(1);
+          const sweepOnWake = sweeper.queueChanged.pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning("orchestration-v2.queued-auto-route.sweep-failed", {
+                  sweep: name,
+                  cause,
+                }),
+            ),
+          );
+          yield* forkParked(Queue.take(wake).pipe(Effect.andThen(sweepOnWake), Effect.forever));
+          return wake;
+        }),
     );
-    yield* forkParked(Queue.take(wakes).pipe(Effect.andThen(sweepOnWake), Effect.forever));
+    const wakeAll = Effect.forEach(wakes, (wake) => Queue.offer(wake, undefined), {
+      discard: true,
+    });
     yield* forkParked(
       UpdateDrain.watchDraining.pipe(
         Stream.zipWithPrevious,
         Stream.filter(
           ([previous, current]) => Option.isSome(previous) && previous.value && !current,
         ),
-        Stream.runForEach(() => Queue.offer(wakes, undefined)),
+        Stream.runForEach(() => wakeAll),
       ),
     );
     yield* forkParked(
@@ -336,9 +426,7 @@ export const layer = Layer.effectDiscard(
         .stream({ afterSequence })
         .pipe(
           Stream.runForEachArray((events) =>
-            events.some(({ event }) => worker.affectedBy(event))
-              ? Queue.offer(wakes, undefined)
-              : Effect.void,
+            events.some(({ event }) => worker.affectedBy(event)) ? wakeAll : Effect.void,
           ),
         ),
     );

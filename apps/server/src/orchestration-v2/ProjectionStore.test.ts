@@ -3373,6 +3373,35 @@ it.effect("reads the memory admission queue through the recovery index", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+// regression: AB#14894 one damaged row hid every turn underway from the choice of an account
+it.effect("a damaged turn hides only itself from the turns underway on an account", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const underway = Effect.fnUntraced(function* (name: string) {
+      const threadId = yield* addRolledBackRecoveryCandidate(name);
+      const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+      yield* store.apply({
+        id: EventId.make(`event:${name}`),
+        type: "run.updated",
+        threadId,
+        occurredAt: yield* DateTime.now,
+        payload: { ...run, status: "running", completedAt: null },
+      });
+      return run;
+    });
+    const damaged = yield* underway("underway-damaged");
+    const readable = yield* underway("underway-readable");
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{'
+      WHERE run_id = ${damaged.id}`;
+
+    assert.deepEqual(
+      (yield* store.getRunsUnderwayOn([readable.providerInstanceId])).map((run) => run.id),
+      [readable.id],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

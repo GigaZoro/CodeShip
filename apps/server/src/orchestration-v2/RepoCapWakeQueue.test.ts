@@ -34,6 +34,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -41,6 +42,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -3039,6 +3041,13 @@ const layerAutoRoutes = (
     layerAdmission(slots, []),
   );
 
+/** The worker with its two sweeps run one after the other. The server runs them side by side. */
+const makeRoutes = Effect.map(QueuedAutoRouteWorker.make, ({ notices, checks, affectedBy }) => ({
+  affectedBy,
+  sweep: Effect.andThen(notices.sweep, checks.sweep),
+  queueChanged: Effect.andThen(notices.queueChanged, checks.queueChanged),
+}));
+
 /** A delegated Auto task in line for a slot, whose decision lapses when its account runs out. */
 const delegateWithLapsedRoute = (name: string) =>
   delegateHeld(name, { memory: false, childAutoRoute: autoDecisionFor(modelSelection) });
@@ -3068,7 +3077,7 @@ it.effect(
       const { childThreadId, held } = yield* delegateWithLapsedRoute(name);
       const { childThreadId: otherThreadId } = yield* delegateHeld("other-task", { memory: false });
       const queue = yield* RepoCapWakeQueue.make;
-      const routes = yield* QueuedAutoRouteWorker.make;
+      const routes = yield* makeRoutes;
 
       yield* queue.queueChanged;
       const [parked] = yield* runsOf(childThreadId);
@@ -3090,7 +3099,7 @@ it.effect(
         { times: 2 },
       );
       // A restarted server repeats no notice.
-      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      yield* (yield* makeRoutes).queueChanged;
       assert.equal(slots.free, freeSlots);
       assert.deepEqual(yield* startedRuns(childThreadId), []);
       const blockedAt = (yield* runsOf(childThreadId))[0]?.queueAutoBlockedAt;
@@ -3128,7 +3137,7 @@ it.effect("a run without a route is checked again no sooner than its delay", () 
   return Effect.gen(function* () {
     yield* delegateWithLapsedRoute("route-delay");
     yield* (yield* RepoCapWakeQueue.make).queueChanged;
-    const routes = yield* QueuedAutoRouteWorker.make;
+    const routes = yield* makeRoutes;
     const checksAfter = (seconds: number) =>
       TestClock.adjust(`${seconds} seconds`).pipe(
         Effect.andThen(routes.queueChanged),
@@ -3145,14 +3154,14 @@ it.effect("a draining server checks no account, and routes and starts the task a
     const { childThreadId, held } = yield* delegateWithLapsedRoute("route-after-drain");
     yield* (yield* RepoCapWakeQueue.make).queueChanged;
     const drains = yield* takeDrains(["everything"]);
-    yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+    yield* (yield* makeRoutes).queueChanged;
     assert.equal(accounts.checks, 0);
 
     yield* endInnermostDrain(drains);
     // The restarted server builds both workers again.
     yield* TestClock.adjust("1 second");
     const queue = yield* RepoCapWakeQueue.make;
-    const routes = yield* QueuedAutoRouteWorker.make;
+    const routes = yield* makeRoutes;
     yield* queue.queueChanged;
     yield* routes.queueChanged;
     yield* queue.queueChanged;
@@ -3195,7 +3204,7 @@ it.effect.each(["cancelled", "edited", "stopped"] as const)(
             )
       ).pipe(Effect.provideService(Orchestrator.OrchestratorV2, orchestrator), Effect.orDie);
 
-      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      yield* (yield* makeRoutes).queueChanged;
       yield* queue.queueChanged;
 
       assert.equal(accounts.checks, 1);
@@ -3242,7 +3251,7 @@ it.effect.each([{ type: "thread.unsettle", reason: "user" }, { type: "thread.pin
         commandId: CommandId.make(`command:settle:${name}`),
         threadId,
       });
-      const routes = yield* QueuedAutoRouteWorker.make;
+      const routes = yield* makeRoutes;
       const wakes = (change: OrchestrationV2ServerCommand) =>
         Effect.map(orchestrator.dispatch(change), ({ storedEvents }) =>
           storedEvents.some(({ event }) => routes.affectedBy(event)),
@@ -3302,10 +3311,9 @@ it.effect("a chat that opens while its notice is held back still wakes the notic
           ),
         ),
     };
-    const routes: Effect.Success<typeof QueuedAutoRouteWorker.make> =
-      yield* QueuedAutoRouteWorker.make.pipe(
-        Effect.provideService(ProjectionStore.ProjectionStoreV2, openedAfterRead),
-      );
+    const routes: Effect.Success<typeof makeRoutes> = yield* makeRoutes.pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, openedAfterRead),
+    );
     yield* Effect.repeat(routes.queueChanged, { times: 2 });
     assert.isTrue(woke);
     yield* routes.queueChanged;
@@ -3334,7 +3342,7 @@ it.effect("a chat settled while its notice is on the way stays settled", () => {
               return yield* orchestrator.dispatch(command);
             }),
     };
-    const routes = yield* QueuedAutoRouteWorker.make.pipe(
+    const routes = yield* makeRoutes.pipe(
       Effect.provideService(Orchestrator.OrchestratorV2, settledFirst),
     );
     yield* Effect.repeat(routes.queueChanged, { times: 3 });
@@ -3374,10 +3382,9 @@ it.effect(
                 return refused;
               }),
       };
-      const routes: Effect.Success<typeof QueuedAutoRouteWorker.make> =
-        yield* QueuedAutoRouteWorker.make.pipe(
-          Effect.provideService(Orchestrator.OrchestratorV2, reopening),
-        );
+      const routes: Effect.Success<typeof makeRoutes> = yield* makeRoutes.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, reopening),
+      );
       // While the chat is settled, the account checks spread out to minutes.
       yield* change("thread.settle");
       for (const seconds of [0, 30, 60, 120]) {
@@ -3399,6 +3406,277 @@ it.effect(
   },
 );
 
+// regression: AB#14894 a chat that needed a new Auto route of its own was never told of a wait
+it.effect(
+  "a chat put on Auto since is told of a wait on a new route, once an account has room",
+  () => {
+    const parentThreadId = ThreadId.make("thread:parent-on-auto");
+    let parentHasRoom = false;
+    const askedBy: Array<ThreadId> = [];
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = {
+      checks: 0,
+      // The account of the waiting task never has room.
+      get haveRoom() {
+        const requester = this.asked!.requesterThreadId!;
+        askedBy.push(requester);
+        return parentHasRoom && requester === parentThreadId;
+      },
+    };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* lapsedParent("parent-on-auto");
+      yield* orchestrator.dispatch({
+        type: "thread.model-selection.set",
+        commandId: CommandId.make("command:auto:parent-on-auto"),
+        threadId: parentThreadId,
+        modelSelection: { ...modelSelection, model: "gpt-5.6", quotaAwareAuto: true },
+      });
+      const routes = yield* makeRoutes;
+      const parentChecksAfter = (seconds: number) =>
+        TestClock.adjust(`${seconds} seconds`).pipe(
+          Effect.andThen(routes.queueChanged),
+          Effect.andThen(
+            Effect.sync(() => askedBy.filter((requester) => requester === parentThreadId).length),
+          ),
+        );
+      // The first sweep finds that the task waits. Checks for its chat then spread out like any other.
+      assert.deepEqual(
+        yield* Effect.forEach([0, 0, 0, 29, 1, 59, 1], parentChecksAfter),
+        [0, 1, 1, 1, 2, 2, 3],
+      );
+      assert.deepEqual(yield* blockedNoticesIn(parentThreadId), []);
+
+      parentHasRoom = true;
+      assert.deepEqual(yield* Effect.forEach([119, 1, 300], parentChecksAfter), [3, 4, 4]);
+      assert.equal((yield* blockedNoticesIn(parentThreadId)).length, 1);
+      const run = (yield* runsOf(parentThreadId)).at(-1);
+      assert.deepEqual(
+        [run?.status, run?.modelSelection, run?.autoRoute],
+        ["starting", reroutedSelection, autoDecisionFor(reroutedSelection)],
+      );
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
+
+it.effect(
+  "a wait that ends just as its chat is told on a new route leaves no notice behind",
+  () => {
+    const parentThreadId = ThreadId.make("thread:parent-too-late");
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = {
+      checks: 0,
+      get haveRoom() {
+        return this.asked!.requesterThreadId === parentThreadId;
+      },
+    };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { childThreadId } = yield* lapsedParent("parent-too-late");
+      // A turn is underway in it, so the notice waits behind that.
+      yield* agentSend(parentThreadId, "busy-parent", false);
+      yield* orchestrator.dispatch({
+        type: "thread.model-selection.set",
+        commandId: CommandId.make("command:auto:parent-too-late"),
+        threadId: parentThreadId,
+        modelSelection: { ...modelSelection, model: "gpt-5.6", quotaAwareAuto: true },
+      });
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      let afterNotice: Effect.Effect<unknown> = Effect.void;
+      const worker = yield* QueuedAutoRouteWorker.make.pipe(
+        Effect.provideService(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          dispatch: (command) => Effect.tap(threads.dispatch(command), () => afterNotice),
+        }),
+      );
+      yield* worker.checks.queueChanged;
+      yield* worker.notices.queueChanged;
+      const [waiting] = yield* runsOf(childThreadId);
+      afterNotice = orchestrator
+        .dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make("command:edit:parent-too-late"),
+          threadId: childThreadId,
+          runId: waiting!.id,
+          text: "On this model",
+          modelSelection: { ...modelSelection, model: "gpt-5.6" },
+        })
+        .pipe(Effect.andThen(worker.notices.queueChanged), Effect.orDie);
+      yield* worker.checks.sweep;
+      assert.deepEqual(
+        (yield* blockedNoticesIn(parentThreadId)).map(({ status }) => status),
+        ["queued"],
+      );
+      yield* worker.notices.sweep;
+      assert.deepEqual(
+        (yield* blockedNoticesIn(parentThreadId)).map(({ status }) => status),
+        ["cancelled"],
+      );
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
+
+// regression: AB#14894 the 30 seconds to the next try counted from the end of other chats' checks
+it.effect(
+  "a refused notice is sent again after 30 seconds, whatever account check still runs",
+  () => {
+    const accounts = { haveRoom: false, checks: 0 };
+    let whileChecking: Effect.Effect<void> = Effect.void;
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { parentThreadId: threadId } = yield* lapsedParent("parent-refusing");
+      const sentAt: Array<number> = [];
+      const startedAt = yield* Clock.currentTimeMillis;
+      const refusingOnce: Orchestrator.OrchestratorV2["Service"] = {
+        ...orchestrator,
+        dispatch: (command) =>
+          command.type !== "message.dispatch"
+            ? orchestrator.dispatch(command)
+            : Effect.gen(function* () {
+                sentAt.push((yield* Clock.currentTimeMillis) - startedAt);
+                if (sentAt.length > 1) return yield* orchestrator.dispatch(command);
+                // It closes just before the notice, and opens again just after it.
+                const change = (type: "thread.settle" | "thread.pin") =>
+                  orchestrator.dispatch({
+                    type,
+                    commandId: CommandId.make(`command:${type}:${threadId}`),
+                    threadId,
+                  });
+                yield* change("thread.settle");
+                const refused = yield* orchestrator.dispatch(command);
+                yield* change("thread.pin");
+                return refused;
+              }),
+      };
+      const worker = yield* QueuedAutoRouteWorker.make.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, refusingOnce),
+      );
+      yield* worker.checks.queueChanged;
+      yield* worker.notices.queueChanged;
+      assert.deepEqual(sentAt, [0]);
+
+      whileChecking = Effect.sleep("10 seconds");
+      yield* delegateWithLapsedRoute("unrelated-check");
+      yield* (yield* RepoCapWakeQueue.make).queueChanged;
+      yield* TestClock.adjust("25 seconds");
+      const checked = accounts.checks;
+      const check = yield* Effect.forkChild(worker.checks.queueChanged);
+      yield* TestClock.adjust("5 seconds");
+      assert.isAbove(accounts.checks, checked);
+      yield* worker.notices.sweep;
+      assert.deepEqual(sentAt, [0, 30_000]);
+      assert.equal((yield* blockedNoticesIn(threadId)).length, 1);
+      yield* TestClock.adjust("30 seconds");
+      yield* Fiber.join(check);
+    }).pipe(
+      Effect.provide(
+        layerAutoRoutes(
+          accounts,
+          { free: 5 },
+          Effect.suspend(() => whileChecking),
+        ),
+      ),
+    );
+  },
+);
+
+// regression: AB#14894 one damaged row stopped the queue of every chat
+it.effect.each([
+  {
+    reader: "getQueuedAutoRuns",
+    waits: { queueNeedsAutoRoute: true },
+  },
+  {
+    reader: "getRepoCapHeldRuns",
+    waits: { queueHeld: true, queueHeldByRepoCap: true },
+  },
+] as const)(
+  "$reader passes over the damaged rows of other chats, on every page",
+  ({ reader, waits }) => {
+    const warnings: Array<unknown> = [];
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(message);
+    });
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const names = ["a-broken", "b", "c-broken", "d-unknown", "e", "f-broken", "g"];
+      for (const name of names) {
+        const threadId = yield* createIdleThread(`${reader}-${name}`);
+        const [run] = yield* agentSend(threadId, `${reader}-${name}`, false);
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`event:waits:${run!.id}`),
+              type: "run.updated",
+              threadId,
+              runId: run!.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...run!, status: "queued", startedAt: null, ...waits },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 second");
+      }
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{'
+      WHERE thread_id LIKE '%-broken'`;
+      yield* sql`UPDATE orchestration_v2_projection_runs
+      SET payload_json = json_set(payload_json, '$.requestedAt', 'never')
+      WHERE thread_id LIKE '%-unknown'`;
+
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const read = Effect.gen(function* () {
+        const pages: Array<ReadonlyArray<string>> = [];
+        let last: OrchestrationV2Run | undefined;
+        do {
+          const page: ReadonlyArray<OrchestrationV2Run> = yield* projections[reader]({
+            limit: 2,
+            ...(last && {
+              after: { requestedAt: last.requestedAt, ordinal: last.ordinal, runId: last.id },
+            }),
+          });
+          pages.push(page.map((run) => run.threadId));
+          last = page.at(-1);
+        } while (last !== undefined);
+        return pages;
+      });
+      const inThread = (name: string) => `thread:${reader}-${name}`;
+      const pages = [[inThread("b"), inThread("e")], [inThread("g")], []];
+      assert.deepEqual(yield* read, pages);
+      assert.deepEqual(yield* read, pages);
+      assert.sameMembers(
+        warnings.flatMap((warning) =>
+          Array.isArray(warning) && warning[0] === "orchestration-v2.projection.run-unreadable"
+            ? [warning[1].threadId]
+            : [],
+        ),
+        names.filter((name) => name.length > 1).map(inThread),
+      );
+    }).pipe(
+      Effect.provide(Layer.merge(layerTest, Logger.layer([logger], { mergeWithExisting: false }))),
+    );
+  },
+);
+
+it.effect("a task gets its route beside a chat whose waiting message is damaged", () => {
+  const accounts = { haveRoom: true, checks: 0 };
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const { childThreadId: damaged } = yield* delegateWithLapsedRoute("damaged-wait");
+    const { childThreadId, held } = yield* delegateWithLapsedRoute("beside-damaged-wait");
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{'
+      WHERE thread_id = ${damaged}`;
+    yield* (yield* makeRoutes).queueChanged;
+    yield* queue.queueChanged;
+    assert.deepEqual(
+      (yield* startedRuns(childThreadId)).map((run) => run.id),
+      [held.id],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
 // regression: AB#14894 only the oldest 500 waiting messages ever got a route
 it.effect("a wait behind 500 older ones keeps its notice, and gets its route", () => {
   const accounts = { haveRoom: false, checks: 0 };
@@ -3411,7 +3689,7 @@ it.effect("a wait behind 500 older ones keeps its notice, and gets its route", (
     yield* TestClock.adjust("1 minute");
     const { childThreadId, held } = yield* delegateWithLapsedRoute("behind-a-page");
     yield* (yield* RepoCapWakeQueue.make).queueChanged;
-    const routes = yield* QueuedAutoRouteWorker.make;
+    const routes = yield* makeRoutes;
     yield* Effect.repeat(routes.queueChanged, { times: 2 });
     const statuses = Effect.map(blockedNoticesIn(ThreadId.make("thread:behind-a-page")), (told) =>
       told.map(({ status }) => status),
@@ -3466,7 +3744,7 @@ it.effect.each([
   return Effect.gen(function* () {
     yield* delegateWithLapsedRoute("delay-after-check");
     yield* (yield* RepoCapWakeQueue.make).queueChanged;
-    const routes = yield* QueuedAutoRouteWorker.make;
+    const routes = yield* makeRoutes;
     const checksAfter = (seconds: number) =>
       TestClock.adjust(`${seconds} seconds`).pipe(
         Effect.andThen(routes.queueChanged),
@@ -3485,7 +3763,7 @@ it.effect("a chat that cannot be read waits its whole delay before the next try"
     const threads = yield* ThreadManagementService.ThreadManagementService;
     let readable = true;
     let reads = 0;
-    const routes = yield* QueuedAutoRouteWorker.make.pipe(
+    const routes = yield* makeRoutes.pipe(
       Effect.provideService(ThreadManagementService.ThreadManagementService, {
         ...threads,
         routeQueuedRun: (threadId, isDue) =>
@@ -3518,7 +3796,7 @@ it.effect("an edited message is checked at once, whatever the delay of the one b
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const { childThreadId, held } = yield* delegateWithLapsedRoute("edited-wait");
     yield* (yield* RepoCapWakeQueue.make).queueChanged;
-    const routes = yield* QueuedAutoRouteWorker.make;
+    const routes = yield* makeRoutes;
     yield* Effect.repeat(routes.queueChanged, { times: 2 });
     assert.equal(accounts.checks, 1);
     yield* TestClock.adjust("1 second");
@@ -3591,7 +3869,7 @@ it.effect.each(["while its route is looked for", "before its routed message star
     return Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const { follower, pick } = yield* followerWithLapsedRoute(`new-pick ${when}`);
-      const routes = yield* QueuedAutoRouteWorker.make;
+      const routes = yield* makeRoutes;
       const repick = Effect.suspend(() => {
         accounts.finds = newPick;
         whileChecking = Effect.void;
@@ -3674,7 +3952,7 @@ it.effect.each([
         ["queued", true, undefined],
       );
 
-      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      yield* (yield* makeRoutes).queueChanged;
       const started = yield* follower;
       assert.deepEqual(
         [started.status, started.modelSelection, started.autoRoute],
@@ -3691,7 +3969,7 @@ it.effect.each(["by itself", "by Resume", "by Send now"] as const)(
     return Effect.gen(function* () {
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const { threadId, follower, pick } = yield* followerWithLapsedRoute(`left-auto ${how}`);
-      const routes = yield* QueuedAutoRouteWorker.make;
+      const routes = yield* makeRoutes;
       yield* routes.queueChanged;
       assert.isDefined((yield* follower).queueAutoBlockedAt);
 
@@ -3718,6 +3996,25 @@ it.effect.each(["by itself", "by Resume", "by Send now"] as const)(
 
 const deepEffort = [{ id: "reasoningEffort", value: "high" }];
 
+/** Rewrites one queued message, as the author named and with a new pick only when one is given. */
+const rewriterOf =
+  (threadId: ThreadId, runId: RunId) =>
+  (step: string, editedBy: typeof byPerson | typeof byAgent, modelSelection?: ModelSelection) =>
+    Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
+      orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make(`command:${step}:${threadId}`),
+        threadId,
+        runId,
+        text: step,
+        editedBy,
+        ...(modelSelection === undefined ? {} : { modelSelection }),
+      }),
+    );
+
+/** An Auto pick that names how much effort its message gets. */
+const deepAutoPick = { ...modelSelection, options: deepEffort, quotaAwareAuto: true };
+
 // regression: AB#14894 a route found for a person's words started an agent's rewrite on less effort
 it.effect.each([
   {
@@ -3743,27 +4040,19 @@ it.effect.each([
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const { childThreadId, held } = yield* delegateWithLapsedRoute(`rewritten ${from}`);
       yield* (yield* RepoCapWakeQueue.make).queueChanged;
-      const rewrite = (step: string, editedBy: typeof byPerson | typeof byAgent, pick = {}) =>
-        orchestrator
-          .dispatch({
-            type: "queued-run.edit",
-            commandId: CommandId.make(`command:${step}:${childThreadId}`),
-            threadId: childThreadId,
-            runId: held.id,
-            text: step,
-            editedBy,
-            ...pick,
-          })
-          .pipe(Effect.asVoid, Effect.orDie);
-      yield* rewrite("first", first, {
-        modelSelection: { ...modelSelection, options: deepEffort, quotaAwareAuto: true },
-      });
+      const rewrite = rewriterOf(childThreadId, held.id);
+      yield* rewrite("first", first, deepAutoPick);
+      const rewriteAgain = rewrite("second", then).pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
+        Effect.asVoid,
+        Effect.orDie,
+      );
       const asked: Array<unknown> = [];
       whileChecking = Effect.suspend(() => {
         asked.push(accounts.asked?.requiredOptions);
-        return asked.length === 1 ? rewrite("second", then) : Effect.void;
+        return asked.length === 1 ? rewriteAgain : Effect.void;
       });
-      const routes = yield* QueuedAutoRouteWorker.make;
+      const routes = yield* makeRoutes;
       yield* routes.queueChanged;
       const [waiting] = yield* runsOf(childThreadId);
       assert.deepEqual(
@@ -3795,26 +4084,16 @@ it.effect("a refusal for one author's words is not kept for another's rewrite", 
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const { childThreadId, held } = yield* delegateWithLapsedRoute("refused-then-rewritten");
     yield* (yield* RepoCapWakeQueue.make).queueChanged;
-    const rewrite = (step: string, editedBy: typeof byPerson | typeof byAgent, pick = {}) =>
-      orchestrator
-        .dispatch({
-          type: "queued-run.edit",
-          commandId: CommandId.make(`command:${step}:${childThreadId}`),
-          threadId: childThreadId,
-          runId: held.id,
-          text: step,
-          editedBy,
-          ...pick,
-        })
-        .pipe(Effect.asVoid, Effect.orDie);
-    yield* rewrite("first", byPerson, {
-      modelSelection: { ...modelSelection, options: deepEffort, quotaAwareAuto: true },
-    });
-    let checks = 0;
-    whileChecking = Effect.suspend(() =>
-      checks++ === 0 ? rewrite("second", byAgent) : Effect.void,
+    const rewrite = rewriterOf(childThreadId, held.id);
+    yield* rewrite("first", byPerson, deepAutoPick);
+    const rewriteAgain = rewrite("second", byAgent).pipe(
+      Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
+      Effect.asVoid,
+      Effect.orDie,
     );
-    const routes = yield* QueuedAutoRouteWorker.make;
+    let checks = 0;
+    whileChecking = Effect.suspend(() => (checks++ === 0 ? rewriteAgain : Effect.void));
+    const routes = yield* makeRoutes;
     yield* routes.queueChanged;
     const [asked] = yield* runsOf(childThreadId);
     assert.deepEqual([checks, asked?.queueAutoBlockedAt], [1, undefined]);
@@ -3832,6 +4111,99 @@ it.effect("a refusal for one author's words is not kept for another's rewrite", 
       ),
     ),
   );
+});
+
+const reroutedAutoPick = { ...reroutedSelection, quotaAwareAuto: true };
+
+// regression: AB#14894 a route saved for one author's words started another's rewrite
+it.effect.each([
+  { rewritten: "a person's words by an agent", first: byPerson, then: byAgent },
+  { rewritten: "an agent's words by a person", first: byAgent, then: byPerson },
+  {
+    rewritten: "an agent's words by a person who keeps the model shown",
+    first: byAgent,
+    then: byPerson,
+    pick: reroutedAutoPick,
+  },
+])("a saved route is not used for a rewrite of $rewritten", ({ rewritten, first, then, pick }) => {
+  const accounts: Parameters<typeof layerAutoRoutes>[0] = { haveRoom: true, checks: 0 };
+  let whileChecking: Effect.Effect<void> = Effect.void;
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { childThreadId, held } = yield* delegateWithLapsedRoute(`saved-route ${rewritten}`);
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const rewrite = rewriterOf(childThreadId, held.id);
+    yield* rewrite("first", first, deepAutoPick);
+    const context = yield* Effect.context<
+      Effect.Services<ReturnType<typeof takeDrains>> | Scope.Scope
+    >();
+    const drains: Array<Scope.Closeable> = [];
+    whileChecking = takeDrains(["everything"]).pipe(
+      Effect.tap((taken) => Effect.sync(() => drains.push(...taken))),
+      Effect.asVoid,
+      Effect.provide(context),
+      Effect.orDie,
+    );
+    const routes = yield* makeRoutes;
+    yield* routes.queueChanged;
+    whileChecking = Effect.void;
+    const child = Effect.map(runsOf(childThreadId), (runs) => runs[0]!);
+    const saved = yield* child;
+    assert.equal(saved.status, "queued");
+    assert.deepEqual(saved.autoRoute?.selection, reroutedSelection);
+
+    const { storedEvents } = yield* rewrite("second", then, pick);
+    assert.isTrue(storedEvents.some(({ event }) => routes.affectedBy(event)));
+    while (drains.length > 0) yield* endInnermostDrain(drains);
+    yield* orchestrator.resumeQueuedRuns;
+    const waiting = yield* child;
+    assert.deepEqual(
+      [waiting.status, waiting.queueNeedsAutoRoute, waiting.autoRoute],
+      ["queued", true, undefined],
+    );
+
+    yield* routes.queueChanged;
+    assert.equal(accounts.checks, 2);
+    assert.deepEqual(accounts.asked?.requiredOptions, then === byAgent ? deepEffort : undefined);
+    assert.deepEqual((yield* child).autoRoute, autoDecisionFor(reroutedSelection));
+  }).pipe(
+    Effect.provide(
+      layerAutoRoutes(
+        accounts,
+        { free: 5 },
+        Effect.suspend(() => whileChecking),
+      ),
+    ),
+  );
+});
+
+// regression: AB#14894 a rewrite waited out the delay of the refusal its former words got
+it.effect.each([
+  { rewritten: "a person's words by an agent", first: byPerson, then: byAgent },
+  { rewritten: "an agent's words by a person", first: byAgent, then: byPerson },
+])("a rewrite of $rewritten is checked at once after a refusal", ({ rewritten, first, then }) => {
+  const accounts = { haveRoom: false, checks: 0 };
+  return Effect.gen(function* () {
+    const { childThreadId, held } = yield* delegateWithLapsedRoute(`saved-refusal ${rewritten}`);
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const rewrite = rewriterOf(childThreadId, held.id);
+    yield* rewrite("first", first, deepAutoPick);
+    const routes = yield* makeRoutes;
+    yield* Effect.repeat(routes.queueChanged, { times: 2 });
+    const [refused] = yield* runsOf(childThreadId);
+    assert.equal(accounts.checks, 1);
+    assert.isDefined(refused?.queueAutoBlockedAt);
+
+    const { storedEvents } = yield* rewrite("second", then);
+    assert.isTrue(storedEvents.some(({ event }) => routes.affectedBy(event)));
+    const [waiting] = yield* runsOf(childThreadId);
+    assert.deepEqual(
+      [waiting?.queueNeedsAutoRoute, waiting?.queueAutoBlockedAt],
+      [true, undefined],
+    );
+    yield* routes.queueChanged;
+    assert.equal(accounts.checks, 2);
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
 });
 
 // regression: AB#14886 a Stop after the former release parked a named task made it start on Auto
@@ -3944,7 +4316,7 @@ it.effect.each(["by itself", "by Resume"] as const)(
         workflowParticipation: { participant: "reviewer", rounds: reviewRounds },
       });
       const { task } = yield* record;
-      if (how === "by itself") yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      if (how === "by itself") yield* (yield* makeRoutes).queueChanged;
       else
         yield* threads.dispatch({
           type: "queue.resume",
@@ -3974,7 +4346,17 @@ it.effect.each(["by itself", "by Resume"] as const)(
         },
       );
       assert.deepEqual((yield* child).modelSelection, reroutedSelection);
-      assert.isUndefined((yield* child).queueRouteRequest);
+      // Kept until it starts, as a rewrite of the message has to ask for the same again. A Resume
+      // starts it at once.
+      assert.deepEqual(
+        (yield* child).queueRouteRequest,
+        how === "by Resume"
+          ? undefined
+          : {
+              requiredOptions: deepEffort,
+              reviewOfInstanceId: ProviderInstanceId.make("author"),
+            },
+      );
       const moved = yield* record;
       assert.deepEqual(
         [moved.task.driver, moved.task.modelSelection, moved.task.model, moved.itemDriver],
@@ -4059,7 +4441,7 @@ it.effect.each([
       );
       yield* writeRun("ended", { ...first, status: "interrupted", completedAt: now });
     }
-    yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+    yield* (yield* makeRoutes).queueChanged;
 
     const { asked } = accounts;
     const delegated = asksFor === "the review";
@@ -4121,7 +4503,7 @@ it.effect.each(["by itself", "by Resume"] as const)(
           creationSource: "mcp",
         })
         .pipe(Effect.asVoid, Effect.orDie);
-      const routes = yield* QueuedAutoRouteWorker.make;
+      const routes = yield* makeRoutes;
       if (how === "by itself") yield* routes.queueChanged;
       else {
         const refusal = yield* threads
@@ -4180,7 +4562,7 @@ it.effect("a follow-up recorded as idle while it was held moves with its chat to
         },
       ],
     });
-    yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+    yield* (yield* makeRoutes).queueChanged;
     assert.deepEqual((yield* child).modelSelection, reroutedSelection);
     const moved = yield* record;
     assert.deepEqual(
@@ -4211,7 +4593,7 @@ it.effect("a task whose delegating turn was stopped still gets its route", () =>
         },
       ],
     });
-    yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+    yield* (yield* makeRoutes).queueChanged;
     assert.deepEqual((yield* child).modelSelection, reroutedSelection);
     assert.deepEqual(yield* record, before);
   }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
@@ -4249,7 +4631,7 @@ it.effect.each([
           quotaAwareAuto: true,
         },
       });
-      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      yield* (yield* makeRoutes).queueChanged;
       assert.deepEqual(accounts.asked?.requiredOptions, requiredOptions);
       assert.equal(accounts.asked?.reviewOfInstanceId, ProviderInstanceId.make("author"));
       assert.deepEqual((yield* child).modelSelection, reroutedSelection);
@@ -4259,11 +4641,16 @@ it.effect.each([
 
 // regression: AB#14894 a task an agent gave other options kept the route found for the former ones
 it.effect.each([
-  { editor: "an agent", editedBy: { createdBy: "agent", creationSource: "mcp" }, reroutes: true },
-  { editor: "a person", editedBy: { createdBy: "user", creationSource: "web" }, reroutes: false },
+  { editor: "an agent", editedBy: { createdBy: "agent", creationSource: "mcp" }, asksFor: "low" },
+  // The task was an agent's. A composer sends the options of the run it shows.
+  {
+    editor: "a person",
+    editedBy: { createdBy: "user", creationSource: "web" },
+    asksFor: undefined,
+  },
 ] as const)(
-  "options that $editor saves with a routed task's own model, reroutes: $reroutes",
-  ({ editor, editedBy, reroutes }) => {
+  "options that $editor saves with an agent's routed task get a route of their own",
+  ({ editor, editedBy, asksFor }) => {
     const lowEffort = [{ id: "reasoningEffort", value: "low" }];
     const former = { ...reroutedSelection, options: deepEffort };
     const found = { ...reroutedSelection, options: lowEffort };
@@ -4291,15 +4678,17 @@ it.effect.each([
       });
       const queue = yield* RepoCapWakeQueue.make;
       yield* queue.queueChanged;
-      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      yield* (yield* makeRoutes).queueChanged;
       yield* queue.queueChanged;
 
       const [run] = yield* runsOf(childThreadId);
       assert.equal(run?.status, "starting");
-      assert.equal(accounts.checks, reroutes ? 1 : 0);
-      assert.deepEqual(accounts.asked?.requiredOptions, reroutes ? lowEffort : undefined);
-      assert.deepEqual(run?.modelSelection, reroutes ? found : former);
-      assert.deepEqual(run?.autoRoute, reroutes ? autoDecisionFor(found) : decision);
+      assert.equal(accounts.checks, 1);
+      assert.deepEqual(accounts.asked?.requiredOptions, asksFor && lowEffort);
+      assert.deepEqual(run?.modelSelection, found);
+      assert.deepEqual(run?.autoRoute, autoDecisionFor(found));
+      // Its start ends what a rewrite would have had to ask for again.
+      assert.isUndefined(run?.queueRouteRequest);
     }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
   },
 );
@@ -4332,7 +4721,7 @@ it.effect.each([
       Effect.asVoid,
       Effect.orDie,
     );
-    const routes = yield* QueuedAutoRouteWorker.make;
+    const routes = yield* makeRoutes;
     yield* routes.queueChanged;
     assert.deepEqual(accounts.asked?.requiredOptions, deepEffort);
     assert.deepEqual([(yield* child).status, (yield* child).autoRoute], ["queued", undefined]);

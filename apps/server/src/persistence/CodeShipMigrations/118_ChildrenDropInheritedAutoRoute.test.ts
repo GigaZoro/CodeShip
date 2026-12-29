@@ -282,6 +282,135 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+// regression: AB#14886 a pick for the child's chat hid that its message was parked by mistake
+it.effect(
+  "116 frees a named child whatever was picked for its chat since, and 117 keeps that",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations({ toCodeShipMigrationInclusive: 115 });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const otherModel = { instanceId: providerInstanceId, model: "gpt-5.5-mini" };
+        const auto = { quotaAwareAuto: true } as const;
+        /** The child's chat after a pick, which dropped an owner it was not picked with. */
+        const chatEvent = (
+          name: string,
+          step: string,
+          modelSelection: ModelSelection,
+          autoRouteOwnerRunId?: RunId,
+        ): OrchestrationV2DomainEvent => {
+          const { autoRouteOwnerRunId: _owner, ...chat } = thread(
+            ThreadId.make(`thread:${name}`),
+            "subagent",
+            rootRun,
+          );
+          return {
+            id: EventId.make(`event:${name}:${step}`),
+            type: "thread.model-selection-updated",
+            threadId: chat.id,
+            occurredAt: at,
+            payload: {
+              ...chat,
+              modelSelection,
+              ...(autoRouteOwnerRunId === undefined ? {} : { autoRouteOwnerRunId }),
+            },
+          };
+        };
+        /** A chat on this pick when its message was parked. */
+        const pickedBefore = (name: string, ...pick: [ModelSelection, RunId?]) => {
+          const events = parkedChild(name);
+          return [...events.slice(0, -1), chatEvent(name, "before", ...pick), ...events.slice(-1)];
+        };
+        const line = [true, true, undefined];
+        const cases: ReadonlyArray<{
+          readonly name: string;
+          readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+          readonly chat: ModelSelection;
+          readonly hold: ReadonlyArray<boolean | undefined>;
+        }> = [
+          { name: "unchanged", events: parkedChild("unchanged"), chat: named, hold: line },
+          ...[otherModel, { ...otherModel, ...auto }, { ...named, ...auto }].map((chat, index) => {
+            const name = `picked-${index}`;
+            return {
+              name,
+              events: [...parkedChild(name), chatEvent(name, "after", chat)],
+              chat,
+              hold: line,
+            };
+          }),
+          {
+            name: "stopped-since",
+            events: [
+              ...parkedChild("stopped-since", {}, [], "user"),
+              chatEvent("stopped-since", "after", otherModel),
+            ],
+            chat: otherModel,
+            hold: [true, undefined, undefined],
+          },
+          // The chat itself was on Auto when the message was parked, so Auto routes it.
+          {
+            name: "own-route",
+            events: pickedBefore("own-route", named, RunId.make("run:thread:own-route")),
+            chat: named,
+            hold: [true, true, true],
+          },
+          {
+            name: "own-pick",
+            events: pickedBefore("own-pick", { ...named, ...auto }, rootRun),
+            chat: { ...named, ...auto },
+            hold: [true, true, true],
+          },
+          // What the chat was on cannot be read any more.
+          {
+            name: "unproven",
+            events: [
+              ...pickedBefore("unproven", named, rootRun),
+              chatEvent("unproven", "after", otherModel),
+            ],
+            chat: otherModel,
+            hold: [true, undefined, true],
+          },
+        ];
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            ...threadEvents(thread(root, null, rootRun)),
+            runEvent("run.created", { ...queuedRun(root), status: "completed", queueHeld: false }),
+            ...cases.flatMap(({ events }) => events),
+          ],
+        });
+        yield* sql`UPDATE orchestration_events SET payload_json = '{'
+        WHERE event_id = 'event:unproven:before'`;
+
+        yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+
+        const read = Effect.forEach(cases, ({ name }) =>
+          Effect.map(
+            store.getThreadRecords(ThreadId.make(`thread:${name}`), ["runs"]),
+            ({ thread: chat, runs: [run] }) => ({
+              name,
+              chat: chat.modelSelection,
+              asked: run?.modelSelection,
+              hold: [run?.queueHeld, run?.queueHeldByRepoCap, run?.queueNeedsAutoRoute],
+            }),
+          ),
+        );
+        const expected = cases.map(({ name, chat, hold }) => ({
+          name,
+          chat,
+          asked: named,
+          hold: [...hold],
+        }));
+        assert.deepEqual(yield* read, expected);
+
+        yield* sql`DELETE FROM orchestration_events WHERE event_id = 'event:unproven:before'`;
+        const replay = yield* ProjectionReplay.ProjectionReplay;
+        assert.isTrue((yield* replay.rebuild).valid);
+        assert.deepEqual(yield* read, expected);
+      }).pipe(Effect.provide(storesLayer));
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect("116 keeps the route owners a child had of its own in its history", () =>
   Effect.gen(function* () {
     yield* runMigrations({ toCodeShipMigrationInclusive: 115 });

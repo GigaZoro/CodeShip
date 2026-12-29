@@ -1345,7 +1345,7 @@ export const OrchestrationV2Run = Schema.Struct({
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
   queueRoutingConstraints: ForwardCompatibleOptional(AutoRoutingConstraints),
-  /** What else the lapsed decision was asked for, which its next route must still meet. */
+  /** What else this message asks of its route. It outlives a decision, as the next one must still meet it. */
   queueRouteRequest: Schema.optional(
     Schema.Struct({
       requiredOptions: AutoRouteDecision.fields.requiredOptions,
@@ -5533,6 +5533,8 @@ type RunAutoRouteCommand = Extract<
 export interface QueuedRouteDemand {
   /** The message's own selection, or its chat's for a message that follows it. */
   readonly requested: ModelSelection;
+  /** An answer found for a person's words is not one for an agent's rewrite of them, or the reverse. */
+  readonly typedByPerson: boolean;
   /** The options its route must have, which depend on who wrote the message. */
   readonly requiredOptions: ModelSelection["options"];
   readonly reviewOfInstanceId: ProviderInstanceId | undefined;

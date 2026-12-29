@@ -674,6 +674,34 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+// regression: AB#14894 one damaged row stopped the queue of every chat
+it.effect("a task that waits for memory starts beside starts whose rows are damaged", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const memory = yield* Ref.make<MemoryShortage | null>(short);
+    const queue = yield* queueReading(memory);
+    const parent = yield* startThread("damaged-parent");
+    const broken = yield* delegateWhileShort(parent, "Broken row");
+    const unknown = yield* delegateWhileShort(parent, "Unknown shape");
+    yield* TestClock.adjust("1 second");
+    const next = yield* delegateWhileShort(parent, "Readable row");
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{'
+      WHERE run_id = ${broken.runId}`;
+    yield* sql`UPDATE orchestration_v2_projection_runs
+      SET payload_json = json_set(payload_json, '$.requestedAt', 'never')
+      WHERE run_id = ${unknown.runId}`;
+
+    yield* Ref.set(memory, null);
+    yield* queue.queueChanged;
+
+    assert.deepEqual(yield* started([next]), [next.name]);
+    const { waiting, admittedStarting } = yield* projections.getMemoryAdmissionQueue();
+    assert.deepEqual(waiting, []);
+    assert.isTrue(admittedStarting);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a cancelled task that waits for memory leaves the queue to the next one", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

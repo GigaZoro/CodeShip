@@ -143,13 +143,15 @@ export function queuedRouteDemand(
   const requested = queuedAutoPick(thread, run, message);
   if (requested === null) return null;
   const { requiredOptions, reviewOfInstanceId } = queuedRouteRequest(run);
+  const typedByPerson = message !== undefined && typedByPersonInClient(message);
   return {
     requested,
+    typedByPerson,
     // Only a bound seat requires the old provider's concrete profile on retry. A chat's saved options
     // can name what only its last provider has, and a composer sends those of the run it shows.
     requiredOptions: requested.quotaBinding
       ? requested.options
-      : followsCurrentConversation(message) || (message && typedByPersonInClient(message))
+      : followsCurrentConversation(message) || typedByPerson
         ? undefined
         : requiredOptions,
     reviewOfInstanceId,

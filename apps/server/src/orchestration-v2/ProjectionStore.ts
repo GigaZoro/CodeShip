@@ -9260,94 +9260,108 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError(controlReadError(threadId)),
       );
 
-    const getRepoCapHeldRuns = Effect.fn("ProjectionStore.getRepoCapHeldRuns")(
-      function* (options?: QueuedRunsPageOptions) {
-        const limit = Math.max(
-          1,
-          Math.min(
-            REPO_CAP_HELD_RUNS_LIMIT,
-            Math.trunc(options?.limit ?? REPO_CAP_HELD_RUNS_LIMIT),
-          ),
-        );
-        const after = options?.after;
-        // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
-        // A run that needs an Auto route takes no slot until it has one.
-        const rows =
-          after === undefined
-            ? yield* sql<PayloadRow>`
-                SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
-                JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
-                WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                  AND run.status = 'queued'
-                  AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
-                  AND json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS NOT 1
-                  AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
-                ORDER BY run.requested_at, run.ordinal, run.run_id
-                LIMIT ${limit}
-              `
-            : yield* sql<PayloadRow>`
-                SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
-                JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
-                WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                  AND run.status = 'queued'
-                  AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
-                  AND json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS NOT 1
-                  AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
-                  AND (run.requested_at, run.ordinal, run.run_id) > (
-                    ${DateTime.formatIso(after.requestedAt)},
-                    ${after.ordinal},
-                    ${after.runId}
-                  )
-                ORDER BY run.requested_at, run.ordinal, run.run_id
-                LIMIT ${limit}
-              `;
-        return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
-      },
-      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-    );
+    interface RunRow extends PayloadRow {
+      readonly runId: RunId;
+      readonly threadId: ThreadId;
+    }
+    const reportedUnreadableRuns = new Set<RunId>();
+    /**
+     * The runs of a scan across chats. One whose payload cannot be read is named once in the log and
+     * passed over, or it would stop the work of every other chat.
+     */
+    const readableRuns = Effect.fn("ProjectionStore.readableRuns")(function* (
+      rows: ReadonlyArray<RunRow>,
+    ) {
+      const runs: Array<OrchestrationV2Run> = [];
+      for (const { payload_json, runId, threadId } of rows) {
+        const run = yield* Effect.result(decodeRunPayload(payload_json));
+        if (Result.isSuccess(run)) runs.push(run.success);
+        else if (!reportedUnreadableRuns.has(runId)) {
+          reportedUnreadableRuns.add(runId);
+          yield* Effect.logWarning("orchestration-v2.projection.run-unreadable", {
+            threadId,
+            runId,
+          });
+        }
+      }
+      return runs;
+    });
 
-    const getQueuedAutoRuns = Effect.fn("ProjectionStore.getQueuedAutoRuns")(
-      function* (options?: QueuedRunsPageOptions) {
-        const limit = Math.max(
-          1,
-          Math.min(QUEUED_AUTO_RUNS_LIMIT, Math.trunc(options?.limit ?? QUEUED_AUTO_RUNS_LIMIT)),
-        );
-        const after = options?.after;
-        // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
-        const rows = yield* sql<PayloadRow>`
-          SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
+    /** The queued runs of every open chat that match, oldest first. A page is full while more wait. */
+    const readQueuedRuns = Effect.fn("ProjectionStore.readQueuedRuns")(
+      function* (
+        matching: Statement.Fragment,
+        maximum: number,
+        options: QueuedRunsPageOptions | undefined,
+      ) {
+        const limit = Math.max(1, Math.min(maximum, Math.trunc(options?.limit ?? maximum)));
+        const runs: Array<OrchestrationV2Run> = [];
+        let after = options?.after && {
+          requestedAt: DateTime.formatIso(options.after.requestedAt),
+          ordinal: options.after.ordinal,
+          runId: options.after.runId,
+        };
+        for (;;) {
+          const wanted = limit - runs.length;
+          // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
+          const rows = yield* sql<
+            RunRow & { readonly requestedAt: string; readonly ordinal: number }
+          >`
+          SELECT run.payload_json, run.requested_at AS "requestedAt", run.ordinal,
+            run.run_id AS "runId", run.thread_id AS "threadId"
+          FROM orchestration_v2_projection_runs AS run
           JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
           WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND run.status = 'queued'
-            AND (
-              json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS 1
-              OR json_extract(run.payload_json, '$.queueAutoBlockedAt') IS NOT NULL
-            )
-            AND (
-              json_extract(run.payload_json, '$.queueHeld') IS NOT 1
-              OR json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
-            )
+            AND CASE WHEN json_valid(run.payload_json) THEN ${matching} ELSE 1 END
             AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
             ${
               after === undefined
                 ? sql``
                 : sql`AND (run.requested_at, run.ordinal, run.run_id) > (
-                    ${DateTime.formatIso(after.requestedAt)}, ${after.ordinal}, ${after.runId})`
+                    ${after.requestedAt}, ${after.ordinal}, ${after.runId})`
             }
           ORDER BY run.requested_at, run.ordinal, run.run_id
-          LIMIT ${limit}
+          LIMIT ${wanted}
         `;
-        return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
+          runs.push(...(yield* readableRuns(rows)));
+          if (rows.length < wanted || runs.length === limit) return runs;
+          after = rows.at(-1);
+        }
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
+
+    const getRepoCapHeldRuns: ProjectionStoreV2Shape["getRepoCapHeldRuns"] = (options) =>
+      readQueuedRuns(
+        // A run that needs an Auto route takes no slot until it has one.
+        sql`json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+          AND json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS NOT 1`,
+        REPO_CAP_HELD_RUNS_LIMIT,
+        options,
+      );
+
+    const getQueuedAutoRuns: ProjectionStoreV2Shape["getQueuedAutoRuns"] = (options) =>
+      readQueuedRuns(
+        sql`(
+            json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS 1
+            OR json_extract(run.payload_json, '$.queueAutoBlockedAt') IS NOT NULL
+          )
+          AND (
+            json_extract(run.payload_json, '$.queueHeld') IS NOT 1
+            OR json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+          )`,
+        QUEUED_AUTO_RUNS_LIMIT,
+        options,
+      );
 
     const getRunsUnderwayOn = Effect.fn("ProjectionStore.getRunsUnderwayOn")(
       function* (instanceIds: ReadonlyArray<ProviderInstanceId>) {
         if (instanceIds.length === 0) return [];
         // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
-        const rows = yield* sql<PayloadRow>`
-          SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
+        const rows = yield* sql<RunRow>`
+          SELECT run.payload_json, run.run_id AS "runId", run.thread_id AS "threadId"
+          FROM orchestration_v2_projection_runs AS run
           JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
           WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND run.status IN ('running', 'waiting')
@@ -9356,7 +9370,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ORDER BY run.requested_at, run.run_id
           LIMIT ${RUNS_UNDERWAY_LIMIT}
         `;
-        return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
+        return yield* readableRuns(rows);
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -9365,24 +9379,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       function* (offset = 0, limit = MEMORY_ADMISSION_QUEUE_LIMIT) {
         // The first status term is the recovery index's own condition, which lets SQLite read
         // only unfinished runs through that index instead of scanning every run.
-        const waitingRows = yield* sql<PayloadRow>`
-          SELECT payload_json FROM orchestration_v2_projection_runs
+        // An unreadable start comes last, so it takes no place on the page of those that wait.
+        const waitingRows = yield* sql<RunRow>`
+          SELECT payload_json, run_id AS "runId", thread_id AS "threadId"
+          FROM orchestration_v2_projection_runs
           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND status IN ('preparing', 'starting')
-            AND json_extract(payload_json, '$.memoryAdmission.waitingSince') IS NOT NULL
-            AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NULL
-          ORDER BY json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
+            AND CASE WHEN json_valid(payload_json) THEN
+              json_extract(payload_json, '$.memoryAdmission.waitingSince') IS NOT NULL
+              AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NULL
+            ELSE 1 END
+          ORDER BY CASE WHEN json_valid(payload_json) THEN
+            json_extract(payload_json, '$.memoryAdmission.waitingSince') END NULLS LAST,
+            requested_at, run_id
           LIMIT ${limit} OFFSET ${offset}
         `;
         const admittedRows = yield* sql<{ readonly admitted: number }>`
           SELECT 1 AS admitted FROM orchestration_v2_projection_runs
           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND status IN ('preparing', 'starting')
-            AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NOT NULL
+            AND CASE WHEN json_valid(payload_json) THEN
+              json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NOT NULL END
           LIMIT 1
         `;
         return {
-          waiting: yield* Effect.forEach(waitingRows, (row) => decodeRunPayload(row.payload_json)),
+          waiting: yield* readableRuns(waitingRows),
           admittedStarting: admittedRows.length > 0,
           nextOffset: waitingRows.length === limit ? offset + limit : undefined,
         };
