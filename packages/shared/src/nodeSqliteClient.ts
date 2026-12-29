@@ -327,8 +327,9 @@ parentPort.on("message", (request) => {
     } else if (raw) {
       parentPort.postMessage({ id, rows: statement.run(...params) });
     } else {
-      // See the same lines in the in-process client.
-      if (sql !== "ROLLBACK" || db.isTransaction) statement.all(...params);
+      // See executeUnprepared of the in-process client.
+      const moot = sql === "ROLLBACK" && !cached && params.length === 0 && !db.isTransaction;
+      if (!moot) statement.all(...params);
       parentPort.postMessage({ id, rows: [] });
     }
   } catch (error) {
@@ -1012,9 +1013,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
           } else {
             // `run` steps once, but a PRAGMA without columns has a step for each unit of work, and it
             // reports the last insert rowid even for BEGIN, which throws above 2^53.
-            // SQLite may have rolled back itself, as on a full disk: a failing ROLLBACK would hide
-            // that error. ROLLBACK TO still fails, so no outer transaction goes on half undone.
-            if (sql !== "ROLLBACK" || db.isTransaction) statement.all(...(params as any));
+            statement.all(...(params as any));
             result = Exit.succeed([]);
           }
         } catch (cause) {
@@ -1067,9 +1066,15 @@ const make = Effect.fn("makeWithDatabase")(function* (
         );
       },
       executeUnprepared(sql, params, rowTransform) {
-        const effect = prepare(sql).pipe(
-          Effect.flatMap((statement) => runStatement(sql, statement, params ?? [])),
-        );
+        const effect = Effect.suspend(() => {
+          // How a transaction cleans up. SQLite may have rolled back itself, as on a full disk: a
+          // failing ROLLBACK would hide that error. ROLLBACK TO still fails, so no outer
+          // transaction goes on half undone.
+          if (sql === "ROLLBACK" && !params?.length && !db.isTransaction) return Effect.succeed([]);
+          return Effect.flatMap(prepare(sql), (statement) =>
+            runStatement(sql, statement, params ?? []),
+          );
+        });
         return rowTransform ? Effect.map(effect, rowTransform) : effect;
       },
       executeStream(_sql, _params) {
