@@ -215,6 +215,11 @@ describe("unstartedTestFiles", () => {
     expectFiles([one], [session("web (chromium)")], []);
     expectFiles([page("one.test.ts")], [session("renders (chromium)")], []);
     expectFiles([page("one.test.ts")], [runner], []);
+    // A start failure says which pool it is from.
+    expectFiles([spec("one.test.ts", "threads")], [runner], []);
+    expectFiles([one, spec("two.test.ts", "threads")], [runner], []);
+    expectFiles([spec("one.test.ts", "threads")], [worker(one.moduleId)], []);
+    expectFiles([page("one.test.ts")], [worker(one.moduleId)], []);
     // A file whose tests were already collected did start.
     assert.deepStrictEqual(
       unstartedTestFiles(files, [one], new Set([one.taskId]), [worker(one.moduleId)], "failed"),

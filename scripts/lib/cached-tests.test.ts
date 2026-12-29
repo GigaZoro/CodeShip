@@ -1596,8 +1596,37 @@ describe("cachedTestTasks", () => {
 
       const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
       expect(result.status, result.stdout + result.stderr).toBe(1);
-      expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
+      expect(result.stdout).toContain(RETRIED_TEST_MARKER);
       expect(await groupRuns(directory)).toBe(2);
+    }));
+
+  it("names the files of a second run that fails", () =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart("{}", 1));
+      await writeLateFiles(write);
+      await write(
+        "pkg/Late1.test.ts",
+        `import {expect, test} from "vite-plus/test"; test("fails", () => expect(1).toBe(2));`,
+      );
+
+      const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout).toContain(`${RETRIED_TEST_MARKER}"pkg/Late1.test.ts"`);
+      expect(result.stdout).toContain(`${RETRIED_TEST_MARKER}"pkg/Late2.test.ts"`);
+      expect(await groupRuns(directory)).toBe(2);
+    }));
+
+  it("runs no file again when the package config leaves out a file that has to run", () =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart("{}", 1));
+      await writeLateFiles(write);
+      await write("pkg/Extra.test.ts", recordExecution);
+
+      const result = runGroup("pkg", "--require-all", ...lateFiles, "./Extra.test.ts", "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain("Vitest did not discover: pkg/Extra.test.ts");
+      expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
+      expect(await groupRuns(directory)).toBe(1);
     }));
 
   it("runs no file again when a test of its group failed", () =>

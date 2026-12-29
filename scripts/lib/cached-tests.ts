@@ -117,8 +117,8 @@ export function relativeTestPath(base: string, target: string): string {
 export const TEST_FILES_MARKER = "__T3_TEST_FILES__=";
 
 /**
- * Names, as a JSON string, one test file that ran a second time, and then passed, because no worker or
- * browser page started it the first time. check:changed's summary lists them.
+ * Names, as a JSON string, one test file that runs a second time, however that run ends, because no
+ * worker or browser page started it the first time. check:changed's summary lists them.
  */
 export const RETRIED_TEST_MARKER = "__T3_RETRIED_TEST__=";
 

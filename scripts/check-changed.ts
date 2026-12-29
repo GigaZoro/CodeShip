@@ -737,7 +737,7 @@ export const extractCheckedTests = (
 
 const decodeRetriedTest = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
 
-/** The summary's lines for test files their group ran a second time, after which it passed. */
+/** The summary's lines for test files their group ran a second time. */
 export const extractRetriedTests = (output: string) => {
   const { entries, cleanedOutput } = extractOutputMarkers(
     output,

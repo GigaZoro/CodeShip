@@ -484,20 +484,23 @@ const messageOf = (error: unknown) =>
 /** Which specs `error` kept from starting, or nothing when it is about anything but a start. */
 function startFailure(error: RunError): ((spec: ScheduledSpec) => boolean) | undefined {
   const message = error.message ?? "";
-  const workerFiles =
-    /^\[vitest-pool\]: Failed to start (?:forks|threads) worker for test files (.+)\.$/.exec(
+  const [, workerPool, workerFiles] =
+    /^\[vitest-pool\]: Failed to start (forks|threads) worker for test files (.+)\.$/.exec(
       message,
-    )?.[1];
+    ) ?? [];
   if (
     workerFiles !== undefined &&
     messageOf(error.cause) === "[vitest-pool-runner]: Timeout waiting for worker to respond"
   ) {
     // A path can hold the ", " that joins the list, so look for each whole path instead of splitting.
     const named = `, ${workerFiles.replaceAll("\\", "/")}, `;
-    return (spec) => named.includes(`, ${spec.moduleId.replaceAll("\\", "/")}, `);
+    return (spec) =>
+      spec.pool === workerPool && named.includes(`, ${spec.moduleId.replaceAll("\\", "/")}, `);
   }
-  if (/^\[vitest-pool\]: Timeout starting (?:forks|threads) runner\.$/.test(message))
-    return (spec) => spec.pool !== "browser";
+  const runnerPool = /^\[vitest-pool\]: Timeout starting (forks|threads) runner\.$/.exec(
+    message,
+  )?.[1];
+  if (runnerPool !== undefined) return (spec) => spec.pool === runnerPool;
   const browserProject =
     /^Failed to connect to the browser session "[^"]*" \[(.*)\] within the timeout\.$/.exec(
       message,
@@ -801,9 +804,14 @@ async function runCachedTestGroup(args: string[]) {
         ],
       },
     );
-    if (retryFiles.length > 0 && !process.exitCode) {
+    if (retryFiles.length > 0 && undiscovered.length === 0 && !process.exitCode) {
       await context.close();
       process.stderr.write(`Never started in time: retrying ${retryFiles.join(", ")} once\n`);
+      // Before the second run, so the summary names its files however it ends.
+      const retried = retryFiles.map(checkoutPath);
+      for (const name of retried) {
+        process.stdout.write(`\n${RETRIED_TEST_MARKER}${JSON.stringify(name)}\n`);
+      }
       const retry = NodeChildProcess.spawnSync(
         process.execPath,
         [import.meta.filename, args[0]!, ...retryFiles, "--", ...packageArgs],
@@ -815,13 +823,13 @@ async function runCachedTestGroup(args: string[]) {
       );
       if (retry.status === 0) {
         const receipt = process.env.T3_CI_WINDOWS_RECEIPT;
-        for (const name of retryFiles.map(checkoutPath)) {
-          process.stdout.write(`\n${RETRIED_TEST_MARKER}${JSON.stringify(name)}\n`);
-          if (!receipt) continue;
-          NodeFS.appendFileSync(
-            receipt,
-            JSON.stringify({ name, owner: "AB#9533", classification: "passed-on-retry" }) + "\n",
-          );
+        if (receipt) {
+          for (const name of retried) {
+            NodeFS.appendFileSync(
+              receipt,
+              JSON.stringify({ name, owner: "AB#9533", classification: "passed-on-retry" }) + "\n",
+            );
+          }
         }
         process.stdout.write(`\n${finishedFilesMarker}\n`);
         completed = true;
