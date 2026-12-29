@@ -57,6 +57,33 @@ const projectsWithout = async (
   });
 };
 
+/** The test config of every package whose test script runs Vitest. */
+const loadTestedConfigs = () => {
+  const manifests = NodeFS.globSync(
+    "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
+    { cwd: root },
+  );
+  const tested = manifests.flatMap((file) => {
+    const { scripts } = JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8"));
+    const script: string = scripts?.test ?? "";
+    if (!/\bvp test run\b/.test(script)) return [];
+    // Vitest projects are named with "/", which a glob does not return on Windows.
+    const folder = NodePath.dirname(file).split(NodePath.sep).join("/");
+    return [{ folder, config: configOf(script) }];
+  });
+  return Promise.all(
+    tested.map(async ({ folder, config }) => {
+      const file = NodePath.join(root, folder, config);
+      const found = await loadConfigFromFile({ command: "serve", mode: "test" }, file);
+      const test: VitestConfig = found?.config.test ?? {};
+      return { folder, test };
+    }),
+  );
+};
+
+let loadedConfigs: ReturnType<typeof loadTestedConfigs> | undefined;
+const testedConfigs = () => (loadedConfigs ??= loadTestedConfigs());
+
 describe("vitest configs", () => {
   // A config without `maxWorkers: TEST_MAX_WORKERS` lets vitest start one worker per core, and
   // concurrent worktree runs then multiply that past the machine.
@@ -111,28 +138,10 @@ describe("vitest configs", () => {
   });
 
   it("every package whose test script runs vitest explains its timeouts and shares one wait limit", async () => {
-    const manifests = NodeFS.globSync(
-      "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
-      { cwd: root },
-    );
-    const tested = manifests.flatMap((file) => {
-      const { scripts } = JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8"));
-      const script: string = scripts?.test ?? "";
-      if (!/\bvp test run\b/.test(script)) return [];
-      // Vitest projects are named with "/", which a glob does not return on Windows.
-      const folder = NodePath.dirname(file).split(NodePath.sep).join("/");
-      return [{ folder, config: configOf(script) }];
-    });
+    const tested = await testedConfigs();
     const packages = tested.map(({ folder }) => folder);
-    const loaded = await Promise.all(
-      tested.map(async ({ folder, config }) => {
-        const file = NodePath.join(root, folder, config);
-        const found = await loadConfigFromFile({ command: "serve", mode: "test" }, file);
-        return { folder, test: found?.config.test ?? {} };
-      }),
-    );
     const missing = async (setupFile: string) => {
-      const checks = loaded.map(({ folder, test }) =>
+      const checks = tested.map(({ folder, test }) =>
         projectsWithout(setupFile, folder, test, packages),
       );
       return (await Promise.all(checks)).flat();
@@ -142,6 +151,20 @@ describe("vitest configs", () => {
     // client-runtime's tests end after Vitest's 5 s, which would hide what a longer wait saw last.
     // It leaves this list with AB#20921, which gives those tests more time.
     expect(await missing(waitLimit)).toEqual(["packages/client-runtime"]);
+  });
+
+  // Rolldown names files after their content, which holds paths relative to `cwd`: by default the folder the
+  // run started in. A root run would then replace the bundle a package run is using with other file names.
+  it("every browser project bundles its packages the same from any folder", async () => {
+    const browsers = (await testedConfigs()).flatMap(({ folder, test }) =>
+      (test.projects ?? []).flatMap((project) =>
+        typeof project === "object" && "test" in project && project.test?.browser?.enabled
+          ? [{ folder, name: project.test.name, cwd: project.optimizeDeps?.rolldownOptions?.cwd }]
+          : [],
+      ),
+    );
+    expect(browsers.length).toBeGreaterThan(1);
+    expect(browsers.filter(({ folder, cwd }) => cwd !== NodePath.join(root, folder))).toEqual([]);
   });
 
   // Without a config beside it, `vp test run <file>` from the package folder uses Vitest's defaults

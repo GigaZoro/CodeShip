@@ -142,6 +142,8 @@ const browserTestProject = {
       "sql.js",
       "tiff",
     ],
+    // A root run bundles into the same folder. The same file names keep it from breaking a run in this one.
+    rolldownOptions: { cwd: import.meta.dirname },
   },
   test: {
     name: "browser",
