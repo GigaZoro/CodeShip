@@ -177,8 +177,15 @@ export function planSharedScheduledTaskSync(
     if (order > 0 || (order === 0 && candidate.kind === "deletion")) {
       winners.set(id, candidate);
     } else if (order === 0 && candidate.kind === "copy" && current.kind === "copy") {
-      // Older relays can omit different fields of the same revision.
-      const { intent, fallbackModelSelections, capExemption, noModel } = candidate.copy;
+      // Older relays can omit different fields of the same revision; keep noModel, runCondition,
+      // and root workspaceStrategy consistent together.
+      const { intent, fallbackModelSelections, capExemption, noModel, runCondition } =
+        candidate.copy;
+      const mergedRunCondition = current.copy.runCondition ?? runCondition;
+      const promotesNoModel =
+        current.copy.noModel !== true && noModel === true && mergedRunCondition != null;
+      const mergedNoModel =
+        (current.copy.noModel === true && mergedRunCondition != null) || promotesNoModel;
       winners.set(id, {
         kind: "copy",
         copy: {
@@ -187,7 +194,9 @@ export function planSharedScheduledTaskSync(
           ...(current.copy.fallbackModelSelections === undefined &&
             fallbackModelSelections !== undefined && { fallbackModelSelections }),
           ...(capExemption === "drain" && { capExemption }),
-          ...(current.copy.noModel !== true && noModel === true && { noModel }),
+          ...(current.copy.runCondition == null && runCondition != null && { runCondition }),
+          ...(promotesNoModel && { noModel: true }),
+          ...(mergedNoModel && { workspaceStrategy: { type: "root" } }),
         },
       });
     }
@@ -226,8 +235,13 @@ export function planSharedScheduledTaskSync(
         if (behind) input = { type: "delete", deletion: winner.deletion };
       } else {
         const excluded = winner.copy.shared.excludedEnvironmentIds.includes(snapshot.environmentId);
-        // Never ship a no-model task to an older peer that would drop `noModel` and spawn a chat.
-        if (!excluded && winner.copy.noModel === true && snapshot.supportsNoModel !== true) {
+        // Never ship a no-model task to an older peer that would drop `noModel` and spawn a chat,
+        // and never ship an invalid no-model task missing its runCondition.
+        if (
+          !excluded &&
+          winner.copy.noModel === true &&
+          (snapshot.supportsNoModel !== true || winner.copy.runCondition == null)
+        ) {
           continue;
         }
         completesFallbacks =
@@ -249,6 +263,10 @@ export function planSharedScheduledTaskSync(
         );
         const noModelForPeer =
           snapshot.supportsNoModel === true && noModel !== undefined ? { noModel } : {};
+        const normalizedCopy =
+          noModelForPeer.noModel === true
+            ? { ...copy, workspaceStrategy: { type: "root" as const } }
+            : copy;
         completesDrainExemption =
           !excluded &&
           revisionOrder === 0 &&
@@ -259,8 +277,10 @@ export function planSharedScheduledTaskSync(
           !excluded &&
           revisionOrder === 0 &&
           local !== undefined &&
-          local.noModel !== true &&
-          noModelForPeer.noModel === true;
+          noModelForPeer.noModel === true &&
+          (local.noModel !== true ||
+            local.workspaceStrategy.type !== "root" ||
+            local.runCondition == null);
         if (
           excluded
             ? local !== undefined
@@ -270,7 +290,7 @@ export function planSharedScheduledTaskSync(
               completesDrainExemption ||
               completesNoModel
         ) {
-          input = { type: "upsert", task: { ...copy, ...exemption, ...noModelForPeer } };
+          input = { type: "upsert", task: { ...normalizedCopy, ...exemption, ...noModelForPeer } };
         }
       }
       if (input === null) continue;

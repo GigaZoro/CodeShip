@@ -2143,6 +2143,9 @@ const make = Effect.gen(function* () {
                   : message?.scheduledTaskId
                     ? "scheduled"
                     : "interactive",
+              ...(message?.allowUsageReserve === undefined
+                ? {}
+                : { allowUsageReserve: message.allowUsageReserve }),
               ...autoProfileRequirements(
                 requested,
                 thread.runtimeMode,

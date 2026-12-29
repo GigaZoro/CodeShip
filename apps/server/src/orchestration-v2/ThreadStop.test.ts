@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -30,7 +31,10 @@ import * as EventStore from "./EventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderMcp from "../provider/ProviderMcp.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as AccountRouting from "./AccountRouting.ts";
 import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -2779,4 +2783,197 @@ it.effect.each([
       "a send must start if recovery will never take the thread",
     );
   }).pipe(Effect.provide(excluded === "setting off" ? makeLayerTest(false) : layerTest)),
+);
+
+it.effect(
+  "preserves allowUsageReserve across queued scheduled dispatch so ordinary runs avoid the reserve while repairs may use it",
+  () =>
+    Effect.gen(function* () {
+      const nowIso = "2026-12-08T10:00:00.000Z";
+      yield* TestClock.setTime(Date.parse(nowIso));
+      const reserveAccount = ProviderInstanceId.make("codex_reserve");
+      const openAccount = ProviderInstanceId.make("codex_open");
+      const model = "gpt-5.1-codex";
+      const makeAdapter = (id: ProviderInstanceId) =>
+        ({
+          instanceId: id,
+          driver: ProviderDriverKind.make("codex"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () => Effect.die("Runs here never reach a provider"),
+        }) as ProviderAdapter.ProviderAdapterV2["Service"];
+      const makeCodexProvider = (id: ProviderInstanceId, usedPercent: number): ServerProvider => ({
+        instanceId: id,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: id,
+        enabled: true,
+        status: "ready",
+        installed: true,
+        version: "test",
+        auth: {
+          status: "authenticated",
+          type: "chatgpt",
+          funding: "included",
+          email: `${id}@example.com`,
+        },
+        checkedAt: nowIso,
+        slashCommands: [],
+        skills: [],
+        supportedRuntimeModes: ["full-access", "approval-required"],
+        models: [
+          {
+            slug: model,
+            name: model,
+            aliases: [],
+            isCustom: false,
+            funding: "included",
+            capabilities: null,
+          },
+        ],
+        usageLimits: {
+          checkedAt: nowIso,
+          accountReadAt: nowIso,
+          usageAllowed: true,
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              label: "5h",
+              usedPercent,
+              resetsAt: "2026-12-08T15:00:00.000Z",
+              windowDurationMins: 300,
+            },
+            {
+              id: "seven_day",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 20,
+              resetsAt: "2026-12-15T10:00:00.000Z",
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      });
+      const db = SqlitePersistence.layerMemory;
+      const settings = ServerSettings.layerTest({
+        failoverLimitedThreads: true,
+        autoResumeLimitedThreads: true,
+        providerInstances: {
+          [reserveAccount]: { driver: "codex", enabled: true },
+          [openAccount]: { driver: "codex", enabled: true },
+        },
+      });
+      const providersLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([
+          makeCodexProvider(reserveAccount, 90),
+          makeCodexProvider(openAccount, 20),
+        ]),
+      });
+      const routingLayer = AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            settings,
+            providersLayer,
+            Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+            ProjectionStore.layer.pipe(Layer.provide(db)),
+          ),
+        ),
+        Layer.orDie,
+      );
+      const harnessLayer = ProviderReplayHarness.layerWithRegistry(
+        { name: "queued-usage-reserve" },
+        ProviderAdapterRegistry.layerFromAdapters([
+          makeAdapter(reserveAccount),
+          makeAdapter(openAccount),
+        ]),
+        {
+          databaseLayer: db,
+          runEffectWorker: false,
+          failoverLimitedThreads: true,
+          autoResumeLimitedThreads: true,
+          orchestratorAccountRouting: routingLayer,
+        },
+      ).pipe(Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(db))));
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const runCase = (
+          suffix: string,
+          allowUsageReserve: boolean,
+          expectedInstance: ProviderInstanceId,
+        ) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(`thread:queued-usage-reserve:${suffix}`);
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create:${suffix}`),
+              threadId,
+              projectId: ProjectId.make("project:queued-usage-reserve"),
+              title: `Queued ${suffix}`,
+              modelSelection: { instanceId: reserveAccount, model },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`active:${suffix}`),
+              threadId,
+              messageId: MessageId.make(`message:active:${suffix}`),
+              text: "Active work holding the thread busy",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const queuedMessageId = MessageId.make(`message:scheduled:${suffix}`);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`scheduled:${suffix}`),
+              threadId,
+              messageId: queuedMessageId,
+              scheduledTaskId: ScheduledTaskId.make(`scheduled-task:${suffix}`),
+              allowUsageReserve,
+              text: `Scheduled ${suffix}`,
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+
+            const before = yield* orchestrator.getThreadProjection(threadId);
+            const storedMessage = before.messages.find((m) => m.id === queuedMessageId);
+            assert.equal(storedMessage?.allowUsageReserve, allowUsageReserve);
+            const activeRun = before.runs.find((r) => r.status === "starting")!;
+            const queuedRun = before.runs.find((r) => r.userMessageId === queuedMessageId)!;
+            assert.equal(queuedRun.status, "queued");
+            assert.equal(queuedRun.providerInstanceId, reserveAccount);
+
+            const doneAt = yield* DateTime.now;
+            yield* projections.apply({
+              id: EventId.make(`event:active-done:${suffix}`),
+              type: "run.updated",
+              threadId,
+              runId: activeRun.id,
+              occurredAt: doneAt,
+              payload: { ...activeRun, status: "completed", completedAt: doneAt },
+            });
+            yield* orchestrator.resumeQueuedRuns;
+
+            const after = yield* orchestrator.getThreadProjection(threadId);
+            const promoted = after.runs.find((r) => r.id === queuedRun.id)!;
+            assert.equal(promoted.status, "starting");
+            assert.equal(promoted.providerInstanceId, expectedInstance);
+          });
+
+        // Ordinary scheduled message (`allowUsageReserve: false`) must avoid the 90% reserve account.
+        yield* runCase("ordinary", false, openAccount);
+        // Exempt repair message (`allowUsageReserve: true`) may remain on the 90% reserve account.
+        yield* runCase("repair", true, reserveAccount);
+      }).pipe(Effect.provide(harnessLayer));
+    }),
 );

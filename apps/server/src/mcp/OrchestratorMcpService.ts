@@ -973,7 +973,8 @@ export const isActiveRepairThread = <E>(
           shell.status === "running" ||
           shell.status === "waiting"),
     ),
-    Effect.orElseSucceed(() => false),
+    // Fail-closed: retain the repair reservation when thread liveness cannot be proven inactive.
+    Effect.catchCause(() => Effect.succeed(true)),
   );
 
 /**
@@ -983,10 +984,10 @@ export const isActiveRepairThread = <E>(
  */
 export const requireMemoryForDelegation = Effect.fn(
   "OrchestratorMcpService.requireMemoryForDelegation",
-)(function* (
+)(function* <E = never>(
   admission: MemoryAdmission.MemoryAdmission["Service"],
   capExemption?: RepoCapExemption,
-  isStillActive?: (threadId: string) => Effect.Effect<boolean>,
+  isStillActive?: (threadId: string) => Effect.Effect<boolean, E>,
 ) {
   const shortage = yield* admission.shortage;
   if (shortage === null) return null;
@@ -995,9 +996,9 @@ export const requireMemoryForDelegation = Effect.fn(
     !MemoryAdmission.isBelowMemoryHardFloor(shortage)
   ) {
     if (admission.claimRepairStart === undefined) return null;
-    const claim = yield* admission.claimRepairStart({
-      isStillActive: isStillActive ?? (() => Effect.succeed(false)),
-    });
+    const claim = yield* admission.claimRepairStart(
+      isStillActive === undefined ? undefined : { isStillActive },
+    );
     if (claim.admitted) return claim;
   }
   return yield* failure(
@@ -6077,8 +6078,19 @@ const make = Effect.gen(function* () {
               }
               const taskId = taskEvent.event.payload.id;
               const childThreadId = taskEvent.event.payload.childThreadId;
-              if (repairMemoryClaim?.admitted && childThreadId !== null) {
-                yield* repairMemoryClaim.bind(childThreadId);
+              if (childThreadId !== null) {
+                if (repairMemoryClaim?.admitted) {
+                  yield* repairMemoryClaim.bind(childThreadId);
+                } else if (
+                  !holdForRepoCap &&
+                  !waitForMemory &&
+                  (input.capExemption === "broken_main" || input.capExemption === "incident") &&
+                  memoryAdmission.trackActiveRepair !== undefined
+                ) {
+                  yield* memoryAdmission.trackActiveRepair(childThreadId, (id) =>
+                    isActiveRepairThread(threadManagement.getThreadShell, ThreadId.make(id)),
+                  );
+                }
               }
               const childRunEvent = result.storedEvents.find(
                 (stored) =>

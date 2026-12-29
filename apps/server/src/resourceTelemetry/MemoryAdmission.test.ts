@@ -5,6 +5,7 @@ import { AutomatedStartMemoryGuard } from "@t3tools/contracts/hostMemory";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -13,6 +14,7 @@ import { parseVmStat } from "./HostResources.ts";
 import {
   describeMemoryShortage,
   isBelowMemoryHardFloor,
+  makeRepairStartGate,
   MemoryAdmission,
   type MemorySample,
   MemorySample as MemorySampleSchema,
@@ -310,6 +312,62 @@ describe("MemoryAdmission", () => {
         layerFromSample(normalDaySample).pipe(Layer.provide(ServerSettings.layerTest())),
       ),
     ),
+  );
+
+  it.effect(
+    "repair start gate retains bound holders fail-closed on lookup failures and tracks healthy-memory repairs",
+    () =>
+      Effect.gen(function* () {
+        const gate = yield* makeRepairStartGate;
+        const mode = yield* Ref.make<"active" | "fail" | "die" | "inactive">("active");
+        const check = () =>
+          Ref.get(mode).pipe(
+            Effect.flatMap((state) =>
+              state === "fail"
+                ? Effect.fail("projection offline")
+                : state === "die"
+                  ? Effect.die(new Error("unexpected projection defect"))
+                  : Effect.succeed(state === "active"),
+            ),
+          );
+
+        const claim1 = yield* gate.claimRepairStart({ isStillActive: check });
+        assert.strictEqual(claim1.admitted, true);
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        yield* claim1.bind("thread:repair-1");
+
+        // Typed error on liveness lookup must retain the holder fail-closed.
+        yield* Ref.set(mode, "fail");
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+
+        // Untyped defect on liveness lookup must also retain the holder fail-closed.
+        yield* Ref.set(mode, "die");
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+
+        // Once lookup confirms inactivity, the slot opens again.
+        yield* Ref.set(mode, "inactive");
+        assert.strictEqual(yield* gate.isRepairBusy, false);
+        const claim2 = yield* gate.claimRepairStart();
+        assert.strictEqual(claim2.admitted, true);
+        yield* claim2.release;
+
+        // Healthy-memory repairs tracked via trackActiveRepair keep busy until every tracked repair finishes.
+        const activeA = yield* Ref.make(true);
+        const activeB = yield* Ref.make(true);
+        yield* gate.trackActiveRepair("thread:healthy-a", () => Ref.get(activeA));
+        yield* gate.trackActiveRepair("thread:healthy-b", () => Ref.get(activeB));
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        yield* Ref.set(activeA, false);
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+        yield* Ref.set(activeB, false);
+        assert.strictEqual(yield* gate.isRepairBusy, false);
+        const claim3 = yield* gate.claimRepairStart();
+        assert.strictEqual(claim3.admitted, true);
+        yield* claim3.release;
+      }),
   );
 
   it.live("the device host script prints a sample of the machine it runs on", () =>

@@ -5125,6 +5125,59 @@ describe("OrchestratorMcpService provider resolution", () => {
           ).pipe(Effect.flip);
           assert.equal(refused.code, "memory_short");
         }).pipe(Effect.provide(MemoryAdmission.layerTest(hardFloorShortage)));
+
+        // Active-thread lookup failures retain the bound repair holder fail-closed.
+        yield* Effect.gen(function* () {
+          const admission = yield* MemoryAdmission.MemoryAdmission;
+          const state = yield* Ref.make<"running" | "error" | "idle">("running");
+          const getThreadShell = (threadId: ThreadId) =>
+            Ref.get(state).pipe(
+              Effect.flatMap((current) =>
+                current === "error"
+                  ? Effect.fail("projection read failed")
+                  : Effect.succeed(
+                      current === "running"
+                        ? ({
+                            id: threadId,
+                            activeRunId: RunId.make("run:repair-1"),
+                            status: "running",
+                          } as unknown as OrchestrationV2ThreadShell)
+                        : ({
+                            id: threadId,
+                            activeRunId: null,
+                            status: "idle",
+                          } as unknown as OrchestrationV2ThreadShell),
+                    ),
+              ),
+            );
+          const check = (id: string) =>
+            OrchestratorMcpService.isActiveRepairThread(getThreadShell, ThreadId.make(id));
+
+          const first = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "incident",
+            check,
+          );
+          yield* first!.bind("thread:repair-fail-closed");
+
+          yield* Ref.set(state, "error");
+          assert.isTrue(yield* check("thread:repair-fail-closed"));
+          const refusedOnError = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "broken_main",
+            check,
+          ).pipe(Effect.flip);
+          assert.equal(refusedOnError.code, "memory_short");
+
+          yield* Ref.set(state, "idle");
+          const second = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "broken_main",
+            check,
+          );
+          assert.isTrue(second!.admitted);
+          yield* second!.release;
+        }).pipe(Effect.provide(MemoryAdmission.layerTest(memoryShortage)));
       }),
   );
 

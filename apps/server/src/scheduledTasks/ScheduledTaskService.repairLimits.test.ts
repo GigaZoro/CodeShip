@@ -41,6 +41,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import * as AutoQuotaRoutingModule from "../orchestration-v2/AutoQuotaRouting.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -413,14 +414,17 @@ const makeHarness = (options?: {
       },
     ];
 
-    const memoryLayer = Layer.succeed(
-      MemoryAdmission.MemoryAdmission,
-      MemoryAdmission.MemoryAdmission.of({
-        shortage: Ref.get(memoryRef),
-        shortageOn: () => Ref.get(memoryRef),
-        largestHolder: Effect.succeed({ pid: 42, bytes: 8 * GIB, name: "node" }),
-      }),
-    );
+    const { claimRepairStart, trackActiveRepair, isRepairBusy } =
+      yield* MemoryAdmission.makeRepairStartGate;
+    const memoryAdmission = MemoryAdmission.MemoryAdmission.of({
+      shortage: Ref.get(memoryRef),
+      shortageOn: () => Ref.get(memoryRef),
+      largestHolder: Effect.succeed({ pid: 42, bytes: 8 * GIB, name: "node" }),
+      claimRepairStart,
+      trackActiveRepair,
+      isRepairBusy,
+    });
+    const memoryLayer = Layer.succeed(MemoryAdmission.MemoryAdmission, memoryAdmission);
 
     const runConditionLayer = Layer.mock(RunConditionCheck.RunConditionCheck)({
       run: (input) =>
@@ -430,11 +434,13 @@ const makeHarness = (options?: {
         ]).pipe(Effect.andThen(Ref.get(checkResultRef))),
     });
 
+    const launchSeqRef = yield* Ref.make(0);
     const threadLaunchLayer = Layer.mock(ThreadLaunchService.ThreadLaunchService)({
       isNonGitProject: () => Effect.succeed(false),
       launch: (input) =>
         Effect.gen(function* () {
-          const threadId = input.threadId ?? ThreadId.make(`thread:${input.title}`);
+          const seq = yield* Ref.updateAndGet(launchSeqRef, (n) => n + 1);
+          const threadId = input.threadId ?? ThreadId.make(`thread:${input.title}#${seq}`);
           yield* Ref.update(launchedRef, (items) => [
             ...items,
             {
@@ -551,6 +557,7 @@ const makeHarness = (options?: {
         serviceDeps,
         ScheduledTaskService.layer.pipe(Layer.provide(serviceDeps)),
       ),
+      memoryAdmission,
       memoryRef,
       providersRef,
       activeThreadsRef,
@@ -2094,6 +2101,419 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           const firstRuns = yield* Fiber.join(firstDone);
           expect(firstRuns[0]).toMatchObject({ outcome: "succeeded" });
           expect(yield* Ref.get(harness.launchedRef)).toHaveLength(1);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "rechecks usage after async promptFile fetch for ordinary, repair, and runCondition+promptFile tasks",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeCodexProvider(CODEX_A, {
+            checkedAt: BASE_TIME,
+            sessionPercent: 20,
+            weeklyPercent: 20,
+          }),
+        ]);
+        const gateRef = yield* Ref.make<{
+          readonly started: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+        } | null>(null);
+        const promptFiles = Layer.mock(PromptFileReader.PromptFileReader)({
+          read: ({ path }) =>
+            Effect.gen(function* () {
+              const gate = yield* Ref.get(gateRef);
+              if (gate !== null) {
+                yield* Deferred.succeed(gate.started, undefined);
+                yield* Deferred.await(gate.release);
+              }
+              return { text: `Prompt from ${path}`, ref: "HEAD", commit: "a".repeat(40) };
+            }),
+        });
+        const harness = yield* makeHarness({ providers: providersRef, promptFiles });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+          // 1. Ordinary promptFile task: usage rises 20% -> 90% (reserve) during fetch -> usage_limited.
+          const { task: ordinary } = yield* service.upsert(
+            yield* makeTaskInput("Ordinary promptFile drift", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              promptFile: "automations/ordinary.md",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const gate1 = {
+            started: yield* Deferred.make<void>(),
+            release: yield* Deferred.make<void>(),
+          };
+          yield* Ref.set(gateRef, gate1);
+          const done1 = yield* Effect.forkChild(finishedRuns(service, ordinary.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          yield* Deferred.await(gate1.started);
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 90,
+              weeklyPercent: 20,
+              usageAllowed: true,
+            }),
+          ]);
+          yield* Deferred.succeed(gate1.release, undefined);
+          expect((yield* Fiber.join(done1))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "usage_limited",
+          });
+
+          // 2. Repair promptFile task: starts in reserve (90%), drops to 100% during fetch -> usage_limited.
+          const { task: repair } = yield* service.upsert(
+            yield* makeTaskInput("Repair promptFile drift", {
+              schedule: { type: "once", runAt: "2026-11-10T12:01:05.000Z" },
+              capExemption: "incident",
+              promptFile: "automations/repair.md",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const gate2 = {
+            started: yield* Deferred.make<void>(),
+            release: yield* Deferred.make<void>(),
+          };
+          yield* Ref.set(gateRef, gate2);
+          const done2 = yield* Effect.forkChild(finishedRuns(service, repair.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          yield* Deferred.await(gate2.started);
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 100,
+              weeklyPercent: 20,
+              usageAllowed: false,
+            }),
+          ]);
+          yield* Deferred.succeed(gate2.release, undefined);
+          expect((yield* Fiber.join(done2))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "usage_limited",
+          });
+
+          // 3. Task with BOTH runCondition and promptFile: usage rises 20% -> 90% during fetch -> usage_limited.
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 20,
+              weeklyPercent: 20,
+            }),
+          ]);
+          yield* Ref.set(gateRef, null);
+          const { task: checkedPrompt } = yield* service.upsert(
+            yield* makeTaskInput("Checked promptFile drift", {
+              schedule: { type: "once", runAt: "2026-11-10T12:01:40.000Z" },
+              runCondition: { command: "node check.mjs", timeoutSeconds: 30 },
+              promptFile: "automations/checked.md",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const gate3 = {
+            started: yield* Deferred.make<void>(),
+            release: yield* Deferred.make<void>(),
+          };
+          yield* Ref.set(gateRef, gate3);
+          const done3 = yield* Effect.forkChild(finishedRuns(service, checkedPrompt.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          yield* Deferred.await(gate3.started);
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 90,
+              weeklyPercent: 20,
+              usageAllowed: true,
+            }),
+          ]);
+          yield* Deferred.succeed(gate3.release, undefined);
+          expect((yield* Fiber.join(done3))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "usage_limited",
+          });
+          expect(yield* Ref.get(harness.launchedRef)).toEqual([]);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "prevents a recurring repair task with maxLiveRuns > 1 from overlapping itself under memory reserve, usage reserve, and machine_full",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeCodexProvider(CODEX_A, {
+            checkedAt: BASE_TIME,
+            sessionPercent: 20,
+            weeklyPercent: 20,
+          }),
+        ]);
+        const activeThreadsRef = yield* Ref.make<ReadonlySet<ThreadId>>(new Set());
+        const machineFullRef = yield* Ref.make(false);
+        const repoAdmission = RepoConcurrencyAdmission.layerTest({
+          check: (input) =>
+            Ref.get(machineFullRef).pipe(
+              Effect.map((full) =>
+                full && !input.allowOverMachineSeats
+                  ? {
+                      allowed: false,
+                      activeCount: 1,
+                      requestedCount: 1,
+                      limit: 1,
+                      repoKey: null,
+                      breakdown: [],
+                      gateFailure: "machine_full" as const,
+                    }
+                  : {
+                      allowed: true,
+                      activeCount: 1,
+                      requestedCount: 1,
+                      limit: 1,
+                      repoKey: null,
+                      breakdown: [],
+                    },
+              ),
+            ),
+        });
+        const harness = yield* makeHarness({
+          memory: memoryRef,
+          providers: providersRef,
+          activeThreads: activeThreadsRef,
+          repoAdmission,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task: recurring } = yield* service.upsert(
+            yield* makeTaskInput("Recurring Self-Overlap Repair", {
+              schedule: { type: "interval", everyMs: 60_000 },
+              capExemption: "incident",
+              maxLiveRuns: 2,
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+
+          // Run 1 starts under memory reserve; mark its thread active.
+          const r1 = yield* Effect.forkChild(finishedRuns(service, recurring.id, 1));
+          yield* TestClock.adjust("65 seconds");
+          expect((yield* Fiber.join(r1))[0]).toMatchObject({ outcome: "succeeded" });
+          const thread1 = (yield* Ref.get(harness.launchedRef))[0]!.threadId;
+          yield* Ref.set(activeThreadsRef, new Set([thread1]));
+
+          // Run 2 under memory reserve while Run 1 is still active -> skipped with memory.
+          const r2 = yield* Effect.forkChild(finishedRuns(service, recurring.id, 2));
+          yield* TestClock.adjust("65 seconds");
+          expect((yield* Fiber.join(r2))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+
+          // Memory recovers, usage enters reserve (90%) while Run 1 is still active -> usage_limited.
+          yield* Ref.set(memoryRef, null);
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 90,
+              weeklyPercent: 20,
+              usageAllowed: true,
+            }),
+          ]);
+          const r3 = yield* Effect.forkChild(finishedRuns(service, recurring.id, 3));
+          yield* TestClock.adjust("65 seconds");
+          expect((yield* Fiber.join(r3))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "usage_limited",
+          });
+
+          // Usage recovers, machine seats fill while Run 1 is still active -> machine_full.
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 20,
+              weeklyPercent: 20,
+            }),
+          ]);
+          yield* Ref.set(machineFullRef, true);
+          const r4 = yield* Effect.forkChild(finishedRuns(service, recurring.id, 4));
+          yield* TestClock.adjust("65 seconds");
+          expect((yield* Fiber.join(r4))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "machine_full",
+          });
+          expect(yield* Ref.get(harness.launchedRef)).toHaveLength(1);
+
+          // Once Run 1 finishes, the recurring repair is allowed to launch again under memory reserve.
+          yield* Ref.set(machineFullRef, false);
+          yield* Ref.set(memoryRef, MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+          yield* Ref.set(activeThreadsRef, new Set());
+          const r5 = yield* Effect.forkChild(finishedRuns(service, recurring.id, 5));
+          yield* TestClock.adjust("65 seconds");
+          expect((yield* Fiber.join(r5))[0]).toMatchObject({ outcome: "succeeded" });
+          expect(yield* Ref.get(harness.launchedRef)).toHaveLength(2);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "shares one machine-wide repair memory reservation across ScheduledTaskService and MCP delegation in both directions",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+        const activeThreadsRef = yield* Ref.make<ReadonlySet<ThreadId>>(new Set());
+        const gateRef = yield* Ref.make<{
+          readonly started: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+        } | null>(null);
+        const promptFiles = Layer.mock(PromptFileReader.PromptFileReader)({
+          read: ({ path }) =>
+            Effect.gen(function* () {
+              const gate = yield* Ref.get(gateRef);
+              if (gate !== null) {
+                yield* Deferred.succeed(gate.started, undefined);
+                yield* Deferred.await(gate.release);
+              }
+              return { text: `Prompt from ${path}`, ref: "HEAD", commit: "a".repeat(40) };
+            }),
+        });
+        const harness = yield* makeHarness({
+          memory: memoryRef,
+          activeThreads: activeThreadsRef,
+          promptFiles,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+          // Direction 1 (MCP -> Scheduled): MCP holds repair slot (starting & bound) -> scheduled repair skips with memory.
+          const mcpActive = yield* Ref.make(true);
+          const mcpClaim = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "incident",
+            () => Ref.get(mcpActive),
+          );
+          expect(mcpClaim?.admitted).toBe(true);
+
+          const { task: scheduled1 } = yield* service.upsert(
+            yield* makeTaskInput("Scheduled Repair Blocked By MCP", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              capExemption: "broken_main",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const s1SkippedWhileStarting = yield* Effect.forkChild(
+            finishedRuns(service, scheduled1.id, 1),
+          );
+          yield* TestClock.adjust("35 seconds");
+          expect((yield* Fiber.join(s1SkippedWhileStarting))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+
+          // Bind MCP claim to an active thread; scheduled retry still skips with memory.
+          yield* mcpClaim!.bind("thread:mcp-repair-1");
+          const s1SkippedWhileBound = yield* Effect.forkChild(
+            finishedRuns(service, scheduled1.id, 2),
+          );
+          yield* TestClock.adjust("5 minutes");
+          expect((yield* Fiber.join(s1SkippedWhileBound))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "memory",
+          });
+
+          // Once MCP thread completes, scheduled repair succeeds.
+          yield* Ref.set(mcpActive, false);
+          const s1Succeeded = yield* Effect.forkChild(finishedRuns(service, scheduled1.id, 3));
+          yield* TestClock.adjust("5 minutes");
+          expect((yield* Fiber.join(s1Succeeded))[0]).toMatchObject({ outcome: "succeeded" });
+
+          // Direction 2 (Scheduled -> MCP): Scheduled promptFile repair is starting -> MCP is refused with memory_short.
+          const { task: scheduled2 } = yield* service.upsert(
+            yield* makeTaskInput("Scheduled PromptFile Blocks MCP", {
+              schedule: { type: "once", runAt: "2026-11-10T12:11:30.000Z" },
+              capExemption: "incident",
+              promptFile: "automations/scheduled-blocks-mcp.md",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const gate = {
+            started: yield* Deferred.make<void>(),
+            release: yield* Deferred.make<void>(),
+          };
+          yield* Ref.set(gateRef, gate);
+          const s2Done = yield* Effect.forkChild(finishedRuns(service, scheduled2.id, 1));
+          yield* TestClock.adjust("70 seconds");
+          yield* Deferred.await(gate.started);
+
+          const mcpRefusedWhileStarting = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "incident",
+          ).pipe(Effect.flip);
+          expect(mcpRefusedWhileStarting.code).toBe("memory_short");
+
+          // Let scheduled repair finish launching and mark its thread active -> MCP is still refused.
+          yield* Deferred.succeed(gate.release, undefined);
+          expect((yield* Fiber.join(s2Done))[0]).toMatchObject({ outcome: "succeeded" });
+          const launched2 = (yield* Ref.get(harness.launchedRef)).find(
+            (item) => item.title === "Scheduled PromptFile Blocks MCP",
+          )!;
+          yield* Ref.set(activeThreadsRef, new Set([launched2.threadId]));
+          const mcpRefusedWhileBound = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "broken_main",
+          ).pipe(Effect.flip);
+          expect(mcpRefusedWhileBound.code).toBe("memory_short");
+
+          // Once scheduled thread finishes, MCP is admitted again.
+          yield* Ref.set(activeThreadsRef, new Set());
+          const mcpAdmittedAfterScheduled =
+            yield* OrchestratorMcpService.requireMemoryForDelegation(
+              harness.memoryAdmission,
+              "broken_main",
+            );
+          expect(mcpAdmittedAfterScheduled?.admitted).toBe(true);
+          yield* mcpAdmittedAfterScheduled!.release;
+
+          // Direction 3 (Healthy-to-short transition): Scheduled repair starts under healthy memory,
+          // then memory drops into reserve while active -> MCP is refused until it finishes.
+          yield* Ref.set(gateRef, null);
+          yield* Ref.set(memoryRef, null);
+          const { task: scheduledHealthy } = yield* service.upsert(
+            yield* makeTaskInput("Healthy Start Then Short Memory", {
+              schedule: { type: "once", runAt: "2026-11-10T12:12:30.000Z" },
+              capExemption: "incident",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const s3Done = yield* Effect.forkChild(finishedRuns(service, scheduledHealthy.id, 1));
+          yield* TestClock.adjust("70 seconds");
+          expect((yield* Fiber.join(s3Done))[0]).toMatchObject({ outcome: "succeeded" });
+          const launched3 = (yield* Ref.get(harness.launchedRef)).find(
+            (item) => item.title === "Healthy Start Then Short Memory",
+          )!;
+          yield* Ref.set(activeThreadsRef, new Set([launched3.threadId]));
+          yield* Ref.set(memoryRef, MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+
+          const mcpRefusedAfterTransition =
+            yield* OrchestratorMcpService.requireMemoryForDelegation(
+              harness.memoryAdmission,
+              "incident",
+            ).pipe(Effect.flip);
+          expect(mcpRefusedAfterTransition.code).toBe("memory_short");
+
+          yield* Ref.set(activeThreadsRef, new Set());
+          const mcpAdmittedAfterHealthy = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            harness.memoryAdmission,
+            "incident",
+          );
+          expect(mcpAdmittedAfterHealthy?.admitted).toBe(true);
+          yield* mcpAdmittedAfterHealthy!.release;
         }).pipe(Effect.provide(harness.layer));
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );

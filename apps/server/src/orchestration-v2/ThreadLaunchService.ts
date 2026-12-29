@@ -2307,6 +2307,9 @@ const make = Effect.gen(function* () {
                 ...(message.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: message.scheduledTaskId }),
+                ...(message.allowUsageReserve === undefined
+                  ? {}
+                  : { allowUsageReserve: message.allowUsageReserve }),
                 ...(message.context ? { context: message.context } : {}),
                 ...(run.outputSchema === undefined ? {} : { outputSchema: run.outputSchema }),
               },

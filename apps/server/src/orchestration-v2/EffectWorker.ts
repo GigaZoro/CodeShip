@@ -456,6 +456,9 @@ export const layerExecutor: Layer.Layer<
                         ...(message.scheduledTaskId === undefined
                           ? {}
                           : { scheduledTaskId: message.scheduledTaskId }),
+                        ...(message.allowUsageReserve === undefined
+                          ? {}
+                          : { allowUsageReserve: message.allowUsageReserve }),
                         ...(message.senderThreadId === undefined
                           ? {}
                           : { senderThreadId: message.senderThreadId }),

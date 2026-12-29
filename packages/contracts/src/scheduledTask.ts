@@ -883,7 +883,10 @@ export const ScheduledTask = Schema.Struct({
 });
 export type ScheduledTask = typeof ScheduledTask.Type;
 
-export const ScheduledTaskListInput = Schema.Struct({});
+export const ScheduledTaskListInput = Schema.Struct({
+  /** Clients that understand `noModel: true` pass `true`; legacy clients omit it so they cannot relay no-model tasks. */
+  supportsNoModel: Schema.optional(Schema.Boolean),
+});
 export type ScheduledTaskListInput = typeof ScheduledTaskListInput.Type;
 
 export const ScheduledTaskListResult = Schema.Struct({

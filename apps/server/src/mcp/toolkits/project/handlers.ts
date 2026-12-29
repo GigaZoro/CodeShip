@@ -1286,6 +1286,20 @@ const launchThread =
         const thread = result.projection.thread;
         if (repairMemoryClaim?.admitted) {
           yield* repairMemoryClaim.bind(thread.id);
+        } else if (
+          !replaying &&
+          queuedReason === undefined &&
+          (input.capExemption === "broken_main" || input.capExemption === "incident")
+        ) {
+          const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
+          if (memoryAdmission.trackActiveRepair !== undefined) {
+            yield* memoryAdmission.trackActiveRepair(thread.id, (id) =>
+              OrchestrationMcp.isActiveRepairThread(
+                context.threads.getThreadShell,
+                ThreadId.make(id),
+              ),
+            );
+          }
         }
         // A concurrent request can accept the key after the shell lookup.
         if (claim !== undefined || input.clientRequestId !== undefined)

@@ -2423,6 +2423,8 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
   scheduledTaskId: Schema.optional(ScheduledTaskId),
+  /** Preserves scheduled usage-reserve policy across queued dispatch and retry. */
+  allowUsageReserve: Schema.optional(Schema.Boolean),
   /** A message that named no model; it runs on the thread's selection at start. */
   followsThreadSelection: Schema.optional(Schema.Literal(true)),
   senderThreadId: Schema.optional(ThreadId),
@@ -5482,7 +5484,7 @@ type LaunchCommand =
         readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
       };
       /** Server-only: false holds ordinary scheduled turns out of the repair usage reserve. */
-      readonly allowUsageReserve?: boolean;
+      readonly allowUsageReserve?: boolean | undefined;
     })
   | (Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }> & {
       /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
@@ -5584,7 +5586,7 @@ export type OrchestrationV2ServerCommand =
             readonly crossProviderFailoverFrom?: ProviderInstanceId;
             readonly launchAlreadyRouted?: true;
             /** Server-only: false holds ordinary scheduled launches out of the repair usage reserve. */
-            readonly allowUsageReserve?: boolean;
+            readonly allowUsageReserve?: boolean | undefined;
             readonly routingConstraints?: AutoRoutingConstraints;
             readonly autoRoute?: AutoRouteDecision;
             readonly degradedReason?: AutoRoutingDegradationReason;

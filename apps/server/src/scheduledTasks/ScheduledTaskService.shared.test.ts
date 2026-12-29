@@ -3907,6 +3907,81 @@ it.effect("a linked machine gets this machine's stored copies, minus those that 
         expect(
           (yield* service.list()).tasks.find((task) => task.id === "scheduled-task:no-model-root"),
         ).toMatchObject({ noModel: true, workspaceStrategy: { type: "root" } });
+
+        // Same-revision completion enforces noModel invariants (requires runCondition, forces root workspace).
+        const sameRevId = "scheduled-task:same-rev-no-model" as ScheduledTaskId;
+        const repoShared = {
+          ...sharedCleanup!.shared,
+          project: {
+            type: "repository" as const,
+            canonicalKey: "github.com/acme/repo",
+            title: "Repo",
+          },
+        };
+        yield* service.applyShared({
+          type: "upsert",
+          task: {
+            ...sharedCleanup!,
+            id: sameRevId,
+            shared: repoShared,
+            runCondition: null,
+            noModel: false,
+            workspaceStrategy: { type: "worktree", baseRef: "origin/main" },
+          },
+        });
+        const sameRevMissingCondition = yield* service
+          .applyShared({
+            type: "upsert",
+            task: {
+              ...sharedCleanup!,
+              id: sameRevId,
+              shared: repoShared,
+              runCondition: null,
+              noModel: true,
+              workspaceStrategy: { type: "worktree", baseRef: "origin/main" },
+            },
+          })
+          .pipe(Effect.flip);
+        expect(sameRevMissingCondition.message).toContain("runCondition");
+        expect((yield* service.list()).tasks.find((task) => task.id === sameRevId)).toMatchObject({
+          runCondition: null,
+          workspaceStrategy: { type: "worktree" },
+        });
+        const sameRevCompleted = yield* service.applyShared({
+          type: "upsert",
+          task: {
+            ...sharedCleanup!,
+            id: sameRevId,
+            shared: repoShared,
+            runCondition: { command: "node ~/cleanup.mjs", timeoutSeconds: 60 },
+            noModel: true,
+            workspaceStrategy: { type: "worktree", baseRef: "origin/main" },
+          },
+        });
+        expect(sameRevCompleted.outcome).toBe("applied");
+        expect((yield* service.list()).tasks.find((task) => task.id === sameRevId)).toMatchObject({
+          noModel: true,
+          runCondition: { command: "node ~/cleanup.mjs", timeoutSeconds: 60 },
+          workspaceStrategy: { type: "root" },
+        });
+
+        // Subscription source negotiates supportsNoModel so legacy WS clients never see/relay noModel tasks.
+        const legacySub = yield* service
+          .subscribeList({ supportsNoModel: false })
+          .pipe(Stream.runHead);
+        const capableSub = yield* service
+          .subscribeList({ supportsNoModel: true })
+          .pipe(Stream.runHead);
+        expect(legacySub._tag).toBe("Some");
+        expect(capableSub._tag).toBe("Some");
+        if (legacySub._tag === "Some" && capableSub._tag === "Some") {
+          expect(legacySub.value.tasks.map((task) => task.id)).not.toContain(
+            "scheduled-task:no-model-cleanup",
+          );
+          expect(capableSub.value.tasks.map((task) => task.id)).toContain(
+            "scheduled-task:no-model-cleanup",
+          );
+        }
       }),
     [repoProject, plainProject],
     { settings: { scheduledTaskModelSelection: { instanceId: "codex", model: "gpt-5.5" } } },

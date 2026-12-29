@@ -2439,6 +2439,7 @@ export function createServerEnvironmentAtoms<R, E>(
     scheduledTasksLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:scheduled-tasks:live",
       tag: WS_METHODS.scheduledTasksSubscribe,
+      prepareInput: (input) => ({ supportsNoModel: true, ...input }),
     }),
     // The tasks as stored now: the live list may not have caught up with a change that just
     // failed an edit, and a form must restart from what is stored, not from what it last saw.
@@ -2449,11 +2450,10 @@ export function createServerEnvironmentAtoms<R, E>(
         _registry,
         environmentId,
       ) {
-        const first = yield* subscribe(WS_METHODS.scheduledTasksSubscribe, input).pipe(
-          Stream.runHead,
-          Effect.timeoutOption("10 seconds"),
-          Effect.map(Option.flatten),
-        );
+        const first = yield* subscribe(WS_METHODS.scheduledTasksSubscribe, {
+          supportsNoModel: true,
+          ...input,
+        }).pipe(Stream.runHead, Effect.timeoutOption("10 seconds"), Effect.map(Option.flatten));
         if (Option.isNone(first)) {
           return yield* new EnvironmentRpcUnavailableError({
             environmentId,

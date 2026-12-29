@@ -2567,8 +2567,10 @@ export const layerWsRpc = (
         [WS_METHODS.workflowsSaveDefinition]: (input) =>
           workflowDefinitions.save(input.name, input.source),
         [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
-        [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
-          scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
+        [WS_METHODS.scheduledTasksSubscribe]: (input) =>
+          scheduledTasks
+            .subscribeList({ supportsNoModel: input.supportsNoModel === true })
+            .pipe(Stream.map(withVisibleWebhookUrls)),
         [WS_METHODS.scheduledTasksSubscribeLinked]: (_input) => linkedScheduledTasks.subscribe(),
         [WS_METHODS.scheduledTasksStats]: (input) => scheduledTaskStats.stats(input),
         [WS_METHODS.monitoringOverview]: (input) => monitoring.overview(input),

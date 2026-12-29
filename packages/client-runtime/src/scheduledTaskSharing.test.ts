@@ -194,25 +194,65 @@ describe("planSharedScheduledTaskSync", () => {
     ]);
   });
 
-  it("gates noModel: true shared copies on supportsNoModel and restores noModel at the same revision", () => {
-    const source = { ...shared("1"), noModel: true };
+  it("gates noModel: true shared copies on supportsNoModel, preserves invariants, and restores noModel at the same revision", () => {
+    const runCondition = { command: "node ~/cleanup.mjs", timeoutSeconds: 60 };
+    const source = {
+      ...shared("1"),
+      noModel: true,
+      runCondition,
+      workspaceStrategy: { type: "root" as const },
+    };
     // Older peer lacking supportsNoModel never receives a noModel: true task (never falls open to LLM chat).
     expect(planSharedScheduledTaskSync([snap(A, [source]), snap(B)])).toEqual([]);
-    // Capable peer receives noModel: true.
+    // Capable peer receives noModel: true with root workspaceStrategy.
     expect(
       planSharedScheduledTaskSync([
         { ...snap(A, [source]), supportsNoModel: true },
         { ...snap(B), supportsNoModel: true },
       ]),
-    ).toMatchObject([{ environmentId: B, input: { type: "upsert", task: { noModel: true } } }]);
-    // Same-revision completion restores noModel: true on an upgraded peer without erasing it on A.
-    const legacy = { ...source, noModel: false };
+    ).toMatchObject([
+      {
+        environmentId: B,
+        input: {
+          type: "upsert",
+          task: { noModel: true, runCondition, workspaceStrategy: { type: "root" } },
+        },
+      },
+    ]);
+    // An invalid noModel: true task missing runCondition is never shipped even to capable peers.
+    const invalidNoModel = {
+      ...shared("1"),
+      noModel: true,
+      runCondition: null,
+      workspaceStrategy: { type: "worktree" as const, baseRef: "origin/main" },
+    };
+    expect(
+      planSharedScheduledTaskSync([
+        { ...snap(A, [invalidNoModel]), supportsNoModel: true },
+        { ...snap(B), supportsNoModel: true },
+      ]),
+    ).toEqual([]);
+    // Same-revision completion restores noModel: true, runCondition, and root workspaceStrategy together.
+    const legacy = {
+      ...shared("1"),
+      noModel: false,
+      runCondition: null,
+      workspaceStrategy: { type: "worktree" as const, baseRef: "origin/main" },
+    };
     expect(
       planSharedScheduledTaskSync([
         { ...snap(B, [legacy]), supportsNoModel: true },
         { ...snap(A, [source]), supportsNoModel: true },
       ]),
-    ).toMatchObject([{ environmentId: B, input: { type: "upsert", task: { noModel: true } } }]);
+    ).toMatchObject([
+      {
+        environmentId: B,
+        input: {
+          type: "upsert",
+          task: { noModel: true, runCondition, workspaceStrategy: { type: "root" } },
+        },
+      },
+    ]);
   });
 
   it.each([

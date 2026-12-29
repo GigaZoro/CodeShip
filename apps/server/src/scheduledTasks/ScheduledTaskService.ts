@@ -551,9 +551,9 @@ const encodeDescriptionJson = Schema.encodeSync(DescriptionJson);
 const decodeScheduleJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.schedule),
 );
-const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(ScheduledTask.fields.workspaceStrategy),
-);
+const WorkspaceStrategyJson = Schema.fromJsonString(ScheduledTask.fields.workspaceStrategy);
+const decodeWorkspaceStrategyJson = Schema.decodeUnknownEffect(WorkspaceStrategyJson);
+const encodeWorkspaceStrategyJson = Schema.encodeSync(WorkspaceStrategyJson);
 const decodeModelSelectionJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.modelSelection),
 );
@@ -808,8 +808,15 @@ interface ScheduledFire {
   readonly catchUp: boolean;
   /** What the task's run condition answered for this occurrence. */
   readonly check?: ScheduledTaskRunCheck;
+  /** Full run-condition context when a check ran before prompt-file prefetch. */
+  readonly checked?: CheckedOccurrence;
   /** How the machines sharing a one-machine task name this occurrence (`occurrenceSlot`). */
   readonly oneMachineSlot?: string;
+  /** Machine-wide repair memory reservation claimed for this occurrence's start. */
+  readonly repairMemoryClaim?: {
+    current: MemoryAdmission.RepairMemoryStartClaim | null;
+    handedToBackground?: boolean;
+  };
 }
 
 interface RunCheckInProgress {
@@ -865,8 +872,11 @@ export class ScheduledTaskService extends Context.Service<
   {
     readonly list: (options?: {
       readonly resolveModels?: boolean;
+      readonly supportsNoModel?: boolean;
     }) => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
-    readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
+    readonly subscribeList: (options?: {
+      readonly supportsNoModel?: boolean;
+    }) => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
     /** Signals that a task may have changed, without reading the list. Subscribes in the scope. */
     readonly subscribeChanges: Effect.Effect<Stream.Stream<void>, never, Scope.Scope>;
     readonly upsert: (
@@ -3719,9 +3729,24 @@ export const layer = Layer.effect(
           return { task: active, threadId: null, dispatchFailed: false, held: true } as const;
         });
         if (trigger !== "manual" && (yield* isUpdateDraining())) return yield* holdAutomaticStart;
+        // A prompt fetch can take minutes; recheck fleet pause, memory, and usage before routing.
+        const prefetched =
+          trigger === "scheduled" && active.promptFile != null ? yield* readPrompt : undefined;
+        const heldSinceCheck = yield* heldByFleetPause;
+        if (heldSinceCheck !== undefined) return heldSinceCheck;
+        if (fire !== undefined && prefetched !== undefined && Result.isSuccess(prefetched)) {
+          if (yield* skippedForMemory(active, fire, fire.checked)) {
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+          if (yield* skippedForUsage(active, fire, fire.checked)) {
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+        }
+        const ownsMemoryClaim = fire?.repairMemoryClaim?.current?.admitted === true;
         const allowUsageReserve =
           trigger === "scheduled"
-            ? isRepairExemption(active.capExemption) && !(yield* hasOtherBusyRepair(active.id))
+            ? isRepairExemption(active.capExemption) &&
+              !(yield* hasOtherBusyRepair(active.id, { ownsMemoryClaim }))
             : undefined;
         const selectTarget = Effect.gen(function* () {
           return active.threadId === null
@@ -3731,24 +3756,9 @@ export const layer = Layer.effect(
               }
             : { type: "bound" as const, threadId: ThreadId.make(active.threadId) };
         });
-        // A prompt fetch or account lookup can outlast the initial admission check.
-        const prefetched =
-          trigger === "scheduled" && active.promptFile != null ? yield* readPrompt : undefined;
         const automaticTarget = trigger === "manual" ? undefined : yield* selectTarget;
         if (automaticTarget !== undefined && !(yield* tryAdmitStart))
           return yield* holdAutomaticStart;
-        // A pause can land while a prompt file or account is fetched.
-        const heldSinceCheck = yield* heldByFleetPause;
-        if (heldSinceCheck !== undefined) return heldSinceCheck;
-        // The fetch can wait minutes for the network, and memory can go short meanwhile.
-        if (
-          fire !== undefined &&
-          prefetched !== undefined &&
-          Result.isSuccess(prefetched) &&
-          (yield* skippedForMemory(active, fire))
-        ) {
-          return { task: active, threadId: null, dispatchFailed: false };
-        }
         const scheduledFor =
           trigger === "scheduled" ? (fire?.scheduledFor ?? active.nextRunAt) : null;
         const started = {
@@ -4037,6 +4047,20 @@ export const layer = Layer.effect(
         )
           return yield* Effect.interrupt;
         const runSucceeded = result._tag === "Success";
+        if (runSucceeded && isRepairExemption(active.capExemption)) {
+          const launchedThreadId = result.value;
+          const isStillActive = () =>
+            workingRunsHere(active.id).pipe(
+              Effect.map((working) => working.includes(launchedThreadId)),
+              // Fail-closed: retain the repair reservation when thread liveness cannot be proven.
+              Effect.catchCause(() => Effect.succeed(true)),
+            );
+          if (fire?.repairMemoryClaim?.current?.admitted) {
+            yield* fire.repairMemoryClaim.current.bind(launchedThreadId, isStillActive);
+          } else if (memoryAdmission.trackActiveRepair !== undefined) {
+            yield* memoryAdmission.trackActiveRepair(launchedThreadId, isStillActive);
+          }
+        }
         if (webhook !== undefined && runSucceeded) yield* Ref.set(webhook.dispatched, true);
         const completedAt = yield* localNow;
         const failure = result._tag === "Failure" ? Cause.squash<unknown>(result.cause) : null;
@@ -4518,12 +4542,19 @@ export const layer = Layer.effect(
         ? Effect.succeed(true)
         : noModelOf(task.id).pipe(Effect.orElseSucceed(() => false));
 
-    const hasOtherBusyRepair = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
+    const hasOtherBusyRepair = Effect.fnUntraced(function* (
+      taskId: ScheduledTaskId,
+      options?: { readonly ownsMemoryClaim?: boolean },
+    ) {
       const active = yield* Ref.get(activeRepairStarts);
       for (const other of active) {
         if (other !== taskId) return true;
       }
-      return yield* hasOtherWorkingRepair(taskId);
+      if (yield* hasOtherWorkingRepair(taskId)) return true;
+      if (!options?.ownsMemoryClaim && memoryAdmission.isRepairBusy !== undefined) {
+        if (yield* memoryAdmission.isRepairBusy) return true;
+      }
+      return false;
     });
 
     const withSerializedRepairStart = <A, E, R>(
@@ -4559,7 +4590,20 @@ export const layer = Layer.effect(
       if (!MemoryAdmission.isBelowMemoryHardFloor(shortage)) {
         if (yield* isNoModelTask(task)) return false;
         const exemption = yield* resolveExemption(task);
-        if (isRepairExemption(exemption) && !(yield* hasOtherBusyRepair(task.id))) return false;
+        if (isRepairExemption(exemption)) {
+          if (fire.repairMemoryClaim?.current?.admitted === true) return false;
+          if (!(yield* hasOtherBusyRepair(task.id))) {
+            if (memoryAdmission.claimRepairStart === undefined) return false;
+            const claim = yield* memoryAdmission.claimRepairStart();
+            if (claim.admitted) {
+              if (fire.repairMemoryClaim !== undefined) {
+                fire.repairMemoryClaim.current = claim;
+                return false;
+              }
+              yield* claim.release;
+            }
+          }
+        }
       }
       const now = yield* localNow;
       const { unmoved, details } = gateSkip(task, checked);
@@ -4625,12 +4669,16 @@ export const layer = Layer.effect(
         : { wakeThreadId: task.threadId }),
     });
 
-    const repoAdmissionInput = Effect.fnUntraced(function* (task: ScheduledTask) {
+    const repoAdmissionInput = Effect.fnUntraced(function* (
+      task: ScheduledTask,
+      fire: ScheduledFire,
+    ) {
       if (task.interactionMode === "plan" || passiveIntentOf(task.intent) !== undefined)
         return null;
       const exemption = yield* resolveExemption(task);
       if (isRepairExemption(exemption)) {
-        const otherBusy = yield* hasOtherBusyRepair(task.id);
+        const ownsMemoryClaim = fire.repairMemoryClaim?.current?.admitted === true;
+        const otherBusy = yield* hasOtherBusyRepair(task.id, { ownsMemoryClaim });
         return {
           projectId: task.projectId,
           exempt: true,
@@ -4787,7 +4835,7 @@ export const layer = Layer.effect(
     const skippedForRepoCapacity = Effect.fn("ScheduledTaskService.skippedForRepoCapacity")(
       function* (task: ScheduledTask, fire: ScheduledFire, checked?: CheckedOccurrence) {
         if (Option.isNone(repoConcurrencyAdmission)) return false;
-        const input = yield* repoAdmissionInput(task);
+        const input = yield* repoAdmissionInput(task, fire);
         if (input === null) return yield* skippedForPassiveResources(task, fire, checked);
         const decision = yield* repoConcurrencyAdmission.value.check(input);
         if (decision.allowed && !(yield* yieldsToCapacityRetry(task, input, decision))) {
@@ -4828,7 +4876,7 @@ export const layer = Layer.effect(
           yield* run();
           return;
         }
-        const input = yield* repoAdmissionInput(task);
+        const input = yield* repoAdmissionInput(task, fire);
         const holdIfDeferralFails = <E>(effect: Effect.Effect<boolean, E>) =>
           effect.pipe(
             Effect.catchCauseIf(
@@ -5024,8 +5072,10 @@ export const layer = Layer.effect(
         if (current === null) return false;
         if (current.noModel === true) return false;
         if (checked === undefined && current.runCondition != null) return false;
+        const ownsMemoryClaim = fire.repairMemoryClaim?.current?.admitted === true;
         const allowUsageReserve =
-          isRepairExemption(current.capExemption) && !(yield* hasOtherBusyRepair(current.id));
+          isRepairExemption(current.capExemption) &&
+          !(yield* hasOtherBusyRepair(current.id, { ownsMemoryClaim }));
         const block = yield* usageBlockFor(current, { cachedOnly: false, allowUsageReserve });
         if (block === null) return false;
         const now = yield* localNow;
@@ -5273,16 +5323,24 @@ export const layer = Layer.effect(
     hasOtherWorkingRepair = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
       const rows = yield* sql<{ readonly task_id: ScheduledTaskId }>`
         SELECT task_id FROM scheduled_task_cap_exemption
-        WHERE exemption IN ('broken_main', 'incident') AND task_id <> ${taskId}
+        WHERE exemption IN ('broken_main', 'incident')
       `.pipe(
         NodeSqliteClient.readOnly,
-        Effect.orElseSucceed(() => []),
+        // Fail-closed: if exempt tasks cannot be queried, assume a repair may already be active.
+        Effect.catchCause(() => Effect.succeed(null)),
       );
+      if (rows === null) return true;
       const inBackground = yield* Ref.get(backgroundRuns);
       const inActive = yield* Ref.get(activeRuns);
-      for (const { task_id: otherId } of rows) {
-        if (inBackground.has(otherId) || inActive.has(otherId)) return true;
-        const working = yield* workingRunsHere(otherId).pipe(Effect.orElseSucceed(() => []));
+      for (const { task_id: exemptId } of rows) {
+        // Exclude only this task's own current start reservation; any other task's in-flight start
+        // or any live thread (including an earlier run of this same task) blocks a second repair.
+        if (exemptId !== taskId && (inBackground.has(exemptId) || inActive.has(exemptId))) {
+          return true;
+        }
+        const working = yield* workingRunsHere(exemptId).pipe(
+          Effect.catchCause(() => Effect.succeed([ThreadId.make("unknown")])),
+        );
         if (working.length > 0) return true;
       }
       return false;
@@ -5561,18 +5619,30 @@ export const layer = Layer.effect(
         );
         if (unchanged.length > 0) {
           const checked = { condition, check, startedAt: checkStartedAt };
+          const repairMemoryClaim: NonNullable<ScheduledFire["repairMemoryClaim"]> = {
+            current: null,
+          };
+          const checkedFire: ScheduledFire = { ...fire, repairMemoryClaim };
           const launchAfterCheck = Effect.gen(function* () {
             // A check can take minutes. Recheck memory, then judge usage and capacity for the
             // first time. A check that found no work needed neither a model nor a chat seat.
-            if (yield* skippedForMemory(task, fire, checked)) return;
-            if (yield* skippedForUsage(task, fire, checked)) return;
+            if (yield* skippedForMemory(task, checkedFire, checked)) return;
+            if (yield* skippedForUsage(task, checkedFire, checked)) return;
             return yield* runWithRepoCapacitySlot(
               task,
-              fire,
-              () => runTask(task, "scheduled", undefined, { ...fire, check }),
+              checkedFire,
+              () => runTask(task, "scheduled", undefined, { ...checkedFire, check, checked }),
               checked,
             );
-          });
+          }).pipe(
+            Effect.ensuring(
+              Effect.suspend(() =>
+                repairMemoryClaim.current?.admitted
+                  ? repairMemoryClaim.current.release
+                  : Effect.void,
+              ),
+            ),
+          );
           if (isRepairExemption(yield* resolveExemption(task))) {
             return yield* withSerializedRepairStart(task.id, launchAfterCheck);
           }
@@ -5633,6 +5703,9 @@ export const layer = Layer.effect(
             : ([true, new Set(runs).add(task.id)] as const),
         );
         if (!claimed) return;
+        if (fire.repairMemoryClaim !== undefined) {
+          fire.repairMemoryClaim.handedToBackground = true;
+        }
         // `backgroundRuns` is already claimed before the outer `withSerializedRepairStart`
         // releases `repairStartLock`, so `hasOtherBusyRepair` blocks concurrent repairs without
         // holding `repairStartLock` across a slow `promptFile` network read.
@@ -5642,6 +5715,13 @@ export const layer = Layer.effect(
           ),
           Effect.ensuring(
             finishDrainCheck(task.id).pipe(
+              Effect.andThen(
+                Effect.suspend(() =>
+                  fire.repairMemoryClaim?.current?.admitted
+                    ? fire.repairMemoryClaim.current.release
+                    : Effect.void,
+                ),
+              ),
               Effect.andThen(
                 Ref.update(backgroundRuns, (runs) => {
                   const next = new Set(runs);
@@ -6295,7 +6375,15 @@ export const layer = Layer.effect(
           replaces: EnvironmentId | null,
           liveRunsElsewhere: SharedTaskPeerCheck.PeerCheckResult["liveRunsElsewhere"],
         ) {
-          const fire = { scheduledFor: occurrence, catchUp: catchingUp, oneMachineSlot: slot };
+          const repairMemoryClaim: NonNullable<ScheduledFire["repairMemoryClaim"]> = {
+            current: null,
+          };
+          const fire: ScheduledFire = {
+            scheduledFor: occurrence,
+            catchUp: catchingUp,
+            oneMachineSlot: slot,
+            repairMemoryClaim,
+          };
           // A held machine neither claims nor skips it, so a machine the pause left running may.
           if (yield* isFleetHeld) return;
           // The limit counts the task's runs that still work on every machine.
@@ -6333,7 +6421,15 @@ export const layer = Layer.effect(
               ),
             );
             return yield* startScheduledRun(shared, fire, { repoCapacityPrechecked: true });
-          });
+          }).pipe(
+            Effect.ensuring(
+              Effect.suspend(() =>
+                !repairMemoryClaim.handedToBackground && repairMemoryClaim.current?.admitted
+                  ? repairMemoryClaim.current.release
+                  : Effect.void,
+              ),
+            ),
+          );
           if (shared.runCondition == null && isRepairExemption(yield* resolveExemption(shared))) {
             return yield* withSerializedRepairStart(shared.id, claimAndStart);
           }
@@ -6415,9 +6511,13 @@ export const layer = Layer.effect(
             catchUp,
           );
         }
-        const fire = {
+        const repairMemoryClaim: NonNullable<ScheduledFire["repairMemoryClaim"]> = {
+          current: null,
+        };
+        const fire: ScheduledFire = {
           scheduledFor: task.nextRunAt,
           catchUp,
+          repairMemoryClaim,
           ...(task.schedule.type === "fixed_time" && task.nextRunAt !== null
             ? {
                 localFixedTime: {
@@ -6438,7 +6538,15 @@ export const layer = Layer.effect(
           if (yield* skippedForMemoryBeforeCheck(task, fire)) return;
           if (yield* skippedForUsage(task, fire)) return;
           return yield* startScheduledRun(task, fire);
-        });
+        }).pipe(
+          Effect.ensuring(
+            Effect.suspend(() =>
+              !repairMemoryClaim.handedToBackground && repairMemoryClaim.current?.admitted
+                ? repairMemoryClaim.current.release
+                : Effect.void,
+            ),
+          ),
+        );
         if (!hasCondition && isRepairExemption(yield* resolveExemption(task))) {
           return yield* withSerializedRepairStart(task.id, gateAndStart);
         }
@@ -6979,7 +7087,13 @@ export const layer = Layer.effect(
 
     const list: ScheduledTaskService["Service"]["list"] = (options) =>
       Effect.all({
-        tasks: listRows(options?.resolveModels),
+        tasks: listRows(options?.resolveModels).pipe(
+          Effect.map((tasks) =>
+            options?.supportsNoModel === false
+              ? tasks.filter((task) => task.noModel !== true)
+              : tasks,
+          ),
+        ),
         supportsDrainCapExemption: Effect.succeed(true),
         supportsNoModel: Effect.succeed(true),
         sharedDeletions: readSharedDeletions,
@@ -7878,7 +7992,36 @@ export const layer = Layer.effect(
               task.capExemption !== localCapExemption &&
               localCapExemption !== "drain";
             // Monotonic at the same revision so an upgraded peer without `noModel` cannot erase it.
-            const noModelDiffers = task.noModel === true && !(yield* noModelOf(taskId));
+            const localNoModel = yield* noModelOf(taskId);
+            const noModelDiffers = task.noModel === true && !localNoModel;
+            const effectiveNoModel = localNoModel || task.noModel === true;
+            const effectiveRunCondition =
+              task.runCondition !== undefined
+                ? task.runCondition
+                : condition === undefined
+                  ? null
+                  : { command: condition.command, timeoutSeconds: condition.timeout_seconds };
+            if (effectiveNoModel && effectiveRunCondition == null) {
+              return yield* taskError(
+                "A no-model scheduled task needs a runCondition command to execute.",
+                { taskId },
+              );
+            }
+            const rootWorkspaceJson = encodeWorkspaceStrategyJson({ type: "root" });
+            const [workspaceRow] = effectiveNoModel
+              ? yield* sql<{
+                  readonly workspace_strategy_json: string;
+                  readonly thread_id: string | null;
+                }>`
+                  SELECT workspace_strategy_json, thread_id FROM scheduled_tasks
+                  WHERE task_id = ${taskId}
+                `
+              : [];
+            const workspaceNeedsRoot =
+              effectiveNoModel &&
+              workspaceRow !== undefined &&
+              (workspaceRow.workspace_strategy_json !== rootWorkspaceJson ||
+                workspaceRow.thread_id !== null);
             const routingConstraintsDiffers =
               task.routingConstraints !== undefined &&
               (task.routingConstraints === null || !hasRoutingConstraints(task.routingConstraints)
@@ -7917,6 +8060,7 @@ export const layer = Layer.effect(
               !liveRunLimitDiffers &&
               !capExemptionDiffers &&
               !noModelDiffers &&
+              !workspaceNeedsRoot &&
               !routingConstraintsDiffers &&
               !changedByMissing &&
               filledIntent.length === 0 &&
@@ -7932,6 +8076,13 @@ export const layer = Layer.effect(
             if (liveRunLimitDiffers) yield* writeMaxLiveRuns(taskId, task.maxLiveRuns);
             if (capExemptionDiffers) yield* writeCapExemption(taskId, task.capExemption);
             if (noModelDiffers) yield* writeNoModel(taskId, task.noModel);
+            if (workspaceNeedsRoot) {
+              yield* sql`
+                UPDATE scheduled_tasks
+                SET workspace_strategy_json = ${rootWorkspaceJson}, thread_id = NULL
+                WHERE task_id = ${taskId}
+              `;
+            }
             if (routingConstraintsDiffers) {
               yield* writeRoutingConstraints(taskId, task.routingConstraints);
             }
@@ -8811,8 +8962,10 @@ export const layer = Layer.effect(
       return counts;
     });
 
-    const listWithRecentRunCounts = Effect.gen(function* () {
-      const result = yield* list();
+    const listWithRecentRunCounts = Effect.fnUntraced(function* (options?: {
+      readonly supportsNoModel?: boolean;
+    }) {
+      const result = yield* list(options);
       const counts = yield* recentRunCounts();
       // The task row tracks actual runs. Quiet skips live in the occurrence history instead.
       const errorSkips = yield* sql<{ readonly task_id: ScheduledTaskId }>`
@@ -8841,16 +8994,15 @@ export const layer = Layer.effect(
       };
     });
 
-    const subscribeList: ScheduledTaskService["Service"]["subscribeList"] = () =>
+    const subscribeList: ScheduledTaskService["Service"]["subscribeList"] = (options) =>
       Stream.unwrap(
         Effect.gen(function* () {
           // Subscribe before reading to buffer concurrent changes.
           const subscription = yield* PubSub.subscribe(changesPubSub);
+          const snapshot = listWithRecentRunCounts(options);
           return Stream.concat(
-            Stream.fromEffect(listWithRecentRunCounts),
-            Stream.fromSubscription(subscription).pipe(
-              Stream.mapEffect(() => listWithRecentRunCounts),
-            ),
+            Stream.fromEffect(snapshot),
+            Stream.fromSubscription(subscription).pipe(Stream.mapEffect(() => snapshot)),
           );
         }),
       );

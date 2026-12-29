@@ -295,7 +295,7 @@ export type ProjectionSignedOutCandidate = Pick<
   readonly worktreePath?: string | null;
   readonly message: Pick<
     OrchestrationV2ConversationMessage,
-    "text" | "context" | "attachments" | "scheduledTaskId"
+    "text" | "context" | "attachments" | "scheduledTaskId" | "allowUsageReserve"
   >;
 };
 
@@ -6960,6 +6960,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               attachments,
               ...(context === undefined ? {} : { context }),
               ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
+              ...(message.allowUsageReserve === undefined
+                ? {}
+                : { allowUsageReserve: message.allowUsageReserve }),
             },
           });
         }

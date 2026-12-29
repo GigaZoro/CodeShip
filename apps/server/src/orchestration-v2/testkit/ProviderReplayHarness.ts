@@ -325,6 +325,10 @@ export function layerWithRegistry<Error>(
     readonly autoAccounts?: Layer.Layer<
       AccountRouting.AccountRouting | ProviderRegistry.ProviderRegistry
     >;
+    /** Supplies AccountRouting directly to Orchestrator.layer for queued-run rechecks. */
+    readonly orchestratorAccountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
+    readonly failoverLimitedThreads?: boolean;
+    readonly autoResumeLimitedThreads?: boolean;
   } = {},
 ): Layer.Layer<
   | Orchestrator.OrchestratorV2
@@ -390,6 +394,12 @@ export function layerWithRegistry<Error>(
           ...(options.continueThreadsAfterServerUpdate === undefined
             ? {}
             : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
+          ...(options.failoverLimitedThreads === undefined
+            ? {}
+            : { failoverLimitedThreads: options.failoverLimitedThreads }),
+          ...(options.autoResumeLimitedThreads === undefined
+            ? {}
+            : { autoResumeLimitedThreads: options.autoResumeLimitedThreads }),
         },
         policy.summary,
       ),
@@ -618,6 +628,9 @@ export function layerWithRegistry<Error>(
       Layer.mergeAll(
         AutoDecisionRecord.layer.pipe(Layer.provide(layerDatabase)),
         ...(options.providerRegistry === undefined ? [] : [options.providerRegistry]),
+        ...(options.orchestratorAccountRouting === undefined
+          ? []
+          : [options.orchestratorAccountRouting]),
         layerCheckpointServiceProvided,
         CommandPolicy.layer,
         layerContextHandoffServiceProvided,
