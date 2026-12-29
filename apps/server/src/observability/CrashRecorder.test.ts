@@ -12,7 +12,10 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import * as Socket from "effect/socket/Socket";
@@ -64,7 +67,11 @@ const makeHost = Effect.acquireRelease(
 
 type Host = Effect.Success<typeof makeHost>;
 
-const start = (host: Host, options: Partial<CrashRecorder.CrashRecorderOptions> = {}) =>
+const start = (
+  host: Host,
+  options: Partial<CrashRecorder.CrashRecorderOptions> = {},
+  fileSystem: (real: FileSystem.FileSystem) => Partial<FileSystem.FileSystem> = () => ({}),
+) =>
   Layer.build(
     CrashRecorder.layerWith({
       directory: host.directory,
@@ -75,7 +82,15 @@ const start = (host: Host, options: Partial<CrashRecorder.CrashRecorderOptions> 
       pid: 100,
       managed: true,
       ...options,
-    }).pipe(Layer.provide(NodeServices.layer)),
+    }).pipe(
+      Layer.provide(
+        Layer.effect(
+          FileSystem.FileSystem,
+          Effect.map(FileSystem.FileSystem, (real) => ({ ...real, ...fileSystem(real) })),
+        ),
+      ),
+      Layer.provide(NodeServices.layer),
+    ),
   ).pipe(Effect.map((context) => Context.get(context, CrashRecorder.CrashRecorder)));
 
 const openStore = (directory: string, limits?: CrashStoreLimits) =>
@@ -485,8 +500,8 @@ describe("CrashRecorder", () => {
     const KILL = { agent: "sentineld_helper", at: "1970-01-01T00:00:02.000Z" };
     /** The desktop app, whose end launchd logs, started a server that never closed. */
     const crashedApp = (host: Host) => start(host, { roots: undefined, parentPid: 90 });
-    const unexplainedFile = (host: Host) =>
-      NodePath.join(host.directory, "unexplained-crashes.json");
+    const runFile = (host: Host) => NodePath.join(host.directory, "run.json");
+    const readRun = (host: Host) => JSON.parse(NodeFS.readFileSync(runFile(host), "utf8"));
     /** Answers each question with `kill`, and keeps which server each one was about. */
     const answering = (kill: typeof KILL | undefined) => {
       const asked: Array<number | undefined> = [];
@@ -671,20 +686,27 @@ describe("CrashRecorder", () => {
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 
-    it.effect("asks again when the answer did not reach the disk", () =>
+    it.effect.each([
+      ["answer", false],
+      ["start and its answer", true],
+    ] as const)("asks again when the %s did not reach the disk", ([, startIsLost]) =>
       Effect.gen(function* () {
         const host = yield* makeHost;
         yield* crashedApp(host);
         yield* TestClock.adjust("3 seconds");
+        const loseRecords = replaceAppendFile(() =>
+          Promise.reject(new Error("ENOSPC: no space left")),
+        );
         yield* Effect.scoped(
           Effect.gen(function* () {
+            if (startIsLost) yield* loseRecords;
             const read = yield* Deferred.make<typeof KILL>();
             const recorder = yield* start(host, {
               roots: undefined,
               pid: 101,
               readSecurityKill: () => Deferred.await(read),
             });
-            yield* replaceAppendFile(() => Promise.reject(new Error("ENOSPC: no space left")));
+            if (!startIsLost) yield* loseRecords;
             yield* Deferred.succeed(read, KILL);
             yield* recorder.sample;
           }),
@@ -701,6 +723,154 @@ describe("CrashRecorder", () => {
             ["unknown", undefined],
           ],
         );
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect.each([
+      ["once", 1],
+      ["for as long as the server ran", Number.POSITIVE_INFINITY],
+    ] as const)("asks again when the disk refused to save the crash %s", ([, refusals]) =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        yield* TestClock.adjust("3 seconds");
+        let renames = 0;
+        const refusing = (real: FileSystem.FileSystem) => ({
+          rename: (from: string, to: string) =>
+            Effect.suspend(() => {
+              renames += 1;
+              return renames > refusals
+                ? real.rename(from, to)
+                : Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "rename",
+                      pathOrDescriptor: to,
+                    }),
+                  );
+            }),
+        });
+        yield* Effect.scoped(
+          start(
+            host,
+            { roots: undefined, pid: 101, readSecurityKill: () => Effect.never },
+            refusing,
+          ),
+        );
+        yield* TestClock.adjust("1 second");
+        const asked: PreviousRun[] = [];
+        const next = yield* start(host, {
+          roots: undefined,
+          pid: 102,
+          readSecurityKill: (previous) =>
+            Effect.sync(() => {
+              asked.push(previous);
+              return KILL;
+            }),
+        });
+        yield* next.summary(1);
+
+        // The time is the crashed server's own, not that of the one the disk refused.
+        assert.deepEqual(asked, [{ pids: [100, 90], lastSampleAtMs: 0 }]);
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("asks about a crash of a version whose samples do not name their server", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        for (const name of NodeFS.readdirSync(host.directory)) {
+          if (!name.startsWith("samples-")) continue;
+          const file = NodePath.join(host.directory, name);
+          write(file, NodeFS.readFileSync(file, "utf8").replaceAll('"pid":100,', ""));
+        }
+        const { asked, readSecurityKill } = answering(KILL);
+        const recorder = yield* start(host, { roots: undefined, pid: 101, readSecurityKill });
+        yield* recorder.summary(1);
+
+        assert.deepEqual(asked, [100]);
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("asks about a crash whose exit record cannot be removed", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        NodeFS.mkdirSync(host.exitFile);
+        const { asked, readSecurityKill } = answering(KILL);
+        const recorder = yield* start(host, { roots: undefined, pid: 101, readSecurityKill });
+        yield* recorder.summary(1);
+
+        assert.deepEqual(asked, [100]);
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect.each([
+      ["its last state", () => Effect.never],
+      ["that the log named nobody", () => Effect.undefined],
+    ] as const)("stops the server even when the disk never saves %s", ([, answer]) =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        const read = yield* Deferred.make<void>();
+        const saving = yield* Deferred.make<void>();
+        let held = false;
+        const scope = yield* Scope.make();
+        yield* start(
+          host,
+          {
+            roots: undefined,
+            pid: 101,
+            readSecurityKill: () => Deferred.await(read).pipe(Effect.andThen(answer())),
+          },
+          (real) => ({
+            makeTempDirectory: (options) =>
+              Effect.suspend(() =>
+                held
+                  ? Effect.andThen(Deferred.succeed(saving, undefined), Effect.never)
+                  : real.makeTempDirectory(options),
+              ),
+          }),
+        ).pipe(Scope.provide(scope));
+        held = true;
+        yield* Deferred.succeed(read, undefined);
+
+        // Detached, since a server that never stops would hold this test's scope as well.
+        const stopping = yield* Scope.close(scope, Exit.void).pipe(
+          Effect.forkDetach({ startImmediately: true }),
+        );
+        yield* TestClock.withLive(Deferred.await(saving).pipe(Effect.timeout("5 seconds")));
+        yield* TestClock.adjust("10 seconds");
+        const stopped = yield* TestClock.withLive(
+          Fiber.await(stopping).pipe(Effect.timeoutOption("5 seconds")),
+        );
+
+        assert.isTrue(Option.isSome(stopped));
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("leaves the crashes to a newer server, whose list has the later ones", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        yield* TestClock.adjust("1 second");
+        const read = yield* Deferred.make<undefined>();
+        const older = yield* start(host, {
+          roots: undefined,
+          pid: 101,
+          readSecurityKill: () => Deferred.await(read),
+        });
+        yield* TestClock.adjust("1 second");
+        yield* start(host, { roots: undefined, pid: 102, readSecurityKill: () => Effect.never });
+        yield* Deferred.succeed(read, undefined);
+        yield* older.summary(1);
+        yield* TestClock.adjust("1 second");
+        const { asked, readSecurityKill } = answering(undefined);
+        const next = yield* start(host, { roots: undefined, pid: 103, readSecurityKill });
+        yield* next.summary(1);
+
+        assert.deepEqual(asked, [100, 101, 102]);
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 
@@ -722,31 +892,32 @@ describe("CrashRecorder", () => {
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 
-    it.effect("replaces the list of crashes whole, so a stop cannot leave half of it", () =>
+    it.effect("replaces its state whole, so a stop cannot leave half of it", () =>
       Effect.gen(function* () {
         const host = yield* makeHost;
         yield* crashedApp(host);
         const unread = { roots: undefined, readSecurityKill: () => Effect.never };
         yield* start(host, { ...unread, pid: 101 });
-        const before = NodeFS.readFileSync(unexplainedFile(host), "utf8");
+        const before = readRun(host);
         // A second name for the same file shows what a write in place would do to it.
         const link = NodePath.join(host.root, "same-file.json");
-        NodeFS.linkSync(unexplainedFile(host), link);
+        NodeFS.linkSync(runFile(host), link);
         yield* TestClock.adjust("1 second");
         yield* start(host, { ...unread, pid: 102 });
 
-        assert.notStrictEqual(NodeFS.readFileSync(unexplainedFile(host), "utf8"), before);
-        assert.strictEqual(NodeFS.readFileSync(link, "utf8"), before);
+        assert.strictEqual(readRun(host).pid, 102);
+        assert.deepEqual(JSON.parse(NodeFS.readFileSync(link, "utf8")), before);
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 
-    it.effect.each(["{}", "[null]", '[{"started":{},"run":{}}]', "[{"])(
+    it.effect.each(["{}", "[null]", '[{"started":{},"run":{}}]'])(
       "records the start and asks about its crash when the list holds %s",
       (damaged) =>
         Effect.gen(function* () {
           const host = yield* makeHost;
           yield* crashedApp(host);
-          write(unexplainedFile(host), damaged);
+          const run = { ...readRun(host), unexplained: JSON.parse(damaged) };
+          write(runFile(host), JSON.stringify(run));
           const { asked, readSecurityKill } = answering(undefined);
           for (const pid of [101, 102]) {
             yield* TestClock.adjust("1 second");
@@ -807,6 +978,30 @@ describe("CrashRecorder", () => {
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 
+    it.effect("tells a command of the first kill after more than the summary holds", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        const store = yield* openStore(host.directory);
+        const kills = Array.from({ length: 21 }, (_, index) => ({
+          agent: `agent-${index}`,
+          at: `1970-01-01T00:00:${10 + index}.000Z`,
+        }));
+        for (const securityKill of kills) {
+          const { at } = securityKill;
+          const record = { at, type: "server_start", reason: "crash", memory: null, securityKill };
+          store.append("incidents", record, Date.parse(at));
+        }
+        yield* Effect.promise(store.flush);
+        yield* TestClock.adjust("1 minute");
+        const recorder = yield* start(host, {
+          roots: undefined,
+          readSecurityKill: () => Effect.undefined,
+        });
+
+        assert.deepEqual(yield* recorder.securityKillSince("1970-01-01T00:00:00.000Z"), kills[0]);
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
     it.effect("answers without the log when reading it takes too long", () =>
       Effect.gen(function* () {
         const host = yield* makeHost;
@@ -831,9 +1026,8 @@ describe("CrashRecorder", () => {
       Effect.gen(function* () {
         const host = yield* makeHost;
         yield* Effect.scoped(crashedApp(host));
-        const runFile = NodePath.join(host.directory, "run.json");
-        const { stoppedAt: _, ...killed } = JSON.parse(NodeFS.readFileSync(runFile, "utf8"));
-        write(runFile, JSON.stringify(killed));
+        const { stoppedAt: _, ...killed } = readRun(host);
+        write(runFile(host), JSON.stringify(killed));
         let reads = 0;
         const readSecurityKill = () =>
           Effect.suspend(() => {

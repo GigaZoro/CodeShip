@@ -13,13 +13,16 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { awaitLastWrites } from "@t3tools/shared/logging";
 import { sqliteInFlight } from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 import * as Socket from "effect/socket/Socket";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -162,6 +165,8 @@ interface RunState {
   readonly version: string;
   readonly bootId?: string | undefined;
   readonly stoppedAt?: string | undefined;
+  /** Kept with the rest, so the one write that takes over from the previous run hands them on. */
+  readonly unexplained?: ReadonlyArray<UnexplainedCrash> | undefined;
 }
 
 /** A start after a crash, and the run whose end no record on disk explains yet. */
@@ -268,6 +273,18 @@ const readJson = async <A>(file: string): Promise<A | undefined> => {
   }
 };
 
+const readRunState = async (file: string) => {
+  const state = await readJson<RunState>(file);
+  return typeof state?.pid === "number" ? state : undefined;
+};
+
+interface StoredSample {
+  /** The server that took it. */
+  readonly pid?: number;
+  readonly at?: string;
+  readonly memory?: MemoryEvidence;
+}
+
 /** Why this server started, from what the previous one left behind. */
 export function startReason(input: {
   readonly previous: RunState | undefined;
@@ -305,7 +322,6 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   const parentPid = options.parentPid ?? process.ppid;
   const runFile = NodePath.join(options.directory, "run.json");
   const stallFile = NodePath.join(options.directory, "stall.json");
-  const unexplainedFile = NodePath.join(options.directory, "unexplained-crashes.json");
   const cgroups = findCgroups(roots);
   const context = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const runFork = Effect.runForkWith(context);
@@ -333,12 +349,6 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         return undefined;
       }),
     );
-  /** The next start reads these files, so a stop in the middle of a write must not empty one. */
-  const saveJson = (filePath: string, value: unknown) =>
-    writeFileStringAtomically({ filePath, contents: JSON.stringify(value) }).pipe(
-      Effect.provide(context),
-      Effect.catch((error) => Effect.sync(() => failed(error))),
-    );
   const store = yield* guardAsync(() =>
     openCrashStore(options.directory, { limits: options.limits, onError: failed }),
   );
@@ -349,6 +359,10 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   const readSecurityKill = platform === "darwin" ? options.readSecurityKill : undefined;
   /** Kept apart from the ring, which newer incidents push a start out of. */
   const killedStarts: StoredRecord[] = [];
+  const orderSummary = () => {
+    summaryRing.sort((one, other) => Date.parse(other.at) - Date.parse(one.at));
+    summaryRing.length = Math.min(summaryRing.length, MAX_SUMMARY_INCIDENTS);
+  };
   yield* guardAsync(async () => {
     // A start can be stored twice, the second time behind what was recorded since.
     const limit = MAX_SUMMARY_INCIDENTS * 2;
@@ -361,10 +375,9 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       if (projected !== undefined && !summaryRing.some((other) => isSameStart(other, projected)))
         summaryRing.push(projected);
     }
-    summaryRing.sort((one, other) => Date.parse(other.at) - Date.parse(one.at));
-    summaryRing.length = Math.min(summaryRing.length, MAX_SUMMARY_INCIDENTS);
+    orderSummary();
     if (readSecurityKill === undefined) return;
-    const killed = await store.recent("incidents", MAX_SUMMARY_INCIDENTS, isKilledStart);
+    const killed = await store.recent("incidents", Number.POSITIVE_INFINITY, isKilledStart);
     killedStarts.push(...killed.filter(isKilledStart));
   });
   const incident = (
@@ -395,14 +408,17 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       store.append("incidents", stored, atMs);
       killedStarts.push(stored);
       const projected = toSummaryIncident(stored);
+      if (projected === undefined) return;
       const index = summaryRing.findIndex((other) => isSameStart(other, stored));
-      if (projected !== undefined && index >= 0) summaryRing[index] = projected;
+      // Missing when it is older than the others, or when its first record missed the disk.
+      summaryRing.splice(index < 0 ? summaryRing.length : index, 1, projected);
+      orderSummary();
     });
 
   const bootId = guard(() => readBootId(roots));
   // Read what the previous run left before this one writes anything.
+  const previous = yield* Effect.promise(() => readRunState(runFile));
   const crash = yield* guardAsync(async (): Promise<UnexplainedCrash | undefined> => {
-    const previous = await readJson<RunState>(runFile);
     const exitRecord = await readJson<ServerExitRecord>(options.exitFile);
     const exit = exitRecord?.pid === previous?.pid ? exitRecord : undefined;
     const stallMarker = await readJson<StallMarker>(stallFile);
@@ -413,10 +429,11 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       bootId,
       managed: options.managed ?? false,
     });
-    const [lastSample] = (await store.recent("samples", 1)) as Array<{
-      readonly at?: string;
-      readonly memory?: MemoryEvidence;
-    }>;
+    // A start whose state the disk refused took samples too, after those of the run named here.
+    const [lastSample] = (await store.recent("samples", 1, (sample) => {
+      const takenBy = (sample as StoredSample | null)?.pid;
+      return takenBy === undefined || takenBy === previous?.pid;
+    })) as StoredSample[];
     const stallMemory =
       reason === "crash" && stallMarker?.files !== undefined
         ? readEvidence(
@@ -439,25 +456,23 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       },
       previous === undefined ? evidence() : (stallMemory ?? lastSample?.memory ?? null),
     );
-    // The evidence goes only once the record made from it is written.
     await store.flush();
-    await NodeFSP.rm(stallFile, { force: true });
-    await NodeFSP.rm(options.exitFile, { force: true });
     const lastSampleAtMs = Date.parse(lastSample?.at ?? "");
     if (reason !== "crash" || previous === undefined || started === undefined) return undefined;
     if (Number.isNaN(lastSampleAtMs)) return undefined;
     const pids = [previous.pid, previous.parentPid].filter((id) => id !== undefined);
     return { started, run: { pids, lastSampleAtMs } };
   });
+  // The evidence goes only once the record made from it is written.
+  for (const file of [stallFile, options.exitFile])
+    yield* guardAsync(() => NodeFSP.rm(file, { force: true }));
 
   // The desktop app can restart a server before the system log answers, and an answer can miss the
   // disk. So a crash stays listed until the log names nobody or a start reads its kill back.
-  let unexplained: ReadonlyArray<UnexplainedCrash> = [];
-  if (readSecurityKill !== undefined) {
-    const stored = yield* Effect.promise(() => readJson<unknown>(unexplainedFile));
-    const left: ReadonlyArray<unknown> = Array.isArray(stored) ? stored : [];
+  const listUnexplained = (): ReadonlyArray<UnexplainedCrash> => {
+    const left: unknown = previous?.unexplained;
     const oldestMs = nowSync() - SYSTEM_LOG_KEPT_MS;
-    const crashes = left
+    const crashes = (Array.isArray(left) ? left : [])
       .filter(isUnexplainedCrash)
       .filter(
         ({ started, run }) =>
@@ -467,23 +482,49 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     // The first ones stay: what began a crash loop explains more than the crashes within it.
     const excess = crashes.length - MAX_UNEXPLAINED_CRASHES;
     if (excess > 0) crashes.splice(MAX_UNEXPLAINED_CRASHES - 1, excess);
-    unexplained = crashes;
-    if (crash !== undefined || crashes.length < left.length)
-      yield* saveJson(unexplainedFile, crashes);
-  }
-  // Last, so a stop before this leaves the crash for the next start to find again.
-  yield* saveJson(runFile, { pid, parentPid, version, bootId } satisfies RunState);
+    return crashes;
+  };
+  let unexplained = readSecurityKill === undefined ? undefined : listUnexplained();
+  let stoppedAt: string | undefined;
+  const stateJson = () =>
+    JSON.stringify({
+      pid,
+      parentPid,
+      version,
+      bootId,
+      stoppedAt,
+      unexplained,
+    } satisfies RunState);
+  const stateLock = yield* Semaphore.make(1);
+  /** Replaces the state of the previous run or its own, never that of a server started since. */
+  const writeState = stateLock.withPermits(1)(
+    Effect.gen(function* () {
+      const saved = yield* Effect.promise(() => readRunState(runFile));
+      if (saved !== undefined && saved.pid !== pid && saved.pid !== previous?.pid) return;
+      yield* writeFileStringAtomically({ filePath: runFile, contents: stateJson() });
+    }).pipe(
+      Effect.provide(context),
+      Effect.catchCause((cause) => Effect.sync(() => failed(Cause.squash(cause)))),
+    ),
+  );
+  // An atomic write cannot be interrupted, so a stop waits for a fiber of its own, not for the disk.
+  const saveState = Effect.forkDetach(writeState, { startImmediately: true }).pipe(
+    Effect.flatMap(Fiber.await),
+    Effect.asVoid,
+  );
+  // Only now, so a stop before this leaves the crash for the next start to find again.
+  yield* saveState;
 
   /** Done once this start names what ended the runs before it, cannot, or took too long. */
   const previousEndRead = yield* Deferred.make<void>();
   yield* Effect.gen(function* () {
-    if (readSecurityKill === undefined) return;
+    if (readSecurityKill === undefined || unexplained === undefined) return;
     for (const crash of unexplained) {
       yield* readSecurityKill(crash.run).pipe(
         Effect.flatMap((kill) => {
           if (kill !== undefined) return Effect.sync(() => addSecurityKill(crash.started, kill));
-          unexplained = unexplained.filter((other) => other !== crash);
-          return saveJson(unexplainedFile, unexplained);
+          unexplained = unexplained?.filter((other) => other !== crash);
+          return saveState;
         }),
         Effect.catchCause((cause) => Effect.logWarning("security-kill.log-unread", cause)),
       );
@@ -726,6 +767,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       const server = cgroups.server === undefined ? undefined : readGroup(cgroups.server);
       const record = {
         at,
+        pid,
         memory: buildMemoryEvidence(host, server, at),
         host,
         server,
@@ -793,7 +835,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     awaitLastWrites(
       "crash recorder",
       Effect.gen(function* () {
-        const run = yield* guardAsync(async () => {
+        yield* guardAsync(async () => {
           delay.disable();
           await watcher?.stop();
           // Sockets closing during server shutdown are expected teardown, not a mass disconnect.
@@ -802,9 +844,9 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
           for (const scope of scopes.values()) scope.watcher?.close();
           await store.flush();
           await NodeFSP.rm(stallFile, { force: true });
-          return readJson<RunState>(runFile);
         });
-        if (run?.pid === pid) yield* saveJson(runFile, { ...run, stoppedAt: iso(nowSync()) });
+        stoppedAt = iso(nowSync());
+        yield* saveState;
       }),
     ),
   );
