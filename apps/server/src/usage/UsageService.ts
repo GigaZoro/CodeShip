@@ -673,11 +673,11 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  // Only enabled instances, and only those the user allowed; the rest are never read.
+  // Only enabled instances, and by default only those the user allowed; the rest are never read.
   const usageInstances = Effect.fn("UsageService.usageInstances")(function* <Config>(
     driver: ProviderDriver<Config, unknown, unknown>,
     settings: UsageScanSettings,
-    access: "allowed" | "unasked" = "allowed",
+    access: "allowed" | "unasked" | "any" = "allowed",
   ) {
     const entries = Object.entries(settings.providerInstances).filter(
       ([, instance]) => instance.driver === driver.driverKind,
@@ -694,9 +694,8 @@ export const make = Effect.gen(function* () {
       entries.filter(
         ([, instance]) =>
           resolveProviderInstanceEnabled(instance) &&
-          (access === "allowed"
-            ? instance.usageAccess === "allowed"
-            : instance.usageAccess === undefined),
+          (access === "any" ||
+            instance.usageAccess === (access === "allowed" ? "allowed" : undefined)),
       ),
       Effect.fnUntraced(function* ([id, instance]) {
         const instanceConfig: ProviderUsageInstance<Config> = {
@@ -3038,6 +3037,14 @@ export const make = Effect.gen(function* () {
     const metered: Array<MeteredClaudeAccount> = [];
     const launchedDirs = new Map<ProviderInstanceId, ReadonlySet<string>>();
     const withoutLaunches = new Set<ProviderInstanceId>();
+    const allowed = new Set<string>(
+      (yield* usageInstances(ClaudeDriver, settings)).map(({ instanceId }) => instanceId),
+    );
+    // A deleted account has no answer left, and its launches spent the grant of the account asking.
+    const mayRead = (instanceId: string) =>
+      allowed.has(instanceId) ||
+      (instanceId !== defaultInstanceIdForDriver(ClaudeDriver.driverKind) &&
+        !Object.hasOwn(settings.providerInstances, instanceId));
     const resolveDirs = (instanceIds: ReadonlyArray<ProviderInstanceId>, claudeDirs: string[]) =>
       resolveTranscriptDirs(
         settings,
@@ -3051,6 +3058,7 @@ export const make = Effect.gen(function* () {
         Effect.map(({ dirs }) => new Map(dirs.map((source) => [source.dir, source]))),
       );
     for (const account of meterable) {
+      if (!mayRead(account.instanceId)) continue;
       const matching = launches.filter(
         (launch) =>
           launchSpendsGrantOf(launch, account) && (launch.endedAtMs ?? Infinity) >= account.sinceMs,
@@ -3061,24 +3069,28 @@ export const make = Effect.gen(function* () {
       ) {
         withoutLaunches.add(account.instanceId);
       }
-      const launched = [...new Set(matching.map(({ historyDir }) => historyDir).filter(Boolean))];
+      const launchDirs = (from: ReadonlyArray<ClaudeLaunch>) =>
+        resolveDirs([], [...new Set(from.map(({ historyDir }) => historyDir).filter(Boolean))]);
       const ownDirs = yield* resolveDirs([account.instanceId], []);
-      const ranIn = yield* resolveDirs([], launched);
+      const ranIn = yield* launchDirs(matching.filter(({ instanceId }) => mayRead(instanceId)));
+      // Part of the grant went into a folder nobody allowed reading, so the spend stays unknown.
+      const withheld = yield* launchDirs(matching.filter(({ instanceId }) => !mayRead(instanceId)));
+      if ([...withheld.keys()].some((dir) => !ownDirs.has(dir) && !ranIn.has(dir))) continue;
       for (const [dir, source] of [...ownDirs, ...ranIn]) transcriptDirs.set(dir, source);
       launchedDirs.set(account.instanceId, new Set(ranIn.keys()));
       metered.push({ ...account, historyDirs: new Set([...ownDirs.keys(), ...ranIn.keys()]) });
     }
     if (transcriptDirs.size === 0) return result;
     const separateMeteredIds = new Set(
-      metered
+      meterable
         .filter(({ instanceId, linkedPlanInstanceId }) => linkedPlanInstanceId !== instanceId)
         .map(({ instanceId }) => instanceId),
     );
-    // Without an entry of its own in settings, the default Claude account is a plan account.
-    // Consolidated Claude accounts (linkedPlanInstanceId === instanceId) share their history
-    // folder between plan and API-credit launches, so they stay in planDirs and rely on the
-    // launch journal; legacy separate pay-per-use accounts remain excluded from planDirs.
-    const plans = (yield* usageInstances(ClaudeDriver, settings)).filter(
+    // Without an entry of its own, the default Claude account is a plan account. So is a consolidated
+    // one: its folder holds both kinds of launches and the journal tells them apart. Every plan
+    // account counts, whatever its usage access: this resolves folders and reads nothing in them,
+    // and usage in a folder left out would be charged to a grant.
+    const plans = (yield* usageInstances(ClaudeDriver, settings, "any")).filter(
       ({ instanceId, configured, config }) =>
         (configured || !Object.hasOwn(settings.providerInstances, instanceId)) &&
         !separateMeteredIds.has(instanceId) &&

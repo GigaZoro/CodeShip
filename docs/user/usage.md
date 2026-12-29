@@ -29,7 +29,8 @@ T3.CodeShip reads an agent's local history only for agents you have turned on an
 first time you open Usage, it asks which agents to include. To change your answer for one agent,
 use **Usage access** on its card in **Settings → Providers & models** (web and desktop). Grok and
 OpenCode Go limits, Claude reset credits, and matching Claude limits to your account read the
-agent's sign-in, so they also wait for this permission.
+agent's sign-in, so they also wait for this permission. Claude API credits stay paused until you
+allow it for their account, because their spending is estimated from this history.
 
 Totals depend on the history available on each server. Grok turns without a saved completed-turn
 record are missing from the totals.

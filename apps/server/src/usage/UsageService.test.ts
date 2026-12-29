@@ -4582,6 +4582,134 @@ describe("UsageService", () => {
       }).pipe(Effect.scoped),
   );
 
+  describe("API credit spend of accounts whose usage may not be read", () => {
+    const primary = ProviderInstanceId.make("claudeAgent");
+    const other = ProviderInstanceId.make("claude_other");
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const account = {
+      instanceId: primary,
+      linkedPlanInstanceId: primary,
+      since: "2026-08-01T00:00:00Z",
+    };
+    const unknown = { spendUsd: null, unpricedUsage: true };
+    const paidLaunch = (instanceId: string, historyDir: string) => ({
+      sessionId: "paid-sess",
+      instanceId,
+      linkedPlanInstanceId: primary,
+      historyDir,
+      startedAtMs: Date.parse("2026-08-01T10:59:00Z"),
+      endedAtMs: Date.parse("2026-08-01T11:01:00Z"),
+    });
+    const history =
+      claudeLine(1, 5, "example-model", "plan-sess", "2026-08-01T10:00:00Z") +
+      claudeLine(2, 5, "example-model", "paid-sess", "2026-08-01T11:00:00Z");
+    const layerWith = (
+      home: string,
+      settings: Effect.Success<typeof setup>["settings"],
+      others: NonNullable<Parameters<typeof ServerSettings.layerTest>[0]>["providerInstances"] = {},
+    ) =>
+      layerService({
+        prefix: "usage-credit-access",
+        home,
+        ratesResponse: () => Effect.never,
+        settings: {
+          ...settings,
+          providerInstances: { ...settings.providerInstances, ...others },
+          usagePriceOverrides: {
+            "example-model": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
+          },
+        },
+      });
+
+    it.live.each([
+      { state: "denied", change: { usageAccess: "denied" as const } },
+      { state: "unasked", change: { usageAccess: undefined } },
+      { state: "disabled", change: { enabled: false } },
+    ])("is unknown once a consolidated account is $state", ({ change }) =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, history));
+        yield* Effect.gen(function* () {
+          const settingsService = yield* ServerSettings.ServerSettingsService;
+          const service = yield* UsageService.make;
+          const read = service.readAccountSpend(
+            [account],
+            [paidLaunch(primary, NodePath.dirname(NodePath.dirname(transcript)))],
+          );
+          assert.closeTo((yield* read).get(primary)?.spendUsd ?? -1, 0.00006, 1e-12);
+
+          const { usageAccess: _usageAccess, ...claude } = (yield* settingsService.getSettings)
+            .providerInstances[primary]!;
+          yield* settingsService.updateSettings({
+            providerInstances: {
+              [primary]: {
+                ...claude,
+                ...("enabled" in change ? { usageAccess: "allowed" as const } : {}),
+                ...(change.usageAccess === undefined ? {} : { usageAccess: change.usageAccess }),
+                ...("enabled" in change ? { enabled: change.enabled } : {}),
+              },
+            },
+          });
+
+          assert.deepStrictEqual((yield* read).get(primary), unknown);
+        }).pipe(Effect.scoped, Effect.provide(layerWith(home, settings)));
+      }).pipe(Effect.scoped),
+    );
+
+    it.live("is unknown when a denied account on the same plan ran in a folder of its own", () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        const own = NodePath.join(home, "claude-other", "projects");
+        yield* Effect.promise(async () => {
+          await NodeFSP.writeFile(transcript, "");
+          await NodeFSP.mkdir(NodePath.join(own, "proj"), { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(own, "proj", "paid.jsonl"), history);
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const spend = yield* service.readAccountSpend([account], [paidLaunch(other, own)]);
+          assert.deepStrictEqual(spend.get(primary), unknown);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerWith(home, settings, {
+              [other]: {
+                driver,
+                usageAccess: "denied",
+                config: { homePath: NodePath.join(home, "claude-other") },
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+    );
+
+    it.live("leaves out the usage of a denied plan account in the same folder", () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, history));
+        const claude = settings.providerInstances[primary]!;
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const spend = yield* service.readAccountSpend(
+            [{ ...account, instanceId: other }],
+            [paidLaunch(other, NodePath.dirname(NodePath.dirname(transcript)))],
+          );
+          assert.closeTo(spend.get(other)?.spendUsd ?? -1, 0.00006, 1e-12);
+          assert.strictEqual(spend.get(other)?.unpricedUsage, false);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerWith(home, settings, {
+              [primary]: { ...claude, usageAccess: "denied" },
+              [other]: claude,
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+    );
+  });
+
   describe("API credit accounts on the default shared history", () => {
     const GRANT_USD = 10;
     const [apiA, apiB] = [ProviderInstanceId.make("api_a"), ProviderInstanceId.make("api_b")];
