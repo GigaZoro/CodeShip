@@ -446,10 +446,11 @@ const holdPartitionLock = Effect.fnUntraced(function* (partitions: string) {
   }
 });
 
-// A single full-repo check:changed run writes ~320-380 MiB into cache.db. Keeping the partition
-// limit at 1 GiB holds 2-3 full runs before rollover, and rollover compacts the newest entries
-// (half the limit) into the next generation rather than starting empty.
-export const PARTITION_BYTES_LIMIT = 1024 * 1024 * 1024;
+// A full-repo run writes about 2 GiB (868 groups measured 2,050 MiB): each entry lists its group's
+// input files. The limit and what a rollover keeps both hold one, else the next run repeats groups
+// that just passed. Every run copies the partition before its tests, so it stays near that size.
+export const PARTITION_BYTES_LIMIT = 3 * 1024 * 1024 * 1024;
+export const rolloverKeptBytes = (limit: number) => Math.floor(limit * 0.75);
 
 const cacheBytes = (partition: string) =>
   cacheVersions(partition).reduce(
@@ -538,7 +539,7 @@ export const testCachePartition = Effect.fn("checkChanged.testCachePartition")(
           ),
         ),
       );
-      let remainingTarget = Math.floor(limit / 2);
+      let remainingTarget = rolloverKeptBytes(limit);
       let remainingDisk = limit;
       for (const version of versions) {
         if (remainingTarget <= 0 || remainingDisk <= 0) break;
