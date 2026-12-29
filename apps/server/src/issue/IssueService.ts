@@ -10,6 +10,7 @@ import * as Exit from "effect/Exit";
 import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as RcMap from "effect/RcMap";
 import * as Request from "effect/Request";
 import * as RequestResolver from "effect/RequestResolver";
 import * as Semaphore from "effect/Semaphore";
@@ -334,13 +335,10 @@ const make = Effect.gen(function* () {
       RequestResolver.batchN(ISSUE_SUMMARY_BATCH_LIMIT),
     );
   };
-  const summaryResolvers = new Map<string, ReturnType<typeof makeSummaryResolver>>();
-  const summaryResolverFor = (project: ProjectTrackerBinding) => {
-    const scope = scopeCacheKey(project);
-    const resolver = summaryResolvers.get(scope) ?? makeSummaryResolver();
-    summaryResolvers.set(scope, resolver);
-    return resolver;
-  };
+  // A client can name any scope on a tracker's host, so a scope is held only while something reads it.
+  const summaryResolvers = yield* RcMap.make({
+    lookup: (_scope: string) => Effect.sync(makeSummaryResolver),
+  });
   /** Only a finished read: one still queued would hold its caller behind it. */
   const finishedDetail = (project: ProjectTrackerBinding, key: string) =>
     Cache.getSuccess(details, new IssueRead(issueCacheKey(project, key), Effect.never));
@@ -736,18 +734,23 @@ const make = Effect.gen(function* () {
       summaries,
       new IssueRead(
         issueCacheKey(project, key),
-        Effect.request(
-          new SummaryRequest({
-            key,
-            read: (keys) =>
-              getIssueSummaries({
-                cwd: project.project.workspaceRoot,
-                host: project.host,
-                scope: project.scope,
-                keys,
-              }).pipe(Effect.mapError(toIssueError("summary"))),
-          }),
-          summaryResolverFor(project),
+        RcMap.get(summaryResolvers, scopeCacheKey(project)).pipe(
+          Effect.flatMap((resolver) =>
+            Effect.request(
+              new SummaryRequest({
+                key,
+                read: (keys) =>
+                  getIssueSummaries({
+                    cwd: project.project.workspaceRoot,
+                    host: project.host,
+                    scope: project.scope,
+                    keys,
+                  }).pipe(Effect.mapError(toIssueError("summary"))),
+              }),
+              resolver,
+            ),
+          ),
+          Effect.scoped,
         ),
       ),
     );

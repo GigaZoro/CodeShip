@@ -1,9 +1,13 @@
+import * as NodeV8 from "node:v8";
+
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 import * as TestClock from "effect/testing/TestClock";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
@@ -168,42 +172,39 @@ function makeService(input: {
     IssueTrackerBindings.IssueTrackerBindingsRepository["Service"]["list"]
   >;
 }) {
-  return IssueService.IssueService.pipe(
-    Effect.provide(
-      IssueService.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
-              list: () =>
-                input.readBindings ??
-                Effect.succeed(
-                  new Map(
-                    Object.entries(input.bindings ?? {}).map(([id, binding]) => [
-                      id as ProjectId,
-                      binding,
-                    ]),
-                  ),
+  // Built in the test's scope: the service stops reading once its layer closes.
+  return Layer.build(
+    IssueService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
+            list: () =>
+              input.readBindings ??
+              Effect.succeed(
+                new Map(
+                  Object.entries(input.bindings ?? {}).map(([id, binding]) => [
+                    id as ProjectId,
+                    binding,
+                  ]),
                 ),
-            }),
-            Layer.succeed(
-              IssueTrackerRegistry.IssueTrackerRegistry,
-              IssueTrackerRegistry.fromTrackers(input.trackers),
-            ),
-            Layer.mock(ProjectService.ProjectService)({
-              listShells: () => Effect.succeed(input.projects),
-              getShell: (projectId) =>
-                Effect.succeed(
-                  Option.fromNullishOr(input.projects.find((p) => p.id === projectId)),
-                ),
-            }),
-            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-              resolve: () => Effect.succeed(null),
-            }),
+              ),
+          }),
+          Layer.succeed(
+            IssueTrackerRegistry.IssueTrackerRegistry,
+            IssueTrackerRegistry.fromTrackers(input.trackers),
           ),
+          Layer.mock(ProjectService.ProjectService)({
+            listShells: () => Effect.succeed(input.projects),
+            getShell: (projectId) =>
+              Effect.succeed(Option.fromNullishOr(input.projects.find((p) => p.id === projectId))),
+          }),
+          Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+            resolve: () => Effect.succeed(null),
+          }),
         ),
       ),
     ),
-  );
+  ).pipe(Effect.map(Context.get(IssueService.IssueService)));
 }
 
 describe("IssueService", () => {
@@ -623,6 +624,40 @@ describe("IssueService", () => {
           [`acme/web#${rest.at(-1)}`],
         ]);
       }),
+  );
+
+  it.effect("keeps nothing for a repository once its linked issues are read", () =>
+    Effect.gen(function* () {
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [
+          fakeTracker({
+            getIssueSummaries: (input) => Effect.succeed(input.keys.map((key) => issue(key))),
+          }),
+        ],
+      });
+      // A client can name any repository on the host, so a store of one entry each never stops growing.
+      const readRepositories = (from: number) =>
+        Effect.forEach(
+          Array.from({ length: 25 }, (_, index) => `other/repository-${from + index}`),
+          (scope) =>
+            service.summary({ projectId: "web" as ProjectId, tracker: GITHUB, scope, key: "1" }),
+          { concurrency: "unbounded" },
+        ).pipe(
+          Effect.forkChild({ startImmediately: true }),
+          Effect.tap(() => TestClock.adjust("1 second")),
+          Effect.flatMap(Fiber.join),
+        );
+      // Counts after a full GC. The class is not exported; every semaphore is made by it.
+      const semaphores = () =>
+        NodeV8.queryObjects(Semaphore.makeUnsafe(1).constructor as new () => unknown, {
+          format: "count",
+        });
+      yield* readRepositories(0);
+      const before = semaphores();
+      yield* readRepositories(25);
+      expect(semaphores()).toBe(before);
+    }),
   );
 
   it.effect("shows a linked issue as the last full read or write left it", () =>
