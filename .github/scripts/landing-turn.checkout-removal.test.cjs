@@ -76,6 +76,16 @@ for (const [replacement, put, options = {}] of [
   });
 }
 
+test("checkout removal drops the registration of a checkout whose whole parent folder is gone", async (t) => {
+  const { root, dir, git, first } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, "pool", "0");
+  git(dir, "worktree", "add", "-q", "--detach", target, first);
+  fs.rmSync(path.dirname(target), { recursive: true });
+  await removeCheckout(dir, target);
+  assert.doesNotMatch(git(dir, "worktree", "list"), /pool/);
+});
+
 test("the legacy sweep keeps a clone whose own folder is named like an old temp checkout", async (t) => {
   const { root, dir, git, first, second } = checkoutFixture();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

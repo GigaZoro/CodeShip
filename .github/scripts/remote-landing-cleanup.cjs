@@ -420,6 +420,8 @@ function removeCheckout(ctx, wt, branch, oid) {
     );
     if (status) return "its checkout has changes or files its landing did not commit";
   }
+  // With the parent folder gone, Git for Windows finds a checkout only by the slashes it lists.
+  const listed = wt.split(path.sep).join("/");
   // Re-read both sides after the status check. A different checkout can reuse an admin name.
   const changed = "its checkout changed during the cleanup";
   const back = readFile(path.join(entry, "gitdir"));
@@ -431,7 +433,7 @@ function removeCheckout(ctx, wt, branch, oid) {
     checkedGit(
       ctx.execGit,
       ctx.repo,
-      ["worktree", "unlock", "--", wt],
+      ["worktree", "unlock", "--", listed],
       "unlock stale initialization",
     );
   }
@@ -439,7 +441,7 @@ function removeCheckout(ctx, wt, branch, oid) {
   checkedGit(
     ctx.execGit,
     ctx.repo,
-    ["worktree", "remove", "--", wt],
+    ["worktree", "remove", "--", listed],
     `remove remote checkout ${wt}`,
   );
   ctx.holders = undefined;

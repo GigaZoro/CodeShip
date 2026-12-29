@@ -3352,7 +3352,9 @@ async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, i
   // stops with "Directory not empty" on a link whose target it deleted first, which every pnpm install holds.
   await fs.promises.rm(directory, RM_OPTIONS);
   if (registered && !stopped()) {
-    await gitAsync(cwd, ["worktree", "remove", "--force", target], options);
+    // With the parent folder gone, Git for Windows finds a checkout only by the slashes it lists.
+    const listed = target.split(path.sep).join("/");
+    await gitAsync(cwd, ["worktree", "remove", "--force", listed], options);
   }
 }
 
