@@ -14,6 +14,8 @@ import { foldLatinDiacritics } from "./path.ts";
 export const WORKTREE_BRANCH_PREFIX = "t3";
 /** Remove the line ending Git emits without changing whitespace in a ref or path. */
 export const gitOutputLine = (stdout: string): string => stdout.replace(/\r?\n$/, "");
+/** Whether `ref` is a full SHA-1 or SHA-256 Git commit object id. */
+export const isCommitSha = (ref: string): boolean => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref);
 
 /** Git's global options that take the next word as their value. */
 const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set([

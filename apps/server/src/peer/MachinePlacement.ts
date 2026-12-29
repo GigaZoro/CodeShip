@@ -20,7 +20,7 @@ import type {
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { isCommitSha } from "../orchestration-v2/ThreadLaunchService.ts";
+import { isCommitSha } from "@t3tools/shared/git";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isNonImplementationDelegatedRole } from "@t3tools/contracts/repoCap";
@@ -44,7 +44,7 @@ import * as Schema from "effect/Schema";
 import type * as Tool from "effect/ai/Tool";
 
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
-import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
+import { ProjectListTool } from "../mcp/toolkits/project/listTool.ts";
 import { sharesParentWorktree } from "../orchestration-v2/agentStartedSettlement.ts";
 import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
@@ -1566,13 +1566,12 @@ const peerUniqueMatchingProject = Effect.fn("MachinePlacement.peerUniqueMatching
     let bestRank = Number.POSITIVE_INFINITY;
     let cursor: number | null = 0;
     while (cursor !== null) {
-      const listed: Tool.Success<typeof ProjectToolkit.tools.t3_project_list> =
-        yield* input.peerForwarding.call(
-          input.scope,
-          ProjectToolkit.tools.t3_project_list,
-          input.environmentId,
-          { cursor, limit: 100 },
-        );
+      const listed: Tool.Success<typeof ProjectListTool> = yield* input.peerForwarding.call(
+        input.scope,
+        ProjectListTool,
+        input.environmentId,
+        { cursor, limit: 100 },
+      );
       for (const project of listed.projects) {
         const rank = repositoryMatchRank(input.parentIdentity, project.repositoryIdentity);
         if (rank === -1 || rank > bestRank) continue;

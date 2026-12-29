@@ -6,12 +6,7 @@ import * as NodePath from "node:path";
 
 const serverDir = NodePath.resolve(import.meta.dirname, "..");
 const entry = "src/bin.ts";
-const packageDirs = [
-  serverDir,
-  ...NodeFS.globSync("../../packages/*/package.json", { cwd: serverDir }).map((file) =>
-    NodePath.resolve(serverDir, NodePath.dirname(file)),
-  ),
-];
+const noWatch = process.env.T3CODE_DEV_NO_WATCH === "1";
 
 let child: NodeChildProcess.ChildProcess | undefined;
 let startedAt = 0;
@@ -39,10 +34,13 @@ const start = () => {
     cwd: serverDir,
     stdio: "inherit",
   });
-  child.on("error", (error) => console.error(error));
+  child.on("error", (error) => {
+    console.error(error);
+    if (noWatch) process.exitCode = 1;
+  });
   child.on("exit", (code, signal) => {
     child = undefined;
-    if (stopping) {
+    if (stopping || noWatch) {
       process.exitCode = code ?? (signal === null ? 1 : 128 + NodeOS.constants.signals[signal]);
       return;
     }
@@ -70,21 +68,28 @@ const onChange = (path: string) => {
 };
 
 // Watch only each workspace package's src and package.json, never its node_modules.
-const watchers = packageDirs.flatMap((dir) => {
-  const src = NodePath.join(dir, "src");
-  return [
-    NodeFS.watch(dir, (_event, name) => {
-      if (name === "package.json") onChange(NodePath.join(dir, name));
-    }),
-    ...(NodeFS.existsSync(src)
-      ? [
-          NodeFS.watch(src, { recursive: true }, (_event, name) =>
-            onChange(name ? NodePath.join(src, name) : src),
-          ),
-        ]
-      : []),
-  ];
-});
+const watchers = noWatch
+  ? []
+  : [
+      serverDir,
+      ...NodeFS.globSync("../../packages/*/package.json", { cwd: serverDir }).map((file) =>
+        NodePath.resolve(serverDir, NodePath.dirname(file)),
+      ),
+    ].flatMap((dir) => {
+      const src = NodePath.join(dir, "src");
+      return [
+        NodeFS.watch(dir, (_event, name) => {
+          if (name === "package.json") onChange(NodePath.join(dir, name));
+        }),
+        ...(NodeFS.existsSync(src)
+          ? [
+              NodeFS.watch(src, { recursive: true }, (_event, name) =>
+                onChange(name ? NodePath.join(src, name) : src),
+              ),
+            ]
+          : []),
+      ];
+    });
 
 const stop = (signal: NodeJS.Signals) => {
   stopping = true;

@@ -11,9 +11,7 @@ import {
   IncidentOccurrence,
 } from "@t3tools/contracts/monitoring";
 import {
-  clampedPositiveInt,
   EnvironmentId,
-  NonNegativeInt,
   OrchestratorMcpEnvironmentTarget,
   PositiveInt,
   ProjectId,
@@ -36,7 +34,6 @@ import { ProviderOptionSelection } from "@t3tools/contracts/model";
 import { Project, ProjectCreatePayload, ProjectUpdatePayload } from "@t3tools/contracts/project";
 import {
   OrchestratorMcpClientRequestId,
-  OrchestratorMcpFailure,
   OrchestratorMcpThreadIntent,
 } from "@t3tools/contracts/orchestratorMcp";
 import { RepoCapExemption, RepoCapPriority } from "@t3tools/contracts/repoCap";
@@ -54,46 +51,16 @@ import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdap
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as Digest from "effect/crypto/Digest";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import { Tool, Toolkit } from "effect/ai";
-import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
-import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as IncidentFixes from "../../../monitoring/IncidentFixes.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
-import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { ProjectListTool, projectToolShared as shared } from "./listTool.ts";
 
-const shared = {
-  success: Project,
-  failure: OrchestratorMcpFailure,
-  failureMode: "return" as const,
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    ThreadManagementService.ThreadManagementService,
-    ProjectService.ProjectService,
-    ServerSettings.ServerSettingsService,
-    SecureRandom.SecureRandom,
-  ],
-};
-const ProjectListTool = Tool.make("t3_project_list", {
-  ...shared,
-  description: "List projects. Pages can shift.",
-  parameters: Schema.Struct({
-    environmentId: OrchestratorMcpEnvironmentTarget,
-    cursor: Schema.optional(NonNegativeInt),
-    limit: Schema.optional(clampedPositiveInt(100)),
-  }),
-  success: Schema.Struct({
-    projects: Schema.Array(Project),
-    nextCursor: Schema.NullOr(NonNegativeInt),
-  }),
-})
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false);
 const ProjectReadTool = Tool.make("t3_project_read", {
   ...shared,
   description: "Read one project: workspace and saved scripts.",

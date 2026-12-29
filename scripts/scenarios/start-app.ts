@@ -157,6 +157,8 @@ const startApp = Effect.fn("startApp")(function* (input: {
     XDG_STATE_HOME: path.join(input.home, "state"),
     LOCALAPPDATA: path.join(input.home, "state"),
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
+    // Scenarios never edit server source; fail fast on a server crash instead of waiting for file edits.
+    T3CODE_DEV_NO_WATCH: "1",
   };
   const devRunner = (mode: string, args: ReadonlyArray<string>) => [
     "scripts/dev-runner.ts",

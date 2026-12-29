@@ -10,6 +10,7 @@ import {
   flattenTemporaryWorktreeBranchName,
   gitSubcommand,
   isBareGitConfig,
+  isCommitSha,
   isTemporaryWorktreeBranch,
   normalizeGitRemoteUrl,
   parseOriginUrlFromGitConfig,
@@ -458,5 +459,18 @@ describe("formatGeneratedBranchName", () => {
         instructions: "",
       }),
     ).toBe("feat/add-search");
+  });
+});
+
+describe("isCommitSha", () => {
+  it.each([
+    ["a".repeat(40), true],
+    ["0123456789ABCDEF".repeat(4), true],
+    ["a".repeat(39), false],
+    ["a".repeat(41), false],
+    ["g".repeat(40), false],
+    ["main", false],
+  ])("classifies %s as full commit sha = %s", (ref, expected) => {
+    expect(isCommitSha(ref)).toBe(expected);
   });
 });

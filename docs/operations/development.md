@@ -46,7 +46,7 @@ test files that import a changed file directly or through test-support code (a `
 file that imports a changed file. The walk goes no further into production code, so a provider's
 replay suites and the service built on a changed module run, but not every test that loads the server.
 It runs exactly those files, and one that its package's config leaves out passes, as
-`vp test run --passWithNoTests` would. It also runs the checks that read other files: the agent context budget when the server is
+`vp test run --passWithNoTests` would. It also runs the checks that read other files: the agent context budget and native server entrypoint checks when the server is
 affected, and React Compiler coverage for only the changed web and mobile files.
 Except on Windows, it runs the web scenarios a change edits, and some of those it can break by editing a step they share or a control they name, or by adding a label ([Scenarios](../internals/15_testing.md#scenarios)).
 It maps

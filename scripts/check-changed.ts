@@ -3115,6 +3115,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   for (const test of docReaderTests(files)) tests.add(test);
   // It measures tool text built across the server, which import tracing does not fully reach.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
+  // Vitest's module runner hides native Node ESM TDZ errors in deferred server entrypoints.
+  if (affected.includes("t3")) tests.add("apps/server/src/nativeEntrypoints.test.ts");
   // The released phone build keeps speaking the old wire format, and its fixtures sit beside no
   // production file the change touches, so these paths select its replay tests by name.
   if (files.some((file) => PHONE_CLIENT_WIRE_PATH.test(file))) {
