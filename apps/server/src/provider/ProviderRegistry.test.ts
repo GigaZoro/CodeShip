@@ -1991,6 +1991,262 @@ it.layer(
         }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
     );
 
+    const makeBillingRegistry = Effect.fnUntraced(function* (
+      beforeSnapshot: Effect.Effect<void> = Effect.void,
+    ) {
+      yield* TestClock.setTime(Date.parse("2026-12-09T11:00:00.000Z"));
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const instanceIds = [
+        ProviderInstanceId.make("claudeAgent"),
+        ProviderInstanceId.make("claudeAgent_b"),
+        ProviderInstanceId.make("claudeAgent_c"),
+      ] as const;
+      const makeSnapshot = (instanceId: ProviderInstanceId, version: string) => ({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version,
+        status: "ready" as const,
+        auth: { status: "authenticated" as const, label: "Claude Ultra Subscription" },
+        checkedAt: "2026-12-09T11:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+      });
+      const firstChanges = yield* PubSub.unbounded<ReturnType<typeof makeSnapshot>>();
+      const sourceDone = yield* Deferred.make<void>();
+      const instances = instanceIds.map((instanceId, index) => {
+        const initial = makeSnapshot(instanceId, "2.1.340");
+        return {
+          instanceId,
+          driverKind: driver,
+          enabled: true,
+          snapshot: {
+            getSnapshot: Effect.succeed(initial),
+            refresh: Effect.succeed(initial),
+            streamChanges:
+              index === 0
+                ? Stream.fromPubSub(firstChanges).pipe(
+                    Stream.take(2),
+                    Stream.ensuring(Deferred.succeed(sourceDone, undefined)),
+                  )
+                : Stream.empty,
+          },
+        } as unknown as ProviderInstance;
+      });
+      const instanceChanges = yield* PubSub.unbounded<void>();
+      const settings = yield* ServerSettingsModule.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettingsModule.layerTest({
+            providerInstances: Object.fromEntries(
+              instanceIds.map((instanceId, index) => [
+                instanceId,
+                {
+                  driver,
+                  enabled: true,
+                  config: {
+                    ...defaultClaudeSettings,
+                    apiCreditsEnabled: true,
+                    apiKey: `sk-ant-fixture-${index}`,
+                    apiCreditGrantUsd: 200,
+                    apiCreditCycleEnd: "2026-12-26T00:00:00.000Z",
+                  },
+                },
+              ]),
+            ),
+          }),
+        ),
+      );
+      const realBalance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      const calls = { snapshot: 0, configure: 0 };
+      const countingBalance: ApiCreditBalance.ApiCreditBalance["Service"] = {
+        ...realBalance,
+        configure: (instanceId, config) =>
+          Effect.sync(() => {
+            calls.configure += 1;
+          }).pipe(Effect.andThen(realBalance.configure(instanceId, config))),
+        snapshot: (instanceId) =>
+          Effect.sync(() => {
+            calls.snapshot += 1;
+          }).pipe(Effect.andThen(beforeSnapshot), Effect.andThen(realBalance.snapshot(instanceId))),
+      };
+      const services = yield* Layer.build(
+        ProviderRegistry.layer.pipe(
+          Layer.provide(layerUnusedMutator),
+          Layer.provide(Layer.succeed(ApiCreditBalance.ApiCreditBalance, countingBalance)),
+          Layer.provide(Layer.succeed(ServerSettingsModule.ServerSettingsService, settings)),
+          Layer.provide(
+            Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+              getInstance: (id) => Effect.succeed(instances.find((item) => item.instanceId === id)),
+              listInstances: Effect.succeed(instances),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.fromPubSub(instanceChanges),
+              subscribeChanges: PubSub.subscribe(instanceChanges),
+            }),
+          ),
+          Layer.provide(ModelManifest.layerTest),
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), {
+              prefix: "api-registry-shared-billing-",
+            }),
+          ),
+        ),
+      );
+      const registry = yield* ProviderRegistry.ProviderRegistry.pipe(Effect.provide(services));
+      return {
+        registry,
+        instanceIds,
+        realBalance,
+        calls,
+        sourceDone,
+        publish: (version: string) =>
+          PubSub.publish(firstChanges, makeSnapshot(instanceIds[0], version)),
+      };
+    });
+
+    it.effect(
+      "computes API credit billing once per change across concurrent streamChanges subscribers",
+      () =>
+        Effect.gen(function* () {
+          const { registry, instanceIds, realBalance, calls, publish } =
+            yield* makeBillingRegistry();
+          yield* registry.getProviders;
+          calls.snapshot = 0;
+          calls.configure = 0;
+          const providerSubs = yield* Effect.forEach([0, 1, 2, 3], () =>
+            registry.streamChanges.pipe(
+              Stream.take(1),
+              Stream.runCollect,
+              Effect.forkChild({ startImmediately: true }),
+            ),
+          );
+
+          // One provider change across 4 subscribers must read each of the 3 Claude rows once.
+          yield* publish("2.1.341");
+          const providerEmissions = yield* Effect.forEach(providerSubs, Fiber.join);
+          assert.equal(
+            calls.snapshot,
+            3,
+            "one provider change must run one billing pass (3 snapshots), not one per subscriber",
+          );
+          assert.equal(
+            calls.configure,
+            3,
+            "one provider change must run one billing pass (3 configures), not one per subscriber",
+          );
+          for (const collected of providerEmissions) {
+            assert.lengthOf(collected, 1);
+            assert.equal(
+              collected[0]?.find((p) => p.instanceId === instanceIds[0])?.version,
+              "2.1.341",
+            );
+          }
+
+          // One API-credit change across 4 subscribers must also run one billing pass (3 snapshots).
+          calls.snapshot = 0;
+          calls.configure = 0;
+          const creditSubs = yield* Effect.forEach([0, 1, 2, 3], () =>
+            registry.streamChanges.pipe(
+              Stream.take(1),
+              Stream.runCollect,
+              Effect.forkChild({ startImmediately: true }),
+            ),
+          );
+          yield* realBalance.recordFailure(
+            instanceIds[0],
+            "claudeAgent",
+            "Credit balance is too low.",
+          );
+          const creditEmissions = yield* Effect.forEach(creditSubs, Fiber.join);
+          assert.equal(
+            calls.snapshot,
+            3,
+            "one API credit change must run one billing pass (3 snapshots), not one per subscriber",
+          );
+          assert.equal(
+            calls.configure,
+            3,
+            "one API credit change must run one billing pass (3 configures), not one per subscriber",
+          );
+          for (const collected of creditEmissions) {
+            assert.lengthOf(collected, 1);
+            assert.equal(
+              collected[0]?.find((p) => p.instanceId === instanceIds[0])?.payPerUse?.balanceState,
+              "exhausted",
+            );
+          }
+        }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+    );
+
+    it.effect("keeps live provider updates after a billing defect", () =>
+      Effect.gen(function* () {
+        const failed = yield* Deferred.make<void>();
+        const { registry, instanceIds, publish, sourceDone } = yield* makeBillingRegistry(
+          Deferred.succeed(failed, undefined).pipe(
+            Effect.flatMap((first) =>
+              first ? Effect.die("billing fixture failure") : Effect.void,
+            ),
+          ),
+        );
+        const next = yield* registry.streamChanges.pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* publish("2.1.341");
+        yield* Deferred.await(failed);
+        yield* publish("2.1.342");
+        yield* Deferred.await(sourceDone);
+        const latest = (yield* registry.getProviders).find((p) => p.instanceId === instanceIds[0]);
+        assert.equal(latest?.version, "2.1.342", "billing defects must not stop the source");
+        const [published] = yield* Fiber.join(next);
+        assert.equal(published?.find((p) => p.instanceId === instanceIds[0])?.version, "2.1.342");
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+    );
+
+    it.effect("accepts other provider updates while billing is blocked", () =>
+      Effect.gen(function* () {
+        const reading = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const { registry, instanceIds, publish } = yield* makeBillingRegistry(
+          Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        );
+        const next = yield* registry.streamChanges.pipe(
+          Stream.filter((providers) =>
+            providers.some(
+              (p) => p.instanceId === instanceIds[1] && p.updateState?.status === "running",
+            ),
+          ),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* publish("2.1.341");
+        yield* Deferred.await(reading);
+        const update = yield* registry
+          .setProviderMaintenanceActionState({
+            instanceId: instanceIds[1],
+            action: "update",
+            state: {
+              status: "running",
+              startedAt: "2026-12-09T11:00:00.000Z",
+              finishedAt: null,
+              message: "Verifying the installed version",
+              output: null,
+            },
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust(0);
+        const during = update.pollUnsafe();
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(update);
+        assert.equal(during?._tag, "Success", "billing must not block other provider updates");
+        const [published] = yield* Fiber.join(next);
+        assert.equal(published?.find((p) => p.instanceId === instanceIds[0])?.version, "2.1.341");
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+    );
+
     it("stores workspace skills, commands and options without changing machine metadata", () => {
       const provider = {
         instanceId: ProviderInstanceId.make("codex"),

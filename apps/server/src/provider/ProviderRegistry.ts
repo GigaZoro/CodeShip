@@ -860,6 +860,21 @@ export const layer = Layer.effect(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
       PubSub.shutdown,
     );
+    // Capture the current state when a write completes. Reading it in the worker can
+    // publish the next change before its cache write finishes. Only the latest pending
+    // snapshot is needed while billing the previous one.
+    const billingChanges = yield* Queue.sliding<ReadonlyArray<ServerProvider>>(1);
+    let streamSubscriberCount = 0;
+    const requestPublish = Effect.sync(() => {
+      if (streamSubscriberCount > 0) Queue.offerUnsafe(billingChanges, Ref.getUnsafe(providersRef));
+    });
+    const publishBilledChanges = Effect.fn("ProviderRegistry.publishBilledChanges")(function* (
+      providers: ReadonlyArray<ServerProvider>,
+    ) {
+      if (streamSubscriberCount === 0) return;
+      const billed = yield* withBilling(providers);
+      yield* PubSub.publish(changesPubSub, billed);
+    });
 
     const isCurrentInstance = (instance: ProviderInstance) =>
       instanceRegistry
@@ -1133,16 +1148,14 @@ export const layer = Layer.effect(
       );
 
       if (haveProvidersChanged(previousProviders, providers)) {
-        if (options?.persist !== false) {
-          yield* Effect.forEach(providersToPersist, persistProvider, {
-            concurrency: "unbounded",
-            discard: true,
-          });
-        }
-        if (options?.publish !== false) {
-          // A newer upsert may have committed and published during the cache write; never republish an older array.
-          yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
-        }
+        const persist =
+          options?.persist === false
+            ? Effect.void
+            : Effect.forEach(providersToPersist, persistProvider, {
+                concurrency: "unbounded",
+                discard: true,
+              });
+        yield* options?.publish === false ? persist : persist.pipe(Effect.ensuring(requestPublish));
       }
 
       return providers;
@@ -1540,7 +1553,7 @@ export const layer = Layer.effect(
             },
           );
           if (haveProvidersChanged(previousProviders, providers)) {
-            yield* PubSub.publish(changesPubSub, providers);
+            yield* requestPublish;
           }
         }
 
@@ -1635,7 +1648,7 @@ export const layer = Layer.effect(
           },
         );
         if (haveProvidersChanged(previousProviders, providers) || optionalIssuesChanged) {
-          yield* PubSub.publish(changesPubSub, providers);
+          yield* requestPublish;
         }
         yield* Ref.update(maintenanceActionStatesRef, (previous) => {
           const next = new Map(previous);
@@ -1673,6 +1686,25 @@ export const layer = Layer.effect(
       Stream.fromSubscription(instanceChanges),
       () => syncLiveSourcesAndContinue,
     ).pipe(Effect.forkScoped);
+    yield* Stream.runForEach(Stream.fromQueue(billingChanges), (providers) =>
+      publishBilledChanges(providers).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logError(
+                "provider registry billing publish failed; keeping subscription alive",
+                {
+                  reason: Cause.hasDies(cause) ? "defect" : "billing_failed",
+                },
+              ),
+        ),
+      ),
+    ).pipe(Effect.forkIn(serviceScope, { startImmediately: true }));
+    if (Option.isSome(apiCredit)) {
+      yield* Stream.runForEach(apiCredit.value.changes, () => requestPublish).pipe(
+        Effect.forkIn(serviceScope, { startImmediately: true }),
+      );
+    }
 
     const recoverRefreshFailure = Effect.fn("recoverRefreshFailure")(function* (
       cause: Cause.Cause<unknown>,
@@ -1810,9 +1842,7 @@ export const layer = Layer.effect(
         return [[currentProviders, nextProviders] as const, nextProviders];
       }).pipe(
         Effect.tap(([previousProviders, nextProviders]) =>
-          haveProvidersChanged(previousProviders, nextProviders)
-            ? PubSub.publish(changesPubSub, nextProviders)
-            : Effect.void,
+          haveProvidersChanged(previousProviders, nextProviders) ? requestPublish : Effect.void,
         ),
         Effect.map(([, nextProviders]) => nextProviders),
       );
@@ -2360,15 +2390,21 @@ export const layer = Layer.effect(
       getProviderMaintenanceCapabilitiesForInstance,
       setProviderMaintenanceActionState,
       get streamChanges() {
-        const snapshots = Stream.fromPubSub(changesPubSub);
-        return (
-          Option.isSome(apiCredit)
-            ? Stream.merge(
-                snapshots,
-                apiCredit.value.changes.pipe(Stream.mapEffect(() => Ref.get(providersRef))),
-              )
-            : snapshots
-        ).pipe(Stream.mapEffect(withBilling));
+        return Stream.unwrap(
+          Effect.acquireRelease(
+            PubSub.subscribe(changesPubSub).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  streamSubscriberCount += 1;
+                }),
+              ),
+            ),
+            () =>
+              Effect.sync(() => {
+                streamSubscriberCount -= 1;
+              }),
+          ).pipe(Effect.map(Stream.fromSubscription)),
+        );
       },
     } satisfies ProviderRegistry["Service"];
   }),
