@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Request from "effect/Request";
 import * as RequestResolver from "effect/RequestResolver";
+import * as Semaphore from "effect/Semaphore";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   type IssueCandidates,
@@ -120,10 +121,9 @@ function issueCacheKey(project: ProjectTrackerBinding, key: string): string {
   return `${scopeCacheKey(project)} ${key.toLowerCase()}`;
 }
 
-/** One issue of a scope, waiting to be read with the others asked for at the same moment. */
+/** One issue of a scope, waiting to be read with the others asked for before the next read starts. */
 class SummaryRequest extends Request.Class<
   {
-    readonly scope: string;
     readonly key: string;
     readonly read: (
       keys: ReadonlyArray<string>,
@@ -295,35 +295,52 @@ const make = Effect.gen(function* () {
     });
   const details = yield* makeIssueCache<TrackerIssueDetail>();
   const summaries = yield* makeIssueCache<TrackerIssueSummary>();
-  const summaryResolver = RequestResolver.makeGrouped<SummaryRequest, string>({
-    key: ({ request }) => request.scope,
-    resolver: Effect.fn("IssueService.readSummaries")(
-      function* (entries) {
-        const keys = [...new Set(entries.map(({ request }) => request.key))];
-        yield* Effect.annotateCurrentSpan({ "issue.count": keys.length });
-        const issues = yield* entries[0].request.read(keys);
-        const byKey = new Map(issues.map((issue) => [issue.key.toLowerCase(), issue]));
-        for (const entry of entries) {
-          const issue = byKey.get(entry.request.key.toLowerCase());
-          entry.completeUnsafe(
-            issue === undefined
-              ? Exit.fail(
-                  new IssueOperationError({
-                    operation: "summary",
-                    reason: "not-found",
-                    detail: "The issue tracker could not find this issue.",
-                  }),
-                )
-              : Exit.succeed(issue),
-          );
-        }
-      },
-      Effect.provideService(VcsProcess.Background, true),
-    ),
-  }).pipe(
-    RequestResolver.setDelay(SUMMARY_BATCH_WINDOW),
-    RequestResolver.batchN(ISSUE_SUMMARY_BATCH_LIMIT),
-  );
+  /**
+   * Reads one scope's linked issues, one read at a time. The CLI behind a tracker runs its background
+   * calls one by one, so a second read would only queue; what is asked for meanwhile shares the next.
+   */
+  const makeSummaryResolver = () => {
+    const reading = Semaphore.makeUnsafe(1);
+    return RequestResolver.make<SummaryRequest>(
+      Effect.fn("IssueService.readSummaries")(
+        function* (entries) {
+          const keys = [...new Set(entries.map(({ request }) => request.key))];
+          yield* Effect.annotateCurrentSpan({ "issue.count": keys.length });
+          const issues = yield* entries[0].request.read(keys);
+          const byKey = new Map(issues.map((issue) => [issue.key.toLowerCase(), issue]));
+          for (const entry of entries) {
+            const issue = byKey.get(entry.request.key.toLowerCase());
+            entry.completeUnsafe(
+              issue === undefined
+                ? Exit.fail(
+                    new IssueOperationError({
+                      operation: "summary",
+                      reason: "not-found",
+                      detail: "The issue tracker could not find this issue.",
+                    }),
+                  )
+                : Exit.succeed(issue),
+            );
+          }
+        },
+        Effect.provideService(VcsProcess.Background, true),
+        // Also here: a full batch starts without waiting out its delay.
+        reading.withPermit,
+      ),
+    ).pipe(
+      RequestResolver.setDelayEffect(
+        Effect.andThen(Effect.sleep(SUMMARY_BATCH_WINDOW), reading.withPermit(Effect.void)),
+      ),
+      RequestResolver.batchN(ISSUE_SUMMARY_BATCH_LIMIT),
+    );
+  };
+  const summaryResolvers = new Map<string, ReturnType<typeof makeSummaryResolver>>();
+  const summaryResolverFor = (project: ProjectTrackerBinding) => {
+    const scope = scopeCacheKey(project);
+    const resolver = summaryResolvers.get(scope) ?? makeSummaryResolver();
+    summaryResolvers.set(scope, resolver);
+    return resolver;
+  };
   /** Only a finished read: one still queued would hold its caller behind it. */
   const finishedDetail = (project: ProjectTrackerBinding, key: string) =>
     Cache.getSuccess(details, new IssueRead(issueCacheKey(project, key), Effect.never));
@@ -721,7 +738,6 @@ const make = Effect.gen(function* () {
         issueCacheKey(project, key),
         Effect.request(
           new SummaryRequest({
-            scope: scopeCacheKey(project),
             key,
             read: (keys) =>
               getIssueSummaries({
@@ -731,7 +747,7 @@ const make = Effect.gen(function* () {
                 keys,
               }).pipe(Effect.mapError(toIssueError("summary"))),
           }),
-          summaryResolver,
+          summaryResolverFor(project),
         ),
       ),
     );

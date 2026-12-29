@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -544,6 +545,84 @@ describe("IssueService", () => {
       yield* service.summary({ ...ref, key: "7" });
       expect(reads).toHaveLength(3);
     }),
+  );
+
+  it.effect.each(["answers", "fails"] as const)(
+    "reads the linked issues asked for during a read together once it %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const reads: string[][] = [];
+        const held = yield* Deferred.make<void, IssueTrackerError>();
+        const service = yield* makeService({
+          projects: [
+            project({ id: "web", repository: "acme/web" }),
+            project({ id: "docs", repository: "acme/docs" }),
+          ],
+          trackers: [
+            fakeTracker({
+              getIssueSummaries: (input) =>
+                Effect.gen(function* () {
+                  reads.push(input.keys.map((key) => `${input.scope}#${key}`));
+                  if (reads.length === 1) yield* Deferred.await(held);
+                  return input.keys.map((key) => issue(key));
+                }),
+            }),
+          ],
+        });
+        // Long enough for a read of its own to start, had it not waited for the one under way.
+        const ask = (id: string, keys: ReadonlyArray<string>) =>
+          Effect.forEach(
+            keys,
+            (key) =>
+              service.summary({
+                projectId: id as ProjectId,
+                tracker: GITHUB,
+                scope: `acme/${id}`,
+                key,
+              }),
+            { concurrency: "unbounded" },
+          ).pipe(
+            Effect.forkChild({ startImmediately: true }),
+            Effect.tap(() => TestClock.adjust("1 second")),
+          );
+
+        const first = yield* ask("web", ["1"]);
+        const second = yield* ask("web", ["2"]);
+        // Fills the waiting read and leaves one issue for the read after it.
+        const rest = Array.from({ length: ISSUE_SUMMARY_BATCH_LIMIT }, (_, index) =>
+          String(index + 3),
+        );
+        const burst = yield* ask("web", rest);
+        const docs = yield* ask("docs", ["7"]);
+
+        // Another repository does not wait for this one.
+        expect((yield* Fiber.join(docs)).map((row) => row.title)).toEqual(["Issue 7"]);
+        expect(reads).toEqual([["acme/web#1"], ["acme/docs#7"]]);
+
+        yield* outcome === "answers"
+          ? Deferred.succeed(held, undefined)
+          : Deferred.fail(
+              held,
+              new IssueTrackerError({
+                tracker: GITHUB,
+                operation: "getIssueSummaries",
+                reason: "timed-out",
+                detail: "GitHub did not answer in time.",
+              }),
+            );
+        yield* TestClock.adjust("1 second");
+        expect((yield* Fiber.await(first))._tag).toBe(
+          outcome === "answers" ? "Success" : "Failure",
+        );
+        expect((yield* Fiber.join(second)).map((row) => row.title)).toEqual(["Issue 2"]);
+        expect((yield* Fiber.join(burst)).map((row) => row.title)).toEqual(
+          rest.map((key) => `Issue ${key}`),
+        );
+        expect(reads.slice(2)).toEqual([
+          ["2", ...rest.slice(0, -1)].map((key) => `acme/web#${key}`),
+          [`acme/web#${rest.at(-1)}`],
+        ]);
+      }),
   );
 
   it.effect("shows a linked issue as the last full read or write left it", () =>
