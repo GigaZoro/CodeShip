@@ -958,24 +958,7 @@ const isAdmissionRefusal = (error: OrchestratorMcpFailure) =>
   error.code === "memory_short" ||
   error.code === "disk_full";
 
-export const isActiveRepairThread = <E>(
-  getThreadShell: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E>,
-  threadId: ThreadId,
-): Effect.Effect<boolean> =>
-  getThreadShell(threadId).pipe(
-    Effect.map(
-      (shell) =>
-        shell !== null &&
-        (shell.activeRunId !== null ||
-          shell.status === "queued" ||
-          shell.status === "preparing" ||
-          shell.status === "starting" ||
-          shell.status === "running" ||
-          shell.status === "waiting"),
-    ),
-    // Fail-closed: retain the repair reservation when thread liveness cannot be proven inactive.
-    Effect.catchCause(() => Effect.succeed(true)),
-  );
+export const isActiveRepairThread = MemoryAdmission.isActiveRepairThread;
 
 /**
  * Refuses another machine's delegated child while this machine's memory reads short. Bounded
@@ -989,26 +972,15 @@ export const requireMemoryForDelegation = Effect.fn(
   capExemption?: RepoCapExemption,
   isStillActive?: (threadId: string) => Effect.Effect<boolean, E>,
 ) {
-  const shortage = yield* admission.shortage;
-  const isRepair = capExemption === "broken_main" || capExemption === "incident";
-  if (shortage === null) {
-    if (isRepair && admission.trackRepairStart !== undefined) {
-      return yield* admission.trackRepairStart(
-        isStillActive === undefined ? undefined : { isStillActive },
-      );
-    }
-    return null;
-  }
-  if (isRepair && !MemoryAdmission.isBelowMemoryHardFloor(shortage)) {
-    if (admission.claimRepairStart === undefined) return null;
-    const claim = yield* admission.claimRepairStart(
-      isStillActive === undefined ? undefined : { isStillActive },
-    );
-    if (claim.admitted) return claim;
-  }
+  const decision = yield* MemoryAdmission.admitRepairMemoryStart({
+    admission,
+    capExemption,
+    isStillActive,
+  });
+  if (decision.admitted) return decision.claim;
   return yield* failure(
     "memory_short",
-    `Memory is short on the machine that would run the task: ${MemoryAdmission.describeMemoryShortage(shortage)}. The task was not started; delegate it to another machine, or retry once memory frees up there.`,
+    `Memory is short on the machine that would run the task: ${MemoryAdmission.describeMemoryShortage(decision.shortage)}. The task was not started; delegate it to another machine, or retry once memory frees up there.`,
   );
 });
 
@@ -5854,32 +5826,19 @@ const make = Effect.gen(function* () {
               }
               // Memory short here: the child waits its turn in the memory admission queue,
               // except bounded repair work above the memory hard floor (one active at a time).
-              const memoryShortage = isRetryOfAcceptedDelegation
-                ? null
-                : yield* memoryAdmission.shortage;
-              const isRepairDelegation =
-                input.capExemption === "broken_main" || input.capExemption === "incident";
-              const repairMemoryEligible =
-                !holdForRepoCap &&
-                memoryShortage !== null &&
-                isRepairDelegation &&
-                !MemoryAdmission.isBelowMemoryHardFloor(memoryShortage);
+              const isRepairDelegation = MemoryAdmission.isRepairCapExemption(input.capExemption);
               const repairCheck = (id: string) =>
                 isActiveRepairThread(threadManagement.getThreadShell, ThreadId.make(id));
-              repairMemoryClaim =
-                repairMemoryEligible && memoryAdmission.claimRepairStart !== undefined
-                  ? yield* memoryAdmission.claimRepairStart({ isStillActive: repairCheck })
-                  : !holdForRepoCap &&
-                      !isRetryOfAcceptedDelegation &&
-                      memoryShortage === null &&
-                      isRepairDelegation &&
-                      memoryAdmission.trackRepairStart !== undefined
-                    ? yield* memoryAdmission.trackRepairStart({ isStillActive: repairCheck })
-                    : null;
-              const waitForMemory =
-                memoryShortage !== null &&
-                (!repairMemoryEligible ||
-                  (repairMemoryClaim !== null && !repairMemoryClaim.admitted));
+              let waitForMemory = false;
+              if (!isRetryOfAcceptedDelegation && !holdForRepoCap) {
+                const memoryDecision = yield* MemoryAdmission.admitRepairMemoryStart({
+                  admission: memoryAdmission,
+                  capExemption: input.capExemption,
+                  isStillActive: repairCheck,
+                });
+                repairMemoryClaim = memoryDecision.admitted ? memoryDecision.claim : null;
+                waitForMemory = !memoryDecision.admitted;
+              }
               const runtimeMode =
                 reviewAssignment === undefined
                   ? yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, target)
@@ -6046,6 +6005,7 @@ const make = Effect.gen(function* () {
                     : waitForMemory
                       ? { waitForMemory: true as const }
                       : {}),
+                  ...(isRepairDelegation ? { repairMemoryExemption: true as const } : {}),
                   ...(reviewForDispatch === undefined ? {} : { review: reviewForDispatch }),
                   ...(serverNote === ""
                     ? {}
@@ -6096,12 +6056,10 @@ const make = Effect.gen(function* () {
                 } else if (
                   !holdForRepoCap &&
                   !waitForMemory &&
-                  (input.capExemption === "broken_main" || input.capExemption === "incident") &&
+                  isRepairDelegation &&
                   memoryAdmission.trackActiveRepair !== undefined
                 ) {
-                  yield* memoryAdmission.trackActiveRepair(childThreadId, (id) =>
-                    isActiveRepairThread(threadManagement.getThreadShell, ThreadId.make(id)),
-                  );
+                  yield* memoryAdmission.trackActiveRepair(childThreadId, repairCheck);
                 }
               }
               const childRunEvent = result.storedEvents.find(
@@ -6228,6 +6186,13 @@ const make = Effect.gen(function* () {
             );
           }
           // A child on a named machine takes no seat here: that machine admits or declines it.
+          const otherRepairBusy =
+            needsRepoSlot &&
+            explicitEnvironmentId === undefined &&
+            MemoryAdmission.isRepairCapExemption(input.capExemption) &&
+            memoryAdmission.isRepairBusy !== undefined
+              ? yield* memoryAdmission.isRepairBusy
+              : false;
           const { taskId, prepareChildRun } =
             !needsRepoSlot || explicitEnvironmentId !== undefined
               ? yield* dispatchDelegation(undefined, nonGitWorktree)
@@ -6236,6 +6201,7 @@ const make = Effect.gen(function* () {
                     admission: repoConcurrencyAdmission,
                     projectId: input.target?.projectId ?? parent.thread.projectId,
                     exempt: true,
+                    allowOverMachineSeats: !otherRepairBusy,
                     requesterThreadId: parent.thread.id,
                     ...priorityFields,
                     use: () => dispatchDelegation(input.capExemption, nonGitWorktree),
@@ -6897,19 +6863,52 @@ const make = Effect.gen(function* () {
             { concurrency: 1 },
           );
         });
+        const isRepairBatch = MemoryAdmission.isRepairCapExemption(input.capExemption);
+        const repairBatchCheck = (id: string) =>
+          isActiveRepairThread(threadManagement.getThreadShell, ThreadId.make(id));
+        const createBatchWithRepairTracking = Effect.gen(function* () {
+          const repairClaim =
+            requestedImplementationCount > 0 &&
+            isRepairBatch &&
+            memoryAdmission.trackRepairStart !== undefined
+              ? yield* memoryAdmission.trackRepairStart({ isStillActive: repairBatchCheck })
+              : null;
+          return yield* Effect.gen(function* () {
+            const otherBusy =
+              repairClaim?.isOtherRepairBusy !== undefined
+                ? yield* repairClaim.isOtherRepairBusy
+                : isRepairBatch && memoryAdmission.isRepairBusy !== undefined
+                  ? yield* memoryAdmission.isRepairBusy
+                  : false;
+            const threads = yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+              admission: repoConcurrencyAdmission,
+              projectId: parent.thread.projectId,
+              requestedCount: requestedImplementationCount,
+              exempt: true,
+              allowOverMachineSeats: !otherBusy,
+              requesterThreadId: parent.thread.id,
+              ...priorityFields,
+              use: () => createBatch(input.capExemption),
+            });
+            let bound = false;
+            for (const [index, entry] of threads.entries()) {
+              const request = input.threads[index];
+              if (request === undefined || holdsNoSlot(request)) continue;
+              if (!bound && repairClaim?.admitted) {
+                yield* repairClaim.bind(entry.threadId);
+                bound = true;
+              } else if (memoryAdmission.trackActiveRepair !== undefined) {
+                yield* memoryAdmission.trackActiveRepair(entry.threadId, repairBatchCheck);
+              }
+            }
+            return threads;
+          }).pipe(Effect.ensuring(repairClaim?.admitted ? repairClaim.release : Effect.void));
+        });
         const created =
           requestedImplementationCount === 0
             ? yield* createBatch(input.capExemption)
             : input.capExemption !== undefined
-              ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-                  admission: repoConcurrencyAdmission,
-                  projectId: parent.thread.projectId,
-                  requestedCount: requestedImplementationCount,
-                  exempt: true,
-                  requesterThreadId: parent.thread.id,
-                  ...priorityFields,
-                  use: () => createBatch(input.capExemption),
-                })
+              ? yield* createBatchWithRepairTracking
               : yield* withRepoSlotOrUserRequest({
                   admission: repoConcurrencyAdmission,
                   projections,

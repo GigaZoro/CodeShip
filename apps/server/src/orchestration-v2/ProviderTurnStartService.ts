@@ -2924,6 +2924,9 @@ export const layer: Layer.Layer<
             model: run.modelSelection.model,
             background: true,
             requesterThreadId: projection.thread.id,
+            ...(message.allowUsageReserve === undefined
+              ? {}
+              : { allowUsageReserve: message.allowUsageReserve }),
             ...(resolvedRuntimePolicy.cwd === null ? {} : { cwd: resolvedRuntimePolicy.cwd }),
           }),
         ).pipe(
@@ -3242,6 +3245,9 @@ export const layer: Layer.Layer<
                   thread: projection.thread,
                   cwd: initializedCwd,
                   runtimeMode: resolvedRuntimePolicy.runtimeMode,
+                  ...(message.allowUsageReserve === undefined
+                    ? {}
+                    : { allowUsageReserve: message.allowUsageReserve }),
                   ...(owner?.workflowParticipation === undefined
                     ? {}
                     : {

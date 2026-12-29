@@ -2128,6 +2128,156 @@ describe("signedOutFailoverCommand", () => {
       ProviderInstanceId.make("claude_first"),
     );
     assert.equal(repairLimitMove?.allowUsageReserve, true);
+
+    // Early resume target, reset-time resume dispatch, banked-reset credit resume, and signed-in
+    // resume (before and after work) must all honor allowUsageReserve on a 90%-used account.
+    const singleReserveAccount = provider("claude_single", {
+      checkedAt: "2026-10-29T11:59:30.000Z",
+      usageLimits: reserveWindows,
+    });
+    const singleOpenAccount = provider("claude_single", {
+      checkedAt: "2026-10-29T11:59:30.000Z",
+      usageLimits: openWindows,
+    });
+    const singleSettings = {
+      ...settings,
+      redeemUsageResets: true,
+      autoResumeLimitedThreads: true,
+      providerInstances: {
+        [singleReserveAccount.instanceId]: { driver: claude, enabled: true },
+      },
+    };
+    const singleLimitThread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+      ...thread,
+      providerInstanceId: singleReserveAccount.instanceId,
+      modelSelection: { instanceId: singleReserveAccount.instanceId, model: "claude-opus-4-1" },
+      latestRunProviderInstanceId: singleReserveAccount.instanceId,
+      latestRunModel: "claude-opus-4-1",
+      usageLimitResetAt: "2026-10-29T15:00:00.000Z",
+      limitRecovery: {
+        runId: thread.latestRunId!,
+        resetAt: "2026-10-29T15:00:00.000Z",
+        autoResume: true,
+        snooze: false,
+      },
+    };
+
+    const ordinaryTarget = limitRecoveryTarget({
+      mcpSignInsNeeded: new Map(),
+      thread: { ...singleLimitThread, allowUsageReserve: false },
+      settings: singleSettings,
+      providers: [singleReserveAccount],
+      recordedLimits: new Map(),
+      nowMs: now,
+    });
+    assert.equal(ordinaryTarget?.roomAtMs, Date.parse("2026-10-29T13:00:00.000Z"));
+    assert.isNull(
+      limitRecoveryCommand(
+        { ...singleLimitThread, allowUsageReserve: false },
+        true,
+        now,
+        false,
+        ordinaryTarget,
+      ),
+    );
+    const repairTarget = limitRecoveryTarget({
+      mcpSignInsNeeded: new Map(),
+      thread: { ...singleLimitThread, allowUsageReserve: true },
+      settings: singleSettings,
+      providers: [singleReserveAccount],
+      recordedLimits: new Map(),
+      nowMs: now,
+    });
+    assert.equal(repairTarget?.roomAtMs, now);
+    const earlyRepairDispatch = limitRecoveryCommand(
+      { ...singleLimitThread, allowUsageReserve: true },
+      true,
+      now,
+      false,
+      repairTarget,
+    );
+    assert.equal(earlyRepairDispatch?.type, "message.dispatch");
+    if (earlyRepairDispatch?.type === "message.dispatch") {
+      assert.equal(earlyRepairDispatch.allowUsageReserve, true);
+    }
+    const resetOrdinaryDispatch = limitRecoveryCommand(
+      {
+        ...singleLimitThread,
+        allowUsageReserve: false,
+        latestRunCompletedAt: DateTime.makeUnsafe("2026-10-29T11:50:00.000Z"),
+        usageLimitResetAt: "2026-10-29T11:55:00.000Z",
+        limitRecovery: {
+          runId: thread.latestRunId!,
+          resetAt: "2026-10-29T11:55:00.000Z",
+          autoResume: true,
+          snooze: false,
+        },
+      },
+      true,
+      now,
+    );
+    assert.equal(resetOrdinaryDispatch?.type, "message.dispatch");
+    if (resetOrdinaryDispatch?.type === "message.dispatch") {
+      assert.equal(resetOrdinaryDispatch.allowUsageReserve, false);
+    }
+
+    // Banked-reset credit resume holds ordinary work in the 90% reserve and lets repair proceed.
+    assert.isNull(
+      resetCreditResumeCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: { ...singleLimitThread, allowUsageReserve: false },
+        settings: singleSettings,
+        providers: [singleReserveAccount],
+        recordedLimits: new Map(),
+        nowMs: now,
+      }),
+    );
+    const repairCreditResume = resetCreditResumeCommand({
+      mcpSignInsNeeded: new Map(),
+      thread: { ...singleLimitThread, allowUsageReserve: true },
+      settings: singleSettings,
+      providers: [singleReserveAccount],
+      recordedLimits: new Map(),
+      nowMs: now,
+    });
+    assert.equal(repairCreditResume?.allowUsageReserve, true);
+
+    // Signed-in resume (both before and after work) holds ordinary work in the 90% reserve, and
+    // preserves allowUsageReserve: false on the post-work continuation once the account has room.
+    const singleSignedOutBase: ProjectionStore.ProjectionSignedOutCandidate = {
+      ...signedOutThread,
+      providerInstanceId: singleReserveAccount.instanceId,
+      modelSelection: { instanceId: singleReserveAccount.instanceId, model: "claude-opus-4-1" },
+      latestRunProviderInstanceId: singleReserveAccount.instanceId,
+      latestRunCompletedAt: DateTime.makeUnsafe(now - 60_000),
+      scheduled: true,
+      message: {
+        ...signedOutThread.message,
+        scheduledTaskId: ScheduledTaskId.make("task:ordinary-signed-in"),
+        allowUsageReserve: false,
+      },
+    };
+    for (const workDone of [false, true] as const) {
+      assert.isNull(
+        signedInResumeCommand({
+          mcpSignInsNeeded: new Map(),
+          thread: { ...singleSignedOutBase, workDone },
+          settings: singleSettings,
+          providers: [singleReserveAccount],
+          recordedLimits: new Map(),
+          nowMs: now,
+        }),
+      );
+      const openResume = signedInResumeCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: { ...singleSignedOutBase, workDone },
+        settings: singleSettings,
+        providers: [singleOpenAccount],
+        recordedLimits: new Map(),
+        nowMs: now,
+      });
+      assert.equal(openResume?.allowUsageReserve, false);
+    }
   });
 
   it.each([

@@ -1096,3 +1096,18 @@ it.effect("083 assigns legacy queue holds to a failure only when Stop did not ta
     ]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
+
+it.effect("creates scheduled_task_no_model in CodeShip migration 116 without service init", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations();
+    const tables = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_task_no_model'
+    `;
+    assert.deepEqual(tables, [{ name: "scheduled_task_no_model" }]);
+    const ledger = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+      SELECT migration_id, name FROM codeship_migrations WHERE migration_id = 116
+    `;
+    assert.deepEqual(ledger, [{ migration_id: 116, name: "ScheduledTaskNoModel" }]);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);

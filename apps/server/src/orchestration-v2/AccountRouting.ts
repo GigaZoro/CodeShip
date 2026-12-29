@@ -142,6 +142,7 @@ export interface AccountRoutingContext {
     ProviderInstanceId,
     NonNullable<ServerProvider["auth"]["funding"]>
   >;
+  readonly allowUsageReserve?: boolean | undefined;
 }
 
 /**
@@ -1737,7 +1738,7 @@ function recheckLaunch(
   const { selection } = input;
   const current = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   const canMove = input.settings.failoverLimitedThreads && !staysOnAccount;
-  if (!current || (!canMove && !threadLimited && input.allowUsageReserve !== false))
+  if (!current || (!canMove && !threadLimited && input.allowUsageReserve === undefined))
     return { selection, failover: null };
   const end = accountLimitEnd(current, input, selection.model);
   // The account's own limits decide, not the thread's old failure: it can have room again.
@@ -2662,7 +2663,7 @@ interface ScheduledUsageRequest {
   };
   readonly cachedOnly?: boolean;
   /** False for ordinary scheduled runs so the usage reserve stays open for repair work. */
-  readonly allowUsageReserve?: boolean;
+  readonly allowUsageReserve?: boolean | undefined;
 }
 
 /** Where a limited scheduled run goes: another account of its provider, else its saved fallbacks. */
@@ -2860,6 +2861,7 @@ export class AccountRouting extends Context.Service<
         readonly projectId: ProjectId;
         readonly model: string;
         readonly background?: boolean | undefined;
+        readonly allowUsageReserve?: boolean | undefined;
         readonly funding?: "verified";
         /** The destination directory of the actual launch, including a worktree. */
         readonly cwd?: string;
@@ -4471,7 +4473,7 @@ export const layer = Layer.effect(
             !backgroundDisallowed &&
             !billingPriority &&
             !input.recheck?.threadLimited &&
-            input.allowUsageReserve !== false
+            input.allowUsageReserve === undefined
           ) {
             return stay;
           }

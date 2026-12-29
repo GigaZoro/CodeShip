@@ -230,6 +230,57 @@ describe("describeMemoryShortage", () => {
     assert.strictEqual(isBelowMemoryHardFloor(pressureCriticalOnly), true);
     assert.strictEqual(isBelowMemoryHardFloor(linuxBelowFloor), true);
   });
+
+  it("enforces fixed hard-floor thresholds regardless of adjustable reserve settings", () => {
+    const linux384MiB = linuxSample(384 * 1024);
+    for (const reserveGiB of [0.5, 0.25, 0] as const) {
+      const shortage = memoryShortage(linux384MiB, { ...defaultGuard, reserveGiB });
+      assert.strictEqual(shortage?.kind, "available");
+      assert.strictEqual(shortage !== null && isBelowMemoryHardFloor(shortage), true);
+    }
+
+    // 52% of 24 GiB = 817,889 16 KiB pages.
+    const mac52Percent: MemorySample = {
+      ...normalDaySample,
+      vmStat: vmStat({
+        free: 20000,
+        active: 300000,
+        inactive: 280000,
+        speculative: 2000,
+        wired: 235930,
+        fileBacked: 120000,
+        anonymous: 465306,
+        compressor: 817889,
+      }),
+    };
+    for (const compressorShare of [0.4, 0.6, 0.8] as const) {
+      const shortage = memoryShortage(mac52Percent, { ...defaultGuard, compressorShare });
+      assert.strictEqual(shortage?.kind, "compressor");
+      assert.strictEqual(shortage !== null && isBelowMemoryHardFloor(shortage), true);
+    }
+
+    // Adjustable compressor share still works below the fixed 50% hard floor (42% < 45%).
+    const mac42Percent: MemorySample = {
+      ...normalDaySample,
+      vmStat: vmStat({
+        free: 20000,
+        active: 300000,
+        inactive: 280000,
+        speculative: 2000,
+        wired: 235930,
+        fileBacked: 120000,
+        anonymous: 465306,
+        compressor: 660603,
+      }),
+    };
+    assert.strictEqual(
+      memoryShortage(mac42Percent, { ...defaultGuard, compressorShare: 0.45 }),
+      null,
+    );
+    const mac42AtDefault = memoryShortage(mac42Percent, defaultGuard);
+    assert.strictEqual(mac42AtDefault?.kind, "compressor");
+    assert.strictEqual(mac42AtDefault !== null && isBelowMemoryHardFloor(mac42AtDefault), false);
+  });
 });
 
 describe("largest memory holder", () => {
@@ -280,20 +331,45 @@ PID    MEM    COMMAND
 describe("MemoryAdmission", () => {
   it.effect("judges by the machine's own setting", () =>
     Effect.gen(function* () {
-      const shortage = (overrides: Parameters<typeof ServerSettings.layerTest>[0]) =>
+      const moderateSample: MemorySample = {
+        ...normalDaySample,
+        vmStat: vmStat({
+          free: 20000,
+          active: 300000,
+          inactive: 280000,
+          speculative: 2000,
+          wired: 235930,
+          fileBacked: 120000,
+          anonymous: 465306,
+          compressor: 660603, // 42% of 24 GiB: above default 35%, below fixed 50% hard floor.
+        }),
+      };
+      const shortage = (
+        sample: MemorySample,
+        overrides: Parameters<typeof ServerSettings.layerTest>[0],
+      ) =>
         Effect.gen(function* () {
           return yield* (yield* MemoryAdmission).shortage;
         }).pipe(
           Effect.provide(
-            layerFromSample(panicSample).pipe(Layer.provide(ServerSettings.layerTest(overrides))),
+            layerFromSample(sample).pipe(Layer.provide(ServerSettings.layerTest(overrides))),
           ),
         );
-      assert.strictEqual((yield* shortage({}))?.kind, "compressor");
+      assert.strictEqual((yield* shortage(moderateSample, {}))?.kind, "compressor");
       assert.strictEqual(
-        yield* shortage({ automatedStartMemoryGuard: { compressorShare: 0.6 } }),
+        yield* shortage(moderateSample, { automatedStartMemoryGuard: { compressorShare: 0.45 } }),
         null,
       );
-      assert.strictEqual(yield* shortage({ automatedStartMemoryGuard: { enabled: false } }), null);
+      // Fixed 50% hard floor cannot be raised away by a higher compressorShare setting.
+      assert.strictEqual(
+        (yield* shortage(panicSample, { automatedStartMemoryGuard: { compressorShare: 0.6 } }))
+          ?.kind,
+        "compressor",
+      );
+      assert.strictEqual(
+        yield* shortage(panicSample, { automatedStartMemoryGuard: { enabled: false } }),
+        null,
+      );
     }),
   );
 

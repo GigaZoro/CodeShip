@@ -169,6 +169,9 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
+    ...(thread.allowUsageReserve === undefined
+      ? {}
+      : { allowUsageReserve: thread.allowUsageReserve }),
     text: "Continue where you left off.",
     attachments: [],
     dispatchMode: { type: "start_immediately" },
@@ -193,8 +196,14 @@ export function limitRecoveryTarget({
   ...input
 }: LimitRecoveryInput): LimitRecoveryTarget | null {
   if (thread.latestRunProviderInstanceId == null || thread.latestRunModel == null) return null;
-  const selection = routeAccount({
+  const routingInput = {
     ...input,
+    ...(thread.allowUsageReserve === undefined
+      ? {}
+      : { allowUsageReserve: thread.allowUsageReserve }),
+  };
+  const selection = routeAccount({
+    ...routingInput,
     selection: thread.modelSelection,
     projectId: thread.projectId,
     currentInstanceId: thread.providerInstanceId,
@@ -207,7 +216,7 @@ export function limitRecoveryTarget({
   )
     return null;
   const roomAtMs = recoveryRoomAt({
-    ...input,
+    ...routingInput,
     selection,
     projectId: thread.projectId,
     stopped: { instanceId: thread.latestRunProviderInstanceId, model: thread.latestRunModel },
@@ -494,6 +503,9 @@ export function resetCreditResumeCommand(input: LimitRecoveryInput): DispatchCom
     ...input,
     projectId: thread.projectId,
     model: thread.modelSelection.model,
+    ...(thread.allowUsageReserve === undefined
+      ? {}
+      : { allowUsageReserve: thread.allowUsageReserve }),
   });
   if (model === null) return null;
   if (

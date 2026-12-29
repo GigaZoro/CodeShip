@@ -4035,5 +4035,57 @@ it.effect(
         expect(result).toMatchObject({ code: "memory_short" });
         expect(hardFloorLaunched).toHaveLength(0);
       }).pipe(Effect.provide(hardFloorLayer));
+
+      // Full host with an active repair: a second remote capExemption launch passes
+      // allowOverMachineSeats: false and fails with repo_capacity_full / machine_full.
+      const seatChecks: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+      const fullSeatLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const fullSeatHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        client: { linked: true },
+        launched: fullSeatLaunched,
+        memoryAdmission: MemoryAdmission.layerTest(null),
+      });
+      const fullSeatAdmission = RepoConcurrencyAdmission.layerTest((input) => {
+        seatChecks.push(input);
+        return Effect.succeed({
+          allowed: false,
+          activeCount: 4,
+          requestedCount: input.requestedCount ?? 1,
+          limit: 4,
+          repoKey: null,
+          breakdown: [{ environmentId: "local", label: "local", count: 4 }],
+          gateFailure: "machine_full" as const,
+        });
+      });
+      const fullSeatLayer = McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(Layer.mergeAll(fullSeatHarness.dependencies, fullSeatAdmission)),
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ProjectToolkit;
+        const memory = yield* MemoryAdmission.MemoryAdmission;
+        const activeClaim = yield* memory.trackRepairStart!({
+          isStillActive: () => Effect.succeed(true),
+        });
+        yield* activeClaim.bind("thread:active-remote-incident");
+        const second = yield* toolkit
+          .handle("t3_thread_launch", {
+            projectId: fullSeatHarness.projectId,
+            title: "Second remote repair on full host",
+            delegatedFrom,
+            capExemption: "incident",
+          } as never)
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((chunks) => chunks.at(-1)?.result),
+          );
+        expect(second).toMatchObject({
+          code: "repo_capacity_full",
+          gateFailure: "machine_full",
+        });
+        expect(fullSeatLaunched).toHaveLength(0);
+        expect(seatChecks).toMatchObject([{ exempt: true, allowOverMachineSeats: false }]);
+      }).pipe(Effect.provide(fullSeatLayer));
     }),
 );

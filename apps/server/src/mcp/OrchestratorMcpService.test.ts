@@ -6086,6 +6086,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           reserveCommands.map((cmd) => cmd.waitForMemory),
           [undefined, true, undefined],
         );
+        assert.deepEqual(
+          reserveCommands.map((cmd) => cmd.repairMemoryExemption),
+          [true, true, true],
+        );
 
         // Below the memory hard floor: even the first capExemption delegation queues.
         yield* Ref.set(dispatched, []);
@@ -6116,7 +6120,77 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.equal(hardFloorCommand?.type, "delegated_task.request");
         if (hardFloorCommand?.type === "delegated_task.request") {
           assert.equal(hardFloorCommand.waitForMemory, true);
+          assert.equal(hardFloorCommand.repairMemoryExemption, true);
         }
+
+        // Full machine with an active repair: delegate_task and create_threads pass
+        // allowOverMachineSeats: false so a second repair is refused with machine_full.
+        const fullMachineInputs: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+        const fullMachineAdmission = RepoConcurrencyAdmission.layerTest((input) => {
+          fullMachineInputs.push(input);
+          return Effect.succeed({
+            allowed: false,
+            activeCount: 4,
+            requestedCount: input.requestedCount ?? 1,
+            limit: 4,
+            repoKey: null,
+            breakdown: [{ environmentId: "local", label: "local", count: 4 }],
+            gateFailure: "machine_full" as const,
+          });
+        });
+        yield* Ref.set(activeChild, true);
+        yield* Ref.set(dispatched, []);
+        yield* Ref.set(tasks, []);
+        const fullMachineMemory = MemoryAdmission.layerTest(null);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const memory = yield* MemoryAdmission.MemoryAdmission;
+          const activeClaim = yield* memory.trackRepairStart!({
+            isStillActive: () => Effect.succeed(true),
+          });
+          yield* activeClaim.bind("thread:existing-incident-repair");
+
+          const secondDelegate = yield* service
+            .delegateTask(scope, {
+              task: "Second incident delegation on full host",
+              target: { providerInstanceId: codexInstanceId },
+              capExemption: "incident",
+              mode: "async",
+              clientRequestId: "delegate-repair-full-2",
+            })
+            .pipe(Effect.flip);
+          assert.equal(secondDelegate.code, "repo_capacity_full");
+          assert.equal(secondDelegate.gateFailure, "machine_full");
+
+          const secondBatch = yield* service
+            .createThreads(scope, {
+              capExemption: "incident",
+              clientRequestId: "batch-repair-full-2",
+              threads: [{ title: "Second batch repair", prompt: "Fix incident" }],
+            })
+            .pipe(Effect.flip);
+          assert.equal(secondBatch.code, "repo_capacity_full");
+          assert.equal(secondBatch.gateFailure, "machine_full");
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              fullMachineMemory,
+              layerOrchestratorServiceWithGit({}, fullMachineMemory).pipe(
+                Layer.provide(Layer.mergeAll(repairDeps, fullMachineAdmission)),
+              ),
+            ),
+          ),
+        );
+        assert.deepEqual(
+          fullMachineInputs.map((entry) => ({
+            exempt: entry.exempt,
+            allowOverMachineSeats: entry.allowOverMachineSeats,
+          })),
+          [
+            { exempt: true, allowOverMachineSeats: false },
+            { exempt: true, allowOverMachineSeats: false },
+          ],
+        );
       }),
   );
 

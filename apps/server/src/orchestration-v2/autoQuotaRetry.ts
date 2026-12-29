@@ -236,6 +236,7 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
   readonly workflow?: ProviderWorkflowParticipation;
   readonly declarationTaskId?: NodeId;
   readonly runtimeMode: RuntimeMode;
+  readonly allowUsageReserve?: boolean | undefined;
   readonly sink: Pick<EventSinkV2["Service"], "writeIfRunCurrent" | "workflowRetryFingerprint">;
   readonly ids: IdAllocatorV2["Service"];
 }) {
@@ -311,6 +312,9 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
           ...(current.routingConstraints === undefined
             ? {}
             : { routingConstraints: current.routingConstraints }),
+          ...(input.allowUsageReserve === undefined
+            ? {}
+            : { allowUsageReserve: input.allowUsageReserve }),
           ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
           ...(input.declarationTaskId === undefined
             ? {}

@@ -8522,4 +8522,90 @@ describe("a named chat at a limit, when only a check shows what another account'
       assert.deepEqual(checked, []);
     }),
   );
+
+  it.effect(
+    "accountsWithRoom service honors allowUsageReserve so immediate failover excludes reserve accounts",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-03T12:00:00.000Z"));
+        const reserveAccount = ProviderInstanceId.make("codex_reserve_immediate");
+        const openAccount = ProviderInstanceId.make("codex_open_immediate");
+        const db = SqlitePersistence.layerMemory;
+        const makeCodex = (instanceId: ProviderInstanceId, usedPercent: number) =>
+          provider(instanceId, {
+            driver: ProviderDriverKind.make("codex"),
+            models: [
+              {
+                slug: "gpt-5.1-codex",
+                name: "GPT 5.1 Codex",
+                aliases: [],
+                isCustom: false,
+                funding: "included",
+                capabilities: null,
+              },
+            ],
+            usageLimits: {
+              checkedAt: "2026-11-03T11:59:00.000Z",
+              accountReadAt: "2026-11-03T11:59:00.000Z",
+              usageAllowed: true,
+              windows: [
+                {
+                  id: "five_hour",
+                  kind: "session" as const,
+                  label: "5h",
+                  usedPercent,
+                  resetsAt: "2026-11-03T15:00:00.000Z",
+                  windowDurationMins: 300,
+                },
+              ],
+            },
+          });
+        const routingLayer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [reserveAccount]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+                  [openAccount]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+                },
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  makeCodex(reserveAccount, 90),
+                  makeCodex(openAccount, 20),
+                ]),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              ProjectionStore.layer.pipe(Layer.provide(db)),
+            ),
+          ),
+          Layer.orDie,
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const ordinary = yield* routing.accountsWithRoom({
+            driver: ProviderDriverKind.make("codex"),
+            projectId,
+            model: "gpt-5.1-codex",
+            background: true,
+            allowUsageReserve: false,
+          });
+          const repair = yield* routing.accountsWithRoom({
+            driver: ProviderDriverKind.make("codex"),
+            projectId,
+            model: "gpt-5.1-codex",
+            background: true,
+            allowUsageReserve: true,
+          });
+          assert.deepEqual(
+            ordinary.map((entry) => entry.instanceId),
+            [openAccount],
+          );
+          assert.includeMembers(
+            repair.map((entry) => entry.instanceId),
+            [reserveAccount, openAccount],
+          );
+        }).pipe(Effect.provide(routingLayer));
+      }),
+  );
 });

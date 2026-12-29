@@ -268,11 +268,11 @@ export type RepoConcurrencyCheckInput = {
    */
   readonly exempt?: boolean;
   /**
-   * When `exempt` is true, whether the start may exceed this machine's configured implementation
-   * seats. Defaults to true; false serializes repair starts to one at a time while the machine is
-   * full.
+   * Seat overflow policy for `exempt` starts: `"unbounded"` for user-requested bypasses, `true`
+   * for at most one extra repair seat past a non-zero limit, `false` to stay within seats, or
+   * omitted to decide from `memoryAdmission.isRepairBusy` (never overrides zero capacity).
    */
-  readonly allowOverMachineSeats?: boolean;
+  readonly allowOverMachineSeats?: boolean | "unbounded";
   /** Only a blocker retry from this chat in this project can claim its place. */
   readonly requesterThreadId?: ThreadId;
   /** Assumes this thread is running an active turn when checking whether waking it and launching both fit. */
@@ -729,6 +729,7 @@ export const withRepoConcurrencySlot = <A, E, R>(
     readonly checkoutPath?: string | null;
     readonly createsWorktree?: boolean;
     readonly exempt?: boolean;
+    readonly allowOverMachineSeats?: boolean | "unbounded";
     readonly requesterThreadId?: ThreadId;
     readonly reserveOnRefusal?: boolean;
     readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
@@ -754,6 +755,9 @@ export const withRepoConcurrencySlot = <A, E, R>(
         ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
         ...(input.createsWorktree ? { createsWorktree: true } : {}),
         ...(input.exempt === true ? { exempt: true } : {}),
+        ...(input.allowOverMachineSeats === undefined
+          ? {}
+          : { allowOverMachineSeats: input.allowOverMachineSeats }),
         ...(input.requesterThreadId === undefined
           ? {}
           : { requesterThreadId: input.requesterThreadId }),
@@ -2336,11 +2340,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     breakdown: [],
   });
 
+  const exemptSeatLock = yield* Semaphore.make(1);
+
   const checkLocalExemptSeats = Effect.fnUntraced(function* (
     input: RepoConcurrencyCheckInput,
     requestedCount: number,
   ) {
-    if (input.allowOverMachineSeats !== false) return null;
+    if (input.allowOverMachineSeats === "unbounded") return null;
     if (budget.limit === 0) {
       return {
         allowed: false,
@@ -2352,6 +2358,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         gateFailure: "machine_full" as const,
       } satisfies RepoConcurrencyDecision;
     }
+    const allowExtraSeat =
+      input.allowOverMachineSeats === false
+        ? false
+        : input.allowOverMachineSeats === true
+          ? true
+          : !(yield* memoryAdmission.isRepairBusy ?? Effect.succeed(false));
     const occupied = yield* MachinePlacement.readLocalCapacityWithUnits({
       hostResources,
       memoryAdmission,
@@ -2361,16 +2373,18 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       worktreeCapacity,
       repoCap: capFor,
       targetRepoKeys: [],
+      skipHostProbes: true,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
       Effect.map(
         ({ capacity }) =>
           (capacity.occupiedImplementationSeats ?? capacity.activeThreads) + machineReservations,
       ),
-      // Unknown local capacity is never overridden when another repair is already running.
-      Effect.catchDefect(() => Effect.succeed(budget.limit)),
+      // Unknown local capacity is never overridden on an exempt repair seat check.
+      Effect.catchDefect(() => Effect.succeed(budget.limit + 1)),
     );
     if (occupied + requestedCount <= budget.limit) return null;
+    if (allowExtraSeat && requestedCount === 1 && occupied <= budget.limit) return null;
     return {
       allowed: false,
       activeCount: occupied,
@@ -2659,15 +2673,58 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const input = yield* keepingExemption(request);
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
-      const seatRefusal = yield* checkLocalExemptSeats(input, requestedCount);
-      if (seatRefusal !== null) return { admitted: false, decision: seatRefusal };
-      yield* journalStart(input, requestedCount);
+      if (input.allowOverMachineSeats === "unbounded") {
+        yield* journalStart(input, requestedCount);
+        return yield* Effect.uninterruptibleMask((restore) => {
+          let taken: RepoSlotReservations.SlotReservation | undefined;
+          return Effect.gen(function* () {
+            taken = yield* takeOwnReservation(input);
+            return yield* restore(withExemptSeats(requestedCount, use));
+          }).pipe(Effect.onError(() => restoreReservation(taken)));
+        });
+      }
       return yield* Effect.uninterruptibleMask((restore) => {
+        let reserved = false;
         let taken: RepoSlotReservations.SlotReservation | undefined;
         return Effect.gen(function* () {
+          const refusal = yield* restore(
+            exemptSeatLock.withPermits(1)(
+              Effect.uninterruptibleMask((restoreInLock) =>
+                Effect.gen(function* () {
+                  const seatRefusal = yield* restoreInLock(
+                    checkLocalExemptSeats(input, requestedCount),
+                  );
+                  if (seatRefusal !== null) return seatRefusal;
+                  machineReservations += requestedCount;
+                  reserved = true;
+                  return null;
+                }),
+              ),
+            ),
+          );
+          if (refusal !== null) {
+            return {
+              admitted: false,
+              decision: refusal,
+            } satisfies RepoConcurrencyReservationResult<A>;
+          }
+          yield* restore(journalStart(input, requestedCount));
           taken = yield* takeOwnReservation(input);
-          return yield* restore(withExemptSeats(requestedCount, use));
-        }).pipe(Effect.onError(() => restoreReservation(taken)));
+          const decision = exemptDecision(requestedCount);
+          const value = yield* restore(use(decision));
+          return {
+            admitted: true,
+            decision,
+            value,
+          } satisfies RepoConcurrencyReservationResult<A>;
+        }).pipe(
+          Effect.onError(() => restoreReservation(taken)),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (reserved) machineReservations -= requestedCount;
+            }),
+          ),
+        );
       });
     }
     const { start, refusal } = yield* checkDisks(input, requestedCount);
@@ -2863,7 +2920,16 @@ export const layerTest = (
         repoKey: null,
         breakdown: [],
       };
-      if (input.allowOverMachineSeats !== false) return Effect.succeed(exemptAllowed);
+      if (input.allowOverMachineSeats === "unbounded") return Effect.succeed(exemptAllowed);
+      if (input.allowOverMachineSeats !== false) {
+        return checkFn(input).pipe(
+          Effect.map((decision) =>
+            !decision.allowed && decision.gateFailure === "machine_full" && decision.limit === 0
+              ? decision
+              : exemptAllowed,
+          ),
+        );
+      }
       return checkFn(input).pipe(
         Effect.map((decision) =>
           !decision.allowed && decision.gateFailure === "machine_full" ? decision : exemptAllowed,

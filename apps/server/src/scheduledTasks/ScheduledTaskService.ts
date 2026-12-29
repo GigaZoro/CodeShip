@@ -1726,12 +1726,6 @@ export const layer = Layer.effect(
         exemption TEXT NOT NULL
       )
     `;
-    // A row marks a task that runs its runCondition directly without launching a model or worktree.
-    yield* sql`
-      CREATE TABLE IF NOT EXISTS scheduled_task_no_model (
-        task_id TEXT PRIMARY KEY
-      )
-    `;
     // A row stores declarative Auto routing constraints (tier floor, vendor exclusion) for a task.
     yield* sql`
       CREATE TABLE IF NOT EXISTS scheduled_task_routing_constraints (
@@ -1917,24 +1911,29 @@ export const layer = Layer.effect(
       ORDER BY started_at DESC, run_id DESC
       LIMIT ${RUN_CONDITION_FAILING_STREAK}
     `;
+    const isOrdinaryScheduledTaskSql = (taskIdColumn: Statement.Fragment) => sql`
+      NOT EXISTS (
+        SELECT 1 FROM scheduled_task_no_model nm WHERE nm.task_id = ${taskIdColumn}
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM scheduled_task_cap_exemption ce
+        WHERE ce.task_id = ${taskIdColumn} AND ce.exemption IN ('broken_main', 'incident')
+      )
+    `;
     // Memory refuses only ordinary scheduled occurrences; exempt repairs and no-model checks
     // running through the reserve must not hide ongoing starvation of ordinary scheduled tasks.
     const lastScheduledStart = sql`
       SELECT COALESCE(MAX(runs.started_at), '') FROM scheduled_task_runs runs
       WHERE runs.outcome <> 'skipped' AND runs.trigger IN ('scheduled', 'catch_up')
-        AND NOT EXISTS (
-          SELECT 1 FROM scheduled_task_no_model nm WHERE nm.task_id = runs.task_id
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM scheduled_task_cap_exemption ce
-          WHERE ce.task_id = runs.task_id AND ce.exemption IN ('broken_main', 'incident')
-        )
+        AND ${isOrdinaryScheduledTaskSql(sql`runs.task_id`)}
     `;
     // History keeps only a task's newest refusals, and the memory notice dates a streak from its first.
     const firstMemoryRefusalSinceStart = (taskId: ScheduledTaskId) => sql`
-      SELECT run_id FROM scheduled_task_runs
-      WHERE task_id = ${taskId} AND skip_reason = 'memory' AND started_at > (${lastScheduledStart})
-      ORDER BY started_at, run_id
+      SELECT runs.run_id FROM scheduled_task_runs runs
+      WHERE runs.task_id = ${taskId} AND runs.skip_reason = 'memory'
+        AND runs.started_at > (${lastScheduledStart})
+        AND ${isOrdinaryScheduledTaskSql(sql`runs.task_id`)}
+      ORDER BY runs.started_at, runs.run_id
       LIMIT 1
     `;
     const failingCheckColumn = sql`(
@@ -3551,6 +3550,20 @@ export const layer = Layer.effect(
               taskId: active.id,
             });
           }
+          // Reserve the manual request id before executing the command so a restart mid-command
+          // surfaces the existing unknown-result error instead of running the command twice.
+          if (typeof source !== "string") {
+            yield* sql`INSERT INTO scheduled_task_manual_requests (run_id, task_id)
+              VALUES (${source.manualRunId}, ${active.id})
+              ON CONFLICT (run_id) DO NOTHING`.pipe(
+              Effect.mapError((cause) =>
+                taskError("Could not reserve the manual schedule task run.", {
+                  taskId: active.id,
+                  cause,
+                }),
+              ),
+            );
+          }
           const project = yield* projects.getById(active.projectId).pipe(
             Effect.map(Option.getOrUndefined),
             Effect.orElseSucceed(() => undefined),
@@ -3581,13 +3594,17 @@ export const layer = Layer.effect(
           const lastRunError = outcome === "skipped" ? active.lastRunError : error;
           const lastRunAt = outcome === "skipped" ? active.lastRunAt : startedAtIso;
           const runCountDelta = outcome === "skipped" ? 0 : 1;
-          yield* sql.withTransaction(
+          const fallbackUpdatedTask: ScheduledTask = {
+            ...active,
+            updatedAt: completedAtIso,
+            lastRunAt,
+            lastRunStatus,
+            lastRunError,
+            runCount: active.runCount + runCountDelta,
+          };
+          const origin = yield* readWebhookOrigin;
+          const updatedTask = yield* sql.withTransaction(
             Effect.gen(function* () {
-              if (typeof source !== "string") {
-                yield* sql`INSERT INTO scheduled_task_manual_requests (run_id, task_id)
-                  VALUES (${source.manualRunId}, ${active.id})
-                  ON CONFLICT (run_id) DO NOTHING`;
-              }
               yield* insertRunRecord({
                 id: runRecordId,
                 taskId: active.id,
@@ -3613,19 +3630,15 @@ export const layer = Layer.effect(
                     run_count = run_count + ${runCountDelta}
                 WHERE task_id = ${active.id}
               `;
+              const [row] = yield* getRows(active.id);
+              const refreshed =
+                row === undefined ? fallbackUpdatedTask : yield* decodeRow(row, origin);
+              if (typeof source !== "string") {
+                yield* saveManualResult(source.manualRunId, refreshed, null);
+              }
+              return refreshed;
             }),
           );
-          const updatedTask: ScheduledTask = (yield* findTask(active.id)) ?? {
-            ...active,
-            updatedAt: completedAtIso,
-            lastRunAt,
-            lastRunStatus,
-            lastRunError,
-            runCount: active.runCount + runCountDelta,
-          };
-          if (typeof source !== "string") {
-            yield* saveManualResult(source.manualRunId, updatedTask, null);
-          }
           yield* notifyChanged;
           return {
             task: updatedTask,
@@ -4060,20 +4073,7 @@ export const layer = Layer.effect(
         const runSucceeded = result._tag === "Success";
         if (runSucceeded && isRepairExemption(active.capExemption)) {
           const launchedThreadId = result.value;
-          // Check thread liveness directly (immune to scheduled-task deletion) and fail closed on lookup errors.
-          const isStillActive = Effect.fnUntraced(
-            function* () {
-              const records = yield* threadManagement.getThreadRecords(launchedThreadId, [
-                "runs",
-                "subagents",
-                "providerThreads",
-              ]);
-              if (records.thread.deletedAt !== null) return false;
-              return yield* ThreadManagementService.threadStillWorking(threadManagement, records);
-            },
-            Effect.catchIf(Orchestrator.isThreadNotFound, () => Effect.succeed(false)),
-            Effect.catchCause(() => Effect.succeed(true)),
-          );
+          const isStillActive = () => isRepairThreadStillActive(launchedThreadId);
           if (fire?.repairMemoryClaim?.current?.admitted) {
             yield* fire.repairMemoryClaim.current.bind(launchedThreadId, isStillActive);
           } else if (memoryAdmission.trackActiveRepair !== undefined) {
@@ -4534,8 +4534,22 @@ export const layer = Layer.effect(
     let hasOtherWorkingRepair: (taskId: ScheduledTaskId) => Effect.Effect<boolean> = () =>
       Effect.succeed(false);
 
-    const isRepairExemption = (exemption: ScheduledTaskCapExemption | null | undefined): boolean =>
-      exemption === "broken_main" || exemption === "incident";
+    const isRepairExemption = MemoryAdmission.isRepairCapExemption;
+
+    // Check thread liveness directly (immune to scheduled-task deletion) and fail closed on lookup errors.
+    const isRepairThreadStillActive = Effect.fnUntraced(
+      function* (threadId: ThreadId) {
+        const records = yield* threadManagement.getThreadRecords(threadId, [
+          "runs",
+          "subagents",
+          "providerThreads",
+        ]);
+        if (records.thread.deletedAt !== null) return false;
+        return yield* ThreadManagementService.threadStillWorking(threadManagement, records);
+      },
+      Effect.catchIf(Orchestrator.isThreadNotFound, () => Effect.succeed(false)),
+      Effect.catchCause(() => Effect.succeed(true)),
+    );
 
     const capExemptionOf = (taskId: ScheduledTaskId) =>
       sql<{ readonly exemption: string }>`
@@ -4631,21 +4645,24 @@ export const layer = Layer.effect(
         const exemption = yield* resolveExemption(task);
         if (isRepairExemption(exemption)) {
           const existing = fire.repairMemoryClaim?.current;
-          if (existing?.admitted === true) {
-            if (existing.upgrade === undefined) return false;
-            if (!(yield* hasOtherBusyRepair(task.id, { claim: existing }))) {
-              if (yield* existing.upgrade()) return false;
-            }
-          } else if (!(yield* hasOtherBusyRepair(task.id))) {
-            if (memoryAdmission.claimRepairStart === undefined) return false;
-            const claim = yield* memoryAdmission.claimRepairStart();
-            if (claim.admitted) {
+          const decision = yield* MemoryAdmission.admitRepairMemoryStart({
+            admission: memoryAdmission,
+            capExemption: exemption,
+            liveShortage: shortage,
+            existingClaim: existing,
+            isOtherBusy: hasOtherBusyRepair(task.id, { claim: existing }),
+          });
+          if (decision.admitted) {
+            if (decision.claim !== null && decision.claim !== existing) {
               if (fire.repairMemoryClaim !== undefined) {
-                fire.repairMemoryClaim.current = claim;
-                return false;
+                fire.repairMemoryClaim.current = decision.claim;
+              } else {
+                yield* decision.claim.release;
+                // No carrier to bind the claim: hold rather than running untracked.
+                return true;
               }
-              yield* claim.release;
             }
+            return false;
           }
         }
       }
@@ -5373,27 +5390,68 @@ export const layer = Layer.effect(
     });
 
     hasOtherWorkingRepair = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
-      const rows = yield* sql<{ readonly task_id: ScheduledTaskId }>`
-        SELECT task_id FROM scheduled_task_cap_exemption
-        WHERE exemption IN ('broken_main', 'incident')
-      `.pipe(
-        NodeSqliteClient.readOnly,
-        // Fail-closed: if exempt tasks cannot be queried, assume a repair may already be active.
-        Effect.catchCause(() => Effect.succeed(null)),
-      );
-      if (rows === null) return true;
       const inBackground = yield* Ref.get(backgroundRuns);
       const inActive = yield* Ref.get(activeRuns);
-      for (const { task_id: exemptId } of rows) {
-        // Exclude only this task's own current start reservation; any other task's in-flight start
-        // or any live thread (including an earlier run of this same task) blocks a second repair.
-        if (exemptId !== taskId && (inBackground.has(exemptId) || inActive.has(exemptId))) {
-          return true;
-        }
-        const working = yield* workingRunsHere(exemptId, { failClosed: true }).pipe(
-          Effect.catchCause(() => Effect.succeed([ThreadId.make("unknown")])),
+      const inFlightOther = [...new Set([...inBackground, ...inActive])].filter(
+        (id) => id !== taskId,
+      );
+      if (inFlightOther.length > 0) {
+        const busyInFlight = yield* sql<{ readonly found: number }>`
+          SELECT 1 AS found FROM scheduled_task_cap_exemption ce
+          WHERE ce.exemption IN ('broken_main', 'incident')
+            AND ce.task_id IN ${sql.in(inFlightOther)}
+            AND NOT EXISTS (
+              SELECT 1 FROM scheduled_task_no_model nm WHERE nm.task_id = ce.task_id
+            )
+          LIMIT 1
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.catchCause(() => Effect.succeed(null)),
         );
-        if (working.length > 0) return true;
+        if (busyInFlight === null || busyInFlight.length > 0) return true;
+      }
+      // Single bounded candidate query: skip historical threads whose projection proves no active
+      // run or subagent (deleted or all terminal), keeping unprojected threads for direct checks.
+      const candidates = yield* sql<{ readonly thread_id: ThreadId }>`
+        SELECT r.thread_id
+        FROM scheduled_task_cap_exemption ce
+        INNER JOIN scheduled_task_runs r ON r.task_id = ce.task_id
+        LEFT JOIN orchestration_v2_projection_threads pt ON pt.thread_id = r.thread_id
+        WHERE ce.exemption IN ('broken_main', 'incident')
+          AND NOT EXISTS (
+            SELECT 1 FROM scheduled_task_no_model nm WHERE nm.task_id = ce.task_id
+          )
+          AND r.thread_id IS NOT NULL
+          AND r.outcome <> 'skipped'
+          AND (
+            pt.thread_id IS NULL
+            OR (
+              pt.deleted_at IS NULL
+              AND (
+                EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs pr
+                  WHERE pr.thread_id = r.thread_id
+                    AND pr.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                )
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_subagents ps
+                  WHERE ps.thread_id = r.thread_id
+                    AND ps.status IN ('pending', 'running', 'waiting')
+                )
+              )
+            )
+          )
+        GROUP BY r.thread_id
+        ORDER BY MAX(r.started_at) DESC
+        LIMIT ${LIVE_RUN_CHECK_LIMIT}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        // Fail-closed: if candidate exempt threads cannot be queried, assume a repair may be active.
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      if (candidates === null) return true;
+      for (const { thread_id: candidateThreadId } of candidates) {
+        if (yield* isRepairThreadStillActive(candidateThreadId)) return true;
       }
       return false;
     });
@@ -5653,13 +5711,21 @@ export const layer = Layer.effect(
               timeoutSeconds: condition.timeout_seconds,
               cwd: project.workspaceRoot,
             });
+      // A no-model command has already finished its work: settle it before honoring a fleet pause
+      // so releasing the pause cannot re-execute the same occurrence.
+      if (noModel) {
+        if (check.outcome === "skip") {
+          yield* recordNoWorkSkip(task, fire, condition, check, checkStartedAt);
+        } else {
+          // Zero-LLM clean-up/health jobs never spawn an LLM chat or worktree, even on failure.
+          yield* recordNoModelRun(task, fire, condition, check, checkStartedAt);
+        }
+        return;
+      }
       // A pause that landed during the check leaves the occurrence due, judged afresh after it.
       if (yield* isFleetHeld) return;
       if (check.outcome === "skip") {
         if (yield* recordNoWorkSkip(task, fire, condition, check, checkStartedAt)) return;
-      } else if (noModel) {
-        // Zero-LLM clean-up/health jobs never spawn an LLM chat or worktree, even on failure.
-        if (yield* recordNoModelRun(task, fire, condition, check, checkStartedAt)) return;
       } else {
         const unchanged = yield* sql`
           SELECT 1 FROM scheduled_tasks WHERE ${occurrenceAsChecked(task, condition)}
@@ -8282,9 +8348,30 @@ export const layer = Layer.effect(
             )).scheduledTaskDefaultPlacement);
       const applied = yield* commit(
         Effect.gen(function* () {
+          const localNoModel =
+            (yield* sql`SELECT 1 FROM scheduled_task_no_model WHERE task_id = ${id}`).length > 0;
+          const localHasRunCondition =
+            (yield* sql`SELECT 1 FROM scheduled_task_run_conditions WHERE task_id = ${id}`).length >
+            0;
+          const effectiveNoModel =
+            task.noModel === undefined ? localNoModel : task.noModel === true;
+          const effectiveHasRunCondition =
+            task.runCondition === undefined ? localHasRunCondition : task.runCondition !== null;
+          if (effectiveNoModel && !effectiveHasRunCondition) {
+            return yield* taskError(
+              "A no-model scheduled task needs a runCondition command to execute.",
+              { taskId: id },
+            );
+          }
           const created = existingTask === null && !(yield* hasTask(id));
           const keptText = keepsOwnRead ? yield* storedPrompt(id) : undefined;
-          const written = keptText === undefined ? saved : { ...saved, prompt: keptText };
+          const effectiveWorkspaceStrategy: ScheduledTask["workspaceStrategy"] = effectiveNoModel
+            ? { type: "root" }
+            : saved.workspaceStrategy;
+          const written =
+            keptText === undefined
+              ? { ...saved, workspaceStrategy: effectiveWorkspaceStrategy }
+              : { ...saved, workspaceStrategy: effectiveWorkspaceStrategy, prompt: keptText };
           yield* saveTask(written, false, scheduleUnchanged ? existingTask.schedule : null, null, {
             token: null,
             secret: null,
@@ -8939,10 +9026,11 @@ export const layer = Layer.effect(
           readonly latest_at: string | null;
           readonly refusals: number;
         }>`
-          SELECT MIN(started_at) AS since, MAX(started_at) AS latest_at,
-            COUNT(DISTINCT started_at) AS refusals
-          FROM scheduled_task_runs
-          WHERE skip_reason = 'memory' AND started_at > (${lastScheduledStart})
+          SELECT MIN(runs.started_at) AS since, MAX(runs.started_at) AS latest_at,
+            COUNT(DISTINCT runs.started_at) AS refusals
+          FROM scheduled_task_runs runs
+          WHERE runs.skip_reason = 'memory' AND runs.started_at > (${lastScheduledStart})
+            AND ${isOrdinaryScheduledTaskSql(sql`runs.task_id`)}
         `.pipe(
           NodeSqliteClient.readOnly,
           Effect.mapError((cause) => taskError("Could not read scheduled task runs.", { cause })),

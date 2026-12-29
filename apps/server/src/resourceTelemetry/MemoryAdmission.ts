@@ -1,10 +1,12 @@
 import * as NodeOS from "node:os";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   AutomatedStartMemoryGuard,
   MemoryHolder,
   MemoryPressureLevel,
   MemoryShortage,
 } from "@t3tools/contracts/hostMemory";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import * as Context from "effect/Context";
@@ -23,10 +25,10 @@ import { parseVmStat } from "./HostResources.ts";
 
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
-const HARD_FLOOR_COMPRESSOR_MIN_SHARE = 0.5;
-const HARD_FLOOR_COMPRESSOR_HEADROOM = 0.15;
-const HARD_FLOOR_COMPRESSOR_MAX_SHARE = 0.95;
-const HARD_FLOOR_AVAILABLE_MAX_BYTES = 512 * MIB;
+// Fixed hard floor below which no automated start may run (not even bounded repair or no-model
+// checks), regardless of adjustable reserve settings.
+const HARD_FLOOR_COMPRESSOR_SHARE = 0.5;
+const HARD_FLOOR_AVAILABLE_BYTES = 512 * MIB;
 
 /** One look at a machine's memory, as raw as its probes gave it; a failed probe leaves its part out. */
 export const MemorySample = Schema.Struct({
@@ -85,12 +87,13 @@ export function memoryShortage(
       return pressing === null ? null : { kind: "pressure", totalBytes, pressure: pressing };
     }
     const compressorBytes = pages.occupiedByCompressor * pages.pageSize;
-    if (compressorBytes / totalBytes < guard.compressorShare && pressing === null) return null;
+    const effectiveShareLimit = Math.min(guard.compressorShare, HARD_FLOOR_COMPRESSOR_SHARE);
+    if (compressorBytes / totalBytes < effectiveShareLimit && pressing === null) return null;
     return {
       kind: "compressor",
       totalBytes,
       compressorBytes,
-      compressorShareLimit: guard.compressorShare,
+      compressorShareLimit: effectiveShareLimit,
       pressure,
     };
   }
@@ -103,37 +106,55 @@ export function memoryShortage(
   }
   if (!Number.isFinite(available) || available < 0) return null;
   const availableBytes = Math.round(available);
-  const reserveBytes = Math.round(guard.reserveGiB * GIB);
-  if (availableBytes >= reserveBytes) return null;
-  return { kind: "available", totalBytes, availableBytes, reserveBytes };
+  const effectiveReserveBytes = Math.max(
+    Math.round(guard.reserveGiB * GIB),
+    HARD_FLOOR_AVAILABLE_BYTES,
+  );
+  if (availableBytes >= effectiveReserveBytes) return null;
+  return { kind: "available", totalBytes, availableBytes, reserveBytes: effectiveReserveBytes };
 }
 
 /**
- * True when memory has crossed the hard floor below which no automated start may run, not even
- * repair tasks or run-condition checks. Between the reserve and this floor, bounded repair work
- * may start while ordinary work waits.
+ * True when memory has crossed the fixed hard floor below which no automated start may run, not
+ * even repair tasks or run-condition checks. Between the reserve and this floor, bounded repair
+ * work may start while ordinary work waits.
  */
 export function isBelowMemoryHardFloor(shortage: MemoryShortage): boolean {
   if (shortage.kind === "pressure") return shortage.pressure === "critical";
   if (shortage.kind === "compressor") {
     if (shortage.pressure === "critical") return true;
     if (!(shortage.totalBytes > 0)) return false;
-    const floorShare = Math.min(
-      HARD_FLOOR_COMPRESSOR_MAX_SHARE,
-      Math.max(
-        HARD_FLOOR_COMPRESSOR_MIN_SHARE,
-        shortage.compressorShareLimit + HARD_FLOOR_COMPRESSOR_HEADROOM,
-      ),
-    );
-    return shortage.compressorBytes / shortage.totalBytes >= floorShare;
+    return shortage.compressorBytes / shortage.totalBytes >= HARD_FLOOR_COMPRESSOR_SHARE;
   }
-  if (!(shortage.reserveBytes > 0)) return false;
-  const floorBytes = Math.max(
-    1,
-    Math.min(HARD_FLOOR_AVAILABLE_MAX_BYTES, Math.floor(shortage.reserveBytes / 2)),
-  );
-  return shortage.availableBytes < floorBytes;
+  return shortage.availableBytes < HARD_FLOOR_AVAILABLE_BYTES;
 }
+
+/** Canonical classification for bounded repair exemptions (`broken_main` and `incident`). */
+export function isRepairCapExemption(
+  exemption: string | null | undefined,
+): exemption is "broken_main" | "incident" {
+  return exemption === "broken_main" || exemption === "incident";
+}
+
+/** Fail-closed liveness check for a repair thread backed by its shell projection. */
+export const isActiveRepairThread = <E>(
+  getThreadShell: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E>,
+  threadId: ThreadId,
+): Effect.Effect<boolean> =>
+  getThreadShell(threadId).pipe(
+    Effect.map(
+      (shell) =>
+        shell !== null &&
+        (shell.activeRunId !== null ||
+          shell.status === "queued" ||
+          shell.status === "preparing" ||
+          shell.status === "starting" ||
+          shell.status === "running" ||
+          shell.status === "waiting"),
+    ),
+    // Fail-closed: retain the repair reservation when thread liveness cannot be proven inactive.
+    Effect.catchCause(() => Effect.succeed(true)),
+  );
 
 const gib = (bytes: number) => `${Number((bytes / GIB).toFixed(1))} GiB`;
 
@@ -450,6 +471,77 @@ export class MemoryAdmission extends Context.Service<
   }
 >()("t3/resourceTelemetry/MemoryAdmission") {}
 
+export type RepairMemoryAdmissionDecision =
+  | {
+      readonly admitted: true;
+      readonly claim: RepairMemoryStartClaim | null;
+      readonly shortage: MemoryShortage | null;
+    }
+  | { readonly admitted: false; readonly shortage: MemoryShortage };
+
+/**
+ * Single memory-admission policy across scheduled runs, MCP launches/delegations, and queued
+ * memory admission: tracks healthy repair starts, admits one concurrent repair between reserve
+ * and hard floor, and refuses below the hard floor or when another repair is busy.
+ */
+export const admitRepairMemoryStart = Effect.fn("MemoryAdmission.admitRepairMemoryStart")(
+  function* <E = never>(input: {
+    readonly admission: MemoryAdmission["Service"];
+    readonly capExemption?: string | null | undefined;
+    readonly liveShortage?: MemoryShortage | null | undefined;
+    readonly existingClaim?: RepairMemoryStartClaim | null | undefined;
+    readonly isOtherBusy?: Effect.Effect<boolean> | undefined;
+    readonly isStillActive?: ((resourceId: string) => Effect.Effect<boolean, E>) | undefined;
+  }) {
+    const admitted = (
+      claim: RepairMemoryStartClaim | null,
+      shortage: MemoryShortage | null,
+    ): RepairMemoryAdmissionDecision => ({ admitted: true, claim, shortage });
+    const refused = (shortage: MemoryShortage): RepairMemoryAdmissionDecision => ({
+      admitted: false,
+      shortage,
+    });
+    const shortage =
+      input.liveShortage === undefined ? yield* input.admission.shortage : input.liveShortage;
+    const isRepair = isRepairCapExemption(input.capExemption);
+    if (shortage === null) {
+      if (input.existingClaim?.admitted === true) {
+        return admitted(input.existingClaim, null);
+      }
+      if (isRepair && input.admission.trackRepairStart !== undefined) {
+        const claim = yield* input.admission.trackRepairStart(
+          input.isStillActive === undefined ? undefined : { isStillActive: input.isStillActive },
+        );
+        return admitted(claim, null);
+      }
+      return admitted(null, null);
+    }
+    if (!isRepair || isBelowMemoryHardFloor(shortage)) {
+      return refused(shortage);
+    }
+    if (input.existingClaim?.admitted === true) {
+      if (input.existingClaim.upgrade === undefined) {
+        return admitted(input.existingClaim, shortage);
+      }
+      const otherBusy = input.isOtherBusy === undefined ? false : yield* input.isOtherBusy;
+      if (!otherBusy && (yield* input.existingClaim.upgrade())) {
+        return admitted(input.existingClaim, shortage);
+      }
+      return refused(shortage);
+    }
+    if (input.isOtherBusy !== undefined && (yield* input.isOtherBusy)) {
+      return refused(shortage);
+    }
+    if (input.admission.claimRepairStart === undefined) {
+      return admitted(null, shortage);
+    }
+    const claim = yield* input.admission.claimRepairStart(
+      input.isStillActive === undefined ? undefined : { isStillActive: input.isStillActive },
+    );
+    return claim.admitted ? admitted(claim, shortage) : refused(shortage);
+  },
+);
+
 const make = Effect.fn("makeMemoryAdmission")(function* (
   sampleHere: Effect.Effect<MemorySample>,
   largestHolderHere: Effect.Effect<MemoryHolder | null>,
@@ -604,9 +696,7 @@ export const layerTest = (
         yield* makeRepairStartGate;
       return MemoryAdmission.of({
         shortage: Effect.succeed(shortage),
-        shortageOn: Effect.fn("MemoryAdmission.shortageOn")(function* () {
-          return shortage;
-        }),
+        shortageOn: Effect.fn("MemoryAdmission.shortageOn")(() => Effect.succeed(shortage)),
         largestHolder: Effect.succeed(holder),
         claimRepairStart,
         trackRepairStart,

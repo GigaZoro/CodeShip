@@ -3965,6 +3965,56 @@ it.effect("a linked machine gets this machine's stored copies, minus those that 
           workspaceStrategy: { type: "root" },
         });
 
+        // A newer revision from a legacy peer (noModel omitted) cannot clear runCondition or
+        // switch a local noModel: true task back to a worktree workspace.
+        const { noModel: _omitted, ...legacyBase } = sharedCleanup!;
+        const newerLegacyInvalid = yield* service
+          .applyShared({
+            type: "upsert",
+            task: {
+              ...legacyBase,
+              id: sameRevId,
+              shared: {
+                ...repoShared,
+                revision: {
+                  at: iso(Date.parse(repoShared.revision.at) + MINUTE_MS),
+                  environmentId: OTHER as never,
+                },
+              },
+              runCondition: null,
+              workspaceStrategy: { type: "worktree", baseRef: "origin/main" },
+            },
+          })
+          .pipe(Effect.flip);
+        expect(newerLegacyInvalid.message).toContain("runCondition");
+        expect((yield* service.list()).tasks.find((task) => task.id === sameRevId)).toMatchObject({
+          noModel: true,
+          runCondition: { command: "node ~/cleanup.mjs", timeoutSeconds: 60 },
+          workspaceStrategy: { type: "root" },
+        });
+        const newerLegacyValid = yield* service.applyShared({
+          type: "upsert",
+          task: {
+            ...legacyBase,
+            id: sameRevId,
+            shared: {
+              ...repoShared,
+              revision: {
+                at: iso(Date.parse(repoShared.revision.at) + 2 * MINUTE_MS),
+                environmentId: OTHER as never,
+              },
+            },
+            runCondition: { command: "node ~/cleanup-v2.mjs", timeoutSeconds: 60 },
+            workspaceStrategy: { type: "worktree", baseRef: "origin/main" },
+          },
+        });
+        expect(newerLegacyValid.outcome).toBe("applied");
+        expect((yield* service.list()).tasks.find((task) => task.id === sameRevId)).toMatchObject({
+          noModel: true,
+          runCondition: { command: "node ~/cleanup-v2.mjs", timeoutSeconds: 60 },
+          workspaceStrategy: { type: "root" },
+        });
+
         // Subscription source negotiates supportsNoModel so legacy WS clients never see/relay noModel tasks.
         const legacySub = yield* service
           .subscribeList({ supportsNoModel: false })

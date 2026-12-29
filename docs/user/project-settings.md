@@ -266,8 +266,9 @@ left out, and with neither the message is the prompt alone. **Run history**
 shows the same reason and unit.
 
 When the last 3 scheduled checks on a machine all fail, the task's row shows a
-warning with the latest reason, since each of those runs started anyway. The
-next check that answers 0 or 10 clears it.
+warning with the latest reason, since each of those runs started anyway (except
+`noModel` tasks, which never start a chat and record non-zero exits as failed
+runs). The next check that answers 0 or 10 clears it.
 
 The command is one program with its arguments, for example
 `node ~/scripts/has-work.mjs --project app`. It does not run in a shell, so the
@@ -286,7 +287,9 @@ Things to know:
 - Anyone who can change the files the command runs can change what it does.
   Keep a check script outside the project folder when agents with less than
   Full access work in that project.
-- **Run now** starts the chat without running the check.
+- **Run now** starts the chat without running the check, except for `noModel`
+  tasks, where **Run now** executes the `runCondition` command directly without
+  starting a chat or worktree.
 - Webhook tasks have no check; their filters decide which requests run.
 - On a shared task the same command runs on each machine. For **One machine**,
   a time one machine skipped for no work counts as done, so the next machine

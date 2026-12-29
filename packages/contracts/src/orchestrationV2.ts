@@ -1135,6 +1135,8 @@ export type OrchestrationV2ThreadLaunchWorkspaceStrategy =
 export const OrchestrationV2RunMemoryAdmission = Schema.Struct({
   waitingSince: Schema.DateTimeUtc,
   admittedAt: Schema.optional(Schema.DateTimeUtc),
+  /** Bounded repair work may claim the single repair slot above the memory hard floor. */
+  repair: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2RunMemoryAdmission = typeof OrchestrationV2RunMemoryAdmission.Type;
 
@@ -3715,7 +3717,8 @@ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => (
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   workStartedAt: Schema.optional(Schema.DateTimeUtcFromString),
   memoryAdmission: Schema.optional(
-    OrchestrationV2RunMemoryAdmission.mapFields(() => ({
+    OrchestrationV2RunMemoryAdmission.mapFields((fields) => ({
+      ...fields,
       waitingSince: Schema.DateTimeUtcFromString,
       admittedAt: Schema.optional(Schema.DateTimeUtcFromString),
     })),
@@ -5000,6 +5003,8 @@ export const OrchestrationV2Command = Schema.Union([
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     // Memory was short when it was asked for: its run waits in the memory admission queue.
     waitForMemory: Schema.optional(Schema.Literal(true)),
+    // Preserves repair classification for queued memory admission even when no repo slot is held.
+    repairMemoryExemption: Schema.optional(Schema.Literal(true)),
     // A review task: the parent counts its review rounds and refuses one past the limit.
     review: Schema.optional(OrchestrationV2DelegatedReviewRequest),
     tags: Schema.optional(Schema.Array(ThreadTag)),

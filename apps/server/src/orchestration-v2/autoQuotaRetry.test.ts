@@ -1,5 +1,12 @@
 import { assert, it } from "@effect/vitest";
-import { CommandId, EnvironmentId, EventId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import {
   type AutoRouteDecision,
   MAX_AUTO_ROUTE_REFUSALS,
@@ -442,5 +449,133 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         assert.equal(after.attempts[0]?.explicitWorktreeRetry, true);
         assert.equal(after.attempts[1]?.explicitWorktreeRetry, false);
       }),
+  );
+
+  it.effect("forwards allowUsageReserve to Auto quota selection on pre-prompt refusal retry", () =>
+    Effect.gen(function* () {
+      const at = yield* DateTime.now;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+      const selection = { instanceId: first, model: "gpt-5.4" } as const;
+      const replacement: AutoRouteDecision = {
+        version: 1,
+        workClass: "scheduled",
+        driver: alternateDriver,
+        selection: { instanceId: second, model: "claude-opus-5-5" },
+        entitlement: "second-account",
+        decidedAt: DateTime.formatIso(at),
+        reason: "only_available",
+        alternative: null,
+        resetsAt: null,
+        observedAt: null,
+        inventory: "unknown",
+      };
+      const decision: AutoRouteDecision = {
+        version: 1,
+        workClass: "scheduled",
+        driver,
+        selection,
+        entitlement: "first-account",
+        decidedAt: DateTime.formatIso(at),
+        reason: "only_available",
+        alternative: null,
+        resetsAt: null,
+        observedAt: null,
+        inventory: "unknown",
+      };
+      const observed: Array<boolean | undefined> = [];
+      for (const allowUsageReserve of [false, true] as const) {
+        const tag = `scheduled-reserve-retry-${String(allowUsageReserve)}`;
+        const threadId = ThreadId.make(`thread:${tag}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`create:${tag}`),
+          threadId,
+          projectId: ProjectId.make(`project:${tag}`),
+          title: tag,
+          modelSelection: selection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: "/worktree",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`send:${tag}`),
+          threadId,
+          messageId: MessageId.make(`msg:${tag}`),
+          text: "Run scheduled task",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          allowUsageReserve,
+        });
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        const starting = projection.runs[0]!;
+        const root = projection.nodes.find((row) => row.id === starting.rootNodeId)!;
+        const previousThread = projection.providerThreads.find(
+          (row) => row.id === starting.providerThreadId,
+        )!;
+        const attempt = {
+          ...projection.attempts[0]!,
+          status: "running" as const,
+          startedAt: at,
+        };
+        const run = {
+          ...starting,
+          status: "starting" as const,
+          activeAttemptId: attempt.id,
+          autoRoute: decision,
+        };
+        yield* sink.write({
+          commandId: CommandId.make(`seed-${tag}`),
+          events: [
+            {
+              id: EventId.make(`attempt-${tag}`),
+              type: "run-attempt.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: at,
+              payload: attempt,
+            },
+            {
+              id: EventId.make(`run-${tag}`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: at,
+              payload: run,
+            },
+          ],
+        });
+        const ok = yield* retryRefusedAutoRun({
+          run,
+          attempt,
+          thread: projection.thread,
+          root,
+          previousThread,
+          cwd: "/worktree",
+          runtimeMode: "full-access",
+          allowUsageReserve,
+          sink,
+          ids,
+          adapters: registry,
+          routes: {
+            withAdmission: (effect) => effect,
+            select: (request) => {
+              observed.push(request.allowUsageReserve);
+              return Effect.succeed(replacement);
+            },
+          },
+        });
+        assert.isTrue(ok);
+      }
+      assert.deepEqual(observed, [false, true]);
+    }),
   );
 });

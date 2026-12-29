@@ -35,6 +35,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -368,6 +369,11 @@ const makeHarness = (options?: {
   readonly onSelectTarget?: Ref.Ref<Effect.Effect<void> | null>;
   readonly boundThreads?: Ref.Ref<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>;
   readonly checkResult?: Ref.Ref<ScheduledTaskRunCheck>;
+  readonly onRunCondition?: (input: {
+    readonly command: string;
+    readonly cwd: string;
+  }) => Effect.Effect<ScheduledTaskRunCheck>;
+  readonly getThreadRecordsCalls?: Ref.Ref<Array<ThreadId>>;
   readonly repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
   readonly peerCheck?: Layer.Layer<SharedTaskPeerCheck.SharedTaskPeerCheck>;
   readonly promptFiles?: Layer.Layer<PromptFileReader.PromptFileReader>;
@@ -437,7 +443,13 @@ const makeHarness = (options?: {
         Ref.update(checkCallsRef, (calls) => [
           ...calls,
           { command: input.command, cwd: input.cwd },
-        ]).pipe(Effect.andThen(Ref.get(checkResultRef))),
+        ]).pipe(
+          Effect.andThen(
+            options?.onRunCondition !== undefined
+              ? options.onRunCondition({ command: input.command, cwd: input.cwd })
+              : Ref.get(checkResultRef),
+          ),
+        ),
     });
 
     const launchSeqRef = yield* Ref.make(0);
@@ -467,6 +479,9 @@ const makeHarness = (options?: {
         Effect.map(Ref.get(boundThreadsRef), (map) => map.get(threadId) ?? null),
       getThreadRecords: (threadId) =>
         Effect.gen(function* () {
+          if (options?.getThreadRecordsCalls !== undefined) {
+            yield* Ref.update(options.getThreadRecordsCalls, (ids) => [...ids, threadId]);
+          }
           if (yield* Ref.get(failProjectionReadsRef)) {
             return yield* Effect.fail("projection offline" as never);
           }
@@ -1052,8 +1067,8 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
                 modelSelection: { instanceId: CODEX_A, model: "gpt-5.4" },
                 runtimeMode: "full-access",
                 interactionMode: "default",
-                createdAt: BASE_TIME,
-                updatedAt: BASE_TIME,
+                createdAt: DateTime.makeUnsafe(BASE_TIME),
+                updatedAt: DateTime.makeUnsafe(BASE_TIME),
                 deletedAt: null,
                 archivedAt: null,
                 worktreePath: `${PROJECT_ROOT}/.worktrees/w-${i}`,
@@ -2714,6 +2729,228 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           expect(yield* Ref.get(harness.launchedRef)).toEqual([]);
           const listed = (yield* service.list()).tasks.find((t) => t.id === pauseDrift.id);
           expect(listed?.runCount).toBe(0);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "settles a completed no-model cleanup during fleet pause without executing it twice after release",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const checkEntered = yield* Deferred.make<void>();
+        const releaseCheck = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          onRunCondition: () =>
+            Deferred.succeed(checkEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseCheck)),
+              Effect.as(FOUND_WORK),
+            ),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task } = yield* service.upsert(
+            yield* makeTaskInput("Once Cleanup During Pause", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              runCondition: { command: "node ~/cleanup.mjs", timeoutSeconds: 60 },
+              noModel: true,
+              workspaceStrategy: { type: "root" },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const done = yield* Effect.forkChild(finishedRuns(service, task.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          yield* Deferred.await(checkEntered);
+          // Fleet pause arrives while the no-model command is running.
+          yield* service.holdFleetPause({ pauseId: "pause-during-no-model", held: true });
+          yield* Deferred.succeed(releaseCheck, undefined);
+          const runs = yield* Fiber.join(done);
+          expect(runs).toHaveLength(1);
+          expect(runs[0]).toMatchObject({ outcome: "succeeded" });
+
+          // Releasing the fleet pause must NOT run the already-settled once cleanup a second time.
+          yield* service.holdFleetPause({ pauseId: "pause-during-no-model", held: false });
+          yield* TestClock.adjust("2 minutes");
+          expect(yield* Ref.get(harness.checkCallsRef)).toHaveLength(1);
+          expect((yield* service.listRuns({ id: task.id })).runs).toHaveLength(1);
+          expect(yield* Ref.get(harness.launchedRef)).toEqual([]);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "reserves manual no-model run request id before executing so interrupted retries never double-run",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const checkEntered = yield* Deferred.make<void>();
+        const releaseCheck = yield* Deferred.make<void>();
+        const sql = yield* SqlClient.SqlClient;
+        const harness = yield* makeHarness({
+          onRunCondition: () =>
+            Deferred.succeed(checkEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseCheck)),
+              Effect.as(FOUND_WORK),
+            ),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task } = yield* service.upsert(
+            yield* makeTaskInput("Manual Idempotent Cleanup", {
+              schedule: { type: "interval", everyMs: 60_000 },
+              runCondition: { command: "node ~/cleanup.mjs", timeoutSeconds: 60 },
+              noModel: true,
+              workspaceStrategy: { type: "root" },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const firstRun = yield* service
+            .runNow({ id: task.id, requestKey: "manual-cleanup-key-1" })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(checkEntered);
+
+          // Pending request row must already exist with NULL result_json before the command returns.
+          const pending = yield* sql<{
+            readonly task_id: string;
+            readonly result_json: string | null;
+          }>`
+            SELECT task_id, result_json FROM scheduled_task_manual_requests
+            WHERE run_id = 'manual:manual-cleanup-key-1'
+          `;
+          expect(pending).toEqual([{ task_id: task.id, result_json: null }]);
+
+          // Simulate a crash/restart leaving an interrupted request row with NULL result_json:
+          // retrying that key must fail with unknown-result rather than re-running the command.
+          yield* sql`
+            INSERT INTO scheduled_task_manual_requests (run_id, task_id, result_json)
+            VALUES ('manual:interrupted-cleanup-key', ${task.id}, NULL)
+          `;
+          const interruptedRetry = yield* service
+            .runNow({ id: task.id, requestKey: "interrupted-cleanup-key" })
+            .pipe(Effect.flip);
+          expect(interruptedRetry.message).toContain("result is unknown");
+
+          // Complete the first run and verify retrying the same key replays without re-running.
+          yield* Deferred.succeed(releaseCheck, undefined);
+          const completed = yield* Fiber.join(firstRun);
+          expect(completed.threadId).toBeNull();
+          expect(completed.task.lastRunStatus).toBe("succeeded");
+          const replayed = yield* service.runNow({
+            id: task.id,
+            requestKey: "manual-cleanup-key-1",
+          });
+          expect(replayed.threadId).toBeNull();
+          expect(replayed.task.runCount).toBe(completed.task.runCount);
+          expect(yield* Ref.get(harness.checkCallsRef)).toHaveLength(1);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "excludes exempt repair and no-model memory refusals from ordinary memoryStarvation reporting",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(MEMORY_BELOW_HARD_FLOOR_LINUX);
+        const harness = yield* makeHarness({ memory: memoryRef });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task: noModelTask } = yield* service.upsert(
+            yield* makeTaskInput("Starved NoModel Cleanup", {
+              schedule: { type: "interval", everyMs: 10 * 60_000 },
+              runCondition: { command: "node ~/cleanup.mjs", timeoutSeconds: 60 },
+              noModel: true,
+              workspaceStrategy: { type: "root" },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const { task: repairTask } = yield* service.upsert(
+            yield* makeTaskInput("Starved Incident Repair", {
+              schedule: { type: "interval", everyMs: 10 * 60_000 },
+              capExemption: "incident",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          // Advance 75 minutes across multiple hard-floor memory refusals on non-ordinary tasks.
+          for (let step = 0; step < 8; step++) {
+            yield* TestClock.adjust("10 minutes");
+          }
+          expect(
+            (yield* service.listRuns({ id: noModelTask.id })).runs.some(
+              (run) => run.skipReason === "memory",
+            ),
+          ).toBe(true);
+          expect(
+            (yield* service.listRuns({ id: repairTask.id })).runs.some(
+              (run) => run.skipReason === "memory",
+            ),
+          ).toBe(true);
+          // Only exempt/no-model tasks were refused: ordinary memoryStarvation must remain null.
+          expect(yield* service.memoryStarvation).toBeNull();
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "bounds repair occupancy lookup so inactive historical exempt tasks never trigger projection thread reads",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+        const getThreadRecordsCalls = yield* Ref.make<Array<ThreadId>>([]);
+        const sql = yield* SqlClient.SqlClient;
+        const harness = yield* makeHarness({ memory: memoryRef, getThreadRecordsCalls });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          // Seed 12 inactive historical exempt tasks whose projection threads & runs are completed.
+          for (let i = 0; i < 12; i++) {
+            const { task: oldRepair } = yield* service.upsert(
+              yield* makeTaskInput(`Historical Repair ${i}`, {
+                enabled: false,
+                schedule: { type: "interval", everyMs: 60 * 60_000 },
+                capExemption: "incident",
+              }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
+            const oldThreadId = ThreadId.make(`thread:historical-repair-${i}`);
+            yield* sql`
+              INSERT INTO scheduled_task_runs
+                (run_id, task_id, trigger, started_at, completed_at, outcome, thread_id)
+              VALUES
+                (${`run:hist:${i}`}, ${oldRepair.id}, 'scheduled', '2026-11-01T10:00:00.000Z', '2026-11-01T10:05:00.000Z', 'succeeded', ${oldThreadId})
+            `;
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_threads
+                (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+              VALUES
+                (${oldThreadId}, ${PROJECT_ID}, ${`Hist ${i}`}, 'codex', 'full-access', 'default', '2026-11-01T10:00:00.000Z', '2026-11-01T10:05:00.000Z', '{}')
+            `;
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_runs
+                (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+              VALUES
+                (${`v2run:hist:${i}`}, ${oldThreadId}, 1, 'codex', 'completed', '2026-11-01T10:00:00.000Z', '2026-11-01T10:05:00.000Z', '{}')
+            `;
+          }
+          yield* Ref.set(getThreadRecordsCalls, []);
+
+          // New repair starts while memory is in the reserve; none of the 12 historical completed
+          // threads should ever be loaded through getThreadRecords.
+          const { task: freshRepair } = yield* service.upsert(
+            yield* makeTaskInput("Fresh Repair", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              capExemption: "incident",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const done = yield* Effect.forkChild(finishedRuns(service, freshRepair.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          expect((yield* Fiber.join(done))[0]).toMatchObject({ outcome: "succeeded" });
+          expect(yield* Ref.get(getThreadRecordsCalls)).toEqual([]);
         }).pipe(Effect.provide(harness.layer));
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );

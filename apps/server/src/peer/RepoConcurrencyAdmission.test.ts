@@ -197,6 +197,7 @@ function makeAdmissionDependencies(input: {
   ) => Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>;
   /** Omit the legacy shadow-mode fallback so tests exercise the live default admission mode. */
   readonly useDefaultAdmissionMode?: boolean;
+  readonly memoryAdmission?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
 }) {
   const projectsMap = new Map<ProjectId, Project>([
     [TARGET_PROJECT_ID, makeProject(TARGET_PROJECT_ID, REPO_IDENTITY)],
@@ -211,7 +212,7 @@ function makeAdmissionDependencies(input: {
           ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
         ),
     Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
-    MemoryAdmission.layerTest(),
+    input.memoryAdmission ?? MemoryAdmission.layerTest(),
     Layer.succeed(
       HostResources.WorkspaceStatFs,
       input.statfs ?? (async () => ({ blocks: 2 * GIB, bsize: 1, bavail: GIB })),
@@ -839,7 +840,12 @@ describe("RepoConcurrencyAdmission.check", () => {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
           const ordinary = admission.check({ projectId: TARGET_PROJECT_ID });
           const exempt = yield* admission.withReservation(
-            { projectId: TARGET_PROJECT_ID, requestedCount, exempt: true },
+            {
+              projectId: TARGET_PROJECT_ID,
+              requestedCount,
+              exempt: true,
+              allowOverMachineSeats: "unbounded",
+            },
             () => ordinary,
           );
           assert.isTrue(exempt.admitted);
@@ -858,7 +864,11 @@ describe("RepoConcurrencyAdmission.check", () => {
       }).pipe(Layer.provide(gateSettings("shadow", 0)));
       yield* Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-        const input = { projectId: TARGET_PROJECT_ID, exempt: true } as const;
+        const input = {
+          projectId: TARGET_PROJECT_ID,
+          exempt: true,
+          allowOverMachineSeats: "unbounded",
+        } as const;
         assert.isTrue((yield* admission.check(input)).allowed);
         assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
         assert.equal(peerLists, 0);
@@ -1231,7 +1241,11 @@ describe("RepoConcurrencyAdmission.check", () => {
       );
       yield* Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-        const input = { projectId: TARGET_PROJECT_ID, exempt: true } as const;
+        const input = {
+          projectId: TARGET_PROJECT_ID,
+          exempt: true,
+          allowOverMachineSeats: "unbounded",
+        } as const;
         yield* admission.check(input);
         yield* admission.withReservation(input, () => Effect.void);
       }).pipe(Effect.provide(layer));
@@ -1240,6 +1254,97 @@ describe("RepoConcurrencyAdmission.check", () => {
         ["exempt", "exempt"],
       );
     }),
+  );
+
+  it.effect(
+    "bounds exempt repair seats to one extra seat on a full host and never overrides zero capacity",
+    () =>
+      Effect.gen(function* () {
+        // Zero-seat host: bounded exempt repair is refused even when allowOverMachineSeats is omitted or true.
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          for (const allowOverMachineSeats of [undefined, true, false] as const) {
+            const decision = yield* admission.check({
+              projectId: TARGET_PROJECT_ID,
+              exempt: true,
+              ...(allowOverMachineSeats === undefined ? {} : { allowOverMachineSeats }),
+            });
+            assert.isFalse(decision.allowed);
+            assert.equal(decision.gateFailure, "machine_full");
+          }
+        }).pipe(
+          Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings("enforce", 0)))),
+        );
+
+        // Full 4/4 host: one repair may exceed by 1 seat; a second concurrent/active repair or a
+        // batch of 2 is refused with machine_full even through withRepoConcurrencySlot with omitted flag.
+        const fourIds = [1, 2, 3, 4].map((index) => ThreadId.make(`thread:full-${index}`));
+        const sharedMemory = MemoryAdmission.layerTest();
+        const layer = Layer.mergeAll(
+          sharedMemory,
+          makeAdmissionLayer({
+            activeWorkspaces: fourIds.map((id) => turnIn(id)),
+            worktrees: fourIds.map((id) => ({
+              threadId: id,
+              projectId: TARGET_PROJECT_ID,
+              revision: "initial",
+              wakeReason: "active delegate" as const,
+            })),
+            threads: new Map(fourIds.map((id) => [id, gateThread])),
+            memoryAdmission: sharedMemory,
+          }).pipe(Layer.provide(gateSettings("enforce", 4))),
+        );
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const memory = yield* MemoryAdmission.MemoryAdmission;
+          // Batch of 2 over full 4/4 seats is refused.
+          const batchFailure = yield* Effect.flip(
+            RepoConcurrencyAdmission.withRepoConcurrencySlot({
+              admission: Option.some(admission),
+              projectId: TARGET_PROJECT_ID,
+              requestedCount: 2,
+              exempt: true,
+              use: () => Effect.void,
+            }),
+          );
+          assert.equal(batchFailure.code, "repo_capacity_full");
+          assert.equal(batchFailure.gateFailure, "machine_full");
+
+          // First repair holds the single extra seat (5/4); a second repair inside that window is refused.
+          const firstResult = yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+            admission: Option.some(admission),
+            projectId: TARGET_PROJECT_ID,
+            exempt: true,
+            use: () =>
+              Effect.flip(
+                RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                  admission: Option.some(admission),
+                  projectId: TARGET_PROJECT_ID,
+                  exempt: true,
+                  use: () => Effect.void,
+                }),
+              ),
+          });
+          assert.equal(firstResult.code, "repo_capacity_full");
+          assert.equal(firstResult.gateFailure, "machine_full");
+
+          // With an active repair registered in MemoryAdmission, omitted allowOverMachineSeats is also refused.
+          const claim = yield* memory.trackRepairStart!({
+            isStillActive: () => Effect.succeed(true),
+          });
+          yield* claim.bind("thread:active-incident");
+          const secondFailure = yield* Effect.flip(
+            RepoConcurrencyAdmission.withRepoConcurrencySlot({
+              admission: Option.some(admission),
+              projectId: TARGET_PROJECT_ID,
+              exempt: true,
+              use: () => Effect.void,
+            }),
+          );
+          assert.equal(secondFailure.code, "repo_capacity_full");
+          assert.equal(secondFailure.gateFailure, "machine_full");
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect("refuses no wake for changes waiting to land; only the machine's seats do", () =>

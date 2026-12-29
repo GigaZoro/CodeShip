@@ -1085,10 +1085,9 @@ const launchThread =
       // Another machine's delegate_task child: judged by this machine's memory, which runs it.
       // Local repair launches also track in-flight starts so a mid-launch drop into reserve counts them.
       const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
-      const isRepairLaunch =
-        input.capExemption === "broken_main" || input.capExemption === "incident";
+      const isRepairLaunch = MemoryAdmission.isRepairCapExemption(input.capExemption);
       const repairActiveCheck = (id: string) =>
-        OrchestrationMcp.isActiveRepairThread(context.threads.getThreadShell, ThreadId.make(id));
+        MemoryAdmission.isActiveRepairThread(context.threads.getThreadShell, ThreadId.make(id));
       const repairMemoryClaim =
         !replaying && delegatedFrom !== undefined
           ? yield* OrchestrationMcp.requireMemoryForDelegation(
@@ -1096,8 +1095,13 @@ const launchThread =
               input.capExemption,
               repairActiveCheck,
             )
-          : !replaying && isRepairLaunch && memoryAdmission.trackRepairStart !== undefined
-            ? yield* memoryAdmission.trackRepairStart({ isStillActive: repairActiveCheck })
+          : !replaying && isRepairLaunch
+            ? yield* MemoryAdmission.admitRepairMemoryStart({
+                admission: memoryAdmission,
+                capExemption: input.capExemption,
+                liveShortage: null,
+                isStillActive: repairActiveCheck,
+              }).pipe(Effect.map((decision) => (decision.admitted ? decision.claim : null)))
             : null;
       return yield* Effect.gen(function* () {
         const nonImplementationDelegatedRole =
@@ -1250,6 +1254,14 @@ const launchThread =
         const holdsAtCap =
           !(caller === undefined && linkOrigin !== undefined) &&
           (input.message !== undefined || attachments.length > 0);
+        const otherRepairBusy =
+          needsRepoSlot && isRepairLaunch
+            ? repairMemoryClaim?.isOtherRepairBusy !== undefined
+              ? yield* repairMemoryClaim.isOtherRepairBusy
+              : memoryAdmission.isRepairBusy !== undefined
+                ? yield* memoryAdmission.isRepairBusy
+                : false
+            : false;
         let queuedReason: string | undefined;
         const result = !needsRepoSlot
           ? yield* performLaunch(undefined)
@@ -1260,6 +1272,7 @@ const launchThread =
                 ),
                 projectId,
                 exempt: true,
+                allowOverMachineSeats: !otherRepairBusy,
                 ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
                 ...priorityFields,
                 use: () => performLaunch(input.capExemption),
@@ -1290,19 +1303,9 @@ const launchThread =
         const thread = result.projection.thread;
         if (repairMemoryClaim?.admitted) {
           yield* repairMemoryClaim.bind(thread.id);
-        } else if (
-          !replaying &&
-          queuedReason === undefined &&
-          (input.capExemption === "broken_main" || input.capExemption === "incident")
-        ) {
-          const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
+        } else if (!replaying && queuedReason === undefined && isRepairLaunch) {
           if (memoryAdmission.trackActiveRepair !== undefined) {
-            yield* memoryAdmission.trackActiveRepair(thread.id, (id) =>
-              OrchestrationMcp.isActiveRepairThread(
-                context.threads.getThreadShell,
-                ThreadId.make(id),
-              ),
-            );
+            yield* memoryAdmission.trackActiveRepair(thread.id, repairActiveCheck);
           }
         }
         // A concurrent request can accept the key after the shell lookup.

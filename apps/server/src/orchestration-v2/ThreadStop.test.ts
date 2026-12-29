@@ -23,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -2854,7 +2855,7 @@ it.effect.each([
         usageLimits: {
           checkedAt: nowIso,
           accountReadAt: nowIso,
-          usageAllowed: true,
+          usageAllowed: usedPercent < 100,
           windows: [
             {
               id: "five_hour",
@@ -2884,11 +2885,12 @@ it.effect.each([
           [openAccount]: { driver: "codex", enabled: true },
         },
       });
+      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+        makeCodexProvider(reserveAccount, 90),
+        makeCodexProvider(openAccount, 20),
+      ]);
       const providersLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([
-          makeCodexProvider(reserveAccount, 90),
-          makeCodexProvider(openAccount, 20),
-        ]),
+        getProviders: Ref.get(providersRef),
       });
       const routingLayer = AccountRouting.layer.pipe(
         Layer.provide(
@@ -3009,6 +3011,14 @@ it.effect.each([
         );
         // Exempt repair message (`allowUsageReserve: true`) may remain on the 90% reserve account.
         yield* runCase("repair", true, { kind: "started", instanceId: reserveAccount });
+
+        // At 0% remaining allowance (100% used) on every account, even an exempt repair
+        // (`allowUsageReserve: true`) stays queued under all four recovery setting combinations.
+        yield* Ref.set(providersRef, [
+          makeCodexProvider(reserveAccount, 100),
+          makeCodexProvider(openAccount, 100),
+        ]);
+        yield* runCase("repair-exhausted", true, { kind: "quota_wait" });
       }).pipe(Effect.provide(harnessLayer));
     }),
 );

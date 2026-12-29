@@ -1549,7 +1549,7 @@ export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabiliti
 const scheduledTaskRunConditionField = {
   runCondition: Schema.optional(Schema.NullOr(ScheduledTaskRunConditionInput)).annotate({
     description:
-      "Command run before each scheduled occurrence, in the project folder, no shell: exit 0 starts the chat, 10 skips it and records the last output line or its JSON `reason`, anything else starts the chat. `~/` is the home folder. Run now ignores it. Needs full access. Null clears.",
+      "Command run before each scheduled occurrence, in the project folder, no shell: exit 0 starts the chat, 10 skips it and records the last output line or its JSON `reason`, anything else starts the chat (with `noModel: true`, it runs directly on scheduled and Run now triggers with no chat or worktree: exit 0 succeeds, 10 skips, other exits fail). `~/` is the home folder. Otherwise Run now ignores it. Needs full access. Null clears.",
   }),
 };
 

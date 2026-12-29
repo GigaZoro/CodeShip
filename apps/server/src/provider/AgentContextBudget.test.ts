@@ -308,6 +308,13 @@ it.effect("keeps previously published tool inputs available", () =>
           description:
             "Post here, else new thread per run. Unset: true in own project, else false; updates keep it.",
         };
+        const runCondition = publishedSchema.properties.runCondition as Record<string, unknown>;
+        expect(runCondition.description).toContain("noModel: true");
+        publishedSchema.properties.runCondition = {
+          ...runCondition,
+          description:
+            "Command run before each scheduled occurrence, in the project folder, no shell: exit 0 starts the chat, 10 skips it and records the last output line or its JSON `reason`, anything else starts the chat. `~/` is the home folder. Run now ignores it. Needs full access. Null clears.",
+        };
       } else if (name === "t3_shared_scheduled_tasks") {
         publishedSchema = withoutOptionalFields(inputSchema, ["supportsNoModel"]);
       } else if (name === "orchestrator_capabilities") {

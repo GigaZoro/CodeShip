@@ -116,6 +116,8 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
   >;
   /** The keys of a repository being admitted into, for its `targetSlots`. */
   readonly targetRepoKeys?: ReadonlyArray<string>;
+  /** Skip filesystem and host metric probes when callers only need local projection seat counts. */
+  readonly skipHostProbes?: boolean;
   readonly worktreeCapacity?: RepoWorktreeCapacity.RepoWorktreeCapacity["Service"] | undefined;
   /**
    * A thread about to be woken. It stays out of the per-repository counts, and `wake` says
@@ -752,48 +754,66 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const home = yield* HostProcess.HomeDirectory;
     const hostname = yield* HostProcess.Hostname;
     const env = yield* HostProcess.Environment;
-    const policy = yield* Effect.promise(() => loadMachineCheckPolicy(home, hostname));
-    const policyProblem = landingCheckPolicyProblem(policy);
+    const policy =
+      deps.skipHostProbes === true
+        ? null
+        : yield* Effect.promise(() => loadMachineCheckPolicy(home, hostname));
+    const policyProblem = policy === null ? undefined : landingCheckPolicyProblem(policy);
     if (policyProblem !== undefined) {
       yield* Effect.logWarning("machine-placement.check-policy-disabled", {
         reason: policyProblem,
       });
     }
-    const busyLandingCheckouts = Effect.tryPromise({
-      try: (signal) => countBusyLandingCheckouts(landingCheckoutsRoot(home, env, platform), signal),
-      catch: (cause) => new LandingCheckoutProbeError({ cause }),
-    }).pipe(
-      Effect.timeout(LANDING_CHECKOUT_PROBE_TIMEOUT),
-      Effect.tapError((cause) =>
-        Effect.logWarning("machine-placement.checkout-probe-failed", { cause }),
-      ),
-      Effect.orElseSucceed(() => null),
-    );
+    const busyLandingCheckouts =
+      deps.skipHostProbes === true
+        ? Effect.succeed(0)
+        : Effect.tryPromise({
+            try: (signal) =>
+              countBusyLandingCheckouts(landingCheckoutsRoot(home, env, platform), signal),
+            catch: (cause) => new LandingCheckoutProbeError({ cause }),
+          }).pipe(
+            Effect.timeout(LANDING_CHECKOUT_PROBE_TIMEOUT),
+            Effect.tapError((cause) =>
+              Effect.logWarning("machine-placement.checkout-probe-failed", { cause }),
+            ),
+            Effect.orElseSucceed(() => null),
+          );
 
-    const readHostMetrics = Option.isSome(deps.hostResources)
-      ? fallbackOnNonInterrupt(
-          deps.hostResources.value.read.pipe(
-            Effect.map((snapshot) => {
-              const cpuCores = Number.isFinite(snapshot.cpuCount)
-                ? Math.max(0, Math.floor(snapshot.cpuCount))
-                : 0;
-              return {
-                // Windows has no load average, so its measured CPU use stands in as busy cores.
-                loadAverage1m:
-                  snapshot.loadAverage == null
-                    ? finiteNonNegativeOrZero(snapshot.cpuUtilization ?? undefined) * cpuCores
-                    : finiteNonNegativeOrZero(snapshot.loadAverage[0]),
-                cpuCores,
-                availableMemoryBytes: finiteNonNegativeOrNull(snapshot.availableMemoryBytes),
-                totalMemoryBytes: finiteNonNegativeOrNull(snapshot.totalMemoryBytes),
-              };
-            }),
-          ),
-          () => readOsFallbackHostMetrics(platform),
-        )
-      : Effect.sync(() => readOsFallbackHostMetrics(platform));
+    const readHostMetrics =
+      deps.skipHostProbes === true
+        ? Effect.succeed({
+            loadAverage1m: 0,
+            cpuCores: 1,
+            availableMemoryBytes: null,
+            totalMemoryBytes: null,
+          })
+        : Option.isSome(deps.hostResources)
+          ? fallbackOnNonInterrupt(
+              deps.hostResources.value.read.pipe(
+                Effect.map((snapshot) => {
+                  const cpuCores = Number.isFinite(snapshot.cpuCount)
+                    ? Math.max(0, Math.floor(snapshot.cpuCount))
+                    : 0;
+                  return {
+                    // Windows has no load average, so its measured CPU use stands in as busy cores.
+                    loadAverage1m:
+                      snapshot.loadAverage == null
+                        ? finiteNonNegativeOrZero(snapshot.cpuUtilization ?? undefined) * cpuCores
+                        : finiteNonNegativeOrZero(snapshot.loadAverage[0]),
+                    cpuCores,
+                    availableMemoryBytes: finiteNonNegativeOrNull(snapshot.availableMemoryBytes),
+                    totalMemoryBytes: finiteNonNegativeOrNull(snapshot.totalMemoryBytes),
+                  };
+                }),
+              ),
+              () => readOsFallbackHostMetrics(platform),
+            )
+          : Effect.sync(() => readOsFallbackHostMetrics(platform));
 
-    const readShortage = fallbackOnNonInterrupt(deps.memoryAdmission.shortage, () => null);
+    const readShortage =
+      deps.skipHostProbes === true
+        ? Effect.succeed(null)
+        : fallbackOnNonInterrupt(deps.memoryAdmission.shortage, () => null);
 
     const readProjectionCounts = Effect.gen(function* () {
       let occupiedImplementationSeats = 0;
@@ -1272,12 +1292,15 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       { concurrency: "unbounded" },
     );
 
-    const checkSlots = landingCheckSlots(policy, env);
-    const memoryShort = !checkMemoryAvailable(
-      hostMetrics.availableMemoryBytes,
-      shortage !== null,
-      checkMemoryFloor(policy.settings),
-    );
+    const checkSlots = policy === null ? 0 : landingCheckSlots(policy, env);
+    const memoryShort =
+      policy === null
+        ? false
+        : !checkMemoryAvailable(
+            hostMetrics.availableMemoryBytes,
+            shortage !== null,
+            checkMemoryFloor(policy.settings),
+          );
     // Count occupancy across local clones. Admission still enforces the warm limit per clone.
     const activeLandingCommands =
       projectionCounts.activeLandingCommands + (busyCheckouts ?? checkSlots);

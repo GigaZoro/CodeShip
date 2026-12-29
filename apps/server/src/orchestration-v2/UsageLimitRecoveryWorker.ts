@@ -28,6 +28,7 @@ import {
   isAutoThread,
   type McpSignIns,
   MIN_FAILOVER_WAIT_MS,
+  modelWithRoom,
   nextAutoFailoverRoomAt,
   nextCrossProviderRoomAt,
   nextScheduledFallbackFailoverRoomAt,
@@ -257,6 +258,17 @@ export function signedInResumeCommand({
   ) {
     return null;
   }
+  if (
+    thread.message.allowUsageReserve !== undefined &&
+    modelWithRoom(account, {
+      ...input,
+      projectId: thread.projectId,
+      model: thread.modelSelection.model,
+      allowUsageReserve: thread.message.allowUsageReserve,
+    }) === null
+  ) {
+    return null;
+  }
   const id = `${SIGNED_IN_RESUME}:${thread.id}:${thread.latestRunId}`;
   return {
     type: "message.dispatch",
@@ -266,7 +278,13 @@ export function signedInResumeCommand({
     automaticContinuationOfRunId: thread.latestRunId,
     manualContinuationOfRunId: thread.latestRunId,
     ...(thread.workDone
-      ? { text: CONTINUE_PROMPT, attachments: [] }
+      ? {
+          text: CONTINUE_PROMPT,
+          attachments: [],
+          ...(thread.message.allowUsageReserve === undefined
+            ? {}
+            : { allowUsageReserve: thread.message.allowUsageReserve }),
+        }
       : { ...thread.message, ...(thread.freshContext ? { freshContext: true } : {}) }),
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
@@ -642,6 +660,9 @@ const makeSweep = Effect.gen(function* () {
             ...routed,
             projectId: thread.projectId,
             selection: thread.modelSelection,
+            ...(thread.allowUsageReserve === undefined
+              ? {}
+              : { allowUsageReserve: thread.allowUsageReserve }),
             ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
             routingConstraints: thread.routingConstraints,
             ownProviderOnly: recoveryReach(thread).kind === "own_provider",
@@ -656,6 +677,9 @@ const makeSweep = Effect.gen(function* () {
             ...routed,
             projectId: thread.projectId,
             selection: thread.modelSelection,
+            ...(thread.allowUsageReserve === undefined
+              ? {}
+              : { allowUsageReserve: thread.allowUsageReserve }),
             ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
             fallbackModelSelections: scheduledFallbacks,
           });

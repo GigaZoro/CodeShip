@@ -150,6 +150,7 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
         projectId: input.projectId,
         ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
         exempt: true,
+        allowOverMachineSeats: "unbounded",
         ...requester,
         use: () => input.use("user_requested"),
       });
