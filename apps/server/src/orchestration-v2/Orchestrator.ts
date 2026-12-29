@@ -180,6 +180,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Cause from "effect/Cause";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
@@ -392,6 +393,7 @@ import {
   pendingMemoryWait,
   pendingWorkspacePreparation,
   queuedAutoPick,
+  queuedRouteDemand,
   queuedRouteRequest,
   queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
@@ -1237,10 +1239,7 @@ function dispatchKeepsAuto(
 }
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
-// Resume must match the whole selection that Auto checked, including the linked allowance.
-const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
 const routingConstraintsEqual = Schema.toEquivalence(AutoRoutingConstraints);
-const routeRequestsEqual = Schema.toEquivalence(OrchestrationV2Run.fields.queueRouteRequest);
 
 function routeRequest(
   request: Pick<
@@ -1300,8 +1299,8 @@ function matchesQueuedConstraints(
 
 /**
  * The queued run on the route the server proved for it. Auto selects outside the dispatch lock, so
- * an edit, reorder, pin or workspace change since then, or a new pick in the chat the message
- * follows, leaves the run for a fresh selection.
+ * any change since then to what the message asks for, such as an edit, a new author, another pick in
+ * its chat or another workspace, leaves the run for a fresh selection.
  */
 function withProvenAutoRoute(
   thread: OrchestrationV2AppThread,
@@ -1309,23 +1308,19 @@ function withProvenAutoRoute(
   message: OrchestrationV2ConversationMessage | undefined,
   proof: QueuedAutoRoute,
 ): OrchestrationV2Run | undefined {
-  const pick = queuedAutoPick(thread, queued, message);
+  const demand = queuedRouteDemand(thread, queued, message);
   if (
     !queued.queueNeedsAutoRoute ||
-    pick === null ||
+    demand === null ||
     proof.runId !== queued.id ||
-    !queuedSelectionsEqual(proof.requested, pick) ||
+    !Equal.equals(proof.demand, demand) ||
     !matchesQueuedConstraints(queued, proof.decision) ||
-    !routeRequestsEqual(proof.request, queued.queueRouteRequest) ||
-    proof.projectId !== thread.projectId ||
-    proof.runtimeMode !== thread.runtimeMode ||
-    proof.worktreePath !== thread.worktreePath ||
     proof.decision.selection.quotaAwareAuto === true
   )
     return undefined;
   return {
     ...withoutRouteWait(queued),
-    ...(followsCurrentConversation(message) ? { queueRoutedPick: pick } : {}),
+    ...(followsCurrentConversation(message) ? { queueRoutedPick: demand.requested } : {}),
     autoRoute: proof.decision,
     modelSelection: proof.decision.selection,
     providerInstanceId: proof.decision.selection.instanceId,
@@ -19322,16 +19317,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
     if (run?.id !== command.runId) return false;
     const message = messages.find((candidate) => candidate.id === run.userMessageId);
-    const pick = queuedAutoPick(thread, run, message);
+    const demand = queuedRouteDemand(thread, run, message);
     const now = yield* DateTime.now;
     let payload: OrchestrationV2Run | undefined;
-    if (pick === null) {
+    if (demand === null) {
       // The chat left Auto, so its message starts on the account picked there.
       payload = onCurrentPick({ thread, runs, messages }, run);
     } else if (command.queuedAutoRoute !== undefined) {
       payload = withProvenAutoRoute(thread, run, message, command.queuedAutoRoute);
     } else if (
-      queuedSelectionsEqual(command.requested, pick) &&
+      Equal.equals(command.demand, demand) &&
       (run.queueAutoBlockedAt === undefined || !run.queueWaitingForQuota)
     ) {
       payload = withAutoBlocked(run, now);

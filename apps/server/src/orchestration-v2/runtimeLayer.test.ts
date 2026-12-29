@@ -35,6 +35,7 @@ import {
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellSnapshot,
+  type QueuedRouteDemand,
   SpawnScopeKey,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -175,6 +176,7 @@ import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import * as QueuedAutoRouteWorker from "./QueuedAutoRouteWorker.ts";
+import { queuedRouteDemand } from "./QueuedRunOrder.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -14597,6 +14599,11 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           if (retryWithLimits) {
             assert.isTrue(started.queueNeedsAutoRoute);
             assert.deepEqual(started.queueRoutingConstraints, constrained.routingConstraints);
+            const demand = queuedRouteDemand(
+              after.thread,
+              started,
+              after.messages.find((message) => message.id === started.userMessageId),
+            )!;
             const retry = {
               ...(mode === "resume-unverified-auto"
                 ? { type: "queue.resume" as const }
@@ -14605,25 +14612,40 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               threadId,
               queuedAutoRoute: {
                 runId: queued.id,
-                requested: reroutedSelection,
-                projectId: after.thread.projectId,
-                runtimeMode: after.thread.runtimeMode,
-                worktreePath: process.cwd(),
+                demand,
                 decision: constrained,
               },
             };
+            // Each part of what was asked, so a new part needs a value here to compile.
+            const others: { readonly [Part in keyof QueuedRouteDemand]: QueuedRouteDemand[Part] } =
+              {
+                requested: modelSelection,
+                requiredOptions: [{ id: "reasoningEffort", value: "other" }],
+                reviewOfInstanceId: ProviderInstanceId.make("another-author"),
+                routingConstraints: undefined,
+                background: !demand.background,
+                scheduled: !demand.scheduled,
+                restrictedReview: !demand.restrictedReview,
+                projectId: ProjectId.make("project:another"),
+                worktreePath: "/another/workspace",
+                runtimeMode: "approval-required",
+              };
             for (const [index, change] of [
               {
-                requested: {
-                  ...reroutedSelection,
-                  quotaAwareAuto: true,
-                  quotaBinding: { driver: autoRoute.driver, proof: "0123456789abcdef" },
-                },
+                demand: {
+                  ...demand,
+                  requested: {
+                    ...reroutedSelection,
+                    quotaAwareAuto: true,
+                    quotaBinding: { driver: autoRoute.driver, proof: "0123456789abcdef" },
+                  },
+                } satisfies QueuedRouteDemand,
               },
-              { requested: modelSelection },
               { runId: active.id },
               { decision: autoDecision },
-              { worktreePath: "/another/workspace" },
+              ...Object.entries(others).map(([part, value]) => ({
+                demand: { ...demand, [part]: value },
+              })),
             ].entries()) {
               const stale = yield* orchestrator
                 .dispatch({

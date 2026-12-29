@@ -5485,8 +5485,6 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
-    /** The queued selection that was checked. */
-    requested: ModelSelection,
   }),
   /** A late disk refusal returns the start to the queue and releases its admission. */
   Schema.Struct({
@@ -5543,16 +5541,29 @@ type RunAutoRouteCommand = Extract<
   OrchestrationV2InternalCommand,
   { readonly type: "run.auto-route" }
 >;
-/** The route server admission chose for one queued selection in this workspace. */
-export interface QueuedAutoRoute {
-  readonly runId: RunId;
+/**
+ * All that a queued message asks of its Auto route, from the message, its author and its chat. An
+ * answer from the accounts, a route or a refusal, holds only while every part of it is the same.
+ */
+export interface QueuedRouteDemand {
+  /** The message's own selection, or its chat's for a message that follows it. */
   readonly requested: ModelSelection;
+  /** The options its route must have, which depend on who wrote the message. */
+  readonly requiredOptions: ModelSelection["options"];
+  readonly reviewOfInstanceId: ProviderInstanceId | undefined;
+  readonly routingConstraints: AutoRoutingConstraints | undefined;
+  readonly background: boolean;
+  readonly scheduled: boolean;
+  readonly restrictedReview: boolean;
   readonly projectId: ProjectId;
   readonly worktreePath: string | null;
   readonly runtimeMode: RuntimeMode;
+}
+/** The route server admission chose for one queued message. */
+export interface QueuedAutoRoute {
+  readonly runId: RunId;
+  readonly demand: QueuedRouteDemand;
   readonly decision: AutoRouteDecision;
-  /** What else the run asked of its route, as it was then. */
-  readonly request?: NonNullable<OrchestrationV2Run["queueRouteRequest"]>;
   /** The delegating chat's record of this work, which moves to the new route with it. */
   readonly assignment?: {
     readonly task: OrchestrationV2Subagent;
@@ -5612,6 +5623,8 @@ export type OrchestrationV2ServerCommand =
       readonly queuedAutoRoute?: QueuedAutoRoute;
     })
   | (RunAutoRouteCommand & {
+      /** What the accounts were asked, or null when the chat it follows had left Auto. */
+      readonly demand: QueuedRouteDemand | null;
       /** Absent when no account has verified room. */
       readonly queuedAutoRoute?: QueuedAutoRoute;
     })
