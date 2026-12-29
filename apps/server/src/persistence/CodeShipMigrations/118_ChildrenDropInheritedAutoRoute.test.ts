@@ -126,8 +126,9 @@ const threadEvents = (
 const runEvent = (
   type: "run.created" | "run.updated",
   payload: OrchestrationV2Run,
+  step: string = type,
 ): OrchestrationV2DomainEvent => ({
-  id: EventId.make(`event:${payload.id}:${type}`),
+  id: EventId.make(`event:${payload.id}:${step}`),
   type,
   threadId: payload.threadId,
   runId: payload.id,
@@ -136,16 +137,20 @@ const runEvent = (
   payload,
 });
 
-/** A child whose only run was parked when its slot came. */
+/** A child whose only run was parked when its slot came, after it changed as `meanwhile` says. */
 const parkedChild = (
   name: string,
   created: Partial<OrchestrationV2Run> = {},
+  meanwhile: ReadonlyArray<Partial<OrchestrationV2Run>> = [],
 ): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const id = ThreadId.make(`thread:${name}`);
   const { queueHeldByRepoCap: _line, ...parked } = queuedRun(id);
   return [
     ...threadEvents(thread(id, "subagent", rootRun)),
     runEvent("run.created", { ...queuedRun(id), ...created }),
+    ...meanwhile.map((change, index) =>
+      runEvent("run.updated", { ...parked, ...change }, `change-${index}`),
+    ),
     runEvent("run.updated", { ...parked, queueNeedsAutoRoute: true }),
   ];
 };
@@ -171,6 +176,8 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
           ...parkedChild("asked-for-auto", { autoRoute }),
           ...parkedChild("stopped"),
           ...parkedChild("compacted"),
+          // Stopped while it waited for a slot, then set to Auto on the same model.
+          ...parkedChild("stopped-then-edited", {}, [{ queueHeld: true }]),
         ],
       });
       yield* sql`DELETE FROM orchestration_events
@@ -198,7 +205,7 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
             ),
       );
       const readHolds = Effect.forEach(
-        ["named", "asked-for-auto", "stopped", "compacted"],
+        ["named", "asked-for-auto", "stopped", "compacted", "stopped-then-edited"],
         (name) =>
           store
             .getThreadRecords(ThreadId.make(`thread:${name}`), ["runs"])
@@ -221,7 +228,7 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
         [undefined, false],
       ];
       const parked = [true, undefined, true];
-      const holds = [[true, true, undefined], parked, parked, parked];
+      const holds = [[true, true, undefined], parked, parked, parked, parked];
       assert.deepEqual(yield* readThreads, threads);
       assert.deepEqual(yield* readHolds, holds);
 
@@ -238,6 +245,97 @@ it.effect("116 drops a source's route owner from its children, and keeps that on
       assert.isTrue((yield* replay.rebuild).valid);
       assert.deepEqual(yield* readThreads, threads);
       assert.deepEqual(yield* readHolds, holds);
+    }).pipe(Effect.provide(storesLayer));
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("116 keeps the route owners a child had of its own in its history", () =>
+  Effect.gen(function* () {
+    yield* runMigrations({ toCodeShipMigrationInclusive: 115 });
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("thread:mixed-owners");
+      const own = queuedRun(id);
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          ...threadEvents(thread(root, null, rootRun)),
+          runEvent("run.created", { ...queuedRun(root), status: "completed", queueHeld: false }),
+          runEvent("run.created", { ...own, autoRoute }),
+          ...[rootRun, own.id, rootRun].map((owner, index): OrchestrationV2DomainEvent => ({
+            id: EventId.make(`event:mixed-owners:${index}`),
+            type: index === 0 ? "thread.created" : "thread.metadata-updated",
+            threadId: id,
+            occurredAt: at,
+            payload: thread(id, "subagent", owner),
+          })),
+        ],
+      });
+
+      yield* runMigrations({ toCodeShipMigrationInclusive: 116 });
+
+      assert.deepEqual(
+        yield* sql`SELECT json_extract(payload_json, '$.autoRouteOwnerRunId') AS owner
+          FROM orchestration_events
+          WHERE stream_id = ${id} AND event_type LIKE 'thread.%' ORDER BY sequence`,
+        [{ owner: null }, { owner: own.id }, { owner: null }],
+      );
+      const replay = yield* ProjectionReplay.ProjectionReplay;
+      assert.isTrue((yield* replay.rebuild).valid);
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      assert.isUndefined((yield* store.getThread(id)).autoRouteOwnerRunId);
+    }).pipe(Effect.provide(storesLayer));
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("116 migrates readable children beside damaged ones, which keep their holds", () =>
+  Effect.gen(function* () {
+    yield* runMigrations({ toCodeShipMigrationInclusive: 115 });
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          ...threadEvents(thread(root, null, rootRun)),
+          runEvent("run.created", { ...queuedRun(root), status: "completed", queueHeld: false }),
+          ...["readable", "damaged-event", "damaged-run", "damaged-thread"].flatMap((name) =>
+            parkedChild(name, {}, name === "damaged-event" ? [{ queueHeldByRepoCap: true }] : []),
+          ),
+        ],
+      });
+      const damaged = "{";
+      yield* sql`UPDATE orchestration_events SET payload_json = ${damaged}
+        WHERE event_id = 'event:run:thread:damaged-event:change-0'`;
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = ${damaged}
+        WHERE thread_id = 'thread:damaged-run'`;
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${damaged}
+        WHERE thread_id = 'thread:damaged-thread'`;
+
+      yield* runMigrations({ toCodeShipMigrationInclusive: 116 });
+
+      assert.deepEqual(
+        yield* sql`SELECT thread_id AS thread,
+            CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.queueNeedsAutoRoute') ELSE payload_json END AS parked
+          FROM orchestration_v2_projection_runs WHERE status = 'queued' ORDER BY thread_id`,
+        [
+          { thread: "thread:damaged-event", parked: 1 },
+          { thread: "thread:damaged-run", parked: damaged },
+          { thread: "thread:damaged-thread", parked: 1 },
+          { thread: "thread:readable", parked: null },
+        ],
+      );
+      assert.deepEqual(
+        yield* sql`SELECT thread_id AS thread,
+            CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.autoRouteOwnerRunId') ELSE payload_json END AS owner
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id != ${root} ORDER BY thread_id`,
+        [
+          { thread: "thread:damaged-event", owner: null },
+          { thread: "thread:damaged-run", owner: null },
+          { thread: "thread:damaged-thread", owner: damaged },
+          { thread: "thread:readable", owner: null },
+        ],
+      );
     }).pipe(Effect.provide(storesLayer));
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

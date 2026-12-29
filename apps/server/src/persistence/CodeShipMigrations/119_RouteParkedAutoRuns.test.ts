@@ -33,10 +33,10 @@ const providerInstanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.5" };
 const at = DateTime.makeUnsafe("2026-12-28T00:00:00.000Z");
 
-/** An Auto chat whose queued message the server parked, after it waited as `before` says. */
+/** An Auto chat whose queued message the server parked, after it waited as `waited` says. */
 const parkedChat = (
   name: string,
-  before: Partial<OrchestrationV2Run>,
+  waited: Partial<OrchestrationV2Run> | ReadonlyArray<Partial<OrchestrationV2Run>>,
   createdBy: OrchestrationV2ConversationMessage["createdBy"] = "agent",
 ): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const threadId = ThreadId.make(`thread:${name}`);
@@ -84,9 +84,9 @@ const parkedChat = (
     checkpointId: null,
     contextHandoffId: null,
   };
-  const runEvent = (type: "run.created" | "run.updated", payload: OrchestrationV2Run) => ({
-    id: EventId.make(`event:${name}:${type}`),
-    type,
+  const runEvent = (step: number, payload: OrchestrationV2Run) => ({
+    id: EventId.make(`event:${name}:run-${step}`),
+    type: step === 0 ? ("run.created" as const) : ("run.updated" as const),
     threadId,
     runId,
     providerInstanceId,
@@ -122,8 +122,9 @@ const parkedChat = (
         updatedAt: at,
       },
     },
-    runEvent("run.created", { ...queued, ...before }),
-    runEvent("run.updated", { ...queued, queueHeld: true, queueNeedsAutoRoute: true }),
+    ...[waited, { queueHeld: true, queueNeedsAutoRoute: true as const }]
+      .flat()
+      .map((change, step) => runEvent(step, { ...queued, ...change })),
   ];
 };
 
@@ -142,8 +143,17 @@ it.effect("117 releases the Auto messages only the server parked, and keeps that
           ...parkedChat("paused-before", { queueHeld: true }),
           ...parkedChat("stopped-after", {}),
           ...parkedChat("compacted", {}),
+          // Stopped while it waited for a slot, then set to Auto.
+          ...parkedChat("stopped-then-edited", [
+            { queueHeld: true, queueHeldByRepoCap: true },
+            { queueHeld: true },
+          ]),
+          // A failure held it and that change was compacted since; then it was set to Auto.
+          ...parkedChat("edited", {}),
         ],
       });
+      yield* sql`UPDATE orchestration_events SET command_id = 'command:edit'
+        WHERE event_id = 'event:edited:run-1'`;
       yield* sql`DELETE FROM orchestration_events
         WHERE stream_id = 'thread:compacted' AND event_type = 'run.created'`;
       yield* sql`INSERT INTO orchestration_command_receipts
@@ -160,6 +170,8 @@ it.effect("117 releases the Auto messages only the server parked, and keeps that
         "paused-before",
         "stopped-after",
         "compacted",
+        "stopped-then-edited",
+        "edited",
       ];
       const readHolds = Effect.forEach(names, (name) =>
         store.getThreadRecords(ThreadId.make(`thread:${name}`), ["runs"]).pipe(
@@ -195,6 +207,46 @@ it.effect("117 releases the Auto messages only the server parked, and keeps that
       const replay = yield* ProjectionReplay.ProjectionReplay;
       assert.isTrue((yield* replay.rebuild).valid);
       assert.deepEqual(yield* readHolds, holds);
+    }).pipe(Effect.provide(storesLayer));
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("117 releases readable messages beside damaged ones, which stay held", () =>
+  Effect.gen(function* () {
+    yield* runMigrations({ toCodeShipMigrationInclusive: 116 });
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: ["event", "message", "readable", "run", "thread"].flatMap((name) =>
+          parkedChat(name, name === "event" ? [{}, {}] : {}),
+        ),
+      });
+      const damaged = "{";
+      yield* sql`UPDATE orchestration_events SET payload_json = ${damaged}
+        WHERE event_id = 'event:event:run-1'`;
+      // An index over message payloads refuses a damaged one, so a message can only be missing.
+      yield* sql`DELETE FROM orchestration_v2_projection_messages
+        WHERE message_id = 'message:message'`;
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = ${damaged}
+        WHERE run_id = 'run:run'`;
+      yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${damaged}
+        WHERE thread_id = 'thread:thread'`;
+
+      yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+
+      assert.deepEqual(
+        yield* sql`SELECT run_id AS run,
+            CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.queueHeld') ELSE payload_json END AS held
+          FROM orchestration_v2_projection_runs ORDER BY run_id`,
+        [
+          { run: "run:event", held: 1 },
+          { run: "run:message", held: 1 },
+          { run: "run:readable", held: 0 },
+          { run: "run:run", held: damaged },
+          { run: "run:thread", held: 1 },
+        ],
+      );
     }).pipe(Effect.provide(storesLayer));
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
