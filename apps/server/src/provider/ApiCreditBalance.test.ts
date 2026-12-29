@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1092,4 +1093,112 @@ it.effect("migrates a legacy pay-per-use balance row onto its linked plan instan
     Effect.scoped,
     Effect.provide(Layer.mergeAll(layerNoSpend(), SqlitePersistence.layerMemory)),
   ),
+);
+
+it.effect.each([0.125, 9])(
+  "keeps the settled balance visible while pricing a live receipt costing %s",
+  (price) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+      const pricing = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(
+          layerWithSpend(Effect.succeed(0), undefined, () =>
+            Deferred.succeed(pricing, undefined).pipe(
+              Effect.andThen(Deferred.await(resume)),
+              Effect.as([price]),
+            ),
+          ),
+        ),
+      );
+      yield* balance.configure(grantInstance, grantConfig);
+      yield* confirmTestBilling(balance, grantInstance, "receipt-key", grantConfig.cycleEnd);
+      const before = yield* balance.snapshot(grantInstance);
+      const finish = yield* balance.beginCheck(grantInstance, "text_generation", "receipt-key");
+      const live = yield* balance.snapshot(grantInstance);
+      const settling = yield* finish(checkTokens).pipe(Effect.forkScoped);
+      yield* Deferred.await(pricing);
+      const reading = yield* balance
+        .snapshot(grantInstance)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Effect.yieldNow;
+      const during = reading.pollUnsafe();
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(settling);
+      const after = yield* balance.snapshot(grantInstance);
+      assert.deepEqual(live, before);
+      assert.equal(during?._tag, "Success", "snapshot must not wait for pricing");
+      assert.equal(
+        during?._tag === "Success" && during.value?.balanceState,
+        "available",
+        "the live receipt must stay masked through pricing",
+      );
+      assert.deepEqual(yield* Fiber.join(reading), before);
+      assert.equal(after?.spendUsd, price);
+      assert.equal(after?.stopKind, price === 9 ? "grant_reached" : undefined);
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("reads a current balance snapshot without waiting behind the meter permit", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const reading = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const spend = Deferred.succeed(reading, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+      Effect.as(0),
+    );
+    const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerWithSpend(spend)));
+    yield* balance.configure(grantInstance, grantConfig);
+    const metering = yield* balance.meter.pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* Deferred.await(reading);
+    const reconfigured = yield* balance
+      .configure(grantInstance, grantConfig)
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    const snapshot = yield* balance
+      .snapshot(grantInstance)
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    yield* Effect.yieldNow;
+    const reconfiguredSettled = reconfigured.pollUnsafe();
+    const settled = snapshot.pollUnsafe();
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(metering);
+    assert.isDefined(
+      reconfiguredSettled,
+      "unchanged configure must complete while meter holds meterLock",
+    );
+    assert.equal(reconfiguredSettled?._tag, "Success");
+    assert.isDefined(settled, "snapshot must complete while meter holds meterLock");
+    assert.equal(settled?._tag, "Success");
+    if (settled?._tag === "Success") {
+      assert.equal(settled.value?.balanceState, "available");
+      assert.equal(settled.value?.grantUsd, grantConfig.grantUsd);
+    }
+    // Concurrent snapshots across a cycle boundary must still serialize the rollover so it runs once.
+    let changeEvents = 0;
+    const changeCounter = yield* balance.changes.pipe(
+      Stream.runForEach(() =>
+        Effect.sync(() => {
+          changeEvents += 1;
+        }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    yield* TestClock.setTime(Date.parse(grantConfig.cycleEnd));
+    const rolled = yield* Effect.all(
+      [
+        balance.snapshot(grantInstance),
+        balance.snapshot(grantInstance),
+        balance.snapshot(grantInstance),
+      ],
+      { concurrency: "unbounded" },
+    );
+    yield* Effect.yieldNow;
+    yield* Fiber.interrupt(changeCounter);
+    for (const item of rolled) {
+      assert.equal(item?.cycleStart, grantConfig.cycleEnd);
+    }
+    assert.equal(changeEvents, 1, "concurrent cycle rollover must publish exactly once");
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );

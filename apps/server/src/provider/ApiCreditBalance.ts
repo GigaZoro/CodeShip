@@ -67,6 +67,9 @@ export function apiCreditCycle(anchor: string, nowMs: number) {
   };
 }
 
+const cycleHasRolledOver = (cycle: ReturnType<typeof apiCreditCycle>, previousEnd: string) =>
+  Date.parse(cycle.cycleStart) >= Date.parse(previousEnd);
+
 /**
  * Share of the grant CodeShip leaves unspent. Spend is metered before and after each paid call, so
  * a turn that starts just under the stop runs past it; the margin absorbs that overrun, though one
@@ -409,7 +412,7 @@ export const make = Effect.gen(function* () {
     if (row === undefined) return undefined;
     const now = DateTime.formatIso(yield* DateTime.now);
     const cycle = apiCreditCycle(row.cycle_anchor, Date.parse(now));
-    if (Date.parse(cycle.cycleStart) >= Date.parse(row.cycle_end)) {
+    if (cycleHasRolledOver(cycle, row.cycle_end)) {
       reviews.delete(instanceId);
       yield* sql`UPDATE api_credit_balances SET cycle_start = ${cycle.cycleStart}, cycle_end = ${cycle.cycleEnd},
         balance_state = 'available', checked_at = ${now}, exhausted_at = NULL, reason = NULL,
@@ -430,7 +433,45 @@ export const make = Effect.gen(function* () {
     if (!row) return undefined;
     return describeBalance(row, DateTime.formatIso(yield* DateTime.now)).balance;
   });
-  const configure = Effect.fn("ApiCreditBalance.configure")(function* (
+  // meterLock serializes receipt changes, but a display read can observe the reservation
+  // before active.set or the recorded tokens before pricing and grant-stop settlement.
+  // Pin just this account's pre-change row, including its exact live-receipt mask.
+  let receiptView: SnapshotRow | undefined;
+  let receiptRevision = 0;
+  const withReceiptView = Effect.fn("ApiCreditBalance.withReceiptView")(function* <A, E, R>(
+    instanceId: ProviderInstanceId,
+    change: Effect.Effect<A, E, R>,
+  ) {
+    const [row] = yield* balanceRows(instanceId);
+    if (!row) return yield* change;
+    receiptView = { ...row, unpriced_checks: unpricedChecks(row).count, pending_id: null };
+    receiptRevision++;
+    return yield* change.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          receiptView = undefined;
+        }),
+      ),
+    );
+  });
+  const readSnapshot = Effect.fn("ApiCreditBalance.readSnapshot")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    for (;;) {
+      const revision = receiptRevision;
+      const row =
+        receiptView?.instance_id === instanceId ? receiptView : (yield* balanceRows(instanceId))[0];
+      const now = DateTime.formatIso(yield* DateTime.now);
+      // A receipt change may have started and finished while SQLite was answering.
+      if (revision !== receiptRevision) continue;
+      if (!row) return undefined;
+      if (cycleHasRolledOver(apiCreditCycle(row.cycle_anchor, Date.parse(now)), row.cycle_end)) {
+        return yield* meterLock.withPermit(snapshot(instanceId));
+      }
+      return describeBalance(row, now).balance;
+    }
+  });
+  const configureUnlocked = Effect.fnUntraced(function* (
     instanceId: ProviderInstanceId,
     config: ApiCreditConfiguration,
   ) {
@@ -531,7 +572,7 @@ export const make = Effect.gen(function* () {
         ON CONFLICT(instance_id) DO NOTHING`.pipe(Effect.orDie);
     } else {
       const previousEnd = row.cycle_end;
-      const advanced = Date.parse(cycle.cycleStart) >= Date.parse(previousEnd);
+      const advanced = cycleHasRolledOver(cycle, previousEnd);
       const uncertain =
         !advanced && cycle.cycleStart !== row.cycle_start && row.check_spend_usd > 0;
       const sameHistory =
@@ -586,7 +627,34 @@ export const make = Effect.gen(function* () {
         active.set(instanceId, { ...pending, cycleEnd: cycle.cycleEnd });
       yield* publishStops();
     }
-  }, meterLock.withPermit);
+  });
+  // Unchanged current-cycle rows with no legacy alias need no write, so provider billing reads
+  // do not queue behind meterLock on every refresh or stream update.
+  const configure = Effect.fn("ApiCreditBalance.configure")(function* (
+    instanceId: ProviderInstanceId,
+    config: ApiCreditConfiguration,
+  ) {
+    const [existing] = yield* balanceRows(instanceId);
+    if (
+      existing !== undefined &&
+      existing.linked_plan_instance_id === config.linkedPlanInstanceId &&
+      existing.grant_usd === config.grantUsd &&
+      existing.cycle_anchor === config.cycleEnd
+    ) {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const cycle = apiCreditCycle(existing.cycle_anchor, Date.parse(now));
+      if (!cycleHasRolledOver(cycle, existing.cycle_end)) {
+        if (config.linkedPlanInstanceId !== instanceId) return;
+        const [legacy] = yield* sql<{ instance_id: string }>`
+          SELECT instance_id FROM api_credit_balances
+          WHERE linked_plan_instance_id = ${instanceId} AND instance_id <> ${instanceId} LIMIT 1`.pipe(
+          Effect.orDie,
+        );
+        if (!legacy) return;
+      }
+    }
+    yield* meterLock.withPermit(configureUnlocked(instanceId, config));
+  });
   const record = Effect.fn("ApiCreditBalance.record")(function* (
     instanceId: ProviderInstanceId,
     state: "available" | "exhausted",
@@ -854,9 +922,7 @@ export const make = Effect.gen(function* () {
   yield* publishStops();
   return ApiCreditBalance.of({
     configure,
-    snapshot: Effect.fn("ApiCreditBalance.readSnapshot")((instanceId) =>
-      meterLock.withPermit(snapshot(instanceId)),
-    ),
+    snapshot: readSnapshot,
     prepareBilling,
     confirmBilling,
     billingConfirmed,
@@ -911,56 +977,62 @@ export const make = Effect.gen(function* () {
       // Scope exit covers interruption, timeouts and defects. Only an explicit
       // pre-dispatch rejection may discard the durable receipt without tokens.
       const { slot, reservation, release } = yield* Effect.acquireRelease(
-        Effect.gen(function* () {
-          const reservation =
-            balance && !balance.grantStopped && !balance.chargeStopped && apiKey.trim()
-              ? yield* checks.reserve(
-                  instanceId,
-                  source,
-                  balance.cycleEnd,
-                  yield* billingBinding(instanceId, apiKey),
-                )
-              : undefined;
-          if (!reservation || !balance)
-            return yield* new ApiCreditExhausted({
-              instanceId,
-              reason:
-                balance?.reason ??
-                (balance?.unattested
-                  ? BILLING_CONFIRMATION_REQUIRED
-                  : "API usage is pending or credit is unavailable."),
+        withReceiptView(
+          instanceId,
+          Effect.gen(function* () {
+            const reservation =
+              balance && !balance.grantStopped && !balance.chargeStopped && apiKey.trim()
+                ? yield* checks.reserve(
+                    instanceId,
+                    source,
+                    balance.cycleEnd,
+                    yield* billingBinding(instanceId, apiKey),
+                  )
+                : undefined;
+            if (!reservation || !balance)
+              return yield* new ApiCreditExhausted({
+                instanceId,
+                reason:
+                  balance?.reason ??
+                  (balance?.unattested
+                    ? BILLING_CONFIRMATION_REQUIRED
+                    : "API usage is pending or credit is unavailable."),
+              });
+            const slot = {
+              id: reservation.id,
+              cycleEnd: balance.cycleEnd,
+              done: yield* Deferred.make<void>(),
+            };
+            active.set(instanceId, slot);
+            const release = Effect.gen(function* () {
+              const owned = active.get(instanceId)?.id === slot.id;
+              if (owned) active.delete(instanceId);
+              if (!(yield* Deferred.succeed(slot.done, undefined))) return;
+              if (owned) yield* publishStops();
+              yield* PubSub.publish(changes, undefined);
             });
-          const slot = {
-            id: reservation.id,
-            cycleEnd: balance.cycleEnd,
-            done: yield* Deferred.make<void>(),
-          };
-          active.set(instanceId, slot);
-          const release = Effect.gen(function* () {
-            const owned = active.get(instanceId)?.id === slot.id;
-            if (owned) active.delete(instanceId);
-            if (!(yield* Deferred.succeed(slot.done, undefined))) return;
-            if (owned) yield* publishStops();
-            yield* PubSub.publish(changes, undefined);
-          });
-          return { slot, reservation, release };
-        }),
+            return { slot, reservation, release };
+          }),
+        ),
         (receipt) => receipt.release,
       );
       const finish: FinishCheck = (usage, outcome) =>
         meterLock
           .withPermit(
-            Effect.gen(function* () {
-              if (active.get(instanceId)?.id !== slot.id) return;
-              yield* reservation.finish(usage);
-              if (usage === "not_sent") return;
-              // A failed call can still report billable tokens. Settle them before readers
-              // see the finished receipt, and count missing tokens as unknown from now on.
-              active.delete(instanceId);
-              const settled = (yield* meterUnlocked()).get(instanceId);
-              if (outcome === "success" && settled?.cycleEnd === slot.cycleEnd)
-                yield* record(instanceId, "available", null);
-            }).pipe(Effect.ensuring(release)),
+            withReceiptView(
+              instanceId,
+              Effect.gen(function* () {
+                if (active.get(instanceId)?.id !== slot.id) return;
+                yield* reservation.finish(usage);
+                if (usage === "not_sent") return;
+                // A failed call can still report billable tokens. Settle them before readers
+                // see the finished receipt, and count missing tokens as unknown from now on.
+                active.delete(instanceId);
+                const settled = (yield* meterUnlocked()).get(instanceId);
+                if (outcome === "success" && settled?.cycleEnd === slot.cycleEnd)
+                  yield* record(instanceId, "available", null);
+              }),
+            ).pipe(Effect.ensuring(release)),
           )
           .pipe(Effect.uninterruptible);
       return finish;
