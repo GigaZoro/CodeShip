@@ -2,11 +2,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { DatabaseStorageStatus } from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
@@ -49,10 +51,44 @@ const storageLayer = <E>(
 
 const testConfig = ServerConfig.layerTest(process.cwd(), { prefix: "database-storage-" });
 
+const minute = 60_000;
+const startupTime = Date.UTC(2026, 9, 19);
+
+/** Open while both background loops of the server sleep, so no pass is running. */
+class ServerIdle extends Context.Service<ServerIdle, Latch.Latch>()(
+  "t3/persistence/DatabaseStorage.test/ServerIdle",
+) {}
+
 // Uses the SQL client of the test, so a test can write rows before the service reads them.
-const growthLayer = DatabaseStorage.layer.pipe(
-  Layer.provide(ProjectionMaintenance.layer),
-  Layer.provide(ServerSettings.layerTest()),
+const growthLayer = Layer.unwrap(
+  TestClock.testClockWith((testClock) =>
+    Effect.sync(() => {
+      const idle = Latch.makeUnsafe(false);
+      let sleepingLoops = 0;
+      const sleep = (duration: Duration.Duration) =>
+        // Tests move the clock by whole minutes. A shorter sleep, such as a save's retry, ends by itself.
+        Duration.toMillis(duration) < minute
+          ? testClock.withLive(Effect.sleep(duration))
+          : Effect.acquireUseRelease(
+              Effect.sync(() => {
+                sleepingLoops += 1;
+                if (sleepingLoops === 2) idle.openUnsafe();
+              }),
+              () => testClock.sleep(duration),
+              () =>
+                Effect.sync(() => {
+                  sleepingLoops -= 1;
+                  idle.closeUnsafe();
+                }),
+            );
+      return DatabaseStorage.layer.pipe(
+        Layer.provide(ProjectionMaintenance.layer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeed(Clock.Clock, { ...testClock, sleep })),
+        Layer.merge(Layer.succeed(ServerIdle, idle)),
+      );
+    }),
+  ),
 );
 
 const gib = 1024 ** 3;
@@ -325,34 +361,17 @@ const compactionLayer = (
     Layer.provide(Sqlite.layerMemory),
   );
 
-const minute = 60_000;
-const startupTime = Date.UTC(2026, 9, 19);
-
-/** Lets a pass finish its disk check, a real promise the test clock does not wait for. */
-const settle = Effect.repeat(Effect.yieldNow, { times: 5 });
-/** Lets a pass finish saving a changed warning, file work the test clock does not wait for either. */
-const warningSaved = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const directory = path.dirname((yield* ServerConfig.ServerConfig).dbPath);
-  const storage = yield* DatabaseStorage.DatabaseStorage;
-  const saving = Effect.gen(function* () {
-    const status = Option.getOrThrow(yield* Stream.runHead(storage.status));
-    const files = yield* fs.readDirectory(directory);
-    if (files.some((file) => file.startsWith("t3-write-"))) return true;
-    const saved = files.includes("database-growth-warning.json")
-      ? JSON.parse(yield* fs.readFileString(path.join(directory, "database-growth-warning.json")))
-      : undefined;
-    return !Equal.equals(saved, status?.growthWarning);
-  });
-  yield* settle;
-  yield* Effect.repeat(saving, { while: (busy) => busy });
-  yield* settle;
+/** Waits for the pass to end: its disk check and its saved warning are work the test clock does not wait for. */
+const passEnded = Effect.gen(function* () {
+  yield* (yield* ServerIdle).await;
+  // The latch opens just before the test clock knows of that last sleep.
+  yield* Effect.yieldNow;
 });
 const passMinutes = (minutes: number) =>
-  Effect.repeat(TestClock.adjust(minute).pipe(Effect.andThen(warningSaved)), {
-    times: minutes - 1,
-  });
+  Effect.repeat(
+    passEnded.pipe(Effect.andThen(TestClock.adjust(minute)), Effect.andThen(passEnded)),
+    { times: minutes - 1 },
+  );
 
 /** Waits for the published status to match, and for its pass to end. */
 const statusWhere = (matches: (status: DatabaseStorageStatus) => boolean = () => true) =>
@@ -363,7 +382,7 @@ const statusWhere = (matches: (status: DatabaseStorageStatus) => boolean = () =>
       Stream.filter(matches),
       Stream.runHead,
     );
-    yield* warningSaved;
+    yield* passEnded;
     return Option.getOrThrow(status);
   });
 const emptyCompaction = {
@@ -1113,7 +1132,7 @@ it.effect("saves a warning that a full disk refused as soon as there is room", (
     );
     yield* Effect.gen(function* () {
       yield* Deferred.await(saveRefused);
-      yield* settle;
+      yield* passEnded;
       diskFull = false;
       yield* passMinutes(1);
     }).pipe(Effect.provide(server));
