@@ -1347,6 +1347,8 @@ export const OrchestrationV2Run = Schema.Struct({
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
   queueRoutingConstraints: ForwardCompatibleOptional(AutoRoutingConstraints),
+  /** The chat's pick that `autoRoute` was found for, on a message that follows it. A newer pick ends that route. */
+  queueRoutedPick: Schema.optional(ModelSelection),
   /** Since when Auto has found no account with verified room for this queued run. */
   queueAutoBlockedAt: Schema.optional(Schema.DateTimeUtc),
   /** Held by a restart, not a person: the thread's next completed run releases it. */

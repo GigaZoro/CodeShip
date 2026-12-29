@@ -46,6 +46,7 @@ import {
 import { assignmentQuotaRequirements, type AutoQuotaRouting } from "./AutoQuotaRouting.ts";
 import type { EventSinkV2 } from "./EventSink.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
+import { delegatedTaskIdOf } from "./QueuedRunOrder.ts";
 
 /** `failure` is the usage limit of the chosen account, which settles the run as one. */
 export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFundingUnverified>()(
@@ -251,13 +252,7 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
   )
     return false;
   const parent = input.parentTask;
-  const ownerTaskId =
-    run.delegatedTaskId ??
-    (thread.lineage.relationshipToParent === "subagent" &&
-    thread.forkedFrom?.type === "node" &&
-    run.ordinal === 1
-      ? thread.forkedFrom.nodeId
-      : undefined);
+  const ownerTaskId = delegatedTaskIdOf(thread, run);
   if (
     current.workClass === "delegated" &&
     (!parent ||

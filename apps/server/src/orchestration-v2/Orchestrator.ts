@@ -383,13 +383,18 @@ import {
   autoBlockedNoticeId,
   autoBlockedWaitKey,
   awaitsRepoCapLaunch,
+  delegatorAwaitsTask,
+  followsCurrentConversation,
   intendedQueuedRun,
   isAutomaticCompletionRun,
+  isEndedTask,
   isSupersededResume,
   pendingMemoryWait,
   pendingWorkspacePreparation,
+  queuedAutoPick,
   queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
+  threadIsAuto,
   withoutMemoryWait,
   withPendingMemoryWait,
   withPendingWorkspacePreparation,
@@ -1149,12 +1154,6 @@ function withThreadModelSelection(
   };
 }
 
-function threadIsAuto(
-  thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
-): boolean {
-  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
-}
-
 function threadSelectionWithAuto(
   modelSelection: ModelSelection,
   keepAuto: boolean,
@@ -1236,19 +1235,34 @@ const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLin
 const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
 const routingConstraintsEqual = Schema.toEquivalence(AutoRoutingConstraints);
 
-function pendingAutoRoute(run: OrchestrationV2Run) {
+/** What the work itself asks of a route, which outlives the decision made for it. */
+function routingRequirements(run: OrchestrationV2Run) {
   const constraints = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
-  return {
-    queueNeedsAutoRoute: true as const,
-    ...(constraints === undefined ? {} : { queueRoutingConstraints: constraints }),
-  };
+  return constraints === undefined ? {} : { queueRoutingConstraints: constraints };
+}
+
+function pendingAutoRoute(run: OrchestrationV2Run) {
+  return { queueNeedsAutoRoute: true as const, ...routingRequirements(run) };
+}
+
+/** A queued run that no longer waits for an Auto route, nor keeps what one was found for. */
+function withoutRouteWait(run: OrchestrationV2Run): OrchestrationV2Run {
+  const {
+    queueNeedsAutoRoute: _needsRoute,
+    queueRoutingConstraints: _requirements,
+    queueRoutedPick: _pick,
+    queueWaitingForQuota: _quota,
+    queueAutoBlockedAt: _blocked,
+    ...rest
+  } = run;
+  return rest;
 }
 
 function matchesQueuedConstraints(
   run: OrchestrationV2Run,
   decision: NonNullable<OrchestrationV2Run["autoRoute"]>,
 ) {
-  const asked = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
+  const { queueRoutingConstraints: asked } = routingRequirements(run);
   return (
     asked === undefined ||
     (decision.routingConstraints !== undefined &&
@@ -1258,17 +1272,21 @@ function matchesQueuedConstraints(
 
 /**
  * The queued run on the route the server proved for it. Auto selects outside the dispatch lock, so
- * an edit, reorder, pin or workspace change since then leaves the run for a fresh selection.
+ * an edit, reorder, pin or workspace change since then, or a new pick in the chat the message
+ * follows, leaves the run for a fresh selection.
  */
 function withProvenAutoRoute(
-  thread: Pick<OrchestrationV2AppThread, "projectId" | "runtimeMode" | "worktreePath">,
+  thread: OrchestrationV2AppThread,
   queued: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
   proof: QueuedAutoRoute,
 ): OrchestrationV2Run | undefined {
+  const pick = queuedAutoPick(thread, queued, message);
   if (
     !queued.queueNeedsAutoRoute ||
+    pick === null ||
     proof.runId !== queued.id ||
-    !queuedSelectionsEqual(proof.requested, queued.modelSelection) ||
+    !queuedSelectionsEqual(proof.requested, pick) ||
     !matchesQueuedConstraints(queued, proof.decision) ||
     proof.projectId !== thread.projectId ||
     proof.runtimeMode !== thread.runtimeMode ||
@@ -1276,15 +1294,9 @@ function withProvenAutoRoute(
     proof.decision.selection.quotaAwareAuto === true
   )
     return undefined;
-  const {
-    queueNeedsAutoRoute: _needsRoute,
-    queueRoutingConstraints: _requirements,
-    queueWaitingForQuota: _quota,
-    queueAutoBlockedAt: _blocked,
-    ...run
-  } = queued;
   return {
-    ...run,
+    ...withoutRouteWait(queued),
+    ...(followsCurrentConversation(message) ? { queueRoutedPick: pick } : {}),
     autoRoute: proof.decision,
     modelSelection: proof.decision.selection,
     providerInstanceId: proof.decision.selection.instanceId,
@@ -2241,27 +2253,6 @@ function nextRepoCapQueuedRun(
   return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeldByRepoCap === true);
 }
 
-// Delegated completions, monitor notifications and queued messages that name no model never choose a
-// model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
-function followsCurrentConversation(
-  message:
-    | Pick<
-        OrchestrationV2ConversationMessage,
-        | "createdBy"
-        | "creationSource"
-        | "notification"
-        | "delegatedCompletion"
-        | "followsThreadSelection"
-      >
-    | undefined,
-): boolean {
-  return (
-    message?.delegatedCompletion !== undefined ||
-    message?.followsThreadSelection === true ||
-    (message?.notification?.source.kind === "monitor" && !isBufferedProviderNotification(message))
-  );
-}
-
 // Auto threads store `quotaAwareAuto: true` on `thread.modelSelection`, while executable runs must
 // carry a resolved selection so ProviderTurnStartService only rejects genuinely unrouted Auto runs.
 function hasStartedResolvedRun(
@@ -2298,26 +2289,48 @@ function queuedRunKeepsAuto(
   run: OrchestrationV2Run,
   message: OrchestrationV2ConversationMessage | undefined,
 ): boolean {
+  if (followsCurrentConversation(message)) return threadIsAuto(thread);
   return (
     run.autoRoute !== undefined ||
     run.queueNeedsAutoRoute === true ||
     run.modelSelection.quotaAwareAuto === true ||
-    (threadIsAuto(thread) &&
-      (followsCurrentConversation(message) ||
-        modelSelectionsEqual(thread.modelSelection, run.modelSelection)))
+    (threadIsAuto(thread) && modelSelectionsEqual(thread.modelSelection, run.modelSelection))
   );
 }
 
-function queuedRunModelSelection(
+/** The queued run on the model it would start on now: a message that follows its chat keeps an Auto
+ * route of its own only while the chat's pick is the one that route was found for. */
+function onCurrentPick(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs">,
   run: OrchestrationV2Run,
-): ModelSelection {
+): OrchestrationV2Run {
+  const { thread } = projection;
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-  if (!followsCurrentConversation(message)) return run.modelSelection;
-  if (run.autoRoute !== undefined && threadIsAuto(projection.thread)) {
-    return pinnedModelSelection(run.modelSelection);
+  if (!followsCurrentConversation(message)) return run;
+  if (!threadIsAuto(thread)) {
+    const { autoRoute: _route, ...unrouted } = withoutRouteWait(run);
+    return { ...unrouted, modelSelection: resolvedThreadModelSelection(projection) };
   }
-  return resolvedThreadModelSelection(projection);
+  if (
+    run.autoRoute !== undefined &&
+    (run.queueRoutedPick === undefined ||
+      modelSelectionsEqual(run.queueRoutedPick, thread.modelSelection))
+  ) {
+    return { ...run, modelSelection: pinnedModelSelection(run.modelSelection) };
+  }
+  const { autoRoute: _route, queueRoutedPick: _pick, ...unrouted } = run;
+  return {
+    ...unrouted,
+    ...routingRequirements(run),
+    modelSelection: resolvedThreadModelSelection(projection),
+  };
+}
+
+function queuedRunModelSelection(
+  projection: Parameters<typeof onCurrentPick>[0],
+  run: OrchestrationV2Run,
+): ModelSelection {
+  return onCurrentPick(projection, run).modelSelection;
 }
 
 /** Whether a queued run waits for the turn a usage limit stopped, on whatever account it runs. */
@@ -2427,8 +2440,7 @@ function queueTailSelectionOwner(
   return queuedRunsInDeliveryOrder(projection).findLast((run) => {
     const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
     return (
-      !followsCurrentConversation(message) ||
-      (run.autoRoute !== undefined && threadIsAuto(projection.thread))
+      !followsCurrentConversation(message) || onCurrentPick(projection, run).autoRoute !== undefined
     );
   });
 }
@@ -4168,11 +4180,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // An unknown task gives no evidence the notice is obsolete.
     if (task === undefined) return false;
     const childThreadId = task.childThreadId;
-    if (
-      childThreadId === null ||
-      ["completed", "failed", "cancelled", "interrupted"].includes(task.status)
-    )
-      return true;
+    if (childThreadId === null || isEndedTask(task)) return true;
     const child = yield* projectionStore
       .getThreadRecords(childThreadId, ["runtimeRequests", "runs"], { runStatuses: ["queued"] })
       .pipe(
@@ -4187,10 +4195,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           request.status === "pending" &&
           messageId === `message:delegated-task-question:${threadId}:${request.id}`,
       ) ||
-      child.runs.some((run) => {
-        const waitKey = autoBlockedWaitKey(run);
-        return waitKey !== undefined && messageId === autoBlockedNoticeId(waitKey);
-      })
+      (delegatorAwaitsTask(projection.thread, task, childThreadId) &&
+        child.runs.some((run) => {
+          const waitKey = autoBlockedWaitKey(run);
+          return waitKey !== undefined && messageId === autoBlockedNoticeId(waitKey);
+        }))
     );
   });
 
@@ -4505,24 +4514,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
           storedQueuedRun = reconciledRuns.get(storedQueuedRun.id) ?? storedQueuedRun;
         }
-        const withQueuedModel = (run: OrchestrationV2Run) => {
-          const message = projection.messages.find(
-            (candidate) => candidate.id === run.userMessageId,
-          );
-          const modelSelection = queuedRunModelSelection(projection, run);
-          if (
-            run.autoRoute !== undefined &&
-            followsCurrentConversation(message) &&
-            !threadIsAuto(projection.thread)
-          ) {
-            const { autoRoute: _superseded, ...withoutAutoRoute } = run;
-            return {
-              ...withoutAutoRoute,
-              modelSelection,
-              providerInstanceId: modelSelection.instanceId,
-            };
-          }
-          return { ...run, modelSelection, providerInstanceId: modelSelection.instanceId };
+        const withQueuedModel = (stored: OrchestrationV2Run) => {
+          const run = onCurrentPick(projection, stored);
+          return { ...run, providerInstanceId: run.modelSelection.instanceId };
         };
         // Record the wait once, before arming its in-memory timer. Repo-cap admission
         // already persists its own wait and retries it independently.
@@ -4869,14 +4863,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A queued edit, a change of owner or a move can invalidate an earlier decision. No registry
         // lookup or provider call belongs in this lock, so the run keeps its place in the queue, or
         // in the line for a repository slot, until QueuedAutoRouteWorker has a verified route for it.
+        const provenRoute = matchingAutoRoute(
+          projection.thread.autoRouteOwnerRunId,
+          { ...queuedRun, ordinal },
+          projection.runs,
+        );
         if (
           queuedKeepAuto &&
           (queuedRun.queueNeedsAutoRoute ||
-            matchingAutoRoute(
-              projection.thread.autoRouteOwnerRunId,
-              { ...queuedRun, ordinal },
-              projection.runs,
-            ) === null)
+            provenRoute === null ||
+            !matchesQueuedConstraints(queuedRun, provenRoute))
         ) {
           yield* Effect.logWarning("orchestration-v2.queued-auto-needs-route", {
             threadId,
@@ -5402,14 +5398,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? "explicit-queue"
             : "automatic-queue";
         const {
-          queueWaitingForQuota: _quota,
-          queueAutoBlockedAt: _blocked,
           queueHeldByUpdateDrain: _byDrain,
-          queueNeedsAutoRoute: _needsRoute,
-          queueRoutingConstraints: _requirements,
           repoCapStartedByPerson: _personStart,
           ...queuedRunBase
-        } = queuedRun.queueHeldByRepoCap === true ? withQueueHold(queuedRun, false) : queuedRun;
+        } = withoutRouteWait(
+          queuedRun.queueHeldByRepoCap === true ? withQueueHold(queuedRun, false) : queuedRun,
+        );
         const startingRun: OrchestrationV2Run = {
           ...queuedRunBase,
           // A drain can span a restart. No setup ran while the review was queued.
@@ -13208,6 +13202,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
         ...(autoRoute === undefined ? {} : { autoRoute }),
+        ...(autoRoute !== undefined && followsCurrentConversation(incomingMessage)
+          ? { queueRoutedPick: command.requestedModelSelection ?? projection.thread.modelSelection }
+          : {}),
         ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
         providerThreadId: queuedProviderThread.id,
         userMessageId: command.messageId,
@@ -17999,7 +17996,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
-    const modelSelection = queuedRunModelSelection(projection, queuedRun);
+    const currentRun = onCurrentPick(projection, queuedRun);
+    const { modelSelection } = currentRun;
     const target = projection.runs.find((run) => run.id === command.targetRunId);
     const steerRoute = queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
       ? yield* verifySteeringRoute(
@@ -18007,8 +18005,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection,
           target,
           modelSelection,
-          queuedRun.autoRoute,
-          queuedRun,
+          currentRun.autoRoute,
+          currentRun,
         )
       : undefined;
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
@@ -18647,15 +18645,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       editedSelection === undefined
         ? queuedRun
         : (() => {
-            const {
-              autoRoute,
-              queueNeedsAutoRoute: _needsRoute,
-              queueRoutingConstraints: _requirements,
-              // Another choice gets its own account check.
-              queueWaitingForQuota: _quota,
-              queueAutoBlockedAt: _blocked,
-              ...baseRun
-            } = queuedRun;
+            // Another choice gets its own account check.
+            const { autoRoute, ...baseRun } = withoutRouteWait(queuedRun);
             const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
             const decision = wantsAuto
               ? matchingAutoRoute(
@@ -19277,28 +19268,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  /** Records the account check of a queued Auto run, unless the run changed since. */
+  /** Records the account check of a queued Auto run, unless the run changed since. Answers whether
+   * the run waits for no route any more. */
   const dispatchRunAutoRoute = Effect.fn("Orchestrator.dispatchRunAutoRoute")(function* (
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "run.auto-route" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     const { thread, runs, messages } = yield* readCommandProjection(command.threadId);
-    if (thread.archivedAt !== null || thread.deletedAt !== null || runs.some(isActiveRun)) return;
+    if (thread.archivedAt !== null || thread.deletedAt !== null || runs.some(isActiveRun))
+      return false;
     const latest = latestExecutedRun(runs);
     const run = queuedRunAwaitingRoute({
       runs: runs.filter((candidate) => !isSupersededResume(candidate, latest)),
       messages,
     });
-    if (run?.id !== command.runId || !queuedSelectionsEqual(command.requested, run.modelSelection))
-      return;
+    if (run?.id !== command.runId) return false;
+    const message = messages.find((candidate) => candidate.id === run.userMessageId);
+    const pick = queuedAutoPick(thread, run, message);
     const now = yield* DateTime.now;
     let payload: OrchestrationV2Run | undefined;
-    if (command.queuedAutoRoute !== undefined) {
-      payload = withProvenAutoRoute(thread, run, command.queuedAutoRoute);
-    } else if (run.queueAutoBlockedAt === undefined || !run.queueWaitingForQuota) {
+    if (pick === null) {
+      // The chat left Auto, so its message starts on the account picked there.
+      payload = onCurrentPick({ thread, runs, messages }, run);
+    } else if (command.queuedAutoRoute !== undefined) {
+      payload = withProvenAutoRoute(thread, run, message, command.queuedAutoRoute);
+    } else if (
+      queuedSelectionsEqual(command.requested, pick) &&
+      (run.queueAutoBlockedAt === undefined || !run.queueWaitingForQuota)
+    ) {
       payload = withAutoBlocked(run, now);
     }
-    if (payload === undefined) return;
+    if (payload === undefined) return false;
     yield* emit(
       events,
       command,
@@ -19306,10 +19306,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       type: "run.updated",
       threadId: command.threadId,
       runId: run.id,
-      providerInstanceId: payload.providerInstanceId,
+      providerInstanceId: payload.modelSelection.instanceId,
       occurredAt: now,
-      payload,
+      payload: { ...payload, providerInstanceId: payload.modelSelection.instanceId },
     });
+    return payload.queueNeedsAutoRoute !== true;
   });
 
   /**
@@ -23924,7 +23925,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       }
       case "run.auto-route":
-        yield* dispatchRunAutoRoute(command, events);
+        changedRouteWait = yield* dispatchRunAutoRoute(command, events);
         break;
       case "thread.project.adopt-folder":
         yield* dispatchThreadProjectAdoptFolder(command, events);
@@ -24166,11 +24167,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         const ordered = queuedRunsInDeliveryOrder({ runs: queued, messages: projection.messages });
         const nextRun = intendedQueuedRun(ordered, selectedRunId);
+        const nextMessage = projection.messages.find(
+          (message) => message.id === nextRun?.userMessageId,
+        );
         const proof = command.queuedAutoRoute;
         let routedRun: OrchestrationV2Run | undefined;
-        if (proof || nextRun?.queueNeedsAutoRoute) {
+        if (
+          (proof || nextRun?.queueNeedsAutoRoute) &&
+          (nextRun === undefined ||
+            queuedAutoPick(projection.thread, nextRun, nextMessage) !== null)
+        ) {
           routedRun =
-            proof && nextRun ? withProvenAutoRoute(projection.thread, nextRun, proof) : undefined;
+            proof && nextRun
+              ? withProvenAutoRoute(projection.thread, nextRun, nextMessage, proof)
+              : undefined;
           if (routedRun === undefined)
             return yield* new OrchestratorAutoRouteUnavailableError({
               commandId: command.commandId,
@@ -24956,7 +24966,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
     if (
-      (command.type === "run.auto-route" && command.queuedAutoRoute !== undefined) ||
       // Nothing else starts an idle chat whose next message no longer waits for a route.
       committedOrResult.changedRouteWait
     ) {
