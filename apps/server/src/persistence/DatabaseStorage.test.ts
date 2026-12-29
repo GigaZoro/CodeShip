@@ -223,64 +223,70 @@ it.effect("stops a fast pass as soon as the disk is back above its limit", () =>
   );
 });
 
-it.effect("a disk that turns slow halves the batch and delays a chat write 250 ms at most", () =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const storage = yield* DatabaseStorage.DatabaseStorage;
-    yield* leaveFreePages(10_000);
-    yield* sql`CREATE TABLE chat_writes (value INTEGER)`;
-    const writeAskedAt = yield* Queue.unbounded<number>();
-    const waits: Array<number> = [];
-    yield* Queue.take(writeAskedAt).pipe(
-      Effect.tap(() => sql`INSERT INTO chat_writes VALUES (1)`),
-      Effect.flatMap((askedAt) =>
-        Effect.map(Clock.currentTimeMillis, (now) => waits.push(now - askedAt)),
+it.effect.each([{ pageMs: 10 }, { pageMs: 16 }, { pageMs: 20 }, { pageMs: 100 }])(
+  "a disk that turns slow, $pageMs ms a page, delays a chat write 250 ms at most",
+  ({ pageMs }) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const storage = yield* DatabaseStorage.DatabaseStorage;
+      yield* leaveFreePages(10_000);
+      yield* sql`CREATE TABLE chat_writes (value INTEGER)`;
+      const writeAskedAt = yield* Queue.unbounded<number>();
+      const waits: Array<number> = [];
+      yield* Queue.take(writeAskedAt).pipe(
+        Effect.tap(() => sql`INSERT INTO chat_writes VALUES (1)`),
+        Effect.flatMap((askedAt) =>
+          Effect.map(Clock.currentTimeMillis, (now) => waits.push(now - askedAt)),
+        ),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+      let returning = 0;
+      const { batches, transformer } = recordBatches((pages) =>
+        Effect.gen(function* () {
+          returning += pages;
+          // The disk is slow for a while, 256 pages into the pass.
+          if (returning <= 256 || returning > 1000) return;
+          const batchStarts = batches.at(-1) === pages;
+          if (batchStarts) yield* Queue.offer(writeAskedAt, yield* Clock.currentTimeMillis);
+          yield* TestClock.adjust(pageMs * pages);
+        }),
+      );
+      yield* storage.reclaim.pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
+      assert.isAbove(waits.length, 10);
+      assert.isAtMost(Math.max(...waits), 250);
+      // Batches shrink while it is slow, and grow back.
+      const returned = batches.filter((size) => size > 0);
+      assert.isAtMost(Math.min(...returned), 2);
+      assert.equal(Math.max(...returned.slice(-10)), batches[0]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(storageLayer(testConfig)),
+      Effect.provideService(
+        HostResources.WorkspaceStatFs,
+        volumeWith(() => diskFloorBytes - 1),
       ),
-      Effect.forever,
-      Effect.forkScoped,
-    );
-    let returning = 0;
-    const { batches, transformer } = recordBatches((pages) =>
-      Effect.gen(function* () {
-        returning += pages;
-        // 256 pages into the pass, each page takes 10 ms for a while.
-        if (returning <= 256 || returning > 1000) return;
-        yield* Queue.offer(writeAskedAt, yield* Clock.currentTimeMillis);
-        yield* TestClock.adjust(10 * pages);
-      }),
-    );
-    yield* storage.reclaim.pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
-    assert.isAbove(waits.length, 10);
-    assert.isAtMost(Math.max(...waits), 250);
-    // 2 pages at 10 ms each are neither slow enough to halve nor quick enough to double.
-    const slowest = batches.indexOf(2);
-    assert.isAbove(slowest, 0);
-    assert.equal(Math.min(...batches.filter((size) => size > 0)), 2);
-    assert.equal(Math.max(...batches.slice(slowest)), batches[0]);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(storageLayer(testConfig)),
-    Effect.provideService(
-      HostResources.WorkspaceStatFs,
-      volumeWith(() => diskFloorBytes - 1),
     ),
-  ),
 );
 
-it.effect("stops a pass on a low disk once its free space cannot be read", () => {
+it.effect("returns one small batch a pass while the free space cannot be read", () => {
   let freeBytes: number | null = 24 * 1024 ** 2;
   return Effect.gen(function* () {
     const storage = yield* DatabaseStorage.DatabaseStorage;
     yield* leaveFreePages(10_000);
-    const before = yield* freePages;
     const { batches, transformer } = recordBatches(() =>
       Effect.sync(() => {
         freeBytes = null;
       }),
     );
-    yield* storage.reclaim.pipe(Effect.provideService(Statement.CurrentTransformer, transformer));
-    assert.equal(before - (yield* freePages), batches[0]);
-    assert.lengthOf(batches, 1);
+    const pass = storage.reclaim.pipe(
+      Effect.provideService(Statement.CurrentTransformer, transformer),
+    );
+    // The reading fails during the first pass and stays away.
+    yield* pass;
+    yield* pass;
+    yield* pass;
+    assert.deepEqual(batches, [8, 8, 8]);
   }).pipe(
     Effect.provide(storageLayer(testConfig)),
     Effect.provideService(
@@ -327,13 +333,13 @@ it.effect("leaves room for the log when the disk is almost full", () => {
       Effect.provideService(Statement.CurrentTransformer, transformer),
     );
     yield* pass;
-    assert.isAbove(before - (yield* freePages), 16);
+    assert.isAbove(before - (yield* freePages), 8);
     assert.isAtLeast(freeBytes, startBytes / 2);
     // Even with no room to spare, a pass still returns a first small batch.
     freeBytes = 0;
     const almostFull = yield* freePages;
     yield* pass;
-    assert.equal(almostFull - (yield* freePages), 16);
+    assert.equal(almostFull - (yield* freePages), 8);
   }).pipe(
     Effect.provide(storageLayer(testConfig)),
     Effect.provideService(
@@ -1150,3 +1156,83 @@ it.effect("saves a warning that a full disk refused as soon as there is room", (
     ),
   );
 });
+
+it.effect("a server stopped while it saves a warning has told nobody of it", () => {
+  const day = 24 * 60 * minute;
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(startupTime);
+    const fs = yield* FileSystem.FileSystem;
+    const sql = yield* SqlClient.SqlClient;
+    const [layout] = yield* sql<{ readonly bytes: number }>`
+      SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
+    `;
+    yield* sql`
+      INSERT INTO database_size_samples (sampled_at, database_bytes)
+      VALUES (${startupTime - 1.5 * day}, ${layout!.bytes - 5 * gib}),
+             (${startupTime - 0.5 * day}, ${layout!.bytes})
+    `;
+    const saving = yield* Deferred.make<void>();
+    const stuckDisk = Layer.succeed(FileSystem.FileSystem, {
+      ...fs,
+      open: () => Deferred.succeed(saving, undefined).pipe(Effect.andThen(Effect.never)),
+    });
+    yield* Effect.gen(function* () {
+      const storage = yield* DatabaseStorage.DatabaseStorage;
+      yield* Deferred.await(saving);
+      const [told] = yield* storage.status.pipe(Stream.take(1), Stream.runCollect);
+      assert.isUndefined(told?.growthWarning);
+    }).pipe(Effect.provide(Layer.provide(growthLayer, stuckDisk)));
+
+    // The next server starts the episode, and tells of it once it is saved.
+    yield* TestClock.adjust(minute);
+    const warning = { startedAt: startupTime + minute, daysLeft: 4 };
+    for (const _restart of ["first", "second"]) {
+      const { growthWarning } = yield* statusWhere().pipe(Effect.provide(growthLayer));
+      assert.deepEqual(growthWarning, warning);
+    }
+  }).pipe(
+    Effect.provideService(
+      HostResources.WorkspaceStatFs,
+      volumeWith(() => 20 * gib),
+    ),
+    Effect.provide(
+      Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  );
+});
+
+it.effect.each([
+  { saved: { startedAt: 0, daysLeft: 4 } },
+  { saved: { startedAt: 1.5, daysLeft: 4 } },
+  { saved: { startedAt: startupTime - minute, daysLeft: -1 } },
+])("ignores a saved warning that no server could have written: $saved", ({ saved }) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(startupTime);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const directory = path.dirname(config.dbPath);
+    yield* fs.makeDirectory(directory, { recursive: true });
+    yield* fs.writeFileString(
+      path.join(directory, "database-growth-warning.json"),
+      JSON.stringify(saved),
+    );
+    // The database grows, so a warning the server knows stays while the disk cannot be read.
+    const sql = yield* SqlClient.SqlClient;
+    const day = 24 * 60 * minute;
+    yield* sql`
+      INSERT INTO database_size_samples (sampled_at, database_bytes)
+      VALUES (${startupTime - 1.5 * day}, 1), (${startupTime - 0.5 * day}, ${5 * gib})
+    `;
+    const { growthWarning } = yield* statusWhere().pipe(Effect.provide(growthLayer));
+    assert.isUndefined(growthWarning);
+  }).pipe(
+    Effect.provideService(
+      HostResources.WorkspaceStatFs,
+      volumeWith(() => null),
+    ),
+    Effect.provide(
+      Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);
