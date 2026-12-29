@@ -15,7 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
-import { Command } from "effect/cli";
+import { CliOutput, Command } from "effect/cli";
 
 import {
   furthestPointUnderBudget,
@@ -24,6 +24,7 @@ import {
   probeGitLines,
   probeMerges,
   resolveRefs,
+  UpstreamProbeError,
   type UpstreamProbe,
 } from "./lib/upstream-sync-probe.ts";
 
@@ -58,6 +59,38 @@ const trancheConflicts = Effect.fn("upstreamCensus.trancheConflicts")(function* 
   }));
 });
 
+/**
+ * The earliest commit on `fork`'s first-parent line that contains `mergeBase`: `mergeBase` itself when it sits on that
+ * line, or the merge commit that brought it in (directly or through a side branch).
+ */
+const forkAtMergeBaseCommit = Effect.fn("upstreamCensus.forkAtMergeBase")(function* (
+  probe: UpstreamProbe,
+  fork: string,
+  mergeBase: string,
+) {
+  if (fork === mergeBase) return mergeBase;
+  const firstParents = (yield* probeGitLines(probe, [
+    "rev-list",
+    "--first-parent",
+    "--parents",
+    `${mergeBase}..${fork}`,
+  ])).map((line) => line.split(" "));
+  if (firstParents.at(-1)?.[1] === mergeBase) return mergeBase;
+  // `--first-parent --ancestry-path` drops syncs merged through a side branch; inspect full ancestry instead.
+  const descendants = new Set(
+    yield* probeGitLines(probe, ["rev-list", "--ancestry-path", `${mergeBase}..${fork}`]),
+  );
+  const landed = firstParents.findLast(([commit = ""]) => descendants.has(commit))?.[0];
+  if (landed === undefined) {
+    return yield* new UpstreamProbeError({
+      step: "git rev-list",
+      exitCode: null,
+      cause: new Error(`no first-parent commit of ${fork} contains merge-base ${mergeBase}`),
+    });
+  }
+  return landed;
+});
+
 export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string) {
   const [fork = "", upstream = ""] = yield* resolveRefs(cwd, [
     "refs/remotes/origin/main",
@@ -65,14 +98,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
   ]);
   const probe = yield* openUpstreamProbe(cwd);
   const [mergeBase = ""] = yield* probeGitLines(probe, ["merge-base", fork, upstream]);
-  // The sync that brought the merge base in is the fork as it stood there, with its own changes.
-  const sinceMergeBase = yield* probeGitLines(probe, [
-    "rev-list",
-    "--first-parent",
-    "--ancestry-path",
-    `${mergeBase}..${fork}`,
-  ]);
-  const forkAtMergeBase = sinceMergeBase.at(-1) ?? fork;
+  const forkAtMergeBase = yield* forkAtMergeBaseCommit(probe, fork, mergeBase);
   const pending = yield* pendingUpstreamCommits(probe, fork, upstream);
 
   // One after the other, so that the search finds the merges the tranches made.
@@ -112,10 +138,25 @@ const upstreamSyncCensusCli = Command.make("upstream-sync-census").pipe(
   ),
 );
 
+const stderrPresenter = CliOutput.layerPresenter({
+  present: (event) =>
+    event._tag === "InvalidInvocation" || (event._tag === "Help" && event.reason === "Implicit")
+      ? Effect.gen(function* () {
+          const formatter = yield* CliOutput.Formatter;
+          yield* Console.error(formatter.formatHelpDoc(event.helpDoc));
+          if (event._tag === "InvalidInvocation") {
+            yield* Console.error(formatter.formatErrors(event.errors));
+          }
+        })
+      : CliOutput.defaultPresenter.present(event),
+});
+
 if (import.meta.main) {
   Command.run(upstreamSyncCensusCli, { version: "0.0.0" }).pipe(
-    Effect.provide(Layer.merge(NodeServices.layer, Layer.succeed(Logger.LogToStderr, true))),
-    // Stdout is the JSON alone, and the runtime's own report of a failure goes there.
+    Effect.provide(
+      Layer.mergeAll(NodeServices.layer, Layer.succeed(Logger.LogToStderr, true), stderrPresenter),
+    ),
+    // Stdout is the JSON alone; logs, invalid invocations, and runtime failures go to stderr.
     NodeRuntime.runMain({ disableErrorReporting: true }),
   );
 }

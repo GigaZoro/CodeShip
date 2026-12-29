@@ -81,6 +81,80 @@ describe("census", () => {
     }),
   );
 
+  it.live("finds the historical sync commit when it landed through a side branch", () =>
+    Effect.gen(function* () {
+      let landed = "";
+      const { result } = yield* measure(({ git, commit }) => {
+        commit({ "a.ts": "a\n", "b.ts": "b\n" });
+        git("checkout", "-q", "-b", "theirs");
+        commit({ "c.ts": "c\n" });
+        git("checkout", "-q", "main");
+        commit({ "d.ts": "fork\n" });
+        git("checkout", "-q", "-b", "sync-branch");
+        git("merge", "-q", "-m", "sync on branch", "theirs");
+        commit({ "e.ts": "branch fix\n" });
+        git("checkout", "-q", "main");
+        git("merge", "-q", "--no-ff", "-m", "land sync branch", "sync-branch");
+        landed = git("rev-parse", "main");
+        commit({ "b.ts": "fork\n" });
+        git("checkout", "-q", "theirs");
+        commit({ "b.ts": "upstream\n" });
+        git("checkout", "-q", "main");
+      }, 49);
+
+      assert.equal(result.commits.forkAtMergeBase, landed);
+      assert.deepEqual(
+        result.tranches.map(({ commits, conflictFiles }) => ({ commits, ...conflictFiles })),
+        [{ commits: 50, forkAtMergeBase: 0, forkNow: 1 }],
+      );
+    }),
+  );
+
+  it.live("uses mergeBase itself when fork diverged on its first-parent line", () =>
+    Effect.gen(function* () {
+      let base = "";
+      const { result } = yield* measure(({ git, commit }) => {
+        base = commit({ "a.ts": "a\n" });
+        git("checkout", "-q", "-b", "theirs");
+        commit({ "a.ts": "upstream\n" });
+        git("checkout", "-q", "main");
+        commit({ "a.ts": "fork-1\n" });
+        commit({ "a.ts": "fork-2\n" });
+      }, 49);
+
+      assert.equal(result.commits.mergeBase, base);
+      assert.equal(result.commits.forkAtMergeBase, base);
+      assert.deepEqual(
+        result.tranches.map(({ commits, conflictFiles }) => ({ commits, ...conflictFiles })),
+        [{ commits: 50, forkAtMergeBase: 0, forkNow: 1 }],
+      );
+    }),
+  );
+
+  it.live("uses mergeBase when fork has no commits beyond it", () =>
+    Effect.gen(function* () {
+      let base = "";
+      const { result, gitCalls, theirs } = yield* measure(({ git, commit }) => {
+        base = commit({ "a.ts": "a\n" });
+        git("checkout", "-q", "-b", "theirs");
+        commit({ "a.ts": "upstream\n" });
+        git("checkout", "-q", "main");
+      }, 49);
+
+      assert.equal(result.commits.fork, base);
+      assert.equal(result.commits.mergeBase, base);
+      assert.equal(result.commits.forkAtMergeBase, base);
+      assert.deepEqual(
+        result.tranches.map(({ commits, conflictFiles }) => ({ commits, ...conflictFiles })),
+        [{ commits: 50, forkAtMergeBase: 0, forkNow: 0 }],
+      );
+      const merges = gitCalls.flatMap(({ args, stdin }) =>
+        args[0] === "merge-tree" ? stdin.trim().split("\n") : [],
+      );
+      assert.deepEqual(merges, [`${base} ${theirs}`]);
+    }),
+  );
+
   it.live("finds nothing pending in a fork that has all of upstream", () =>
     Effect.gen(function* () {
       const { result } = yield* measure(({ git, commit }) => {
@@ -142,7 +216,7 @@ describe("census", () => {
       const merges = gitCalls.flatMap(({ args, stdin }) =>
         args[0] === "merge-tree" ? stdin.trim().split("\n") : [],
       );
-      assert.deepEqual(merges, [`${ours} ${theirs}`]);
+      assert.deepEqual(merges, [`${result.commits.mergeBase} ${theirs}`, `${ours} ${theirs}`]);
       const reads = gitCalls.map(({ args, stdin }) => [...args, stdin].join(" "));
       assert.deepEqual(
         reads.filter((read, index) => reads.indexOf(read) !== index),
@@ -151,18 +225,38 @@ describe("census", () => {
     }),
   );
 
-  it("prints a failure on stderr and nothing on stdout, which is for the JSON", async () => {
-    const { root } = fixtureRepository();
+  const runCli = (cwd: string, args: ReadonlyArray<string> = []) => {
     const script = NodePath.join(import.meta.dirname, "upstream-sync-census.ts");
-    const run = NodeUtil.promisify(NodeChildProcess.execFile)(process.execPath, [script], {
-      cwd: root,
+    return NodeUtil.promisify(NodeChildProcess.execFile)(process.execPath, [script, ...args], {
+      cwd,
       timeout: PROCESS_TIMEOUT_MS,
     });
-    const failure = await run.then(
+  };
+
+  it("prints a failure on stderr and nothing on stdout, which is for the JSON", async () => {
+    const { root } = fixtureRepository();
+    const failure = await runCli(root).then(
       () => assert.fail("the census found no upstream/main and passed"),
       (error: { code: number; stdout: string; stderr: string }) => error,
     );
     assert.deepEqual([failure.code, failure.stdout], [1, ""]);
     assert.match(failure.stderr, /git show-ref failed with exit code 128[^]*origin\/main/);
+  });
+
+  it("prints invalid arguments on stderr and nothing on stdout, while --help still prints usage", async () => {
+    const { root } = fixtureRepository();
+    for (const args of [["--unknown"], ["unexpected"]]) {
+      const failure = await runCli(root, args).then(
+        () => assert.fail(`the census accepted invalid args: ${args.join(" ")}`),
+        (error: { code: number; stdout: string; stderr: string }) => error,
+      );
+      assert.deepEqual([failure.code, failure.stdout], [1, ""]);
+      assert.match(failure.stderr, /USAGE/);
+      assert.match(failure.stderr, /ERROR/);
+    }
+
+    const help = await runCli(root, ["--help"]);
+    assert.equal(help.stderr, "");
+    assert.match(help.stdout, /USAGE/);
   });
 });
