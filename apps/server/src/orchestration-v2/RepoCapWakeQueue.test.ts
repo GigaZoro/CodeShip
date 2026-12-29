@@ -21,11 +21,13 @@ import {
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2Run,
+  type OrchestrationV2ServerCommand,
   orchestrationV2RunAwaitsMemory,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderWorkflowRounds } from "@t3tools/contracts/providerWorkflow";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -60,6 +62,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import { workflowRetryFingerprint } from "./AutoWorkflowDemand.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -302,6 +305,10 @@ const createStartedThread = Effect.fn("test.repoCapWakeQueue.createStartedThread
 const worktreeSetup = { type: "worktree", baseRef: "main" } as const;
 
 /** A task an agent delegates at the cap, as `delegate_task` asks for it, and its held first run. */
+type DelegatedTaskRequest = Extract<
+  OrchestrationV2ServerCommand,
+  { readonly type: "delegated_task.request" }
+>;
 const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
   name: string,
   options: {
@@ -313,6 +320,8 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
     readonly parentAutoRoute?: AutoRouteDecision;
     readonly childSelection?: ModelSelection;
     readonly childAutoRoute?: AutoRouteDecision;
+    /** What else the task asks for. */
+    readonly task?: Pick<DelegatedTaskRequest, "role" | "workflowParticipation">;
   },
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -355,6 +364,7 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
     holdForRepoCap: true,
     ...(options.memory ? { waitForMemory: true } : {}),
     ...(options.workspace === undefined ? {} : { workspaceStrategy: options.workspace }),
+    ...options.task,
     createdBy: "agent",
     creationSource: "mcp",
   });
@@ -2921,13 +2931,24 @@ it.effect.each([
 );
 
 const reroutedSelection = { ...modelSelection, model: "gpt-5.5" };
+const otherDriver = ProviderDriverKind.make("claudeAgent");
+const otherInstanceId = ProviderInstanceId.make("claudeAgent");
+const otherAdapter = { ...adapter, instanceId: otherInstanceId, driver: otherDriver };
 
 /**
  * `layerTest` where the first account ran out after the task was queued, so its start moves it, and
  * with Auto's account check, which finds room while `accounts.haveRoom`.
  */
 const layerAutoRoutes = (
-  accounts: { haveRoom: boolean; checks: number; finds?: ModelSelection },
+  accounts: {
+    haveRoom: boolean;
+    checks: number;
+    finds?: ModelSelection;
+    /** The provider of the account found. */
+    driver?: ProviderDriverKind;
+    /** What the latest check asked for. */
+    asked?: AutoQuotaRouting.QuotaDestinationRequest;
+  },
   slots: { free: number },
   whileChecking: Effect.Effect<void> = Effect.void,
 ) =>
@@ -2938,7 +2959,7 @@ const layerAutoRoutes = (
           layerTestOn(
             ProviderReplayHarness.layerWithRegistry(
               { name: "repo-cap-auto-route" },
-              ProviderAdapterRegistry.layerFromAdapters([adapter]),
+              ProviderAdapterRegistry.layerFromAdapters([adapter, otherAdapter]),
               {
                 databaseLayer: layerDatabase,
                 runEffectWorker: false,
@@ -2962,18 +2983,31 @@ const layerAutoRoutes = (
             route: (input) => Effect.succeed(input.selection),
             getAutoRoutingConstraints: () => Effect.undefined,
           }),
-          Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
-            withAdmission: (effect) => effect,
-            select: () =>
-              Effect.gen(function* () {
-                accounts.checks++;
-                yield* whileChecking;
-                if (accounts.haveRoom) return autoDecisionFor(accounts.finds ?? reroutedSelection);
-                return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
-                  message: "No account has verified room.",
-                });
+          Layer.unwrap(
+            Effect.map(SqlClient.SqlClient, (sql) =>
+              Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+                withAdmission: (effect) => effect,
+                workflowFingerprint: (project, declarationId) =>
+                  workflowRetryFingerprint(project, declarationId).pipe(
+                    Effect.provideService(SqlClient.SqlClient, sql),
+                  ),
+                select: (request) =>
+                  Effect.gen(function* () {
+                    accounts.checks++;
+                    accounts.asked = request;
+                    yield* whileChecking;
+                    if (accounts.haveRoom)
+                      return {
+                        ...autoDecisionFor(accounts.finds ?? reroutedSelection),
+                        driver: accounts.driver ?? driver,
+                      };
+                    return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
+                      message: "No account has verified room.",
+                    });
+                  }),
               }),
-          }),
+            ),
+          ).pipe(Layer.provide(layerDatabase)),
         ),
       ),
     ),
@@ -3469,6 +3503,280 @@ it.effect.each(["by itself", "by Resume", "by Send now"] as const)(
         ["starting", newPick, undefined, undefined],
       );
       assert.equal(accounts.checks, 1);
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
+
+const deepEffort = [{ id: "reasoningEffort", value: "high" }];
+const reviewRounds: ProviderWorkflowRounds = [
+  {
+    id: "review",
+    participants: [
+      { id: "reviewer", role: "review" },
+      { id: "second", targets: [{ differentDriverFrom: ["reviewer"] }] },
+    ],
+  },
+];
+
+/** A delegated review in line for a slot, whose account ran out, and what its chat records of it. */
+const reviewWithLapsedRoute = Effect.fn("test.repoCapWakeQueue.reviewWithLapsedRoute")(function* (
+  name: string,
+  task: Pick<DelegatedTaskRequest, "workflowParticipation"> = {},
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const { childThreadId, held } = yield* delegateHeld(name, {
+    memory: false,
+    childAutoRoute: {
+      ...autoDecisionFor(modelSelection),
+      requiredOptions: deepEffort,
+      reviewOfInstanceId: ProviderInstanceId.make("author"),
+    },
+    task: { role: "review", ...task },
+  });
+  assert.isUndefined(held.delegatedTaskId);
+  yield* (yield* RepoCapWakeQueue.make).queueChanged;
+  const parentThreadId = ThreadId.make(`thread:${name}`);
+  const record = Effect.map(
+    orchestrator.getThreadProjection(parentThreadId),
+    ({ subagents, turnItems }) => {
+      const recorded = subagents.find((candidate) => candidate.childThreadId === childThreadId)!;
+      const item = turnItems.find(
+        (row) => row.type === "subagent" && row.subagentId === recorded.id,
+      );
+      return { task: recorded, itemDriver: item?.type === "subagent" ? item.driver : undefined };
+    },
+  );
+  const child = Effect.map(runsOf(childThreadId), (runs) => runs[0]!);
+  assert.deepEqual([(yield* child).status, (yield* child).queueNeedsAutoRoute], ["queued", true]);
+  return { parentThreadId, childThreadId, record, child };
+});
+
+// regression: AB#14894 a rerouted task forgot its role, its options and its place in the workflow
+it.effect.each(["by itself", "by Resume"] as const)(
+  "a delegated review rerouted %s asks for the same work, and its chat's record moves with it",
+  (how) => {
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = {
+      haveRoom: true,
+      checks: 0,
+      driver: otherDriver,
+    };
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { childThreadId, record, child } = yield* reviewWithLapsedRoute(`review ${how}`, {
+        workflowParticipation: { participant: "reviewer", rounds: reviewRounds },
+      });
+      const { task } = yield* record;
+      if (how === "by itself") yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      else
+        yield* threads.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("command:resume-review"),
+          threadId: childThreadId,
+        });
+
+      const { asked } = accounts;
+      assert.deepEqual(
+        {
+          workClass: asked?.workClass,
+          role: asked?.role,
+          reviewOfInstanceId: asked?.reviewOfInstanceId,
+          requiredOptions: asked?.requiredOptions,
+          workflow: asked?.workflow,
+          declarationTaskId: asked?.declarationTaskId,
+          retryWorkflowAssignment: asked?.retryWorkflowAssignment,
+        },
+        {
+          workClass: "delegated",
+          role: "review",
+          reviewOfInstanceId: ProviderInstanceId.make("author"),
+          requiredOptions: deepEffort,
+          workflow: { participant: "reviewer", rounds: reviewRounds },
+          declarationTaskId: task.id,
+          retryWorkflowAssignment: { taskId: task.id, expectedDriver: driver },
+        },
+      );
+      assert.deepEqual((yield* child).modelSelection, reroutedSelection);
+      assert.isUndefined((yield* child).queueRouteRequest);
+      const moved = yield* record;
+      assert.deepEqual(
+        [moved.task.driver, moved.task.modelSelection, moved.task.model, moved.itemDriver],
+        [otherDriver, reroutedSelection, reroutedSelection.model, otherDriver],
+      );
+      assert.deepEqual(
+        [moved.task.status, moved.task.providerThreadId],
+        [task.status, task.providerThreadId],
+      );
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
+
+// regression: AB#14894 two participants of one round could end up on the same provider
+it.effect.each(["by itself", "by Resume"] as const)(
+  "a route found %s before the workflow took on another participant is not used",
+  (how) => {
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = {
+      haveRoom: true,
+      checks: 0,
+      driver: otherDriver,
+    };
+    let whileChecking: Effect.Effect<void> = Effect.void;
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const { parentThreadId, childThreadId, record, child } = yield* reviewWithLapsedRoute(
+        `stale-review ${how}`,
+        { workflowParticipation: { participant: "reviewer", rounds: reviewRounds } },
+      );
+      const before = yield* record;
+      const [parentRun] = yield* runsOf(parentThreadId);
+      whileChecking = orchestrator
+        .dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make(`command:second:${how}`),
+          parentThreadId,
+          parentRunId: parentRun!.id,
+          parentNodeId: parentRun!.rootNodeId!,
+          task: "Review it too",
+          modelSelection: { ...modelSelection, instanceId: otherInstanceId },
+          workflowParticipation: { participant: "second", declaredBy: before.task.id },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.asVoid, Effect.orDie);
+      const routes = yield* QueuedAutoRouteWorker.make;
+      if (how === "by itself") yield* routes.queueChanged;
+      else {
+        const refusal = yield* threads
+          .dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("command:resume-stale-review"),
+            threadId: childThreadId,
+          })
+          .pipe(Effect.flip);
+        assert.include(String(refusal), "workflow changed while Auto chose its account");
+      }
+      assert.deepEqual(yield* record, before);
+      assert.deepEqual(
+        [(yield* child).status, (yield* child).queueNeedsAutoRoute],
+        ["queued", true],
+      );
+
+      // The next check sees the new participant, so it leaves that one's provider alone.
+      whileChecking = Effect.void;
+      accounts.driver = driver;
+      yield* TestClock.adjust("30 seconds");
+      yield* routes.queueChanged;
+      assert.deepEqual((yield* child).modelSelection, reroutedSelection);
+      const { task } = yield* record;
+      assert.deepEqual([task.driver, task.modelSelection], [driver, reroutedSelection]);
+    }).pipe(
+      Effect.provide(
+        layerAutoRoutes(
+          accounts,
+          { free: 5 },
+          Effect.suspend(() => whileChecking),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect("a follow-up recorded as idle while it was held moves with its chat too", () => {
+  const accounts: Parameters<typeof layerAutoRoutes>[0] = {
+    haveRoom: true,
+    checks: 0,
+    driver: otherDriver,
+  };
+  return Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const { parentThreadId, record, child } = yield* reviewWithLapsedRoute("idle-record");
+    const { task } = yield* record;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event:idle-record"),
+          type: "subagent.updated",
+          threadId: parentThreadId,
+          occurredAt: yield* DateTime.now,
+          payload: { ...task, status: "idle" },
+        },
+      ],
+    });
+    yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+    assert.deepEqual((yield* child).modelSelection, reroutedSelection);
+    const moved = yield* record;
+    assert.deepEqual(
+      [moved.task.status, moved.task.driver, moved.task.modelSelection, moved.itemDriver],
+      ["idle", otherDriver, reroutedSelection, otherDriver],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+it.effect("a task whose delegating turn was stopped still gets its route", () => {
+  const accounts = { haveRoom: true, checks: 0 };
+  return Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const { parentThreadId, record, child } = yield* reviewWithLapsedRoute("stopped-parent");
+    const before = yield* record;
+    const [turn] = yield* runsOf(parentThreadId);
+    const now = yield* DateTime.now;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event:stopped-parent"),
+          type: "run.updated",
+          threadId: parentThreadId,
+          runId: turn!.id,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: { ...turn!, status: "cancelled", completedAt: now },
+        },
+      ],
+    });
+    yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+    assert.deepEqual((yield* child).modelSelection, reroutedSelection);
+    assert.deepEqual(yield* record, before);
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+it.effect.each([
+  {
+    editor: "an agent",
+    editedBy: { createdBy: "agent", creationSource: "mcp" },
+    requiredOptions: [{ id: "reasoningEffort", value: "low" }],
+  },
+  // A composer sends the options of the run it shows.
+  {
+    editor: "a person",
+    editedBy: { createdBy: "user", creationSource: "web" },
+    requiredOptions: undefined,
+  },
+] as const)(
+  "a review that $editor put on another Auto pick asks for that pick's options, and names the same author",
+  ({ editor, editedBy, requiredOptions }) => {
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = { haveRoom: true, checks: 0 };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { childThreadId, child } = yield* reviewWithLapsedRoute(`edited by ${editor}`);
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("command:edit-review"),
+        threadId: childThreadId,
+        runId: (yield* child).id,
+        text: "Review it quickly",
+        editedBy,
+        modelSelection: {
+          ...reroutedSelection,
+          options: [{ id: "reasoningEffort", value: "low" }],
+          quotaAwareAuto: true,
+        },
+      });
+      yield* (yield* QueuedAutoRouteWorker.make).queueChanged;
+      assert.deepEqual(accounts.asked?.requiredOptions, requiredOptions);
+      assert.equal(accounts.asked?.reviewOfInstanceId, ProviderInstanceId.make("author"));
+      assert.deepEqual((yield* child).modelSelection, reroutedSelection);
     }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
   },
 );

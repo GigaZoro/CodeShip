@@ -132,3 +132,39 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
   }
   return plans;
 });
+
+const encodeWorkflowRetrySnapshot = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Tuple([
+      ProviderWorkflowRounds,
+      Schema.Array(
+        Schema.Tuple([
+          Schema.String,
+          Schema.Struct({
+            taskId: NodeId,
+            driver: ProviderDriverKind,
+            status: Schema.String,
+            childThreadId: Schema.NullOr(ThreadId),
+            childProjectId: Schema.NullOr(ProjectId),
+            role: Schema.optional(DelegatedTaskRole),
+            selection: Schema.optional(ModelSelection),
+            environmentId: Schema.optional(EnvironmentId),
+          }),
+        ]),
+      ),
+    ]),
+  ),
+);
+/** Everything a participant's reroute was judged against. A commit compares it with the state then. */
+export const workflowRetryFingerprint = Effect.fn("AutoWorkflowDemand.workflowRetryFingerprint")(
+  function* (projectId: ProjectId, declarationId: NodeId) {
+    const plans = yield* readAcceptedQuotaWorkflows(projectId, declarationId);
+    const plan = plans.find((entry) => entry.declarationTaskId === declarationId);
+    return plan
+      ? yield* encodeWorkflowRetrySnapshot([
+          plan.rounds,
+          [...plan.members].sort(([left], [right]) => left.localeCompare(right)),
+        ])
+      : null;
+  },
+);

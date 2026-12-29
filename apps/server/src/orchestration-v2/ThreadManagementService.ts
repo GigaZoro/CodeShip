@@ -104,12 +104,15 @@ import {
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
 import {
+  delegatedTaskIdOf,
   followsCurrentConversation,
   intendedQueuedRun,
+  isEndedTask,
   isSupersededResume,
   queuedAutoPick,
   queuedRunAwaitingRoute,
   queuedRunsInDeliveryOrder,
+  taskOfChild,
 } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
@@ -1338,7 +1341,7 @@ const make = Effect.gen(function* () {
   /** The account that did the work a run hands to a reviewer. The run the thread shows can be a
    * message that is still queued for another account. */
   const authorInstanceId = Effect.fn("ThreadManagementService.authorInstanceId")(function* (
-    thread: OrchestrationV2ThreadShell,
+    thread: Pick<OrchestrationV2AppThread, "id" | "modelSelection">,
     runId: RunId,
   ) {
     const { runs } = yield* orchestrator.getThreadRecords(thread.id, ["runs"], { runIds: [runId] });
@@ -2022,6 +2025,59 @@ const make = Effect.gen(function* () {
           ),
         );
 
+  /** What the task a queued run carries out asks of its route, and the delegating chat's record of it. */
+  const queuedTaskDemand = Effect.fn("ThreadManagementService.queuedTaskDemand")(function* (
+    commandId: CommandId,
+    thread: OrchestrationV2AppThread,
+    queued: OrchestrationV2Run,
+  ) {
+    const taskId = delegatedTaskIdOf(thread, queued);
+    const parentId = thread.lineage.parentThreadId;
+    if (taskId === undefined || parentId === null) return undefined;
+    const parent = yield* orchestrator.getThreadRecords(parentId, ["subagents"], {
+      subagentIds: [taskId],
+    });
+    const task = taskOfChild(parent.subagents, taskId, thread.id);
+    if (task === undefined) return undefined;
+    const role = task.workflowRole;
+    const reviewOfInstanceId =
+      role !== "review"
+        ? undefined
+        : (queued.queueRouteRequest?.reviewOfInstanceId ??
+          (task.runId === null
+            ? parent.thread.modelSelection.instanceId
+            : yield* authorInstanceId(parent.thread, task.runId)));
+    const demand = {
+      ...(role === undefined ? {} : { role }),
+      ...(reviewOfInstanceId === undefined ? {} : { reviewOfInstanceId }),
+    };
+    // A person can resume a task that already ended. Its chat keeps the record it ended with.
+    if (isEndedTask(task)) return { demand };
+    const workflow = task.workflowParticipation;
+    const declarationId = workflow && (workflow.declaredBy ?? task.id);
+    // Taken before the choice, so a commit can tell whether the workflow moved on meanwhile.
+    const fingerprint =
+      declarationId && quotaRouting
+        ? yield* quotaRouting
+            .workflowFingerprint(thread.projectId, declarationId)
+            .pipe(Effect.mapError(() => routingUnavailable(commandId)))
+        : null;
+    if (!workflow || !declarationId || fingerprint === null)
+      return { demand, assignment: { task } };
+    return {
+      demand: {
+        ...demand,
+        workflow,
+        declarationTaskId: declarationId,
+        retryWorkflowAssignment: { taskId: task.id, expectedDriver: task.driver },
+      },
+      assignment: {
+        task,
+        workflow: { projectId: thread.projectId, declarationId, fingerprint },
+      },
+    };
+  });
+
   let queuedRouteChecks = 0;
   /** The verified route a queued Auto message can start on, chosen outside its thread's lock. */
   const selectQueuedRoute = Effect.fn("ThreadManagementService.selectQueuedRoute")(function* (
@@ -2044,6 +2100,14 @@ const make = Effect.gen(function* () {
     );
     const scheduled = message?.scheduledTaskId !== undefined;
     const cwd = thread.worktreePath ? { cwd: thread.worktreePath } : {};
+    const delegated = yield* queuedTaskDemand(request.commandId, thread, queued);
+    // Only a bound seat requires the old provider's concrete profile on retry. A chat's saved options
+    // can name what only its last provider has, and a composer sends those of the run it shows.
+    const asked = binding
+      ? requested.options
+      : followsCurrentConversation(message) || (message && typedByPersonInClient(message))
+        ? undefined
+        : queued.queueRouteRequest?.requiredOptions;
     const destination: AutoQuotaRouting.QuotaDestinationRequest = {
       requestId: request.commandId,
       requestedAtMs: request.requestedAtMs,
@@ -2053,10 +2117,10 @@ const make = Effect.gen(function* () {
       background,
       routingConstraints,
       ...cwd,
-      // Only a bound seat requires the old provider's concrete profile on retry.
-      ...(binding && requested.options ? { requiredOptions: requested.options } : {}),
+      ...delegated?.demand,
+      ...(asked === undefined ? {} : { requiredOptions: asked }),
       workClass:
-        binding || thread.delegatedFrom || queued.delegatedTaskId
+        binding || thread.delegatedFrom || delegatedTaskIdOf(thread, queued)
           ? "delegated"
           : scheduled
             ? "scheduled"
@@ -2096,11 +2160,20 @@ const make = Effect.gen(function* () {
               destination.accepts(provider, profile) &&
               profile.instanceId === kept.instanceId &&
               profile.model === kept.model,
-            ...(checked?.kind === "stay" && kept.options ? { requiredOptions: kept.options } : {}),
+            ...(checked?.kind === "stay" && kept.options && asked === undefined
+              ? { requiredOptions: kept.options }
+              : {}),
           },
           thread.id,
           requested,
-        ).pipe(Effect.catchTags({ OrchestratorAutoRouteUnavailableError: () => anyAccount }));
+        ).pipe(
+          // Saved options held the chat to its account. They are nothing the message asked for.
+          Effect.map(({ requiredOptions: _saved, ...decision }) => ({
+            ...decision,
+            ...(asked === undefined ? {} : { requiredOptions: asked }),
+          })),
+          Effect.catchTags({ OrchestratorAutoRouteUnavailableError: () => anyAccount }),
+        );
     yield* assertProviderInstanceEnabled({
       commandId: request.commandId,
       projectId: thread.projectId,
@@ -2114,6 +2187,7 @@ const make = Effect.gen(function* () {
       worktreePath: thread.worktreePath,
       runtimeMode: thread.runtimeMode,
       decision,
+      ...(delegated?.assignment === undefined ? {} : { assignment: delegated.assignment }),
     } satisfies QueuedAutoRoute;
   });
 

@@ -233,7 +233,21 @@ export function delegatedTaskIdOf(
   );
 }
 
-export const isEndedTask = (task: Pick<OrchestrationV2Subagent, "status">) =>
+/** The task a child on this machine carries out, as the chat that delegated it records it. */
+export const taskOfChild = (
+  tasks: ReadonlyArray<OrchestrationV2Subagent>,
+  taskId: NodeId,
+  childThreadId: ThreadId,
+) =>
+  tasks.find(
+    (task) =>
+      task.id === taskId &&
+      task.childThreadId === childThreadId &&
+      task.origin === "app_owned" &&
+      !task.remoteChild,
+  );
+
+export const isEndedTask = (task: { readonly status: string }) =>
   ["completed", "failed", "cancelled", "interrupted"].includes(task.status);
 
 /** Whether a chat still awaits a task it delegated. News of a wait must not reopen a settled chat. */

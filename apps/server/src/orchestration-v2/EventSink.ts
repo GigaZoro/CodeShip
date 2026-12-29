@@ -1,5 +1,4 @@
 import {
-  EnvironmentId,
   type EventId,
   CheckpointId,
   CommandId,
@@ -28,12 +27,10 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
-import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
-import { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { ProviderWorkflowRounds } from "@t3tools/contracts/providerWorkflow";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as WorkflowRefusal from "./workflowRefusal.ts";
-import { readAcceptedQuotaWorkflows } from "./AutoWorkflowDemand.ts";
+import { workflowRetryFingerprint } from "./AutoWorkflowDemand.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -66,6 +63,7 @@ import {
 } from "./agentStartedSettlement.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import { isEndedTask } from "./QueuedRunOrder.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 const decodeAutoRouteThread = Schema.decodeEffect(
@@ -81,7 +79,8 @@ interface ParentTaskRebind {
   };
   readonly driver: ProviderDriverKind;
   readonly selection: ModelSelection;
-  readonly childProviderThreadId: ProviderThreadId;
+  /** Absent while the child is still queued: its start chooses the provider thread. */
+  readonly childProviderThreadId?: ProviderThreadId;
   readonly taskEventId: EventId;
   readonly itemEventId: EventId;
   readonly nodeEventId: EventId;
@@ -92,41 +91,6 @@ const decodeReboundItem = Schema.decodeEffect(Schema.fromJsonString(Orchestratio
 const decodeReboundNode = Schema.decodeEffect(
   Schema.fromJsonString(OrchestrationV2ExecutionNodeJson),
 );
-const encodeWorkflowRetrySnapshot = Schema.encodeEffect(
-  Schema.fromJsonString(
-    Schema.Tuple([
-      ProviderWorkflowRounds,
-      Schema.Array(
-        Schema.Tuple([
-          Schema.String,
-          Schema.Struct({
-            taskId: NodeId,
-            driver: ProviderDriverKind,
-            status: Schema.String,
-            childThreadId: Schema.NullOr(ThreadId),
-            childProjectId: Schema.NullOr(ProjectId),
-            role: Schema.optional(DelegatedTaskRole),
-            selection: Schema.optional(ModelSelection),
-            environmentId: Schema.optional(EnvironmentId),
-          }),
-        ]),
-      ),
-    ]),
-  ),
-);
-const workflowRetryFingerprint = Effect.fn("EventSink.workflowRetryFingerprint")(function* (
-  projectId: ProjectId,
-  declarationId: NodeId,
-) {
-  const plans = yield* readAcceptedQuotaWorkflows(projectId, declarationId);
-  const plan = plans.find((entry) => entry.declarationTaskId === declarationId);
-  return plan
-    ? yield* encodeWorkflowRetrySnapshot([
-        plan.rounds,
-        [...plan.members].sort(([left], [right]) => left.localeCompare(right)),
-      ])
-    : null;
-});
 const reboundParentEvents = Effect.fn("EventSink.reboundParentEvents")(function* (
   binding: ParentTaskRebind,
   childThreadId: ThreadId,
@@ -157,11 +121,15 @@ const reboundParentEvents = Effect.fn("EventSink.reboundParentEvents")(function*
   `;
   const row = rows[0];
   if (rows.length !== 1 || !row) return null;
+  const providerThread =
+    binding.childProviderThreadId === undefined
+      ? {}
+      : { providerThreadId: binding.childProviderThreadId };
   const task = yield* decodeReboundTask(row.task);
   const item = yield* decodeReboundItem(row.item);
   const node = yield* decodeReboundNode(row.node);
   if (
-    !["running", "pending"].includes(task.status) ||
+    isEndedTask(task) ||
     task.status !== before.status ||
     task.origin !== "app_owned" ||
     task.remoteChild ||
@@ -176,7 +144,7 @@ const reboundParentEvents = Effect.fn("EventSink.reboundParentEvents")(function*
     task.workflowRole !== before.workflowRole ||
     !Equal.equals(task.workflowParticipation, before.workflowParticipation) ||
     node.kind !== "subagent" ||
-    !["running", "pending"].includes(node.status) ||
+    isEndedTask(node) ||
     (node.providerThreadId !== null && node.providerThreadId !== before.providerThreadId) ||
     node.completedAt !== null ||
     node.providerTurnId !== null ||
@@ -184,7 +152,7 @@ const reboundParentEvents = Effect.fn("EventSink.reboundParentEvents")(function*
     item.subagentId !== task.id ||
     item.childThreadId !== childThreadId ||
     item.origin !== "app_owned" ||
-    !["running", "pending"].includes(item.status) ||
+    isEndedTask(item) ||
     item.driver !== before.driver ||
     item.providerInstanceId !== before.providerInstanceId ||
     item.completedAt !== null
@@ -207,7 +175,7 @@ const reboundParentEvents = Effect.fn("EventSink.reboundParentEvents")(function*
         ...task,
         driver: binding.driver,
         providerInstanceId: binding.selection.instanceId,
-        providerThreadId: binding.childProviderThreadId,
+        ...providerThread,
         model: binding.selection.model,
         modelSelection: binding.selection,
         updatedAt: binding.at,
@@ -228,7 +196,7 @@ const reboundParentEvents = Effect.fn("EventSink.reboundParentEvents")(function*
       ...common,
       id: binding.nodeEventId,
       type: "node.updated",
-      payload: { ...node, providerThreadId: binding.childProviderThreadId },
+      payload: { ...node, ...providerThread },
     },
   ] satisfies OrchestrationV2DomainEvent[];
 });
@@ -339,10 +307,6 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
-  readonly workflowRetryFingerprint?: (
-    projectId: ProjectId,
-    declarationId: NodeId,
-  ) => Effect.Effect<string | null, EventSinkV2Error>;
   readonly writeIfRunCurrent: (input: {
     readonly rebindThreadSelectionFrom?: ModelSelection;
     readonly rebindParentTask?: ParentTaskRebind;
@@ -434,6 +398,9 @@ export interface EventSinkV2Shape {
       readonly checkoutRemoved?: true;
       readonly sharedWorktree?: OrchestrationV2SharedWorktreeSettlement;
     };
+    /** Moves the delegating chat's record of a queued run to its new route. A workflow that changed
+     * since the route was chosen refuses the command; other records are left as they are. */
+    readonly rebindParentTask?: ParentTaskRebind;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -1242,7 +1209,11 @@ const layerBase: Layer.Layer<
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
       const result = yield* commitThenPublish(
-        [input.threadId, ...projectedThreadIds(input.events)],
+        [
+          input.threadId,
+          ...(input.rebindParentTask ? [input.rebindParentTask.observed.threadId] : []),
+          ...projectedThreadIds(input.events),
+        ],
         Effect.gen(function* () {
           const reserved: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
@@ -1349,7 +1320,33 @@ const layerBase: Layer.Layer<
             }
           }
 
-          const normalized = yield* normalizeEvents(input.events, input.commandId);
+          const parentEvents = input.rebindParentTask
+            ? yield* reboundParentEvents(
+                input.rebindParentTask,
+                input.threadId,
+                input.rebindParentTask.observed.id,
+              ).pipe(Effect.provideService(SqlClient.SqlClient, sql))
+            : [];
+          if (parentEvents === null && input.rebindParentTask?.workflow) {
+            const receipt = {
+              ...reserved,
+              status: "rejected" as const,
+              error: "This task's workflow changed while Auto chose its account. Try again.",
+            };
+            yield* commandReceipts.upsert(receipt);
+            return {
+              receipt,
+              storedEvents: [],
+              outcomes: [],
+              committed: true as const,
+              rejectedByGuard: false as const,
+              cancelledEffectIds: [],
+            };
+          }
+          const normalized = yield* normalizeEvents(
+            [...(parentEvents ?? []), ...input.events],
+            input.commandId,
+          );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
             events: normalized,
@@ -1714,11 +1711,6 @@ const layerBase: Layer.Layer<
                 cause,
               }),
           ),
-        ),
-      workflowRetryFingerprint: (projectId, declarationId) =>
-        workflowRetryFingerprint(projectId, declarationId).pipe(
-          Effect.provideService(SqlClient.SqlClient, sql),
-          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),
       writeIfRunCurrent: (input) =>
         writeIfRunCurrentEffect(input).pipe(

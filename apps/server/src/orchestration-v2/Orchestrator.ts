@@ -1201,10 +1201,30 @@ const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLin
 const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
 const routingConstraintsEqual = Schema.toEquivalence(AutoRoutingConstraints);
 
+function routeRequest(
+  request: Pick<
+    NonNullable<OrchestrationV2Run["autoRoute"]>,
+    "requiredOptions" | "reviewOfInstanceId"
+  >,
+): Pick<OrchestrationV2Run, "queueRouteRequest"> {
+  const { requiredOptions, reviewOfInstanceId } = request;
+  return requiredOptions === undefined && reviewOfInstanceId === undefined
+    ? {}
+    : {
+        queueRouteRequest: {
+          ...(requiredOptions === undefined ? {} : { requiredOptions }),
+          ...(reviewOfInstanceId === undefined ? {} : { reviewOfInstanceId }),
+        },
+      };
+}
+
 /** What the work itself asks of a route, which outlives the decision made for it. */
 function routingRequirements(run: OrchestrationV2Run) {
   const constraints = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
-  return constraints === undefined ? {} : { queueRoutingConstraints: constraints };
+  return {
+    ...(constraints === undefined ? {} : { queueRoutingConstraints: constraints }),
+    ...routeRequest(run.queueRouteRequest ?? run.autoRoute ?? {}),
+  };
 }
 
 function pendingAutoRoute(run: OrchestrationV2Run) {
@@ -1216,6 +1236,7 @@ function withoutRouteWait(run: OrchestrationV2Run): OrchestrationV2Run {
   const {
     queueNeedsAutoRoute: _needsRoute,
     queueRoutingConstraints: _requirements,
+    queueRouteRequest: _request,
     queueRoutedPick: _pick,
     queueWaitingForQuota: _quota,
     queueAutoBlockedAt: _blocked,
@@ -18569,6 +18590,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             // Another choice gets its own account check.
             const { autoRoute, ...baseRun } = withoutRouteWait(queuedRun);
             const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
+            const { queueRouteRequest: asked, ...pending } = pendingAutoRoute(queuedRun);
             const decision = wantsAuto
               ? matchingAutoRoute(
                   projection.thread.autoRouteOwnerRunId,
@@ -18588,7 +18610,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ...(decision && matchesQueuedConstraints(queuedRun, decision)
                 ? { autoRoute: decision }
                 : wantsAuto
-                  ? pendingAutoRoute(queuedRun)
+                  ? {
+                      ...pending,
+                      // Another pick replaces the options asked for, not whose work is reviewed.
+                      ...routeRequest({
+                        requiredOptions: command.modelSelection?.options,
+                        reviewOfInstanceId: asked?.reviewOfInstanceId,
+                      }),
+                    }
                   : {}),
               modelSelection: editedSelection,
               providerInstanceId: editedSelection.instanceId,
@@ -23531,6 +23560,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  /** How a delegating chat's record of a queued run follows it to the route this commit gives it. */
+  const parentTaskRebind = Effect.fn("Orchestrator.parentTaskRebind")(function* (
+    command: OrchestrationV2ServerCommand,
+    events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    at: DateTime.Utc,
+  ) {
+    const route =
+      command.type === "run.auto-route" ||
+      command.type === "queue.resume" ||
+      command.type === "queued-run.start"
+        ? command.queuedAutoRoute
+        : undefined;
+    if (
+      route?.assignment === undefined ||
+      !events.some(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.id === route.runId &&
+          event.payload.autoRoute === route.decision,
+      )
+    )
+      return undefined;
+    const { task, workflow } = route.assignment;
+    return {
+      observed: task,
+      ...(workflow === undefined ? {} : { workflow }),
+      driver: route.decision.driver,
+      selection: route.decision.selection,
+      taskEventId: yield* idAllocator.allocate.event(),
+      itemEventId: yield* idAllocator.allocate.event(),
+      nodeEventId: yield* idAllocator.allocate.event(),
+      at,
+    };
+  });
+
   const dispatchUnsupported = (command: OrchestrationV2ServerCommand) =>
     Effect.fail(
       new OrchestratorDispatchError({
@@ -24704,6 +24768,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
         }
         const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+        const rebindParentTask = yield* parentTaskRebind(command, plan.events, acceptedAt).pipe(
+          mapDispatchError(command),
+        );
         const committed = yield* eventSink
           .commitCommand({
             commandId: command.commandId,
@@ -24724,6 +24791,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     }).pipe(mapDispatchError(command)),
                   ],
             effects: plan.effects,
+            ...(rebindParentTask === undefined ? {} : { rebindParentTask }),
             ...(plan.cancelUnsettledEffects === undefined
               ? {}
               : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
@@ -24764,6 +24832,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         if (committed.committed && committed.receipt.status === "rejected") {
+          if (rebindParentTask !== undefined)
+            return yield* new OrchestratorAutoRouteUnavailableError({
+              commandId: command.commandId,
+              detail: committed.receipt.error ?? "Auto needs a fresh account check. Try again.",
+            });
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,

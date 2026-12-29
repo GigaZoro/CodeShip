@@ -124,7 +124,7 @@ import {
   codexWorkspaceRoutingReplyFailure,
   isCodexWorkspaceRoutingFailure,
 } from "../provider/CodexWorkspaceRouting.ts";
-import { delegatedTaskIdOf } from "./QueuedRunOrder.ts";
+import { delegatedTaskIdOf, isEndedTask, taskOfChild } from "./QueuedRunOrder.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import {
   latestExecutedRun,
@@ -3223,23 +3223,17 @@ export const layer: Layer.Layer<
                 const parentId = projection.thread.lineage.parentThreadId;
                 const delegated = currentRoute.workClass === "delegated";
                 const taskId = delegatedTaskIdOf(projection.thread, run);
-                const owner =
+                const task =
                   delegated && parentId !== null && taskId !== undefined
-                    ? (yield* projectionStore.getThreadRecords(parentId, ["subagents"], {
-                        subagentIds: [taskId],
-                      })).subagents.find(
-                        (task) =>
-                          task.id === taskId &&
-                          task.childThreadId === projection.thread.id &&
-                          task.origin === "app_owned" &&
-                          !task.remoteChild &&
-                          task.runId !== null &&
-                          task.status !== "cancelled" &&
-                          task.status !== "completed" &&
-                          task.status !== "failed" &&
-                          task.status !== "interrupted",
+                    ? taskOfChild(
+                        (yield* projectionStore.getThreadRecords(parentId, ["subagents"], {
+                          subagentIds: [taskId],
+                        })).subagents,
+                        taskId,
+                        projection.thread.id,
                       )
                     : undefined;
+                const owner = task && task.runId !== null && !isEndedTask(task) ? task : undefined;
                 if (delegated && owner === undefined) return false;
                 return yield* retryRefusedAutoRun({
                   ...phase,

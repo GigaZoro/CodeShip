@@ -1345,6 +1345,13 @@ export const OrchestrationV2Run = Schema.Struct({
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
   queueRoutingConstraints: ForwardCompatibleOptional(AutoRoutingConstraints),
+  /** What else the lapsed decision was asked for, which its next route must still meet. */
+  queueRouteRequest: Schema.optional(
+    Schema.Struct({
+      requiredOptions: AutoRouteDecision.fields.requiredOptions,
+      reviewOfInstanceId: AutoRouteDecision.fields.reviewOfInstanceId,
+    }),
+  ),
   /** The chat's pick that `autoRoute` was found for, on a message that follows it. A newer pick ends that route. */
   queueRoutedPick: Schema.optional(ModelSelection),
   /** Since when Auto has found no account with verified room for this queued run. */
@@ -5529,6 +5536,16 @@ export interface QueuedAutoRoute {
   readonly worktreePath: string | null;
   readonly runtimeMode: RuntimeMode;
   readonly decision: AutoRouteDecision;
+  /** The delegating chat's record of this work, which moves to the new route with it. */
+  readonly assignment?: {
+    readonly task: OrchestrationV2Subagent;
+    /** The workflow the route was chosen in, as it was then. */
+    readonly workflow?: {
+      readonly projectId: ProjectId;
+      readonly declarationId: NodeId;
+      readonly fingerprint: string;
+    };
+  };
 }
 type RuntimeRequestRespondCommand = Extract<
   OrchestrationV2Command,
