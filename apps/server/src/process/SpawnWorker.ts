@@ -11,6 +11,7 @@ import type * as Fiber from "effect/Fiber";
 import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -28,7 +29,12 @@ import {
 } from "@t3tools/shared/windowsProcessTreeScript";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 
-import { processLaunches, waitForWorker } from "./processDeadline.ts";
+import {
+  addChildFinalizer,
+  processLaunches,
+  waitForWorker,
+  whileHearing,
+} from "./processDeadline.ts";
 
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
@@ -865,7 +871,7 @@ export const spawnPiped = (
 /** A handle whose waits have a process deadline around them run `hear` before it expires. */
 const hearing = (handle: ChildProcessSpawner.ChildProcessHandle, hear: Effect.Effect<void>) => {
   const wait = waitForWorker(hear);
-  const work = <A, E>(self: Effect.Effect<A, E>) => Effect.scoped(Effect.andThen(wait, self));
+  const work = <A, E>(self: Effect.Effect<A, E>) => whileHearing(hear, self);
   const output = <A, E>(self: Stream.Stream<A, E>) => Stream.unwrap(Effect.as(wait, self));
   const input = <A, In, L, E>(self: Sink.Sink<A, In, L, E>) => Sink.unwrap(Effect.as(wait, self));
   return ChildProcessSpawner.makeHandle({
@@ -893,17 +899,18 @@ export const layer = Layer.unwrap(
     const make = Effect.map(Effect.context<FileSystem.FileSystem | Path.Path>(), (services) =>
       ChildProcessSpawner.make(
         Effect.fnUntraced(function* (command) {
-          const { hear, launched } = yield* processLaunches;
-          const native = NodeChildProcessSpawner.layerWithSpawn((file, args, options) => {
-            const child = pool.spawn(file, args, options);
-            launched(child);
-            return child;
-          });
+          const { hear, launch } = yield* processLaunches;
+          const native = NodeChildProcessSpawner.layerWithSpawn((file, args, options) =>
+            launch(() => pool.spawn(file, args, options)),
+          );
           const { spawn } = yield* Effect.provide(
             ChildProcessSpawner.ChildProcessSpawner,
             Layer.provide(native, Layer.succeedContext(services)),
           );
-          return hearing(yield* spawn(command), hear);
+          // Effect's spawner ends the agent with its scope, and waits for the exit there.
+          const scope = yield* Scope.make();
+          yield* addChildFinalizer((exit) => whileHearing(hear, Scope.close(scope, exit)));
+          return hearing(yield* Scope.provide(spawn(command), scope), hear);
         }),
       ),
     );

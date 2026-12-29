@@ -2,8 +2,10 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import type * as Exit from "effect/Exit";
 import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
 
 // libuv runs expired timers before the poll that delivers child exits and pipe reads, so a
 // deadline timer that fires late, after the event loop was blocked, runs ahead of an exit that
@@ -98,6 +100,18 @@ export const waitForWorker = (hear: HearWorker) =>
     ),
   );
 
+/** For work that waits for what a worker tells, as `waitForWorker` does. */
+export const whileHearing = <A, E, R>(hear: HearWorker, work: Effect.Effect<A, E, R>) =>
+  Effect.scoped(Effect.andThen(waitForWorker(hear), work));
+
+/**
+ * Adds a finalizer that a process deadline around the close of the scope is around too. Effect's own
+ * run with the context they were added in, so with the deadlines around the start of a child.
+ */
+export const addChildFinalizer = (
+  finalizer: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>,
+) => Effect.flatMap(Effect.scope, (scope) => Scope.addFinalizerExit(scope, finalizer));
+
 /** A child process, with `hear` when a worker started it. */
 export interface LaunchedChild {
   once(event: "spawn" | "error", listener: () => void): unknown;
@@ -105,17 +119,25 @@ export interface LaunchedChild {
 }
 
 /**
- * For children that no Effect starts. `launched` marks the start of each for the process deadlines
- * around this, from the call that launches it on. `hear` serves `waitForWorker` for all of them.
+ * For children that no Effect starts. `launch` makes the call that starts one, and marks its start
+ * for the process deadlines around this. `hear` serves `waitForWorker` for all of them.
  */
 export const processLaunches = Effect.map(processStartMarker, (begin) => {
   const children: Array<LaunchedChild> = [];
   return {
-    launched: (child: LaunchedChild) => {
+    launch: <Child extends LaunchedChild>(start: () => Child): Child => {
+      // Begins before the call, in which the server can stall with a worker inside the start.
       const end = begin();
-      child.once("spawn", end);
-      child.once("error", end);
-      children.push(child);
+      try {
+        const child = start();
+        child.once("spawn", end);
+        child.once("error", end);
+        children.push(child);
+        return child;
+      } catch (error) {
+        end();
+        throw error;
+      }
     },
     hear: Effect.suspend(() =>
       Effect.forEach(children, ({ hear }) => hear ?? Effect.void, {
@@ -135,7 +157,7 @@ const elapsedMs = Effect.fnUntraced(function* (self: Effect.Effect<unknown>) {
 
 /** Ends once `ms` have passed without a process start of the work under way, with how late it is. */
 const expired = Effect.fnUntraced(function* (deadline: Deadline, ms: number) {
-  const startedAt = yield* Clock.monotonicTimeNanos;
+  const startedAt = deadline.read(yield* Clock.monotonicTimeNanos);
   while (true) {
     yield* deadline.noStart.await;
     const passed = deadline.read(yield* Clock.monotonicTimeNanos) - startedAt;

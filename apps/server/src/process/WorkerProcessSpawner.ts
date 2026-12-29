@@ -38,7 +38,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { processStart, waitForWorker } from "./processDeadline.ts";
+import { addChildFinalizer, processStart, waitForWorker, whileHearing } from "./processDeadline.ts";
 
 const STOP_TREE_TIMEOUT_MS = 30_000;
 
@@ -936,10 +936,6 @@ const logSlowStart = <A, E, R>(
     ),
   );
 
-/** For work that waits for what the worker of `child` tells of it. */
-const whileHearing = <A, E>(child: RemoteChild, work: Effect.Effect<A, E>) =>
-  Effect.scoped(Effect.andThen(waitForWorker(child.connection.hear), work));
-
 const request = (child: RemoteChild, method: string, message: object) => {
   const reply = Effect.callback<void, PlatformError.PlatformError>((resume) => {
     const connection = child.connection;
@@ -965,7 +961,7 @@ const request = (child: RemoteChild, method: string, message: object) => {
       if (connection.replies.delete(seq)) unhold(connection);
     });
   });
-  return whileHearing(child, reply);
+  return whileHearing(child.connection.hear, reply);
 };
 
 const launch = (
@@ -1187,7 +1183,19 @@ const make = Effect.gen(function* () {
       held !== undefined,
       hosted,
     );
-    const child = yield* Effect.acquireRelease(
+    const release = (child: RemoteChild, exit: Exit.Exit<unknown, unknown>) =>
+      // A stopped worker's children were ended by killOrphans, which reports its own failures.
+      (child.connection.stopped === undefined
+        ? request(child, "release", {
+            type: "release",
+            referenced: child.referenced,
+            interrupted: Exit.hasInterrupts(exit),
+            signal: killSignal,
+            forceKillAfterMs,
+          }).pipe(Effect.ignore({ log: "Error" }))
+        : Effect.void
+      ).pipe(Effect.ensuring(Effect.sync(() => forget(child))));
+    const child = yield* Effect.uninterruptibleMask((restore) =>
       logSlowStart(
         processStart(
           hosted === undefined
@@ -1195,21 +1203,11 @@ const make = Effect.gen(function* () {
             : Effect.raceFirst(started, expireUnreportedHost(hosted, command, startLimit)),
         ),
         command,
+      ).pipe(
+        // A command cancelled while its start waits behind others stops waiting.
+        restore,
+        Effect.tap((child) => addChildFinalizer((exit) => release(child, exit))),
       ),
-      (child, exit) =>
-        // A stopped worker's children were ended by killOrphans, which reports its own failures.
-        (child.connection.stopped === undefined
-          ? request(child, "release", {
-              type: "release",
-              referenced: child.referenced,
-              interrupted: Exit.hasInterrupts(exit),
-              signal: killSignal,
-              forceKillAfterMs,
-            }).pipe(Effect.ignore({ log: "Error" }))
-          : Effect.void
-        ).pipe(Effect.ensuring(Effect.sync(() => forget(child)))),
-      // A command cancelled while its start waits behind others stops waiting.
-      { interruptible: true },
     );
 
     const inputSink = (
@@ -1288,7 +1286,7 @@ const make = Effect.gen(function* () {
       }
     });
 
-    const exited = whileHearing(child, Deferred.await(child.exit));
+    const exited = whileHearing(child.connection.hear, Deferred.await(child.exit));
     const handle = ChildProcessSpawner.makeHandle({
       pid: ChildProcessSpawner.ProcessId(child.root?.pid ?? 0),
       exitCode: Effect.flatMap(exited, ([code, signal]) =>

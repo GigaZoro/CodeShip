@@ -322,8 +322,8 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly cwd: string | undefined;
   readonly managedMcpConfig: boolean;
   readonly onStderr: (chunk: string) => void;
-  /** Receives a custom spawn's child; the SDK neither reads its stderr nor drains it before it reports the exit. */
-  readonly onSpawned: (child: ClaudeProbeChild) => void;
+  /** Makes a custom spawn; the SDK neither reads its child's stderr nor drains it before it reports the exit. */
+  readonly launch: <Child extends ClaudeProbeChild>(start: () => Child) => Child;
   readonly spawnVia: "env" | "launcher-thread" | undefined;
 }): ClaudeQueryOptions {
   const spawn =
@@ -336,11 +336,8 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     ...(spawn === undefined
       ? {}
       : {
-          spawnClaudeCodeProcess: (options: ClaudeSpawnOptions) => {
-            const child = spawn(options);
-            input.onSpawned(child);
-            return child;
-          },
+          spawnClaudeCodeProcess: (options: ClaudeSpawnOptions) =>
+            input.launch<ReturnType<typeof spawn>>(() => spawn(options)),
         }),
     persistSession: false,
     pathToClaudeCodeExecutable: input.executablePath,
@@ -595,7 +592,7 @@ const probeClaudeCapabilities = (
     if (!abort.signal.aborted) abort.abort();
   });
   return Effect.gen(function* () {
-    const { hear, launched } = yield* processLaunches;
+    const { hear, launch: launchProcess } = yield* processLaunches;
     yield* waitForWorker(hear);
     const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
     const executablePath = yield* resolveClaudeSdkExecutablePath(
@@ -644,12 +641,13 @@ const probeClaudeCapabilities = (
               managedMcpConfig,
               spawnVia,
               onStderr: appendStderr,
-              onSpawned: (child) => {
-                launched(child);
+              launch: (start) => {
+                const child = launchProcess(start);
                 stderrClosed = new Promise((resolve) =>
                   child.stderr.once("close", () => resolve()),
                 );
                 child.stderr.setEncoding("utf8").on("data", appendStderr);
+                return child;
               },
             }),
             ...launch,

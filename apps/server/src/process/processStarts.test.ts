@@ -370,31 +370,45 @@ describe("windowsStartTurns", () => {
     SpawnWorker.spawnPiped(process.execPath, ["-e", "", "hangs"], {}).on("error", () => {});
   });
 
-  it.effect("the check of a Claude account hears an answer that another start held back", () =>
-    Effect.gen(function* () {
-      const { answer, isRunning, script } = yield* makeAnswering;
+  type ClaudeChild = ReturnType<
+    NonNullable<NonNullable<Parameters<typeof claudeQuery>[0]["options"]>["spawnClaudeCodeProcess"]>
+  >;
+
+  /** The check of a Claude account, whose Claude runs `script` and has answered once `answered` ends. */
+  const checkClaude = (
+    script: string,
+    answered: (child: ClaudeChild, signal: AbortSignal) => Promise<unknown>,
+  ) =>
+    Effect.suspend(() => {
       vi.mocked(claudeQuery).mockImplementationOnce(({ options }) => {
+        const { signal } = options!.abortController!;
         const child = options!.spawnClaudeCodeProcess!({
           command: process.execPath,
           args: ["-e", script],
           env: {},
-          signal: options!.abortController!.signal,
+          signal,
         });
         return {
           initializationResult: async () => {
-            await NodeEvents.EventEmitter.once(child.stdout, "data");
+            await answered(child, signal);
             return { account: { email: "dev@example.com", tokenSource: "oauth" }, commands: [] };
           },
         } as unknown as ReturnType<typeof claudeQuery>;
       });
-      const wait = yield* probeClaudeCapabilities(
+      return probeClaudeCapabilities(
         decodeClaudeSettings({ binaryPath: process.execPath }),
         {},
         undefined,
         false,
-      ).pipe(
-        Effect.provideService(HostProcess.Platform, "win32"),
-        Effect.forkScoped({ startImmediately: true }),
+      );
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+
+  it.effect("the check of a Claude account hears an answer that another start held back", () =>
+    Effect.gen(function* () {
+      const { answer, isRunning, script } = yield* makeAnswering;
+      const wait = yield* Effect.forkScoped(
+        checkClaude(script, ({ stdout }) => NodeEvents.EventEmitter.once(stdout, "data")),
+        { startImmediately: true },
       );
       yield* isRunning;
 
@@ -407,6 +421,152 @@ describe("windowsStartTurns", () => {
 
       assert.include(heard, { email: "dev@example.com" });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(
+    starters.flatMap((starter) => [
+      { ...starter, part: "all", startsInside: true },
+      { ...starter, part: "the end", startsInside: false },
+    ]),
+  )(
+    "a deadline around $part of $starter hears its exit while its worker started another process",
+    ({ spawner, startsInside }) =>
+      Effect.gen(function* () {
+        const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { answer, isRunning, script } = yield* makeAnswering;
+        const scope = yield* Scope.fork(yield* Effect.scope);
+        const answered = yield* Deferred.make<void>();
+        const start = spawn(node(script, quiet)).pipe(Scope.provide(scope));
+        const end = Effect.andThen(Deferred.await(answered), Scope.close(scope, Exit.void));
+        // As Git's and the process runner's do, a start before the deadline had its own.
+        if (!startsInside) yield* timeoutProcessOption("1 hour")(start);
+        const wait = yield* Effect.forkScoped(
+          Effect.andThen(startsInside ? start : Effect.void, end).pipe(
+            Effect.as("ended"),
+            timeoutProcessOption("1 second"),
+          ),
+          { startImmediately: true },
+        );
+        yield* isRunning;
+
+        const heard = yield* hearsLateAnswer({
+          answer: Effect.andThen(answer, Deferred.succeed(answered, undefined)),
+          wait,
+          startAnother: Effect.exit(spawn(hangs)),
+          limit: "1 second",
+        });
+
+        assert.deepEqual(heard, Option.some("ended"));
+      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+  );
+
+  /**
+   * The server's thread is blocked for 30 s while it hands the next start over, which has begun by
+   * then. Answers what lets more time pass.
+   */
+  const stallHandover = Effect.gen(function* () {
+    yield* pausedStartLimit;
+    let now = 0n;
+    const pass = (seconds: number, fireTimers: (fire: () => void) => void) => {
+      const ms = Math.round(seconds * 1_000);
+      now += BigInt(ms) * 1_000_000n;
+      fireTimers(() => vi.advanceTimersByTime(ms));
+    };
+    const { take } = windowsStartTurns;
+    yield* Effect.acquireRelease(
+      Effect.sync(() => [
+        vi.spyOn(process.hrtime, "bigint").mockImplementation(() => now),
+        vi.spyOn(windowsStartTurns, "take").mockImplementationOnce((begin) => {
+          take.call(windowsStartTurns, begin);
+          // Timers that come due meanwhile fire once the thread is free.
+          pass(30, setImmediate);
+        }),
+      ]),
+      (spies) => Effect.sync(() => spies.forEach((spy) => spy.mockRestore())),
+    );
+    return (seconds: number) =>
+      Effect.andThen(
+        Effect.sync(() => pass(seconds, (fire) => fire())),
+        afterMessages,
+      );
+  });
+
+  interface LimitedStart {
+    /** With what the limit asks the worker for before it ends the work. */
+    readonly started: (hear: Effect.Effect<void>) => void;
+    readonly ended: () => void;
+  }
+  // Effect waits for the end of a process group on the server's timers, which stand still here.
+  const alone = node("", { ...quiet, detached: false });
+
+  it.live.each([
+    ...starters.flatMap(({ starter, spawner }) =>
+      [Effect.void, afterMessages].map((before) => ({
+        starter: `${starter} that starts ${before === Effect.void ? "at once" : "later"}`,
+        run: ({ started, ended }: LimitedStart) =>
+          Effect.gen(function* () {
+            const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+            yield* before;
+            yield* spawn(alone);
+            started(Effect.void);
+            return yield* Effect.onInterrupt(Effect.never, () => Effect.sync(ended));
+          }).pipe(Effect.scoped, timeoutProcessOption("25 seconds"), Effect.provide(spawner)),
+      })),
+    ),
+    {
+      starter: "the check of a Claude account",
+      run: ({ started, ended }: LimitedStart) =>
+        checkClaude("", (process, signal) => {
+          const child = process as unknown as ReturnType<typeof SpawnWorker.spawnPiped>;
+          child.once("spawn", () => started(child.hear));
+          signal.addEventListener("abort", ended);
+          return new Promise(() => {});
+        }).pipe(Effect.option, Effect.provide(NodeServices.layer)),
+    },
+  ])("the limit of $starter does not count a stall of the server in the start", ({ run }) =>
+    Effect.gen(function* () {
+      const pass = yield* stallHandover;
+      const started = Promise.withResolvers<Effect.Effect<void>>();
+      const ended = vi.fn(() => started.resolve(Effect.void));
+      yield* Effect.forkScoped(run({ started: started.resolve, ended }), {
+        startImmediately: true,
+      });
+      const hear = yield* Effect.promise(() => started.promise);
+      yield* afterMessages;
+      const hasEnded = Effect.andThen(hear, afterMessages).pipe(
+        Effect.map(() => ended.mock.calls.length > 0),
+      );
+
+      yield* pass(0.05);
+      yield* pass(24.94);
+      assert.isFalse(yield* hasEnded);
+      yield* pass(0.01);
+      assert.isTrue(yield* hasEnded);
+    }).pipe(Effect.scoped, Effect.provide(layerLiftedProcessDeadlines)),
+  );
+
+  it.effect.each(starters)("a start that throws leaves the deadline of $starter", ({ spawner }) =>
+    Effect.gen(function* () {
+      const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+      using _take = vi.spyOn(windowsStartTurns, "take").mockImplementationOnce(() => {
+        throw new Error("refused");
+      });
+      const failed = yield* Deferred.make<void>();
+      const work = yield* Effect.forkScoped(
+        Effect.exit(spawn(node("", quiet))).pipe(
+          Effect.andThen(Deferred.succeed(failed, undefined)),
+          Effect.andThen(Effect.never),
+          Effect.scoped,
+          timeoutProcessOption("1 second"),
+        ),
+        { startImmediately: true },
+      );
+      yield* Deferred.await(failed);
+
+      yield* TestClock.adjust("1 second");
+
+      assert.isTrue(Option.isNone(yield* Fiber.join(work)));
+    }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
   );
 
   /** Runs an agent, and asks its launcher for news while that hangs in the start of another. */
