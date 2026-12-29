@@ -20,7 +20,7 @@ const NotifiedKills = Schema.Record(Schema.String, Schema.String);
 /** Enough to reach the last start past what the server recorded since. */
 const INCIDENT_LIMIT = 20;
 
-/** The servers whose last start followed a kill by a security agent, read again on each connect. */
+/** The servers whose last crash was a kill by a security agent, read again on each connect. */
 const securityKillsAtom = Atom.make((get) =>
   [...get(environmentServerConfigsAtom)].flatMap(([environmentId, { environment }]) => {
     if (environment.capabilities.crashSummary !== true) return [];
@@ -36,7 +36,10 @@ const securityKillsAtom = Atom.make((get) =>
         ),
       ),
     );
-    const kill = summary?.incidents.find(({ type }) => type === "server_start")?.securityKill;
+    // The desktop app can restart its server within seconds of a launch, which explains nothing.
+    const kill = summary?.incidents.find(
+      ({ type, reason }) => type === "server_start" && reason === "crash",
+    )?.securityKill;
     if (kill === undefined) return [];
     const host = get(environmentSummaries.identitiesAtom).find(
       (identity) => identity.environmentId === environmentId,

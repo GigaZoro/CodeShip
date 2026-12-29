@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
@@ -80,9 +81,10 @@ describe("readSecurityKill", () => {
     }),
   );
 
-  it.effect("names nobody when the log cannot be read", () =>
+  it.effect("fails when the log cannot be read, which is not the same as naming nobody", () =>
     Effect.gen(function* () {
-      assert.isUndefined(yield* read([line()], { code: 77 }));
+      const refused = yield* read([line()], { code: 77 }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(refused), "a refused log is no answer");
       const failed = yield* readSecurityKill({
         pids: [APP_PID],
         lastSampleAtMs: Date.parse(LAST_SAMPLE),
@@ -90,15 +92,18 @@ describe("readSecurityKill", () => {
         Effect.provideService(ProcessRunner.ProcessRunner, {
           run: (input) =>
             Effect.fail(
-              new ProcessRunner.ProcessTimeoutError({
+              // A stop signal to the server's process group ends its log reader first.
+              new ProcessRunner.ProcessReadError({
                 command: input.command,
                 argumentCount: input.args.length,
-                timeoutMs: 20_000,
+                stream: "exitCode",
+                cause: new Error("Process interrupted due to receipt of signal: 'SIGTERM'"),
               }),
             ),
         }),
+        Effect.exit,
       );
-      assert.isUndefined(failed);
+      assert.isTrue(Exit.isFailure(failed), "a reader that was stopped is no answer");
     }),
   );
 });

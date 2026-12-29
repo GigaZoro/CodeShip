@@ -48,7 +48,12 @@ import {
   startStallWatcher,
 } from "./crashRecorderProbes.ts";
 import { type CrashStoreLimits, openCrashStore } from "./crashRecorderStore.ts";
-import { type PreviousRun, readSecurityKill } from "./securityKill.ts";
+import {
+  type PreviousRun,
+  readSecurityKill,
+  type SecurityLogUnreadError,
+  SYSTEM_LOG_KEPT_MS,
+} from "./securityKill.ts";
 
 const CRASH_RECORDER_DIRECTORY = "crash-recorder";
 const SAMPLE_INTERVAL = "5 seconds";
@@ -59,6 +64,8 @@ export const DISCONNECT_WINDOW = "2 seconds";
 const SNAPSHOT_WINDOW_MS = 60_000;
 const LARGEST_SNAPSHOTS = 5;
 const MAX_SUMMARY_INCIDENTS = 20;
+/** Asking the system log about one takes seconds, and a crash loop leaves one at each start. */
+const MAX_UNEXPLAINED_CRASHES = 3;
 /** Short-lived children (git, probes) come and go; one this old has settled in the service. */
 const STRAY_PROCESS_AGE_MS = 60_000;
 
@@ -152,6 +159,12 @@ interface RunState {
   readonly stoppedAt?: string | undefined;
 }
 
+/** A start after a crash, and the run the system log has yet to be asked about. */
+interface UnexplainedCrash {
+  readonly started: StoredRecord;
+  readonly run: PreviousRun;
+}
+
 type StoredRecord = Omit<ServerCrashIncident, "type" | "anonBytes" | "fileBytes" | "slabBytes"> & {
   readonly type: ServerCrashIncident["type"] | "snapshot_largest";
   readonly memory: MemoryEvidence | null;
@@ -224,7 +237,7 @@ export interface CrashRecorderOptions {
   /** Looks up on macOS whether a security agent ended the previous run. */
   readonly readSecurityKill?: (
     previous: PreviousRun,
-  ) => Effect.Effect<ServerSecurityKill | undefined>;
+  ) => Effect.Effect<ServerSecurityKill | undefined, SecurityLogUnreadError>;
   /** Started by the service launcher, which restarts it. */
   readonly managed?: boolean;
   readonly launcherPid?: Effect.Effect<number | undefined>;
@@ -277,6 +290,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   const parentPid = options.parentPid ?? process.ppid;
   const runFile = NodePath.join(options.directory, "run.json");
   const stallFile = NodePath.join(options.directory, "stall.json");
+  const unexplainedFile = NodePath.join(options.directory, "unexplained-crashes.json");
   const cgroups = findCgroups(roots);
   const context = yield* Effect.context<never>();
   const runFork = Effect.runForkWith(context);
@@ -357,8 +371,16 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       if (projected !== undefined && index >= 0) summaryRing[index] = projected;
     });
 
+  // The system log takes seconds to answer, and the desktop app can restart a server before that.
+  // What was not answered stays on disk, since the next start sees only that restart.
+  const saveUnexplained = (crashes: ReadonlyArray<UnexplainedCrash>) =>
+    crashes.length === 0
+      ? NodeFSP.rm(unexplainedFile, { force: true })
+      : NodeFSP.writeFile(unexplainedFile, JSON.stringify(crashes), { mode: 0o600 });
+  const readSecurityKill = platform === "darwin" ? options.readSecurityKill : undefined;
+
   // Read what the previous run left before this one writes anything.
-  const crashed = yield* guardAsync(async () => {
+  const unexplained = yield* guardAsync(async () => {
     const previous = await readJson<RunState>(runFile);
     const exitRecord = await readJson<ServerExitRecord>(options.exitFile);
     const exit = exitRecord?.pid === previous?.pid ? exitRecord : undefined;
@@ -401,39 +423,55 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     await store.flush();
     await NodeFSP.rm(stallFile, { force: true });
     await NodeFSP.rm(options.exitFile, { force: true });
+    const crashes: UnexplainedCrash[] = [];
+    if (readSecurityKill !== undefined) {
+      const oldestMs = nowSync() - SYSTEM_LOG_KEPT_MS;
+      const left = (await readJson<ReadonlyArray<UnexplainedCrash>>(unexplainedFile)) ?? [];
+      crashes.push(...left.filter(({ run }) => run.lastSampleAtMs > oldestMs));
+      const lastSampleAtMs = Date.parse(lastSample?.at ?? "");
+      if (
+        reason === "crash" &&
+        previous !== undefined &&
+        started !== undefined &&
+        !Number.isNaN(lastSampleAtMs)
+      ) {
+        // The first ones stay: what began a crash loop explains more than the crashes within it.
+        crashes.splice(MAX_UNEXPLAINED_CRASHES - 1);
+        const pids = [previous.pid, previous.parentPid].filter((id) => id !== undefined);
+        crashes.push({ started, run: { pids, lastSampleAtMs } });
+      }
+      await saveUnexplained(crashes);
+    }
     await NodeFSP.writeFile(
       runFile,
       JSON.stringify({ pid, parentPid, version, bootId } satisfies RunState),
       { mode: 0o600 },
     );
-    const lastSampleAtMs = Date.parse(lastSample?.at ?? "");
-    return reason !== "crash" || previous === undefined || started === undefined
-      ? undefined
-      : Number.isNaN(lastSampleAtMs)
-        ? undefined
-        : {
-            started,
-            run: {
-              pids: [previous.pid, previous.parentPid].filter((id) => id !== undefined),
-              lastSampleAtMs,
-            },
-          };
+    return crashes;
   });
 
-  /** Done once this start names what ended the previous run, or cannot. */
+  /** Done once this start names what ended the runs before it, or cannot. */
   const previousEndRead = yield* Deferred.make<void>();
-  const { readSecurityKill } = options;
-  // The system log takes seconds to answer, which a starting server does not wait for.
-  yield* (
-    platform !== "darwin" || crashed === undefined || readSecurityKill === undefined
-      ? Effect.void
-      : readSecurityKill(crashed.run).pipe(
-          Effect.map((kill) => {
-            if (kill !== undefined) addSecurityKill(crashed.started, kill);
-          }),
-          Effect.ignoreCause({ log: true }),
-        )
-  ).pipe(
+  yield* Effect.gen(function* () {
+    if (readSecurityKill === undefined || !unexplained?.length) return;
+    const unanswered: UnexplainedCrash[] = [];
+    for (const crash of unexplained) {
+      yield* readSecurityKill(crash.run).pipe(
+        Effect.map((kill) => {
+          if (kill !== undefined) addSecurityKill(crash.started, kill);
+        }),
+        Effect.catchCause((cause) => {
+          unanswered.push(crash);
+          return Effect.logWarning("security-kill.log-unread", cause);
+        }),
+      );
+    }
+    if (unanswered.length === unexplained.length) return;
+    yield* guardAsync(async () => {
+      await store.flush();
+      await saveUnexplained(unanswered);
+    });
+  }).pipe(
     Effect.ensuring(Deferred.succeed(previousEndRead, undefined)),
     Effect.forkScoped({ startImmediately: true }),
   );

@@ -95,7 +95,16 @@ describe("startSecurityKillToasts", () => {
     expect(mocks.addToast).toHaveBeenCalledTimes(2);
   });
 
-  it("says nothing of a plain crash, or of a kill before the last start", () => {
+  it("tells of the kill when the server restarted cleanly since", () => {
+    report([
+      { at: "2026-12-29T07:40:51.436Z", type: "server_start", reason: "manual" },
+      killedStart("2026-12-29T07:40:48.463Z"),
+    ]);
+
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("says nothing of a plain crash, or of a kill before the last crash", () => {
     report([
       { at: "2026-12-27T08:00:00.000Z", type: "server_start", reason: "crash" },
       killedStart("2026-12-26T17:26:19.275Z"),

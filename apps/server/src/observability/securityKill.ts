@@ -12,6 +12,9 @@ const LOG_TIMEOUT = "20 seconds";
 const BEFORE_LAST_SAMPLE_MS = 60_000;
 const AFTER_LAST_SAMPLE_MS = 5 * 60_000;
 
+/** How long macOS keeps launchd's lines, with room to spare. */
+export const SYSTEM_LOG_KEPT_MS = 2 * 86_400_000;
+
 /** Every job launchd saw end by a signal another process sent; launchd also kills jobs itself. */
 const KILLED_JOBS = 'processID == 1 AND eventMessage BEGINSWITH "exited due to SIGKILL | sent by "';
 /** Only a plain process name: this text is stored and shown, and a log line can hold paths. */
@@ -46,14 +49,32 @@ export interface PreviousRun {
   readonly lastSampleAtMs: number;
 }
 
+/** The log gave no answer: its reader failed, took too long, or was stopped with the server. */
+export class SecurityLogUnreadError extends Schema.TaggedError<SecurityLogUnreadError>()(
+  "SecurityLogUnreadError",
+  {
+    exitCode: Schema.optional(Schema.NullOr(Schema.Number)),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    const ended = this.exitCode === undefined ? "" : ` (exit code ${this.exitCode})`;
+    return `The macOS system log could not be read${ended}.`;
+  }
+}
+
 /**
  * Whether a security agent killed the previous run, from launchd's lines in the macOS system log.
  * They last about a day and name only the sender, so this runs at the next start and its caller
- * keeps the answer. Undefined when no line says so or the log cannot be read, which is logged.
+ * keeps the answer. Undefined only when the log was read and no line says so.
  */
 export const readSecurityKill = Effect.fn("readSecurityKill")(function* (
   previous: PreviousRun,
-): Effect.fn.Return<ServerSecurityKill | undefined, never, ProcessRunner.ProcessRunner> {
+): Effect.fn.Return<
+  ServerSecurityKill | undefined,
+  SecurityLogUnreadError,
+  ProcessRunner.ProcessRunner
+> {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const seconds = (ms: number) => `@${Math.floor(ms / 1000)}`;
   const output = yield* processRunner
@@ -74,17 +95,9 @@ export const readSecurityKill = Effect.fn("readSecurityKill")(function* (
       // It fails for an account that may not read the log, and a failed group is signalled late.
       detached: false,
     })
-    .pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("security-kill.log-unread", { cause }).pipe(Effect.as(undefined)),
-      ),
-    );
-  if (output === undefined) return undefined;
-  if (output.code !== 0) {
-    // An account that is not an administrator may not read the log.
-    yield* Effect.logWarning("security-kill.log-unread", { code: output.code });
-    return undefined;
-  }
+    .pipe(Effect.mapError((cause) => new SecurityLogUnreadError({ cause })));
+  // An account that is not an administrator may not read the log.
+  if (output.code !== 0) return yield* new SecurityLogUnreadError({ exitCode: output.code });
   for (const text of output.stdout.split("\n")) {
     const line = Option.getOrUndefined(decodeLogLine(text));
     if (line === undefined) continue;

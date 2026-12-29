@@ -20,6 +20,7 @@ import { vi } from "vite-plus/test";
 import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as CrashRecorder from "./CrashRecorder.ts";
 import { type CrashStoreLimits, openCrashStore } from "./crashRecorderStore.ts";
+import { type PreviousRun, SecurityLogUnreadError } from "./securityKill.ts";
 
 const MIB = 1024 * 1024;
 
@@ -610,6 +611,101 @@ describe("CrashRecorder", () => {
           assert.isUndefined(incidents[0]?.securityKill);
           assert.isUndefined(yield* recorder.securityKillSince("1970-01-01T00:00:00.000Z"));
         }
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect.each([
+      ["while the log was read", () => Effect.never],
+      ["together with the log's reader", () => Effect.fail(new SecurityLogUnreadError({}))],
+    ] as const)("asks again at the next start when the server stopped %s", ([, unanswered]) =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        yield* TestClock.adjust("3 seconds");
+        yield* Effect.scoped(
+          start(host, { roots: undefined, pid: 101, readSecurityKill: unanswered }),
+        );
+        yield* TestClock.adjust("1 second");
+        const asked: PreviousRun[] = [];
+        const readSecurityKill = (previous: PreviousRun) =>
+          Effect.sync(() => {
+            asked.push(previous);
+            return KILL;
+          });
+        const next = yield* start(host, { roots: undefined, pid: 102, readSecurityKill });
+
+        const { incidents } = yield* next.summary(10);
+        assert.deepEqual(
+          incidents.map(({ reason, securityKill }) => [reason, securityKill]),
+          [
+            ["restart", undefined],
+            ["crash", KILL],
+            ["unknown", undefined],
+          ],
+        );
+        assert.deepEqual(yield* next.securityKillSince("1970-01-01T00:00:00.000Z"), KILL);
+        yield* Effect.scoped(start(host, { roots: undefined, pid: 103, readSecurityKill }));
+        // The first server never closed, so the third start also follows a crash of its own.
+        assert.deepEqual(
+          asked.map(({ pids }) => pids[0]),
+          [100, 102],
+        );
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("still asks about the first crash after a loop of starts that crashed too", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        for (const pid of [101, 102, 103, 104, 105]) {
+          yield* TestClock.adjust("1 second");
+          yield* start(host, { roots: undefined, pid, readSecurityKill: () => Effect.never });
+        }
+        yield* TestClock.adjust("1 second");
+        const asked: Array<number | undefined> = [];
+        const recorder = yield* start(host, {
+          roots: undefined,
+          pid: 106,
+          readSecurityKill: ({ pids }) =>
+            Effect.sync(() => {
+              asked.push(pids[0]);
+              return undefined;
+            }),
+        });
+
+        yield* recorder.summary(1);
+        // Each question takes the log seconds, so a long loop asks only about these.
+        assert.deepEqual(asked, [100, 101, 105]);
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("stops asking once the log no longer holds the time of the crash", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* Effect.scoped(crashedApp(host));
+        const runFile = NodePath.join(host.directory, "run.json");
+        const { stoppedAt: _, ...killed } = JSON.parse(NodeFS.readFileSync(runFile, "utf8"));
+        write(runFile, JSON.stringify(killed));
+        let reads = 0;
+        const readSecurityKill = () =>
+          Effect.suspend(() => {
+            reads += 1;
+            return Effect.fail(new SecurityLogUnreadError({ exitCode: 77 }));
+          });
+        const restart = (pid: number) =>
+          Effect.scoped(
+            start(host, { roots: undefined, pid, readSecurityKill }).pipe(
+              Effect.flatMap((recorder) => recorder.summary(1)),
+            ),
+          );
+        yield* restart(101);
+        yield* TestClock.adjust("1 day");
+        yield* restart(102);
+        assert.strictEqual(reads, 2);
+        yield* TestClock.adjust("2 days");
+        yield* restart(103);
+
+        assert.strictEqual(reads, 2);
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 
