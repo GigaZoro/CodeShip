@@ -678,9 +678,10 @@ const makeReport = Effect.fnUntraced(function* () {
       process.on("message", ({ isReport }) => {
         if (!isReport) return;
         const children = readFileSync("/proc/self/task/" + process.pid + "/children", "utf8");
-        // One that ended is listed, without a command line, until this process hears of its end.
+        // One that ended is listed, as a zombie, until this process hears of its end. A missing command
+        // line would not tell: one that has only just started has none yet either.
         const running = (children.match(/\\d+/g) ?? []).filter(
-          (pid) => readFileSync("/proc/" + pid + "/cmdline").length > 0,
+          (pid) => !/\\) [ZX]/.test(readFileSync("/proc/" + pid + "/stat", "utf8")),
         );
         writeFileSync("${fifo}", running.length + "\\n");
       });`)}`,
@@ -937,7 +938,8 @@ const startUnread = Effect.fnUntraced(function* ({
   const { spawn } = yield* Scope.provide(buildLauncher, server);
   const channel = yield* Scope.provide(makeChannelPause, server);
   yield* Effect.forkScoped(spawn(command), { startImmediately: true });
-  yield* waitForRunning(yield* report.running);
+  expect(yield* report.running, "how many commands the helper runs").toBe(1);
+  yield* waitForRunning(1);
   if (leave !== undefined) yield* Effect.andThen(leave, ends.heard);
   return { helper, stopServer: Scope.close(server, Exit.void), gone };
 });
