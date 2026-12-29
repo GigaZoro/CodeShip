@@ -1,11 +1,12 @@
 import { EventId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
+  AutoRouteDecision,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -31,13 +32,35 @@ const storesLayer = ProjectionReplay.layer.pipe(
 
 const providerInstanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.5" };
+const otherSelection = { ...modelSelection, model: "gpt-5.5-mini" };
 const at = DateTime.makeUnsafe("2026-12-28T00:00:00.000Z");
+const requiredOptions = [{ id: "reasoningEffort", value: "high" }];
+const reviewOfInstanceId = ProviderInstanceId.make("author");
+const routingConstraints = { minTier: "deep" as const };
+/** The decision of a delegated review that asked for a level of effort and a minimum tier. */
+const reviewRoute: AutoRouteDecision = {
+  version: 1,
+  selection: modelSelection,
+  driver: ProviderDriverKind.make("codex"),
+  entitlement: "codex-plan",
+  decidedAt: "2026-12-27T23:00:00Z",
+  workClass: "delegated",
+  reason: "only_available",
+  alternative: null,
+  observedAt: null,
+  resetsAt: null,
+  inventory: "measured",
+  requiredOptions,
+  reviewOfInstanceId,
+  routingConstraints,
+};
 
 /** An Auto chat whose queued message the server parked, after it waited as `waited` says. */
 const parkedChat = (
   name: string,
   waited: Partial<OrchestrationV2Run> | ReadonlyArray<Partial<OrchestrationV2Run>>,
   createdBy: OrchestrationV2ConversationMessage["createdBy"] = "agent",
+  chat: Partial<OrchestrationV2AppThread> = {},
 ): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const threadId = ThreadId.make(`thread:${name}`);
   const runId = RunId.make(`run:${name}`);
@@ -65,6 +88,7 @@ const parkedChat = (
     settledAt: null,
     lastVisitedAt: null,
     deletedAt: null,
+    ...chat,
   };
   const queued: OrchestrationV2Run = {
     id: runId,
@@ -93,6 +117,8 @@ const parkedChat = (
     occurredAt: at,
     payload,
   });
+  const steps = [waited].flat();
+  const { autoRoute: _route, queueHeldByRepoCap: _line, ...kept } = steps.at(-1) ?? {};
   return [
     {
       id: EventId.make(`event:${name}:thread`),
@@ -122,9 +148,9 @@ const parkedChat = (
         updatedAt: at,
       },
     },
-    ...[waited, { queueHeld: true, queueNeedsAutoRoute: true as const }]
-      .flat()
-      .map((change, step) => runEvent(step, { ...queued, ...change })),
+    ...[...steps, { ...kept, queueHeld: true, queueNeedsAutoRoute: true as const }].map(
+      (change, step) => runEvent(step, { ...queued, ...change }),
+    ),
   ];
 };
 
@@ -247,6 +273,111 @@ it.effect("117 releases readable messages beside damaged ones, which stay held",
           { run: "run:thread", held: 1 },
         ],
       );
+    }).pipe(Effect.provide(storesLayer));
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("116 and 117 together leave each parked child what it asked for, also on rebuild", () =>
+  Effect.gen(function* () {
+    yield* runMigrations({ toCodeShipMigrationInclusive: 115 });
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const root = ThreadId.make("thread:root");
+      const inLine = { queueHeld: true, queueHeldByRepoCap: true } as const;
+      const ownConstraints = { minTier: "frontier" } as const;
+      const child = (
+        name: string,
+        waited: ReadonlyArray<Partial<OrchestrationV2Run>>,
+        createdBy: OrchestrationV2ConversationMessage["createdBy"] = "agent",
+        chat: Partial<OrchestrationV2AppThread> = {},
+      ) =>
+        parkedChat(name, waited, createdBy, {
+          autoRouteOwnerRunId: RunId.make("run:root"),
+          lineage: { parentThreadId: root, relationshipToParent: "subagent", rootThreadId: root },
+          ...chat,
+        });
+      // The server moved each to another account, which dropped its decision.
+      const switched = [{ ...inLine, autoRoute: reviewRoute }, inLine];
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          ...parkedChat("root", {}),
+          ...child("named", [inLine]),
+          ...child("named-typed", [inLine], "user"),
+          ...child("auto", [{ ...inLine, autoRoute: reviewRoute }]),
+          ...child("auto-switched", switched),
+          ...child("auto-switched-typed", switched, "user"),
+          ...child("auto-behind-a-turn", [{ autoRoute: reviewRoute }, {}]),
+          ...child("own-constraints", [
+            { ...inLine, autoRoute: reviewRoute },
+            { ...inLine, queueRoutingConstraints: ownConstraints },
+          ]),
+          // Someone gave it another model by name after its Auto decision.
+          ...child("auto-then-named", [
+            { ...inLine, autoRoute: reviewRoute },
+            { ...inLine, modelSelection: otherSelection },
+          ]),
+          // A setting changed by a command, such as its place in the queue, is no other pick.
+          ...child("auto-then-moved", switched),
+        ],
+      });
+      yield* sql`UPDATE orchestration_events SET command_id = 'command:' || event_id
+        WHERE event_id IN ('event:auto-then-named:run-1', 'event:auto-then-moved:run-1')`;
+
+      yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+
+      const readRuns = Effect.forEach(
+        [
+          "named",
+          "named-typed",
+          "auto",
+          "auto-switched",
+          "auto-switched-typed",
+          "auto-behind-a-turn",
+          "own-constraints",
+          "auto-then-named",
+          "auto-then-moved",
+        ],
+        (name) =>
+          store.getThreadRecords(ThreadId.make(`thread:${name}`), ["runs"]).pipe(
+            Effect.map(({ runs: [run] }) => ({
+              name,
+              held: run?.queueHeld,
+              inLine: run?.queueHeldByRepoCap,
+              needsRoute: run?.queueNeedsAutoRoute,
+              constraints: run?.queueRoutingConstraints,
+              request: run?.queueRouteRequest,
+            })),
+          ),
+      );
+      const asked = {
+        needsRoute: true,
+        constraints: routingConstraints,
+        request: { requiredOptions, reviewOfInstanceId },
+      } as const;
+      const named = { needsRoute: undefined, constraints: undefined, request: undefined };
+      const runs = [
+        { name: "named", held: true, inLine: true, ...named },
+        { name: "named-typed", held: true, inLine: undefined, ...named },
+        { name: "auto", held: true, inLine: true, ...asked },
+        { name: "auto-switched", held: true, inLine: true, ...asked },
+        { name: "auto-switched-typed", held: true, inLine: undefined, ...asked },
+        { name: "auto-behind-a-turn", held: false, inLine: undefined, ...asked },
+        {
+          name: "own-constraints",
+          held: true,
+          inLine: true,
+          ...asked,
+          constraints: ownConstraints,
+        },
+        { name: "auto-then-named", held: true, inLine: undefined, ...named, needsRoute: true },
+        { name: "auto-then-moved", held: true, inLine: true, ...asked },
+      ];
+      assert.deepEqual(yield* readRuns, runs);
+
+      const replay = yield* ProjectionReplay.ProjectionReplay;
+      assert.isTrue((yield* replay.rebuild).valid);
+      assert.deepEqual(yield* readRuns, runs);
     }).pipe(Effect.provide(storesLayer));
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import { readServerParking } from "../serverParkedRuns.ts";
+import { patchParkedRun, readParkedRunHistory } from "../serverParkedRuns.ts";
 
 // Subagents and forks copied the run that owns their source's Auto route. That run is not theirs, so
 // a child on a named model counted as Auto without a route, and was parked when its slot came.
@@ -25,7 +25,6 @@ export default Effect.gen(function* () {
       )
     END
   `;
-  const undecided: Array<string> = [];
   for (const { threadId, relationship, parentThreadId } of foreign) {
     // A fork keeps its source's Auto pick and gets a route of its own. A subagent's model was named.
     const withoutOwner =
@@ -58,54 +57,25 @@ export default Effect.gen(function* () {
     `;
     if (relationship === "fork") continue;
 
-    const parked = yield* sql<{ readonly runId: string; readonly named: number | null }>`
-      SELECT run.run_id AS "runId", (
-        SELECT 1 FROM orchestration_events created
-        WHERE created.aggregate_kind = 'thread' AND created.stream_id = run.thread_id
-          AND created.event_type = 'run.created' AND +created.application_event_version = 2
-          AND CASE WHEN json_valid(created.payload_json) THEN
-            json_extract(created.payload_json, '$.id') = run.run_id
-            AND json_type(created.payload_json, '$.autoRoute') IS NULL
-            AND json_type(created.payload_json, '$.queueNeedsAutoRoute') IS NULL
-            AND json_type(created.payload_json, '$.queueRoutingConstraints') IS NULL
-            AND json_extract(created.payload_json, '$.modelSelection.quotaAwareAuto') IS NOT 1
-            AND json_extract(created.payload_json, '$.modelSelection')
-              = json_extract(run.payload_json, '$.modelSelection')
-          END
-      ) AS named
-      FROM orchestration_v2_projection_runs run
-      WHERE run.thread_id = ${threadId} AND run.status = 'queued'
-        AND CASE WHEN json_valid(run.payload_json) THEN
-          json_extract(run.payload_json, '$.startedAt') IS NULL
-          AND json_extract(run.payload_json, '$.queueHeld') IS 1
-          AND json_extract(run.payload_json, '$.queueNeedsAutoRoute') IS 1
+    const parked = yield* sql<{ readonly runId: string }>`
+      SELECT run_id AS "runId" FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${threadId} AND status = 'queued'
+        AND CASE WHEN json_valid(payload_json) THEN
+          json_extract(payload_json, '$.startedAt') IS NULL
+          AND json_extract(payload_json, '$.queueHeld') IS 1
+          AND json_extract(payload_json, '$.queueNeedsAutoRoute') IS 1
         END
     `;
-    for (const { runId, named } of parked) {
-      const parking =
-        named === null ? null : yield* readServerParking({ runId, threadId, parentThreadId });
-      if (parking === null) {
-        undecided.push(runId);
-        continue;
-      }
-      // Back in the line it was parked from, whose queue still asks for a slot before it starts.
-      const backInLine = sql`json_set(
-        json_remove(payload_json, '$.queueNeedsAutoRoute'), '$.queueHeldByRepoCap', json('true')
-      )`;
-      yield* sql`
-        UPDATE orchestration_events SET payload_json = ${backInLine}
-        WHERE sequence = ${parking.sequence}
-      `;
-      yield* sql`
-        UPDATE orchestration_v2_projection_runs SET payload_json = ${backInLine}
-        WHERE run_id = ${runId}
-      `;
+    for (const { runId } of parked) {
+      const history = yield* readParkedRunHistory({ runId, threadId, parentThreadId });
+      // Migration 117 looks at every other run, and names those that stay held.
+      if (!history?.parking || !history.named) continue;
+      yield* patchParkedRun(runId, history.sequence, {
+        queueNeedsAutoRoute: null,
+        // Back in the line it was parked from, whose queue still asks for a slot before it starts.
+        // A message a person typed waits for them, and then starts on the named model.
+        ...(history.typed ? {} : { queueHeldByRepoCap: true }),
+      });
     }
-  }
-  if (undecided.length > 0) {
-    yield* Effect.logWarning(
-      "Queued subagent runs stay held: their history does not show whether they asked for Auto",
-      { runIds: undecided },
-    );
   }
 });
