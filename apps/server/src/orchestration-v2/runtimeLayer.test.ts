@@ -55,7 +55,11 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
-import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
+import {
+  type DispatchRecorder,
+  evidenceKey,
+  makeDispatchRecorder,
+} from "./StopDecisionEvidence.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import { autoQuotaAccountBinding, autoQuotaEntitlementKey } from "./autoQuotaCapacity.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
@@ -65,6 +69,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
 import {
   limitFailoverCommand,
+  limitFailoverDecision,
   limitRecoveryCommand,
   resetResumeCommand,
 } from "./LimitRecoveryDecision.ts";
@@ -19829,6 +19834,69 @@ it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (
   );
 });
 
+const settleReplayRun = Effect.fnUntraced(function* (
+  target: OrchestrationV2Run,
+  status: "completed" | "failed" | "cancelled" | "superseded" | "interrupted",
+) {
+  const { threadId } = target;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const events = yield* EventSink.EventSinkV2;
+  const current = yield* orchestrator.getThreadProjection(threadId);
+  const attempt = current.attempts.find((row) => row.id === target.activeAttemptId);
+  assert.isDefined(attempt);
+  const settledAt = yield* DateTime.now;
+  yield* events.write({
+    events: [
+      {
+        id: EventId.make(`recovery:replay:${target.id}:${status}`),
+        type: "run-attempt.updated",
+        threadId,
+        runId: target.id,
+        occurredAt: settledAt,
+        payload: { ...attempt, status, completedAt: settledAt },
+      },
+      {
+        id: EventId.make(`recovery:replay-run:${target.id}:${status}`),
+        type: "run.updated",
+        threadId,
+        runId: target.id,
+        occurredAt: settledAt,
+        payload: {
+          ...target,
+          status: status === "completed" ? "completed" : "failed",
+          completedAt: settledAt,
+        },
+      },
+    ],
+  });
+});
+
+const expectStopReplay = Effect.fnUntraced(function* (
+  source: RunId,
+  classification: "unknown" | "failed_attempt" | "recovered",
+  decisions = 1,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  assert.deepEqual(
+    yield* sql`SELECT classification, decisions, attributable_lost_tokens
+      FROM usage_stop_replay WHERE source_key = ${evidenceKey(source)}`,
+    [{ classification, decisions, attributable_lost_tokens: null }],
+  );
+});
+
+const pruneReplayEvents = Effect.fnUntraced(function* (source: RunId) {
+  const sql = yield* SqlClient.SqlClient;
+  const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+  yield* maintenance.pruneEventStore();
+  yield* TestClock.adjust("2 days");
+  yield* maintenance.pruneEventStore();
+  assert.isEmpty(
+    yield* sql`SELECT 1 FROM usage_stop_decisions d
+      JOIN orchestration_events e ON e.sequence = d.attempt_sequence
+      WHERE d.source_key = ${evidenceKey(source)}`,
+  );
+});
+
 const RESUMABLE_STOPS = [
   "interrupted",
   "interactive_tool_limit",
@@ -20808,23 +20876,10 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           ]);
           yield* checkSteerIndex;
         }
-        const checkReplay = Effect.gen(function* () {
-          assert.deepEqual(
-            yield* sql`SELECT classification, decisions, attributable_lost_tokens
-          FROM usage_stop_replay WHERE source_key = ${evidenceKey(source.id)}`,
-            [
-              {
-                classification: failedTurn
-                  ? "failed_attempt"
-                  : held || missed
-                    ? "recovered"
-                    : "unknown",
-                decisions: 1,
-                attributable_lost_tokens: null,
-              },
-            ],
-          );
-        });
+        const checkReplay = expectStopReplay(
+          source.id,
+          failedTurn ? "failed_attempt" : held || missed ? "recovered" : "unknown",
+        );
         yield* checkReplay;
         const upgrade = Effect.gen(function* () {
           assert.deepEqual(yield* runMigrations({ toCodeShipMigrationInclusive: lineageId }), [
@@ -20833,14 +20888,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           yield* checkSteerIndex;
         });
         if (lostAck || scenario === "replay-missed-disabled") yield* upgrade;
-        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
-        yield* maintenance.pruneEventStore();
-        yield* TestClock.adjust("2 days");
-        yield* maintenance.pruneEventStore();
-        assert.isEmpty(
-          yield* sql`SELECT 1 FROM usage_stop_decisions d
-          JOIN orchestration_events e ON e.sequence = d.attempt_sequence`,
-        );
+        yield* pruneReplayEvents(source.id);
         if (scenario === "replay-legacy") {
           yield* upgrade;
           assert.deepEqual(yield* sql`SELECT classification FROM usage_stop_replay`, [
@@ -20855,6 +20903,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             threadId,
             commandId: CommandId.make("delete:replay"),
           });
+          const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
           yield* maintenance.purgeDeletedThread(threadId);
           assert.deepEqual(yield* sql`SELECT classification FROM usage_stop_replay`, [
             { classification: "unknown" },
@@ -22248,57 +22297,15 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       }
       if (scenario === "resume-failover") {
         // The stop replays from its persisted decisions: a refused route and the accepted retry.
-        const sql = yield* SqlClient.SqlClient;
-        const replay = (classification: string) =>
-          Effect.gen(function* () {
-            assert.deepEqual(
-              yield* sql`SELECT classification, decisions, attributable_lost_tokens
-                FROM usage_stop_replay WHERE source_key = ${evidenceKey(run.id)}`,
-              [{ classification, decisions: 2, attributable_lost_tokens: null }],
-            );
-          });
-        const settle = (
-          target: (typeof after.runs)[number],
-          status: "completed" | "failed" | "cancelled" | "superseded" | "interrupted",
-        ) =>
-          Effect.gen(function* () {
-            const current = yield* orchestrator.getThreadProjection(threadId);
-            const attempt = current.attempts.find((row) => row.id === target.activeAttemptId)!;
-            const settledAt = yield* DateTime.now;
-            yield* events.write({
-              events: [
-                {
-                  id: EventId.make(`recovery:replay:${target.id}:${status}`),
-                  type: "run-attempt.updated",
-                  threadId,
-                  runId: target.id,
-                  occurredAt: settledAt,
-                  payload: { ...attempt, status, completedAt: settledAt },
-                },
-                {
-                  id: EventId.make(`recovery:replay-run:${target.id}:${status}`),
-                  type: "run.updated",
-                  threadId,
-                  runId: target.id,
-                  occurredAt: settledAt,
-                  payload: {
-                    ...target,
-                    status: status === "completed" ? "completed" : "failed",
-                    completedAt: settledAt,
-                  },
-                },
-              ],
-            });
-          });
         const continuation = after.runs.find((row) => row.automaticContinuationOfRunId === run.id)!;
-        yield* replay("unknown");
+        yield* expectStopReplay(run.id, "unknown", 2);
         // Ended attempts prove nothing about the account they ran on.
         for (const status of ["cancelled", "superseded", "interrupted"] as const) {
-          yield* settle(continuation, status);
-          yield* replay("unknown");
+          yield* settleReplayRun(continuation, status);
+          yield* expectStopReplay(run.id, "unknown", 2);
         }
-        yield* settle(continuation, "failed");
-        yield* replay("failed_attempt");
+        yield* settleReplayRun(continuation, "failed");
+        yield* expectStopReplay(run.id, "failed_attempt", 2);
         // Later work on the thread is a changed request, so its completion recovers nothing.
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -22314,14 +22321,11 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         const changed = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
           (row) => String(row.userMessageId) === "recovery:changed-request",
         )!;
-        yield* settle(changed, "completed");
-        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
-        yield* maintenance.pruneEventStore();
-        yield* TestClock.adjust("2 days");
-        yield* maintenance.pruneEventStore();
-        yield* replay("failed_attempt");
-        yield* settle(continuation, "completed");
-        yield* replay("recovered");
+        yield* settleReplayRun(changed, "completed");
+        yield* pruneReplayEvents(run.id);
+        yield* expectStopReplay(run.id, "failed_attempt", 2);
+        yield* settleReplayRun(continuation, "completed");
+        yield* expectStopReplay(run.id, "recovered", 2);
         const projection = yield* orchestrator.getThreadProjection(threadId);
         const steer = projection.turnItems.find((item) => item.type === "user_message")!;
         assert(continuation.rootNodeId !== null);
@@ -22349,7 +22353,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             },
           ],
         });
-        yield* replay("unknown");
+        yield* expectStopReplay(run.id, "unknown", 2);
       }
     }),
   );
@@ -23113,7 +23117,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       ),
     ),
   );
-  it.layer(layerTest.pipe(Layer.provide(routingLayer)))(
+  const routedRuntime = layerTest.pipe(Layer.provide(routingLayer));
+  it.layer(routedRuntime)(
     "usage-limit failover, queued wake-ups, Auto routing with queued runs, and limitRecovery lifecycle (AB#14880)",
     (it) => {
       beforeEach(() => {
@@ -23369,9 +23374,9 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       });
       /** Dispatches the way clients and server senders do: the account is chosen before admission. */
       const dispatchRouted = Effect.fnUntraced(
-        function* (command: OrchestrationV2Command) {
+        function* (command: DispatchCommand, recorder?: DispatchRecorder) {
           const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.dispatch(command);
+          yield* threads.dispatch(command, recorder);
         },
         Effect.provide(
           ThreadManagementService.layer.pipe(
@@ -24022,6 +24027,23 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           }),
       );
 
+      const awaitQueuedStart = Effect.fnUntraced(function* (waiting: OrchestrationV2Run) {
+        const { event } = yield* (yield* EventSink.EventSinkV2)
+          .stream({ threadId: waiting.threadId, afterSequence: 0, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === waiting.id &&
+                event.payload.status === "starting",
+            ),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+        assert.ok(event.type === "run.updated");
+        return event;
+      });
+
       const ownTask = ScheduledTaskId.make("sched:ab18307-own");
       const otherTask = ScheduledTaskId.make("sched:ab18307-other");
       const taskSend = {
@@ -24090,7 +24112,66 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           );
           assert.equal(thread.limitRecovery?.runId, failedRun.id);
           assert.isTrue(thread.limitRecovery?.autoResume);
-        }),
+
+          const sql = yield* SqlClient.SqlClient;
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const [candidate] = yield* store.getLimitRecoveryCandidates({
+            threadId,
+            now,
+            autoResume: true,
+            snooze: false,
+            waiting: true,
+          });
+          assert.isDefined(candidate);
+          assert.equal(candidate.latestRunId, failedRun.id);
+          const { command, evidence } = limitFailoverDecision({
+            thread: candidate,
+            settings: { ...DEFAULT_SERVER_SETTINGS, ...accountSettings },
+            providers: yield* readProviders,
+            workspaceFunding: new Map([[row.roomOn, "included"]]),
+            recordedLimits,
+            mcpSignInsNeeded: new Map(),
+            nowMs,
+          });
+          assert.ok(command);
+          yield* dispatchRouted(
+            command,
+            makeDispatchRecorder(
+              {
+                source: failedRun.id,
+                heldAttempt: candidate.heldAttemptId,
+                command,
+                evidence,
+                nowMs,
+              },
+              sql,
+            ),
+          );
+          const moved = yield* orchestrator.getThreadProjection(threadId);
+          const continuation = moved.runs.find(
+            (run) => run.automaticContinuationOfRunId === failedRun.id,
+          );
+          assert.isDefined(continuation);
+          assert.equal(continuation.providerInstanceId, row.roomOn);
+          assert.equal(continuation.status, "starting");
+          const waiting = runs[1]!;
+          assert.equal(moved.runs.find((run) => run.id === waiting.id)?.status, "queued");
+
+          yield* expectStopReplay(failedRun.id, "unknown");
+          const failed = row.id === "queued-before-the-stop";
+          yield* settleReplayRun(continuation, failed ? "failed" : "completed");
+          if (failed) {
+            // Finishing the waiting message cannot recover the failed continuation.
+            const event = yield* awaitQueuedStart(waiting);
+            yield* settleReplayRun(event.payload, "completed");
+          }
+          const expected = failed ? "failed_attempt" : "recovered";
+          yield* expectStopReplay(failedRun.id, expected);
+          yield* pruneReplayEvents(failedRun.id);
+          yield* expectStopReplay(failedRun.id, expected);
+        }).pipe(Effect.scoped, Effect.provide(Layer.fresh(routedRuntime))),
       );
 
       it.effect("a task's next occurrence replaces its own stopped run on another account", () =>
@@ -24374,19 +24455,9 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               (run) => run.userMessageId === MessageId.make(`${threadId}:wake`),
             );
             // Nothing advances the clock here: the first proof starts the queue at once.
-            const started = yield* (yield* EventSink.EventSinkV2)
-              .stream({ threadId, afterSequence: 0, eventType: "run.updated" })
-              .pipe(
-                Stream.filter(
-                  ({ event }) =>
-                    event.type === "run.updated" &&
-                    event.payload.id === held?.id &&
-                    event.payload.status === "starting",
-                ),
-                Stream.runHead,
-                Effect.map(Option.getOrThrow),
-              );
-            assert.equal(started.event.providerInstanceId, claudeInstanceId);
+            assert.isDefined(held);
+            const started = yield* awaitQueuedStart(held);
+            assert.equal(started.providerInstanceId, claudeInstanceId);
             assert.deepEqual(fundingProbes, [claudeInstanceId]);
           }),
       );
