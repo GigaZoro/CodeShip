@@ -38368,6 +38368,87 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect.each(["await_task", "pending steer"] as const)(
+    "preserves closed wake usage at the deadline with %s",
+    (scenario) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWorkflowHarness;
+          yield* startWaitingTurn(harness, "attempt-before-wake-deadline");
+          yield* harness.offerAndWait(wakeTaskStarted);
+          yield* harness.offerAndWait(turnOneResult);
+          yield* harness.awaitTerminal(1);
+          yield* harness.offerAndWait(wakeNotification);
+          yield* harness.offerAndWait(wakeTurnInit);
+          const input = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-wake-deadline"),
+            text: "Background task completed.",
+            attachments: [],
+            providerTurnOrdinal: 2,
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+          });
+          yield* harness.runtime.startTurn(input);
+          if (scenario === "await_task") {
+            const wait = yield* openNativeTaskWait(harness);
+            yield* wait.launched("Workflow", WORKFLOW_TOOL_USE_ID, workflowLaunchResponse);
+            assert.isFalse((yield* wait.awaitTask(WORKFLOW_TASK_ID)).isError);
+          } else {
+            const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeTurnId: `turn:${input.attemptId}`,
+            });
+            for (const id of ["first", "second"]) {
+              yield* harness.runtime.steerTurn({
+                threadId: harness.threadId,
+                runId: input.runId,
+                providerThread: harness.providerThread,
+                providerTurnId,
+                message: {
+                  createdBy: "user",
+                  creationSource: "web",
+                  messageId: MessageId.make(`wake-steer-${id}`),
+                  text: `Check the ${id} build.`,
+                  attachments: [],
+                },
+              });
+            }
+          }
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...makeResultFrame({
+                uuid: "wake-deadline-result",
+                result: "Checked.",
+                usage: { ...zeroUsage, input_tokens: 900, output_tokens: 90 },
+              }),
+              ...(scenario === "pending steer" ? { user_message_uuid: harness.promptUuid(1) } : {}),
+            }),
+          );
+          assert.lengthOf(harness.terminalEvents(), 1);
+          yield* TestClock.adjust("2 minutes");
+          yield* harness.awaitTerminal(2);
+          assert.equal(harness.terminalEvents()[1]?.status, "completed");
+          assert.deepInclude(settledUsage(harness.events).at(-1), {
+            usageStatus: "partial",
+            inputTokens: 900,
+            outputTokens: 90,
+          });
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+  );
+
   it.effect("keeps a wake run going while Claude reads a steer sent during it", () =>
     Effect.scoped(
       Effect.gen(function* () {

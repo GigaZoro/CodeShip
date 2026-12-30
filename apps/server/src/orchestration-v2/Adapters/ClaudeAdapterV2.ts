@@ -12480,9 +12480,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   threadDisposition,
                 };
           const held = input.context.heldResult;
-          if (held !== undefined && input.result !== held.result && !input.noNativeTurn) {
+          if (held !== undefined && input.result !== held.result) {
             addPriorSegment(input.context, held);
             input.context.heldResult = undefined;
+          }
+          if (input.noNativeTurn) {
+            // Only the open stream can belong to another run. Closed results belong to this one.
+            input.context.segmentUsage.clear();
+            input.context.streamUsage = null;
           }
           const segment = input.context.heldResult?.segment ?? input.context.segmentUsage;
           const ledger =
@@ -12510,10 +12515,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     input.context.subagentsByTaskId.size > 0 ||
                       input.context.subagentsByToolUseId.size > 0,
                     input.status,
-                    input.noNativeTurn ? [] : input.context.priorSegmentUsage,
-                    input.noNativeTurn
-                      ? {}
-                      : { segment, rootModels: input.context.rootModels, ledger },
+                    input.context.priorSegmentUsage,
+                    { segment, rootModels: input.context.rootModels, ledger },
                   ),
                 },
               }),
