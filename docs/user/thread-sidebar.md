@@ -793,6 +793,10 @@ deleted. A subagent that is pinned, snoozed, set to **Never**, or still working,
 waiting on you or running background work stays active. A settled subagent its parent picks
 up again returns to the active list.
 
+A result can arrive after a chat settled and its worktree was removed. The chat then stays settled:
+the result is added to its history, and no turn starts. If the work failed or was stopped, the chat
+is also marked unread. Send a message to continue the chat.
+
 A settled thread says why it settled: by you, by its agent, after no activity, when its pull
 request closed, after handing back its result, or when its agent-started work finished. On web and
 desktop the reason shows in its hover card and in the thread's status line; on mobile, at the top
