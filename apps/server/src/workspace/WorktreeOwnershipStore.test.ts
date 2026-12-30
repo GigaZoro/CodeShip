@@ -14,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { runMigrations } from "../persistence/Migrations.ts";
 import {
   CODESHIP_WORKTREE_OWNERS_V1,
+  RELEASING_WORKSPACES_SQL,
   WorktreeOwnershipStore,
   encodeRequest,
   findCaseVariantWorkspaceInDatabase,
@@ -1075,4 +1076,14 @@ it.live(
       });
       assert.isNull((yield* store.getWorkspace(wtHeld))?.holdReason);
     }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
+);
+
+it.effect("finds the worktrees in release through the index", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const plan = yield* sql.unsafe<{ readonly detail: string }>(
+      `EXPLAIN QUERY PLAN ${RELEASING_WORKSPACES_SQL}`,
+    );
+    assert.include(plan.map(({ detail }) => detail).join("\n"), "workspaces_state_idx");
+  }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );
