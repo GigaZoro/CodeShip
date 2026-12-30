@@ -63,6 +63,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           fetch-depth: 0
@@ -74,6 +78,14 @@ jobs:
           WINDOWS_DIAGNOSTICS_TOKEN: ${{ github.token }}
           WINDOWS_DIAGNOSTICS_JOB: Windows ${{ matrix.part }}
         run: ./.github/scripts/windows-stall-sampler.ps1 -Mode Start
+
+      # A test that reads the checkout's history then fails here and not first on main.
+      - name: Match the refs of the run on the push
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          BEFORE: ${{ inputs.base }}
+        run: node .github/scripts/align-windows-check-refs.cjs $env:BEFORE
 
       # setup-vp's own cache restores a Linux-shaped store on Windows, which is
       # slower than no cache (see #7975). Cache pnpm's Windows store directly.
@@ -142,7 +154,7 @@ jobs:
           Write-Output "::notice title=Windows landing observations::$($json.Replace('%', '%25'))"
 
       - name: Publish Windows stall diagnostics
-        if: always()
+        if: always() && hashFiles('.github/scripts/windows-stall-report.cjs') != ''
         continue-on-error: true
         timeout-minutes: 2
         shell: pwsh

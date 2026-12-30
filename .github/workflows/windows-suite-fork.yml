@@ -40,6 +40,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           sparse-checkout: |
             /*
@@ -85,7 +89,7 @@ jobs:
         run: vp test run --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
       - name: Publish Windows stall diagnostics
-        if: always()
+        if: always() && hashFiles('.github/scripts/windows-stall-report.cjs') != ''
         continue-on-error: true
         timeout-minutes: 2
         shell: pwsh
@@ -105,6 +109,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           sparse-checkout: |
             /*
@@ -156,7 +164,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Publish Windows stall diagnostics
-        if: always()
+        if: always() && hashFiles('.github/scripts/windows-stall-report.cjs') != ''
         continue-on-error: true
         timeout-minutes: 2
         shell: pwsh
@@ -175,6 +183,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           # Depth 2 brings HEAD^1 for uiSlotLimits.test.ts cap ratcheting.
           fetch-depth: 2
@@ -219,7 +231,7 @@ jobs:
         run: vp run --filter @t3tools/web test
 
       - name: Publish Windows stall diagnostics
-        if: always()
+        if: always() && hashFiles('.github/scripts/windows-stall-report.cjs') != ''
         continue-on-error: true
         timeout-minutes: 2
         shell: pwsh
@@ -238,6 +250,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           sparse-checkout: |
             /*
@@ -306,7 +322,7 @@ jobs:
           if ($failed.Count -gt 0) { throw "Tests failed on Windows in: $($failed -join ', ')" }
 
       - name: Publish Windows stall diagnostics
-        if: always()
+        if: always() && hashFiles('.github/scripts/windows-stall-report.cjs') != ''
         continue-on-error: true
         timeout-minutes: 2
         shell: pwsh
