@@ -277,7 +277,12 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
         "wrong review task",
       );
-      expect(calls).toEqual([expect.objectContaining({ request, worktree: projectRoot })]);
+      const untagged = { ...request, item: `commit:${request.head.slice(0, 12)}` };
+      yield* read(untagged);
+      expect(calls).toEqual([
+        expect.objectContaining({ request, worktree: projectRoot }),
+        expect.objectContaining({ request: untagged, worktree: projectRoot }),
+      ]);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );

@@ -530,6 +530,7 @@ const environmentLandingReviewCommand = Command.make("landing-review", {
               ),
             )
             .pipe(
+              Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
               Effect.flatMap(HttpClientResponse.filterStatusOk),
               Effect.flatMap(HttpClientResponse.schemaBodyJson(PeerLandingDecision)),
               Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(16384)),
