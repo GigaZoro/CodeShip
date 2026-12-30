@@ -6,6 +6,8 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
+for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
+
 const SCRIPT = path.join(__dirname, "align-windows-check-refs.cjs");
 const CHECK_BRANCH = "landing-win-check/3f243164";
 
@@ -18,9 +20,6 @@ function fixture(t) {
     GIT_CONFIG_GLOBAL: path.join(root, "none"),
     GIT_CONFIG_NOSYSTEM: "1",
   };
-  for (const name of Object.keys(env)) {
-    if (/^GIT_(?!CONFIG_)/i.test(name)) delete env[name];
-  }
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
   const origin = path.join(root, "origin");
   git(root, "init", "--quiet", "-b", "main", origin);
