@@ -505,6 +505,8 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           cachedTestTasks(JSON.stringify(request), undefined, "linux")["test-cache"]!
             .dependsOn! as Keys,
         );
+        const printed: string[] = [];
+        const reports = attempts.map(report);
         const expected =
           attempts.map(report).join("") +
           (landing
@@ -518,6 +520,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           platform,
           (limit) =>
             Effect.gen(function* () {
+              assert.deepStrictEqual(printed, reports.slice(0, reports.length - attempts.length));
               const attempt = attempts.shift()!;
               assert.strictEqual(limit, attempt.limit);
               const requested = JSON.parse(yield* fs.readFileString(requestFile));
@@ -526,6 +529,11 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
               return { ok: false, output: report(attempt) };
             }).pipe(Effect.orDie),
           { landing },
+        ).pipe(
+          Effect.provideService(Console.Console, {
+            ...globalThis.console,
+            log: (line: string) => void printed.push(line + "\n"),
+          } as Console.Console),
         );
         assert.deepStrictEqual(attempts, []);
         assert.deepStrictEqual(result, { ok: false, output: expected, cache: counts });
@@ -548,9 +556,11 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           uncached: ["packages/shared/a.test.ts"],
         };
         const [first, second] = cachedTestTasks(JSON.stringify(request))["test-cache"]!.dependsOn!;
+        const log = vi.fn();
         let runs = 0;
         const result = yield* runTestGroups(cache, requestFile, request, 1, "darwin", () =>
           Effect.gen(function* () {
+            expect(log).not.toHaveBeenCalled();
             const retry = runs++ > 0;
             const requested = JSON.parse(yield* fs.readFileString(requestFile));
             assert.deepStrictEqual(requested.completed, retry ? [first] : []);
@@ -560,8 +570,10 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
               NodePath.join(version, "last-summary.json"),
               JSON.stringify({ tasks }),
             );
-            return { ok, output: "", slept: !ok };
+            return { ok, output: "slept", slept: !ok };
           }).pipe(Effect.orDie),
+        ).pipe(
+          Effect.provideService(Console.Console, { ...globalThis.console, log } as Console.Console),
         );
         assert.deepStrictEqual([runs, result.ok], [2, passes]);
       }).pipe(Effect.provide(NodeServices.layer)),
