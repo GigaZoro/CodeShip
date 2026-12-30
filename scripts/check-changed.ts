@@ -1474,6 +1474,7 @@ const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: stri
     "scripts/command-arguments.test.ts",
     (file) => isRepositoryCommandSource(file) || isRepositoryCommandManifest(file),
   ],
+  ["scripts/machine-bash-tests.test.ts", (file) => CODE.test(file) && !isReferenceRepoPath(file)],
   ["scripts/testkit-names.test.ts", isTestkitName],
   ["scripts/worktree-release-suites.test.ts", isTestFile],
 ];
