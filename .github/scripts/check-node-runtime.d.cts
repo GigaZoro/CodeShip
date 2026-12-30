@@ -1,1 +1,0 @@
-export function checkNodeRuntime(): string;
