@@ -153,7 +153,9 @@ test("every entry point that reads the awake clock starts on the pinned Node", (
       cwd: repoRoot,
       exclude: (name) => name === "node_modules",
     }),
-  ].filter((file) => !/\.(?:test|testkit)\.\w+$/.test(file));
+  ]
+    .map((file) => file.replaceAll("\\", "/"))
+    .filter((file) => !/\.(?:test|testkit)\.\w+$/.test(file));
   const readers = scripts.filter((file) => {
     const source = fs.readFileSync(path.join(repoRoot, file), "utf8");
     const isEntryPoint = /require\.main === module|import\.meta\.main/.test(source);
