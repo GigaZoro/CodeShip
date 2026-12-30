@@ -2272,12 +2272,13 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
-  const groups: ReadonlySet<string> = new Set(
-    cachedTestTasks(yield* encodeTestRequest(request), undefined, platform)["test-cache"]
-      ?.dependsOn,
+  const groups = new Map<string, readonly string[]>();
+  cachedTestTasks(yield* encodeTestRequest(request), undefined, platform, (task, files) =>
+    groups.set(task, files),
   );
-  const remaining = new Set(groups);
+  const remaining = new Set(groups.keys());
   const completed: Array<string> = [];
+  const reported = new Set<string>();
   // Each group's latest result: replayed from the cache or run.
   const replayed = new Map<string, boolean>();
   const durations = new Map<string, { files: readonly string[]; ms: number }>();
@@ -2302,21 +2303,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     yield* fs.writeFileString(requestFile, yield* encodeTestRequest({ ...request, completed }));
     const result = yield* run(limit);
     const timings = extractOutputMarkers(result.output, GROUP_TIME_MARKER, decodeTime);
-    output += timings.cleanedOutput;
     for (const timing of timings.entries) durations.set(testGroupTask(timing.files), timing);
     const retryAfterSleep = result.slept === true && !sleepRetried;
-    if (!result.ok && !retryAfterSleep) {
-      const visible = extractCheckedTests(
-        extractSlowPassingTests(timings.cleanedOutput).cleanedOutput,
-        [],
-      );
-      const { cleanedOutput } = extractOutputMarkers(
-        visible.cleanedOutput,
-        FAILURE_MARKER,
-        decodeOutputMarker,
-      );
-      if (cleanedOutput.trimEnd()) yield* Console.log(cleanedOutput.trimEnd());
-    }
     const summary = yield* summaries.pipe(
       Effect.flatMap(([summaryFile]) =>
         summaryFile === undefined
@@ -2334,6 +2322,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         replayed.set(task.task_name, task.result.CacheHit !== undefined);
       }
     }
+    if (result.ok || (failFast && !retryAfterSleep) || !summary) output += timings.cleanedOutput;
     if (result.ok) break;
     if (retryAfterSleep) {
       sleepRetried = true;
@@ -2367,6 +2356,26 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       })
       .map((task) => task.task_name)
       .filter((task) => remaining.delete(task));
+    const failures = extractOutputMarkers(
+      timings.cleanedOutput,
+      FAILURE_MARKER,
+      decodeOutputMarker,
+    );
+    output += failures.cleanedOutput;
+    const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
+    for (const task of summary.tasks) {
+      if (!task.result.Spawned?.outcome.Failed || !settled.includes(task.task_name)) continue;
+      const files = groups.get(task.task_name)!;
+      const tests = named.filter((test) => files.includes(test.file));
+      if (!tests.length) yield* Console.log(`FAIL: ${task.task_name}`);
+      for (const test of tests) {
+        const key = JSON.stringify(test);
+        if (reported.has(key)) continue;
+        reported.add(key);
+        output += `\n${FAILURE_MARKER}${key}\n`;
+        yield* Console.log(`FAIL: ${test.file} > ${test.name}`);
+      }
+    }
     if (retryAfterSleep) {
       completed.push(...settled);
       if (remaining.size === 0) ok = false;
