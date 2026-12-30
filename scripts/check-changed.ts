@@ -109,6 +109,7 @@ import {
   shareTestSlots,
   TEST_FILE,
   TEST_FILES_MARKER,
+  TEST_STEP_PREFIX,
   testGroupTask,
   type TestFileResult,
   unlessAbsent,
@@ -3544,7 +3545,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           // on POSIX when os.tmpdir() is long) so Unix socket paths stay within sun_path.
           const stepTmp = yield* makeScopedTempDir(
             fs,
-            "t3-cct-",
+            TEST_STEP_PREFIX,
             platform,
             selectTestTempBase(platform),
           );

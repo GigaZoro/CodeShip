@@ -84,6 +84,17 @@ jobs:
       - name: Install Chromium for server browser tests
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
 
+      - &test-temp
+        name: Match the landing's test path length
+        shell: node {0}
+        run: |
+          const fs = require("node:fs");
+          const { join } = require("node:path");
+          const { TEST_STEP_PREFIX, TEST_GROUP_PREFIX } = require(join(process.cwd(), "scripts/lib/cached-tests.ts"));
+          const step = fs.mkdtempSync(join(require("node:os").tmpdir(), TEST_STEP_PREFIX));
+          const dir = fs.mkdtempSync(join(step, TEST_GROUP_PREFIX));
+          fs.appendFileSync(process.env.GITHUB_ENV, `TEMP=${dir}\nTMP=${dir}\nTMPDIR=${dir}\n`);
+
       - name: Test
         working-directory: apps/server
         run: vp test run --shard ${{ matrix.shard }}/${{ strategy.job-total }}
@@ -148,6 +159,7 @@ jobs:
       - name: Install
         run: vp install
 
+      - *test-temp
       - name: Test
         working-directory: apps/server
         env:
@@ -227,6 +239,7 @@ jobs:
       - name: Install Chromium for web browser tests
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
+      - *test-temp
       - name: Test
         run: vp run --filter @t3tools/web test
 
@@ -292,6 +305,7 @@ jobs:
       - name: Ensure Electron runtime is installed
         run: vp run --filter "@t3tools/desktop" ensure:electron
 
+      - *test-temp
       # Each package runs its own `test` script, as ci.yml does. `vp run` stops
       # the other packages once one fails, which would hide their failures, so
       # this runs them one at a time and fails at the end.
