@@ -203,6 +203,14 @@ rl.on("line", (line) => {
 rl.on("close", () => process.exit(0));
 `;
 
+const textInput = {
+  prompt: "title",
+  apiKey: "key",
+  model: { id: "default" },
+  cwd: "/tmp",
+  stateRoot: "/tmp",
+};
+
 const openInput = {
   operation: "create" as const,
   options: { model: { id: "default" } },
@@ -585,15 +593,7 @@ describe("CursorAgentSdkProcessRunner", () => {
                 : Effect.void,
         });
         const session = yield* runner.open(openInput);
-        const generating = yield* Effect.forkChild(
-          runner.textGenerate!({
-            prompt: "title",
-            apiKey: "key",
-            model: { id: "default" },
-            cwd: "/tmp",
-            stateRoot: "/tmp",
-          }),
-        );
+        const generating = yield* Effect.forkChild(runner.textGenerate!(textInput));
         yield* Deferred.await(received);
         yield* Fiber.interrupt(generating);
         yield* Deferred.await(cancelled);
@@ -624,15 +624,7 @@ describe("CursorAgentSdkProcessRunner", () => {
           resolveLaunch: Effect.succeed({ command: "cursor-worker", args: [] }),
           protocolLoggerFor: () => undefined,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-        const generating = yield* Effect.forkChild(
-          runner.textGenerate!({
-            prompt: "title",
-            apiKey: "key",
-            model: { id: "default" },
-            cwd: "/tmp",
-            stateRoot: "/tmp",
-          }),
-        );
+        const generating = yield* Effect.forkChild(runner.textGenerate!(textInput));
         yield* Deferred.await(isWaiting);
 
         const interrupting = yield* Effect.forkChild(Fiber.interrupt(generating), {
@@ -646,22 +638,96 @@ describe("CursorAgentSdkProcessRunner", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.live("starts no worker whose launch is still looked up when the server stops", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const isLookedUp = yield* Deferred.make<void>();
+        const lookUp = yield* Deferred.make<CursorAgentSdkProcessRunner.CursorSdkWorkerLaunch>();
+        let hasStarted = false;
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.suspend(() => {
+            hasStarted = true;
+            return Effect.die("This worker does nothing.");
+          }),
+        );
+        const server = yield* Scope.fork(yield* Effect.scope);
+        const runner = yield* CursorAgentSdkProcessRunner.makeCursorAgentSdkProcessRunner({
+          resolveLaunch: Effect.andThen(
+            Deferred.succeed(isLookedUp, undefined),
+            Deferred.await(lookUp),
+          ),
+          protocolLoggerFor: () => undefined,
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Scope.provide(server),
+        );
+        const generating = yield* Effect.forkChild(Effect.flip(runner.textGenerate!(textInput)));
+        yield* Deferred.await(isLookedUp);
+
+        yield* Scope.close(server, Exit.void);
+        yield* Deferred.succeed(lookUp, { command: "cursor-worker", args: [] });
+
+        assert.equal((yield* Fiber.join(generating))._tag, "CursorAgentSdkRunnerError");
+        assert.isFalse(hasStarted);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("opens no session in a worker that the server's stop ended as it started", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const executable = yield* HostProcess.ExecutablePath;
+        const scriptPath = yield* writeFakeWorker;
+        const server = yield* Scope.fork(yield* Effect.scope);
+        const isRegistered = yield* Deferred.make<void>();
+        yield* Effect.forkChild(
+          Effect.andThen(Deferred.await(isRegistered), Scope.close(server, Exit.void)),
+          { startImmediately: true },
+        );
+        const runner = yield* CursorAgentSdkProcessRunner.makeCursorAgentSdkProcessRunner({
+          resolveLaunch: Effect.succeed({
+            command: executable,
+            args: [scriptPath],
+            registerProcess: () => {
+              Deferred.doneUnsafe(isRegistered, Effect.void);
+              return () => {};
+            },
+          }),
+          protocolLoggerFor: () => undefined,
+        }).pipe(Scope.provide(server));
+
+        const error = yield* Effect.flip(runner.open(openInput));
+
+        assert.equal(error._tag, "CursorAgentSdkRunnerError");
+        assert.equal(error.method, "worker.spawn");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   describe.skipIf(isWindowsHost)("when the server stops", () => {
     it.live.each([
-      { worker: "runs", isHandedOver: true },
-      { worker: "is still being handed over", isHandedOver: false },
-    ])("ends a worker that $worker and ignores SIGTERM, and then its unit", ({ isHandedOver }) =>
+      { worker: "runs", isHandedOver: true, hasGivenUp: false },
+      { worker: "is still being handed over", isHandedOver: false, hasGivenUp: false },
+      {
+        worker: "its caller gave up during its handover",
+        isHandedOver: false,
+        hasGivenUp: true,
+      },
+    ])("ends a worker that $worker, then its unit, and starts no other", (row) =>
       Effect.scoped(
         Effect.gen(function* () {
           const pipe = yield* processPipe;
           const executable = yield* HostProcess.ExecutablePath;
           const native = yield* ChildProcessSpawner.ChildProcessSpawner;
           const handOver = yield* Deferred.make<void>();
-          if (isHandedOver) yield* Deferred.succeed(handOver, undefined);
+          if (row.isHandedOver) yield* Deferred.succeed(handOver, undefined);
+          let spawned = 0;
           const ended: Array<string> = [];
           // Like the server's own, it returns a process that it has started, whoever gives up.
-          const spawner = ChildProcessSpawner.make((command) =>
-            Effect.flatMap(Scope.make(), (processScope) =>
+          const spawner = ChildProcessSpawner.make((command) => {
+            spawned += 1;
+            if (spawned > 1) return Effect.die("The runner started another worker.");
+            return Effect.flatMap(Scope.make(), (processScope) =>
               Effect.acquireRelease(
                 Effect.tap(Scope.provide(native.spawn(command), processScope), () =>
                   Deferred.await(handOver),
@@ -672,9 +738,11 @@ describe("CursorAgentSdkProcessRunner", () => {
                     Effect.sync(() => ended.push("worker")),
                   ),
               ),
-            ),
-          );
+            );
+          });
           const server = yield* Scope.fork(yield* Effect.scope);
+          // Before the end of the server and of its callers, which wait for it, however the test ends.
+          yield* Effect.addFinalizer(() => Deferred.succeed(handOver, undefined));
           const runner = yield* CursorAgentSdkProcessRunner.makeCursorAgentSdkProcessRunner({
             resolveLaunch: Effect.succeed({
               command: executable,
@@ -691,19 +759,33 @@ describe("CursorAgentSdkProcessRunner", () => {
             }),
             Scope.provide(server),
           );
-          const opening = yield* Effect.forkScoped(Effect.flip(runner.open(openInput)));
+          const opening = yield* Effect.forkChild(Effect.flip(runner.open(openInput)));
           yield* pipe.started;
-
-          // Detached, as a worker that does not end would hold up the end of this test too.
-          const stopping = yield* Effect.forkDetach(Scope.close(server, Exit.void), {
+          const waiting = yield* Effect.forkChild(Effect.flip(runner.textGenerate!(textInput)), {
             startImmediately: true,
           });
+          if (row.hasGivenUp) {
+            yield* Effect.forkChild(Fiber.interrupt(opening), { startImmediately: true });
+          }
+
+          // Detached, as a worker that does not end would hold up the end of this test too.
+          const stopping = yield* Effect.forkDetach(
+            Effect.andThen(
+              Scope.close(server, Exit.void),
+              Effect.sync(() => ended.push("server")),
+            ),
+            { startImmediately: true },
+          );
           yield* Deferred.succeed(handOver, undefined);
           yield* Fiber.join(stopping);
 
-          assert.deepEqual(ended, ["worker", "unit-cursor-sdk"]);
+          assert.deepEqual(ended, ["worker", "unit-cursor-sdk", "server"]);
           yield* pipe.ended;
-          assert.equal((yield* Fiber.join(opening))._tag, "CursorAgentSdkRunnerError");
+          assert.equal((yield* Fiber.join(waiting))._tag, "CursorAgentSdkRunnerError");
+          if (!row.hasGivenUp) {
+            assert.equal((yield* Fiber.join(opening))._tag, "CursorAgentSdkRunnerError");
+          }
+          assert.equal(spawned, 1);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
     );
@@ -742,13 +824,7 @@ describe("CursorAgentSdkProcessRunner", () => {
           }),
           protocolLoggerFor: () => undefined,
         });
-        const textResult = yield* textGenRunner.textGenerate!({
-          prompt: "title",
-          apiKey: "key",
-          model: { id: "default" },
-          cwd: "/tmp",
-          stateRoot: "/tmp",
-        });
+        const textResult = yield* textGenRunner.textGenerate!(textInput);
         assert.equal(textResult.status, "error");
         assert.isTrue(CursorAgentSdk.isCursorUsageLimitError(textResult.error));
         assert.isTrue(textGenUnregistered);

@@ -1901,9 +1901,9 @@ describe("ProcessRunner.layer", () => {
             return helper;
           });
           const { spawn } = yield* Scope.provide(buildLauncher, server);
-          const spawning = yield* Effect.forkScoped(spawn(ChildProcess.make("true")), {
-            startImmediately: true,
-          });
+          const { watch, waiting } = yield* makeTurnWatch;
+          const spawning = yield* Effect.forkScoped(watch(spawn(ChildProcess.make("true"))));
+          yield* waiting(1);
           yield* Scope.close(server, Exit.void);
 
           expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");

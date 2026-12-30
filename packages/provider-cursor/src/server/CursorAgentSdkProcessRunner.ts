@@ -86,6 +86,15 @@ function workerExitError(method: string, exitCode: number | undefined, stderr: s
   });
 }
 
+/** A worker from before it starts until its scope has closed. */
+interface CursorWorkerLifetime {
+  readonly scope: Scope.Scope;
+  /** Closes the scope. Every caller waits until the worker has ended, not only the first. */
+  readonly teardown: Effect.Effect<void>;
+  /** What the runner's end does to the worker. */
+  end: Effect.Effect<void>;
+}
+
 interface SpawnedCursorWorker {
   readonly scope: Scope.Scope;
   /** Routes worker-side protocol logs to the session that produced them. */
@@ -134,38 +143,48 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
     const agentScope = yield* AgentScope;
     const hostEnvironment = yield* HostProcess.Environment;
     const runnerContext = yield* Effect.context<never>();
-    const activeCleanups = new Set<Effect.Effect<void>>();
+    const activeWorkers = new Set<CursorWorkerLifetime>();
+    let isClosed = false;
+    const closedError = () =>
+      new CursorAgentSdk.CursorAgentSdkRunnerError({
+        method: "worker.spawn",
+        cause: new Error("The Cursor SDK runner has closed."),
+      });
 
-    yield* Effect.addFinalizer(() =>
-      Effect.forEach(Array.from(activeCleanups), (cleanup) => cleanup.pipe(Effect.ignore), {
+    yield* Effect.addFinalizer(() => {
+      isClosed = true;
+      return Effect.forEach(Array.from(activeWorkers), (worker) => worker.end, {
         concurrency: "unbounded",
         discard: true,
-      }),
-    );
+      });
+    });
+
+    const admitWorker = Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const isTornDown = yield* Deferred.make<void>();
+      // A second close of a closing scope returns at once, so whoever closes it waits for this.
+      const teardown = Effect.andThen(Scope.close(scope, Exit.void), Deferred.await(isTornDown));
+      const worker: CursorWorkerLifetime = { scope, teardown, end: teardown };
+      // Runs last.
+      yield* Scope.addFinalizer(
+        scope,
+        Effect.suspend(() => {
+          activeWorkers.delete(worker);
+          return Deferred.succeed(isTornDown, undefined);
+        }),
+      );
+      // In one step with the check, so that the runner's end cannot miss a worker.
+      if (isClosed) return yield* closedError();
+      activeWorkers.add(worker);
+      return worker;
+    });
 
     const spawnWorker = Effect.fn("CursorAgentSdkProcessRunner.spawnWorker")(
-      function* (): Effect.fn.Return<
-        SpawnedCursorWorker,
-        CursorAgentSdk.CursorAgentSdkRunnerError
-      > {
-        const workerScope = yield* Scope.make();
-        let activeCleanup: Effect.Effect<void> = Scope.close(workerScope, Exit.void).pipe(
-          Effect.ignore,
-        );
-        activeCleanups.add(activeCleanup);
-
-        const teardownScope = () =>
-          Scope.close(workerScope, Exit.void).pipe(
-            Effect.ignore,
-            Effect.ensuring(
-              Effect.sync(() => {
-                activeCleanups.delete(activeCleanup);
-              }),
-            ),
-          );
-
+      function* (
+        lifetime: CursorWorkerLifetime,
+      ): Effect.fn.Return<SpawnedCursorWorker, CursorAgentSdk.CursorAgentSdkRunnerError> {
+        const { scope: workerScope, teardown } = lifetime;
         const launch = yield* options.resolveLaunch.pipe(
-          Effect.onError(() => teardownScope()),
           Effect.mapError((cause) => toRunnerError("worker.launch", cause)),
         );
         const env: NodeJS.ProcessEnv = {
@@ -202,7 +221,6 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           )
           .pipe(Scope.provide(workerScope), Effect.forkIn(workerScope));
         const handle = yield* Fiber.join(starting).pipe(
-          Effect.onError(() => teardownScope()),
           // Such a close interrupts the start, but not its caller.
           Effect.catchCause((cause) =>
             Effect.fail(toRunnerError("worker.spawn", Cause.squash(cause))),
@@ -213,7 +231,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           const unregister = yield* Effect.try({
             try: () => launch.registerProcess!(handle.pid),
             catch: (cause) => toRunnerError("worker.register", cause),
-          }).pipe(Effect.onError(() => teardownScope()));
+          });
           yield* Scope.addFinalizer(workerScope, Effect.sync(unregister));
         }
 
@@ -593,17 +611,17 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           yield* gracefulShutdown.pipe(
             Effect.ensuring(
               failAllPending(terminated?.exitCode, true).pipe(
-                Effect.andThen(Effect.suspend(teardownScope)),
+                Effect.andThen(teardown),
                 Effect.ensuring(Deferred.succeed(closedDone, undefined).pipe(Effect.asVoid)),
               ),
             ),
           );
         });
 
-        // Replace the raw scope closer with forced worker teardown so runner shutdown settles runs.
-        activeCleanups.delete(activeCleanup);
-        activeCleanup = close(false);
-        activeCleanups.add(activeCleanup);
+        // The runner may have closed during the start, which has then closed this worker's scope.
+        if (isClosed) return yield* closedError();
+        // From here on, runner shutdown settles the worker's runs as well.
+        lifetime.end = close(false);
 
         // Untraced: per-send registration inside CursorAgentSdkSession.send.
         const registerRun = Effect.fnUntraced(function* (
@@ -717,6 +735,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           close,
         };
       },
+      (spawning, { teardown }) => Effect.onError(spawning, () => teardown),
     );
 
     // Every session and text generation shares one worker: a process per session duplicates the
@@ -733,7 +752,8 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           shared.users += 1;
           return Effect.succeed(shared);
         }
-        return spawnWorker().pipe(
+        return admitWorker.pipe(
+          Effect.flatMap(spawnWorker),
           Effect.map((worker) => {
             const lease: WorkerLease = { worker, users: 1 };
             shared = lease;

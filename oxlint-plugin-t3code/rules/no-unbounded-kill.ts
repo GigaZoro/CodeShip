@@ -13,14 +13,18 @@ import {
 const message =
   "Give this kill() a forceKillAfter. Without it the spawner sends SIGTERM and waits with no limit for the process to exit, whatever forceKillAfter its command has, so one that ignores SIGTERM holds its caller for good. A process that only has to end with its scope needs no kill(): spawn it in that scope, whose close stops it within its command's forceKillAfter.";
 
-/**
- * The steps of Effect that take a plain value or a callback that returns one, where kill() is that of
- * a Node process.
- */
-const PLAIN_STEPS = new Set([
-  "as",
-  "callback",
+/** The modules whose functions run the effects they are given. */
+const EFFECT_MODULES = new Set(["Effect", "Scope", "Stream"]);
+
+/** Their functions whose last argument is a plain value, where kill() is that of a Node process. */
+const PLAIN_VALUE_STEPS = new Set(["as", "die", "fail", "succeed", "succeedSome"]);
+
+/** Their functions whose callbacks return a plain value, where kill() is that of a Node process. */
+const PLAIN_CALLBACK_STEPS = new Set([
   "failSync",
+  "filterMap",
+  "filterMapOrFail",
+  "filterOrFail",
   "let",
   "map",
   "mapBoth",
@@ -34,10 +38,10 @@ const PLAIN_STEPS = new Set([
   "matchEager",
   "orElseSucceed",
   "promise",
-  "succeed",
   "sync",
   "try",
   "tryPromise",
+  "withFiberSucceed",
   "zipWith",
 ]);
 
@@ -68,6 +72,7 @@ export default defineRule({
     /** Whether the call's result runs as an effect; the kill() of a Node process returns a boolean instead. */
     const isEffect = (call: ESTree.CallExpression): boolean => {
       let value: ESTree.Node = call;
+      let isInCallback = false;
       let node: ESTree.Node | null = call.parent;
       for (; node; value = node, node = node.parent) {
         if (isExpressionWrapper(node)) continue;
@@ -76,23 +81,33 @@ export default defineRule({
             return node.delegate;
           case "MemberExpression":
             return Option.contains(calleeName(sourceCode, node), "pipe");
-          case "CallExpression":
+          case "CallExpression": {
+            const isLast = value === node.arguments.at(-1);
+            const isPlain = (name: string) =>
+              isInCallback ? PLAIN_CALLBACK_STEPS.has(name) : isLast && PLAIN_VALUE_STEPS.has(name);
             return (
-              Option.contains(chainRoot(node.callee), "Effect") &&
-              !Option.exists(calleeName(sourceCode, node.callee), (name) => PLAIN_STEPS.has(name))
+              Option.exists(chainRoot(node.callee), (name) => EFFECT_MODULES.has(name)) &&
+              !Option.exists(calleeName(sourceCode, node.callee), isPlain)
             );
+          }
           // What a callback returns belongs to the step it is given to, on its own or as an option.
           case "ReturnStatement":
             node = runningFunction(node);
             // A generator only hands the effect on.
             if ("generator" in node && node.generator) return false;
+            isInCallback = true;
+            continue;
+          case "ArrowFunctionExpression":
+            isInCallback = true;
             continue;
           case "ConditionalExpression":
             if (value === node.test) return false;
             continue;
-          case "ArrowFunctionExpression":
-          case "ArrayExpression":
           case "LogicalExpression":
+            // An effect is truthy, so before && it is only ever a condition.
+            if (node.operator === "&&" && value === node.left) return false;
+            continue;
+          case "ArrayExpression":
           case "ObjectExpression":
           case "Property":
             continue;

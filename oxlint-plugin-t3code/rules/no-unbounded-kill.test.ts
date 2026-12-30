@@ -31,6 +31,10 @@ describe("t3code/no-unbounded-kill", () => {
       export const timer = setTimeout(() => child.kill(), 1_000);
       export const stop = Effect.sync(() => child.kill()).pipe(Effect.asVoid);
       export const told = Effect.map(Effect.void, () => child.kill());
+      export const answered = Effect.succeed({ killed: child.kill() });
+      export const replaced = Effect.as(start, child.kill());
+      export const replacedInPipe = start.pipe(Effect.as(child.kill()));
+      export const filtered = Effect.filterOrFail(start, () => child.kill());
       export const failed = start.pipe(
         Effect.mapError((cause) => {
           return { cause, killed: child.kill() };
@@ -38,6 +42,10 @@ describe("t3code/no-unbounded-kill", () => {
       );
       export const checked = Effect.flatMap(start, () =>
         child.kill() ? Effect.void : Effect.fail("It has ended."),
+      );
+      export const checkedShortly = Effect.flatMap(
+        start,
+        () => (child.kill() && Effect.void) || Effect.fail("It has ended."),
       );
       export const scoped = Effect.acquireRelease(start, () =>
         Effect.sync(() => {
@@ -85,6 +93,47 @@ describe("t3code/no-unbounded-kill", () => {
     `
       export const stop = Effect.suspend(() => Effect.all([stopUnit, handle?.kill() ?? Effect.void]));
     `,
+  );
+
+  rule.invalid(
+    "reports a kill that is the fallback of a condition",
+    `
+      export const stop = Effect.flatMap(start, (handle) => (isRunning && handle.kill()) || Effect.void);
+    `,
+  );
+
+  describe("reports a kill that a step runs before it makes a plain value of the result", () => {
+    rule.invalid("by itself", `export const stop = Effect.map(handle.kill(), () => "ended");`);
+    rule.invalid("for a value", `export const stop = Effect.as(handle.kill(), "ended");`);
+    rule.invalid(
+      "as the second of two",
+      `export const stop = Effect.zipWith(Effect.void, handle.kill(), () => true);`,
+    );
+    rule.invalid(
+      "as the second of two in a pipe",
+      `export const stop = Effect.void.pipe(Effect.zipWith(handle.kill(), () => true));`,
+    );
+    rule.invalid("in a call of its own", `export const stop = Effect.as("ended")(handle.kill());`);
+  });
+
+  rule.invalid(
+    "reports a kill that is the clean-up of a wait",
+    `
+      export const wait = Effect.callback((resume) => {
+        timer.once("end", () => resume(Effect.void));
+        return handle.kill();
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports a release that is given to a scope",
+    `export const release = Scope.addFinalizer(scope, handle.kill());`,
+  );
+
+  rule.invalid(
+    "reports a release that is given to a stream",
+    `export const output = handle.stdout.pipe(Stream.ensuring(handle.kill()));`,
   );
 
   rule.invalid(
