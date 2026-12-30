@@ -450,21 +450,23 @@ export function installFingerprint(root = workspaceRoot) {
   return hash.update(JSON.stringify(normalized)).digest("hex");
 }
 
-// A backslash separates path parts only on Windows; elsewhere it can be part of a file name.
-const climbsOut = (path: string) => path.split(NodePath.sep === "\\" ? /[\\/]/ : "/")[0] === "..";
-
 // Search path entries inside the checkout, written relative to it, so two checkouts compare equal.
 // Only normalized entries qualify: `..` after a symlink can leave the checkout. A relative entry
 // resolves against a group's folder in the checkout, so one that climbs out of it is checkout-specific.
-export function checkoutSearchPath(searchPath: string, root = workspaceRoot) {
+export function checkoutSearchPath(
+  searchPath: string,
+  root = workspaceRoot,
+  path: typeof NodePath.posix = NodePath,
+) {
+  const climbsOut = (entry: string) => entry.split(path.sep === "\\" ? /[\\/]/ : "/")[0] === "..";
   return JSON.stringify(
-    searchPath.split(NodePath.delimiter).map((entry) => {
-      const normalized = NodePath.normalize(entry) === entry;
-      if (!NodePath.isAbsolute(entry)) {
+    searchPath.split(path.delimiter).map((entry) => {
+      const normalized = path.normalize(entry) === entry;
+      if (!path.isAbsolute(entry)) {
         return entry === "" || (normalized && !climbsOut(entry)) ? entry : { root, entry };
       }
-      const relative = NodePath.relative(root, entry);
-      return normalized && !NodePath.isAbsolute(relative) && !climbsOut(relative)
+      const relative = path.relative(root, entry);
+      return normalized && !path.isAbsolute(relative) && !climbsOut(relative)
         ? { checkout: relative }
         : entry;
     }),
@@ -480,26 +482,37 @@ export function changedTestRequestEnv(
   head: string,
   install = installFingerprint(),
   source: NodeJS.ProcessEnv = process.env,
+  path: typeof NodePath.posix = NodePath,
 ) {
   // Vite+ passes whole families untracked by default, and Vite loads VITE_* even
   // through task exclusions. Withhold unlisted names before the runner starts.
-  const omit: NodeJS.ProcessEnv = {};
+  const overrides: NodeJS.ProcessEnv = {};
   for (const name of Object.keys(source)) {
     if (
       /^(?:VERCEL|GITHUB|VITE|PLAYWRIGHT|VP|LC)_/i.test(name) &&
       !testEnv.includes(name.toUpperCase())
     ) {
-      omit[name] = undefined;
+      overrides[name] = undefined;
     }
   }
   // Codex adds a temporary wrapper directory to each chat. Remove it from both the
   // child search path and its fingerprint so a replay cannot hide a different executable.
-  const searchPath = (source.PATH ?? "")
-    .split(NodePath.delimiter)
-    .filter((entry) => !/[\\/]tmp[\\/]arg0(?:-\w+)?[\\/]codex-arg0[\w-]+[\\/]?$/.test(entry))
-    .join(NodePath.delimiter);
+  const windows = path.delimiter === ";";
+  const aliases = windows
+    ? Object.keys(source)
+        .filter((name) => name.toUpperCase() === "PATH")
+        .sort()
+    : [];
+  const searchPath = (source.PATH ?? source[aliases[0] ?? "PATH"] ?? "")
+    .split(path.delimiter)
+    .filter((entry) => {
+      const directory = windows ? entry.replace(/^"(.*)"$/, "$1") : entry;
+      return !/[\\/]tmp[\\/]arg0(?:-\w+)?[\\/]codex-arg0[\w-]+[\\/]?$/.test(directory);
+    })
+    .join(path.delimiter);
+  for (const key of aliases) overrides[key] = searchPath;
   return {
-    ...omit,
+    ...overrides,
     [requestFile]: file,
     [CHECKOUT_HEAD_ENV]: head,
     [changedTestEnv]: runtime,
@@ -508,7 +521,7 @@ export function changedTestRequestEnv(
     [testWorkersEnv]: String(workers),
     [checkoutEnv]: checkout,
     PATH: searchPath,
-    [searchPathEnv]: checkoutSearchPath(searchPath),
+    [searchPathEnv]: checkoutSearchPath(searchPath, workspaceRoot, path),
     VITE_CACHE_PATH: cache,
     ...testGitEnv,
   };
