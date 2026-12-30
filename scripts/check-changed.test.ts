@@ -722,8 +722,15 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         expect(slow.tests.map((test) => test.name).sort()).toEqual(
           killed ? ["before failure", "settled"] : ["settled"],
         );
-        expect(receipt.cleanedOutput).not.toMatch(/discarded|AssertionError/);
         expect(result.ok).toBe(platform === "darwin");
+        // Windows stays red although the serial attempt passed, so its report has to say what failed.
+        if (platform === "win32") {
+          expect(receipt.cleanedOutput).toContain(
+            formatTestFailureMarker({ file: b, name: "discarded" }),
+          );
+          expect(receipt.cleanedOutput).toContain("AssertionError: expected line");
+          expect(receipt.cleanedOutput).toContain("failed beside other groups and passed alone");
+        } else expect(receipt.cleanedOutput).not.toMatch(/discarded|AssertionError|passed alone/);
         expect(result.cache).toEqual({ hits: 1, misses: killed ? 2 : 1 });
         expect(result.printed).toEqual(
           killed ? [`FAIL: ${c} > broken`, `Slowest test groups run:\n  2.00s  ${c}`] : [],

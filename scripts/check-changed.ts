@@ -2282,7 +2282,7 @@ function settledGroupOutput(
     if (passing.has(test.file) || failing.has(test.file))
       kept += `\n${SLOW_TEST_MARKER}${JSON.stringify(test)}\n`;
   }
-  return kept;
+  return { kept, details: slow.cleanedOutput };
 }
 
 export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
@@ -2319,6 +2319,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   let output = "";
   let ok = true;
   let sleepRetried = false;
+  // Set while the check is red only for groups whose retry may pass: its report has to say what failed.
+  let unconfirmed = "";
   const killedExit = platform === "win32" ? undefined : 137;
   const summaries = Effect.gen(function* () {
     const versions = (yield* fs.exists(cache)) ? yield* fs.readDirectory(cache) : [];
@@ -2401,10 +2403,24 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       FAILURE_MARKER,
       decodeOutputMarker,
     );
-    output += retrying
-      ? settledGroupOutput(failures.cleanedOutput, passedFiles, failedFiles)
-      : failures.cleanedOutput;
     const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
+    if (retrying) {
+      const { kept, details } = settledGroupOutput(
+        failures.cleanedOutput,
+        passedFiles,
+        failedFiles,
+      );
+      output += kept;
+      if (rejected.length) unconfirmed = "";
+      else if (!retryAfterSleep)
+        unconfirmed =
+          details +
+          named.map((test) => `\n${formatTestFailureMarker(test)}`).join("") +
+          "\ncheck:changed: the test groups above failed beside other groups and passed alone.\n";
+    } else {
+      output += failures.cleanedOutput;
+      unconfirmed = "";
+    }
     for (const task of rejected) {
       const files = groups.get(task)!;
       if (!named.some((test) => files.includes(test.file))) yield* Console.log(`FAIL: ${task}`);
@@ -2429,6 +2445,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     // A task can itself exit 137. A serial attempt makes that distinguishable from fail-fast.
     if (!retryAfterSleep && (settled.size === 0 || killedExit === undefined)) limit = 1;
   }
+  output += unconfirmed;
   const hits = [...replayed.values()].filter(Boolean).length;
   const slowest = [...durations.entries()]
     .filter(([task]) => replayed.get(task) === false)
