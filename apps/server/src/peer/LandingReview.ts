@@ -58,13 +58,22 @@ const make = Effect.gen(function* () {
       const project = yield* projects.getById(thread.projectId);
       if (Option.isNone(project)) return "wrong repository";
       const worktree = project.value.workspaceRoot;
-      const remote = yield* runner.run({
-        command: "git",
-        args: ["remote", "get-url", "origin"],
-        cwd: worktree,
-        timeout: "5 seconds",
-        maxOutputBytes: 4096,
-      });
+      const remote = yield* runner
+        .run({
+          command: "git",
+          args: ["remote", "get-url", "origin"],
+          cwd: worktree,
+          timeout: "5 seconds",
+          maxOutputBytes: 4096,
+        })
+        .pipe(
+          Effect.catch((error) =>
+            Effect.logError("Could not read the review project's origin.", {
+              reason: error._tag,
+            }).pipe(Effect.as(null)),
+          ),
+        );
+      if (!remote) return "review service unavailable";
       if (remote.code !== 0 || !remote.stdout.trim()) {
         yield* Effect.logError("Could not read the review project's origin.", {
           exit: remote.code,
