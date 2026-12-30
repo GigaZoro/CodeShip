@@ -292,6 +292,7 @@ One atomic push then moves main and deletes the lease (and any candidate ref), a
 
 ### Approval for the candidate
 
+With a Task, run `node ~/.agents/tools/review-dispatch.mjs start` per rule 8 of `~/.agents/rules/review.md` before each reviewer starts and use exactly the account, model and options named in `routing.selection`.
 Record the independent review with the landing machine's `~/.agents/tools/review-receipt.mjs record` before landing.
 Use the reviewed commit and its full diff base. For a work item, include `AB#<id>` in the commit subject and pass the same ID with `--item`.
 Only first-parent subjects identify the stack’s items. The review still covers the full diff, including merged code.

@@ -36,7 +36,7 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 - End with the attribution trailer the harness gives. Pass the message through a heredoc.
 - Run `vp run check:changed` (`t3_command_run`, `timeoutMinutes: 720`) on the committed head before review. Verify coverage with `node .github/scripts/check-changed-receipt.cjs covers <sha>`.
 - On macOS or Linux, when that head edits a test file, also run `node .github/scripts/windows-tests.cjs <sha>` beside the check, with `t3_command_run` (`timeoutMinutes: 420`). Check `excluded` for files the package leaves to another job. Naming one with `--file` fails the run. On exit status 3, fix a `failed` run before review. An `unfinished` run may still be going, so check its URL. For other statuses act on the reported `reason`.
-- Record [approval for the candidate](../../../docs/operations/development.md#approval-for-the-candidate) on the publishing host with `~/.agents/tools/review-receipt.mjs record`. Use the full reviewed range, including the whole stack for grouped work. Include the Task's `AB#<id>` in the commit subject and use that ID with `--item`. Omit `--item` for work without a Task.
+- With a Task, run `node ~/.agents/tools/review-dispatch.mjs start` per rule 8 of `~/.agents/rules/review.md` before each reviewer starts and use exactly the account, model and options named in `routing.selection`. Record [approval for the candidate](../../../docs/operations/development.md#approval-for-the-candidate) on the publishing host with `~/.agents/tools/review-receipt.mjs record`. Use the full reviewed range, including the whole stack for grouped work. Include the Task's `AB#<id>` in the commit subject and use that ID with `--item`. Omit `--item` for work without a Task.
 
 ## 5. Land
 
