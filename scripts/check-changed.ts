@@ -286,6 +286,7 @@ const sharedBudget = (
   );
   let holding = 0;
   let announced = false;
+  let waitReason = "";
   let totalSlotWaitMs = 0;
   let turnSlotWaitMs = 0;
   let waitStartedAt: number | undefined;
@@ -481,12 +482,16 @@ const sharedBudget = (
       try: () => {
         const held: Array<NodeSqlite.DatabaseSync> = [];
         const warnNotADb: Array<string> = [];
-        if (
-          !landing &&
-          (landingWaits() || (!priority && (priorityWaits() || olderWaiterExists())))
-        ) {
-          return { held, warnNotADb };
-        }
+        waitReason = landing
+          ? ""
+          : landingWaits()
+            ? "landing turn"
+            : !priority && priorityWaits()
+              ? "priority run"
+              : !priority && olderWaiterExists()
+                ? "earlier waiter"
+                : "";
+        if (waitReason) return { held, warnNotADb };
         try {
           for (const file of files) {
             if (held.length === max) break;
@@ -522,6 +527,7 @@ const sharedBudget = (
           throw cause;
         }
         holding += held.length;
+        if (!held.length) waitReason = "free slot";
         return { held, warnNotADb };
       },
       catch: (cause) =>
@@ -534,6 +540,7 @@ const sharedBudget = (
       for (;;) {
         // A landing starts no step unmarked.
         if (!(yield* Effect.try({ try: markLanding, catch: String }))) {
+          waitReason = "landing marker";
           if (holding === 0) yield* startWait;
           yield* Effect.sleep(SLOT_POLL_INTERVAL);
           continue;
@@ -565,9 +572,7 @@ const sharedBudget = (
           yield* startWait;
           if (!announced) {
             announced = true;
-            yield* Console.log(
-              "check:changed: other check:changed runs on this machine hold every slot; waiting for one.",
-            );
+            yield* Console.log(`check:changed: waiting for ${waitReason}.`);
           }
         }
         yield* Effect.timeoutOrElse(Deferred.await(signal), {
@@ -601,6 +606,7 @@ const sharedBudget = (
     promote,
     close,
     flushWait,
+    waitReason: () => waitReason,
     slotWaitMs: () => totalSlotWaitMs,
     /** The part of `slotWaitMs` waited under the landing turn; undefined for a run the turn never reached. */
     turnSlotWaitMs: () => (landing ? turnSlotWaitMs : undefined),
@@ -618,6 +624,37 @@ const awakeSeconds = Effect.fnUntraced(function* (seconds: number) {
 /** `None` once `effect` has run for `seconds` of the machine's time awake, and is interrupted. */
 const awakeTimeoutOption = <A, E, R>(effect: Effect.Effect<A, E, R>, seconds: number) =>
   Effect.raceFirst(Effect.asSome(effect), Effect.as(awakeSeconds(seconds), Option.none<A>()));
+
+const withStatus = <A, E, R>(work: Effect.Effect<A, E, R>, describe: (now: number) => string) => {
+  const report = (state: string) =>
+    monotonicMs.pipe(
+      Effect.flatMap((now) =>
+        Console.log(
+          `check:changed ${state}: ${describe(now)}`.replace(/[\r\n]/g, " ").slice(0, 1024),
+        ),
+      ),
+    );
+  return Effect.raceFirst(
+    work,
+    Effect.forever(Effect.sleep("1 minute").pipe(Effect.andThen(report("running")))),
+  ).pipe(Effect.onInterrupt(() => report("interrupted")));
+};
+
+const DEFAULT_STEP_SECONDS = 900;
+export const prepare = Effect.fn("checkChanged.prepare")(function* <A, E, R>(
+  name: string,
+  work: Effect.Effect<A, E, R>,
+  seconds = DEFAULT_STEP_SECONDS,
+) {
+  const start = yield* monotonicMs;
+  const result = yield* withStatus(
+    awakeTimeoutOption(work, seconds),
+    (now) => `${name} ${Math.floor((now - start) / 1000)}s/${seconds}s`,
+  );
+  if (Option.isNone(result))
+    return yield* Effect.fail(`check:changed: TIMEOUT preparing ${name} after ${seconds}s`);
+  return result.value;
+});
 
 export const noticingSleep = Effect.fn("checkChanged.noticingSleep")(function* <
   A extends {
@@ -828,6 +865,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     // Called once when the run ends with cumulative milliseconds waited while holding zero slots, and
     // how many of them passed under the landing turn when the run had it.
     readonly onSlotWaitMs?: (ms: number, underTurnMs: number | undefined) => void;
+    readonly onStep?: RecordStep;
   },
 ) {
   const stopped = yield* Deferred.make<void>();
@@ -849,6 +887,19 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   // Steps claim budget one at a time, in order, so a step later in the list
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
+  const running = new Map<Step<R>, { started: number; slots: number }>();
+  const pending = new Set(steps);
+  let waiting: Step<R> | undefined;
+  const statusLine = (now: number) => {
+    const active = [...running].map(
+      ([step, { started, slots }]) =>
+        `${step.name} ${Math.floor((now - started) / 1000)}s/${step.timeoutSeconds ?? options.timeoutSeconds}s ${slots} slots`,
+    );
+    if (waiting)
+      active.push(`${waiting.name} waiting for ${budget.waitReason() || "worker capacity"}`);
+    else if (pending.size) active.push(`${pending.size} queued for serial execution`);
+    return active.join(", ");
+  };
   const workerLimit = yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
   const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
@@ -889,7 +940,9 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
       });
       const timed = Effect.fnUntraced(function* (slots: number) {
         const timeoutSeconds = step.timeoutSeconds ?? options.timeoutSeconds;
-        const started = yield* Clock.currentTimeMillis;
+        const started = yield* monotonicMs;
+        pending.delete(step);
+        running.set(step, { started, slots });
         let collected = "";
         const ran = yield* untilStopped(
           awakeTimeoutOption(
@@ -901,7 +954,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         );
         if (Option.isNone(ran)) return stoppedResult();
         const result = ran.value;
-        const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
+        const seconds = ((yield* monotonicMs) - started) / 1000;
         const outcome: Outcome = Option.match(result, {
           onNone: () => "TIMEOUT",
           onSome: ({ ok }) => (ok ? "pass" : "FAIL"),
@@ -941,18 +994,26 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           const slots = yield* untilStopped(
             admission.withPermit(
               Effect.gen(function* () {
+                waiting = step;
                 yield* Effect.acquireRelease(
                   workerLimit.take(requested),
                   () => workerLimit.release(requested),
                   { interruptible: true },
                 );
                 return yield* budget.take(requested);
-              }),
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    waiting = undefined;
+                  }),
+                ),
+              ),
             ),
           );
           // A step whose slots came as the run stopped does not start.
           if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
           const result = yield* timed(slots.value);
+          running.delete(step);
           // Stops affected steps before this step frees its slots, so none of them starts on one.
           if (result.outcome === "FAIL" || result.outcome === "TIMEOUT") {
             if (options.landing) {
@@ -973,6 +1034,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
               }
             }
           }
+          if (options.onStep) yield* options.onStep(result);
           return result;
         }),
       );
@@ -991,7 +1053,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     },
     { concurrency: "unbounded" },
   );
-  return yield* Effect.raceFirst(run, promotion).pipe(
+  return yield* withStatus(Effect.raceFirst(run, promotion), statusLine).pipe(
     Effect.ensuring(
       budget.flushWait.pipe(
         Effect.andThen(
@@ -1021,6 +1083,14 @@ const FailedStep = Schema.Struct({
   ),
 });
 type FailedStep = typeof FailedStep.Type;
+const StepProgress = Schema.Struct({
+  name: Schema.String,
+  outcome: Schema.String,
+  time: Schema.String,
+});
+type RecordStep = (
+  step: typeof StepProgress.Type & { outcome: Outcome; failedTests?: FailedStep["failedTests"] },
+) => Effect.Effect<void>;
 const CheckMode = Schema.Literals(["fail-fast", "full"]);
 type CheckMode = typeof CheckMode.Type;
 // The test groups replayed from the cache (`hits`) and run (`misses`), and the time spent
@@ -1035,6 +1105,8 @@ const encodeCheckMetrics = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
       schema: Schema.Number,
+      complete: Schema.Boolean,
+      steps: Schema.Array(StepProgress),
       slotWaitMs: Schema.Number,
       turnSlotWaitMs: Schema.optional(Schema.Number),
       failedSteps: Schema.Array(FailedStep),
@@ -1057,7 +1129,10 @@ const failedStepsOf = (
       : [],
   );
 // A longer limit cannot turn a step green that already had a failed test.
-export const timeoutSummary = (results: Parameters<typeof failedStepsOf>[0]): Array<string> => {
+export const timeoutSummary = (
+  results: Parameters<typeof failedStepsOf>[0],
+  source: (name: string) => string = () => "default",
+) => {
   const killed = results.filter(({ outcome }) => outcome === "TIMEOUT");
   const lines = killed.flatMap(({ name, failedTests = [] }) =>
     failedTests.length === 0
@@ -1067,11 +1142,11 @@ export const timeoutSummary = (results: Parameters<typeof failedStepsOf>[0]): Ar
           ...failedTests.map((test) => `        ${test.file} > ${test.name}`),
         ],
   );
-  if (killed.some(({ failedTests = [] }) => failedTests.length === 0)) {
-    lines.push(
-      "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
-        "Raise --timeout or lower --concurrency.",
-    );
+  for (const { name, failedTests } of killed) {
+    if (!failedTests?.length)
+      lines.push(
+        `  TIMEOUT: ${name} exceeded its ${source(name)} limit. Check the last output for stalled work.`,
+      );
   }
   return lines;
 };
@@ -1888,10 +1963,18 @@ export const spawnVp = (
   cwd: string,
   extraEnv: Record<string, string>,
   collect: (chunk: string) => void,
+) => spawnCommand(spawner, platform, vitePlusCommand(args, platform), cwd, extraEnv, collect);
+
+const spawnCommand = (
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  platform: NodeJS.Platform,
+  [command, commandArgs]: [string, string[]],
+  cwd: string,
+  extraEnv: Record<string, string> = {},
+  collect: (chunk: string) => void = () => {},
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const [command, commandArgs] = vitePlusCommand(args, platform);
       // A step's tools start workers and servers, which end with the step, also after it exited, as
       // its process group does on POSIX.
       const handle = yield* endingWindowsTrees(spawner, platform, "always").spawn(
@@ -2687,7 +2770,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   metrics: {
     readonly onSlotWaitMs: (ms: number, underTurnMs: number | undefined) => void;
     readonly slotWaitMs: () => number;
-    readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
+    readonly onStep: RecordStep;
     readonly onCheckMode: (mode: CheckMode) => void;
     readonly onTestCache: (testCache: TestCacheMetrics) => void;
   },
@@ -2698,15 +2781,20 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const root = yield* path.fromFileUrl(new URL("..", import.meta.url));
   const inRoot = (file: string) => path.join(root, file);
   // Runtime selection can change without a source edit, so check before accepting cached results.
-  yield* Console.log(
-    yield* Effect.try({
-      try: () => checkNodeRuntime(),
-      catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
-    }),
+  const platform = yield* HostProcess.Platform;
+  const probe = yield* prepare(
+    "Node runtime",
+    spawnCommand(
+      spawner,
+      platform,
+      [process.execPath, [inRoot(".github/scripts/check-node-runtime.cjs")]],
+      root,
+    ),
   );
+  if (!probe.ok) return yield* Effect.fail(probe.output);
+  yield* Console.log(probe.output.trimEnd());
   // macOS counts its file cache as used, so available memory there would
   // starve a large Mac. Elsewhere availableMemory() honors a cgroup limit.
-  const platform = yield* HostProcess.Platform;
   yield* Effect.sync(() => {
     const systemTmp = NodeOS.tmpdir();
     sweepStaleTempDirs();
@@ -2774,13 +2862,21 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
   const explicitTimeout = Option.isSome(timeoutOverride);
-  const timeoutSeconds = Option.getOrElse(timeoutOverride, () => 900);
+  const timeoutSeconds = Option.getOrElse(timeoutOverride, () => DEFAULT_STEP_SECONDS);
   const testStepBudget = yield* override(
     "test-step-max",
     Option.none(),
     "CHECK_CHANGED_TEST_STEP_MAX",
   );
   const testStepMaxSeconds = testStepTimeoutSeconds(timeoutOverride, testStepBudget);
+  const limitSource = (test: boolean) =>
+    Option.isSome(input.timeout)
+      ? "--timeout"
+      : explicitTimeout
+        ? "CHECK_CHANGED_TIMEOUT"
+        : test && Option.isSome(testStepBudget)
+          ? "CHECK_CHANGED_TEST_STEP_MAX"
+          : "default";
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -2818,13 +2914,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         promotionFile,
         failFast,
         onSlotWaitMs: metrics.onSlotWaitMs,
+        onStep: metrics.onStep,
       },
     );
-    metrics.onFailedSteps(failedStepsOf(results));
     const waitedMs = metrics.slotWaitMs();
     yield* Console.log(
       [
         "\ncheck:changed suites summary",
+        ...timeoutSummary(results, () => limitSource(true)),
         ...results.map((r) => `  ${r.outcome}  ${r.name}  ${r.time}`),
         ...(waitedMs >= 50 ? [`  slot wait: ${(waitedMs / 1000).toFixed(1)}s`] : []),
       ].join("\n"),
@@ -2965,7 +3062,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   // A rebase or pull can change pnpm-lock.yaml under an older install, so check against the
   // dependencies CI installs from it. Up to date, this takes about a second.
-  const install = yield* vp(["install", "--frozen-lockfile", "--prefer-offline"]);
+  const install = yield* prepare(
+    "vp install",
+    vp(["install", "--frozen-lockfile", "--prefer-offline"]),
+  );
   if (!install.ok) {
     return yield* Effect.fail(`check:changed could not install pnpm-lock.yaml:\n${install.output}`);
   }
@@ -3270,7 +3370,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   if (files.some(movesRenderBudget)) browserApps.add("web");
   for (const [app, cli] of CHROMIUM_INSTALLERS) {
     if (!browserApps.has(app)) continue;
-    const chromium = yield* vp(["exec", "node", cli, "install", "--only-shell", "chromium"]);
+    const chromium = yield* prepare(
+      "Chromium install",
+      vp(["exec", "node", cli, "install", "--only-shell", "chromium"]),
+    );
     if (!chromium.ok) {
       return yield* Effect.fail(
         `check:changed could not install Chromium with ${cli}:\n${chromium.output}`,
@@ -3651,8 +3754,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     promotionFile,
     failFast,
     onSlotWaitMs: metrics.onSlotWaitMs,
+    onStep: metrics.onStep,
   });
-  metrics.onFailedSteps(failedStepsOf(results));
   const checkedRun = results.find((result) => result.checkedRun)?.checkedRun;
 
   const summary = ["check:changed summary"];
@@ -3663,7 +3766,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   summary.push(
     ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
   );
-  summary.push(...timeoutSummary(results));
+  summary.push(
+    ...timeoutSummary(results, (name) =>
+      limitSource(
+        stepsToRun.some((step) => step.name === name && step.slowTest && name !== "render budget"),
+      ),
+    ),
+  );
   if (results.some((result) => result.outcome === "STOPPED")) {
     const slowStepNames = new Set(
       stepsToRun.filter((step) => step.slowTest).map((step) => step.name),
@@ -3767,7 +3876,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   );
   let totalSlotWaitMs = 0;
   let turnSlotWaitMs: number | undefined;
-  let failedSteps: ReadonlyArray<FailedStep> = [];
+  const failedSteps: FailedStep[] = [];
+  const steps: Array<typeof StepProgress.Type> = [];
+  const writer = yield* Semaphore.make(1);
+  let complete = false;
   let checkMode: CheckMode = "full";
   let testCache: TestCacheMetrics | undefined;
   const recordSlotWaitMs = (ms: number, underTurnMs: number | undefined) => {
@@ -3782,6 +3894,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         yield* fs.makeDirectory(path.dirname(file), { recursive: true });
         const payload = yield* encodeCheckMetrics({
           schema: CHECK_METRICS_SCHEMA,
+          complete,
+          steps,
           slotWaitMs: Math.round(totalSlotWaitMs),
           ...(turnSlotWaitMs === undefined ? {} : { turnSlotWaitMs: Math.round(turnSlotWaitMs) }),
           failedSteps,
@@ -3801,16 +3915,28 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   return yield* checkChangedRun(input, {
     onSlotWaitMs: recordSlotWaitMs,
     slotWaitMs: () => totalSlotWaitMs,
-    onFailedSteps: (steps) => {
-      failedSteps = steps;
-    },
+    onStep: (step) =>
+      writer.withPermit(
+        Effect.gen(function* () {
+          steps.push({ name: step.name, outcome: step.outcome, time: step.time });
+          failedSteps.push(...failedStepsOf([step]));
+          yield* writeMetrics;
+        }),
+      ),
     onCheckMode: (mode) => {
       checkMode = mode;
     },
     onTestCache: (counts) => {
       testCache = counts;
     },
-  }).pipe(Effect.ensuring(writeMetrics));
+  }).pipe(
+    Effect.tap(() =>
+      Effect.sync(() => {
+        complete = true;
+      }),
+    ),
+    Effect.ensuring(writeMetrics),
+  );
 });
 
 export const checkChangedCommand = Command.make(
@@ -3828,7 +3954,7 @@ export const checkChangedCommand = Command.make(
     ),
     timeout: Flag.Int("timeout").pipe(
       Flag.withDescription(
-        "Seconds awake before a step is killed; also CHECK_CHANGED_TIMEOUT. Defaults to 900.",
+        `Seconds awake before a step is killed (CHECK_CHANGED_TIMEOUT). Defaults: ${DEFAULT_STEP_SECONDS}s for static checks and ${TURN_MAX_MS / 1000}s for tests unless CHECK_CHANGED_TEST_STEP_MAX sets the landing budget.`,
       ),
       Flag.optional,
     ),
