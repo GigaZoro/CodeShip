@@ -4802,6 +4802,9 @@ async function runLanding(
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
+    let specTask = null;
+    let conflictFound = null;
+    let syncFound = null;
     let scriptsMovedDuringWait = false;
     let lastWaitPoll = waitClock();
     // Rebases onto a main that moved while the wait goes on, so a conflict or sync lease ends the wait then.
@@ -4949,18 +4952,10 @@ async function runLanding(
         localController.abort();
         preWinController?.abort();
       });
-      let syncDuringChecks = null;
-      const stopSyncWatchPreWait =
-        preWinPlan.run || windowsCheckPassed(preWinPlan.result)
-          ? watchSyncLease({
-              base: checked,
-              onRefusal: (refusal) => {
-                syncDuringChecks = refusal;
-                localController.abort();
-                preWinController?.abort();
-              },
-            })
-          : async () => {};
+      const stopPreWaitWatch = watchForConflict(() => {
+        localController.abort();
+        preWinController?.abort(new WindowsRunUnwanted("The candidate cannot land."));
+      });
       let preWinPromise = null;
       let preWinResult = preWinPlan.run ? null : preWinPlan.result;
       try {
@@ -5008,15 +5003,15 @@ async function runLanding(
         }
       } finally {
         stopWatchingStarter();
-        await stopSyncWatchPreWait();
-        if (preWinController) preWinController.abort();
+        await stopPreWaitWatch();
+        preWinController?.abort();
         if (preWinPromise) await preWinPromise.catch(() => {});
       }
       const endedDuringChecks = endedStarter();
       if (endedDuringChecks) return endedDuringChecks;
-      if (syncDuringChecks) {
+      if (conflictFound || syncFound) {
         clearFailedCheckRecord();
-        return syncDuringChecks;
+        return conflictFound ?? syncFound;
       }
       if (preWinResult?.observations) record.note({ windowsResults: preWinResult.observations });
       if (!windowsCheckPassed(preWinResult)) {
@@ -5047,10 +5042,7 @@ async function runLanding(
             ...checkRecorders,
           }),
       );
-    let specTask = null;
     let lastSpecPromise = Promise.resolve();
-    let conflictFound = null;
-    let syncFound = null;
     const stopSpeculative = async (reason) => {
       const active = specTask;
       specTask = null;
@@ -5241,10 +5233,8 @@ async function runLanding(
       }
       specTask = startSpeculative(candidate);
     };
-    // The queue wait lasts hours when others land ahead, and main or the sync lease moves meanwhile: a conflict or
-    // sync lease then showed only when the turn came. Looking while the wait goes on ends it at once.
-    let stopConflictWatch = () => {};
-    const watchForConflict = () => {
+    // Both checks and the queue can take hours. Probe without rebasing the checkout being checked.
+    function watchForConflict(stopChecks) {
       const controller = new AbortController();
       let lastCheckedBranchSha = checked;
       let unavailableBase;
@@ -5265,7 +5255,8 @@ async function runLanding(
               if (specTask && !specTask.controller.signal.aborted) {
                 specTask.controller.abort(new Error("sync lease active"));
               }
-              onConflictLook();
+              if (stopChecks) stopChecks();
+              else onConflictLook();
               return;
             }
             if (readOk && branchSha && branchSha !== lastCheckedBranchSha) {
@@ -5287,10 +5278,11 @@ async function runLanding(
                 if (probe.kind === "conflict" && probe.files.length > 0) {
                   record.note({ base: latestBase, conflictFiles: probe.files });
                   conflictFound = { status: "conflict", files: probe.files };
+                  stopChecks?.();
                 }
               }
             }
-            onConflictLook();
+            if (!stopChecks) onConflictLook();
           } catch {
             // A failed look is retried on the next tick; the turn's own rebase still decides.
           }
@@ -5300,8 +5292,8 @@ async function runLanding(
         controller.abort();
         await looking;
       };
-    };
-    stopConflictWatch = watchForConflict();
+    }
+    const stopConflictWatch = watchForConflict();
     record.note({ stage: "waiting" });
     const waited = record.begin("waitForTurn");
     let result;

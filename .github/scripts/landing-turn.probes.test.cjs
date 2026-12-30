@@ -225,6 +225,51 @@ test("the overlap scan stops starting git processes once its shared budget runs 
   assert.match(reports.join("\n"), /probe_unavailable/);
 });
 
+test("a conflict during pre-wait checks stops both before the turn and leaves the topic alone", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = clone("lander");
+  const mover = clone("mover");
+  commit(cwd, "shared.txt");
+  const head = git(cwd, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(mover, "shared.txt"), "theirs\n");
+  git(mover, "add", ".");
+  git(mover, "commit", "-qm", "theirs");
+  copyLanderScripts(root);
+  const tree = require(path.join(root, ".github/scripts/process-tree.cjs"));
+  const { spawnTree } = tree;
+  const checked = Promise.withResolvers();
+  const windows = Promise.withResolvers();
+  let moved = false;
+  t.mock.method(tree, "spawnTree", (command, args, options) => {
+    // A watcher that looks only at the sync lease misses the conflict.
+    if (moved && args.includes("ls-remote") && !args.includes("refs/heads/main"))
+      checked.resolve(false);
+    return spawnTree(command, args, options);
+  });
+  const script = bindLanding(require(path.join(root, ".github/scripts/landing-turn.cjs")));
+  const result = await script.land({
+    cwd,
+    remote: origin,
+    conflictWatchMs: 20,
+    check: async (_turn, _base, _budget, _directory, signal) => {
+      await windows.promise;
+      signal.addEventListener("abort", () => checked.resolve(false), { once: true });
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      moved = true;
+      return checked.promise;
+    },
+    windowsCheck: ({ signal }) =>
+      new Promise((resolve) => {
+        windows.resolve();
+        signal.addEventListener("abort", () => resolve({ status: "aborted" }), { once: true });
+      }),
+  });
+  assert.deepEqual(result, { status: "conflict", files: ["shared.txt"] });
+  assert.equal(git(cwd, "rev-parse", "HEAD"), head);
+  assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+});
+
 test("a queued lander retries an unavailable conflict probe against the same main", async (t) => {
   const { root, origin, git, clone } = setup();
   try {
