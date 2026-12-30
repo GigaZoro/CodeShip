@@ -73,8 +73,6 @@ function checkNodeRuntime() {
   return `Node runtime check: ${directories.length} workspace directories use v${expected}.`;
 }
 
-module.exports = { checkNodeRuntime };
-
 if (require.main === module) {
   try {
     console.log(checkNodeRuntime());
