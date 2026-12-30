@@ -195,6 +195,102 @@ function reviewHome(home, verifier, id) {
   return { env, database, ledger };
 }
 
+function seedReview(home, { base, head, tree, untagged }) {
+  const { DatabaseSync } = require("node:sqlite");
+  const taskId = "task:whole";
+  const reviewer = "codex";
+  const now = "2026-12-30T09:00:00.000Z";
+  if (!untagged) {
+    const dispatch = new DatabaseSync(home.ledger);
+    dispatch
+      .prepare("INSERT INTO rounds VALUES (?, ?, NULL, 'whole', 1, 2, ?)")
+      .run(23400, head, now);
+    dispatch
+      .prepare("INSERT INTO review_seats VALUES (?, ?, ?, ?, 0, NULL, ?)")
+      .run(23400, head, reviewer, "author", now);
+    dispatch.close();
+  }
+  const reviews = new DatabaseSync(home.database);
+  reviews
+    .prepare(
+      "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, 'completed', ?, ?, ?, ?)",
+    )
+    .run(
+      taskId,
+      "author",
+      "reviewer",
+      reviewer,
+      reviewer,
+      now,
+      JSON.stringify({
+        review: {
+          part: 1,
+          round: 2,
+          subject: { head, base, tree },
+          outcome: {
+            verdict: "approved",
+            reviewer: { driver: reviewer, providerInstanceId: reviewer },
+          },
+        },
+      }),
+    );
+  reviews.close();
+  return { taskId, reviewer };
+}
+
+function simulateReviewLink({ root, cwd, host, source, scenario }) {
+  // Only the link is simulated. The source runs the server's decision in its own home.
+  const { LANDING_REVIEW_PROGRAM } = require("../../apps/server/src/peer/landingReviewProgram.ts");
+  const bin = path.join(host.env.HOME, ".local", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const requests = path.join(root, "requests");
+  fs.writeFileSync(requests, "");
+  const reads = () =>
+    fs
+      .readFileSync(requests, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  fs.writeFileSync(
+    path.join(bin, "t3"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const { DatabaseSync } = require("node:sqlite");
+const { execFileSync } = require("node:child_process");
+const [command, operation, input] = process.argv.slice(2);
+const request = JSON.parse(input);
+const scenario = ${JSON.stringify(scenario)};
+const source = ${JSON.stringify(source)};
+const requests = ${JSON.stringify(requests)};
+const previous = fs.readFileSync(requests, "utf8").split("\\n").filter(Boolean);
+fs.appendFileSync(requests, input + "\\n");
+if (scenario === "unsupported") {
+  console.error("landing-review: review origin needs an update");
+  process.exit(1);
+}
+if (command !== "environment" || operation !== "landing-review" || request.origin !== "workstation" ||
+    request.host !== "publisher" || scenario === "unreachable") process.exit(1);
+const verdict = execFileSync(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(LANDING_REVIEW_PROGRAM)}], {
+  env: { ...process.env, ...source.env }, encoding: "utf8", timeout: 15000,
+  input: JSON.stringify({ request, worktree: ${JSON.stringify(cwd)}, dbPath: source.database }),
+});
+if ((scenario === "late veto" && previous.length === 0) || (scenario === "hook veto" && previous.length === 1)) {
+  const db = new DatabaseSync(source.database);
+  db.prepare("INSERT INTO orchestration_v2_projection_subagents SELECT 'task:veto', thread_id, 'other', status, 'other', 'other', completed_at, json_set(payload_json, '$.review.outcome.verdict', ?, '$.review.outcome.reviewer.providerInstanceId', 'other') FROM orchestration_v2_projection_subagents WHERE subagent_id='task:whole'")
+    .run(scenario === "late veto" ? "changes_required" : "blocked");
+  db.close();
+}
+const answer = scenario === "replay" && previous.length ? JSON.parse(previous[0]) : request;
+process.stdout.write(JSON.stringify({ verdict, request: answer }));
+`,
+    { mode: 0o755 },
+  );
+
+  if (scenario === "missing cli") fs.unlinkSync(path.join(bin, "t3"));
+
+  return reads;
+}
+
 /** Sets up an origin + gated clone fixture with tracked landing scripts, real pre-push hook, and push log. */
 function setupGatedRepo({ extraHooks = [], manifest } = {}) {
   const env = setup();
@@ -345,6 +441,8 @@ module.exports = {
   copyLanderScripts,
   simulatedRemoteHost,
   reviewHome,
+  seedReview,
+  simulateReviewLink,
   setupGatedRepo,
   gitReportsSymrefUpdates,
   checkoutFixture,
