@@ -97,6 +97,7 @@ import {
 import { reconcileIdleInstall } from "../../../../scripts/lib/install-worktree-dependencies.ts";
 import {
   hasSetupOnlyStatus,
+  idleInstallName,
   inspectSetupProof,
   readSetupProof,
   sameSetupFile,
@@ -4636,7 +4637,7 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
   if (!staged) {
     const initialAdminEntries = yield* fs.readDirectory(admin);
-    if (initialAdminEntries.some((entry) => entry.startsWith("t3-idle-install-v1"))) {
+    if (initialAdminEntries.some((entry) => entry.startsWith(idleInstallName))) {
       yield* Effect.tryPromise({
         try: () => reconcileIdleInstall(projectRoot, cwd),
         catch: (cause) => new IdleInstallReconcileError({ cause }),
