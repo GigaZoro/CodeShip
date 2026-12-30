@@ -1648,7 +1648,7 @@ export const testsReaching = (input: {
 };
 
 /**
- * Tests that belong directly to the change and should run first in their server chain:
+ * Tests that belong directly to the change and should run first in their package:
  * edited tests, tests beside an edited code file, and tests that name an edited file by
  * non-module relative path (or non-code relative import) or `@test-input`.
  */
@@ -2207,6 +2207,16 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     yield* fs.writeFileString(requestFile, yield* encodeTestRequest({ ...request, completed }));
     const result = yield* run(limit);
     output += result.output;
+    const retryAfterSleep = result.slept === true && !sleepRetried;
+    if (!result.ok && !retryAfterSleep) {
+      const visible = extractCheckedTests(extractSlowPassingTests(result.output).cleanedOutput, []);
+      const { cleanedOutput } = extractOutputMarkers(
+        visible.cleanedOutput,
+        FAILURE_MARKER,
+        decodeOutputMarker,
+      );
+      if (cleanedOutput.trimEnd()) yield* Console.log(cleanedOutput.trimEnd());
+    }
     const summary = yield* summaries.pipe(
       Effect.flatMap(([summaryFile]) =>
         summaryFile === undefined
@@ -2225,7 +2235,6 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       }
     }
     if (result.ok) break;
-    const retryAfterSleep = result.slept === true && !sleepRetried;
     if (retryAfterSleep) {
       sleepRetried = true;
       output +=

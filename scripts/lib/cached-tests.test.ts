@@ -934,6 +934,32 @@ describe("cachedTestTasks", () => {
     }
   });
 
+  it("runs direct shared tests before other groups without changing commands or cache keys", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-shared-"));
+    try {
+      const request = NodePath.join(directory, "request.json");
+      vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+      const files = ["packages/shared/a.test.ts", "packages/shared/b.test.ts"];
+      const load = async (priority: string[], completed: string[] = []) => {
+        await NodeFSP.writeFile(
+          request,
+          JSON.stringify({ files, groupSize: 1, priority, completed }),
+        );
+        return cachedTestTasks(undefined);
+      };
+      const baseline = await load([]);
+      const [other, direct] = baseline["test-cache"]!.dependsOn! as [string, string];
+      const priority = [files[1]!];
+      const tasks = await load(priority);
+      expect(tasks[other]).toEqual({ ...baseline[other], dependsOn: [direct] });
+      expect(tasks[direct]).toEqual(baseline[direct]);
+      expect((await load(priority, [direct]))[other]).toEqual(baseline[other]);
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("moves priority apps/server groups to the front of their chains without changing group membership, chain loads, commands, or cache keys", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-prio-"));
     try {

@@ -80,8 +80,10 @@ budget. Server groups run in up to four independent serial chains alongside othe
 running group isolated in its own short temp folder (under `/dev/shm` on Linux when writable,
 executable, and with at least 2 GiB free, under `/tmp` on POSIX when the system temp path is long,
 otherwise the system temp folder) that is removed when the group ends.
-Within each balanced server chain, groups holding a test the change edits, a test beside an edited file, or a test naming an edited file by non-module relative path or `@test-input` run first.
-All other groups stay heaviest first without changing group membership or cache keys.
+Within each package (each balanced chain for the server), groups with an edited test, a test
+beside an edited file, or one naming it by relative path or `@test-input` run first.
+The order preserves group membership and cache keys. Each failed attempt prints its output
+immediately unless the machine slept and the check retries it. The final report keeps all failures.
 The [duration table](../../apps/server/src/testUtils/shardWeights.json) holds milliseconds by
 platform for both server shards and these chains. When deleting or renaming a measured test,
 remove or rename its key in the same change. A new file uses the platform median until the
@@ -186,8 +188,8 @@ also preserves POSIX backslashes, file type changes and raw file contents despit
 The hook stops on unreadable Git output, non-UTF-8 file names, or an obstruction that restoring a
 tracked file would delete. Rename the file or move the obstruction aside before retrying.
 
-Run `vp run check:changed` with `t3_command_run` (`timeoutMinutes: 720`) on the committed head before
-any review round. This is the runner's maximum. Node tests, web scenarios, Vitest and the React
+Run `CHECK_CHANGED_FAIL_FAST=1 vp run check:changed` with `t3_command_run` (`timeoutMinutes: 720`) on
+the committed head before any review round. The limit is the runner's maximum. Node tests, web scenarios, Vitest and the React
 compiler check can each take three hours in sequence. Slot waits, setup and extra batches can
 put a healthy run over that limit. Rerun an interrupted check to reuse its completed groups. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
 a pass covers a commit for review: it exits 0 when one does, 1 when none does, and 2 when it cannot

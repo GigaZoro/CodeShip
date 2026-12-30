@@ -949,19 +949,23 @@ export function cachedTestTasks(
     const activeGroups = groups
       .map((group) => {
         const key = NodeCrypto.createHash("sha256").update(group.join("\0")).digest("hex");
-        return { group, task: `test-cache:${key}` };
+        return {
+          group,
+          task: `test-cache:${key}`,
+          priority: group.some((file) => priorityFiles.has(file)),
+        };
       })
       .filter(({ task }) => !skip.has(task));
-    const serverDependsOn = new Map<string, Array<string>>();
+    const prerequisites = new Map<string, Array<string>>();
     if (server && activeGroups.length > 0) {
       // Balance server groups across K serial chains by duration-weighted LPT, then move each
       // chain's directly affected groups to its front without changing group membership,
       // chain loads, commands, or cache keys.
       const duration = serverDurationMs(readServerDurations(normalizedRoot), platform);
       const serverChainGroups = balanceByDuration(
-        activeGroups.map(({ group, task }) => ({
+        activeGroups.map(({ group, task, priority }) => ({
           task,
-          priority: group.some((file) => priorityFiles.has(file)),
+          priority,
           weight: group.reduce((total, file) => total + duration(file), 0),
         })),
         serverChains,
@@ -972,15 +976,19 @@ export function cachedTestTasks(
           ...chainGroups.filter((entry) => !entry.priority),
         ];
         for (let index = 1; index < ordered.length; index += 1) {
-          serverDependsOn.set(ordered[index]!.task, [ordered[index - 1]!.task]);
+          prerequisites.set(ordered[index]!.task, [ordered[index - 1]!.task]);
         }
+      }
+    } else if (priorityFiles.size > 0) {
+      const direct = activeGroups.filter((entry) => entry.priority).map((entry) => entry.task);
+      for (const { task, priority } of activeGroups) {
+        if (!priority) prerequisites.set(task, direct);
       }
     }
     for (const { group, task } of activeGroups) {
       const dependsOn: Array<string> = [];
       if (run !== undefined) dependsOn.push(runTask);
-      const serverDep = serverDependsOn.get(task);
-      if (serverDep) dependsOn.push(...serverDep);
+      dependsOn.push(...(prerequisites.get(task) ?? []));
       const uncachedGroup = uncachedFiles.has(group[0]!);
       // Vite+ reports VITE_CACHE_PATH to Vite's loadEnv and keys the group by it, so it is set
       // empty here and removed again in each test by packages/shared/src/testing/providerEnv.ts.
