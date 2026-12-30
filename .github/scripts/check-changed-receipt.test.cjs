@@ -34,7 +34,7 @@ Object.assign(process.env, {
 
 // A checkout with this repository's pre-push hook and the scripts it runs, whose main is on a bare remote.
 // `pushGivingBack` pushes main holding the landing turn, as `land` does, so only the check:changed pass decides.
-const fixture = (root) => {
+const fixture = (root, separateHolder = false) => {
   const work = path.join(root, "work");
   process.env.T3CODE_HOME = path.join(root, "test-t3-home");
   const git = (...args) =>
@@ -83,7 +83,9 @@ const fixture = (root) => {
   git("remote", "add", "origin", path.join(root, "remote.git"));
   git("push", "origin", "main");
   git("config", "core.hooksPath", ".vite-hooks");
-  const turn = tryAcquire({ cwd: work, remote: "origin", runId: "fixture" });
+  const holder = separateHolder ? path.join(root, "holder") : work;
+  if (separateHolder) git("clone", "-q", "-b", "main", git("remote", "get-url", "origin"), holder);
+  const turn = tryAcquire({ cwd: holder, remote: "origin", runId: "fixture" });
   const pushWith = (args, env = { [TURN_ENV]: turn }) =>
     spawnSync("git", ["push", ...args], {
       cwd: work,
@@ -140,6 +142,40 @@ test("reads the working tree where the checkout and scratch objects hold the pat
     const { write, objects, show, work } = fixture(named);
     write("app.txt", "two\n");
     assert.equal(show(`${workingTree(work, objects)}:app.txt`), "two");
+  }));
+
+test("AB#18406: the real pre-push hook retries a failed lease listing and holder fetch", () =>
+  withRoot((root) => {
+    const { work, git, write, commit, base, objects } = fixture(root, true);
+    write("docs/release-notes.d/2026-11-15-second.md", SECOND_NOTE);
+    const head = commit("docs/release-notes.d");
+    recordPass(work, workingTree(work, objects), base);
+    const turn = git("ls-remote", "origin", LEASE_REF).split("\t")[0];
+    const input = path.join(root, "updates");
+    fs.writeFileSync(
+      input,
+      `HEAD ${head} refs/heads/main ${base}\n(delete) ${"0".repeat(40)} ${LEASE_REF} ${turn}\n`,
+    );
+    for (const fail of [2, 1]) {
+      const log = path.join(root, "reads").replaceAll("\\", "/");
+      fs.writeFileSync(log, "");
+      git(
+        "config",
+        "remote.origin.uploadpack",
+        `echo >>"${log}"; test $(wc -l <"${log}") -ne ${fail} && git-upload-pack`,
+      );
+      const result = spawnSync(
+        "git",
+        ["hook", "run", `--to-stdin=${input}`, "pre-push", "--", "origin", "origin"],
+        {
+          cwd: work,
+          env: { ...process.env, [TURN_ENV]: turn },
+          encoding: "utf8",
+        },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(fs.readFileSync(log, "utf8").length > fail, `read ${fail} was not retried`);
+    }
   }));
 
 test("main refuses a push until check:changed passed for the exact tree it pushes", () =>
