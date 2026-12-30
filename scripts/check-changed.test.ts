@@ -5536,8 +5536,7 @@ function cachedGroupFixture() {
       engines: { node: process.versions.node },
     }),
   );
-  const source = "packages/example/source.ts";
-  write(source, "export const value = 1;\n");
+
   write(
     "vite.config.mjs",
     `
@@ -5586,11 +5585,8 @@ function cachedGroupFixture() {
   const cache = NodePath.join(host, "cache");
   return {
     root,
-    source,
-    git,
     write,
-    head: () => git("rev-parse", "HEAD").trim(),
-    runCachedGroup(file: string, head: string, variables: Record<string, string> = {}) {
+    runCachedGroup(file: string) {
       countCheckRun();
       NodeFS.writeFileSync(request, JSON.stringify({ files: [file], groupSize: 1 }));
       const [command, args] = localVitePlusCommand(["run", "--remote-cache", "off", "test-cache"]);
@@ -5606,8 +5602,7 @@ function cachedGroupFixture() {
             nodeBin,
             env[pathKey] ?? "",
           ].join(NodePath.delimiter),
-          ...changedTestRequestEnv(request, "fixture", 1, cache, "fixture", head),
-          ...variables,
+          ...changedTestRequestEnv(request, "fixture", 1, cache, "fixture"),
         },
       });
     },
@@ -5875,7 +5870,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
         cwd: root,
         encoding: "utf8",
         env: checkEnv(root, {
-          ...changedTestRequestEnv(request, "fixture", 1, cache, "fixture", "fixture"),
+          ...changedTestRequestEnv(request, "fixture", 1, cache, "fixture"),
           ...variables,
         }),
       });
@@ -7769,7 +7764,7 @@ it.each([
     "sets a C-quoted GIT_ALTERNATE_OBJECT_DIRECTORIES pointing at the checkout",
     `git(other, "init", "-q"); execFileSync("git", ["rev-parse", "--git-dir"], { cwd: other, stdio: "pipe", env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(root, ".git", "objects")) } })`,
   ],
-])("reruns a test group that %s after a commit that leaves its files alone", (_, read) => {
+])("rejects a cached test group that %s", (_, read) => {
   using project = cachedGroupFixture();
   const ran = NodePath.join(project.root, "node_modules", "git-reader.ran");
   project.write(
@@ -7791,17 +7786,10 @@ it.each([
       }
     });`,
   );
-  const first = project.runCachedGroup("fixture.test.ts", project.head());
-  expect(first.status, first.stdout + first.stderr).toBe(0);
+  const first = project.runCachedGroup("fixture.test.ts");
   expect(NodeFS.readFileSync(ran, "utf8")).toBe("ran");
-  NodeFS.unlinkSync(ran);
-  project.write(project.source, "export const value = 2;\n");
-  project.git("add", project.source);
-  project.git("commit", "-m", "unread change");
-  const next = project.runCachedGroup("fixture.test.ts", project.head());
-  expect(next.status, next.stdout + next.stderr).toBe(0);
-  expect(NodeFS.readFileSync(ran, "utf8")).toBe("ran");
-  expect(next.stdout).not.toContain("cache hit, replaying");
+  expect(first.status, first.stdout + first.stderr).toBe(1);
+  expect(first.stdout + first.stderr).toContain("Cached tests cannot read checkout Git");
 });
 
 it("reports failures from every selected test group", () => {

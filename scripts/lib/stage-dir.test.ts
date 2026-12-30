@@ -3,6 +3,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
   StageDirNotEmptyError,
@@ -59,16 +60,32 @@ it.layer(NodeServices.layer)("stage directories", (it) => {
 
   it.effect("pins the full commit only for a split build", () =>
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const repoRoot = path.resolve(import.meta.dirname, "../..");
+      const fs = yield* FileSystem.FileSystem;
+      const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-git-" });
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const git = (...args: string[]) =>
+        spawner.string(ChildProcess.make("git", args, { cwd: repoRoot }));
+      yield* git("init", "--quiet");
+      yield* git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "stage",
+      );
 
       assert.deepStrictEqual(yield* stageCommitMarker("all", repoRoot), {});
       const marker: Record<string, string | undefined> = yield* stageCommitMarker(
         "stage",
         repoRoot,
       );
-      assert.match(marker.commit ?? "", /^[0-9a-f]{40}$/);
-    }),
+      assert.equal(marker.commit, (yield* git("rev-parse", "HEAD")).trim());
+    }).pipe(Effect.scoped),
   );
 
   it.effect("refuses a split build outside a git checkout", () =>

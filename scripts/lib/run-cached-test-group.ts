@@ -1,7 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - the standalone runner uses Vitest's Node API.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -15,7 +14,6 @@ import {
   type TestSpecification,
 } from "vite-plus/test/node";
 import {
-  CHECKOUT_HEAD_ENV,
   EDITED_TEST,
   GROUP_TIME_MARKER,
   relativeTestPath,
@@ -106,7 +104,7 @@ const tracedEnv = [
 const gitDirEnv = new Set(tracedEnv.filter((name) => name !== "GIT_WORK_TREE"));
 // Matches both full (`HH:MM:SS.ffffff file:line | d0 | ...`) and brief (`d0 | ...`) trace2 perf lines.
 const perfHeader =
-  /^(?:\d{2}:\d{2}:\d{2}\.\d+\s+[^|]+\|\s*)?d\d+\s*\|\s*[^|]+\|\s*([a-z0-9_]+)\s*\|\s*[^|]*\|\s*[^|]*\|\s*[^|]*\|\s*[^|]*\| (.*)$/;
+  /^(?:\d{2}:\d{2}:\d{2}\.\d+\s+[^|]+\|\s*)?d\d+\s*\|\s*[^|]+\|\s*([a-z0-9_]+)\s*\|\s*[^|]*\|\s*[^|]*\|\s*[^|]*\|\s*[^|]*\| (.*)$/s;
 const multilinePerfEvents = new Set([
   "alias",
   "child_start",
@@ -255,6 +253,7 @@ export function readsCheckoutGit(
   traces: string,
   checkoutPaths: ReadonlyArray<string>,
   options?: {
+    onRead?: (command: string) => void;
     cwd?: string | undefined;
     platform?: NodeJS.Platform | undefined;
   },
@@ -312,8 +311,13 @@ export function readsCheckoutGit(
   }
 
   for (const file of NodeFS.readdirSync(traces)) {
+    let command = "unreadable Git trace";
+    const read = () => {
+      options?.onRead?.(command);
+      return true;
+    };
     // Git writes this sentinel and drops further traces once trace2.maxFiles is hit.
-    if (file === "git-trace2-discard") return true;
+    if (file === "git-trace2-discard") return read();
     const rawLines = NodeFS.readFileSync(NodePath.join(traces, file), "utf8").split(/\r?\n/);
     if (rawLines.at(-1) === "") rawLines.pop();
     const records: Array<{ event: string; payload: string }> = [];
@@ -324,24 +328,36 @@ export function readsCheckoutGit(
         continue;
       }
       const previous = records.at(-1);
-      if (!previous) return true;
+      if (!previous) return read();
       if (previous.event === "start" || previous.event === "def_repo") {
-        if (parsePerfWords(previous.payload) !== undefined) return true;
+        if (parsePerfWords(previous.payload) !== undefined) return read();
         previous.payload += `\n${line}`;
       } else if (multilinePerfEvents.has(previous.event)) {
         previous.payload += `\n${line}`;
       } else {
-        return true;
+        return read();
       }
     }
-    if (!records.length) return true;
+    if (!records.length) return read();
 
+    // Arguments and environment values can contain credentials. Only name the subcommand.
+    const name = records.find((record) => record.event === "cmd_name")?.payload.split(" ")[0];
+    const argv =
+      parsePerfWords(records.find((record) => record.event === "start")?.payload ?? "") ?? [];
+    const subcommand = argv
+      .slice(1)
+      .find(
+        (arg, index) =>
+          !["-c", "-C", "--git-dir", "--work-tree"].includes(argv[index]!) &&
+          /^[a-z][a-z0-9-]*$/.test(arg),
+      );
+    command = `git ${name && /^[a-z][a-z0-9-]*$/.test(name) ? name : (subcommand ?? "(unknown command)")}`;
     const values: Array<{ value: string; gitDirOnly: boolean }> = [];
     const bases: Array<string> = [];
     for (const record of records) {
       if (record.event === "start") {
         const argv = parsePerfWords(record.payload);
-        if (!argv || !argv.length) return true;
+        if (!argv || !argv.length) return read();
         for (const arg of argv) {
           values.push({ value: arg, gitDirOnly: false });
           const eq = arg.indexOf("=");
@@ -349,20 +365,20 @@ export function readsCheckoutGit(
         }
       } else if (record.event === "def_repo") {
         const payload = record.payload.replace(/^(?:\.\.)*/, "");
-        if (!payload.startsWith("worktree:")) return true;
+        if (!payload.startsWith("worktree:")) return read();
         const parsed = parsePerfWords(payload.slice("worktree:".length));
-        if (!parsed || parsed.length !== 1) return true;
+        if (!parsed || parsed.length !== 1) return read();
         const worktree = parsed[0]!;
-        if (!pathMod.isAbsolute(worktree)) return true;
-        if (reaches(worktree, allTargets, true)) return true;
+        if (!pathMod.isAbsolute(worktree)) return read();
+        if (reaches(worktree, allTargets, true)) return read();
         bases.push(worktree);
       } else if (record.event === "def_param") {
         const payload = record.payload.replace(/^(?:\.\.)*/, "");
-        if (!payload) return true;
+        if (!payload) return read();
         const colon = payload.indexOf(":");
-        if (colon === 0) return true;
+        if (colon === 0) return read();
         if (colon < 0) {
-          if (tracedEnv.includes(payload) || /\s/.test(payload)) return true;
+          if (tracedEnv.includes(payload) || /\s/.test(payload)) return read();
           continue;
         }
         const name = payload.slice(0, colon);
@@ -371,7 +387,7 @@ export function readsCheckoutGit(
         values.push({ value, gitDirOnly });
         if (name === "GIT_ALTERNATE_OBJECT_DIRECTORIES") {
           const entries = splitAlternateObjectDirectories(value, pathMod.delimiter);
-          if (!entries) return true;
+          if (!entries) return read();
           for (const entry of entries) values.push({ value: entry, gitDirOnly });
         } else if (value.includes(pathMod.delimiter)) {
           for (const entry of value.split(pathMod.delimiter)) {
@@ -384,11 +400,12 @@ export function readsCheckoutGit(
       const path = fromFileUrl(value, win32);
       if (!path) continue;
       if (pathMod.isAbsolute(path)) {
-        if (reaches(path, allTargets, true)) return true;
+        if (reaches(path, allTargets, true)) return read();
         continue;
       }
       // Relative arguments such as `git add src/a.ts` in another repository stay its own.
-      if (bases.some((base) => reaches(pathMod.resolve(base, path), allTargets, true))) return true;
+      if (bases.some((base) => reaches(pathMod.resolve(base, path), allTargets, true)))
+        return read();
       if (
         !bases.length &&
         fallbackBases.some((base) => {
@@ -399,26 +416,14 @@ export function readsCheckoutGit(
           );
         })
       ) {
-        return true;
+        return read();
       }
     }
   }
   return false;
 }
 
-/**
- * Cached groups key on the files their tests read, not on HEAD, so a group whose Git reads this
- * checkout's repository keys on HEAD through Vite+'s runner client. When Git cannot show that it
- * traces this checkout, every group counts as a reader. The check runs after teardown, or at exit.
- */
 function traceCheckoutGit(baseTmp: string) {
-  // Outside `vp run` no cache records the group.
-  const client = process.env.VP_RUN_NODE_CLIENT_PATH;
-  if (!client) return undefined;
-  const runner = NodeModule.createRequire(import.meta.url)(client).load();
-  if (runner.getEnv(CHECKOUT_HEAD_ENV, { tracked: false }) === undefined) {
-    throw new Error(`Vite+ did not pass ${CHECKOUT_HEAD_ENV} to the cached test group`);
-  }
   const traces = NodeFS.mkdtempSync(NodePath.join(baseTmp, "t3-git-trace-"));
   const traceEnv = {
     GIT_TRACE2_ENV_VARS: tracedEnv.join(","),
@@ -427,7 +432,6 @@ function traceCheckoutGit(baseTmp: string) {
   };
   let tests: string;
   let targets: Array<string>;
-  let traced: boolean;
   try {
     const probe = NodePath.join(traces, "probe");
     tests = NodePath.join(traces, "tests");
@@ -446,7 +450,9 @@ function traceCheckoutGit(baseTmp: string) {
     const gitDirs = located.status === 0 ? located.stdout.split(/\r?\n/).filter(Boolean) : [];
     // The checkout's folder, its .git entry (file in a linked worktree), its git dir and its common git dir.
     targets = [checkout, NodePath.join(checkout, ".git"), ...gitDirs];
-    traced = gitDirs.length === 2 && readsCheckoutGit(probe, targets);
+    if (gitDirs.length !== 2 || !readsCheckoutGit(probe, targets)) {
+      throw new Error("Cannot verify Git tracing for this cached test group");
+    }
   } catch (error) {
     removeTempDir(traces);
     throw error;
@@ -458,15 +464,18 @@ function traceCheckoutGit(baseTmp: string) {
     if (checked) return;
     checked = true;
     process.off("exit", check);
-    let reads = true;
     try {
-      reads = !traced || readsCheckoutGit(tests, targets);
+      readsCheckoutGit(tests, targets, {
+        onRead(command) {
+          process.exitCode = 1;
+          process.stderr.write(
+            `Cached tests cannot read checkout Git (${command}). Use a temporary repository or mark the test uncached.\n`,
+          );
+        },
+      });
     } catch (error) {
       process.exitCode = 1;
       process.stderr.write(`Could not read the Git trace of the cached test group: ${error}\n`);
-    }
-    try {
-      if (reads) runner.getEnv(CHECKOUT_HEAD_ENV);
     } finally {
       removeTempDir(traces);
     }
@@ -558,9 +567,12 @@ async function runCachedTestGroup(args: string[]) {
   if (filters.some((filter) => filter.includes(":"))) options.includeTaskLocation ??= true;
   if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= true;
   const baseTmp = checkChanged ? NodeOS.tmpdir() : undefined;
-  // Only check:changed passes the commit; test:cached groups don't key on HEAD.
   // Keep Git trace2 files in baseTmp so tests inspecting os.tmpdir() never see or disturb them.
-  const checkGitTrace = baseTmp !== undefined ? traceCheckoutGit(baseTmp) : undefined;
+  const checkGitTrace =
+    process.env.T3_TRACE_CHECKOUT_GIT === "1"
+      ? traceCheckoutGit(baseTmp ?? NodeOS.tmpdir())
+      : undefined;
+  delete process.env.T3_TRACE_CHECKOUT_GIT;
   let cleanupGroupTmp: (() => void) | undefined;
   if (baseTmp !== undefined) {
     try {

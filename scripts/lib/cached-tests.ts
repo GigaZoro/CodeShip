@@ -43,6 +43,8 @@ export const machineBashTests = [
 // working directory. These suites rely on native shells, job control or exec lookup.
 const darwinNativeProcessTests = [
   ...machineBashTests,
+  // The signing test runs the real split packager, which verifies the stage against HEAD.
+  "scripts/build-cli-archive.test.ts",
   "apps/server/src/cli/triage.test.ts",
   "apps/server/src/commandRunner/CommandRunner.test.ts",
   "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
@@ -205,12 +207,6 @@ const changedTestEnv = "T3_CHECK_CHANGED_TEST_RUNTIME";
 const testInstallEnv = "T3_CHECK_CHANGED_TEST_INSTALL";
 const testWorkersEnv = "T3CODE_TEST_MAX_WORKERS";
 const checkoutEnv = "T3_CHECK_CHANGED_TEST_CHECKOUT";
-/**
- * The commit a check runs at. No task's key holds it: a group's runner reads it through Vite+'s
- * runner client, which adds it to that group's key, only when the group's tests read this checkout's
- * Git state.
- */
-export const CHECKOUT_HEAD_ENV = "T3_CHECK_CHANGED_TEST_HEAD";
 const searchPathEnv = "T3_CHECK_CHANGED_TEST_PATH";
 const workspaceRoot = NodePath.resolve(import.meta.dirname, "../..");
 // Tests run without the user's global Git config, as on CI. Git for Windows maps /dev/null too.
@@ -488,7 +484,6 @@ export function changedTestRequestEnv(
   workers: number,
   cache: string,
   checkout: string,
-  head: string,
   install = installFingerprint(),
   source: NodeJS.ProcessEnv = process.env,
   path: typeof NodePath.posix = NodePath,
@@ -523,7 +518,6 @@ export function changedTestRequestEnv(
   return {
     ...overrides,
     [requestFile]: file,
-    [CHECKOUT_HEAD_ENV]: head,
     [changedTestEnv]: runtime,
     [testInstallEnv]: install,
     T3_CACHED_TESTS: "",
@@ -1083,7 +1077,7 @@ export function cachedTestTasks(
         (!named || group.some((file) => editedFiles.has(file))) &&
         !command.split(/\s+/).includes("--passWithNoTests");
       tasks[task] = {
-        command: `${prefix}${program} ${group.map(argument).join(" ")} --${options(allowEmpty)}`,
+        command: `${uncachedGroup ? "" : "T3_TRACE_CHECKOUT_GIT=1 "}${prefix}${program} ${group.map(argument).join(" ")} --${options(allowEmpty)}`,
         ...(directory === normalizedRoot
           ? {}
           : { cwd: relativeTestPath(normalizedRoot, directory) }),

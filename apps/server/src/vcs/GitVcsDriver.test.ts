@@ -189,15 +189,19 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   () =>
     Effect.gen(function* () {
       const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-git-launcher-" });
+      yield* runGit(cwd, ["init"]);
       const result = yield* driver.execute({
         operation: "GitVcsDriver.test.parentPid",
-        cwd: process.cwd(),
+        cwd,
         args: ["-c", "alias.parent-pid=!awk '{print $4}' /proc/$PPID/stat", "parent-pid"],
       });
 
       assert.match(result.stdout.trim(), /^[1-9]\d*$/);
       assert.notStrictEqual(Number(result.stdout.trim()), process.pid);
     }).pipe(
+      Effect.scoped,
       Effect.provide(
         GitVcsDriver.layer.pipe(
           Layer.provide(layerServerConfig),
