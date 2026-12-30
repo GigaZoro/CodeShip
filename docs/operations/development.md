@@ -308,10 +308,12 @@ A landing notes each `check:changed` it passes by tree and base in `t3-landing/p
 and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
 a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
 Only a landing's own passes count because they read a private checkout. A `vp run check:changed` in a worktree is not reused.
+A Windows pass is noted and reused the same way (`windows` in `reusedChecks`); a run that was skipped, stopped or unreadable never counts as one.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,
 and if the holder lands that exact commit and the rebased tree matches, the waiter reuses the pass (still running `finalize` if configured), skips `underTurnCheck`, and pushes straight to `main`.
+A candidate that changes the landing's own scripts is checked early too. When an early check never starts, the record says why in `speculativeSkipped`.
 Before it queues for a warm checkout, `land` checks the format of the files the branch changes with the worktree's own formatter and stops with `format-failed`,
 because `git rebase --continue` runs no pre-commit hook on a conflict resolved by hand.
 The early check installs nothing: a worktree without the gate's formatter, or one that cannot run it, is left to `check:changed`.
@@ -321,6 +323,7 @@ A landing refuses to start while the volume of the clone's Git folder or of its 
 `T3_LANDING_MIN_FREE_BYTES` sets another floor in bytes; the landing tests set it to `0`, so their result does not depend on the host's free space.
 A landing that stops after its rebase changed `pnpm-lock.yaml` runs the frozen install in the lander's worktree, so the formatter and hooks there match the gate's before the next fix is committed.
 A lander pushes the commit its checks passed for, stops if its checkout moved to another commit while it ran, and gives up on a fetch or push of main that does not finish within ten minutes awake; one the machine slept under runs again.
+Once the checks have passed, a read of origin that fails is tried again for the same ten minutes the wait allows, so one stalled answer does not send hours of passed checks back to the start.
 
 When a rebase stops only because main and the branch both appended migrations to `apps/server/src/persistence/Migrations.ts`,
 the lander renumbers the branch's new ones after main's last in their registry, upstream's `Migrations/` or the fork's `CodeShipMigrations/`, and goes on.
@@ -497,8 +500,10 @@ not download.
   A worktree starts on `t3/<id>` and CodeShip renames it to `cs/<slug>`; read `git branch --show-current` before deleting.
   A hook blocks `git checkout -- <file>` and `git branch -d`; use `git branch --delete`, and set `--set-upstream-to=origin/main` first when the main checkout's HEAD lags and refuses a merged branch.
 - **Windows bash and `check:changed`.**
-  A bash `t3_command_run` finds the system Node before the Vite+ shims, so `vp run check:changed` fails within seconds with `resolved v24…, expected v26…`.
-  Start the command with `export PATH="/c/Users/<user>/AppData/Local/vite-plus/bin:$PATH";`.
+  A bash `t3_command_run` finds the system Node before the Vite+ shims.
+  `check:changed` and the landing script put the shim folder first for themselves and go on with the pinned Node (`.github/scripts/pinned-node.cjs`).
+  A landing that cannot stops before it takes a slot or a turn.
+  For any other command, or when the folder is not on PATH at all, start with `export PATH="/c/Users/<user>/AppData/Local/vite-plus/bin:$PATH";`.
   `vp env doctor` prints this machine's shim folder as `Bin dir`.
   Prepending `js_runtime/node/<version>` does not help: `.github/scripts/check-node-runtime.cjs` drops `js_runtime` entries and probes `node` per package through the shims.
 - **Scripted edits on Windows.**
