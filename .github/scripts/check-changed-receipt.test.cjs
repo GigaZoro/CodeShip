@@ -55,6 +55,7 @@ const fixture = (root) => {
     ".github/scripts/required-operation.cjs",
     ".github/scripts/release-notes.cjs",
     ".github/scripts/git-history.cjs",
+    ".github/scripts/git-limits.cjs",
     ".github/scripts/check-changed-receipt.cjs",
     ".github/scripts/landing-turn.cjs",
     ".github/scripts/awake-clock.cjs",
@@ -460,7 +461,7 @@ test("every git call the receipt makes is killed past the landing's limit and hi
     for (const module of ["./check-changed-receipt.cjs", "./git-history.cjs"]) {
       delete require.cache[require.resolve(module)];
     }
-    const { GIT_CALL_TIMEOUT_MS } = require("./git-history.cjs");
+    const { GIT_CALL_TIMEOUT_MS } = require("./git-limits.cjs");
     const receipt = require("./check-changed-receipt.cjs");
     receipt.workingTree(work, objects);
     assert.throws(() => receipt.requirePass(work, head, ""), /has not passed/);

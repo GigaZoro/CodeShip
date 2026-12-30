@@ -10,7 +10,7 @@ import {
   positiveInteger,
 } from "./lib/command-line.ts";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 import { localVitePlusCommand } from "./check-changed-command.ts";
 import {
   gitPaths,

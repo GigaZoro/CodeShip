@@ -8,7 +8,7 @@ import * as NodePath from "node:path";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { parseCommandLine, positiveInteger } from "../../scripts/lib/command-line.ts";
 import { cases } from "./cases.ts";
 import { isClaudeUsageStop, openClaudeReviewer } from "./claude.ts";

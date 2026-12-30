@@ -2,16 +2,12 @@
 // push sends, so every call that decides what may land reads the real one. Git opens no file under /dev/null (\dev\null
 // on Windows), so it reads no grafts and prints none of the deprecation hint an empty graft file brings.
 const { spawnSync } = require("node:child_process");
+const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const REAL_HISTORY_ENV = Object.freeze({
   GIT_NO_REPLACE_OBJECTS: "1",
   GIT_GRAFT_FILE: "/dev/null/grafts",
 });
-
-// A git call that runs away is killed instead of holding a core, and a push waiting on it, until someone notices;
-// each call takes seconds even on a large worktree. SIGKILL, since one that ignored SIGTERM would hold the wait.
-const GIT_CALL_TIMEOUT_MS = 5 * 60 * 1000;
-const GIT_CALL_LIMITS = Object.freeze({ timeout: GIT_CALL_TIMEOUT_MS, killSignal: "SIGKILL" });
 
 /**
  * `read` again when a synchronous call in it ran out of its limit. Such a limit counts sleep on a Mac or Windows PC, so
@@ -26,10 +22,6 @@ function rerunAfterTimeout(read) {
     return read();
   }
 }
-
-// Past spawnSync's and execFileSync's 1 MiB default: Git prints a line per path for `ls-files`, `status` and a merge's
-// conflicts, where this repository's paths alone take 2 MB, and `cat-file --batch` prints the release notes, which grow each day.
-const GIT_OUTPUT_MAX_BYTES = 256 * 1024 * 1024;
 
 /**
  * Tracked files marked assume-unchanged (lowercase tag) or skip-worktree (`S`): `status` does not list their edits, so
@@ -55,9 +47,6 @@ function markedFiles(cwd) {
 }
 
 module.exports = {
-  GIT_CALL_LIMITS,
-  GIT_CALL_TIMEOUT_MS,
-  GIT_OUTPUT_MAX_BYTES,
   REAL_HISTORY_ENV,
   markedFiles,
   rerunAfterTimeout,

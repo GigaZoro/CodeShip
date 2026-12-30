@@ -6,13 +6,8 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const {
-  GIT_CALL_LIMITS,
-  GIT_OUTPUT_MAX_BYTES,
-  REAL_HISTORY_ENV,
-  markedFiles,
-  rerunAfterTimeout,
-} = require("./git-history.cjs");
+const { REAL_HISTORY_ENV, markedFiles, rerunAfterTimeout } = require("./git-history.cjs");
+const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const RECEIPT_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;

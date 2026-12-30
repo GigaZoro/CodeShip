@@ -10,7 +10,7 @@ import * as NodePath from "node:path";
 import { BRAND_MARK_CUTS } from "@t3tools/shared/brandMark";
 import { describe, expect, it } from "vite-plus/test";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { brandMarkSvgOutputs } from "./brand-mark.ts";
 
 // The static boot splash cannot import a module, so it carries its own copy of the mark.

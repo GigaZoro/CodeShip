@@ -23,7 +23,7 @@ const withRepo = (run) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "release-notes-")));
   try {
     fs.mkdirSync(path.join(root, ".github/scripts"), { recursive: true });
-    for (const script of ["release-notes.cjs", "git-history.cjs"]) {
+    for (const script of ["release-notes.cjs", "git-limits.cjs"]) {
       fs.copyFileSync(path.join(__dirname, script), path.join(root, ".github/scripts", script));
     }
     const env = {

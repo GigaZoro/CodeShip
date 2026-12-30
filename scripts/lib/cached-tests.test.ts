@@ -1218,7 +1218,7 @@ describe("cachedTestTasks", () => {
       }
       const github = NodePath.join(directory, ".github", "scripts");
       await NodeFSP.mkdir(github, { recursive: true });
-      for (const file of ["git-history.cjs", "check-test-failures.cjs"]) {
+      for (const file of ["git-history.cjs", "git-limits.cjs", "check-test-failures.cjs"]) {
         await NodeFSP.copyFile(
           NodePath.join(root, ".github/scripts", file),
           NodePath.join(github, file),

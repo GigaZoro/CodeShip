@@ -4,7 +4,8 @@
 // (windows-check.cjs) both ask here. A GitHub `paths` filter cannot see which lockfile entries a change moved.
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
-const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const PACKAGING_FILES = [
   ".github/actions/build-js-bundle/action.yml",

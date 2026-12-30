@@ -7,7 +7,7 @@ import * as NodeUtil from "node:util";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import { GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-limits.cjs";
 import { ServerBuildProvenance } from "../environment/ServerBuildProvenance.ts";
 
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);

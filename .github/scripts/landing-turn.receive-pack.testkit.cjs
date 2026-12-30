@@ -3,7 +3,7 @@ const { execFileSync, spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-history.cjs");
+const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const [hook, marker, lease, disconnect, repo] = process.argv.slice(2);
 const cut = `${marker}.cut-${randomUUID()}`;
