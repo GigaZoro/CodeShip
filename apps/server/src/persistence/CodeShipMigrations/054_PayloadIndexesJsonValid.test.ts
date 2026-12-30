@@ -17,12 +17,19 @@ layer("054_PayloadIndexesJsonValid", (it) => {
       const sql = yield* SqlClient.SqlClient;
       yield* runMigrations();
 
-      // A new index that extracts JSON without json_valid lands here; guard it instead.
-      const unguarded = yield* sql<{ readonly name: string }>`
-        SELECT name FROM sqlite_master
-        WHERE type = 'index' AND sql LIKE '%json_extract%' AND sql NOT LIKE '%json_valid%'
+      const readers = yield* sql<{ readonly name: string; readonly sql: string }>`
+        SELECT name, sql FROM sqlite_master
+        WHERE type IN ('index', 'trigger')
+          AND (sql LIKE '%json_extract%' OR sql LIKE '%->%')
         ORDER BY name
       `;
+      // A trigger can read several payloads. A guard for one must not hide a bare -> or ->> on another.
+      const guardedArrow = /CASE\s+WHEN\s+json_valid\(([\w.]+)\)\s+THEN\s+\1\s*->>?/gi;
+      const unguarded = readers.filter(
+        ({ sql }) =>
+          (/json_extract/i.test(sql) && !/json_valid/i.test(sql)) ||
+          sql.replaceAll(guardedArrow, "").includes("->"),
+      );
       assert.deepStrictEqual(
         unguarded.map((row) => row.name),
         [
