@@ -2,7 +2,9 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const {
   REMOTE_DIR_ENV,
   REMOTE_HOST_ENV,
@@ -13,6 +15,7 @@ const { land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const {
   copyLanderScripts,
   setup,
+  setupGatedRepo,
   simulatedRemoteHost,
 } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
@@ -449,6 +452,154 @@ test("AB#7668: dirty local worktree and marked files fail immediately before SSH
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+function reviewHome(home, verifier) {
+  const { DatabaseSync } = require("node:sqlite");
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    T3CODE_HOME: path.join(home, ".t3"),
+    REVIEW_DISPATCH_STATE_DIR: path.join(home, "dispatch"),
+    REVIEW_RECEIPT_STATE_DIR: path.join(home, "receipts"),
+  };
+  const tools = path.join(home, ".agents", "tools");
+  const data = path.join(env.T3CODE_HOME, "userdata");
+  for (const dir of [tools, data, env.REVIEW_DISPATCH_STATE_DIR]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.symlinkSync(verifier, path.join(tools, "review-receipt.mjs"));
+  const database = path.join(data, "statev2.sqlite");
+  const reviews = new DatabaseSync(database);
+  reviews.exec(`CREATE TABLE orchestration_v2_projection_subagents (
+    subagent_id TEXT PRIMARY KEY, thread_id TEXT, child_thread_id TEXT, status TEXT,
+    driver TEXT, provider_instance_id TEXT, completed_at TEXT, payload_json TEXT)`);
+  reviews.close();
+  const ledger = path.join(env.REVIEW_DISPATCH_STATE_DIR, "rounds.sqlite");
+  const dispatch = new DatabaseSync(ledger);
+  dispatch.exec(`CREATE TABLE rounds (item INTEGER, head TEXT, reviewed TEXT, cause TEXT,
+      round INTEGER, tier INTEGER, started_at TEXT);
+    CREATE TABLE review_seats (item INTEGER, head TEXT, reviewer TEXT, chat TEXT,
+      restarts INTEGER, restart_reason TEXT, started_at TEXT)`);
+  dispatch.close();
+  return { env, database, ledger };
+}
+
+async function workstationReview(t) {
+  const { DatabaseSync } = require("node:sqlite");
+  const verifier = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
+  const service = await import(pathToFileURL(verifier).href);
+  const repo = setupGatedRepo({ manifest: { project: "CodeShip" } });
+  const { root, git, origin, cloneGated, commitChange } = repo;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = reviewHome(path.join(root, "source-home"), verifier);
+  const host = reviewHome(path.join(root, "remote-home"), verifier);
+  const remote = simulatedRemoteHost(repo, host.env);
+  const previous = new Map(Object.keys(source.env).map((key) => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, source.env);
+  const cwd = cloneGated("workstation");
+  const base = git(origin, "rev-parse", "main");
+  git(cwd, "switch", "-qc", "cs/workstation");
+  commitChange(cwd, "first.txt", "First change AB#23400");
+  commitChange(cwd, "last.txt", "Finish the stack");
+  const head = git(cwd, "rev-parse", "HEAD");
+  const tree = git(cwd, "rev-parse", "HEAD^{tree}");
+  const taskId = "task:whole";
+  const reviewer = "codex";
+  const now = "2026-12-30T09:00:00.000Z";
+  const dispatch = new DatabaseSync(source.ledger);
+  dispatch
+    .prepare("INSERT INTO rounds VALUES (?, ?, NULL, 'whole', 1, 2, ?)")
+    .run(23400, head, now);
+  dispatch
+    .prepare("INSERT INTO review_seats VALUES (?, ?, ?, ?, 0, NULL, ?)")
+    .run(23400, head, reviewer, "author", now);
+  dispatch.close();
+  const reviews = new DatabaseSync(source.database);
+  reviews
+    .prepare(
+      "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, 'completed', ?, ?, ?, ?)",
+    )
+    .run(
+      taskId,
+      "author",
+      "reviewer",
+      reviewer,
+      reviewer,
+      now,
+      JSON.stringify({
+        role: "review",
+        review: {
+          part: 1,
+          round: 1,
+          subject: { head, base, tree },
+          outcome: {
+            verdict: "approved",
+            reviewer: { driver: reviewer, providerInstanceId: reviewer },
+          },
+        },
+      }),
+    );
+  reviews.close();
+  const item = "AB#23400";
+  const recorded = service.recordApprovalReceipt(
+    { item, reviewed_commit: head, base, reviewer, round: 1, tier: 2, verdict: "approved" },
+    { worktree: cwd, taskId },
+  );
+  assert.equal(recorded.ok, true, recorded.reason);
+  assert.equal(service.findCoveringApproval(cwd, { base, head, item }).covered, true);
+  assert.equal(
+    service.findCoveringApproval(cwd, { base, head, item, env: host.env }).covered,
+    false,
+  );
+
+  // The simulated check must issue the real tree/base receipt that the hook consumes.
+  fs.writeFileSync(
+    path.join(root, "remote-bin", "vp"),
+    `#!/bin/sh
+if [ "$1 $2" = "run check:changed" ]; then
+  exec node -e 'require("./.github/scripts/check-changed-receipt.cjs").recordPass(process.cwd(), ...process.argv.slice(1))' "$(git rev-parse HEAD^{tree})" "$3"
+fi
+`,
+  );
+  const logs = [];
+  t.mock.method(console, "log", (line) => logs.push(String(line)));
+  const submit = async () => {
+    const code = await main(["land", "--remote", "sim-linux"], {
+      cwd,
+      execSsh: ({ remoteCommand, onStdout }) =>
+        runShellStreaming(remoteCommand, remote.env, { onStdout }),
+    });
+    return { code, ...JSON.parse(logs.at(-1)) };
+  };
+  return { ...repo, cwd, base, head, host, submit };
+}
+
+test(
+  "AB#23400: the server lands a stack approved only on the workstation",
+  POSIX_ONLY,
+  async (t) => {
+    const { cwd, base, head, host, submit, git, origin, readMainPushes } =
+      await workstationReview(t);
+    const before = fs.readFileSync(host.database);
+    const result = await submit();
+    assert.equal(result.status, "landed");
+    assert.equal(result.code, 0);
+    assert.equal(result.remote, "sim-linux");
+    assert.equal(result.commit, head);
+    assert.equal(result.reviewedCommit, head);
+    assert.equal(recordsOf(cwd).at(-1).reviewedCommit, head);
+    assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
+    assert.equal(git(origin, "rev-parse", "main"), head);
+    assert.ok(fs.readFileSync(host.database).equals(before));
+    assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX, "refs/heads/landing-lease"), "");
+  },
+);
 
 test(
   "AB#7668: end-to-end POSIX execution of real remote probe and land shell scripts",

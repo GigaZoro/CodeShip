@@ -140,20 +140,21 @@ function copyLanderScripts(repo) {
  * clone of origin where a remote landing looks for one; its `vp` is reachable only through ~/.config/vite-plus/env,
  * which proves the remote run sources that file.
  */
-function simulatedRemoteHost({ root, origin, git, clone }, extraEnv = {}) {
-  const seed = clone("seed-scripts");
-  copyLanderScripts(seed);
-  git(seed, "add", ".");
-  git(seed, "commit", "-qm", "add landing scripts");
-  git(seed, "push", "-q", "origin", "HEAD:main");
+function simulatedRemoteHost({ root, git, clone, cloneGated }, extraEnv = {}) {
+  if (!cloneGated) {
+    const seed = clone("seed-scripts");
+    copyLanderScripts(seed);
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "add landing scripts");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+  }
   const home = path.join(root, "remote-home");
-  const checkout = path.join(home, "CodeShip");
   const bin = path.join(root, "remote-bin");
   const tmp = path.join(root, "remote-tmp");
   for (const dir of [path.join(home, ".config", "vite-plus"), bin, tmp]) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  git(root, "clone", "-q", origin, checkout);
+  const checkout = (cloneGated ?? clone)(path.join("remote-home", "CodeShip"));
   fs.writeFileSync(path.join(bin, "vp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   fs.writeFileSync(
     path.join(home, ".config", "vite-plus", "env"),
@@ -163,13 +164,14 @@ function simulatedRemoteHost({ root, origin, git, clone }, extraEnv = {}) {
 }
 
 /** Sets up an origin + gated clone fixture with tracked landing scripts, real pre-push hook, and push log. */
-function setupGatedRepo({ extraHooks = [] } = {}) {
+function setupGatedRepo({ extraHooks = [], manifest } = {}) {
   const env = setup();
   const { root, origin, git, clone } = env;
   const pushLog = path.join(root, "main-pushes.log");
 
   const seed = clone("gated-seed");
   copyLanderScripts(seed);
+  if (manifest) fs.writeFileSync(path.join(seed, "machine-config.json"), JSON.stringify(manifest));
   const viteHooksTarget = path.join(seed, ".vite-hooks");
   fs.mkdirSync(viteHooksTarget, { recursive: true });
   // The lock hooks run their check through check-landing-lock.
