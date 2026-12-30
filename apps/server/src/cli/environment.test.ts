@@ -177,6 +177,7 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
       const calls: unknown[] = [];
       let verifierExit = 0;
+      let gitTimeout = false;
       const origin = descriptorOf("source", "Workstation");
       const projectRoot = NodePath.join(baseDir, "project");
       const dependencies = Layer.mergeAll(
@@ -206,6 +207,14 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
             if (command === "git") {
               expect(cwd).toBe(projectRoot);
               expect(args).toEqual(["remote", "get-url", "origin"]);
+              if (gitTimeout)
+                return Effect.fail(
+                  new ProcessRunner.ProcessTimeoutError({
+                    command,
+                    argumentCount: 3,
+                    timeoutMs: 5000,
+                  }),
+                );
             } else {
               calls.push(JSON.parse(stdin ?? ""));
             }
@@ -299,6 +308,11 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       yield* read(request);
       expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
         "review verifier failed",
+      );
+      gitTimeout = true;
+      yield* read(request);
+      expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
+        "review service unavailable",
       );
       yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: false }));
       yield* read(request).pipe(Effect.flip);

@@ -14,6 +14,7 @@ const {
     buildRemoteLandCommand,
     landedOnMain,
     remoteAttemptFile,
+    syncLocalAfterRemoteLand,
     shellQuote,
   },
 } = require("./landing-turn.cjs");
@@ -22,6 +23,7 @@ const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const {
   copyLanderScripts,
   setup,
+  setupReviewedStack,
   simulatedRemoteHost,
 } = require("./landing-turn.repo.testkit.cjs");
 const { logTransactions } = require("./landing-turn.records.testkit.cjs");
@@ -71,6 +73,98 @@ const mainUpdates = (transactions) =>
   transactions()
     .flat()
     .filter(({ ref }) => ref === "refs/heads/main");
+
+// The publishing process died after main took its rebased push. Neither side saw an answer.
+async function unconfirmedCopy(t) {
+  const repo = await setupReviewedStack(t);
+  const { cwd, git, clone, commit, base, head } = repo;
+  const mover = clone("publisher");
+  commit(mover, "elsewhere.txt");
+  git(mover, "fetch", "-q", cwd, head);
+  git(mover, "cherry-pick", base + ".." + head);
+  git(mover, "push", "-q", "origin", "HEAD:main");
+  const landed = git(mover, "rev-parse", "HEAD");
+  assert.notEqual(landed, head);
+  return { ...repo, mover, landed };
+}
+
+for (const remote of [true, false]) {
+  test(
+    `AB#23400: recovering an unconfirmed copy consumes the review (remote: ${remote})`,
+    POSIX_ONLY,
+    async (t) => {
+      const { cwd, git, base, head, landed, mover, readMainPushes } = await unconfirmedCopy(t);
+      const recovered = remote
+        ? await landRemote({
+            cwd,
+            hosts: "publisher",
+            probeHost: () => assert.fail("already on main"),
+          })
+        : await land({ cwd, remote: "origin", check: () => assert.fail("already on main") });
+      assert.equal(recovered.alreadyOnMain, true);
+      assert.equal(recovered.commit, landed);
+      assert.equal(git(cwd, "rev-parse", "HEAD"), landed);
+      git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      git(cwd, "fetch", "-q", "origin");
+      git(cwd, "switch", "-qc", "cs/resubmit", "origin/main");
+      git(cwd, "cherry-pick", base + ".." + head);
+      const before = readMainPushes();
+      const retry = await land({ cwd, remote: "origin", check: () => false });
+      assert.equal(retry.status, "review-failed");
+      assert.deepEqual(readMainPushes(), before);
+    },
+  );
+}
+
+test(
+  "AB#23400: an unavailable receipt after publication does not prevent checkout sync",
+  POSIX_ONLY,
+  async (t) => {
+    const { cwd, git, base, head, source, landed } = await unconfirmedCopy(t);
+    fs.unlinkSync(path.join(source.env.REVIEW_RECEIPT_STATE_DIR, "approvals.jsonl"));
+    await syncLocalAfterRemoteLand({
+      cwd,
+      remote: "origin",
+      branch: "main",
+      tip: head,
+      topic: "cs/workstation",
+      landedCommit: landed,
+      original: { base, head },
+    });
+    assert.equal(git(cwd, "rev-parse", "HEAD"), landed);
+  },
+);
+
+test("AB#23400: an old topic cannot hide a carry behind its fork point", POSIX_ONLY, async (t) => {
+  const { cwd, git, base, head, landed, mover, remote, readMainPushes } = await unconfirmedCopy(t);
+  await syncLocalAfterRemoteLand({
+    cwd,
+    remote: "origin",
+    branch: "main",
+    tip: head,
+    topic: "cs/workstation",
+    landedCommit: landed,
+    original: { base, head },
+    move: false,
+  });
+  assert.equal(git(cwd, "rev-parse", "HEAD"), head);
+  git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
+  git(mover, "push", "-q", "origin", "HEAD:main");
+  const before = readMainPushes();
+  const result = await landRemote({
+    cwd,
+    hosts: "publisher",
+    execSsh: async ({ remoteCommand, onStdout }) => {
+      const answer = await runShell(remoteCommand, remote.env);
+      if (onStdout) onStdout(answer.stdoutBytes);
+      return { ...answer, stdout: onStdout ? "" : answer.stdout };
+    },
+  });
+  assert.equal(result.status, "review-failed");
+  assert.equal(result.reason, "review already used on main");
+  assert.deepEqual(readMainPushes(), before);
+});
 
 test("AB#12200: a commit main already holds is named as main's own copy, and nothing else is", () => {
   const { root, git, clone } = setup();
