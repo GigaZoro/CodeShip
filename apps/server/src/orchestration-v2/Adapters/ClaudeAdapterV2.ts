@@ -108,6 +108,7 @@ import {
   claudeLedgerDelta,
   claudeModelLedger,
   claudeReportedContextWindows,
+  ClaudeSegmentUsage,
   normalizeClaudeTurnTokenUsage,
   type ClaudeLedgerUsage,
   type ClaudeModelLedger,
@@ -7037,7 +7038,8 @@ interface ActiveClaudeTurnContext {
   // forever, so it fails and the orchestrator follows up instead.
   steersClosed: boolean;
   // The final result omits earlier native segments ended by steers or by a background wait.
-  readonly priorSegmentUsage: Array<SDKResultMessage["usage"]>;
+  readonly segmentUsage: ClaudeSegmentUsage;
+  readonly priorSegmentUsage: Array<ReturnType<ClaudeSegmentUsage["usageFor"]>>;
   priorSegmentLedgerUsage: ClaudeLedgerUsage | undefined;
   readonly rootModels: Set<string>;
   readonly subagentsByTaskId: Map<string, ActiveClaudeSubagent>;
@@ -12109,6 +12111,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             status,
           });
 
+        const finishSegment = (context: ActiveClaudeTurnContext, result: SDKResultMessage) => {
+          context.priorSegmentUsage.push(
+            context.segmentUsage.usageFor(
+              result.usage,
+              terminalStatusFromResult(result) === "completed",
+            ),
+          );
+          context.segmentUsage.clear();
+          context.priorSegmentLedgerUsage = addClaudeLedgerUsage(
+            context.priorSegmentLedgerUsage,
+            resultLedgerUsage.get(result),
+          );
+        };
+
         // A held result's usage joins the steered segments once another result settles the turn.
         const absorbHeldResult = (context: ActiveClaudeTurnContext) => {
           if (context.heldResult === undefined) return;
@@ -12120,11 +12136,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
             assistant.fallbackText = "";
           }
-          context.priorSegmentUsage.push(context.heldResult.usage);
-          context.priorSegmentLedgerUsage = addClaudeLedgerUsage(
-            context.priorSegmentLedgerUsage,
-            resultLedgerUsage.get(context.heldResult),
-          );
+          finishSegment(context, context.heldResult);
           context.heldResult = undefined;
         };
 
@@ -12458,6 +12470,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   failure: null,
                   threadDisposition,
                 };
+          const usageResult = input.result ?? input.context.heldResult;
           yield* Effect.all(
             [
               emitProviderEvent({
@@ -12470,19 +12483,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     completedAt: input.completedAt,
                   }),
                   turnTokenUsage: normalizeClaudeTurnTokenUsage(
-                    input.result,
+                    usageResult,
                     input.context.subagentsByTaskId.size > 0 ||
                       input.context.subagentsByToolUseId.size > 0,
                     input.status,
                     input.context.priorSegmentUsage,
                     {
+                      segment: input.context.segmentUsage,
                       rootModels: input.context.rootModels,
-                      ...(input.result === undefined
+                      ...(usageResult === undefined
                         ? {}
                         : {
                             ledger: addClaudeLedgerUsage(
                               input.context.priorSegmentLedgerUsage,
-                              resultLedgerUsage.get(input.result),
+                              resultLedgerUsage.get(usageResult),
                             ),
                           }),
                     },
@@ -13975,7 +13989,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               message.type === "result" &&
               message.subtype === "success" &&
               !message.is_error &&
-              message.usage.output_tokens > 0
+              (message.usage?.output_tokens ?? 0) > 0
             )
               yield* recordApiSuccess(liveQuery.usingApiCredits);
           }
@@ -14242,12 +14256,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               reasoning.streamBlocks.clear();
               context.assistant.streamBlocks.clear();
               const usage: ClaudeMessageUsage = event.message.usage ?? {};
+              context.segmentUsage.record(event.message.id, usage);
               context.streamUsage = { messageId: event.message.id, usage };
               yield* emitContextUsage(context, usage, true);
             } else if (event.type === "message_delta") {
               const usage: typeof event.usage | null | undefined = event.usage;
               const stream = context.streamUsage;
               if (stream?.usage && usage != null) {
+                context.segmentUsage.record(stream.messageId, usage);
                 stream.usage = mergeClaudeStreamUsage(stream.usage, usage);
                 yield* emitContextUsage(context, stream.usage);
               }
@@ -14431,6 +14447,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           if (message.type === "assistant" && input.replayed !== true) {
+            context.segmentUsage.observe(message);
             if (message.parent_tool_use_id === null) {
               // CLI notices and API errors arrive as assistant messages from "<synthetic>".
               if (message.message.model && message.message.model !== "<synthetic>") {
@@ -15445,11 +15462,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   completedAt,
                 });
               }
-              context.priorSegmentUsage.push(message.usage);
-              context.priorSegmentLedgerUsage = addClaudeLedgerUsage(
-                context.priorSegmentLedgerUsage,
-                resultLedgerUsage.get(message),
-              );
+              finishSegment(context, message);
               return;
             }
             yield* Ref.update(steeredTurns, (current) => {
@@ -15618,11 +15631,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               !ownsReport &&
               (successful || wait.report !== null || !ownsLatestInput)
             ) {
-              context.priorSegmentUsage.push(message.usage);
-              context.priorSegmentLedgerUsage = addClaudeLedgerUsage(
-                context.priorSegmentLedgerUsage,
-                resultLedgerUsage.get(message),
-              );
+              finishSegment(context, message);
               const legacyRootResult =
                 echoed.length === 0 &&
                 (wait.latestSteerUuid === null || wait.rootStartedUuid === wait.latestSteerUuid) &&
@@ -18499,6 +18508,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               compactionFailure: null,
               nativeSessionTitle: null,
               steersClosed: false,
+              segmentUsage: new ClaudeSegmentUsage(),
               priorSegmentUsage: [],
               priorSegmentLedgerUsage: { inputTokens: 0, outputTokens: 0 },
               rootModels: new Set(),

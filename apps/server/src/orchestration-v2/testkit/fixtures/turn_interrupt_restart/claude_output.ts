@@ -129,12 +129,13 @@ export function assertTurnInterruptRestartClaudeOutput(
   // The resumed process's ledger carries the interrupted turn's usage, which this turn did not make.
   assert.deepEqual(
     projection.providerTurns.map((turn) => [
+      turn.turnTokenUsage?.usageStatus,
       turn.turnTokenUsage?.inputTokens,
       turn.turnTokenUsage?.otherUsage,
     ]),
     [
-      [undefined, undefined],
-      [145_073, undefined],
+      ["partial", 144_665, undefined],
+      ["complete", 145_073, undefined],
     ],
   );
 }

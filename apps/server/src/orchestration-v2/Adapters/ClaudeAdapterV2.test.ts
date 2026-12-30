@@ -15255,14 +15255,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.equal(harness.offeredMessages[1]?.priority, "next");
       }
       const partialText = "The audit covers the `integ";
-      if (!queryExits)
-        yield* Queue.offer(
-          harness.sdkMessages,
-          makeAssistantTextFrame({
-            uuid: "00000000-0000-4000-8000-000000000900",
-            text: partialText,
-          }),
-        );
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeAssistantTextFrame({
+          uuid: "00000000-0000-4000-8000-000000000900",
+          text: partialText,
+        }),
+      );
       yield* harness.offerAndWait(
         makeResultFrame({
           uuid: "00000000-0000-4000-8000-000000000901",
@@ -15277,6 +15276,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }),
       );
       if (queryExits) {
+        yield* harness.offerAndWait(wakeAssistant);
         yield* Queue.shutdown(harness.sdkMessages);
       } else if (steered) {
         yield* Queue.offer(harness.sdkMessages, wakeAssistant);
@@ -15330,11 +15330,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             usageScope: "main_agent",
             usageStatus: queryExits ? "partial" : "complete",
             hasSubagents: false,
-            inputTokens: queryExits ? 3100 : 603 + 2847 + 11455,
-            outputTokens: queryExits ? 40 : 46,
+            inputTokens: queryExits ? 3101 : 603 + 2847 + 11455,
+            outputTokens: queryExits ? 41 : 46,
             cachedInputTokens: queryExits ? 2000 : 11455,
             cacheCreationTokens: queryExits ? 500 : 2847,
-            ...(queryExits ? {} : { models: ["claude-sonnet-4-6"] }),
+            models: ["claude-sonnet-4-6"],
           },
         );
       }
@@ -17342,6 +17342,103 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     cache_creation_input_tokens: 0,
     cache_read_input_tokens: 0,
   };
+
+  it.effect.each(["interrupted", "cancelled", "early cancel", "midstream"] as const)(
+    "reports observed Claude usage on %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (messages) => Queue.shutdown(messages),
+        });
+        const attemptId = RunAttemptId.make("attempt-stop-usage");
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId,
+            text: "Continue.",
+            attachments: [],
+          }),
+        );
+        const usage = {
+          input_tokens: 3,
+          output_tokens: 1,
+          cache_creation_input_tokens: 5,
+          cache_read_input_tokens: 7,
+        };
+        if (scenario !== "early cancel") {
+          yield* harness.offerAndWait(
+            usageStreamFrame({ type: "message_start", message: { id: "root", usage } }),
+          );
+          yield* harness.offerAndWait(
+            usageStreamFrame({ type: "message_delta", usage: { output_tokens: 4 } }),
+          );
+          if (scenario !== "midstream") {
+            yield* harness.offerAndWait(usageSnapshotFrame("root", "snapshot-a", usage));
+            yield* harness.offerAndWait(
+              usageSnapshotFrame("root", "snapshot-b", { ...zeroUsage, output_tokens: 8 }),
+            );
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                ...usageSnapshotFrame("child", "snapshot-c", usage),
+                parent_tool_use_id: "agent-tool",
+              }),
+            );
+          }
+        }
+        const stopped = scenario === "interrupted" || scenario === "midstream";
+        if (stopped) {
+          yield* harness.runtime.interruptTurn({
+            providerThread: harness.providerThread,
+            providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeTurnId: `turn:${attemptId}`,
+            }),
+          });
+        } else {
+          yield* harness.offerAndWait(
+            makeResultFrame({
+              uuid: "cancel",
+              result: "",
+              subtype: "error_during_execution",
+              isError: true,
+              errors: ["Cancelled"],
+              usage: zeroUsage,
+            }),
+          );
+        }
+        assert.equal(
+          (yield* Queue.take(harness.terminalReceipts)).status,
+          stopped ? "interrupted" : "cancelled",
+        );
+        const completed = harness.events.findLast(
+          (event) => event.type === "provider_turn.updated",
+        );
+        assert.deepInclude(
+          completed?.providerTurn.turnTokenUsage,
+          scenario === "early cancel"
+            ? { usageStatus: "unavailable" }
+            : {
+                usageStatus: "partial",
+                usageScope: "main_agent",
+                inputTokens: 15,
+                outputTokens: scenario === "midstream" ? 4 : 8,
+                cachedInputTokens: 7,
+                cacheCreationTokens: 5,
+              },
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
 
   const reportedContextTokens = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
     events.flatMap((event) =>

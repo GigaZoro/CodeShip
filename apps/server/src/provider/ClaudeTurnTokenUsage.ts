@@ -49,6 +49,64 @@ function withEarlierSegmentUsage(
   return total;
 }
 
+function hasPositiveUsage(usage: Record<string, unknown> | undefined): boolean {
+  return BILLED_USAGE_FIELDS.some((field) => (finiteNonNegativeInteger(usage?.[field]) ?? 0) > 0);
+}
+
+// A block snapshot has its own uuid, but shares the API message id with the stream and other blocks.
+export class ClaudeSegmentUsage {
+  private readonly requests = new Map<
+    string,
+    Partial<Record<(typeof BILLED_USAGE_FIELDS)[number], number>> & {
+      output_tokens_details?: { thinking_tokens: number };
+    }
+  >();
+
+  observe(frame: {
+    readonly parent_tool_use_id: string | null;
+    readonly uuid: string;
+    readonly request_id?: string;
+    readonly message: { readonly id?: string; readonly model?: string; readonly usage?: unknown };
+  }) {
+    if (frame.parent_tool_use_id != null || frame.message.model === "<synthetic>") return;
+    this.record(frame.message.id || frame.request_id || frame.uuid, frame.message.usage);
+  }
+
+  record(id: string, value: unknown) {
+    if (!id || typeof value !== "object" || value === null) return;
+    const usage = value as Record<string, unknown>;
+    const counts = this.requests.get(id) ?? {};
+    for (const field of BILLED_USAGE_FIELDS) {
+      const count = finiteNonNegativeInteger(usage[field]);
+      if (count !== undefined) counts[field] = Math.max(count, counts[field] ?? 0);
+    }
+    const details = usage.output_tokens_details as { thinking_tokens?: unknown } | undefined;
+    const thinking = finiteNonNegativeInteger(details?.thinking_tokens);
+    if (thinking !== undefined) {
+      const previous = counts.output_tokens_details;
+      counts.output_tokens_details = {
+        thinking_tokens: Math.max(thinking, previous?.thinking_tokens ?? 0),
+      };
+    }
+    this.requests.set(id, counts);
+  }
+
+  usageFor(resultUsage: unknown, successful: boolean) {
+    const usage = resultUsage as Record<string, unknown> | undefined;
+    if (
+      successful &&
+      BILLED_USAGE_FIELDS.some((field) => finiteNonNegativeInteger(usage?.[field]) !== undefined)
+    )
+      return usage;
+    if (hasPositiveUsage(usage)) return usage;
+    return withEarlierSegmentUsage({}, [...this.requests.values()]);
+  }
+
+  clear() {
+    this.requests.clear();
+  }
+}
+
 /** Per-model totals from the SDK's `modelUsage`, which grows for the life of one CLI process. */
 export type ClaudeModelLedger = ReadonlyMap<
   string,
@@ -125,6 +183,7 @@ export function addClaudeLedgerUsage(
 }
 
 export interface ClaudeTurnObservations {
+  readonly segment?: ClaudeSegmentUsage;
   // Models on the turn's root assistant messages.
   readonly rootModels?: ReadonlySet<string>;
   // Ledger growth across every result this turn consumed, including steered segments.
@@ -153,7 +212,9 @@ export function normalizeClaudeTurnTokenUsage(
       : {}),
   };
   const finalUsage = result?.usage as Record<string, unknown> | undefined;
-  const usage = withEarlierSegmentUsage(finalUsage ?? {}, earlierSegmentUsage);
+  const successful = result?.subtype === "success" && terminalStatus === "completed";
+  const currentUsage = observed.segment?.usageFor(finalUsage, successful) ?? finalUsage;
+  const usage = withEarlierSegmentUsage(currentUsage ?? {}, earlierSegmentUsage);
   const uncachedInputTokens = finiteNonNegativeInteger(usage.input_tokens);
   const cachedInputTokens = finiteNonNegativeInteger(usage.cache_read_input_tokens);
   const cacheCreationTokens = finiteNonNegativeInteger(usage.cache_creation_input_tokens);
@@ -174,14 +235,7 @@ export function normalizeClaudeTurnTokenUsage(
     cachedInputTokens !== undefined ||
     cacheCreationTokens !== undefined ||
     rawOutputTokens !== undefined;
-  const hasPositiveUsage =
-    (uncachedInputTokens ?? 0) +
-      (cachedInputTokens ?? 0) +
-      (cacheCreationTokens ?? 0) +
-      (rawOutputTokens ?? 0) >
-    0;
-
-  if (!hasKnownUsage || (result?.subtype !== "success" && !hasPositiveUsage)) {
+  if (!hasKnownUsage || (!successful && !hasPositiveUsage(usage))) {
     return {
       usageStatus: "unavailable",
       usageScope: "main_agent",
@@ -214,8 +268,7 @@ export function normalizeClaudeTurnTokenUsage(
     hasSubagents,
   } as const;
   if (
-    terminalStatus === "completed" &&
-    result?.subtype === "success" &&
+    successful &&
     finiteNonNegativeInteger(finalUsage?.input_tokens) !== undefined &&
     finiteNonNegativeInteger(finalUsage?.output_tokens) !== undefined &&
     inputTokens !== undefined &&
