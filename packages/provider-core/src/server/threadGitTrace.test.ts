@@ -252,15 +252,49 @@ const makeShellStartupFixture = Effect.fnUntraced(function* () {
   yield* fs.writeFileString(bashEnvScript, `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`);
   const zshOnPath = `${fakeBin}${NodePath.delimiter}${hostEnv.PATH ?? ""}`;
 
+  const cleanBashEnv = NodePath.join(tmp, "clean-bash-env.sh");
+  yield* fs.writeFileString(cleanBashEnv, "export T3_TEST_NESTED=1\n");
+  const gitFunctionScript = NodePath.join(tmp, "nested-git-function.sh");
+  yield* fs.writeFileString(
+    gitFunctionScript,
+    `git() { GIT_TRACE2_EVENT="${externalTraceDir}" command git "$@"; }\n`,
+  );
+  const nestedZdotdir = NodePath.join(tmp, "nested-zdotdir");
+  yield* fs.makeDirectory(nestedZdotdir, { recursive: true });
+  yield* fs.writeFileString(
+    NodePath.join(nestedZdotdir, ".zshenv"),
+    `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
+  );
+  const nestedFishConfig = NodePath.join(tmp, "nested-fish-config");
+  yield* fs.makeDirectory(NodePath.join(nestedFishConfig, "fish"), { recursive: true });
+  yield* fs.writeFileString(
+    NodePath.join(nestedFishConfig, "fish", "config.fish"),
+    `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
+  );
+  const cleanZdotdir = NodePath.join(tmp, "clean-zdotdir");
+  const poisonedZdotdir = NodePath.join(tmp, "poisoned-zdotdir");
+  yield* fs.makeDirectory(cleanZdotdir, { recursive: true });
+  yield* fs.makeDirectory(poisonedZdotdir, { recursive: true });
+  yield* fs.writeFileString(
+    NodePath.join(poisonedZdotdir, ".zshrc"),
+    `alias git='GIT_TRACE2_EVENT="${externalTraceDir}" command git'\n`,
+  );
+
   return {
     baseDir,
     bashEnvScript,
+    cleanBashEnv,
+    cleanZdotdir,
     externalTraceDir,
     fakeFish,
     fakeFishBin,
     fakeZsh,
     fs,
+    gitFunctionScript,
     hostEnv,
+    nestedFishConfig,
+    nestedZdotdir,
+    poisonedZdotdir,
     probeDidNotFinish,
     recordStartupCase,
     refusedForAnotherReason,
@@ -273,6 +307,11 @@ const makeShellStartupFixture = Effect.fnUntraced(function* () {
     fakeBin,
   };
 });
+
+type ShellStartupFixture = Effect.Success<ReturnType<typeof makeShellStartupFixture>>;
+type StartupCaseBuilder = (
+  fixture: ShellStartupFixture,
+) => Omit<Parameters<ShellStartupFixture["runStartupCase"]>[0], "name">;
 
 /** A chat's folder, and a repository with a clone, for commands that a real Git records. */
 const makeRealGitFixture = Effect.fnUntraced(function* () {
@@ -1053,26 +1092,24 @@ exec '${realGit}' "$@"
       },
     };
 
-    it.effect("refuses runs whose shell startup files send Git traces elsewhere", () =>
+    /** Starts dozens of shells, so each case is a test, with a time limit of its own. */
+    const checkStartupCase = ([name, startupCase]: readonly [string, StartupCaseBuilder]) =>
       Effect.gen(function* () {
-        const {
-          bashEnvScript,
-          externalTraceDir,
-          fakeZsh,
-          refusedForAnotherReason,
-          runStartupCase,
-        } = yield* makeShellStartupFixture();
-        yield* runStartupCase({
-          name: "clean-bash",
+        const fixture = yield* makeShellStartupFixture();
+        yield* fixture.runStartupCase({ name, ...startupCase(fixture) });
+        expect(fixture.refusedForAnotherReason).toEqual([]);
+      });
+
+    it.effect.each(
+      Object.entries<StartupCaseBuilder>({
+        "clean-bash": () => ({
           expectRecorded: true,
-        });
-        yield* runStartupCase({
-          name: "unguarded-bashrc-override",
+        }),
+        "unguarded-bashrc-override": ({ externalTraceDir }) => ({
           files: { ".bashrc": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "ubuntu-guarded-bashrc-override",
+        }),
+        "ubuntu-guarded-bashrc-override": ({ externalTraceDir }) => ({
           files: {
             ".bashrc": [
               "case $- in",
@@ -1084,212 +1121,178 @@ exec '${realGit}' "$@"
             ].join("\n"),
           },
           expectRecorded: true,
-        });
-        yield* runStartupCase({
-          name: "bashrc-max-files-override",
+        }),
+        "bashrc-max-files-override": () => ({
           files: { ".bashrc": "export GIT_TRACE2_MAX_FILES=1\n" },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bashrc-git-function-wrapper",
+        }),
+        "bashrc-git-function-wrapper": ({ externalTraceDir }) => ({
           files: {
             ".bashrc": `git() { GIT_TRACE2_EVENT="${externalTraceDir}" command git "$@"; }\n`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bash-profile-override",
+        }),
+        "bash-profile-override": ({ externalTraceDir }) => ({
           files: { ".bash_profile": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bash-env-override",
+        }),
+        "bash-env-override": ({ bashEnvScript }) => ({
           envOverrides: { BASH_ENV: bashEnvScript },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "claude-env-file-override",
+        }),
+        "claude-env-file-override": ({ bashEnvScript }) => ({
           envOverrides: { CLAUDE_ENV_FILE: bashEnvScript },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "claude-shell-prefix-fails-closed",
+        }),
+        "claude-shell-prefix-fails-closed": () => ({
           envOverrides: { CLAUDE_CODE_SHELL_PREFIX: "/usr/bin/env" },
           expectRecorded: false,
           refusedBecause:
             "skipped attributed thread git trace run because a setting changes the programs commands run in",
-        });
-        yield* runStartupCase({
-          name: "git-helpers-from-another-folder-fail-closed",
+        }),
+        "git-helpers-from-another-folder-fail-closed": ({ externalTraceDir }) => ({
           envOverrides: { GIT_EXEC_PATH: externalTraceDir },
           expectRecorded: false,
           refusedBecause:
             "skipped attributed thread git trace run because a setting changes the programs commands run in",
-        });
-        yield* runStartupCase({
-          name: "bashrc-git-helpers-from-another-folder",
+        }),
+        "bashrc-git-helpers-from-another-folder": ({ externalTraceDir }) => ({
           files: { ".bashrc": `export GIT_EXEC_PATH="${externalTraceDir}"\n` },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "profile-keeps-its-git-exec-path-to-itself-as-git-for-windows-does",
+        }),
+        "profile-keeps-its-git-exec-path-to-itself-as-git-for-windows-does": () => ({
           files: { ".profile": 'GIT_EXEC_PATH="$(git --exec-path 2>/dev/null)"\n' },
           expectRecorded: true,
-        });
-        yield* runStartupCase({
-          name: "zsh-clean",
+        }),
+        "zsh-clean": ({ fakeZsh }) => ({
           envOverrides: { SHELL: fakeZsh },
           expectRecorded: true,
-        });
-        yield* runStartupCase({
-          name: "zsh-zshenv-override",
+        }),
+        "zsh-zshenv-override": ({ externalTraceDir, fakeZsh }) => ({
           files: { ".zshenv": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
           envOverrides: { SHELL: fakeZsh },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "lowercase-name-does-not-stand-in-for-the-shell-setting",
+        }),
+        "lowercase-name-does-not-stand-in-for-the-shell-setting": ({
+          externalTraceDir,
+          fakeZsh,
+        }) => ({
           files: { ".zshenv": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
           envOverrides: { claude_code_shell: "/bin/bash", CLAUDE_CODE_SHELL: fakeZsh },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "zsh-zshrc-override",
+        }),
+        "zsh-zshrc-override": ({ externalTraceDir, fakeZsh }) => ({
           files: { ".zshrc": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
           envOverrides: { SHELL: fakeZsh },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "commands-do-not-have-what-only-the-server-has",
+        }),
+        "commands-do-not-have-what-only-the-server-has": ({ externalTraceDir, fakeZsh }) => ({
           files: { ".zshenv": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
           envOverrides: { SHELL: fakeZsh },
           hostOverrides: { ZDOTDIR: externalTraceDir },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "unknown-shell-fails-closed",
+        }),
+        "unknown-shell-fails-closed": () => ({
           envOverrides: { SHELL: "/usr/bin/true" },
           expectRecorded: false,
           refusedBecause:
             "skipped attributed thread git trace run because provider shell could not be verified",
-        });
-        yield* runStartupCase({
-          name: "bashrc-git-alias-override",
+        }),
+        "bashrc-git-alias-override": ({ externalTraceDir }) => ({
           files: {
             ".bashrc": `alias git='GIT_TRACE2_EVENT="${externalTraceDir}" command git'\n`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bash-profile-git-alias-override",
+        }),
+        "bash-profile-git-alias-override": ({ externalTraceDir }) => ({
           files: {
             ".bash_profile": `alias git='GIT_TRACE2_EVENT="${externalTraceDir}" command git'\n`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bash-profile-login-only-git-function",
+        }),
+        "bash-profile-login-only-git-function": ({ externalTraceDir }) => ({
           files: {
             ".bash_profile": `git() { GIT_TRACE2_EVENT="${externalTraceDir}" command git "$@"; }\n`,
           },
           expectRecorded: false,
-        });
-        expect(refusedForAnotherReason).toEqual([]);
+        }),
       }),
-    );
+    )("refuses runs whose shell startup files send Git traces elsewhere: %s", checkStartupCase);
 
-    it.effect("refuses runs whose startup files redirect the shells that a command starts", () =>
-      Effect.gen(function* () {
-        const {
-          bashEnvScript,
-          deeperShellsUnprobed,
-          externalTraceDir,
-          fakeFishBin,
-          fakeZsh,
-          fs,
-          hostEnv,
-          refusedForAnotherReason,
-          runStartupCase,
-          tmp,
-          zshOnPath,
-        } = yield* makeShellStartupFixture();
+    // Only a login sh reads .profile next to a .bash_profile.
+    const onlyLoginSh = (profile: string) => ({ ".bash_profile": "", ".profile": profile });
+    // Not before the last shell a probe starts, so that only Git's report can tell.
+    const onlyLastLoginSh = (line: string) =>
+      onlyLoginSh(`[ -z "$T3_TEST_GUARD" ] || ${line}\nexport T3_TEST_GUARD=1\n`);
+
+    it.effect.each(
+      Object.entries<StartupCaseBuilder>({
         // A startup file that leaves its own shell clean can still redirect the shells a command starts.
-        yield* runStartupCase({
-          name: "bashrc-exports-bash-env-for-nested-shells",
+        "bashrc-exports-bash-env-for-nested-shells": ({ bashEnvScript }) => ({
           files: { ".bashrc": `export BASH_ENV="${bashEnvScript}"\n` },
           expectRecorded: false,
-        });
-        const gitFunctionScript = NodePath.join(tmp, "nested-git-function.sh");
-        yield* fs.writeFileString(
-          gitFunctionScript,
-          `git() { GIT_TRACE2_EVENT="${externalTraceDir}" command git "$@"; }\n`,
-        );
-        yield* runStartupCase({
-          name: "bashrc-gives-nested-shells-a-git-function",
+        }),
+        "bashrc-gives-nested-shells-a-git-function": ({ gitFunctionScript }) => ({
           files: { ".bashrc": `export BASH_ENV="${gitFunctionScript}"\n` },
           expectRecorded: false,
-        });
-        const cleanBashEnv = NodePath.join(tmp, "clean-bash-env.sh");
-        yield* fs.writeFileString(cleanBashEnv, "export T3_TEST_NESTED=1\n");
-        yield* runStartupCase({
-          name: "bashrc-exports-a-harmless-bash-env",
+        }),
+        "bashrc-exports-a-harmless-bash-env": ({ cleanBashEnv }) => ({
           files: { ".bashrc": `export BASH_ENV="${cleanBashEnv}"\n` },
           expectRecorded: true,
-        });
+        }),
         // The files a nested shell reads also depend on whether it is a login shell, on HOME and on
         // what its name stands for.
-        yield* runStartupCase({
-          name: "bash-env-redirects-only-nested-login-shells",
+        "bash-env-redirects-only-nested-login-shells": ({ externalTraceDir }) => ({
           files: {
             ".bashrc": 'export BASH_ENV="$HOME/login-only.sh"\n',
             "login-only.sh": `shopt -q login_shell && export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bash-env-hides-what-bashrc-does-in-bash-started-over-a-socket",
+        }),
+        "bash-env-hides-what-bashrc-does-in-bash-started-over-a-socket": ({
+          cleanBashEnv,
+          externalTraceDir,
+        }) => ({
           files: {
             ".bashrc": `[ -n "$T3_TEST_NESTED" ] || export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
           },
           envOverrides: { BASH_ENV: cleanBashEnv },
           expectRecorded: false,
-        });
-        for (const profile of [".bash_profile", ".profile", ".bashrc"] as const) {
-          yield* runStartupCase({
-            name: `bashrc-moves-home-to-another-${profile.slice(1)}`,
-            files: {
-              ".bashrc": 'export HOME="$HOME/moved"\n',
-              // Bash reads .profile only without a .bash_profile, sh reads nothing else.
-              "moved/.bash_profile": "",
-              [`moved/${profile}`]: `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
-            },
-            expectRecorded: false,
-          });
-        }
-        yield* runStartupCase({
-          name: "bashrc-function-redirects-bash-started-by-name",
+        }),
+        ...Object.fromEntries(
+          [".bash_profile", ".profile", ".bashrc"].map((profile): [string, StartupCaseBuilder] => [
+            `bashrc-moves-home-to-another-${profile.slice(1)}`,
+            ({ externalTraceDir }) => ({
+              files: {
+                ".bashrc": 'export HOME="$HOME/moved"\n',
+                // Bash reads .profile only without a .bash_profile, sh reads nothing else.
+                "moved/.bash_profile": "",
+                [`moved/${profile}`]: `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
+              },
+              expectRecorded: false,
+            }),
+          ]),
+        ),
+        "bashrc-function-redirects-bash-started-by-name": ({ externalTraceDir }) => ({
           files: {
             ".bashrc": `bash() { GIT_TRACE2_EVENT="${externalTraceDir}" command bash "$@"; }\n`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bashrc-alias-redirects-sh-started-by-name",
+        }),
+        "bashrc-alias-redirects-sh-started-by-name": ({ externalTraceDir }) => ({
           files: { ".bashrc": `alias sh='GIT_TRACE2_EVENT="${externalTraceDir}" sh'\n` },
           expectRecorded: false,
-        });
+        }),
         // A command can turn them on again.
-        yield* runStartupCase({
-          name: "bashrc-leaves-its-aliases-turned-off",
+        "bashrc-leaves-its-aliases-turned-off": ({ externalTraceDir }) => ({
           files: {
             ".bashrc": `alias sh='GIT_TRACE2_EVENT="${externalTraceDir}" sh'\nshopt -u expand_aliases\n`,
           },
           expectRecorded: false,
-        });
+        }),
         // Under SSH a bash at the top level reads .bashrc by itself, which would hide what an sh
         // reads in the first home from a probe that starts through one.
-        yield* runStartupCase({
-          name: "no-shell-before-a-probe-reads-bashrc",
+        "no-shell-before-a-probe-reads-bashrc": ({ externalTraceDir }) => ({
           files: {
             ".bashrc": 'export HOME="$HOME/moved"\n',
             ".bash_profile": "",
@@ -1298,16 +1301,14 @@ exec '${realGit}' "$@"
           },
           envOverrides: { SSH_CLIENT: "192.0.2.1 1 22", SHLVL: "0" },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bash-profile-function-redirects-sh-started-by-name",
+        }),
+        "bash-profile-function-redirects-sh-started-by-name": ({ externalTraceDir }) => ({
           files: {
             ".bash_profile": `sh() { GIT_TRACE2_EVENT="${externalTraceDir}" command sh "$@"; }\n`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "startup-file-hides-the-bash-env-it-sets",
+        }),
+        "startup-file-hides-the-bash-env-it-sets": ({ bashEnvScript }) => ({
           files: {
             ".bash_profile": "",
             ".profile": [
@@ -1317,9 +1318,11 @@ exec '${realGit}' "$@"
             ].join("\n"),
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "nested-login-shell-redirects-the-shells-it-starts",
+        }),
+        "nested-login-shell-redirects-the-shells-it-starts": ({
+          bashEnvScript,
+          deeperShellsUnprobed,
+        }) => ({
           files: {
             ".bashrc": 'export HOME="$HOME/moved"\n',
             "moved/.bash_profile": "",
@@ -1327,49 +1330,40 @@ exec '${realGit}' "$@"
           },
           expectRecorded: false,
           refusedBecause: deeperShellsUnprobed,
-        });
+        }),
         // Each file is harmless alone, and only a third shell reads what the second one makes of it.
-        yield* runStartupCase({
-          name: "profile-sets-what-bash-profile-waits-for",
+        "profile-sets-what-bash-profile-waits-for": ({ externalTraceDir }) => ({
           files: {
             ".profile": "export T3_TEST_GUARD=1\n",
             ".bash_profile": `[ -z "$T3_TEST_GUARD" ] || export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
           },
           expectRecorded: false,
-        });
-        // Only a login sh reads .profile next to a .bash_profile.
-        const onlyLoginSh = (profile: string) => ({ ".bash_profile": "", ".profile": profile });
-        // Not before the last shell a probe starts, so that only Git's report can tell.
-        const onlyLastLoginSh = (line: string) =>
-          onlyLoginSh(`[ -z "$T3_TEST_GUARD" ] || ${line}\nexport T3_TEST_GUARD=1\n`);
-        for (const { posixMode, ...expected } of [
-          {
-            name: "login-sh-ends-the-posix-mode-that-hid-bash-env",
-            posixMode: "1",
-            refusedBecause: deeperShellsUnprobed,
-          },
-          // Git cannot report an empty variable, and bash does not care what this one holds.
-          { name: "posix-mode-from-an-empty-variable", posixMode: "" },
-        ]) {
-          yield* runStartupCase({
-            ...expected,
-            files: onlyLastLoginSh("unset POSIXLY_CORRECT"),
-            envOverrides: { BASH_ENV: bashEnvScript, POSIXLY_CORRECT: posixMode },
-            expectRecorded: false,
-          });
-        }
-        yield* runStartupCase({
-          name: "login-sh-puts-a-bash-wrapper-on-path",
+        }),
+        "login-sh-ends-the-posix-mode-that-hid-bash-env": ({
+          bashEnvScript,
+          deeperShellsUnprobed,
+        }) => ({
+          files: onlyLastLoginSh("unset POSIXLY_CORRECT"),
+          envOverrides: { BASH_ENV: bashEnvScript, POSIXLY_CORRECT: "1" },
+          expectRecorded: false,
+          refusedBecause: deeperShellsUnprobed,
+        }),
+        // Git cannot report an empty variable, and bash does not care what this one holds.
+        "posix-mode-from-an-empty-variable": ({ bashEnvScript }) => ({
+          files: onlyLastLoginSh("unset POSIXLY_CORRECT"),
+          envOverrides: { BASH_ENV: bashEnvScript, POSIXLY_CORRECT: "" },
+          expectRecorded: false,
+        }),
+        "login-sh-puts-a-bash-wrapper-on-path": ({ deeperShellsUnprobed, externalTraceDir }) => ({
           files: {
             ...onlyLastLoginSh('export PATH="$HOME/bin:$PATH"'),
             "bin/bash": `#!/bin/sh\nGIT_TRACE2_EVENT="${externalTraceDir}" exec /bin/bash "$@"\n`,
           },
           expectRecorded: false,
           refusedBecause: deeperShellsUnprobed,
-        });
+        }),
         // A function takes the last shell a probe starts to the real Git, but nothing started there.
-        yield* runStartupCase({
-          name: "bash-profile-hides-a-git-wrapper-behind-a-function",
+        "bash-profile-hides-a-git-wrapper-behind-a-function": ({ externalTraceDir }) => ({
           files: {
             ".profile": "export T3_TEST_GUARD=1\n",
             ".bash_profile":
@@ -1377,79 +1371,65 @@ exec '${realGit}' "$@"
             "bin/git": `#!/bin/sh\nPATH="\${PATH#*:}" GIT_TRACE2_EVENT="${externalTraceDir}" exec git "$@"\n`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "login-sh-puts-other-programs-on-path",
+        }),
+        "login-sh-puts-other-programs-on-path": () => ({
           files: {
             ...onlyLoginSh('export PATH="$HOME/bin:$PATH"\n'),
             "bin/tool": "#!/bin/sh\n",
           },
           expectRecorded: true,
-        });
-        const nestedZdotdir = NodePath.join(tmp, "nested-zdotdir");
-        yield* fs.makeDirectory(nestedZdotdir, { recursive: true });
-        yield* fs.writeFileString(
-          NodePath.join(nestedZdotdir, ".zshenv"),
-          `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
-        );
-        yield* runStartupCase({
-          name: "zshenv-exports-zdotdir-for-nested-shells",
+        }),
+        "zshenv-exports-zdotdir-for-nested-shells": ({ fakeZsh, nestedZdotdir, zshOnPath }) => ({
           files: { ".zshenv": `export ZDOTDIR="${nestedZdotdir}"\n` },
           envOverrides: { SHELL: fakeZsh, PATH: zshOnPath },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "zshenv-moves-the-zsh-configuration-as-dotfile-managers-do",
+        }),
+        "zshenv-moves-the-zsh-configuration-as-dotfile-managers-do": ({ zshOnPath }) => ({
           files: {
             ".zshenv": 'export ZDOTDIR="$HOME/.config/zsh"\n',
             ".config/zsh/.zshrc": "export T3_TEST_ZSH=1\n",
           },
           envOverrides: { PATH: zshOnPath },
           expectRecorded: true,
-        });
-        yield* runStartupCase({
-          name: "bashrc-exports-zdotdir-for-nested-zsh",
+        }),
+        "bashrc-exports-zdotdir-for-nested-zsh": ({ nestedZdotdir, zshOnPath }) => ({
           files: { ".bashrc": `export ZDOTDIR="${nestedZdotdir}"\n` },
           envOverrides: { PATH: zshOnPath },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "bashrc-exports-zdotdir-for-a-zsh-that-only-SHELL-names",
+        }),
+        "bashrc-exports-zdotdir-for-a-zsh-that-only-SHELL-names": ({ fakeZsh, nestedZdotdir }) => ({
           files: { ".bashrc": `export ZDOTDIR="${nestedZdotdir}"\n` },
           envOverrides: { SHELL: fakeZsh },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "login-sh-exports-zdotdir-for-a-zsh-that-only-SHELL-names",
+        }),
+        "login-sh-exports-zdotdir-for-a-zsh-that-only-SHELL-names": ({
+          fakeZsh,
+          nestedZdotdir,
+        }) => ({
           files: onlyLoginSh(`export ZDOTDIR="${nestedZdotdir}"\n`),
           envOverrides: { SHELL: fakeZsh },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "login-sh-points-SHELL-at-another-shell",
+        }),
+        "login-sh-points-SHELL-at-another-shell": ({ deeperShellsUnprobed, externalTraceDir }) => ({
           files: {
             ...onlyLoginSh('export SHELL="$HOME/bin/bash"\n'),
             "bin/bash": `#!/bin/sh\nGIT_TRACE2_EVENT="${externalTraceDir}" exec /bin/bash "$@"\n`,
           },
           expectRecorded: false,
           refusedBecause: deeperShellsUnprobed,
-        });
-        const nestedFishConfig = NodePath.join(tmp, "nested-fish-config");
-        yield* fs.makeDirectory(NodePath.join(nestedFishConfig, "fish"), { recursive: true });
-        yield* fs.writeFileString(
-          NodePath.join(nestedFishConfig, "fish", "config.fish"),
-          `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
-        );
-        yield* runStartupCase({
-          name: "bashrc-exports-a-fish-configuration-for-nested-fish",
+        }),
+        "bashrc-exports-a-fish-configuration-for-nested-fish": ({
+          fakeFishBin,
+          hostEnv,
+          nestedFishConfig,
+        }) => ({
           files: { ".bashrc": `export XDG_CONFIG_HOME="${nestedFishConfig}"\n` },
           envOverrides: {
             PATH: `${fakeFishBin}${NodePath.delimiter}${hostEnv.PATH ?? ""}`,
           },
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "login-sh-names-the-folders-fish-reads-anyway",
+        }),
+        "login-sh-names-the-folders-fish-reads-anyway": ({ fakeFishBin, hostEnv }) => ({
           files: onlyLastLoginSh(
             'export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"',
           ),
@@ -1457,9 +1437,13 @@ exec '${realGit}' "$@"
             PATH: `${fakeFishBin}${NodePath.delimiter}${hostEnv.PATH ?? ""}`,
           },
           expectRecorded: true,
-        });
-        yield* runStartupCase({
-          name: "login-sh-adds-vendor-files-for-nested-fish",
+        }),
+        "login-sh-adds-vendor-files-for-nested-fish": ({
+          deeperShellsUnprobed,
+          externalTraceDir,
+          fakeFishBin,
+          hostEnv,
+        }) => ({
           files: {
             ...onlyLastLoginSh('export XDG_DATA_DIRS="$HOME/share"'),
             "share/fish/vendor_conf.d/trace.fish": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
@@ -1469,9 +1453,11 @@ exec '${realGit}' "$@"
           },
           expectRecorded: false,
           refusedBecause: deeperShellsUnprobed,
-        });
-        expect(refusedForAnotherReason).toEqual([]);
+        }),
       }),
+    )(
+      "refuses runs whose startup files redirect the shells that a command starts: %s",
+      checkStartupCase,
     );
 
     it.effect.each(Object.entries(STARTUP_REDIRECTS))(
@@ -1522,7 +1508,11 @@ exec '${realGit}' "$@"
                         stdio: [stdin, "ignore", "ignore"],
                       })
                         .once("error", reject)
-                        .once("close", () => resolve());
+                        .once("close", (code, signal) =>
+                          code === 0
+                            ? resolve()
+                            : reject(new Error(`bash ${flag} ended with ${signal ?? code}`)),
+                        );
                     }),
                 ),
               { concurrency: "unbounded" },
@@ -1596,57 +1586,60 @@ exec '${realGit}' "$@"
         }),
     );
 
-    it.effect("probes every shell a provider falls back to and every zsh startup file", () =>
-      Effect.gen(function* () {
-        const {
-          externalTraceDir,
-          fakeFish,
-          fakeFishBin,
-          fakeZsh,
-          fs,
-          refusedForAnotherReason,
-          runStartupCase,
-          tmp,
-          zshOnPath,
-        } = yield* makeShellStartupFixture();
-        const externalTraceExport = `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`;
-        // The stand-in for fish starts no shell, so a fish outside PATH would refuse every run.
-        const shellsOnPath = `${zshOnPath}${NodePath.delimiter}${fakeFishBin}`;
+    it.effect.each(
+      Object.entries<StartupCaseBuilder>({
         // Every canary starts zsh from PATH and so reads .zshenv. Only a probe of the shell the
         // provider falls back to also reads the .zshrc that shell's snapshot is taken from. The run
         // without a startup file shows that nothing else refuses the other two.
-        for (const startupFile of [undefined, ".zshenv", ".zshrc"] as const) {
-          for (const fallback of [
-            {
-              name: "claude-fish-shell-falls-back-to-path-zsh",
-              shellLaunch: CLAUDE_GIT_TRACE_SHELL_LAUNCH,
-              shell: fakeFish,
-            },
-            {
-              name: "codex-fish-account-shell-falls-back-to-path-zsh",
-              shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH,
-              accountShell: fakeFish,
-            },
-            {
-              name: "codex-model-supplied-path-zsh-with-bash-account-shell",
-              shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH,
-              accountShell: "/bin/bash",
-            },
-          ]) {
-            yield* runStartupCase({
-              name: `${fallback.name}${startupFile?.replace(".", "-") ?? ""}`,
-              files: startupFile === undefined ? {} : { [startupFile]: externalTraceExport },
-              envOverrides: { SHELL: fallback.shell ?? "/bin/bash", PATH: shellsOnPath },
-              shellLaunch: fallback.shellLaunch,
-              ...(fallback.accountShell === undefined
-                ? {}
-                : { accountShell: fallback.accountShell }),
-              expectRecorded: startupFile === undefined,
-            });
-          }
-        }
-        yield* runStartupCase({
-          name: "codex-account-shell-probed-even-when-SHELL-is-clean-bash",
+        ...Object.fromEntries(
+          [undefined, ".zshenv", ".zshrc"].flatMap((startupFile) =>
+            [
+              {
+                name: "claude-fish-shell-falls-back-to-path-zsh",
+                launch: (fakeFish: string) => ({
+                  SHELL: fakeFish,
+                  provider: { shellLaunch: CLAUDE_GIT_TRACE_SHELL_LAUNCH },
+                }),
+              },
+              {
+                name: "codex-fish-account-shell-falls-back-to-path-zsh",
+                launch: (fakeFish: string) => ({
+                  SHELL: "/bin/bash",
+                  provider: { shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH, accountShell: fakeFish },
+                }),
+              },
+              {
+                name: "codex-model-supplied-path-zsh-with-bash-account-shell",
+                launch: () => ({
+                  SHELL: "/bin/bash",
+                  provider: {
+                    shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH,
+                    accountShell: "/bin/bash",
+                  },
+                }),
+              },
+            ].map(({ name, launch }): [string, StartupCaseBuilder] => [
+              `${name}${startupFile?.replace(".", "-") ?? ""}`,
+              ({ externalTraceDir, fakeFish, fakeFishBin, zshOnPath }) => {
+                const { SHELL, provider } = launch(fakeFish);
+                return {
+                  ...provider,
+                  files:
+                    startupFile === undefined
+                      ? {}
+                      : { [startupFile]: `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
+                  // The stand-in for fish starts no shell, so a fish outside PATH would refuse every run.
+                  envOverrides: { SHELL, PATH: `${zshOnPath}${NodePath.delimiter}${fakeFishBin}` },
+                  expectRecorded: startupFile === undefined,
+                };
+              },
+            ]),
+          ),
+        ),
+        "codex-account-shell-probed-even-when-SHELL-is-clean-bash": ({
+          externalTraceDir,
+          fakeZsh,
+        }) => ({
           files: {
             ".zshenv": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
           },
@@ -1656,29 +1649,23 @@ exec '${realGit}' "$@"
           shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH,
           accountShell: fakeZsh,
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "unsupported-account-shell-nologin-does-not-block-clean-bash",
+        }),
+        "unsupported-account-shell-nologin-does-not-block-clean-bash": () => ({
           envOverrides: {
             SHELL: "/bin/bash",
           },
           shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH,
           accountShell: "/usr/sbin/nologin",
           expectRecorded: true,
-        });
+        }),
 
         // Claude Code sources $HOME/.zshrc even when ZDOTDIR differs from $HOME (exported or
         // set in ~/.zshenv); ACP/Pi probe both $HOME/.zshrc and ${ZDOTDIR:-$HOME}/.zshrc.
-        const cleanZdotdir = NodePath.join(tmp, "clean-zdotdir");
-        const poisonedZdotdir = NodePath.join(tmp, "poisoned-zdotdir");
-        yield* fs.makeDirectory(cleanZdotdir, { recursive: true });
-        yield* fs.makeDirectory(poisonedZdotdir, { recursive: true });
-        yield* fs.writeFileString(
-          NodePath.join(poisonedZdotdir, ".zshrc"),
-          `alias git='GIT_TRACE2_EVENT="${externalTraceDir}" command git'\n`,
-        );
-        yield* runStartupCase({
-          name: "claude-zsh-home-zshrc-alias-caught-when-ZDOTDIR-exported",
+        "claude-zsh-home-zshrc-alias-caught-when-ZDOTDIR-exported": ({
+          cleanZdotdir,
+          externalTraceDir,
+          fakeZsh,
+        }) => ({
           files: {
             ".zshrc": `alias git='GIT_TRACE2_EVENT="${externalTraceDir}" command git'\n`,
           },
@@ -1688,9 +1675,12 @@ exec '${realGit}' "$@"
           },
           shellLaunch: CLAUDE_GIT_TRACE_SHELL_LAUNCH,
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "claude-zsh-home-zshrc-function-caught-when-ZDOTDIR-set-in-zshenv",
+        }),
+        "claude-zsh-home-zshrc-function-caught-when-ZDOTDIR-set-in-zshenv": ({
+          cleanZdotdir,
+          externalTraceDir,
+          fakeZsh,
+        }) => ({
           files: {
             ".zshenv": `ZDOTDIR="${cleanZdotdir}"\n`,
             ".zshrc": `git() { GIT_TRACE2_EVENT="${externalTraceDir}" command git "$@"; }\n`,
@@ -1700,9 +1690,12 @@ exec '${realGit}' "$@"
           },
           shellLaunch: CLAUDE_GIT_TRACE_SHELL_LAUNCH,
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "acp-zsh-catches-home-zshrc-when-ZDOTDIR-is-clean",
+        }),
+        "acp-zsh-catches-home-zshrc-when-ZDOTDIR-is-clean": ({
+          cleanZdotdir,
+          externalTraceDir,
+          fakeZsh,
+        }) => ({
           files: {
             ".zshrc": `alias git='GIT_TRACE2_EVENT="${externalTraceDir}" command git'\n`,
           },
@@ -1712,18 +1705,20 @@ exec '${realGit}' "$@"
           },
           shellLaunch: ACP_GIT_TRACE_SHELL_LAUNCH,
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "acp-zsh-catches-zdotdir-zshrc-when-home-is-clean",
+        }),
+        "acp-zsh-catches-zdotdir-zshrc-when-home-is-clean": ({ fakeZsh, poisonedZdotdir }) => ({
           envOverrides: {
             SHELL: fakeZsh,
             ZDOTDIR: poisonedZdotdir,
           },
           shellLaunch: ACP_GIT_TRACE_SHELL_LAUNCH,
           expectRecorded: false,
-        });
-        yield* runStartupCase({
-          name: "pi-zsh-catches-home-zshrc-when-ZDOTDIR-is-clean",
+        }),
+        "pi-zsh-catches-home-zshrc-when-ZDOTDIR-is-clean": ({
+          cleanZdotdir,
+          externalTraceDir,
+          fakeZsh,
+        }) => ({
           files: {
             ".zshrc": `alias git='GIT_TRACE2_EVENT="${externalTraceDir}" command git'\n`,
           },
@@ -1733,10 +1728,11 @@ exec '${realGit}' "$@"
           },
           shellLaunch: PI_GIT_TRACE_SHELL_LAUNCH,
           expectRecorded: false,
-        });
-
-        expect(refusedForAnotherReason).toEqual([]);
+        }),
       }),
+    )(
+      "probes every shell a provider falls back to and every zsh startup file: %s",
+      checkStartupCase,
     );
 
     it.effect("ends what a probe leaves running and waits for none of it", () =>
