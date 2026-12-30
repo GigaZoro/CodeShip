@@ -3,7 +3,7 @@ import * as NodePath from "node:path";
 import { expect, it } from "vite-plus/test";
 
 import { readWorkspace } from "../.github/scripts/ci-changes.cjs";
-import { adjacentTests, isMachineBashInput, testsReaching } from "./check-changed.ts";
+import { adjacentTests, isMachineBashInput, splitTests, testsReaching } from "./check-changed.ts";
 import { checkoutFiles } from "./checkout-files.testkit.ts";
 import { isTestFile, machineBashTests } from "./lib/cached-tests.ts";
 import type { ImportedPackage } from "./lib/import-targets.ts";
@@ -17,7 +17,10 @@ const mentions = (text = "") => text.match(MENTION)?.length ?? 0;
 const HOLDER = "packages/shared/src/processGroup.ts";
 const HOLDER_MENTIONS = 5;
 
-/** The tests that name bash's own flags, and those `check:changed` runs for a module that does. */
+/**
+ * The tests that name bash's own flags, and those `check:changed` runs for a module that does.
+ * The `node --test` files are left out: no cached group runs them, so they always get the real shell.
+ */
 function testsNamingFlags(
   files: ReadonlyMap<string, string>,
   packages: ReadonlyArray<ImportedPackage>,
@@ -33,13 +36,9 @@ function testsNamingFlags(
     read: (file) => files.get(file) ?? "",
   });
   // testsReaching leaves the tests beside the modules themselves to adjacentTests.
-  return [
-    ...new Set([
-      ...naming.filter(isTestFile),
-      ...adjacentTests(files.keys(), modules),
-      ...reaching,
-    ]),
-  ];
+  return splitTests(
+    new Set([...naming.filter(isTestFile), ...adjacentTests(files.keys(), modules), ...reaching]),
+  ).vitestTests;
 }
 
 it("keeps every test that starts bash with bash's own flags out of the file tracker", () => {
@@ -76,6 +75,7 @@ it("finds the flags in a test, and in a module that a test reaches", () => {
     // A test that lists the checkout counts like any other.
     "scripts/testkit-names.ts": 'spawn("bash", ["--norc"]);',
     "scripts/testkit-names.test.ts": 'spawn("node", ["testkit-names.ts"]);',
+    ".github/scripts/own.test.cjs": 'spawn("bash", ["--norc"]);',
     // The same module name in another folder.
     "b/shell.ts": "",
     "b/relative.test.ts": 'import { run } from "./shell.ts";',
