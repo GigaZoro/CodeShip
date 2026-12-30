@@ -58,9 +58,11 @@ const darwinNativeProcessTests = [
 ];
 
 // On macOS Vite+'s tracker replaces /bin/ls with coreutils, which refuses the BSD
-// flags used to verify a released worktree's backup. A new caller needs native tools too.
-const referencesWorktreeRelease = (text: string) =>
-  /\/(?:worktreeRelease|storageCleanup)\.ts["'`]/.test(text);
+// flags used to verify a released worktree's backup, and every bash and sh with osh, which reads
+// other startup files than the shells whose Git traces the recorder judges. A new caller needs
+// native tools too.
+const importsNativeToolUser = (text: string) =>
+  /\/(?:(?:worktreeRelease|storageCleanup)\.ts|threadGitTrace(?:\.ts)?)["'`]/.test(text);
 
 // On Linux Vite+'s fspy file tracker intercepts execvp and stops with ENOENT on a missing
 // shebang interpreter instead of continuing PATH search.
@@ -732,7 +734,7 @@ function resolveTestPackages(
       platform === "darwin" &&
       !uncachedFiles.has(file) &&
       isFileAt(full) &&
-      referencesWorktreeRelease(NodeFS.readFileSync(full, "utf8"))
+      importsNativeToolUser(NodeFS.readFileSync(full, "utf8"))
     ) {
       uncachedFiles.add(file);
     }
