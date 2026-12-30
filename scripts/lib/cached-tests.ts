@@ -647,8 +647,11 @@ export const isReferenceRepoPath = (file: string) => nameKey(file).startsWith(".
 /** Whether `file` is a test this repository runs, by its name. */
 export const isTestFile = (file: string) => TEST_FILE.test(file) && !isReferenceRepoPath(file);
 
-function packageArgument(root: string, directory: string, file: string): string {
-  return quoteArgument("./" + relativeTestPath(directory, NodePath.join(root, file)));
+// A colon cannot start a Windows filename. Unmarked files in a Windows test list are explicit.
+export const EDITED_TEST = ":edited:";
+
+function packageArgument(root: string, directory: string, file: string, prefix = ""): string {
+  return quoteArgument(prefix + "./" + relativeTestPath(directory, NodePath.join(root, file)));
 }
 
 function resolveTestPackages(
@@ -941,7 +944,11 @@ export function cachedTestTasks(
   if (!Array.isArray(priority) || !priority.every((file) => typeof file === "string")) {
     throw new Error("Invalid priority test files");
   }
-  const requireAll = changed && "requireAll" in request && request.requireAll === true;
+  const named = changed && "edited" in request;
+  const edited = named ? request.edited : [];
+  if (!Array.isArray(edited) || !edited.every((file) => typeof file === "string")) {
+    throw new Error("Invalid edited test files");
+  }
   const skip = new Set(completed);
   const files: Array<string> = [];
   for (const file of request.files) {
@@ -983,10 +990,12 @@ export function cachedTestTasks(
     // check:changed runs the tests beside a change as `vp test run --passWithNoTests` would, so a
     // test the package's config leaves out passes there, while test:cached and a job whose caller
     // named its files refuse one.
-    const mode = changed ? (requireAll ? " --require-all" : " --allow-excluded") : "";
+    const mode = changed ? (named ? " --require-all" : " --allow-excluded") : "";
     const program = `${nodeCommand} ${quoteArgument(runner)}${mode}`;
     const allowEmpty =
-      changed && !requireAll && !command.split(/\s+/).includes("--passWithNoTests");
+      changed &&
+      (!named || edited.length > 0) &&
+      !command.split(/\s+/).includes("--passWithNoTests");
     // Each install has its own module cache, which separate Vitest runs would race to rebuild.
     const moduleCache = relativeTestPath(
       directory,
@@ -997,7 +1006,8 @@ export function cachedTestTasks(
       ),
     );
     const options = `${command.slice("vp test run".length)}${allowEmpty ? " --passWithNoTests" : ""}${changed ? ` --fsModuleCachePath ${quoteArgument(moduleCache)}` : ""}`;
-    const argument = (file: string) => packageArgument(normalizedRoot, directory, file);
+    const argument = (file: string) =>
+      packageArgument(normalizedRoot, directory, file, edited.includes(file) ? EDITED_TEST : "");
     const groups = groupPackageTestFiles(
       normalizedRoot,
       directory,

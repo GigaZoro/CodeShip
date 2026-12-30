@@ -77,7 +77,9 @@ test("runs the test files a commit edits, on that commit, and drops its temporar
     line: { commit, tests, status: "passed", url: "https://example.invalid/run" },
     refs: "",
   });
-  assert.deepEqual(checks, [{ commit, base, tests, pushed: commit }]);
+  assert.deepEqual(checks, [
+    { commit, base, tests: tests.map((file) => ":edited:" + file), pushed: commit },
+  ]);
 });
 
 test("adds each test file named with --file once, also when the commit edits none", async (t) => {

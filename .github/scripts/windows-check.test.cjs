@@ -149,6 +149,27 @@ test("a lander waits through a queued and running check and gets a failed run's 
   });
 });
 
+test("a passed edited run reports tests left to their own CI job", async () => {
+  const message =
+    "apps/server/integration/upgradeChaos.integration.test.ts not run here (test_upgrade_chaos)";
+  const result = await waitForWindowsCheck(
+    github({
+      runs: [
+        {
+          status: "completed",
+          conclusion: "success",
+          display_title: "Windows edited tests " + COMMIT,
+        },
+      ],
+      jobs: [{ id: 11, conclusion: "success" }],
+      annotations: {
+        11: [{ annotation_level: "notice", title: "Windows edited test excluded", message }],
+      },
+    }),
+  );
+  assert.deepEqual(result, { status: "passed", url: RUN_URL, excluded: [message] });
+});
+
 test("matrix fail-fast preserves the failing shard and structured check observations", async () => {
   const fixture = structuredClone(failedRun);
   fixture.jobs.unshift({ id: 12, conclusion: "cancelled" });
