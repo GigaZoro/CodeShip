@@ -2319,8 +2319,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   let output = "";
   let ok = true;
   let sleepRetried = false;
-  // What failed so far without a confirmed failure: a check that ends red without one has to say it.
-  let unconfirmed = "";
+  // A check that ends red reports its confirmed failures, or without any all its discarded attempts showed.
+  let confirmed = false;
+  let discarded = "";
+  const discardedFiles = new Set<string>();
   const killedExit = platform === "win32" ? undefined : 137;
   const summaries = Effect.gen(function* () {
     const versions = (yield* fs.exists(cache)) ? yield* fs.readDirectory(cache) : [];
@@ -2404,9 +2406,9 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       decodeOutputMarker,
     );
     const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
-    // Fail-fast rejects no group: what its last attempt names is final.
-    const explained = rejected.length > 0 || (!resume && named.length > 0);
-    if (explained) unconfirmed = "";
+    const failed = tasks.filter((task) => task.result.Spawned?.outcome.Failed !== undefined);
+    // Fail-fast rejects no group: what fails in its last attempt is final.
+    confirmed ||= rejected.length > 0 || (!resume && (failed.length > 0 || named.length > 0));
     if (retrying) {
       const { kept, details } = settledGroupOutput(
         failures.cleanedOutput,
@@ -2414,23 +2416,25 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         failedFiles,
       );
       output += kept;
-      if (!explained)
-        unconfirmed += details + named.map((test) => `\n${formatTestFailureMarker(test)}`).join("");
+      discarded += details + named.map((test) => `\n${formatTestFailureMarker(test)}`).join("");
+      for (const task of failed)
+        for (const file of groups.get(task.task_name) ?? []) discardedFiles.add(file);
     } else {
       output += failures.cleanedOutput;
     }
     for (const task of rejected) {
       const files = groups.get(task)!;
-      if (!named.some((test) => files.includes(test.file))) yield* Console.log(`FAIL: ${task}`);
+      if (!named.some((test) => files.includes(test.file)))
+        yield* Console.log(`FAIL: ${files.join(", ")}`);
     }
     for (const test of named) {
-      const confirmed = failedFiles.has(test.file);
-      if (retrying && !confirmed) continue;
+      const inRejected = failedFiles.has(test.file);
+      if (retrying && !inRejected) continue;
       const key = formatTestFailureMarker(test);
       if (reported.has(key)) continue;
       reported.add(key);
       output += `\n${key}`;
-      if (confirmed) yield* Console.log(`FAIL: ${test.file} > ${test.name}`);
+      if (inRejected) yield* Console.log(`FAIL: ${test.file} > ${test.name}`);
     }
     if (!retrying) {
       if (failFast && !retryAfterSleep)
@@ -2443,8 +2447,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     // A task can itself exit 137. A serial attempt makes that distinguishable from fail-fast.
     if (!retryAfterSleep && (settled.size === 0 || killedExit === undefined)) limit = 1;
   }
-  if (!ok && unconfirmed)
-    output += `${unconfirmed}\ncheck:changed: the failures above were not confirmed by a retry.\n`;
+  if (!ok && !confirmed && (discarded.trim() || discardedFiles.size)) {
+    const where = discardedFiles.size ? `: ${[...discardedFiles].join(", ")}` : "";
+    output += `${discarded}\ncheck:changed: the failures above were not confirmed by a retry${where}.\n`;
+  }
   const hits = [...replayed.values()].filter(Boolean).length;
   const slowest = [...durations.entries()]
     .filter(([task]) => replayed.get(task) === false)

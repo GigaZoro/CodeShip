@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
@@ -100,7 +101,10 @@ import {
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
-import { formatTestFailureMarker } from "../.github/scripts/check-test-failures.cjs";
+import {
+  FAILURE_MARKER,
+  formatTestFailureMarker,
+} from "../.github/scripts/check-test-failures.cjs";
 import { recordPass, workingTree } from "../.github/scripts/check-changed-receipt.cjs";
 import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 
@@ -516,7 +520,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           landing || (platform === "win32" && attempt.limit > 1)
             ? []
             : [
-                `FAIL: ${attempt.tasks.find((task) => "Spawned" in (task.result as object))!.task_name}\n`,
+                `FAIL: ${request.files.find((file) => testGroupTask([file]) === attempt.tasks.find((task) => "Spawned" in (task.result as object))!.task_name)}\n`,
               ],
         );
         const expected =
@@ -749,83 +753,118 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       }),
   );
 
-  // A retry can end red without failing a group itself: Vite+ crashes, or every group it lists passed.
+  // Plays every order in which three attempts over two groups can pass, fail, be killed, crash or sleep.
   it.effect.each(
-    (["darwin", "linux", "win32"] as const).flatMap((platform) =>
-      [false, true].flatMap((failFast) =>
-        ["no task", "only passed tasks"].map((retry) => ({ platform, failFast, retry })),
-      ),
+    (["linux", "win32"] as const).flatMap((platform) =>
+      [false, true].map((failFast) => ({ platform, failFast })),
     ),
   )(
-    "names what failed first when the retry lists $retry on $platform (fail-fast: $failFast)",
-    ({ platform, failFast, retry }) =>
+    "a red check names its confirmed failures, or else all it saw ($platform, fail-fast: $failFast)",
+    ({ platform, failFast }) =>
       Effect.gen(function* () {
-        const a = "packages/shared/a.test.ts";
-        const b = "packages/shared/b.test.ts";
-        const marker = formatTestFailureMarker({ file: b, name: "broken" });
-        const result = yield* runAttempts(
-          [a, b],
-          platform,
-          [
-            {
-              ok: false,
-              // Fail-fast repeats a failed run only after a sleep.
-              slept: failFast || platform === "darwin",
-              tasks: [
-                hit(testGroupTask([a])),
-                failed(testGroupTask([b]), platform === "win32" ? 1 : 137),
-              ],
-              output: marker + "AssertionError: first\n",
-            },
-            {
-              ok: false,
-              tasks: retry === "no task" ? [] : [hit(testGroupTask([a])), hit(testGroupTask([b]))],
-              output: "vp crashed\n",
-            },
-          ],
-          failFast,
+        const files = ["packages/shared/a.test.ts", "packages/shared/b.test.ts"];
+        const early = ["passed", "named", "nameless", "absent", "killed"].slice(
+          0,
+          platform === "win32" ? 4 : 5,
         );
-        expect(result.ok).toBe(false);
-        for (const text of [marker, "AssertionError: first", "vp crashed", "not confirmed"])
-          expect(result.output).toContain(text);
-      }),
-  );
-
-  it.effect("keeps every unconfirmed failure until one is confirmed", () =>
-    Effect.gen(function* () {
-      const [a, b, c] = ["a", "b", "c"].map((name) => `packages/shared/${name}.test.ts`) as [
-        string,
-        string,
-        string,
-      ];
-      const marker = formatTestFailureMarker({ file: b, name: "broken" });
-      const attempts = () => [
-        {
-          ok: false,
-          tasks: [hit(testGroupTask([a])), failed(testGroupTask([b]), 1)],
-          output: marker + "AssertionError: first\n",
-        },
-        { ok: false, tasks: [hit(testGroupTask([b]))], output: "vp crashed\n" },
-      ];
-      const passed = yield* runAttempts([a, b, c], "win32", [
-        ...attempts(),
-        { ok: true, tasks: [hit(testGroupTask([c]))], output: "" },
-      ]);
-      expect(passed.ok).toBe(false);
-      for (const text of [marker, "AssertionError: first", "vp crashed", "not confirmed"])
-        expect(passed.output).toContain(text);
-
-      const confirmed = yield* runAttempts([a, b, c], "win32", [
-        ...attempts(),
-        {
-          ok: false,
-          tasks: [failed(testGroupTask([c]), 1)],
-          output: formatTestFailureMarker({ file: c, name: "broken" }),
-        },
-      ]);
-      expect(confirmed.printed).toEqual([`FAIL: ${c} > broken`]);
-      expect(confirmed.output).not.toMatch(/b\.test\.ts|AssertionError|not confirmed/);
-    }),
+        const picks: Array<{ index: number; of: number }> = [];
+        let orders = 0;
+        do {
+          let depth = 0;
+          const pick = <T>(choices: readonly T[]) => {
+            picks[depth] ??= { index: 0, of: choices.length };
+            return choices[picks[depth++]!.index]!;
+          };
+          const stored = new Map<string, string>();
+          const seen: Array<{ file: string; name: string; how: string; final: boolean }> = [];
+          const order: string[] = [];
+          let slept = false;
+          const result = yield* runTestGroups(
+            "cache",
+            "request",
+            { files, groupSize: 1, uncached: [] },
+            2,
+            platform,
+            (limit) =>
+              Effect.sync(() => {
+                const last = order.length > 1;
+                const { completed } = JSON.parse(stored.get("request")!);
+                const groups = files
+                  .filter((file) => !completed.includes(testGroupTask([file])))
+                  .map((file) => ({ file, how: pick(last ? ["passed", "named"] : early) }));
+                const ok =
+                  groups.every(({ how }) => how === "passed") && (last || pick([true, false]));
+                const asleep = !ok && !last && pick([false, true]);
+                const discarded = asleep && !slept;
+                slept ||= asleep;
+                const failures = groups
+                  .filter(({ how }) => how !== "passed" && how !== "absent")
+                  .map(({ file, how }) => ({
+                    file,
+                    how,
+                    name: `${how} ${order.length}`,
+                    final:
+                      !discarded &&
+                      (failFast || limit === 1 || (platform !== "win32" && how !== "killed")),
+                  }));
+                seen.push(...failures);
+                order.push(
+                  `${groups.map(({ how }) => how).join(" + ")}${ok ? "" : asleep ? " (slept)" : " (red)"}`,
+                );
+                const tasks = groups
+                  .filter(({ how }) => how !== "absent")
+                  .map(({ file, how }) =>
+                    how === "passed"
+                      ? hit(testGroupTask([file]))
+                      : failed(testGroupTask([file]), how === "killed" ? 137 : 1),
+                  );
+                stored.set("cache/v18/last-summary.json", JSON.stringify({ tasks }));
+                const output = failures.map(
+                  ({ file, name, how }) =>
+                    `stack of ${file} ${name}\n${how === "nameless" ? "" : formatTestFailureMarker({ file, name })}\n`,
+                );
+                return { ok, output: output.join(""), slept: asleep };
+              }),
+            { failFast },
+          ).pipe(
+            Effect.provideService(Console.Console, {
+              ...globalThis.console,
+              log: () => {},
+            } as Console.Console),
+            Effect.provide(
+              FileSystem.layerNoop({
+                exists: (path) => Effect.succeed(path === "cache" || stored.has(path)),
+                readDirectory: () => Effect.succeed(["v18"]),
+                readFileString: (path) => Effect.sync(() => stored.get(path)!),
+                writeFileString: (path, text) => Effect.sync(() => void stored.set(path, text)),
+                remove: (path) => Effect.sync(() => void stored.delete(path)),
+              }),
+            ),
+          );
+          orders += 1;
+          const story = order.join(", then ");
+          const final = seen.filter((failure) => failure.final);
+          const reported = result.ok ? [] : final.length ? final : seen;
+          for (const { file, name } of reported)
+            expect(result.output, story).toContain(`stack of ${file} ${name}`);
+          const lines = result.output.split("\n").filter((line) => line.includes(FAILURE_MARKER));
+          expect([...new Set(lines)].toSorted(), story).toEqual(
+            reported
+              .filter(({ how }) => how !== "nameless")
+              .map(({ file, name }) => formatTestFailureMarker({ file, name }).trim())
+              .toSorted(),
+          );
+          expect(result.output.match(/not confirmed by a retry: (.*)\.\n/)?.[1], story).toBe(
+            result.ok || final.length || !seen.length
+              ? undefined
+              : [...new Set(seen.map(({ file }) => file))].join(", "),
+          );
+          // Counts up like an odometer: the last choice moves on, one that ran out resets.
+          while (picks.length && picks.at(-1)!.index + 1 === picks.at(-1)!.of) picks.pop();
+          if (picks.length) picks.at(-1)!.index += 1;
+        } while (picks.length);
+        expect(orders).toBeGreaterThan(300);
+      }).pipe(Effect.provide(Path.layer)),
   );
 
   it.effect.each(["empty", "all passed", "other failure"])(
