@@ -19,13 +19,20 @@ const vitePlusTestDefaults = {
   NODE_PACKAGE_MANAGER: "vite-plus",
 };
 
-/** Tests that need the machine's own bash: on macOS the file tracker runs every bash and sh as
- * Vite+'s bundled Oils osh, which refuses bash's own flags such as --noprofile. */
+/** Tests that need the machine's own bash, and tests that reach a module that starts one: on macOS
+ * the file tracker runs every bash and sh as Vite+'s bundled Oils osh, which refuses the flags that
+ * scripts/machine-bash-tests.test.ts looks for. That test names one missing here, itself included. */
 export const machineBashTests = [
+  "apps/desktop/src/electron/ElectronUpdater.test.ts",
+  "apps/desktop/src/updates/DesktopRemoteUpdates.test.ts",
+  "apps/desktop/src/updates/DesktopUpdates.test.ts",
   "apps/server/src/peer/ThreadIntent.test.ts",
   "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
   "packages/ssh/src/tunnel.test.ts",
+  "scripts/machine-bash-tests.test.ts",
+  "scripts/metrics/web/client-metrics.test.ts",
   "scripts/release-desktop-workflow.test.ts",
+  "scripts/scenarios/second-server.test.ts",
   "scripts/scenarios/start-app.test.ts",
 ];
 
