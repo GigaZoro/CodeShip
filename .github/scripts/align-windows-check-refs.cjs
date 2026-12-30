@@ -1,6 +1,7 @@
 // Gives the Windows check before a push the refs the run on the push will find. That run checks a detached HEAD out at
 // the tip of origin/main, while before the push origin/main is still at the base and HEAD is ahead of it, on a branch
 // under landing-win-check/. A test that reads the checkout's own history then passed here and failed on main.
+// The branches of landings that run beside either check come and go, so neither keeps them.
 const { execFileSync } = require("node:child_process");
 
 const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
@@ -20,9 +21,7 @@ function alignRefs(cwd, base) {
   }
   git("checkout", "--quiet", "--detach", "HEAD");
   const refs = ["refs/heads/", "refs/remotes/origin/"].flatMap((prefix) =>
-    ["landing-win-check/", "landing-lease/main", "landing-lease/candidate"].map(
-      (name) => prefix + name,
-    ),
+    ["landing-win-check/", "landing-lease/", "landing-staging/"].map((name) => prefix + name),
   );
   for (const ref of git("for-each-ref", "--format=%(refname)", ...refs)
     .split("\n")
