@@ -6122,7 +6122,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       run: { tasks: cachedTestTasks(process.env.T3_CACHED_TESTS) },
       // As the repository's test config does through scripts/lib/test-workers.ts and its setup.
       test: {
-        include: ["**/*.test.ts"],
+        include: ["**/*.{test,spec}.ts"],
         pool: "threads",
         // The outer test bounds the run; vitest's 5 s default fails fixture tests that start git under load.
         testTimeout: 0,
@@ -6489,6 +6489,7 @@ it("finds sibling tests once each, in any case or Unicode form Git spells them",
   ];
   const files = [
     ...code,
+    `${directory}/related.spec.ts`,
     `${directory}/cafe\u0301.test.ts`,
     `${directory}/STRA\u1e9eE.test.ts`,
     `${directory}/nested/related.test.ts`,
@@ -6498,6 +6499,7 @@ it("finds sibling tests once each, in any case or Unicode form Git spells them",
     [...adjacentTests(files, code)],
     [
       test,
+      `${directory}/related.spec.ts`,
       `${directory}/cafe\u0301.test.ts`,
       `${directory}/STRA\u1e9eE.test.ts`,
       `${directory}/lib/thing.test.ts`,
@@ -6707,7 +6709,8 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
     turnSlotWaitMs: 0,
     failedSteps: [],
     checkMode: "fail-fast",
-    testCache: { hits: 0, misses: 1, publishMs: expect.any(Number) },
+    // The changed test's group, and its own run in random order.
+    testCache: { hits: 0, misses: 2, publishMs: expect.any(Number) },
   });
 
   // With CHECK_CHANGED_FAIL_FAST=1 and no T3_LANDING_TURN, a failing node --test stops the Vitest
@@ -7468,8 +7471,9 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
   const groupTmps = [...parallel.stdout.matchAll(/SERVER_GROUP_TMP=(.+)/g)].map((match) =>
     match[1]!.trim(),
   );
-  expect(groupTmps).toHaveLength(3);
-  expect(new Set(groupTmps).size).toBe(3);
+  // Each group, and each file's own run in random order after it.
+  expect(groupTmps).toHaveLength(6);
+  expect(new Set(groupTmps).size).toBe(6);
   const stepTmps = new Set(groupTmps.map((dir) => NodePath.dirname(dir)));
   expect(stepTmps.size).toBe(1);
   const [stepTmp] = [...stepTmps];
@@ -7486,7 +7490,7 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
   const serial = project.run("", "", project.source, ["--concurrency", "1"]);
   expect(serial.status, serial.stdout + serial.stderr).toBe(0);
   expect(serial.stdout).toContain("pass  test (3 files)");
-  expect(serial.stdout.match(/cache hit, replaying/g)).toHaveLength(3);
+  expect(serial.stdout.match(/cache hit, replaying/g)).toHaveLength(6);
 });
 
 it("sizes serverGroups slots and concurrency-limit by actual apps/server group count rather than file count", () => {
@@ -7569,6 +7573,7 @@ it("reuses passes in another worktree with the same inputs and tracked environme
   expect(first.status, first.stdout + first.stderr).toBe(0);
   expect(first.stdout).toContain("pass  test (2 files)");
   expect(first.stdout).toMatch(/Slowest test groups run:[\s\S]*clean\.test\.ts/);
+  expect(first.stdout).toMatch(/^ {2}[\d.]+m?s {2}--any-order clean\.test\.ts$/m);
   expect(project.testWorkers(firstCheckout)).toEqual(["2"]);
 
   project.write(
@@ -7916,6 +7921,36 @@ it("invalidates a replay when a file read by the test changes", () => {
   expect(changed.status, changed.stdout + changed.stderr).toBe(1);
   expect(changed.stdout).toContain("FAIL  test (1 files)");
   expect(changed.stdout).toContain("expected 'changed' to be 'pass'");
+});
+
+it("runs the tests of a changed test file in random order too, and says how to repeat an order that fails", () => {
+  using project = launcherFixture();
+  const needsItsOrder = `import { expect, it } from "vite-plus/test";
+    import { session } from "./session.ts";
+    it("opens", () => { session.open = true; });
+    it("needs it open", () => expect(session.open).toBe(true));\n`;
+  project.write("session.ts", "export const session = { open: false };\n");
+  project.write("untouched.test.ts", needsItsOrder);
+  project.commit("add a test file that needs its order");
+
+  // A landing does not fail for the order of a test file it did not touch.
+  project.write("session.ts", "export const session = { open: false, name: 'fixture' };\n");
+  const importer = project.run();
+  expect(importer.status, importer.stdout + importer.stderr).toBe(0);
+  expect(importer.stdout).toContain("pass  test (1 files)");
+
+  const edited = ["changed.test.ts", "changed.spec.ts"];
+  for (const file of edited) project.write(file, needsItsOrder);
+  const changed = project.run();
+  expect(changed.status, changed.stdout + changed.stderr).toBe(1);
+  expect(changed.stdout).toContain("FAIL  test (3 files)");
+  for (const file of edited) {
+    expect(changed.stdout).toContain(`${file} > needs it open`);
+    expect(changed.stdout).toContain(
+      `\n  node scripts/lib/run-cached-test-group.ts ./${file} -- --passWithNoTests --sequence.shuffle.tests --sequence.seed=`,
+    );
+  }
+  expect(changed.stdout).not.toContain("untouched.test.ts > needs it open");
 });
 
 it("resumes completed test tasks after another group fails", () => {
@@ -8684,8 +8719,8 @@ it("keeps in the pass receipt what became of each test file, whatever a test pri
   project.write(
     config,
     NodeFS.readFileSync(NodePath.join(project.root, config), "utf8").replace(
-      'include: ["**/*.test.ts"],',
-      'include: ["**/*.test.ts"], exclude: ["**/node_modules/**", "**/excluded.test.ts"],',
+      'include: ["**/*.{test,spec}.ts"],',
+      'include: ["**/*.{test,spec}.ts"], exclude: ["**/node_modules/**", "**/excluded.test.ts"],',
     ),
   );
   project.commit("exclude a test file");

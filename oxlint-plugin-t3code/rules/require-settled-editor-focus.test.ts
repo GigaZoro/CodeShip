@@ -60,6 +60,16 @@ describe("t3code/require-settled-editor-focus", () => {
     ].join("\n"),
   );
   rule.invalid(
+    "rejects it in a test registered under another name",
+    [
+      'import { it as effectIt } from "@effect/vitest";',
+      'effectIt("moves the caret", async () => {',
+      "  editor.commands.focus(3);",
+      '  await userEvent.keyboard("{End}");',
+      "});",
+    ].join("\n"),
+  );
+  rule.invalid(
     "rejects a focus through the view and a key count from a template",
     inTest("editor.view.focus();", "await userEvent.keyboard(`{ArrowLeft>${count}/}`);"),
   );

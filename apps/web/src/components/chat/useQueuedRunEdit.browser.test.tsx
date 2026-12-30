@@ -20,6 +20,7 @@ import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { useImperativeHandle, type RefObject } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   threadContextRecord,
@@ -707,10 +708,10 @@ describe("useQueuedRunEdit", () => {
       }
 
       expect(mocks.promoteQueuedRun).not.toHaveBeenCalled();
-      await expect.element(screen.getByText("Queued message saved, not sent now")).toBeVisible();
+      await expect.element(page.getByText("Queued message saved, not sent now")).toBeVisible();
       await expect
         .element(
-          screen.getByText(
+          page.getByText(
             "The edited message was saved, but the thread could not sync to send it now.",
           ),
         )

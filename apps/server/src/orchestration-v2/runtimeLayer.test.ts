@@ -636,6 +636,8 @@ const makeRuntimeTestLayer = (database = SqlitePersistence.layerMemory) =>
   );
 
 const layerTest = makeRuntimeTestLayer();
+/** An app and a database for each test, so that none meets what another one left behind. */
+const perTest = { buildPerTest: true };
 const lineageMigration = codeShipMigrationManifest.find(([, name]) => name === "UsageStopLineage");
 assert.ok(lineageMigration);
 const [lineageId] = lineageMigration;
@@ -811,7 +813,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
   Layer.provideMerge(layerPlatformTest),
 );
 
-it.layer(layerProjectDeletionTest)("project deletion during thread commands", (it) => {
+it.layer(layerProjectDeletionTest, perTest)("project deletion during thread commands", (it) => {
   it.effect.each(["thread", "project"] as const)(
     "deleting a %s removes its thread-bound automations through the effect worker",
     (deletion) =>
@@ -2956,7 +2958,7 @@ for (const {
   });
 }
 
-it.layer(layerTest)("a run its provider holds at a limit", (it) => {
+it.layer(layerTest, perTest)("a run its provider holds at a limit", (it) => {
   it.effect.each([
     ["takes its saved fallback, so the notice hides", sonnet, false],
     ["waits for its saved fallback, so the notice offers a choice", spentGemini, true],
@@ -3106,7 +3108,7 @@ it.layer(layerTest)("a run its provider holds at a limit", (it) => {
   );
 });
 
-it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
+it.layer(layerTest, perTest)("OrchestrationV2LayerLive", (it) => {
   const seedFailingRollbackThread = (name: string) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5410,7 +5412,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
   );
 });
 
-it.layer(layerLegacyImportTest)("OrchestrationV2 legacy import", (it) => {
+it.layer(layerLegacyImportTest, perTest)("OrchestrationV2 legacy import", (it) => {
   it.effect("hydrates imported transcripts before commands and propagates hydration failures", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -5766,7 +5768,7 @@ const restartHeldQueue = (threadId: ThreadId) =>
     return { orchestrator, active: active!, queuedId, heldRun };
   });
 
-it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   it.effect("persists the bounded set of starred messages without changing thread activity", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -18637,7 +18639,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 });
 
-it.layer(layerSharedApplicationDataPlaneTest)("pending provider interruption", (it) => {
+it.layer(layerSharedApplicationDataPlaneTest, perTest)("pending provider interruption", (it) => {
   it.effect("interrupts a pending provider start without launching provider work", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -18775,7 +18777,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("pending provider interruption", (
   );
 });
 
-it.layer(layerSharedApplicationDataPlaneTest)("run output after a stop", (it) => {
+it.layer(layerSharedApplicationDataPlaneTest, perTest)("run output after a stop", (it) => {
   it.effect("takes a result a completed turn still owes from the turn after it", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -19058,7 +19060,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("run output after a stop", (it) =>
   );
 });
 
-it.layer(layerTest)("snooze queued runs", (it) => {
+it.layer(layerTest, perTest)("snooze queued runs", (it) => {
   it.effect.each(["notification", "delegated-completion", "user", "limited-user"] as const)(
     "only user messages block snooze with a queued %s run, unless a usage limit holds them",
     (kind) =>
@@ -19319,7 +19321,7 @@ const layerScratchPromotionTest = ScratchThreadPromotion.layer.pipe(
   Layer.provideMerge(layerProjectDeletionTest),
 );
 
-it.layer(layerScratchPromotionTest)("turning a No project thread into a project", (it) => {
+it.layer(layerScratchPromotionTest, perTest)("turning a No project thread into a project", (it) => {
   const setup = Effect.fn(function* (name: string) {
     const projects = yield* ProjectService.ProjectService;
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -19500,7 +19502,7 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
   );
 });
 
-it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
+it.layer(layerSharedApplicationDataPlaneTest, perTest)("snooze projection", (it) => {
   it.effect("carries snooze, settle and title state through the V2 shell projection", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -19692,7 +19694,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
   );
 });
 
-it.layer(layerSharedApplicationDataPlaneTest)("visited projection", (it) => {
+it.layer(layerSharedApplicationDataPlaneTest, perTest)("visited projection", (it) => {
   it.effect("carries the visited watermark through the V2 shell projection", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -19916,7 +19918,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("visited projection", (it) => {
   );
 });
 
-it.layer(Layer.fresh(layerSharedApplicationDataPlaneTest))("thread opens", (it) => {
+it.layer(layerSharedApplicationDataPlaneTest, perTest)("thread opens", (it) => {
   it.effect(
     "counts opens on the server clock, merges quick reopens, and keeps picked queries",
     () =>
@@ -19986,7 +19988,7 @@ it.layer(Layer.fresh(layerSharedApplicationDataPlaneTest))("thread opens", (it) 
   );
 });
 
-it.layer(Layer.fresh(layerSharedApplicationDataPlaneTest))("PR link events", (it) => {
+it.layer(layerSharedApplicationDataPlaneTest, perTest)("PR link events", (it) => {
   it.effect("persists only the changed PR link and replays it without losing other links", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -20093,7 +20095,7 @@ it.layer(Layer.fresh(layerSharedApplicationDataPlaneTest))("PR link events", (it
   );
 });
 
-it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (it) => {
+it.layer(layerSharedApplicationDataPlaneTest, perTest)("shared application data plane", (it) => {
   it.effect("orders retained project transactions and V2 thread transactions in one source", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -20240,7 +20242,7 @@ const RESUMABLE_STOPS = [
   "authentication_failed",
 ] as const;
 
-it.layer(layerTest)("usage-limit recovery", (it) => {
+it.layer(layerTest, perTest)("usage-limit recovery", (it) => {
   it.effect.each(RESUMABLE_STOPS)(
     "manually resumes an %s run ahead of its queued message only once",
     (reason) =>
@@ -22970,7 +22972,7 @@ const layerQueueResumeDisabledInstanceTest = Layer.mergeAll(
   Layer.provide(layerPlatformTest),
 );
 
-it.layer(layerQueueResumeDisabledInstanceTest)(
+it.layer(layerQueueResumeDisabledInstanceTest, perTest)(
   "queue.resume on a project-disabled instance",
   (it) => {
     it.effect(
@@ -23173,7 +23175,7 @@ const layerProductionBrowserAccessTest = RuntimeLayer.layerProduction.pipe(
 );
 
 // regression: #23085 a project without an override lost browser tools once another project set one
-it.layer(layerProductionBrowserAccessTest)("production agent browser access", (it) => {
+it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser access", (it) => {
   it.effect("grants preview per project policy when another project overrides it", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -23452,7 +23454,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
     ),
   );
   const routedRuntime = layerTest.pipe(Layer.provide(routingLayer));
-  it.layer(routedRuntime)(
+  it.layer(routedRuntime, perTest)(
     "usage-limit failover, queued wake-ups, Auto routing with queued runs, and limitRecovery lifecycle (AB#14880)",
     (it) => {
       beforeEach(() => {

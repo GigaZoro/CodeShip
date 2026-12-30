@@ -121,7 +121,7 @@ describe("SecretSourceInput", () => {
     await userEvent.keyboard("changed{Enter}");
     await expect.element(reference(screen)).toHaveValue("op://Private/OpenAI/credential");
     await userEvent.click(source);
-    await userEvent.click(screen.getByRole("option", { name: "Value" }));
+    await userEvent.click(page.getByRole("option", { name: "Value" }));
     await userEvent.keyboard("{Escape}");
     await expect.element(source).toHaveAttribute("title", "Personal");
     expect(onSecretChange).not.toHaveBeenCalled();
@@ -142,7 +142,7 @@ describe("SecretSourceInput", () => {
     );
 
     await userEvent.click(screen.getByRole("combobox", { name: "API key source" }));
-    await userEvent.click(screen.getByRole("option", { name: "Work" }));
+    await userEvent.click(page.getByRole("option", { name: "Work" }));
     expect(onSecretChange).not.toHaveBeenCalled();
     expect(onValidityChange).toHaveBeenLastCalledWith(false);
     await expect.element(reference(screen)).toHaveValue("");

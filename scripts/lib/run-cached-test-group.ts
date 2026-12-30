@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - the standalone runner uses Vitest's Node API.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
@@ -14,10 +15,13 @@ import {
   type TestRunEndReason,
   type TestSpecification,
 } from "vite-plus/test/node";
+import { shuffle } from "vite-plus/test/plugins/utils-helpers";
 import {
+  ANY_ORDER_FLAG,
   CHECKOUT_HEAD_ENV,
   EDITED_TEST,
   GROUP_TIME_MARKER,
+  quoteArgument,
   relativeTestPath,
   RETRIED_TEST_MARKER,
   TEST_FILES_MARKER,
@@ -544,12 +548,51 @@ function annotateFailure(message: string) {
   process.stdout.write(`\n::error::${annotationText(message)}\n`);
 }
 
+/**
+ * The seed of a file's random test order. It comes from the file alone, so a run that repeats, or
+ * replays from the cache, had the same order. A seed that swaps two items moves the last item of any
+ * longer list too, so no suite with several tests keeps the order its file has.
+ */
+export function testOrderSeed(source: string): number {
+  let seed = NodeCrypto.createHash("sha256").update(source).digest().readUInt16BE();
+  while (shuffle([0, 1], seed)[0] === 0) seed += 1;
+  return seed;
+}
+
+/**
+ * The command that repeats a file's random test order, for a shell in the checkout. It names this runner:
+ * `vp test run a.test.ts` would run every file whose path holds that text, `a.test.tsx` too.
+ */
+export function repeatOrderCommand(
+  directory: string,
+  file: string,
+  seed: number,
+  packageArgs: ReadonlyArray<string>,
+): string {
+  // The check's own module cache is not for a run beside it.
+  const cache = packageArgs.indexOf("--fsModuleCachePath");
+  const args = cache < 0 ? packageArgs : packageArgs.toSpliced(cache, 2);
+  const words = [
+    "node",
+    NodePath.posix.relative(directory, "scripts/lib/run-cached-test-group.ts"),
+    `./${file}`,
+    "--",
+    ...args,
+    "--sequence.shuffle.tests",
+    `--sequence.seed=${seed}`,
+  ];
+  const quoted = (word: string) => (/[^\w@%+=:,./-]/.test(word) ? quoteArgument(word) : word);
+  return `${directory && `cd ${quoted(directory)} && `}${words.map(quoted).join(" ")}`;
+}
+
 async function runCachedTestGroup(args: string[]) {
   // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
   // Windows job names has to run (`--require-all`). Either mode also reports to check:changed. Neither
   // decides whether a file that never started runs again.
   const checkChanged = args[0] === "--allow-excluded" || args[0] === "--require-all";
-  const argv = checkChanged ? args.slice(1) : args;
+  const anyOrder = args[Number(checkChanged)] === ANY_ORDER_FLAG;
+  const flags = args.slice(0, Number(checkChanged) + Number(anyOrder));
+  const argv = args.slice(flags.length);
   const separator = argv.indexOf("--");
   const edited = new Set<string>();
   const files = (separator < 0 ? argv : argv.slice(0, separator)).map((file) => {
@@ -569,6 +612,7 @@ async function runCachedTestGroup(args: string[]) {
   const invalid = files.find((file) => file.startsWith("-"));
   if (invalid) throw new Error("Unknown option " + invalid);
   if (!files.length) throw new Error("A cached test group requires at least one test file");
+  if (anyOrder && files.length > 1) throw new Error(`${ANY_ORDER_FLAG} takes one test file`);
   const requested = new Set(files.map((file) => NodePath.resolve(file)));
   validateNestedVitestOptions(packageArgs, cli);
   const { args: filters, options } = cli.parse(
@@ -588,6 +632,20 @@ async function runCachedTestGroup(args: string[]) {
   }
   if (filters.some((filter) => filter.includes(":"))) options.includeTaskLocation ??= true;
   if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= true;
+  let repeatOrder: string | undefined;
+  if (anyOrder) {
+    const file = NodePath.resolve(files[0]!);
+    const seed = testOrderSeed(NodeFS.readFileSync(file, "utf8"));
+    options.sequence = { ...options.sequence, shuffle: { tests: true }, seed };
+    repeatOrder = repeatOrderCommand(
+      relativeTestPath(checkout, process.cwd()),
+      relativeTestPath(process.cwd(), file),
+      seed,
+      packageArgs,
+    );
+    // Before the tests, so a run that hangs shows it too.
+    process.stdout.write(`Tests in random order: ${repeatOrder}\n`);
+  }
   const baseTmp = checkChanged ? NodeOS.tmpdir() : undefined;
   // Only check:changed passes the commit; test:cached groups don't key on HEAD.
   // Keep Git trace2 files in baseTmp so tests inspecting os.tmpdir() never see or disturb them.
@@ -743,7 +801,8 @@ async function runCachedTestGroup(args: string[]) {
       undiscovered = [...requested].filter((file) => {
         if (found.has(file)) return false;
         if (isRetry) return true;
-        if (!edited.has(file)) return !allowExcluded;
+        // The group's own run gives the notice.
+        if (anyOrder || !edited.has(file)) return !allowExcluded;
         const path = relativeTestPath(checkout, file);
         const job =
           path === "apps/server/integration/upgradeChaos.integration.test.ts"
@@ -821,6 +880,11 @@ async function runCachedTestGroup(args: string[]) {
         if (completed) process.stdout.write(`\n${finishedFilesMarker}\n`);
       }
       _modules.forEach(reportFailedFile);
+      if (repeatOrder !== undefined && reason === "failed") {
+        process.stdout.write(
+          `\nThese tests ran in random order. If the file passes in its own order, a test needs something an earlier one leaves behind, or trips over it: see "Test order" in docs/internals/15_testing.md. Repeat this order with:\n  ${repeatOrder}\n`,
+        );
+      }
     },
   };
   let context: Awaited<ReturnType<typeof startVitest>> | undefined;
@@ -848,13 +912,7 @@ async function runCachedTestGroup(args: string[]) {
       process.stderr.write(`Never started in time: retrying ${retryFiles.join(", ")} once\n`);
       const retry = NodeChildProcess.spawnSync(
         process.execPath,
-        [
-          import.meta.filename,
-          ...(checkChanged ? [args[0]!] : []),
-          ...retryFiles,
-          "--",
-          ...packageArgs,
-        ],
+        [import.meta.filename, ...flags, ...retryFiles, "--", ...packageArgs],
         {
           stdio: "inherit",
           timeout: 15 * 60_000,
@@ -906,6 +964,7 @@ async function runCachedTestGroup(args: string[]) {
         cleanupGroupTmp?.();
         if (checkChanged && !isRetry) {
           const files = [...requested].map((file) => relativeTestPath(checkout, file));
+          if (anyOrder) files.unshift(ANY_ORDER_FLAG);
           process.stdout.write(
             `\n${GROUP_TIME_MARKER}${JSON.stringify({ files, ms: Math.round(process.uptime() * 1000) })}\n`,
           );

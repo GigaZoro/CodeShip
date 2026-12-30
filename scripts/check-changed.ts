@@ -89,6 +89,7 @@ import {
   isRepositoryCommandSource,
 } from "./lib/repository-command-source.ts";
 import {
+  ANY_ORDER_FLAG,
   ARGUMENT_CHARACTERS,
   cachedTestTasks,
   CHANGED_TEST_GROUP_SIZE,
@@ -1194,6 +1195,7 @@ const TestRequest = Schema.Struct({
   serverChains: Schema.optional(Schema.Number),
   priority: Schema.optional(Schema.Array(Schema.String)),
   edited: Schema.optional(Schema.Array(Schema.String)),
+  anyOrder: Schema.optional(Schema.Array(Schema.String)),
 });
 const encodeTestRequest = Schema.encodeEffect(Schema.fromJsonString(TestRequest));
 const decodeTestSummary = Schema.decodeEffect(
@@ -1534,22 +1536,18 @@ export const translationsStepArgs = (base: string): Array<string> => [
 const RENDER_BUDGET_SECONDS = 600;
 const RENDER_BUDGET_INPUT =
   /^(apps\/web\/(src|test)\/|packages\/(client-runtime|contracts|shared)\/src\/|apps\/web\/(vite\.config\.ts|package\.json)$|pnpm-lock\.yaml$|scripts\/render-metrics\.ts$)/;
-const TEST = /\.test(?:-d)?\.[cm]?[jt]sx?$/;
 const TYPE_TEST = /\.test-d\.[cm]?tsx?$/;
-export const movesRenderBudget = (file: string) =>
-  RENDER_BUDGET_INPUT.test(file) && !TEST.test(file);
+const isTest = (file: string) => TEST_FILE.test(file) || TYPE_TEST.test(file);
+export const movesRenderBudget = (file: string) => RENDER_BUDGET_INPUT.test(file) && !isTest(file);
 // The lint config, the repo's own rules and the linter's version decide what every file reports, so a
 // change to one of them lints the whole repository: a new rule can flag a file this branch never touched.
 const LINT_RULES_INPUT = /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/(?!test\/))/;
-export const changesLintRules = (file: string) => LINT_RULES_INPUT.test(file) && !TEST.test(file);
+export const changesLintRules = (file: string) => LINT_RULES_INPUT.test(file) && !isTest(file);
 const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 
 // Git can spell a file, its directory and the tests beside it in different cases or Unicode forms.
 const testsByDirectory = (files: Iterable<string>) =>
-  Map.groupBy(
-    [...files].filter((file) => TEST.test(file)),
-    (file) => nameKey(NodePath.posix.dirname(file)),
-  );
+  Map.groupBy([...files].filter(isTest), (file) => nameKey(NodePath.posix.dirname(file)));
 const testsBeside = (testsIn: ReadonlyMap<string, ReadonlyArray<string>>, file: string) => {
   const prefix = nameKey(`${NodePath.posix.basename(file).replace(CODE, "")}.`);
   return (testsIn.get(nameKey(NodePath.posix.dirname(file))) ?? []).filter((test) =>
@@ -1562,7 +1560,7 @@ export const adjacentTests = (files: Iterable<string>, code: ReadonlyArray<strin
   const own = code.filter((file) => !isReferenceRepoPath(file));
   if (own.length === 0) return new Set<string>();
   const testsIn = testsByDirectory([...files].filter((file) => !isReferenceRepoPath(file)));
-  const tests = new Set(own.filter((file) => TEST.test(file)));
+  const tests = new Set(own.filter(isTest));
   for (const file of own) for (const test of testsBeside(testsIn, file)) tests.add(test);
   return tests;
 };
@@ -1592,14 +1590,14 @@ export const isTestSupport = (file: string) => {
   const parts = file.split("/");
   return (
     CODE.test(file) &&
-    !TEST.test(file) &&
+    !isTest(file) &&
     (SUPPORT_FILE.test(parts.at(-1) ?? "") ||
       parts.slice(0, -1).some((part) => SUPPORT_DIR.test(part)))
   );
 };
 /** Whether `file` is a testkit of this repository, by its name. */
 export const isTestkitName = (file: string) =>
-  /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !/\.test\./.test(file) && !isReferenceRepoPath(file);
+  /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !isTest(file) && !isReferenceRepoPath(file);
 const MANIFEST = /(?:^|\/)package\.json$/;
 /** Whether `file` can start a bash, or can say which file a workspace import of one opens. */
 export const isMachineBashInput = (file: string) =>
@@ -1660,7 +1658,7 @@ export const testsReaching = (input: {
     const text = input.read(file);
     const targets = new Set<string>();
     const readerTargets = trackErased ? new Set<string>() : undefined;
-    if (TEST.test(file)) {
+    if (isTest(file)) {
       if (trackErased && (TYPE_TEST.test(file) || TYPE_ASSERTION.test(text))) typeTests.add(file);
       if (migrates && isPlanTest(file, text)) tests.add(file);
       for (const [, pattern] of text.matchAll(TEST_INPUT)) {
@@ -1670,7 +1668,7 @@ export const testsReaching = (input: {
         }
       }
     }
-    if (readerTargets !== undefined && (TEST.test(file) || isTestSupport(file))) {
+    if (readerTargets !== undefined && (isTest(file) || isTestSupport(file))) {
       // Preserve tests and helpers referencing an erased file by quoted repo-relative path.
       for (const changed of erasedChanged) {
         if (
@@ -1729,7 +1727,7 @@ export const testsReaching = (input: {
     for (const reader of sourceReaders.get(file) ?? []) {
       if (seen.has(reader)) continue;
       seen.add(reader);
-      if (TEST.test(reader)) tests.add(reader);
+      if (isTest(reader)) tests.add(reader);
       else if (isTestSupport(reader)) queue.push(reader);
       else for (const test of testsBeside(testsIn, reader)) tests.add(test);
     }
@@ -1754,7 +1752,7 @@ export const testsReaching = (input: {
     for (const importer of importers.get(queue[index]!) ?? []) {
       if (seen.has(importer)) continue;
       seen.add(importer);
-      if (TEST.test(importer)) tests.add(importer);
+      if (isTest(importer)) tests.add(importer);
       else if (isTestSupport(importer)) queue.push(importer);
       else for (const test of testsBeside(testsIn, importer)) tests.add(test);
     }
@@ -1779,7 +1777,7 @@ export const directTests = (input: {
   const tests = adjacentTests(input.files, changedCode);
   const { resolvePath } = importResolver(input);
   const testFiles = [...input.files].filter(
-    (file) => CODE.test(file) && TEST.test(file) && !isReferenceRepoPath(file),
+    (file) => CODE.test(file) && isTest(file) && !isReferenceRepoPath(file),
   );
   for (const file of testFiles) {
     if (tests.has(file)) continue;
@@ -2488,7 +2486,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     yield* Console.log(
       "Slowest test groups run:\n" +
         slowest
-          .map(([, { files, ms }]) => `  ${formatSlowTestDuration(ms)}  ${files.join(", ")}`)
+          .map(([, { files, ms }]) => {
+            const names = files.join(files[0] === ANY_ORDER_FLAG ? " " : ", ");
+            return `  ${formatSlowTestDuration(ms)}  ${names}`;
+          })
           .join("\n"),
     );
   return { ok, output, cache: { hits, misses: replayed.size - hits } };
@@ -3345,7 +3346,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   ]).pipe(
     Effect.map((fields) =>
       parseModifiedRegularFiles(fields).filter(
-        (file) => !TEST.test(file) && !isReferenceRepoPath(file) && isErasedTypeEditCandidate(file),
+        (file) => !isTest(file) && !isReferenceRepoPath(file) && isErasedTypeEditCandidate(file),
       ),
     ),
     Effect.orElseSucceed(() => [] as Array<string>),
@@ -3445,7 +3446,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   const allVitestTests = splitTests(
     [...workspaceFiles].filter(
-      (file) => CODE.test(file) && TEST.test(file) && !isReferenceRepoPath(file),
+      (file) => CODE.test(file) && isTest(file) && !isReferenceRepoPath(file),
     ),
   ).vitestTests;
   if (vitestTests.length > 0 && vitestTests.length === allVitestTests.length) {
@@ -3694,6 +3695,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               serverChains,
               ...(edited ? { edited: edited.filter((file) => vitestSet.has(file)) } : {}),
               ...(priorityTests.length > 0 ? { priority: priorityTests } : {}),
+              // Tests of one file share its module state, so one that needs what an earlier one left
+              // behind passes until someone adds, moves or filters a test.
+              anyOrder: files.filter((file) => vitestSet.has(file)),
             },
             groupsAtOnce,
             platform,

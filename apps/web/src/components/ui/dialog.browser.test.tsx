@@ -343,8 +343,8 @@ it("moves to the nearest control when a focused row is removed from a dialog", a
       </Dialog>
     );
   }
-  await using screen = await render(<Rows />);
-  const button = (row: string) => screen.getByRole("button", { name: `Remove ${row}` });
+  await using _screen = await render(<Rows />);
+  const button = (row: string) => page.getByRole("button", { name: `Remove ${row}` });
   (button("three").element() as HTMLElement).focus();
   await userEvent.keyboard("{Enter}");
   await expect.element(button("two")).toHaveFocus();
@@ -382,9 +382,9 @@ it.each(["turns off", "disappears"])(
     );
     await act(() => screen.getByRole("button", { name: "Clear" }).element().focus());
     await userEvent.keyboard("{Enter}");
-    await act(() => screen.getByRole("button", { name: "Confirm" }).element().focus());
+    await act(() => page.getByRole("button", { name: "Confirm" }).element().focus());
     await userEvent.keyboard("{Enter}");
-    await expect.element(screen.getByRole("alertdialog")).not.toBeInTheDocument();
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
     await expect.element(screen.getByRole("button", { name: "Export" })).toHaveFocus();
   },
 );

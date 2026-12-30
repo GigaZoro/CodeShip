@@ -151,7 +151,7 @@ it("unassigns a default shortcut and restores its condition when one is assigned
       await using screen = await render(<KeybindingsSettingsPanel />);
 
       await screen.getByRole("button", { name: "Actions for Sidebar: Toggle" }).click();
-      await screen.getByRole("menuitem", { name: "Unassign" }).click();
+      await page.getByRole("menuitem", { name: "Unassign" }).click();
       expect(mutate).toHaveBeenLastCalledWith({
         environmentId: "env",
         input: {
@@ -252,7 +252,7 @@ it("re-enables Save when a When editor closes on an expression it could not pars
     </RegistryProvider>,
   );
   const whenTrigger = screen.getByRole("button", { name: "Edit when clause for Terminal: Toggle" });
-  const expression = screen.getByRole("textbox", { name: "When expression" });
+  const expression = page.getByRole("textbox", { name: "When expression" });
 
   await whenTrigger.click();
   await userEvent.type(expression, "terminalFocus");

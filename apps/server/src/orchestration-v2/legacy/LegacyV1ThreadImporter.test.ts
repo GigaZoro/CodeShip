@@ -331,7 +331,7 @@ it.effect("caches the absent legacy transcript for a native V2 thread", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
+it.layer(layerTest, { buildPerTest: true })("LegacyV1ThreadImporter", (it) => {
   it.effect("imports lightweight shells, hydrates transcripts, and remains idempotent", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

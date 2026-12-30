@@ -602,14 +602,14 @@ it.layer(layerTest)("ThreadSearch filters before it ranks", (it) => {
       yield* Effect.forEach(
         [
           thread(recent, project),
-          message(recent, "written-recent", "user", "kestrel deploy notes", { minute: 30 }),
+          message(recent, "written-recent", "user", "merlin deploy notes", { minute: 30 }),
           thread(imported, project),
-          message(imported, "written-imported", "user", "kestrel deploy notes", { minute: 1 }),
+          message(imported, "written-imported", "user", "merlin deploy notes", { minute: 1 }),
         ],
         projections.apply,
         { discard: true },
       );
-      const { matches } = yield* search.search({ query: "kestrel" });
+      const { matches } = yield* search.search({ query: "merlin" });
       assert.deepEqual(
         matches.map((match) => match.threadId),
         [recent, imported],
@@ -623,23 +623,23 @@ it.layer(layerTest)("ThreadSearch filters before it ranks", (it) => {
       const search = yield* ThreadSearch.ThreadSearch;
       const project = ProjectId.make("project:about");
       yield* createProject(project);
-      const about = ThreadId.make("thread:about-osprey");
-      const mention = ThreadId.make("thread:mention-osprey");
+      const about = ThreadId.make("thread:about-curlew");
+      const mention = ThreadId.make("thread:mention-curlew");
       yield* Effect.forEach(
         [
           thread(about, project),
           ...Array.from({ length: 12 }, (_, index) =>
-            message(about, `about-osprey-${index}`, "assistant", `osprey step ${index}`, {
+            message(about, `about-curlew-${index}`, "assistant", `curlew step ${index}`, {
               minute: 2,
             }),
           ),
           thread(mention, project),
-          message(mention, "mention-osprey", "user", "also check osprey", { minute: 5 }),
+          message(mention, "mention-curlew", "user", "also check curlew", { minute: 5 }),
         ],
         projections.apply,
         { discard: true },
       );
-      const { matches } = yield* search.search({ query: "osprey" });
+      const { matches } = yield* search.search({ query: "curlew" });
       assert.deepEqual(
         matches.map((match) => [match.threadId, match.hits]),
         [

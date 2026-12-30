@@ -74,7 +74,7 @@ describe("startSecurityKillToasts", () => {
     removeLocalStorageItem(STORAGE_KEY);
     mocks.readSummary.mockClear();
     mocks.addToast.mockClear();
-    appAtomRegistry.set(mocks.incidents, []);
+    appAtomRegistry.reset();
   });
 
   it("tells once which agent stopped the server, also after a reload", () => {

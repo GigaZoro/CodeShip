@@ -3,9 +3,9 @@ import * as Option from "effect/Option";
 
 import {
   ANY_KIND,
-  chainRoot,
   type ConstReading,
   type ConstWrite,
+  FALSY,
   isGlobal,
   isObjectAssign,
   operandsTaken,
@@ -15,6 +15,7 @@ import {
   resolveConstValue,
   resolvePropertyName,
   sharingReadBudget,
+  testExport,
   TRUTHY,
   unwrapExpression,
   valueKinds,
@@ -26,25 +27,27 @@ const TEST_FILE_PATTERN = /\.(?:test|spec|e2e)\.[cm]?[jt]sx?$/u;
 const LIVE_TEST_FILE_PATTERN = /\.live\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const TEST_FUNCTIONS = new Set(["describe", "it", "suite", "test"]);
 const HOOK_FUNCTIONS = new Set(["afterAll", "afterEach", "beforeAll", "beforeEach"]);
+const VITEST_UTILITIES = new Set(["vi", "vitest"]);
+const TEST_EXPORTS = new Set([...TEST_FUNCTIONS, ...HOOK_FUNCTIONS, ...VITEST_UTILITIES]);
 const FOCUS_OR_SKIP_MODIFIERS = new Set(["only", "skip", "todo"]);
 const FOCUS_OR_SKIP_FUNCTIONS = new Set(["fdescribe", "fit", "xdescribe", "xit", "xtest"]);
 const TIMEOUT_OPTIONS = new Set(["retry", "timeout"]);
 const SET_CONFIG_OPTIONS = new Set(["hookTimeout", "retry", "testTimeout"]);
 const QUARANTINE_PATTERN =
   /quarantine:\s*#\d+|https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/issues\/\d+/u;
+const FIXED_ORDER_PATTERN = /fixed order:\s*\S/u;
 
 const TIMEOUT_MESSAGE =
   "Per-test timeouts and retries hide waits that should be event-driven; the project timeout is the ceiling. Remove the override and await the milestone.";
 const SKIP_MESSAGE =
   "A skipped test needs a tracking issue in the comment above it: `// quarantine: #1234 <why>`.";
+const FIXED_ORDER_MESSAGE =
+  "Tests that need their order break when one is added, moved or run alone. Give each test its own state, or say above the suite why it cannot: `// fixed order: <why>`.";
 
 const isFunctionValue = (node: ESTree.Node) =>
   node.type === "ArrowFunctionExpression" ||
   node.type === "FunctionExpression" ||
   node.type === "FunctionDeclaration";
-
-const isTestChain = (node: unknown) =>
-  Option.exists(chainRoot(node), (name) => TEST_FUNCTIONS.has(name));
 
 /** How far spreads and conditional branches inside one another are followed; options deeper count as unknown. */
 const MAX_DEPTH = 4;
@@ -158,7 +161,7 @@ export default defineRule({
     type: "problem",
     docs: {
       description:
-        "Disallow per-test timeouts and retries, and require a tracking issue for skipped or focused tests.",
+        "Disallow per-test timeouts and retries, and require a tracking issue for skipped or focused tests and a reason for a fixed test order.",
     },
   },
   create(context) {
@@ -357,45 +360,61 @@ export default defineRule({
     const hasEnabledOption = (node: unknown, names: ReadonlySet<string>) =>
       sharingReadBudget(() => [...names].some((name) => isEnabled(optionOf(node, name, true))));
 
-    const reportUnlessQuarantined = (node: ESTree.Node) => {
+    // Few files name the option, and reading one more for every test costs a large file as much as each other does.
+    const namesShuffle = context.sourceCode.text.includes("shuffle");
+
+    /** Whether some run may turn `shuffle` off, which keeps a suite in its order. Unset or nullish, it is inherited. */
+    const keepsOrder = (node: unknown) =>
+      namesShuffle &&
+      sharingReadBudget(() => {
+        const shuffle = optionOf(node, "shuffle", true);
+        return shuffle.present && (shuffle.kinds & FALSY) !== 0;
+      });
+
+    const reportUnlessCommented = (node: ESTree.Node, reason: RegExp, message: string) => {
       const comments = context.sourceCode.getCommentsBefore(enclosingStatement(node));
-      if (comments.some((comment) => QUARANTINE_PATTERN.test(comment.value))) return;
-      context.report({ node, message: SKIP_MESSAGE });
+      if (comments.some((comment) => reason.test(comment.value))) return;
+      context.report({ node, message });
     };
+    const reportUnlessQuarantined = (node: ESTree.Node) =>
+      reportUnlessCommented(node, QUARANTINE_PATTERN, SKIP_MESSAGE);
 
     return {
       CallExpression(node) {
-        const callee = unwrapExpression(node.callee);
-        if (Option.isNone(callee)) return;
+        const root = Option.getOrUndefined(
+          testExport(context.sourceCode, node.callee, TEST_EXPORTS),
+        );
+        if (root === undefined) return;
+        const calls = (name: string) =>
+          Option.exists(
+            resolveConstValue(context.sourceCode, node.callee),
+            (callee) =>
+              callee.type === "MemberExpression" &&
+              Option.contains(resolvePropertyName(context.sourceCode, callee.property), name),
+          );
 
-        if (
-          callee.value.type === "MemberExpression" &&
-          Option.exists(chainRoot(callee.value.object), (name) => name === "vi") &&
-          Option.contains(
-            resolvePropertyName(context.sourceCode, callee.value.property),
-            "setConfig",
-          )
-        ) {
-          if (checkTimeouts && hasOption(node.arguments[0], SET_CONFIG_OPTIONS, false)) {
+        if (VITEST_UTILITIES.has(root)) {
+          if (
+            checkTimeouts &&
+            calls("setConfig") &&
+            hasOption(node.arguments[0], SET_CONFIG_OPTIONS, false)
+          ) {
             context.report({ node, message: TIMEOUT_MESSAGE });
           }
           return;
         }
 
-        if (callee.value.type === "Identifier" && HOOK_FUNCTIONS.has(callee.value.name)) {
+        if (HOOK_FUNCTIONS.has(root)) {
           if (checkTimeouts && mayBeNumber(node.arguments[1])) {
             context.report({ node, message: TIMEOUT_MESSAGE });
           }
           return;
         }
 
-        if (!isTestChain(callee.value)) return;
         const [, second, third, fourth] = node.arguments;
         // `it.prop(name, arbitraries, fn, limit)` takes its time limit or options fourth: its second argument maps
         // names to arbitraries, not options. Other tests take them third, or second as `test(name, { timeout }, fn)`.
-        const isProperty =
-          callee.value.type === "MemberExpression" &&
-          Option.contains(resolvePropertyName(context.sourceCode, callee.value.property), "prop");
+        const isProperty = calls("prop");
         const limit = isProperty ? fourth : third;
         const options = isProperty ? [fourth] : [second, third];
         if (
@@ -409,6 +428,9 @@ export default defineRule({
         // such as `{ skip: windowsHost }` is a platform gate, the same as `skipIf`, and stays allowed.
         if (options.some((argument) => hasEnabledOption(argument, FOCUS_OR_SKIP_MODIFIERS))) {
           reportUnlessQuarantined(node);
+        }
+        if (options.some(keepsOrder)) {
+          reportUnlessCommented(node, FIXED_ORDER_PATTERN, FIXED_ORDER_MESSAGE);
         }
       },
       Identifier(node) {
@@ -426,7 +448,7 @@ export default defineRule({
         ) {
           return;
         }
-        if (!isTestChain(node.object)) return;
+        if (Option.isNone(testExport(context.sourceCode, node.object, TEST_FUNCTIONS))) return;
         reportUnlessQuarantined(node);
       },
     };

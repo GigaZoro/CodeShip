@@ -1229,3 +1229,51 @@ export function chainRoot(node: unknown): Option.Option<string> {
   if (value.type === "CallExpression") return chainRoot(value.callee);
   return Option.none();
 }
+
+/**
+ * Which of the test library's exports `names` a call chain starts at: `it` in `it.effect.each(cases)`, and the same
+ * through `import { it as effectIt }`, `import * as vitest` or `const posixIt = it.skipIf(windows)`. A name in `names`
+ * counts wherever it comes from: a testkit exports its own `it`, and a layer hands one to its suite.
+ */
+export function testExport(
+  sourceCode: SourceCode,
+  node: unknown,
+  names: ReadonlySet<string>,
+  depth = 0,
+): Option.Option<string> {
+  const named = Option.filter<string>((name) => names.has(name));
+  return Option.flatMap(unwrapExpression(node), (expression) => {
+    if (expression.type === "CallExpression") {
+      return testExport(sourceCode, expression.callee, names, depth);
+    }
+    if (expression.type === "MemberExpression") {
+      const isNamespace = Option.exists(
+        unwrapExpression(expression.object),
+        (object) => importSpecifier(sourceCode, object)?.type === "ImportNamespaceSpecifier",
+      );
+      return isNamespace
+        ? named(resolvePropertyName(sourceCode, expression.property))
+        : testExport(sourceCode, expression.object, names, depth);
+    }
+    if (expression.type !== "Identifier") return Option.none();
+    if (names.has(expression.name)) return Option.some(expression.name);
+    const specifier = importSpecifier(sourceCode, expression);
+    if (specifier !== undefined) {
+      return specifier.type === "ImportSpecifier"
+        ? named(getPropertyName(specifier.imported))
+        : Option.none();
+    }
+    if (depth === MAX_ALIAS_DEPTH) return Option.none();
+    return Option.flatMap(resolveConstValue(sourceCode, expression), (value) =>
+      value === expression ? Option.none() : testExport(sourceCode, value, names, depth + 1),
+    );
+  });
+}
+
+/** The import that declares the name `node` is, found without the walk over a scope's uses `importBinding` makes. */
+const importSpecifier = (sourceCode: SourceCode, node: AstNode): AstNode | undefined =>
+  node.type === "Identifier"
+    ? findVariable(sourceCode.getScope(node), node.name)?.defs.find(
+        (def) => def.type === "ImportBinding",
+      )?.node
+    : undefined;

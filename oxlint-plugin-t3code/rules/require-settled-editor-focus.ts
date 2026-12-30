@@ -3,9 +3,9 @@ import * as Option from "effect/Option";
 
 import {
   calleeName,
-  chainRoot,
   resolvePropertyName,
   resolveStringValue,
+  testExport,
   unwrapExpression,
 } from "../utils.ts";
 
@@ -45,13 +45,13 @@ const pressesCaretKey = (sourceCode: SourceCode, node: ESTree.CallExpression): b
 };
 
 // The callback of the `it(...)`, `it.skipIf(...)(...)` or `it.each(...)(...)` around `node`.
-const enclosingTest = (node: ESTree.Node): ESTree.Node | undefined => {
+const enclosingTest = (sourceCode: SourceCode, node: ESTree.Node): ESTree.Node | undefined => {
   for (let current: ESTree.Node | null = node; current; current = current.parent) {
     const { parent } = current;
     if (
       FUNCTIONS.has(current.type) &&
       parent?.type === "CallExpression" &&
-      Option.exists(chainRoot(parent.callee), (name) => TEST_FUNCTIONS.has(name))
+      Option.isSome(testExport(sourceCode, parent.callee, TEST_FUNCTIONS))
     ) {
       return current;
     }
@@ -75,12 +75,12 @@ export default defineRule({
     return {
       CallExpression(node) {
         if (isEditorFocus(sourceCode, node)) {
-          const test = enclosingTest(node);
+          const test = enclosingTest(sourceCode, node);
           if (test) focusCalls.set(test, [...(focusCalls.get(test) ?? []), node]);
           return;
         }
         if (focusCalls.size === 0 || !pressesCaretKey(sourceCode, node)) return;
-        const test = enclosingTest(node);
+        const test = enclosingTest(sourceCode, node);
         if (!test) return;
         for (const focus of focusCalls.get(test) ?? []) {
           context.report({ node: focus.callee, message: MESSAGE });

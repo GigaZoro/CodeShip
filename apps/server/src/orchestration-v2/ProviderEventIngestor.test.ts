@@ -245,7 +245,7 @@ function threadCreatedEvent(
   });
 }
 
-const layer = it.layer(layerTest);
+const layer = it.layer(layerTest, { buildPerTest: true });
 
 const catalogScope = (threadId: ThreadId): McpThreadInvocationScope => ({
   environmentId: EnvironmentId.make("ingestor-test"),

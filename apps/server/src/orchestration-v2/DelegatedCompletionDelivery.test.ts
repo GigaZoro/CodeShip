@@ -370,7 +370,10 @@ const seedParentWithTerminalTask = (input: {
     });
   });
 
-it.layer(layerTest)("delegated completion delivery repairs", (it) => {
+/** A database for each test, so that none meets the threads and runs that another one left. */
+const perTest = { buildPerTest: true };
+
+it.layer(layerTest, perTest)("delegated completion delivery repairs", (it) => {
   it.effect(
     "interrupting a completion wake disposes both cohorts without reviving them on late results",
     () =>
@@ -2636,7 +2639,7 @@ const queueCompletionWakeBesideRunningSibling = (key: string) =>
     };
   });
 
-it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
+it.layer(layerContinuationWorkerTest, perTest)("interrupted completion wakes", (it) => {
   it.effect("delivers the recovered guard report once without replaying the child's change", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3188,7 +3191,7 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
   );
 });
 
-it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
+it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer), perTest)(
   "subagent follow-ups",
   (it) => {
     it.effect("a late unobserved read wakes a pending result without restarting", () =>
@@ -6502,7 +6505,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
   },
 );
 
-it.layer(layerTest)("delegated tasks across a server restart", (it) => {
+it.layer(layerTest, perTest)("delegated tasks across a server restart", (it) => {
   it.effect.each([
     { name: "releases", key: "", pendingBackgroundTasks: [], released: true },
     {
@@ -8207,7 +8210,7 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
 
 // Results a wait returned before the parent's row settled stayed undecided once the spawning run
 // ended, and held their worktrees forever (AB#14207).
-it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
+it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer), perTest)(
   "undecided wait results after the spawning run ended",
   (it) => {
     const seedUndecided = (

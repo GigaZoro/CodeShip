@@ -38,6 +38,12 @@ vi.mock(
   },
 );
 
+/** The app keeps a list it has loaded, so without this a test shows the one of an earlier test. */
+const forgetFixChats = () =>
+  appAtomRegistry.refresh(
+    serverEnvironment.monitoringListFixChats({ environmentId: ENVIRONMENT_ID, input: {} }),
+  );
+
 it("loads fix chats only when opened, shows deleted status, and round-trips Not a fix and Undo", async () => {
   let listCalls = 0;
   let records: MonitoringFixChatRecord[] = [
@@ -98,6 +104,7 @@ it("loads fix chats only when opened, shows deleted status, and round-trips Not 
       Effect.as({ threadId: input.threadId, dismissedAt }),
     );
   });
+  forgetFixChats();
 
   await using screen = await render(
     <RegistryContext.Provider value={appAtomRegistry}>
@@ -216,9 +223,7 @@ it("renders honest verdicts for settled fix chats and lets Fix again link the pr
     startedPayloads.push(payload as MonitoringFixChatInput);
     return Effect.promise(() => startReply.promise);
   });
-  appAtomRegistry.refresh(
-    serverEnvironment.monitoringListFixChats({ environmentId: ENVIRONMENT_ID, input: {} }),
-  );
+  forgetFixChats();
 
   await using screen = await render(
     <RegistryContext.Provider value={appAtomRegistry}>

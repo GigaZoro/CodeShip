@@ -141,6 +141,9 @@ export const testGroupTask = (files: readonly string[]) =>
  */
 export const RETRIED_TEST_MARKER = "__T3_RETRIED_TEST__=";
 
+/** The group runner's flag to run the tests of its one file in random order. */
+export const ANY_ORDER_FLAG = "--any-order";
+
 /** `skipped`: ran with no passing test. `excluded`: the package's test config leaves the file out. */
 export type TestFileResult = "passed" | "skipped" | "excluded";
 
@@ -201,7 +204,7 @@ export function testPathResolver(root: string) {
   return resolve;
 }
 
-function quoteArgument(value: string) {
+export function quoteArgument(value: string) {
   return "'" + value.replaceAll("'", "'\"'\"'") + "'";
 }
 
@@ -691,6 +694,7 @@ function resolveTestPackages(
   uncached: ReadonlyArray<string>,
   platform: NodeJS.Platform,
   priority: ReadonlyArray<string> = [],
+  anyOrder: ReadonlyArray<string> = [],
 ) {
   // The group runner takes only the files Vitest reports, which it spells as the disk does, so each
   // test, and each uncached test, goes by that spelling. A deleted test keeps its own.
@@ -704,6 +708,7 @@ function resolveTestPackages(
         : [];
   const uncachedFiles = new Set([...hostUncached, ...uncached].map(onDisk));
   const priorityFiles = new Set(priority.map(onDisk));
+  const anyOrderFiles = new Set(anyOrder.map(onDisk));
   const sorted = [...new Set(files.map(onDisk))].sort();
   const testScripts = new Map<string, string | undefined>();
   const testScript = (directory: string) => {
@@ -752,7 +757,7 @@ function resolveTestPackages(
     entries.push(file);
     packages.set(directory, entries);
   }
-  return { packages, testScript, uncachedFiles, priorityFiles, onDisk };
+  return { packages, testScript, uncachedFiles, priorityFiles, anyOrderFiles, onDisk };
 }
 
 function groupPackageTestFiles(
@@ -955,15 +960,19 @@ export function cachedTestTasks(
   ) {
     throw new Error("Invalid cached test request");
   }
-  const uncached = "uncached" in request ? request.uncached : [];
   const run = "run" in request && typeof request.run === "string" ? request.run : undefined;
-  if (!Array.isArray(uncached) || !uncached.every((file) => typeof file === "string")) {
-    throw new Error("Invalid uncached test files");
-  }
-  const completed: unknown = changed && "completed" in request ? request.completed : [];
-  if (!Array.isArray(completed) || !completed.every((task) => typeof task === "string")) {
-    throw new Error("Invalid completed test tasks");
-  }
+  const names = (field: string, what: string): ReadonlyArray<string> => {
+    const { [field]: value = [] }: Record<string, unknown> = { ...request };
+    if (!Array.isArray(value) || !value.every((name) => typeof name === "string")) {
+      throw new Error(`Invalid ${what}`);
+    }
+    return value;
+  };
+  const uncached = names("uncached", "uncached test files");
+  // check:changed also asks for the names of a request's tasks outside the run, to know which are left.
+  const anyOrder = names("anyOrder", "random-order test files");
+  const completed = changed ? names("completed", "completed test tasks") : [];
+  const priority = changed ? names("priority", "priority test files") : [];
   const serverChains: unknown =
     changed && "serverChains" in request && request.serverChains !== undefined
       ? request.serverChains
@@ -971,16 +980,8 @@ export function cachedTestTasks(
   if (typeof serverChains !== "number" || !Number.isSafeInteger(serverChains) || serverChains < 1) {
     throw new Error("Invalid server test chain count");
   }
-  const priority: unknown =
-    changed && "priority" in request && request.priority !== undefined ? request.priority : [];
-  if (!Array.isArray(priority) || !priority.every((file) => typeof file === "string")) {
-    throw new Error("Invalid priority test files");
-  }
   const named = changed && "edited" in request;
-  const edited = named ? request.edited : [];
-  if (!Array.isArray(edited) || !edited.every((file) => typeof file === "string")) {
-    throw new Error("Invalid edited test files");
-  }
+  const edited = named ? names("edited", "edited test files") : [];
   const skip = new Set(completed);
   const files: Array<string> = [];
   for (const file of request.files) {
@@ -995,13 +996,8 @@ export function cachedTestTasks(
     files.push(file);
   }
   refuseBackslashNames(files);
-  const { packages, testScript, uncachedFiles, priorityFiles, onDisk } = resolveTestPackages(
-    normalizedRoot,
-    files,
-    uncached,
-    platform,
-    priority,
-  );
+  const { packages, testScript, uncachedFiles, priorityFiles, anyOrderFiles, onDisk } =
+    resolveTestPackages(normalizedRoot, files, uncached, platform, priority, anyOrder);
   const editedFiles = new Set(edited.map(onDisk));
   const tasks: Record<string, CachedTestTask> = {};
   const nodeCommand = [
@@ -1047,45 +1043,57 @@ export function cachedTestTasks(
       uncachedFiles,
     );
     const server = changed && directory === NodePath.join(normalizedRoot, "apps", "server");
+    // A file in `anyOrder` runs once more, alone and in random order, right after its group: never
+    // beside it, and a test that fails in file order too is reported from there first.
     const activeGroups = groups
-      .map((group) => {
-        return {
-          group,
-          task: testGroupTask(group),
-          priority: group.some((file) => priorityFiles.has(file)),
-        };
-      })
-      .filter(({ task }) => !skip.has(task));
-    const prerequisites = new Map<string, Array<string>>();
-    if (server && activeGroups.length > 0) {
+      .map((group) => ({
+        priority: group.some((file) => priorityFiles.has(file)),
+        entries: [
+          { files: group, flag: "", task: testGroupTask(group) },
+          ...group
+            .filter((file) => anyOrderFiles.has(file))
+            .map((file) => ({
+              files: [file],
+              flag: ANY_ORDER_FLAG,
+              task: testGroupTask([ANY_ORDER_FLAG, file]),
+            })),
+        ].filter(({ task }) => !skip.has(task)),
+      }))
+      .filter(({ entries }) => entries.length > 0);
+    let chains = activeGroups.map(({ entries }) => entries);
+    const prerequisites = new Map<string, ReadonlyArray<string>>();
+    if (server) {
       // Balance server groups across K serial chains by duration-weighted LPT, then move each
       // chain's directly affected groups to its front without changing group membership,
       // chain loads, commands, or cache keys.
       const duration = serverDurationMs(readServerDurations(normalizedRoot), platform);
-      const serverChainGroups = balanceByDuration(
-        activeGroups.map(({ group, task, priority }) => ({
-          task,
-          priority,
-          weight: group.reduce((total, file) => total + duration(file), 0),
+      chains = balanceByDuration(
+        activeGroups.map((group) => ({
+          ...group,
+          weight: group.entries
+            .flatMap(({ files }) => files)
+            .reduce((total, file) => total + duration(file), 0),
         })),
         serverChains,
+      ).map((chain) =>
+        [true, false].flatMap((first) =>
+          chain.filter(({ priority }) => priority === first).flatMap(({ entries }) => entries),
+        ),
       );
-      for (const chainGroups of serverChainGroups) {
-        const ordered = [
-          ...chainGroups.filter((entry) => entry.priority),
-          ...chainGroups.filter((entry) => !entry.priority),
-        ];
-        for (let index = 1; index < ordered.length; index += 1) {
-          prerequisites.set(ordered[index]!.task, [ordered[index - 1]!.task]);
-        }
-      }
     } else if (priorityFiles.size > 0) {
-      const direct = activeGroups.filter((entry) => entry.priority).map((entry) => entry.task);
-      for (const { task, priority } of activeGroups) {
-        if (!priority) prerequisites.set(task, direct);
+      const direct = activeGroups
+        .filter(({ priority }) => priority)
+        .flatMap(({ entries }) => entries.filter(({ flag }) => !flag).map(({ task }) => task));
+      for (const { priority, entries } of activeGroups) {
+        if (!priority) prerequisites.set(entries[0]!.task, direct);
       }
     }
-    for (const { group, task } of activeGroups) {
+    for (const chain of chains) {
+      for (const [index, { task }] of chain.slice(1).entries()) {
+        prerequisites.set(task, [chain[index]!.task]);
+      }
+    }
+    for (const { files: group, flag, task } of activeGroups.flatMap(({ entries }) => entries)) {
       onGroup?.(task, group);
       const dependsOn: Array<string> = [];
       if (run !== undefined) dependsOn.push(runTask);
@@ -1099,7 +1107,7 @@ export function cachedTestTasks(
         (!named || group.some((file) => editedFiles.has(file))) &&
         !command.split(/\s+/).includes("--passWithNoTests");
       tasks[task] = {
-        command: `${prefix}${program} ${group.map(argument).join(" ")} --${options(allowEmpty)}`,
+        command: `${prefix}${program}${flag && ` ${flag}`} ${group.map(argument).join(" ")} --${options(allowEmpty)}`,
         ...(directory === normalizedRoot
           ? {}
           : { cwd: relativeTestPath(normalizedRoot, directory) }),

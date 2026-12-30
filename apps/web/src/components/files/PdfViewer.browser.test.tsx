@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { RightPanelSheet } from "~/components/RightPanelSheet";
 import { act, render, stubGlobal } from "../../../test/render";
@@ -342,12 +342,12 @@ it("Escape in Find in PDF clears it without closing the panel sheet", async () =
   const url = URL.createObjectURL(testPdf());
   const onCloseSheet = vi.fn();
   try {
-    await using screen = await render(
+    await using _screen = await render(
       <RightPanelSheet animationDurationMs={0} open onClose={onCloseSheet}>
         <PdfViewer src={url} title="Planning PDF" />
       </RightPanelSheet>,
     );
-    const find = screen.getByRole("searchbox", { name: "Find in PDF" });
+    const find = page.getByRole("searchbox", { name: "Find in PDF" });
     await find.fill("quarterly");
     for (const composition of [
       { key: "Escape", isComposing: true, keyCode: 27 },

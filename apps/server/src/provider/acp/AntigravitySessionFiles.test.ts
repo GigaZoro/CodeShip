@@ -282,7 +282,8 @@ it.layer(NodeServices.layer)("retireAntigravityRuntimeTempDirs", (it) => {
   );
 });
 
-it.layer(NodeServices.layer)("closeAntigravitySessionDatabases", (it) => {
+// Each test moves its clock on two hours, so each needs its own.
+it.layer(NodeServices.layer, { buildPerTest: true })("closeAntigravitySessionDatabases", (it) => {
   /** A session database as a killed runtime leaves it: its rows are only in the log. */
   const leaveOpen = Effect.fn("leaveOpen")(function* (base: string, writtenAt: number) {
     const fs = yield* FileSystem.FileSystem;

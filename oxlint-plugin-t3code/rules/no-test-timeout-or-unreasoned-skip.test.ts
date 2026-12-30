@@ -67,6 +67,102 @@ describe(RULE, () => {
   );
 
   rule.valid(
+    "allows a suite in random order, and one that says why it keeps its order",
+    `
+      import { describe, it } from "vitest";
+      describe("any order", { shuffle: true }, () => {});
+      // fixed order: each test continues the session that the one before it opened
+      describe("one session", { shuffle: false }, () => {
+        it("opens", () => {});
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports a suite that keeps its order without a reason",
+    `
+      import { describe } from "vitest";
+      const ordered = { shuffle: false };
+      describe("named options", ordered, () => {});
+      // keeps the order of its tests
+      describe("no reason", { shuffle: false }, () => {});
+      // fixed order:
+      describe("empty reason", { shuffle: false }, () => {});
+    `,
+    (output) => {
+      assert.match(output, /fixed order: <why>/);
+      assert.equal(output.match(/no-test-timeout-or-unreasoned-skip/g)?.length, 3);
+    },
+  );
+
+  rule.valid(
+    "allows a suite that turns random order on for some runs and leaves it to the command on the others",
+    `
+      import { describe } from "vitest";
+      const isCI = process.env.CI === "true";
+      describe("a branch without it", isCI ? { shuffle: true } : {}, () => {});
+      describe("a spread without it", { ...(isCI && { shuffle: true }) }, () => {});
+      describe("undefined", { shuffle: isCI ? true : undefined }, () => {});
+    `,
+  );
+
+  rule.invalid(
+    "reports a suite that keeps its order on some runs, or whose order it cannot read",
+    `
+      import { describe } from "vitest";
+      const isCI = process.env.CI === "true";
+      describe("a branch", isCI ? { shuffle: false } : {}, () => {});
+      describe("a spread", { ...(isCI && { shuffle: false }) }, () => {});
+      describe("a flag", { shuffle: isCI }, () => {});
+    `,
+    (output) => {
+      assert.match(output, /fixed order: <why>/);
+      assert.equal(output.match(/no-test-timeout-or-unreasoned-skip/g)?.length, 3);
+    },
+  );
+
+  rule.invalid(
+    "reports suites, tests, hooks and settings under another name",
+    `
+      import { beforeAll as before, describe as group, vi as vitestUtils } from "vitest";
+      import * as V from "vitest";
+      import { it as effectIt } from "@effect/vitest";
+      import * as Effect from "effect/Effect";
+      const describePosix = group.skipIf(process.platform === "win32");
+      const posixOnly = effectIt.effect.skipIf(process.platform === "win32");
+
+      group("renamed", { shuffle: false }, () => {});
+      V.describe("namespace", { shuffle: false }, () => {});
+      describePosix("const", { shuffle: false }, () => {});
+      effectIt.effect("renamed", () => Effect.void, 20_000);
+      posixOnly("const", () => Effect.void, 20_000);
+      before(() => {}, 60_000);
+      V.beforeAll(() => {}, 60_000);
+      vitestUtils.setConfig({ testTimeout: 30_000 });
+      V.vi.setConfig({ testTimeout: 30_000 });
+      effectIt.effect.skip("renamed", () => Effect.void);
+      V.it.todo("namespace");
+    `,
+    (output) => {
+      assert.equal(output.match(/fixed order: <why>/g)?.length, 3);
+      assert.equal(output.match(/project timeout is the ceiling/g)?.length, 6);
+      assert.equal(output.match(/quarantine: #1234/g)?.length, 2);
+    },
+  );
+
+  rule.valid(
+    "allows the same options on functions that register no test",
+    `
+      import { groupBy as describeRows } from "./rows.ts";
+      import * as rows from "./rows.ts";
+      const pick = rows.pick;
+      describeRows("rows", { shuffle: false }, () => {});
+      rows.pick("rows", { shuffle: false }, () => {});
+      pick.only("rows", { timeout: 5_000 }, () => {});
+    `,
+  );
+
+  rule.valid(
     "allows a skip with a quarantine issue or a GitHub issue URL",
     `
       import { describe, it } from "vitest";

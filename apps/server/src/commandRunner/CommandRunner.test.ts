@@ -274,6 +274,8 @@ const layerTestIn = (prefix: string) =>
     Layer.provideMerge(layerHeldProcessGroups.pipe(Layer.provideMerge(NodeServices.layer))),
   );
 const layerTest = layerTestIn("t3-command-runner-");
+/** Real time, and a database for each test: a server that starts also ends the commands that an earlier test left. */
+const perTest = { excludeTestServices: true, buildPerTest: true };
 
 /**
  * One server's life: a fresh runner that picks up what an earlier one left, until `use` ends.
@@ -971,7 +973,7 @@ const ORPHANING_COMMAND = `echo orphaning; ${STOP_NOTING_CHILD} ${WAIT_FOR_GO}; 
 // are tested in "a Windows command whose job host ended".
 
 // Real processes and the real clock: the runner watches commands on a wall-clock interval.
-it.layer(layerTest, { excludeTestServices: true })("a command run apart from its agent", (it) => {
+it.layer(layerTest, perTest)("a command run apart from its agent", (it) => {
   it.effect.skipIf(isWindowsHost)(
     "retains the systemd owner when the server loses launch reconciliation after execution",
     () =>
@@ -5164,7 +5166,7 @@ describe("placing lost commands in waves", () => {
 
 // Each has a database and logs folder of its own, since a wave counts every loss of the last minute.
 describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
-  it.layer(layerTest, { excludeTestServices: true })("lost together", (it) => {
+  it.layer(layerTest, perTest)("lost together", (it) => {
     it.effect("is logged once, and not again by the next server", () =>
       Effect.gen(function* () {
         const chats = yield* Effect.forEach(["one", "two", "three"], (name) =>
@@ -5195,7 +5197,7 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("lost across a restart", (it) => {
+  it.layer(layerTest, perTest)("lost across a restart", (it) => {
     it.effect("counts the losses an earlier server recorded in the last minute", () =>
       Effect.gen(function* () {
         const chats = yield* Effect.forEach(["one", "two", "three"], (name) =>
@@ -5232,7 +5234,7 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("lost after another ended", (it) => {
+  it.layer(layerTest, perTest)("lost after another ended", (it) => {
     it.effect(
       "is no wave when only half the commands of the minute were lost, though the other ended before a restart",
       () =>
@@ -5263,7 +5265,7 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("lost on both sides of a restart", (it) => {
+  it.layer(layerTest, perTest)("lost on both sides of a restart", (it) => {
     it.effect("goes on as the wave its losses follow, holding each loss once", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-wave-continued");
@@ -5320,7 +5322,7 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("lost before a restart", (it) => {
+  it.layer(layerTest, perTest)("lost before a restart", (it) => {
     it.effect(
       "is placed by the next server however much later it starts, against the commands that ran then",
       () =>
@@ -5366,7 +5368,7 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("lost alone", (it) => {
+  it.layer(layerTest, perTest)("lost alone", (it) => {
     it.effect(
       "is the only running command lost, and is logged once the log can be written, by a server that starts minutes later too",
       () =>
@@ -5421,7 +5423,7 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("lost long ago", (it) => {
+  it.layer(layerTest, perTest)("lost long ago", (it) => {
     it.effect("goes once the records it holds go, 7 days after their ends were delivered", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-wave-kept");
@@ -5452,7 +5454,7 @@ describe.skipIf(isWindowsHost)("a wave of lost commands", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("kept within the retained total", (it) => {
+  it.layer(layerTest, perTest)("kept within the retained total", (it) => {
     it.effect(
       "cuts large delivered logs, then removes the oldest commands past the total but keeps lost ones",
       () =>
@@ -5863,7 +5865,7 @@ const nextRead = (fixture: { readonly reads: Queue.Dequeue<string> }, name: stri
     Effect.repeat({ until: (file) => NodePath.basename(file) === name }),
   );
 
-it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it) => {
+it.layer(layerTest, perTest)("launch reconciliation", (it) => {
   it.effect(
     "does not blame executable policy for an unrelated nonzero Windows launcher result",
     () =>
@@ -8879,7 +8881,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     }
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("Windows launch timeouts", (it) => {
+  it.layer(layerTest, perTest)("Windows launch timeouts", (it) => {
     it.effect.each(["cancelled", "sharing-error"] as const)(
       "writes a %s gate failure to the command log",
       (reason) =>
@@ -9131,7 +9133,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
   });
 
   // A shell between the host and the command would read %USERNAME% in a path as the user's name.
-  it.layer(layerTestIn("t3-command-runner-%USERNAME%-"), { excludeTestServices: true })(
+  it.layer(layerTestIn("t3-command-runner-%USERNAME%-"), perTest)(
     "a Windows command whose folder's name names a cmd variable",
     (it) => {
       it.effect("runs it and logs its output in that folder as written", () =>
@@ -9151,7 +9153,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     },
   );
 
-  it.layer(layerTest, { excludeTestServices: true })("a Windows command's console", (it) => {
+  it.layer(layerTest, perTest)("a Windows command's console", (it) => {
     // Send returns once the command's own handler has the event, and takes it so the command goes on.
     // No API sends a close event, which ends every process in its console with STATUS_CONTROL_C_EXIT;
     // Close ends them, itself last, the same way. Windows PowerShell compiles this as C# 5.
@@ -9224,7 +9226,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("a Windows command's process tree", (it) => {
+  it.layer(layerTest, perTest)("a Windows command's process tree", (it) => {
     // A command waits for each PowerShell start before it runs: a wrapper's was one more.
     it.effect("holds one PowerShell, the command's, started by the job host", () =>
       Effect.gen(function* () {
@@ -9275,7 +9277,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
 
   // Windows PowerShell 5.1 reads a program's output in the console's code page and pipes text to
   // one as ASCII, so text outside them reached a variable, a program or the log changed.
-  it.layer(layerTest, { excludeTestServices: true })("a Windows command's text", (it) => {
+  it.layer(layerTest, perTest)("a Windows command's text", (it) => {
     it.effect("keeps captured and piped non-ASCII text exact", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-win-utf8");
@@ -9320,7 +9322,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("a Windows command's folder", (it) => {
+  it.layer(layerTest, perTest)("a Windows command's folder", (it) => {
     // An agent may remove a worktree as soon as its command ends, and Windows refuses to remove a
     // folder some process works in, as the host would if it kept working there.
     it.effect("can be removed as soon as the command's end is delivered", () =>
@@ -9344,7 +9346,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })("a Windows command's bash", (it) => {
+  it.layer(layerTest, perTest)("a Windows command's bash", (it) => {
     const system = NodePath.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
     const powershellFolder = NodePath.join(system, "WindowsPowerShell", "v1.0");
     const installFolders = ["PROGRAMFILES", "PROGRAMW6432", "PROGRAMFILES(X86)", "LOCALAPPDATA"];
@@ -9576,66 +9578,63 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     );
   });
 
-  it.layer(layerTest, { excludeTestServices: true })(
-    "a Windows command whose job host ended",
-    (it) => {
-      it.effect.each([
-        ["its task is cancelled", "command-win-cancelled", true],
-        ["it is found without its host", "command-win-lost", false],
-      ] as const)("leaves nothing running when %s", ([, name, cancelled]) =>
-        Effect.gen(function* () {
-          // The commands are PowerShell: other platforms have their own wrapper, tested above.
-          const chat = yield* liveChat(name);
-          const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
-          const started = yield* withServer((runner) =>
-            runner.run(
-              callerOf(chat.threadId),
-              keyed({
-                command:
-                  "$p = Start-Process -PassThru -WindowStyle Hidden -FilePath ping.exe -ArgumentList '-n','300','127.0.0.1'; " +
-                  `${recordProcess("child.pid", "$p")}; Set-Content -LiteralPath ready -Value 1; Start-Sleep 300`,
-              }),
-            ),
-          );
-          yield* ready;
-          const child = readRecordedProcess(NodePath.join(chat.workspace, "child.pid"));
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => {
-              survived(child, 0);
+  it.layer(layerTest, perTest)("a Windows command whose job host ended", (it) => {
+    it.effect.each([
+      ["its task is cancelled", "command-win-cancelled", true],
+      ["it is found without its host", "command-win-lost", false],
+    ] as const)("leaves nothing running when %s", ([, name, cancelled]) =>
+      Effect.gen(function* () {
+        // The commands are PowerShell: other platforms have their own wrapper, tested above.
+        const chat = yield* liveChat(name);
+        const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
+        const started = yield* withServer((runner) =>
+          runner.run(
+            callerOf(chat.threadId),
+            keyed({
+              command:
+                "$p = Start-Process -PassThru -WindowStyle Hidden -FilePath ping.exe -ArgumentList '-n','300','127.0.0.1'; " +
+                `${recordProcess("child.pid", "$p")}; Set-Content -LiteralPath ready -Value 1; Start-Sleep 300`,
             }),
-          );
-          assert.isTrue(isProcessAlive(child.pid));
-          // Only the host, as a crash ends it.
-          NodeChildProcess.execFileSync(
-            // oxlint-disable-next-line t3code/no-raw-taskkill -- this stops the host alone on purpose
-            "taskkill",
-            ["/PID", String((yield* commandRow(started.taskId))!.pid), "/F"],
-            { timeout: PROBE_TIMEOUT_MS },
-          );
-          const delivered = yield* Deferred.make<void>();
-          if (cancelled) {
-            const orchestrator = yield* Orchestrator.OrchestratorV2;
-            yield* orchestrator.dispatch(cancellationOf(chat.threadId, started.taskId));
-          }
-          yield* withServer(() =>
-            Effect.gen(function* () {
-              if (!cancelled) yield* nextWake(chat.threadId);
-              yield* Deferred.await(delivered);
-            }),
-          ).pipe(
-            Effect.provideService(
-              Statement.CurrentTransformer,
-              observeDelivery(started.taskId, delivered),
-            ),
-          );
-          assert.equal((yield* commandRow(started.taskId))?.status, cancelled ? "stopped" : "lost");
-          assert.isFalse(survived(child));
-        }),
-      );
-    },
-  );
+          ),
+        );
+        yield* ready;
+        const child = readRecordedProcess(NodePath.join(chat.workspace, "child.pid"));
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            survived(child, 0);
+          }),
+        );
+        assert.isTrue(isProcessAlive(child.pid));
+        // Only the host, as a crash ends it.
+        NodeChildProcess.execFileSync(
+          // oxlint-disable-next-line t3code/no-raw-taskkill -- this stops the host alone on purpose
+          "taskkill",
+          ["/PID", String((yield* commandRow(started.taskId))!.pid), "/F"],
+          { timeout: PROBE_TIMEOUT_MS },
+        );
+        const delivered = yield* Deferred.make<void>();
+        if (cancelled) {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          yield* orchestrator.dispatch(cancellationOf(chat.threadId, started.taskId));
+        }
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            if (!cancelled) yield* nextWake(chat.threadId);
+            yield* Deferred.await(delivered);
+          }),
+        ).pipe(
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(started.taskId, delivered),
+          ),
+        );
+        assert.equal((yield* commandRow(started.taskId))?.status, cancelled ? "stopped" : "lost");
+        assert.isFalse(survived(child));
+      }),
+    );
+  });
 
-  it.layer(layerTest, { excludeTestServices: true })("a Windows bash command", (it) => {
+  it.layer(layerTest, perTest)("a Windows bash command", (it) => {
     /** The running process with `pid`, as `readRecordedProcess` reads one. */
     const runningProcess = (pid: number): RecordedProcess => ({
       pid,
@@ -9817,7 +9816,7 @@ const startOrder = (taskIds: ReadonlyArray<string>) =>
     `,
   ).pipe(Effect.map((rows) => rows.map((row) => row.command_id.slice(START_COMMAND.length))));
 
-it.layer(layerTest, { excludeTestServices: true })("a command waiting for memory", (it) => {
+it.layer(layerTest, perTest)("a command waiting for memory", (it) => {
   it.effect.skipIf(isWindowsHost)(
     "starts nothing and reads no agent's environment while memory is short, says so in its task, then starts the waiting commands in order, each time limit counted from its start",
     () =>
@@ -10354,7 +10353,7 @@ const HOLD_COMMAND = `${WAIT_FOR_GO}; echo held`;
 const release = (chat: { readonly workspace: string }) =>
   Effect.sync(() => NodeFS.writeFileSync(NodePath.join(chat.workspace, "go"), ""));
 
-it.layer(layerTest, { excludeTestServices: true })("a command waiting for CPU", (it) => {
+it.layer(layerTest, perTest)("a command waiting for CPU", (it) => {
   it.effect.skipIf(isWindowsHost)(
     "starts nothing while the CPUs are saturated and a command runs, says so in its task, then starts once they clear, its time limit counted from its start and its wait reported apart",
     () =>

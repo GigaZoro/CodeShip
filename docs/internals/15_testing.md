@@ -37,12 +37,21 @@ Rules for writing tests, and for asking for them in review.
   - `it.skip` and friends, a scenario's `test.skip` included, need a tracking issue on the line above: `// quarantine: #1234 <why>`.
   - Lint enforces this: `t3code/no-test-timeout-or-unreasoned-skip`, `t3code/no-frame-waits-in-browser-tests`, `t3code/no-unwaited-element-in-fake-environment-tests`, `t3code/require-settled-editor-focus`, `t3code/no-wall-clock-in-tests`, `t3code/no-real-time-wait-in-tests`, `t3code/no-polling-loop-in-tests`, `t3code/no-platform-early-return-in-tests`, `t3code/require-lifted-process-limits-in-live-tests`.
 
+## Test order
+
+Tests of one file share its module state, and often a database or a server. A test that needs what an earlier one left behind passes until someone adds a test, moves one or runs it alone. So `check:changed` runs each changed Vitest file twice: in the order it is written, then alone with its tests in random order. That order comes from the file's content, so a rerun has the same one.
+
+When only the random order fails, the check prints the command that repeats it, for that file alone and with its seed. Give the failing test its own state: a layer built for each test (`it.layer(layer, { buildPerTest: true })`), its own ids and search words, or a reset of what the file shares.
+
+A suite whose tests are steps of one session keeps its order with `describe("…", { shuffle: false }, () => …)` and the reason on the line above, `// fixed order: <why>`, which `t3code/no-test-timeout-or-unreasoned-skip` requires. The suites inside it keep theirs too. `it.layer` and the top level of a file take no such option: wrap those tests in a `describe` that does.
+
 ## Web browser tests
 
 - Web browser tests are `*.browser.test.tsx` or `*.browser.test.ts` and render with `await using screen = await render(...)` from `apps/web/test/render.tsx`. `t3code/require-disposable-render` errors on the old patterns.
   - Acquire what the test drives after mounting (fake timers it advances, spies it sets up after mounting) after the render, so it disposes before the unmount. Anything the first render reads comes before it.
   - A helper that renders and then waits or clicks puts the screen in an `AsyncDisposableStack` and `move()`s it out only on success, so a failed wait still unmounts.
   - `rerender` needs a fresh element on every call.
+  - `screen` finds only what is inside its container. Menus, dialogs, popovers and toasts are drawn outside it: look for them with `page`, above all to check that one is gone, which through `screen` always passes.
   - No lifecycle hooks and no module-level mutable state. Shared mock state that `vi.mock` factories read is reset by a `setup()` call at the top of the test.
   - `router` is on by default. Pass `router: false` only with a one-line comment saying why.
 
@@ -61,7 +70,7 @@ Rules for writing tests, and for asking for them in review.
 
 ## Traps
 
-- **Shared database.** Tests inside one `it.layer(layerTest)` block (`runtimeLayer.test.ts`, `FoundationPersistence.test.ts`) share a database, and `worker.runOnce()` claims the oldest effect from any thread. A test that leaves outbox rows pending breaks later ones: run the handler directly and settle or delete only your own rows by `effect_id` or `thread_id`.
+- **A database for each test.** `it.layer(layer, { buildPerTest: true })` gives each test its own app and database, and costs no time worth saving: `runtimeLayer.test.ts` runs its 450 tests as fast with it as without. In a suite that shares one, `worker.runOnce()` claims the oldest effect from any thread and a sweep reads every thread's watches, so what one test leaves behind changes the next.
 - **Replayed command ids.** Under `TestClock` two `recovery.reconcile("startup")` calls reuse one command id (it embeds the timestamp), so the second commits nothing. `TestClock.adjust` between restarts.
 - **Scheduled HTTP requests.** Advance `TestClock` exactly to the job's scheduled start, then await the job's completion before advancing again. A single jump past the start can also fire the request's timeout before the real server answers. See the [dropped receipt test](../../apps/server/src/peer/RemoteDelegation.test.ts).
 - **A wait that another process ends.** Product code that waits for the operating system or another process, such as a lock Git holds, waits on real time through [`osWait.ts`](../../packages/shared/src/osWait.ts). A test of it needs no `TestClock.adjust` or `TestClock.withLive`. If it hangs without one, the product code waits on the caller's clock: fix that wait, since a test that does not expect the clash hangs too.

@@ -63,6 +63,8 @@ function createTestRouter(path: string): AnyRouter {
   });
 }
 
+let renders = 0;
+
 /**
  * Renders `ui` for one test. Acquire it with `await using` so the tree unmounts and the
  * container and router go away when the test ends, pass or fail.
@@ -71,6 +73,9 @@ export async function render(
   ui: ReactNode,
   { container = document.createElement("div"), router: path = "/" }: RenderOptions = {},
 ): Promise<Screen> {
+  // Locators name an element without an id by its position, which changes when something an
+  // earlier test left ahead of it, such as a closing menu, leaves the page.
+  container.id ||= `test-render-${++renders}`;
   if (!container.isConnected) document.body.append(container);
   const root = createRoot(container);
   const router = path === false ? undefined : createTestRouter(path);

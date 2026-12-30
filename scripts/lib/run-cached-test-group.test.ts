@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 // @effect-diagnostics nodeBuiltinImport:off - builds the paths Vitest reports on this host.
 import * as NodePath from "node:path";
 
+import { shuffle } from "vite-plus/test/plugins/utils-helpers";
 import { SLOW_TEST_TIMEOUT_RATIO } from "./windows-stall.ts";
 
 import {
@@ -9,9 +10,47 @@ import {
   effectiveTestTimeoutMs,
   formatSlowTestMarker,
   formatTestFilesMarker,
+  repeatOrderCommand,
   SLOW_TEST_MARKER,
+  testOrderSeed,
   unstartedTestFiles,
 } from "./run-cached-test-group.ts";
+
+describe("random test order", () => {
+  it("gives a file one order, which is never the order its tests are written in", () => {
+    const seeds = Array.from({ length: 50 }, (_, index) => testOrderSeed(`test file ${index}`));
+    for (const [index, seed] of seeds.entries()) {
+      assert.strictEqual(testOrderSeed(`test file ${index}`), seed);
+      for (let length = 2; length <= 40; length += 1) {
+        const written = Array.from({ length }, (_, test) => test);
+        assert.notDeepEqual(shuffle([...written], seed), written, `${length} tests, seed ${seed}`);
+      }
+    }
+    assert.isAbove(new Set(seeds).size, 40);
+  });
+
+  it("names the command that repeats it, without the check's own module cache", () => {
+    const order = "--sequence.shuffle.tests --sequence.seed=7";
+    assert.strictEqual(
+      repeatOrderCommand("", "scripts/a.test.ts", 7, []),
+      `node scripts/lib/run-cached-test-group.ts ./scripts/a.test.ts -- ${order}`,
+    );
+    assert.strictEqual(
+      repeatOrderCommand("apps/web", "src/routes/$id.test.ts", 7, [
+        "--project",
+        "unit",
+        "--fsModuleCachePath",
+        "../../node_modules/.vite",
+        "--passWithNoTests",
+      ]),
+      `cd apps/web && node ../../scripts/lib/run-cached-test-group.ts './src/routes/$id.test.ts' -- --project unit --passWithNoTests ${order}`,
+    );
+    assert.strictEqual(
+      repeatOrderCommand("packages/my app", "-a.test.ts", 7, []),
+      `cd 'packages/my app' && node ../../scripts/lib/run-cached-test-group.ts ./-a.test.ts -- ${order}`,
+    );
+  });
+});
 
 describe("run-cached-test-group slow passing test reporting", () => {
   it("resolves effective test timeout from per-test override or project default", () => {

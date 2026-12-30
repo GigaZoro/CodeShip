@@ -6,6 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
@@ -567,6 +568,95 @@ describe("cachedTestTasks", () => {
         expect(ci[key]!.command).not.toContain("--allow-excluded");
         expect(ci[key]!.cache && ci[key]!.cache.untrackedEnv).toEqual(["PSModulePath"]);
       }
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("runs a file in random order alone, after its group, under a key of its own", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-order-"));
+    try {
+      const request = NodePath.join(directory, "request.json");
+      vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+      const tasksOf = async (fields: object) => {
+        const raw = JSON.stringify({
+          files: ["a", "b", "c", "d", "e"].flatMap((name) => [
+            `apps/server/${name}.test.ts`,
+            `apps/web/${name}.test.ts`,
+          ]),
+          groupSize: 2,
+          serverChains: 1,
+          uncached: ["apps/web/c.test.ts"],
+          ...fields,
+        });
+        await NodeFSP.writeFile(request, raw);
+        const tasks = cachedTestTasks(undefined, undefined, "linux");
+        // The check reads which tasks a request has before it runs them.
+        vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", undefined);
+        const named = Object.keys(cachedTestTasks(raw, undefined, "linux"));
+        vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+        if (!("completed" in fields)) expect(named).toEqual(Object.keys(tasks));
+        return tasks;
+      };
+      const inFileOrder = await tasksOf({});
+      const anyOrder = ["apps/server/b.test.ts", "apps/web/a.test.ts", "apps/web/c.test.ts"];
+      const tasks = await tasksOf({ anyOrder });
+
+      const names = tasks["test-cache"]!.dependsOn!;
+      const added = names.filter((name) => inFileOrder[name] === undefined);
+      const files = (name: string) => tasks[name]!.command.match(/(?<='\.\/)[^']+(?=')/g)!;
+      expect(added.map((name) => [tasks[name]!.cwd, files(name)])).toEqual([
+        ["apps/server", ["b.test.ts"]],
+        ["apps/web", ["a.test.ts"]],
+        ["apps/web", ["c.test.ts"]],
+      ]);
+      for (const name of added) {
+        const group = names.find(
+          (other) =>
+            !added.includes(other) &&
+            tasks[other]!.cwd === tasks[name]!.cwd &&
+            files(other).includes(files(name)[0]!),
+        )!;
+        expect(tasks[name]!.dependsOn).toEqual([group]);
+        expect(tasks[name]!.command).toContain(" --allow-excluded --any-order './");
+        expect(tasks[name]!.cache).toEqual(tasks[group]!.cache);
+      }
+
+      // The groups themselves stay as they are, so a pass in file order is reused. In apps/server the
+      // next group waits for the extra run too.
+      for (const name of names.filter((task) => !added.includes(task))) {
+        const { dependsOn: _, ...task } = tasks[name]!;
+        const { dependsOn: __, ...before } = inFileOrder[name]!;
+        expect(task).toEqual(before);
+      }
+      const server = names.filter((name) => tasks[name]!.cwd === "apps/server");
+      expect(server.map((name) => tasks[name]!.dependsOn)).toEqual([
+        undefined,
+        [server[0]],
+        [server[1]],
+      ]);
+
+      // A group that failed is left out of the next pass, which still runs its file in random order.
+      const [serverGroup, extra, last] = server as [string, string, string];
+      const next = await tasksOf({ anyOrder, completed: [serverGroup] });
+      expect(next[serverGroup]).toBeUndefined();
+      expect(next[extra]!.dependsOn).toBeUndefined();
+      expect(next[last]!.dependsOn).toEqual([extra]);
+      const after = await tasksOf({ anyOrder, completed: [extra] });
+      expect(after[extra]).toBeUndefined();
+      expect(after[last]!.dependsOn).toEqual([serverGroup]);
+
+      // Outside apps/server the other groups wait for the direct one, not for its run in random order.
+      const direct = await tasksOf({ anyOrder, priority: ["apps/web/a.test.ts"] });
+      const web = names.filter((name) => tasks[name]!.cwd === "apps/web");
+      const first = web.find((name) => files(name).includes("a.test.ts"))!;
+      for (const name of web) {
+        const waitsFor = added.includes(name) ? tasks[name]!.dependsOn : [first];
+        expect(direct[name]!.dependsOn).toEqual(name === first ? undefined : waitsFor);
+      }
+
+      await expect(tasksOf({ anyOrder: [1] })).rejects.toThrow("Invalid random-order test files");
     } finally {
       vi.unstubAllEnvs();
       await NodeFSP.rm(directory, { recursive: true, force: true });
@@ -1666,6 +1756,53 @@ describe("cachedTestTasks", () => {
       ]);
     }));
 
+  const needsItsOrder = (options = "") => `import { describe, expect, it } from "vite-plus/test";
+    let opened = false;
+    describe("session"${options}, () => {
+      it("opens", () => { opened = true; });
+      it("needs it open", () => expect(opened).toBe(true));
+    });`;
+
+  it("fails a test that needs the one before it in random order, with the command that repeats it", () =>
+    withTestPackage("vp test run --passWithNoTests", async (fixture) => {
+      const { write, runGroup } = fixture;
+      const file = "./Ordered $1.test.ts";
+      // Vitest colours its report when the run around this one does.
+      const plain = ({ status, stdout, stderr }: ReturnType<typeof runGroup>) => ({
+        status,
+        output: NodeUtil.stripVTControlCharacters(stdout + stderr),
+      });
+      const inOrder = (...flags: Array<string>) =>
+        plain(runGroup("pkg", "--allow-excluded", ...flags, file, "--", "--passWithNoTests"));
+      await write(`pkg/${file}`, needsItsOrder());
+      await write(`pkg/${file}x`, needsItsOrder().replace("session", "another file"));
+
+      const fileOrder = inOrder();
+      expect(fileOrder.status, fileOrder.output).toBe(0);
+      expect(fileOrder.output).not.toContain("random order");
+
+      const { status, output } = inOrder("--any-order");
+      expect(status, output).toBe(1);
+      expect(output).toContain("session > needs it open");
+      const [atStart, atEnd] = output.match(/(?<=^Tests in random order: |^ {2})cd pkg && .+$/gm)!;
+      expect(atEnd).toBe(atStart);
+
+      const words = Array.from(
+        atStart!.matchAll(/'([^']*)'|\S+/g),
+        ([word, quoted]) => quoted ?? word,
+      );
+      const runner = ["cd", "pkg", "&&", "node", "../scripts/lib/run-cached-test-group.ts"];
+      expect(words.slice(0, runner.length)).toEqual(runner);
+      const repeated = plain(runGroup("pkg", ...words.slice(runner.length)));
+      expect(repeated.status, repeated.output).toBe(1);
+      expect(repeated.output).toContain("session > needs it open");
+      expect(repeated.output).not.toContain("another file");
+
+      await write(`pkg/${file}`, needsItsOrder(", { shuffle: false }"));
+      const marked = inOrder("--any-order");
+      expect(marked.status, marked.output).toBe(0);
+    }));
+
   it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>
     withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
       runtimeEnv.T3_CI_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));
@@ -1799,6 +1936,20 @@ describe("cachedTestTasks", () => {
       expect(result.stdout).toContain(RETRIED_TEST_MARKER);
     }),
   );
+
+  it("keeps the random order of a file that runs again", () =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart("{}", 1));
+      await write("pkg/runs.txt", "");
+      const file = "./Late1.test.ts";
+      await write(`pkg/${file}`, needsItsOrder());
+
+      const result = runGroup("pkg", "--allow-excluded", "--any-order", file, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout).toContain(`${RETRIED_TEST_MARKER}"pkg/Late1.test.ts"`);
+      expect(result.stdout + result.stderr).toContain("needs it open");
+      expect(await groupRuns(directory)).toBe(2);
+    }));
 
   it("runs an unstarted file no more than twice", () =>
     withTestPackage("vp test run", async ({ directory, write, runGroup }) => {

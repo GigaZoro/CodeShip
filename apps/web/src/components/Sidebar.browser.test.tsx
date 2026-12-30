@@ -687,7 +687,7 @@ it("keeps persistent automation failures reachable without a details column", as
     { router: "/" },
   );
   await userEvent.click(screen.getByRole("button", { name: /^Needs you/ }));
-  const repairs = screen.getByRole("region", { name: "Automation could not fix these problems" });
+  const repairs = page.getByRole("region", { name: "Automation could not fix these problems" });
   await userEvent.click(repairs.getByText(/Background upload failed/));
   await expect.element(repairs.getByRole("button", { name: "Thread 0" })).toBeVisible();
 });
@@ -746,14 +746,14 @@ it("leaves the thread list its height without a details column, and opens Needs 
   expect(row.top).toBeGreaterThanOrEqual(list.top);
   expect(row.bottom).toBeLessThanOrEqual(list.bottom);
   // Nothing of the box sits in the sidebar: the list runs to the footer.
-  const dialog = screen.getByRole("dialog", { name: "Needs you" });
+  const dialog = page.getByRole("dialog", { name: "Needs you" });
   await expect.element(dialog).not.toBeInTheDocument();
-  await expect.element(screen.getByRole("region", { name: "Needs you" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("region", { name: "Needs you" })).not.toBeInTheDocument();
   expect(list.height).toBeGreaterThan(600 * 0.6);
   await userEvent.click(screen.getByRole("button", { name: "Needs you (12)" }));
   await expect.element(dialog).toBeVisible();
   // Floating mode labels the dialog once instead of nesting a duplicate Needs you region.
-  await expect.element(screen.getByRole("region", { name: "Needs you" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("region", { name: "Needs you" })).not.toBeInTheDocument();
   await afterPopoverTransition(dialog.element());
   // It floats over the list, within the sidebar's width and the window.
   const box = dialog.element().querySelector("section")!.getBoundingClientRect();
@@ -813,10 +813,10 @@ it("keeps system items reachable without a details column", async () => {
     { router: "/" },
   );
   await userEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
-  const link = screen.getByRole("link", { name: "Open scheduled tasks on Mac" });
+  const link = page.getByRole("link", { name: "Open scheduled tasks on Mac" });
   await expect.element(link).toBeVisible();
   await userEvent.click(link);
-  await expect.element(screen.getByRole("dialog", { name: "Needs you" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("dialog", { name: "Needs you" })).not.toBeInTheDocument();
 });
 
 it("moves an open Needs you popover cleanly into the Details column slot when one appears", async () => {
@@ -881,7 +881,7 @@ it("keeps an open Needs you popover tappable above its touch backdrop", async ()
     { router: "/" },
   );
   await userEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
-  const dialog = screen.getByRole("dialog", { name: "Needs you" });
+  const dialog = page.getByRole("dialog", { name: "Needs you" });
   const row = dialog.getByRole("button", { name: /Approval needed/ });
   await expect.element(row).toBeVisible();
   await afterPopoverTransition(dialog.element());
@@ -1276,7 +1276,7 @@ it.each([
       height: 772,
     });
     await userEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
-    const dialog = screen.getByRole("dialog", { name: "Needs you" });
+    const dialog = page.getByRole("dialog", { name: "Needs you" });
     const answer = dialog.getByRole("button", { name: longest });
     await expect.element(answer).toBeVisible();
     const box = dialog.element().querySelector("section")!;

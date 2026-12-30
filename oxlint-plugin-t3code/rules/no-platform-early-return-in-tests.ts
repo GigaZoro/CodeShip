@@ -9,7 +9,13 @@ import {
 } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { isExpressionWrapper, isGlobal, resolvePropertyName, unwrapExpression } from "../utils.ts";
+import {
+  isExpressionWrapper,
+  isGlobal,
+  resolvePropertyName,
+  testExport,
+  unwrapExpression,
+} from "../utils.ts";
 
 const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const PLATFORM_NAMES = new Set([
@@ -294,31 +300,12 @@ export default defineRule({
       return readsBeforeDeclaration ? undefined : variable;
     };
 
-    // A registrar counts by the name it was exported as, so `import { it as effectIt }` and
-    // `vitest.it` register.
-    const isTestRegistrar = (callee: ESTree.Node): boolean => {
-      let root = callee;
-      let member: ESTree.MemberExpression | undefined;
-      while (root.type === "MemberExpression" || root.type === "CallExpression") {
-        if (root.type === "MemberExpression") member = root;
-        root = root.type === "MemberExpression" ? root.object : root.callee;
-      }
-      if (root.type !== "Identifier") return false;
-      const def = onlyDefinition(referenceOf(root)?.resolved);
-      let name: string | undefined = root.name;
-      if (def?.node.type === "ImportSpecifier") name = propertyName(sourceCode, def.node.imported);
-      else if (def?.node.type === "ImportNamespaceSpecifier") {
-        name = member?.object === root ? propertyName(sourceCode, member.property) : undefined;
-      }
-      return name !== undefined && TEST_REGISTRARS.has(name);
-    };
-
     const isRegistrarArgument = (node: ESTree.Node): boolean => {
       const call = node.parent;
       return (
         call?.type === "CallExpression" &&
         call.arguments.some((argument) => argument === node) &&
-        isTestRegistrar(call.callee)
+        Option.isSome(testExport(sourceCode, call.callee, TEST_REGISTRARS))
       );
     };
 

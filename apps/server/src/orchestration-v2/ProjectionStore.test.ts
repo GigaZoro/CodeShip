@@ -6777,7 +6777,7 @@ it.effect("lists every thread in the shell snapshot past SQLite's bound variable
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.layer(layerTest)("ProjectionStoreV2", (it) => {
+it.layer(layerTest, { buildPerTest: true })("ProjectionStoreV2", (it) => {
   // regression: #21969 keep corrupt plan JSON in the typed read error
   it.effect("returns a typed read error for malformed stored plan JSON", () =>
     Effect.gen(function* () {

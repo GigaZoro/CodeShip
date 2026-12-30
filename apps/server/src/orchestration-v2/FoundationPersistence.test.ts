@@ -962,7 +962,7 @@ it.effect.each([false, true])("groups shutdown commits with rollback=%s", (fail)
   );
 });
 
-it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
+it.layer(layerTest, { buildPerTest: true })("orchestration V2 foundation persistence", (it) => {
   it.effect("projects oversized tool bodies once before replay and live RPC retention", () =>
     Effect.gen(function* () {
       const sink = yield* EventSink.EventSinkV2;

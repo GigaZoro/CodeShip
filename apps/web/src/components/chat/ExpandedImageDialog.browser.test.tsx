@@ -64,7 +64,7 @@ describe("ExpandedImageDialog", () => {
     async (path) => {
       const src = URL.createObjectURL(new Blob([D2_SVG], { type: "image/svg+xml" }));
       using _src = { [Symbol.dispose]: () => URL.revokeObjectURL(src) };
-      await using screen = await render(
+      await using _screen = await render(
         <ExpandedImageDialog
           preview={{
             images: [
@@ -87,7 +87,7 @@ describe("ExpandedImageDialog", () => {
         { router: false },
       );
 
-      const viewer = screen.getByRole("region", { name: "Pipeline, zoomable image" });
+      const viewer = page.getByRole("region", { name: "Pipeline, zoomable image" });
       const availableWidth = window.innerWidth * 0.92 - (window.innerWidth >= 640 ? 96 : 0);
       await vi.waitFor(() =>
         expect(viewer.element().getBoundingClientRect().width).toBeCloseTo(availableWidth, 0),
@@ -97,7 +97,7 @@ describe("ExpandedImageDialog", () => {
 
   it("Escape closes a popup opened inside the dialog before the dialog", async () => {
     const onClose = vi.fn();
-    await using screen = await render(
+    await using _screen = await render(
       <ExpandedImageDialog
         preview={{ images: [{ src: PIXEL, name: "shot.png", source: snapShotSource }], index: 0 }}
         onClose={onClose}
@@ -106,15 +106,15 @@ describe("ExpandedImageDialog", () => {
       { router: false },
     );
 
-    await userEvent.click(screen.getByRole("button", { name: "No accessibility data" }));
-    await expect.element(screen.getByText("Accessibility data")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "No accessibility data" }));
+    await expect.element(page.getByText("Accessibility data")).toBeVisible();
 
     await userEvent.keyboard("{Escape}");
-    await expect.element(screen.getByText("Accessibility data")).not.toBeInTheDocument();
+    await expect.element(page.getByText("Accessibility data")).not.toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
 
     // Focus returns to the popup's trigger and opens its tooltip; leave it for a plain control.
-    (screen.getByRole("button", { name: "Close image preview" }).element() as HTMLElement).focus();
+    (page.getByRole("button", { name: "Close image preview" }).element() as HTMLElement).focus();
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
@@ -123,7 +123,7 @@ describe("ExpandedImageDialog", () => {
     const canvas = document.createElement("canvas");
     canvas.width = 1600;
     canvas.height = 1200;
-    await using screen = await render(
+    await using _screen = await render(
       <ExpandedImageDialog
         preview={{ images: [{ src: canvas.toDataURL(), name: "large.png" }], index: 0 }}
         onClose={() => {}}
@@ -131,9 +131,9 @@ describe("ExpandedImageDialog", () => {
       // The dialog renders no links and reads no route.
       { router: false },
     );
-    const viewportLocator = screen.getByRole("region", { name: "large.png, zoomable image" });
+    const viewportLocator = page.getByRole("region", { name: "large.png, zoomable image" });
     const viewport = viewportLocator.element() as HTMLElement;
-    const image = screen.getByRole("img", { name: "large.png" }).element() as HTMLElement;
+    const image = page.getByRole("img", { name: "large.png" }).element() as HTMLElement;
     await vi.waitFor(() => expect(image.style.width).not.toBe(""));
     const fitWidth = image.getBoundingClientRect().width;
     const wheels: { ctrlKey: boolean; canceled: boolean }[] = [];
