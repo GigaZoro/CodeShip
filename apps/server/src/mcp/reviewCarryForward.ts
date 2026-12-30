@@ -108,6 +108,7 @@ export const decideReviewCarry = (
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 interface ReviewTask {
+  readonly workKey?: string | undefined;
   readonly id: string;
   readonly origin: "provider_native" | "app_owned";
   readonly status: OrchestrationV2Subagent["status"];
@@ -138,6 +139,7 @@ export function supersededReviews<Task extends ReviewTask>(
       task.id !== fresh.id &&
       task.origin === "app_owned" &&
       isOrchestrationV2WorkActive(task.status) &&
+      task.workKey === fresh.workKey &&
       task.review?.part === fresh.review?.part &&
       task.review?.head !== undefined &&
       task.review.head !== head &&

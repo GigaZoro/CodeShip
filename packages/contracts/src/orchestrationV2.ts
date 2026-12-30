@@ -58,7 +58,7 @@ import { ChatAttachment } from "./chatAttachment.ts";
 import { GuestShareAccess, ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadFolder, ThreadFolder, threadFolderKeyOf } from "./threadFolders.ts";
 import { ThreadColor, ThreadNotificationLevel } from "./threadPreferences.ts";
-import { RepoCapBypass } from "./repoCap.ts";
+import { RepoCapBypass, RepoCapExemption } from "./repoCap.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
 import {
@@ -1689,7 +1689,7 @@ export function isAppOwnedTaskWork(task: {
   );
 }
 
-/** Review rounds a thread may delegate for one part of a change; then it re-plans or splits it. */
+/** Review rounds allowed for one part of a change; then it re-plans or splits it. */
 export const DELEGATED_REVIEW_ROUND_LIMIT = 3;
 
 /** The one round after an approved last round: a review of that commit rebased onto a later base. */
@@ -1711,7 +1711,7 @@ export const OrchestrationV2PushWatch = Schema.Struct({
 });
 export type OrchestrationV2PushWatch = typeof OrchestrationV2PushWatch.Type;
 
-/** What a `delegated_task.request` asks of the parent's review count. */
+/** What a `delegated_task.request` asks of the review count. */
 export const OrchestrationV2DelegatedReviewRequest = Schema.Struct({
   newPartReason: Schema.optional(DelegatedReviewNewPartReason),
   /** The reviewed checkout's HEAD when the review was requested, recorded by the server. */
@@ -1796,7 +1796,7 @@ export const OrchestrationV2OpeningTurn = Schema.Struct({
 });
 export type OrchestrationV2OpeningTurn = typeof OrchestrationV2OpeningTurn.Type;
 
-/** A review task's place in its parent's count. Reviewers started before a round answers share it. */
+/** A review task's place in the change's count. Reviewers started before a round answers share it. */
 export const OrchestrationV2SubagentReview = Schema.Struct({
   part: PositiveInt,
   round: PositiveInt,
@@ -1849,6 +1849,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   executedModel: Schema.optional(Schema.String),
   degradedReason: Schema.optional(AutoRoutingDegradationReason),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+  /** The work item charged for this delegation, including a reviewer on a linked machine. */
+  workKey: ThreadWork.fields.workKey,
   /** The work its delegation named; set at creation, never changed. */
   scopeKey: Schema.optional(SpawnScopeKey),
   /** The later task for the same `scopeKey` that took this one's place; nothing resumes it after. */
@@ -5194,6 +5196,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.request"),
+    workKey: ThreadWork.fields.workKey,
+    capExemption: Schema.optional(RepoCapExemption),
     worktreeTarget: Schema.optional(DelegatedWorktreeTarget),
     workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
     role: Schema.optional(DelegatedTaskRole),
@@ -5489,6 +5493,8 @@ type LaunchCommand =
   | (Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }> & {
       /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
       readonly holdForRepoCap?: true;
+      /** The explicit exemption also applies to delegates that require no repository slot. */
+      readonly capExemption?: RepoCapExemption;
     });
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
 type MetadataUpdateCommand = Extract<

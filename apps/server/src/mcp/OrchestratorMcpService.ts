@@ -182,7 +182,7 @@ import {
   describeAutoRouteExclusions,
   linkedQuotaProof,
 } from "../orchestration-v2/AutoQuotaRouting.ts";
-import { runningTaskForScopeKey } from "../orchestration-v2/DelegatedWorkKey.ts";
+import { delegatedItemKey, runningTaskForScopeKey } from "../orchestration-v2/DelegatedWorkKey.ts";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import { isDrainingOrResumingRef, UpdateDrain } from "../cloud/updateDrain.ts";
@@ -1095,7 +1095,7 @@ export const requireModelPreferences = Effect.fn("OrchestratorMcpService.require
 );
 
 const reviewStatus = (task: OrchestrationV2Subagent) =>
-  reviewRoundFields(task.review, unrecordedReview(task), task.review?.subject?.head);
+  reviewRoundFields(task.review, unrecordedReview(task), task.review?.subject?.head, task.workKey);
 
 function taskStatusForRun(
   run:
@@ -5070,6 +5070,7 @@ const make = Effect.gen(function* () {
           if (role !== undefined) input = { ...input, role };
         }
         const review = yield* reviewRequest(input);
+        const itemKey = delegatedItemKey(input, parent.thread);
         if (
           input.role === "review" &&
           parent.thread.lineage?.relationshipToParent === "subagent" &&
@@ -5173,6 +5174,7 @@ const make = Effect.gen(function* () {
             // Handing back work of another kind would let an implementation pass as its own review.
             if (
               (running.review !== undefined) !== (review !== undefined) ||
+              (review !== undefined && running.workKey !== itemKey) ||
               !isSameReviewTarget(running.review?.subject, reviewTarget) ||
               !matchesWorktreeTarget(running) ||
               runningAssignment?.handle !== reviewAssignment?.handle
@@ -5287,9 +5289,13 @@ const make = Effect.gen(function* () {
             const tasks =
               review.newPartReason !== undefined
                 ? []
-                : (yield* threadManagement
-                    .getThreadRecords(scope.thread.threadId, ["subagents"])
-                    .pipe(Effect.mapError(threadManagementFailure))).subagents;
+                : Option.isSome(projections)
+                  ? yield* projections.value.getReviewHistory(scope.thread.threadId, itemKey)
+                  : (yield* threadManagement
+                      .getThreadRecords(scope.thread.threadId, ["subagents"])
+                      .pipe(Effect.mapError(threadManagementFailure))).subagents.filter(
+                      (task) => task.workKey === itemKey,
+                    );
             // After an approved last round only that commit rebased onto a later base is reviewed again.
             const approved = approvedLastRound(
               tasks,
@@ -5390,7 +5396,10 @@ const make = Effect.gen(function* () {
                 reviewed: previous.reviewed,
                 head: checkout.head,
                 rebased: previous.decision.rebased,
-                childThreadId: previous.task.childThreadId,
+                childThreadId:
+                  previous.task.threadId === scope.thread.threadId
+                    ? previous.task.childThreadId
+                    : null,
               });
             }
             if (previous !== undefined) {
@@ -5951,7 +5960,8 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { tags: [delegatedRoleTag(nonImplementationRole)] }),
                 ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
-                ...threadWork(input),
+                ...threadWork(input, itemKey === undefined ? undefined : { workKey: itemKey }),
+                ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
                 ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
               })
               .pipe(

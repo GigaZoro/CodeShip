@@ -53,10 +53,10 @@ import {
 import { checkOutput, rejectionText } from "./runOutput.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
-// A parent thread counts the review rounds it delegates, so a fourth round nobody re-planned
-// is refused instead of started.
+// Reviews share a round history by work item, falling back to the parent for unkeyed reviews.
 
 const instanceId = ProviderInstanceId.make("codex");
 const driver = ProviderDriverKind.make("codex");
@@ -96,6 +96,7 @@ const requestReview = (
   key: string,
   // null: a task that is not a review.
   review: OrchestrationV2DelegatedReviewRequest | null = {},
+  item?: { readonly workKey: string; readonly capExemption?: "broken_main" | "incident" },
 ) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
@@ -107,7 +108,10 @@ const requestReview = (
       task: `Review the diff (${key}).`,
       driver: ProviderDriverKind.make("remote"),
       modelSelection,
-      remoteChild,
+      remoteChild: item
+        ? { ...remoteChild, threadId: ThreadId.make(`thread:reviewer:${key}`) }
+        : remoteChild,
+      ...item,
       ...(review === null ? {} : { review }),
     }),
   );
@@ -118,18 +122,18 @@ const requestLocalReview = (
   key: string,
   subject?: OrchestrationV2ReviewSubject,
   reviewRebase?: { readonly approvedHead: string; readonly head: string },
-  completionWake?: "always",
+  work?: { readonly workKey?: string; readonly title?: string; readonly completionWake?: "always" },
 ) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
       type: "delegated_task.request",
+      ...work,
       createdBy: "agent",
       creationSource: "mcp",
       commandId: CommandId.make(`command:review:${key}`),
       parentThreadId: parent.threadId,
       parentRunId: parent.runId,
       parentNodeId: parent.rootNodeId,
-      ...(completionWake === undefined ? {} : { completionWake }),
       task: `Review the diff (${key}).`,
       modelSelection,
       runtimeMode: "full-access",
@@ -726,6 +730,147 @@ const pinnedThreeRounds = (parent: Parent, test: string, verdict = "approved") =
   });
 
 it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it) => {
+  it.effect("keep each item's rounds separate while another item awaits a verdict", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-interleaved");
+      const start = (key: string, workKey: string) =>
+        requestLocalReview(parent, key, undefined, undefined, { workKey });
+      for (const [key, item] of [
+        ["first-a", "AB#23315"],
+        ["second-a", "AB#23315"],
+        ["first-b", "AB#23527"],
+      ] as const) {
+        yield* start(key, item);
+        yield* finishLocalReview(parent, key, {});
+      }
+
+      const next = yield* Effect.result(start("first-c", "AB#23462"));
+      assert.equal(next._tag, "Success", "the third item still has its first round");
+      assert.deepInclude((yield* taskFor(parent, "first-c")).review, { part: 1, round: 1 });
+      yield* start("second-b", "AB#23527");
+      assert.deepInclude((yield* taskFor(parent, "second-b")).review, { part: 1, round: 2 });
+    }),
+  );
+
+  it.effect("preserve the item limit when a different coordinator continues the review", () =>
+    Effect.gen(function* () {
+      const first = yield* seedLiveParent("first-coordinator");
+      const second = yield* seedLiveParent("next-coordinator");
+      const start = (parent: Parent, key: string) =>
+        requestLocalReview(parent, key, undefined, undefined, {
+          title: "Review AB#9421",
+        });
+      for (const key of ["switch-1", "switch-2", "switch-3"]) {
+        yield* start(first, key);
+        yield* finishLocalReview(first, key, {});
+      }
+
+      const next = yield* Effect.result(start(second, "switch-4"));
+      assert.equal(next._tag, "Failure", "a new coordinator cannot reset the item's limit");
+      if (next._tag === "Failure")
+        assert.equal(next.failure._tag, "OrchestratorReviewRoundLimitError");
+    }),
+  );
+
+  it.effect("keep a rebase in round three when another item already approved round three", () =>
+    Effect.gen(function* () {
+      const first = yield* seedLiveParent("earlier-reviews");
+      const next = yield* seedLiveParent("two-approvals");
+      yield* pinnedRound(first, "initial AB#23167", HEAD, "changes_required");
+      const approvedHead = "6".repeat(40);
+      yield* pinnedRound(first, "approved AB#23167", approvedHead, "approved");
+      yield* pinnedThreeRounds(next, "approved AB#20557");
+
+      const key = "rebase AB#23167";
+      const head = "7".repeat(40);
+      const result = yield* Effect.result(
+        requestLocalReview(next, key, { ...rebased, head }, { approvedHead, head }),
+      );
+      assert.equal(result._tag, "Success", "the other item's approval cannot block this rebase");
+      assert.deepInclude((yield* taskFor(next, key)).review, { part: 1, round: 3, head });
+      yield* requestLocalReview(next, "rebase AB#20557", rebased, rebaseOf(REBASED_HEAD));
+      assert.deepInclude((yield* taskFor(next, "rebase AB#20557")).review, { part: 1, round: 4 });
+    }),
+  );
+
+  it.effect("use the one rebase review across coordinators, even with another item's veto", () =>
+    Effect.gen(function* () {
+      const first = yield* seedLiveParent("approved-item");
+      const second = yield* seedLiveParent("rebased-item");
+      yield* pinnedThreeRounds(first, "change AB#105");
+      yield* pinnedThreeRounds(second, "change AB#106", "changes_required");
+      const key = "rebased AB#105";
+      yield* requestLocalReview(second, key, rebased, rebaseOf(REBASED_HEAD));
+      assert.deepInclude((yield* taskFor(second, key)).review, { part: 1, round: 4 });
+      yield* finishLocalReview(second, key, { verdict: "approved" });
+      const again = yield* requestLocalReview(
+        first,
+        "again AB#105",
+        rebased,
+        rebaseOf(REBASED_HEAD),
+      ).pipe(Effect.flip);
+      assert.deepInclude(again, { workKey: "AB#105", rounds: 4, rebaseRefusal: "used" });
+      const veto = yield* requestLocalReview(
+        first,
+        "veto AB#106",
+        rebased,
+        rebaseOf(REBASED_HEAD),
+      ).pipe(Effect.flip);
+      assert.deepInclude(veto, { workKey: "AB#106", rounds: 3, rebaseRefusal: "not_approved" });
+    }),
+  );
+
+  it.effect("charge linked and local reviews to the same item and keep a split local to it", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("linked-item");
+      const other = yield* seedLiveParent("local-item");
+      const item = { workKey: "AB#101" };
+      yield* requestReview(parent, "linked-first", {}, item);
+      yield* answer(parent, "linked-first");
+      yield* requestLocalReview(other, "local-second", undefined, undefined, item);
+      assert.deepInclude((yield* taskFor(other, "local-second")).review, { part: 1, round: 2 });
+      yield* requestReview(parent, "linked-split", { newPartReason: "Split the migration." }, item);
+      assert.deepInclude((yield* taskFor(parent, "linked-split")).review, { part: 2, round: 1 });
+      yield* requestReview(parent, "without-item");
+      assert.deepEqual((yield* taskFor(parent, "without-item")).review, { part: 1, round: 1 });
+    }),
+  );
+
+  it.effect("serialize the last delegate across parents and exempt only explicit emergencies", () =>
+    Effect.gen(function* () {
+      const first = yield* seedLiveParent("ceiling-one");
+      const second = yield* seedLiveParent("ceiling-two");
+      const item = { workKey: "AB#102" };
+      for (let index = 0; index < 11; index++) {
+        yield* requestReview(first, `ceiling-${index}`, null, item);
+      }
+      const racing = yield* Effect.all(
+        [
+          Effect.result(requestReview(first, "ceiling-a", {}, item)),
+          Effect.result(requestReview(second, "ceiling-b", {}, item)),
+        ],
+        { concurrency: "unbounded" },
+      );
+      assert.deepEqual(racing.map((r) => r._tag).sort(), ["Failure", "Success"]);
+      const refused = yield* requestReview(
+        first,
+        "ceiling-replan",
+        { newPartReason: "Split it." },
+        item,
+      ).pipe(Effect.flip);
+      assert.equal(refused._tag, "OrchestratorDispatchError");
+      assert.include(
+        userFacingDispatchErrorMessage(refused) ?? "",
+        "AB#102 already started 12 delegates. Re-plan",
+      );
+      yield* requestReview(first, "ceiling-emergency", null, {
+        ...item,
+        capExemption: "broken_main",
+      });
+      yield* requestReview(second, "ceiling-other", null, { workKey: "AB#103" });
+    }),
+  );
+
   it.effect("start rounds 1 to 3, refuse round 4, and start a re-planned part at round 1", () =>
     Effect.gen(function* () {
       const parent = yield* seedLiveParent("review-limit");
@@ -1521,7 +1666,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     Effect.gen(function* () {
       const parent = yield* seedLiveParent("review-paused");
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      yield* requestLocalReview(parent, "paused", subject, undefined, "always");
+      yield* requestLocalReview(parent, "paused", subject, undefined, { completionWake: "always" });
       const { threadId, run } = yield* limitReviewer(parent, "paused", "paused");
       yield* orchestrator.dispatch({
         type: "message.dispatch",
