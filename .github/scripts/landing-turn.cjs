@@ -7636,18 +7636,6 @@ async function landRemote({
         status = earlier.status;
         return earlier;
       }
-      // A commit main holds is landed: no host lands it again. When main cannot be read here, the host's own
-      // landing finds it there.
-      const known = await mainCopyOf(
-        { cwd, remote, branch, tip, mainCallMs, after },
-        "before landing remotely",
-      );
-      if (known) {
-        if (known !== tip) await moveToLanded(cwd, known);
-        record.note({ stage: "already-on-main", head: known });
-        status = "landed";
-        return { status, commit: known, alreadyOnMain: true };
-      }
       const rawOriginUrl = git(cwd, ["remote", "get-url", remote], {
         allowFailure: true,
       }).stdout;
@@ -7667,6 +7655,18 @@ async function landRemote({
           rawOriginUrl ? "could not normalize local origin URL" : "missing local origin remote",
           "Fix this checkout's origin remote.",
         );
+      }
+      // A commit main holds is landed: no host lands it again. When main cannot be read here, the host's own
+      // landing finds it there.
+      const known = await mainCopyOf(
+        { cwd, remote, branch, tip, mainCallMs, after },
+        "before landing remotely",
+      );
+      if (known) {
+        if (known !== tip) await moveToLanded(cwd, known);
+        record.note({ stage: "already-on-main", head: known });
+        status = "landed";
+        return { status, commit: known, alreadyOnMain: true };
       }
       const effectiveProbe =
         probeHost ??
