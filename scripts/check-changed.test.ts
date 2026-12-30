@@ -518,7 +518,10 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
               ],
         );
         const expected =
-          attempts.map(report).join("") +
+          attempts
+            .filter((attempt) => platform !== "win32" || attempt.limit === 1)
+            .map(report)
+            .join("") +
           (landing
             ? "\ncheck:changed: a test group failed under the landing turn; the remaining groups were not run.\n"
             : "");
@@ -584,12 +587,22 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
               NodePath.join(version, "last-summary.json"),
               JSON.stringify({ tasks }),
             );
-            return { ok, output: "slept", slept: !ok };
+            return {
+              ok,
+              output: retry
+                ? "final"
+                : `stale\n${TEST_FILES_MARKER}{"packages/shared/a.test.ts":"passed"}\n`,
+              slept: !ok,
+            };
           }).pipe(Effect.orDie),
         ).pipe(
           Effect.provideService(Console.Console, { ...globalThis.console, log } as Console.Console),
         );
         assert.deepStrictEqual([runs, result.ok], [2, passes]);
+        expect(result.output).not.toContain("stale");
+        expect(extractCheckedTests(result.output, request.files).checkedTests.passed).toEqual([
+          "packages/shared/a.test.ts",
+        ]);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
