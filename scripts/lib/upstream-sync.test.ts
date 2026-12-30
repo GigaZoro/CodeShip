@@ -1280,9 +1280,9 @@ it("runs the scenarios the upstream merge added or changed before it lands", () 
   expect(verify).toContain(
     "`vp run scenarios --target web <files>` without `--pass-with-no-tests`",
   );
-  expect(verify).toContain("`node scripts/upstream-sync.ts check` (7a) scans every");
+  expect(verify).toContain("7a scans every `scripts/scenarios/*.e2e.ts`");
+  expect(verify).toContain("runs the added and changed scenarios before its test step");
   expect(verify).toContain("`node scripts/upstream-sync.ts suites <package dir>");
-  expect(verify).toContain("run 7d before 7a until AB#18564 lands");
   expect(land).toContain("7a to 7d pass");
 
   const skill = NodeFS.readFileSync(
@@ -1290,12 +1290,11 @@ it("runs the scenarios the upstream merge added or changed before it lands", () 
     "utf8",
   );
   const skillVerify = skill.slice(skill.indexOf("\n## 4. Translate and verify"));
-  expect(skillVerify).toContain("`node scripts/upstream-sync.ts scenarios`");
   expect(skillVerify).toContain(
-    "`vp run scenarios --target web <files>` without `--pass-with-no-tests`",
+    "runs the scenarios the merge added or changed before the long test step",
   );
+  expect(skillVerify).toContain("`vp run scenarios --target web <files>`");
   expect(skillVerify).toContain("`node scripts/upstream-sync.ts suites <package dir>");
-  expect(skillVerify).toContain("Run step 7d before 7a until AB#18564 lands");
   expect(skillVerify).not.toContain("`vp run check:changed --suites <package dir>");
 });
 
