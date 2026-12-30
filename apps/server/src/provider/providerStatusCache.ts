@@ -264,6 +264,7 @@ export const writeProviderStatusCache = (input: {
 }) => {
   const { updateState: _updateState, ...cacheableProvider } = input.provider;
   return writeFileStringAtomically({
+    replaces: "any",
     filePath: input.filePath,
     contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,
   });

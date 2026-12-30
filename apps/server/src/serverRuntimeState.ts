@@ -121,6 +121,7 @@ export const persistServerRuntimeState = (input: {
   readonly state: PersistedServerRuntimeState;
 }) =>
   writeFileStringAtomically({
+    replaces: "any",
     filePath: input.path,
     contents: `${JSON.stringify(input.state)}\n`,
   }).pipe(

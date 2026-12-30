@@ -132,6 +132,7 @@ const make = Effect.gen(function* () {
 
   const persist = Effect.fn("RepoCapTuner.persist")(function* () {
     yield* writeFileStringAtomically({
+      replaces: "any",
       filePath: statePath,
       contents: encodeStateFile({ version: 1, repos: Object.fromEntries(repos) }),
     }).pipe(

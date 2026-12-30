@@ -128,7 +128,7 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
   );
 
   const writeRuntimeFile = (filePath: string, contents: string) =>
-    writeFileStringAtomically({ filePath, contents }).pipe(
+    writeFileStringAtomically({ replaces: "any", filePath, contents }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
     );

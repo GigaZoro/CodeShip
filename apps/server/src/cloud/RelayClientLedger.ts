@@ -170,6 +170,7 @@ export const make = Effect.fn("RelayClientLedger.make")(function* (input: {
       }
       const entryPath = path.join(directory, `${pid}.json`);
       yield* writeFileStringAtomically({
+        replaces: "any",
         filePath: entryPath,
         contents: yield* encodeEntry({ version: 1, client, owner }),
       }).pipe(

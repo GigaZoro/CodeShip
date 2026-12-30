@@ -264,6 +264,7 @@ const writeDefaultTheme = Effect.fn(function* (input: {
     yield* writeFileStringAtomically({
       filePath: input.settingsPath,
       contents: `${contents}\n`,
+      replaces: "any",
     }).pipe(
       Effect.mapError(
         (cause) => new ThemeSettingsWriteError({ settingsPath: input.settingsPath, cause }),

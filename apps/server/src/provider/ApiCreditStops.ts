@@ -84,6 +84,6 @@ export const creditStopPublisher = Effect.gen(function* () {
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const filePath = path.join(stateDir, "providers", "claudeAgent", "credit-stops.json");
   return yield* makeCreditStopPublisher((contents) =>
-    writeFileStringAtomically({ filePath, contents, mode: 0o600 }),
+    writeFileStringAtomically({ replaces: "any", filePath, contents, mode: 0o600 }),
   );
 });

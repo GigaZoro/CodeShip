@@ -328,7 +328,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
         attempts,
         retryAtMillis: (yield* Clock.currentTimeMillis) + Duration.toMillis(delay),
       });
-      yield* writeFileStringAtomically({ filePath: recordPath, contents }).pipe(
+      yield* writeFileStringAtomically({ replaces: "any", filePath: recordPath, contents }).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
       );

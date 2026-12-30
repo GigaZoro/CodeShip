@@ -324,7 +324,12 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       return;
     }
     yield* fs.makeDirectory(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
-    yield* writeFileStringAtomically({ filePath: usageTokenPath, mode: 0o600, contents });
+    yield* writeFileStringAtomically({
+      replaces: "any",
+      filePath: usageTokenPath,
+      mode: 0o600,
+      contents,
+    });
   });
 
   const readUsage = Effect.fn("AntigravityUsageProbe.readUsage")(function* (key: CredentialKey) {

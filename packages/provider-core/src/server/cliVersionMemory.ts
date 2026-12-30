@@ -105,6 +105,7 @@ export const makeCliVersionMemory = Effect.fn("makeCliVersionMemory")(function* 
       version === null || version === onDisk
         ? Effect.void
         : writeFileStringAtomically({
+            replaces: "any",
             filePath,
             contents: `${JSON.stringify({ driver: instance.driver, version })}\n`,
           }).pipe(

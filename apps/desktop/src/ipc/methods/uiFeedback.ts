@@ -67,7 +67,7 @@ export const writeUiFeedbackExport = DesktopIpc.makeIpcMethod({
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const path = yield* Path.Path;
     const filePath = path.join(environment.stateDir, EXPORT_DIRECTORY, EXPORT_FILE_NAME);
-    yield* writeFileStringAtomically({ filePath, contents: markdown });
+    yield* writeFileStringAtomically({ replaces: "any", filePath, contents: markdown });
     return filePath;
   }),
 });

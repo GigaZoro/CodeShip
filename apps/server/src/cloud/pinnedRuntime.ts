@@ -946,6 +946,7 @@ export const repointPinnedRuntimeLauncher = Effect.fn("cloud.pinned_runtime.repo
     yield* (
       platform === "win32"
         ? writeFileStringAtomically({
+            replaces: "any",
             filePath: launcher,
             contents: `@echo off\r\n"${input.targetEntryPath}" %*`,
           })

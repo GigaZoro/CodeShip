@@ -434,7 +434,12 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
               "Antigravity finished sign-in but did not save it where T3.CodeShip reads it. Update T3.CodeShip, then sign in again.",
             )(new Error(`Expected ${tokenFileNames.join(" or ")}, found ${found.join(", ")}`));
           }
-          yield* writeFileStringAtomically({ filePath: selector, contents: id, mode: 0o600 });
+          yield* writeFileStringAtomically({
+            replaces: "any",
+            filePath: selector,
+            contents: id,
+            mode: 0o600,
+          });
           published = true;
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
@@ -841,6 +846,7 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
     }
     yield* linkAntigravityUserMcpServers(input, copies);
     yield* writeFileStringAtomically({
+      replaces: "any",
       filePath: manifestPath,
       contents: encodeRuleCopies(copies),
       mode: 0o600,
@@ -893,7 +899,12 @@ const linkAntigravityUserMcpServers = Effect.fn("linkAntigravityUserMcpServers")
       const source = yield* fs.readFileString(target);
       if (kind !== "managed" || mcp.current !== source) {
         if (kind === "symlink") yield* fs.remove(link);
-        yield* writeFileStringAtomically({ filePath: link, contents: source, mode: 0o600 });
+        yield* writeFileStringAtomically({
+          replaces: "any",
+          filePath: link,
+          contents: source,
+          mode: 0o600,
+        });
       }
       copies[mcpCopyKey] = yield* mcpFingerprint(source);
       return;
@@ -936,6 +947,7 @@ const carryOverAntigravitySignIn = Effect.fn("carryOverAntigravitySignIn")(funct
     );
     if (saved?.refresh_token === undefined) return;
     yield* writeFileStringAtomically({
+      replaces: "any",
       filePath,
       contents: encodeAntigravityCliToken(saved.refresh_token),
       mode: 0o600,

@@ -145,7 +145,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
   );
 
   const writePending = (contents: string) =>
-    writeFileStringAtomically({ filePath: pendingPath, contents }).pipe(
+    writeFileStringAtomically({ replaces: "any", filePath: pendingPath, contents }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
     );

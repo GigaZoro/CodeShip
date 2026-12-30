@@ -653,6 +653,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       yield* writeFileStringAtomically({
         filePath: config.settingsPath,
         contents: `{ "responseStreamingMode": "turn" }`,
+        replaces: "any",
       });
       yield* serverSettings.updateSettings({
         observability: { otlpTracesUrl: "http://localhost:4318/v1/traces" },
@@ -665,6 +666,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       yield* writeFileStringAtomically({
         filePath: config.settingsPath,
         contents: `{ "responseStreamingMode": "paragraph" }`,
+        replaces: "any",
       });
       const instanceId = ProviderInstanceId.make("acpRegistry_kilo");
       yield* serverSettings.updateProviderInstance({

@@ -374,7 +374,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       entryPath: hubTool.entryPath,
     }).pipe(
       Effect.flatMap((contents) =>
-        writeFileStringAtomically({ filePath: hubStatePath(), contents }),
+        writeFileStringAtomically({ replaces: "any", filePath: hubStatePath(), contents }),
       ),
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
