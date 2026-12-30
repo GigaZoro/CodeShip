@@ -907,6 +907,7 @@ export function cachedTestTasks(
   root = workspaceRoot,
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite loads this before dependency installation; tests supply the platform directly.
   platform: NodeJS.Platform = process.platform,
+  onGroup?: (task: string, group: readonly string[]) => void,
 ): Record<string, CachedTestTask> {
   const normalizedRoot = NodePath.resolve(root);
   const file = process.env[requestFile];
@@ -1060,6 +1061,7 @@ export function cachedTestTasks(
       }
     }
     for (const { group, task } of activeGroups) {
+      onGroup?.(task, group);
       const dependsOn: Array<string> = [];
       if (run !== undefined) dependsOn.push(runTask);
       dependsOn.push(...(prerequisites.get(task) ?? []));

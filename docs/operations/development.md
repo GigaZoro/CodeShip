@@ -96,6 +96,8 @@ Selected `node --test` suites and web scenarios run ahead of the Vitest step.
 If Vite+ interrupts an in-flight
 group after another group fails, the test step runs it again and reports failures across the full
 selection.
+A full check names failed tests when their groups finish and prints the full output once at the end of the step.
+A group waiting for a retry gets no early failure report.
 Set `CHECK_CHANGED_FAIL_FAST=1` (as every landing check does, including pre-wait and speculative checks) to stop remaining test groups and slow test steps at the first test failure while static checks still finish.
 Slot priority stays with the turn holder.
 A speculative check gets it when the turn arrives while it runs: the landing creates the file named by `CHECK_CHANGED_PROMOTION_FILE`.

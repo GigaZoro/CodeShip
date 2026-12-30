@@ -510,7 +510,13 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             .dependsOn! as Keys,
         );
         const printed: string[] = [];
-        const reports = attempts.map(report);
+        const reports = attempts.map((attempt) =>
+          landing || (platform === "win32" && attempt.limit > 1)
+            ? []
+            : [
+                `FAIL: ${attempt.tasks.find((task) => "Spawned" in (task.result as object))!.task_name}\n`,
+              ],
+        );
         const expected =
           attempts.map(report).join("") +
           (landing
@@ -524,7 +530,10 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           platform,
           (limit) =>
             Effect.gen(function* () {
-              assert.deepStrictEqual(printed, reports.slice(0, reports.length - attempts.length));
+              assert.deepStrictEqual(
+                printed,
+                reports.slice(0, reports.length - attempts.length).flat(),
+              );
               const attempt = attempts.shift()!;
               assert.strictEqual(limit, attempt.limit);
               const requested = JSON.parse(yield* fs.readFileString(requestFile));
@@ -539,6 +548,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             log: (line: string) => void printed.push(line + "\n"),
           } as Console.Console),
         );
+        assert.deepStrictEqual(printed, reports.flat());
         assert.deepStrictEqual(attempts, []);
         assert.deepStrictEqual(result, { ok: false, output: expected, cache: counts });
       }).pipe(Effect.provide(NodeServices.layer)),
@@ -581,6 +591,50 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         );
         assert.deepStrictEqual([runs, result.ok], [2, passes]);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("names settled failures once before continuing and keeps details for the end", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* slotDirectory;
+      const cache = NodePath.join(directory, "cache");
+      const version = NodePath.join(cache, "v18");
+      yield* fs.makeDirectory(version, { recursive: true });
+      const files = ["apps/server/a.test.ts", "apps/server/b.test.ts"];
+      const request = { files, groupSize: 1, uncached: [] };
+      const [a, b] = cachedTestTasks(JSON.stringify(request))["test-cache"]!.dependsOn! as Keys;
+      const printed: string[] = [];
+      const marker = (file: string) => formatTestFailureMarker({ file, name: "broken" });
+      const output = marker(files[0]!) + marker(files[0]!) + marker(files[1]!) + "details\n";
+      let first = true;
+      const result = yield* runTestGroups(
+        cache,
+        NodePath.join(directory, "request.json"),
+        request,
+        2,
+        "linux",
+        () =>
+          Effect.gen(function* () {
+            if (!first) {
+              assert.deepStrictEqual(printed, ["FAIL: apps/server/a.test.ts > broken"]);
+              return { ok: true, output: "" };
+            }
+            first = false;
+            yield* fs.writeFileString(
+              NodePath.join(version, "last-summary.json"),
+              JSON.stringify({ tasks: [failed(a, 1), failed(b, 137)] }),
+            );
+            return { ok: false, output };
+          }).pipe(Effect.orDie),
+      ).pipe(
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (line: string) => void printed.push(line),
+        } as Console.Console),
+      );
+      expect(result.output).toContain("details");
+      expect(result.output).not.toContain(marker(files[1]!));
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("fails a test group that failed while the machine stayed awake at once", () =>
