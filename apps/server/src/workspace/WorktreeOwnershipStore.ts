@@ -681,6 +681,14 @@ export interface WorktreeOwnershipStoreShape {
     { readonly reconciledCount: number; readonly workspaces: ReadonlyArray<WorkspaceRow> },
     WorktreeOwnershipError
   >;
+  /**
+   * The same for claims of this server that an earlier sweep could not give back. Only a sweep claims
+   * a release, one sweep runs at a time, and this may only run at its start.
+   */
+  readonly takeBackOwnReleasing: () => Effect.Effect<
+    ReadonlyArray<WorkspaceRow>,
+    WorktreeOwnershipError
+  >;
   readonly syncLiveOwnersFromProjection: () => Effect.Effect<
     { readonly syncedOwners: number; readonly removedOwners: number },
     WorktreeOwnershipError
@@ -1562,6 +1570,57 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
       );
     });
 
+    /** Ends claims whose removal is over. What they had begun decides where each one goes. */
+    const takeBackClaims = Effect.fn("WorktreeOwnershipStore.takeBackClaims")(function* (
+      rows: ReadonlyArray<RawWorkspaceRow>,
+      now: string,
+      origin: string,
+    ) {
+      const updated: Array<WorkspaceRow> = [];
+      for (const raw of rows) {
+        const row = mapWorkspaceRow(raw);
+        if (row.releaseStage === "withdrawing") {
+          yield* sql`
+            UPDATE workspaces
+            SET state = 'active',
+                release_stage = NULL,
+                release_epoch = NULL,
+                release_claim_token = NULL,
+                request_json = NULL,
+                hold_reason = NULL,
+                queued_at = NULL,
+                updated_at = ${now}
+            WHERE id = ${row.id}
+          `;
+        } else if (row.releaseStage === "reconciling") {
+          yield* sql`
+            UPDATE workspaces
+            SET state = 'active',
+                release_stage = 'queued',
+                release_epoch = NULL,
+                release_claim_token = NULL,
+                hold_reason = ${`Recovered stale reconciling state from ${origin}`},
+                updated_at = ${now}
+            WHERE id = ${row.id}
+          `;
+        } else {
+          yield* sql`
+            UPDATE workspaces
+            SET state = 'quarantined',
+                release_stage = 'releasing',
+                release_epoch = NULL,
+                release_claim_token = NULL,
+                hold_reason = ${`Recovered stale releasing state from ${origin}`},
+                updated_at = ${now}
+            WHERE id = ${row.id}
+          `;
+        }
+        const next = yield* selectWorkspaceByPath(row.canonicalPath);
+        if (next) updated.push(next);
+      }
+      return updated;
+    });
+
     const reconcileStaleReleasing: WorktreeOwnershipStoreShape["reconcileStaleReleasing"] =
       Effect.fn("WorktreeOwnershipStore.reconcileStaleReleasing")(function* () {
         return yield* sql
@@ -1573,48 +1632,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                 WHERE state = 'releasing'
                   AND (release_epoch IS NULL OR release_epoch <> ${bootEpoch} OR release_claim_token IS NULL)
               `;
-              const updated: Array<WorkspaceRow> = [];
-              for (const raw of stale) {
-                const row = mapWorkspaceRow(raw);
-                if (row.releaseStage === "withdrawing") {
-                  yield* sql`
-                    UPDATE workspaces
-                    SET state = 'active',
-                        release_stage = NULL,
-                        release_epoch = NULL,
-                        release_claim_token = NULL,
-                        request_json = NULL,
-                        hold_reason = NULL,
-                        queued_at = NULL,
-                        updated_at = ${now}
-                    WHERE id = ${row.id}
-                  `;
-                } else if (row.releaseStage === "reconciling") {
-                  yield* sql`
-                    UPDATE workspaces
-                    SET state = 'active',
-                        release_stage = 'queued',
-                        release_epoch = NULL,
-                        release_claim_token = NULL,
-                        hold_reason = 'Recovered stale reconciling state from prior server boot epoch',
-                        updated_at = ${now}
-                    WHERE id = ${row.id}
-                  `;
-                } else {
-                  yield* sql`
-                    UPDATE workspaces
-                    SET state = 'quarantined',
-                        release_stage = 'releasing',
-                        release_epoch = NULL,
-                        release_claim_token = NULL,
-                        hold_reason = 'Recovered stale releasing state from prior server boot epoch',
-                        updated_at = ${now}
-                    WHERE id = ${row.id}
-                  `;
-                }
-                const next = yield* selectWorkspaceByPath(row.canonicalPath);
-                if (next) updated.push(next);
-              }
+              const updated = yield* takeBackClaims(stale, now, "prior server boot epoch");
               // Only pre-write preparation claims can be cleared blindly at startup; a running
               // setup claim carries OS process evidence so the next attempt verifies it stopped.
               const interrupted = yield* sql<RawWorkspaceRow>`
@@ -1631,6 +1649,21 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
           )
           .pipe(Effect.mapError(wrapSqlError("reconcileStaleReleasing")));
       });
+
+    const takeBackOwnReleasing: WorktreeOwnershipStoreShape["takeBackOwnReleasing"] = Effect.fn(
+      "WorktreeOwnershipStore.takeBackOwnReleasing",
+    )(function* () {
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const own = yield* sql<RawWorkspaceRow>`
+              SELECT * FROM workspaces WHERE state = 'releasing' AND release_epoch = ${bootEpoch}
+            `;
+            return yield* takeBackClaims(own, yield* nowIso, "an earlier sweep");
+          }),
+        )
+        .pipe(Effect.mapError(wrapSqlError("takeBackOwnReleasing")));
+    });
 
     const verifyProjection = Effect.fn("WorktreeOwnershipStore.verifyProjection")(function* () {
       const invalid = yield* sql`
@@ -1880,6 +1913,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
       rememberBackup,
       listBackups,
       reconcileStaleReleasing,
+      takeBackOwnReleasing,
       syncLiveOwnersFromProjection,
       syncWorkspaceOwnersFromProjection,
       readRecoveryBreaker,
@@ -1916,6 +1950,7 @@ export const layer = Layer.effect(
       quarantineRelease: () => blocked,
       withdrawRelease: () => blocked,
       setReleaseStage: () => blocked,
+      takeBackOwnReleasing: () => blocked,
     } satisfies WorktreeOwnershipStoreShape;
   }),
 );
