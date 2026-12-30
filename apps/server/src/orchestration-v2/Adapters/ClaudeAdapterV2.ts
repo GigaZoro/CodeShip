@@ -7037,8 +7037,9 @@ interface ActiveClaudeTurnContext {
   // Set as finalization starts: a steer admitted later would stay pending
   // forever, so it fails and the orchestrator follows up instead.
   steersClosed: boolean;
+  // Only the open native segment can still receive cumulative stream updates.
+  segmentUsage: ClaudeSegmentUsage;
   // The final result omits earlier native segments ended by steers or by a background wait.
-  readonly segmentUsage: ClaudeSegmentUsage;
   readonly priorSegmentUsage: Array<ReturnType<ClaudeSegmentUsage["usageFor"]>>;
   priorSegmentLedgerUsage: ClaudeLedgerUsage | undefined;
   readonly rootModels: Set<string>;
@@ -7070,7 +7071,9 @@ interface ActiveClaudeTurnContext {
   readonly steerUuids: Set<string>;
   // A completed result whose turn stays open while Claude still holds a steer; it settles the
   // turn if Claude drops that steer instead of starting it.
-  heldResult: SDKResultMessage | undefined;
+  heldResult:
+    | { readonly result: SDKResultMessage; readonly segment: ClaudeSegmentUsage }
+    | undefined;
   // Claude can run another model than requested, such as when an organization disallows it.
   executedModel: string | undefined;
 }
@@ -12111,21 +12114,26 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             status,
           });
 
-        const finishSegment = (context: ActiveClaudeTurnContext, result: SDKResultMessage) => {
+        const closeSegment = (context: ActiveClaudeTurnContext, result: SDKResultMessage) => {
+          const segment = context.segmentUsage;
+          context.segmentUsage = new ClaudeSegmentUsage();
+          context.streamUsage = null;
+          return { result, segment };
+        };
+
+        const addPriorSegment = (
+          context: ActiveClaudeTurnContext,
+          { result, segment }: ReturnType<typeof closeSegment>,
+        ) => {
           context.priorSegmentUsage.push(
-            context.segmentUsage.usageFor(
-              result.usage,
-              terminalStatusFromResult(result) === "completed",
-            ),
+            segment.usageFor(result, terminalStatusFromResult(result)),
           );
-          context.segmentUsage.clear();
           context.priorSegmentLedgerUsage = addClaudeLedgerUsage(
             context.priorSegmentLedgerUsage,
             resultLedgerUsage.get(result),
           );
         };
 
-        // A held result's usage joins the steered segments once another result settles the turn.
         const absorbHeldResult = (context: ActiveClaudeTurnContext) => {
           if (context.heldResult === undefined) return;
           const { assistant } = context;
@@ -12136,7 +12144,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
             assistant.fallbackText = "";
           }
-          finishSegment(context, context.heldResult);
+          addPriorSegment(context, context.heldResult);
           context.heldResult = undefined;
         };
 
@@ -12188,7 +12196,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               context,
               status: "completed",
               completedAt: yield* DateTime.now,
-              result: context.heldResult,
+              result: context.heldResult.result,
             });
           }
         });
@@ -12203,6 +12211,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly failure?: OrchestrationV2ProviderFailure;
           readonly threadDisposition?: "reusable" | "broken";
           readonly result?: SDKResultMessage;
+          readonly noNativeTurn?: true;
           readonly preserveBackgroundWork?: true;
           /** The process ends with this turn, so the tasks it still runs are reported as lost. */
           readonly lostTasks?: ClaudeProcessLoss;
@@ -12470,7 +12479,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   failure: null,
                   threadDisposition,
                 };
-          const usageResult = input.result ?? input.context.heldResult;
+          const held = input.context.heldResult;
+          if (held !== undefined && input.result !== held.result && !input.noNativeTurn) {
+            addPriorSegment(input.context, held);
+            input.context.heldResult = undefined;
+          }
+          const segment = input.context.heldResult?.segment ?? input.context.segmentUsage;
+          const ledger =
+            input.result !== undefined
+              ? addClaudeLedgerUsage(
+                  input.context.priorSegmentLedgerUsage,
+                  resultLedgerUsage.get(input.result),
+                )
+              : segment.isEmpty
+                ? input.context.priorSegmentLedgerUsage
+                : undefined;
           yield* Effect.all(
             [
               emitProviderEvent({
@@ -12483,23 +12506,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     completedAt: input.completedAt,
                   }),
                   turnTokenUsage: normalizeClaudeTurnTokenUsage(
-                    usageResult,
+                    input.result,
                     input.context.subagentsByTaskId.size > 0 ||
                       input.context.subagentsByToolUseId.size > 0,
                     input.status,
-                    input.context.priorSegmentUsage,
-                    {
-                      segment: input.context.segmentUsage,
-                      rootModels: input.context.rootModels,
-                      ...(usageResult === undefined
-                        ? {}
-                        : {
-                            ledger: addClaudeLedgerUsage(
-                              input.context.priorSegmentLedgerUsage,
-                              resultLedgerUsage.get(usageResult),
-                            ),
-                          }),
-                    },
+                    input.noNativeTurn ? [] : input.context.priorSegmentUsage,
+                    input.noNativeTurn
+                      ? {}
+                      : { segment, rootModels: input.context.rootModels, ledger },
                   ),
                 },
               }),
@@ -12709,6 +12723,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             interrupted:
               closedQuery.stopping ||
               (yield* Ref.get(interruptedTurns)).has(context.providerTurnId),
+          });
+        });
+
+        // A continuation can replay another run's output without owning its native turn.
+        const completeWithoutNativeTurn = Effect.fnUntraced(function* (
+          context: ActiveClaudeTurnContext,
+        ) {
+          yield* finalizeActiveTurn({
+            context,
+            status: "completed",
+            completedAt: yield* DateTime.now,
+            noNativeTurn: true,
           });
         });
 
@@ -15462,7 +15488,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   completedAt,
                 });
               }
-              finishSegment(context, message);
+              addPriorSegment(context, closeSegment(context, message));
               return;
             }
             yield* Ref.update(steeredTurns, (current) => {
@@ -15631,7 +15657,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               !ownsReport &&
               (successful || wait.report !== null || !ownsLatestInput)
             ) {
-              finishSegment(context, message);
+              addPriorSegment(context, closeSegment(context, message));
               const legacyRootResult =
                 echoed.length === 0 &&
                 (wait.latestSteerUuid === null || wait.rootStartedUuid === wait.latestSteerUuid) &&
@@ -15683,7 +15709,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               context.pendingSteers.size > 0 &&
               echoed.length > 0
             ) {
-              context.heldResult = message;
+              context.heldResult = closeSegment(context, message);
               // Claude ended its native turn on this reply; the run continues only for the steer.
               const answer = context.assistant.lastReply;
               if (answer !== null) {
@@ -15877,6 +15903,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             () => context.gatedFramesBeforeEcho,
           );
 
+        const discardForeignResult = (
+          context: ActiveClaudeTurnContext | null,
+          message: SDKResultMessage,
+        ) => {
+          // A zero-turn notification can arrive in the middle of the prompt's own stream.
+          if (context === null || message.num_turns === 0) return;
+          context.segmentUsage.clear();
+          context.streamUsage = null;
+        };
+
         const handleSdkMessage = Effect.fnUntraced(function* (input: {
           readonly query: ClaudeAgentSdkQuerySession;
           readonly message: SDKMessage;
@@ -15937,6 +15973,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 (echoed.length > 0 &&
                   echoed.every((id) => liveQuery.discardedTaskReportUuids.has(id)))
               ) {
+                if (message.type === "result") discardForeignResult(context, message);
                 return;
               }
               if (
@@ -15958,6 +15995,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ) {
                   // A timed-out report may still deliver its anonymous reply before the next prompt starts.
                   if (message.type === "result") {
+                    discardForeignResult(context, message);
                     liveQuery.unresolvedTaskReportUuid = null;
                     yield* watchUnattributedPrompt(context, liveQuery);
                   }
@@ -15990,8 +16028,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     discarded !== "after_current" &&
                     isClaudeTaskNotificationOriginResult(message) &&
                     echoed.length === 0
-                  )
+                  ) {
+                    discardForeignResult(context, message);
                     return;
+                  }
                 }
               } else if (discarded === "after_current") {
                 if (message.type === "result")
@@ -16005,6 +16045,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                         message.origin.subkind === undefined))))
               ) {
                 if (message.type === "result") {
+                  discardForeignResult(context, message);
                   liveQuery.discardedIdleWake =
                     discarded.queued > 0 ? queuedClaudeDiscardedWake(discarded.queued - 1) : null;
                   if (context !== null) yield* watchUnattributedPrompt(context, liveQuery);
@@ -16159,6 +16200,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               });
               yield* finalizeActiveTurn({
                 context,
+                noNativeTurn: true,
                 status: "failed",
                 completedAt: yield* DateTime.now,
                 failure: makeProviderFailure({
@@ -16215,7 +16257,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               return;
             }
-            // Foreign output already streamed; exclude its result so only the prompt's own echoing result settles the turn.
+            // In result-only and acknowledged modes the foreign output already streamed.
+            discardForeignResult(context, message);
             if (isClaudeTaskNotificationOriginResult(message)) {
               yield* clearDeliveredWakeReports(liveQuery.nativeThreadId);
             }
@@ -18725,8 +18768,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 if (!leavesLaterWake) yield* forgetAbsorbedWake(nativeThreadId);
                 if (drained.length === 0) {
                   if (turnInput.resume) return;
-                  const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                  yield* completeWithoutNativeTurn(context);
                   return;
                 }
                 // Replay results last to avoid rebuffering later frames. An empty turn's result must not settle a newer running turn.
@@ -18794,14 +18836,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     providerTurnId: context.providerTurnId,
                     nativeThreadId,
                   });
-                  const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                  yield* completeWithoutNativeTurn(context);
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
                   return;
                 }
                 if (wakeAbsorbed || (hasOpaqueTaskNotification && !context.nativeWakeStarted)) {
-                  const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                  yield* completeWithoutNativeTurn(context);
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
                 } else if (!context.nativeWakeStarted && !turnInput.resume) {
                   yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
@@ -18823,8 +18863,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                               nativeThreadId,
                             },
                           );
-                          const completedAt = yield* DateTime.now;
-                          yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                          yield* completeWithoutNativeTurn(context);
                         }),
                       ),
                     ),
@@ -18854,8 +18893,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                           nativeThreadId,
                           turnOpened: context.nativeWakeStarted,
                         });
-                        const completedAt = yield* DateTime.now;
-                        yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                        yield* completeWithoutNativeTurn(context);
                         return false;
                       }),
                     ),

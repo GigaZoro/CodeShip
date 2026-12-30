@@ -53,6 +53,12 @@ function hasPositiveUsage(usage: Record<string, unknown> | undefined): boolean {
   return BILLED_USAGE_FIELDS.some((field) => (finiteNonNegativeInteger(usage?.[field]) ?? 0) > 0);
 }
 
+interface ClaudeUsageResult {
+  readonly subtype: SDKResultMessage["subtype"];
+  readonly usage?: unknown;
+  readonly local_command?: unknown;
+}
+
 // A block snapshot has its own uuid, but shares the API message id with the stream and other blocks.
 export class ClaudeSegmentUsage {
   private readonly requests = new Map<
@@ -91,15 +97,20 @@ export class ClaudeSegmentUsage {
     this.requests.set(id, counts);
   }
 
-  usageFor(resultUsage: unknown, successful: boolean) {
-    const usage = resultUsage as Record<string, unknown> | undefined;
+  usageFor(result: ClaudeUsageResult | undefined, status: RuntimeTurnState) {
+    const usage = result?.usage as Record<string, unknown> | undefined;
     if (
-      successful &&
+      result?.subtype === "success" &&
+      status === "completed" &&
       BILLED_USAGE_FIELDS.some((field) => finiteNonNegativeInteger(usage?.[field]) !== undefined)
     )
       return usage;
     if (hasPositiveUsage(usage)) return usage;
     return withEarlierSegmentUsage({}, [...this.requests.values()]);
+  }
+
+  get isEmpty() {
+    return this.requests.size === 0;
   }
 
   clear() {
@@ -191,13 +202,7 @@ export interface ClaudeTurnObservations {
 }
 
 export function normalizeClaudeTurnTokenUsage(
-  result:
-    | {
-        readonly subtype: SDKResultMessage["subtype"];
-        readonly usage?: unknown;
-        readonly local_command?: unknown;
-      }
-    | undefined,
+  result: ClaudeUsageResult | undefined,
   hasSubagents: boolean,
   terminalStatus: RuntimeTurnState,
   earlierSegmentUsage: ReadonlyArray<unknown> = [],
@@ -213,7 +218,7 @@ export function normalizeClaudeTurnTokenUsage(
   };
   const finalUsage = result?.usage as Record<string, unknown> | undefined;
   const successful = result?.subtype === "success" && terminalStatus === "completed";
-  const currentUsage = observed.segment?.usageFor(finalUsage, successful) ?? finalUsage;
+  const currentUsage = observed.segment?.usageFor(result, terminalStatus) ?? finalUsage;
   const usage = withEarlierSegmentUsage(currentUsage ?? {}, earlierSegmentUsage);
   const uncachedInputTokens = finiteNonNegativeInteger(usage.input_tokens);
   const cachedInputTokens = finiteNonNegativeInteger(usage.cache_read_input_tokens);

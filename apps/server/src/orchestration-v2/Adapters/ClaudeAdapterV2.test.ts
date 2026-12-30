@@ -17343,6 +17343,197 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     cache_read_input_tokens: 0,
   };
 
+  const settledUsage = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
+    events.flatMap((event) =>
+      event.type === "provider_turn.updated" && event.providerTurn.status !== "running"
+        ? [event.providerTurn.turnTokenUsage]
+        : [],
+    );
+
+  it.effect.each(["interrupt", "query exit", "cancel", "empty", "dropped"] as const)(
+    "counts a held Claude result once on %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (messages) => Queue.shutdown(messages),
+        });
+        const attemptId = RunAttemptId.make("attempt-held-usage");
+        const input = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId,
+          text: "Build.",
+          attachments: [],
+        });
+        const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          nativeTurnId: `turn:${attemptId}`,
+        });
+        yield* harness.runtime.startTurn(input);
+        yield* harness.runtime.steerTurn({
+          threadId: harness.threadId,
+          runId: input.runId,
+          providerThread: harness.providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("steer-held-usage"),
+            text: "Test too.",
+            attachments: [],
+          },
+        });
+        yield* harness.offerAndWait(
+          usageSnapshotFrame("build", "build-snapshot", {
+            ...zeroUsage,
+            input_tokens: 90,
+            output_tokens: 9,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...makeResultFrame({
+              uuid: "build-result",
+              result: "Built.",
+              modelUsage: {
+                "claude-sonnet-4-6": {
+                  inputTokens: 115,
+                  outputTokens: 15,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                  webSearchRequests: 0,
+                  costUSD: 0,
+                  contextWindow: 200_000,
+                  maxOutputTokens: 32_000,
+                },
+              },
+              usage: { ...zeroUsage, input_tokens: 100, output_tokens: 10 },
+            }),
+            user_message_uuid: harness.promptUuid(0),
+          }),
+        );
+        const second = scenario !== "empty" && scenario !== "dropped";
+        if (second) {
+          yield* harness.offerAndWait(
+            usageSnapshotFrame("test", "test-snapshot", {
+              ...zeroUsage,
+              input_tokens: 200,
+              output_tokens: 20,
+            }),
+          );
+        }
+        if (scenario === "dropped") {
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "command_lifecycle",
+              command_uuid: harness.promptUuid(1),
+              state: "cancelled",
+              uuid: "dropped-steer",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+        } else if (scenario === "cancel") {
+          yield* harness.offerAndWait(
+            makeResultFrame({
+              uuid: "test-result",
+              result: "",
+              subtype: "error_during_execution",
+              isError: true,
+              errors: ["Cancelled"],
+              usage: zeroUsage,
+            }),
+          );
+        } else if (scenario === "query exit") {
+          yield* Queue.shutdown(harness.sdkMessages);
+        } else {
+          yield* harness.runtime.interruptTurn({
+            providerThread: harness.providerThread,
+            providerTurnId,
+          });
+        }
+        yield* harness.awaitTerminal(1);
+        const usage = settledUsage(harness.events).at(-1);
+        assert.deepEqual(
+          usage?.otherUsage,
+          second ? undefined : { inputTokens: 15, outputTokens: 5 },
+        );
+        assert.deepInclude(usage, {
+          usageStatus: scenario === "dropped" ? "complete" : "partial",
+          inputTokens: second ? 300 : 100,
+          outputTokens: second ? 30 : 10,
+        });
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "excludes a foreign wake result and its stream when stopped before the prompt starts",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (messages) => Queue.shutdown(messages),
+        });
+        const attemptId = RunAttemptId.make("attempt-foreign-usage");
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId,
+            text: "Build.",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "command_lifecycle",
+            command_uuid: harness.promptUuid(0),
+            state: "queued",
+            uuid: "queued-build",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        const usage = { ...zeroUsage, input_tokens: 700, output_tokens: 70 };
+        yield* harness.offerAndWait(usageSnapshotFrame("foreign", "foreign-snapshot", usage));
+        yield* harness.offerAndWait(
+          makeResultFrame({
+            uuid: "foreign-result",
+            result: "Background build done.",
+            origin: { kind: "task-notification" },
+            usage,
+          }),
+        );
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeTurnId: `turn:${attemptId}`,
+          }),
+        });
+        yield* harness.awaitTerminal(1);
+        assert.equal(harness.terminalEvents()[0]?.status, "interrupted");
+        assert.equal(settledUsage(harness.events).at(-1)?.usageStatus, "unavailable");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect.each(["interrupted", "cancelled", "early cancel", "midstream"] as const)(
     "reports observed Claude usage on %s",
     (scenario) =>
@@ -24454,6 +24645,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           attachments: [],
         }),
       );
+      yield* harness.offerAndWait(wakeAssistant);
       yield* Queue.offer(
         harness.sdkMessages,
         claudeSdkFrame({
@@ -24470,6 +24662,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       if (terminal?.status !== "failed") return;
       assert.equal(terminal.threadDisposition, "reusable");
       assert.include(terminal.failure.message, "never started a turn");
+      assert.equal(settledUsage(harness.events).at(-1)?.usageStatus, "unavailable");
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -27869,6 +28062,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       yield* harness.awaitTerminal(3);
       assert.equal(harness.terminalEvents()[2]?.status, "completed");
+      assert.equal(settledUsage(harness.events).at(-1)?.usageStatus, "unavailable");
       assert.isTrue(
         harness.events.some(
           (event) => event.type === "message.updated" && event.message.text === WAKE_ASSISTANT_TEXT,
@@ -38293,6 +38487,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* Queue.offer(harness.sdkMessages, turnOneResult);
         yield* Queue.offer(harness.sdkMessages, wakeNotification);
         yield* Queue.offer(harness.sdkMessages, wakeTurnInit);
+        yield* harness.offerAndWait(
+          usageSnapshotFrame("wake-start", "wake-snapshot", {
+            ...zeroUsage,
+            input_tokens: 700,
+            output_tokens: 70,
+          }),
+        );
         yield* harness.awaitTerminal(1);
         yield* harness.awaitContinuation(1);
 
@@ -38326,6 +38527,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           claudeSdkFrame({
             ...makeResultFrame({
               uuid: "00000000-0000-4000-8000-000000000a04",
+              usage: { ...zeroUsage, input_tokens: 900, output_tokens: 90 },
               result: WAKE_RESULT_TEXT,
               origin: { kind: "task-notification" },
             }),
@@ -38353,6 +38555,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.lengthOf(harness.offeredMessages, 3);
         yield* harness.awaitTerminal(3);
         assert.equal(harness.terminalEvents()[2]?.status, "completed");
+        const usage = settledUsage(harness.events);
+        assert.deepInclude(usage[1], {
+          usageStatus: "complete",
+          inputTokens: 900,
+          outputTokens: 90,
+        });
+        assert.equal(usage[2]?.usageStatus, "unavailable");
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

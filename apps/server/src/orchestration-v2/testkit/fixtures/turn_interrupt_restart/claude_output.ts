@@ -131,11 +131,12 @@ export function assertTurnInterruptRestartClaudeOutput(
     projection.providerTurns.map((turn) => [
       turn.turnTokenUsage?.usageStatus,
       turn.turnTokenUsage?.inputTokens,
+      turn.turnTokenUsage?.outputTokens,
       turn.turnTokenUsage?.otherUsage,
     ]),
     [
-      ["partial", 144_665, undefined],
-      ["complete", 145_073, undefined],
+      ["partial", 144_665, 138, undefined],
+      ["complete", 145_073, 14, undefined],
     ],
   );
 }
