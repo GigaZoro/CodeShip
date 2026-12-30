@@ -30,6 +30,17 @@ const REMOTE_FALLBACKS = Object.freeze([
   "invalid-output",
 ]);
 
+/** Why a queued landing checked nothing early against the holder's candidate, for the last candidate it saw. */
+const SPECULATIVE_SKIPS = Object.freeze([
+  "sync-lease",
+  "head-moved",
+  "wait-ended",
+  "fetch-failed",
+  "already-contained",
+  "no-slot",
+  "rebase-failed",
+]);
+
 /**
  * The step a landing that did not land failed at: a check:changed step's kind, or the landing's own step. A fixed set,
  * because a step's name can carry a path (`suite apps/server`).
@@ -271,6 +282,7 @@ function startLandingRecord({ now, clock, carried }) {
     stage: "before-wait",
     releaseConfirmed: null,
     speculativeReused: null,
+    speculativeSkipped: null,
     reusedChecks: null,
     remote: null,
     remoteFallback: null,
@@ -337,10 +349,9 @@ function startLandingRecord({ now, clock, carried }) {
       }
     },
     /**
-     * Fields `write` records; unset ones are null. `stage` is "before-wait", "waiting", "under-turn", "remote" or
-     * "already-on-main" (found on main, nothing pushed), `reusedChecks` the stages an earlier pass covered, `remote` never a
-     * host name or path, `remoteFallback` one of REMOTE_FALLBACKS, `failedSteps` and `windowsFailures` what failed,
-     * `conflictFiles` repository-relative paths, `failedStep` and `failedGroupHash` the latest failed check (`checkFailureOf`).
+     * Fields `write` records; unset ones are null. `stage` "already-on-main" pushed nothing, `reusedChecks` names stages
+     * an earlier pass covered, `remoteFallback` and `speculativeSkipped` take the reasons listed above, `conflictFiles`
+     * repository-relative paths, `failedStep` and `failedGroupHash` the latest failure. `remote` never holds a host or path.
      */
     note: (values) => Object.assign(fields, values),
     /** Adds `count` to the `key` of tally `name` (TALLIES); anything else is dropped. */
@@ -390,6 +401,9 @@ function startLandingRecord({ now, clock, carried }) {
           stage,
           releaseConfirmed,
           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),
+          ...(SPECULATIVE_SKIPS.includes(fields.speculativeSkipped)
+            ? { speculativeSkipped: fields.speculativeSkipped }
+            : {}),
           ...(typeof remote === "boolean" ? { remote } : {}),
           ...(REMOTE_FALLBACKS.includes(fields.remoteFallback)
             ? { remoteFallback: fields.remoteFallback }
@@ -467,17 +481,22 @@ function failedChecksOf(gitDir, tree, base) {
   return failures;
 }
 
-const passFile = (gitDir, tree, base) =>
-  path.join(gitDir, RECORDS_FOLDER, PASSES_FOLDER, `${tree}.${base}`);
+const passFile = (gitDir, tree, base, check) =>
+  path.join(
+    gitDir,
+    RECORDS_FOLDER,
+    PASSES_FOLDER,
+    [tree, base, ...(check ? [check] : [])].join("."),
+  );
 
 /**
- * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. Only landings write these, so
- * a note means the check read a private checkout, which a `vp run check:changed` in a worktree does not.
- * It never throws: without the note the next landing checks again.
+ * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. `check` names one other than
+ * check:changed ("windows"). Only landings write these, so a note means the check read a private checkout, which a
+ * `vp run check:changed` in a worktree does not. It never throws: without the note the next landing checks again.
  */
-function recordLandingPass(gitDir, tree, base) {
+function recordLandingPass(gitDir, tree, base, check) {
   try {
-    const file = passFile(gitDir(), tree, base);
+    const file = passFile(gitDir(), tree, base, check);
     const folder = path.dirname(file);
     fs.mkdirSync(folder, { recursive: true });
     for (const name of fs.readdirSync(folder)) {
@@ -492,9 +511,9 @@ function recordLandingPass(gitDir, tree, base) {
 }
 
 /** Whether a landing's check passed for `tree` against `base` within the last day. */
-function landingPassed(gitDir, tree, base) {
+function landingPassed(gitDir, tree, base, check) {
   try {
-    const stat = fs.statSync(passFile(gitDir(), tree, base), { throwIfNoEntry: false });
+    const stat = fs.statSync(passFile(gitDir(), tree, base, check), { throwIfNoEntry: false });
     return stat !== undefined && Date.now() - stat.mtimeMs <= PASS_TTL_MS;
   } catch (error) {
     warn("read the earlier passes", error);

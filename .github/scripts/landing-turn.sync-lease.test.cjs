@@ -780,6 +780,7 @@ test("a sync lease prevents a new speculative check and aborts an active one whi
       assert.equal(result2.status, "sync-lease");
       assert.equal(specChecks, 0);
       assert.equal((await spec2Settled.promise).checkingStarted, false);
+      assert.equal(readLandings(lander2, git).at(-1).speculativeSkipped, "sync-lease");
     } finally {
       releaseHolder?.resolve();
       releaseHolder2?.resolve();

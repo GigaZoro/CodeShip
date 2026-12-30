@@ -2,6 +2,31 @@
 // remote (refs/heads/landing-lease/main) and renews it while it holds the turn, so a dead lander frees main within
 // LEASE_TTL_MS; under the turn it checks again only if main moved. Main moves only in the atomic push that gives back
 // the lander's lease commit. Others wait in a first-come, first-served queue; the pre-push hook (`verify`) checks too.
+const LANDING_COMMANDS = ["land", "land-rebased"];
+const REMOTE_WORKER_ENV = "T3_LANDING_REMOTE_WORKER";
+
+/**
+ * Reports a landing that ended with `code`. The initiating host owns the command receipt, even when the worker dies
+ * before printing a result.
+ */
+function reportLandingEnd(code, outcome) {
+  if (code === 0 || process.env[REMOTE_WORKER_ENV] === "1") return;
+  if (!LANDING_COMMANDS.includes(process.argv[2])) return;
+  require("./required-operation.cjs").reportRequiredOutcome("landing", code, undefined, {
+    outcome,
+  });
+}
+
+if (require.main === module) {
+  const wrongNode = require("./pinned-node.cjs").usePinnedNode();
+  // Only a landing stops: it would fail part way, while a push hook or a status read on this Node can still answer.
+  if (wrongNode !== null && LANDING_COMMANDS.includes(process.argv[2])) {
+    console.error(`landing: ${wrongNode}`);
+    reportLandingEnd(1);
+    process.exit(1);
+  }
+}
+
 const { spawn, spawnSync } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -109,7 +134,6 @@ const TURN_ENV = "T3_LANDING_TURN";
 const RECORD_ENV = "T3_LANDING_RECORD";
 const REMOTE_HOST_ENV = "T3_LANDING_REMOTE_HOST";
 const REMOTE_DIR_ENV = "T3_LANDING_REMOTE_DIR";
-const REMOTE_WORKER_ENV = "T3_LANDING_REMOTE_WORKER";
 const REMOTE_HOST_GIT_CONFIG = "t3.landingRemoteHost";
 const REMOTE_DIR_GIT_CONFIG = "t3.landingRemoteDir";
 const REMOTE_HOST_RE = /^[A-Za-z0-9._@%+\-[\]:]+$/;
@@ -367,7 +391,7 @@ async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal }) {
     const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
     if (result.ok) return result;
     if (!result.timedOut || awakeClock() - started >= timeoutMs) {
-      throw new Error(`git ${args[0]} failed: ${result.stderr}`);
+      throw new RemoteFailure(`git ${args[0]} failed: ${result.stderr}`);
     }
   }
 }
@@ -377,6 +401,41 @@ async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal }) {
  * local setting that fails every call. A failed step that does not reach origin ends the wait at once.
  */
 class RemoteFailure extends Error {}
+
+/** Waits `ms`, or until `signal` aborts. */
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * `read`, tried again while origin fails, as `acquire` does: for `failingMs` of `awakeClock` from the first try. The
+ * reads that hours of passed checks rest on go through it, so one stalled answer does not throw them away.
+ */
+async function readPastFailures(
+  read,
+  { failingMs = FAILING_MS, pollMs = POLL_MS, awakeClock = awakeNow, signal },
+) {
+  const started = awakeClock();
+  for (let first = true; ; first = false) {
+    try {
+      return await read();
+    } catch (error) {
+      const spent = signal?.aborted || awakeClock() - started >= failingMs;
+      if (!(error instanceof RemoteFailure) || spent) throw error;
+      if (first) process.stderr.write(`landing: ${error.message}\nTrying again.\n`);
+    }
+    await sleepAbortable(pollMs, signal);
+  }
+}
 
 /** One call to origin, bounded by `callMs`. */
 function remoteGit(cwd, args, callMs, { allowFailure = false } = {}) {
@@ -1297,13 +1356,14 @@ async function runWithTurn(
    * origin, other landers may move main on before this one reads it.
    */
   const mainHolds = async (branch, candidate) => {
-    const tip = remoteRef(options, `refs/heads/${branch}`);
+    const ref = `refs/heads/${branch}`;
+    const patience = { failingMs: options.failingMs, pollMs: options.pollMs, awakeClock };
+    const refs = await readPastFailures(() => remoteRefsAsync(options, [ref]), patience);
+    const tip = refs.get(ref) ?? null;
     if (tip === null || tip === candidate) return tip === candidate;
-    await fetchAwake(options.cwd, [...FETCH_OBJECTS, options.remote, tip], {
-      timeoutMs: mainCallMs,
-      awakeClock,
-      after,
-    });
+    const fetchTip = [...FETCH_OBJECTS, options.remote, tip];
+    const call = { timeoutMs: mainCallMs, awakeClock, after };
+    await readPastFailures(() => fetchAwake(options.cwd, fetchTip, call), patience);
     const ancestry = ["merge-base", "--is-ancestor", candidate, tip];
     const { status, stderr } = await gitAsync(options.cwd, ancestry, { allowFailure: true });
     if (status === 0 || status === 1) return status === 0;
@@ -4097,6 +4157,12 @@ function stopLocalCheckOnWindowsFailure(promise, windowsSignal, localController)
   }, stop);
 }
 
+const WINDOWS_ALREADY_PASSED = Object.freeze({
+  status: "none",
+  url: null,
+  reason: "Windows check already passed.",
+});
+
 /**
  * Runs the pre-push Windows check for `commit` against `base`: pushes `commit` to a temporary ref under
  * WIN_CHECK_REF_PREFIX, dispatches windows-check-fork.yml (or invokes an injected `windowsCheck` seam in tests),
@@ -4340,18 +4406,6 @@ async function runLanding(
     report(`landing: ${outcome._message}`);
     return publicSyncLeaseResult(outcome);
   };
-  const sleepAbortable = (ms, signal) =>
-    new Promise((resolve) => {
-      const timer = setTimeout(resolve, ms);
-      signal.addEventListener(
-        "abort",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
-    });
   const clearFailedCheckRecord = () =>
     record.note({ failedStep: null, failedGroupHash: null, failedSteps: null });
   // Reads origin's sync lease (optionally alongside `refs/heads/${branch}` in one ls-remote) and returns any
@@ -4402,6 +4456,12 @@ async function runLanding(
     }
   };
   const checkSyncLeaseAsync = async (base, options) => (await readSyncLease(base, options)).refusal;
+  const patience = { failingMs, pollMs: rest.pollMs, awakeClock };
+  // For the reads under the turn and at the push, which must be answered.
+  const checkSyncLeaseUnderTurn = (base, signal) =>
+    readPastFailures(() => checkSyncLeaseAsync(base, { signal }), { ...patience, signal });
+  const fetchLatestMain = (name = randomUUID(), signal = undefined) =>
+    readPastFailures(() => fetchMain(cwd, remote, branch, name, mainCall), { ...patience, signal });
   // Watches origin's sync lease on `conflictWatchMs` while a check runs; transient remote errors are ignored
   // so a blip never aborts work that still has its authoritative check before the push.
   const watchSyncLease = ({ base, onRefusal }) => {
@@ -4537,13 +4597,42 @@ async function runLanding(
     }
   };
   const reusedChecks = [];
+  const noteReuse = (stage) => {
+    if (!reusedChecks.includes(stage)) reusedChecks.push(stage);
+    record.note({ reusedChecks: [...reusedChecks] });
+  };
+  const gitDir = () => commonGitDir(cwd);
+  // Windows is asked once per tree and base too, so a landing tried again after a failure keeps that pass.
+  const planWindowsOnce = (tree, commit, base) => {
+    if (windowsCheck !== false && landingPassed(gitDir, tree, base, "windows")) {
+      noteReuse("windows");
+      report(`landing: Windows already passed for this code against ${base.slice(0, 12)}`);
+      return { run: false, result: WINDOWS_ALREADY_PASSED };
+    }
+    return planManagedWindowsCheck({ cwd, remote, commit, base, windowsCheck, platform });
+  };
+  const runWindowsOnce = async (tree, { commit, base, signal, plan }) => {
+    const result = await runManagedWindowsCheck({
+      cwd,
+      remote,
+      commit,
+      base,
+      signal,
+      mainCallMs,
+      after,
+      windowsCheck,
+      platform,
+      plan,
+      report,
+    });
+    if (result.status === "passed") recordLandingPass(gitDir, tree, base, "windows");
+    return result;
+  };
   // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
   // checked again at any stage; the pass check:changed recorded for the push gate then still covers it.
   const checkOnce = async (stage, tree, base, run) => {
-    const gitDir = () => commonGitDir(cwd);
     if (landingPassed(gitDir, tree, base)) {
-      reusedChecks.push(stage);
-      record.note({ reusedChecks: [...reusedChecks] });
+      noteReuse(stage);
       report(
         `landing: check:changed already passed for this code against ${base.slice(0, 12)}, so it does not run again`,
       );
@@ -4644,7 +4733,6 @@ async function runLanding(
     const rebaseWhileWaiting = async () => {
       if (waitClock() - lastWaitPoll < SLOT_WAIT_REBASE_MS) return;
       lastWaitPoll = waitClock();
-      let latestBase;
       if (branch === "main") {
         const { refusal, branchSha, readOk } = await readSyncLease(checked, {
           includeBranch: true,
@@ -4652,10 +4740,8 @@ async function runLanding(
         });
         if (refusal) throw new WaitAbortedError(refusal);
         if (!readOk || branchSha === checked) return;
-        latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
-      } else {
-        latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
       }
+      const latestBase = await fetchLatestMain();
       if (latestBase === checked || movedFrom(tip) || stoppedRebase(cwd)) return;
       if (git(cwd, ["status", "--porcelain"]).stdout) return;
       record.note({ base: latestBase });
@@ -4742,7 +4828,7 @@ async function runLanding(
         const markedAfterWait = markedFiles(cwd);
         if (markedAfterWait.length > 0) return { status: "marked-files", files: markedAfterWait };
         if (scriptsMovedDuringWait) return { status: "rebased", base: checked, head: tip };
-        const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+        const latestBase = await fetchLatestMain();
         if (movedFrom(tip)) return { status: "head-moved" };
         if (latestBase !== checked) {
           record.note({ base: latestBase });
@@ -4779,20 +4865,8 @@ async function runLanding(
       const preWinAlreadyPassed =
         preTurnWindowsChecked?.commit === tip && preTurnWindowsChecked.base === checked;
       const preWinPlan = preWinAlreadyPassed
-        ? {
-            run: false,
-            custom: false,
-            repository: null,
-            result: { status: "none", url: null, reason: "Windows check already passed." },
-          }
-        : planManagedWindowsCheck({
-            cwd,
-            remote,
-            commit: tip,
-            base: checked,
-            windowsCheck,
-            platform,
-          });
+        ? { run: false, result: WINDOWS_ALREADY_PASSED }
+        : planWindowsOnce(tipTree, tip, checked);
       const preWinController = preWinPlan.run ? new AbortController() : null;
       const localController = new AbortController();
       const stopWatchingStarter = repeatEvery(starterPollMs, () => {
@@ -4816,18 +4890,11 @@ async function runLanding(
       let preWinResult = preWinPlan.run ? null : preWinPlan.result;
       try {
         if (preWinPlan.run) {
-          preWinPromise = runManagedWindowsCheck({
-            cwd,
-            remote,
+          preWinPromise = runWindowsOnce(tipTree, {
             commit: tip,
             base: checked,
             signal: preWinController.signal,
-            mainCallMs,
-            after,
-            windowsCheck,
-            platform,
             plan: preWinPlan,
-            report,
           });
           stopLocalCheckOnWindowsFailure(preWinPromise, preWinController.signal, localController);
         } else if (!windowsCheckPassed(preWinResult)) {
@@ -4918,31 +4985,12 @@ async function runLanding(
       await lastSpecPromise;
     };
     // Dispatched from the lander's checkout, whose object store the slot worktree shares, so `specTip` is pushable.
-    const startSpeculativeWindowsCheck = (specTip, candidate, specSignal) => {
-      const plan = planManagedWindowsCheck({
-        cwd,
-        remote,
-        commit: specTip,
-        base: candidate,
-        windowsCheck,
-        platform,
-      });
+    const startSpeculativeWindowsCheck = (specTip, specTree, candidate, specSignal) => {
+      const plan = planWindowsOnce(specTree, specTip, candidate);
       if (!plan.run) return Promise.resolve(plan.result);
       return record
         .time("speculativeWindowsCheck", () =>
-          runManagedWindowsCheck({
-            cwd,
-            remote,
-            commit: specTip,
-            base: candidate,
-            signal: specSignal,
-            mainCallMs,
-            after,
-            windowsCheck,
-            platform,
-            plan,
-            report,
-          }),
+          runWindowsOnce(specTree, { commit: specTip, base: candidate, signal: specSignal, plan }),
         )
         .catch((error) => ({
           status: "unreadable",
@@ -4954,6 +5002,13 @@ async function runLanding(
       const prevPromise = lastSpecPromise;
       const controller = new AbortController();
       const specSignal = controller.signal;
+      // The step the pre-check got to, which names why its check never started unless the wait ended it.
+      let reached = "fetch-failed";
+      const skippedBecause = () => {
+        if (syncFound) return "sync-lease";
+        if (checkHeadDrift()) return "head-moved";
+        return specSignal.aborted && reached !== "no-slot" ? "wait-ended" : reached;
+      };
       const task = {
         candidate,
         controller,
@@ -5000,14 +5055,10 @@ async function runLanding(
           if (
             git(cwd, ["merge-base", "--is-ancestor", candidate, tip], { allowFailure: true }).ok
           ) {
+            reached = "already-contained";
             return;
           }
-          const scriptsChanged = git(
-            cwd,
-            ["diff", "--name-only", `${checked}..${candidate}`, "--", ".github/scripts/"],
-            { allowFailure: true },
-          );
-          if (!scriptsChanged.ok || scriptsChanged.stdout) return;
+          reached = "no-slot";
           record.note({ speculativeReused: false });
           await record.time("speculativeCheck", async () => {
             const specSlot = await acquireCheckoutSlot({
@@ -5026,6 +5077,7 @@ async function runLanding(
                 tip,
                 async (directory, checkoutContext) => {
                   if (specSignal.aborted || checkHeadDrift()) return false;
+                  reached = "rebase-failed";
                   await rebaseOnto(directory, candidate, {
                     remote,
                     signal: specSignal,
@@ -5036,7 +5088,12 @@ async function runLanding(
                   const specTip = git(directory, ["rev-parse", "HEAD"]).stdout;
                   task.specTree = git(directory, ["rev-parse", "HEAD^{tree}"]).stdout;
                   if (specSignal.aborted || checkHeadDrift()) return false;
-                  task.windows = startSpeculativeWindowsCheck(specTip, candidate, specSignal);
+                  task.windows = startSpeculativeWindowsCheck(
+                    specTip,
+                    task.specTree,
+                    candidate,
+                    specSignal,
+                  );
                   task.checkingStarted = true;
                   const specCheckoutContext = {
                     ...checkoutContext,
@@ -5070,6 +5127,7 @@ async function runLanding(
         } catch {
           // Speculative pre-check is best-effort; failures fall back to the normal under-turn check.
         } finally {
+          record.note({ speculativeSkipped: task.checkingStarted ? null : skippedBecause() });
           if (!task.passed && !specSignal.aborted) {
             controller.abort(new Error("speculative check did not pass"));
           }
@@ -5203,7 +5261,7 @@ async function runLanding(
             const leftMs = turnEnd(JSON.parse(leaseLine(cwd, turn))) - now();
             const lostTurn = () => ({ status: "lost-turn", reason: signal.reason.message });
             progress("fetch");
-            const base = await fetchMain(cwd, remote, branch, turn, mainCall);
+            const base = await fetchLatestMain(turn, signal);
             record.note({ base });
             // The checks passed for this commit, not for one checked out during the wait or this fetch.
             const headDrift = checkHeadDrift();
@@ -5238,7 +5296,7 @@ async function runLanding(
               return lostTurn();
             }
             // A sync that took its lease during the wait is waiting for this turn to end.
-            const heldUnderTurn = await checkSyncLeaseAsync(base, { signal });
+            const heldUnderTurn = await checkSyncLeaseUnderTurn(base, signal);
             if (signal.aborted) {
               await stopSpeculative("turn lost");
               return lostTurn();
@@ -5343,14 +5401,7 @@ async function runLanding(
                 (speculativeWindows !== null && windowsCheckPassed(speculativeWindows));
               const turnWinPlan = windowsCovered
                 ? { run: false }
-                : planManagedWindowsCheck({
-                    cwd,
-                    remote,
-                    commit: tip,
-                    base,
-                    windowsCheck,
-                    platform,
-                  });
+                : planWindowsOnce(tipTree, tip, base);
               turnLocalController = new AbortController();
               if (syncDuringTurn) turnLocalController.abort();
               const turnLocalSignal = AbortSignal.any([signal, turnLocalController.signal]);
@@ -5367,18 +5418,11 @@ async function runLanding(
                 onTurnAbortForWin = () => controller.abort();
                 signal.addEventListener("abort", onTurnAbortForWin, { once: true });
                 if (signal.aborted || syncDuringTurn) controller.abort();
-                turnWinPromise = runManagedWindowsCheck({
-                  cwd,
-                  remote,
+                turnWinPromise = runWindowsOnce(tipTree, {
                   commit: tip,
                   base,
                   signal: controller.signal,
-                  mainCallMs,
-                  after,
-                  windowsCheck,
-                  platform,
                   plan: turnWinPlan,
-                  report,
                 });
                 stopLocalCheckOnWindowsFailure(
                   turnWinPromise,
@@ -5405,7 +5449,10 @@ async function runLanding(
                 progress("verify");
                 const moved = movedFrom(expectedTip);
                 if (moved) return moved;
-                const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
+                const currentBase = await readPastFailures(
+                  () => remoteBranchSha(cwd, remote, branch, mainCall),
+                  { ...patience, signal },
+                );
                 if (signal.aborted) return lostTurn();
                 if (currentBase !== expectedBase) {
                   return { status: "base-moved", expected: expectedBase, actual: currentBase };
@@ -5502,7 +5549,7 @@ async function runLanding(
                 };
               }
               await stopSyncWatchTurn();
-              const heldAtPush = await checkSyncLeaseAsync(base, { signal });
+              const heldAtPush = await checkSyncLeaseUnderTurn(base, signal);
               if (signal.aborted) return lostTurn();
               if (heldAtPush) return heldAtPush;
               const moved = movedFrom(tip);
@@ -7983,7 +8030,7 @@ async function main(
   const [command, ...rest] = argv;
   // Left out, each takes its production default where the landing reads it.
   const limits = { failingMs, callMs, mainCallMs, syncWaitMaxMs, syncWaitPollMs };
-  if (command === "land" || command === "land-rebased") {
+  if (LANDING_COMMANDS.includes(command)) {
     const parsed = parseLandArgs(command, rest);
     if (!parsed) {
       console.error(USAGE);
@@ -8194,16 +8241,7 @@ if (require.main === module) {
   let outcome;
   const finish = (code) => {
     process.exitCode = code;
-    // The initiating host owns the command receipt even when the worker dies before printing a result.
-    if (
-      code !== 0 &&
-      process.env[REMOTE_WORKER_ENV] !== "1" &&
-      ["land", "land-rebased"].includes(process.argv[2])
-    ) {
-      require("./required-operation.cjs").reportRequiredOutcome("landing", code, undefined, {
-        outcome,
-      });
-    }
+    reportLandingEnd(code, outcome);
   };
   main(process.argv.slice(2), {
     terminalOutcome: (status) => {
