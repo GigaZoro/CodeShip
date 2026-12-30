@@ -6,7 +6,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
-import type { OrchestrationV2ServerCommand as OrchestrationCommand } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ServerCommand as OrchestrationCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
@@ -32,6 +35,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, type Tool } from "effect/ai";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -58,6 +62,7 @@ import { CHILD_PULL_REQUEST_REPORT_NEXT, PullRequestsToolkit } from "./tools.ts"
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
+const isProjectionError = Schema.is(Orchestrator.OrchestratorProjectionError);
 
 const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(7));
 
@@ -155,7 +160,11 @@ function makeLink(
 }
 
 interface HarnessOptions {
-  readonly callerDemand?: (threadId: ThreadId) => string | null;
+  readonly activeRun?: (
+    threadId: ThreadId,
+  ) =>
+    | Pick<OrchestrationV2Run, "demandId" | "providerInstanceId">
+    | Orchestrator.OrchestratorProjectionError;
   readonly scope?: McpInvocationContext.McpInvocationScope;
   readonly thread?: PullRequestTestThread | null;
   readonly project?: OrchestrationProjectShell | null;
@@ -220,7 +229,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       getThreadShell: (id) =>
         Effect.succeed(id === thread?.id ? v2PullRequestThread(thread) : null),
       getThreadRecords: (id) => {
+        const run = options.activeRun?.(id);
+        if (isProjectionError(run)) return Effect.fail(run);
         const shell = McpToolAccessTestkit.liveThreadShell(id);
+        const providerInstanceId = run?.providerInstanceId ?? shell.providerInstanceId;
         return Effect.succeed({
           ...McpToolAccessTestkit.idleThreadProjection(shell),
           runs: [
@@ -228,9 +240,9 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
               id: RunId.make(`active-${id}`),
               threadId: id,
               ordinal: 1,
-              demandId: options.callerDemand?.(id) ?? null,
-              providerInstanceId: shell.providerInstanceId,
-              modelSelection: shell.modelSelection,
+              demandId: run?.demandId ?? null,
+              providerInstanceId,
+              modelSelection: { ...shell.modelSelection, instanceId: providerInstanceId },
               providerThreadId: null,
               userMessageId: MessageId.make(`message-${id}`),
               rootNodeId: null,
@@ -285,7 +297,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
 });
 
 describe("pull request toolkit handlers", () => {
-  it.effect.each(["thread", "peer", "missing"] as const)(
+  it.effect.each(["thread", "peer", "missing", "other-provider", "unreadable-runs"] as const)(
     "binds the watch to its authenticated caller before reading the host: %s",
     (source) =>
       Effect.gen(function* () {
@@ -296,9 +308,8 @@ describe("pull request toolkit handlers", () => {
         const scope = invocation(["pull-requests"]);
         const harness = yield* makeHarness({
           scope:
-            source === "thread"
-              ? scope
-              : McpInvocationContext.withForwardedDemand(
+            source === "peer" || source === "missing"
+              ? McpInvocationContext.withForwardedDemand(
                   {
                     ...scope,
                     thread: undefined,
@@ -310,9 +321,20 @@ describe("pull request toolkit handlers", () => {
                     },
                   },
                   source === "peer" ? owner : undefined,
-                ),
+                )
+              : scope,
           thread: { ...makeThread([]), id: target },
-          callerDemand: (id) => (id === THREAD_ID ? active : unrelated),
+          activeRun: (id) => {
+            if (id === THREAD_ID && source === "unreadable-runs") {
+              return new Orchestrator.OrchestratorProjectionError({ threadId: id });
+            }
+            return {
+              demandId: id === THREAD_ID ? active : unrelated,
+              providerInstanceId: ProviderInstanceId.make(
+                id === THREAD_ID && source === "other-provider" ? "codex-2" : "codex",
+              ),
+            };
+          },
           pullRequests: {
             summary: (input) =>
               Effect.sync(() => {
@@ -340,7 +362,8 @@ describe("pull request toolkit handlers", () => {
           {
             type: "thread.pull-request.watch",
             threadId: target,
-            demandId: source === "missing" ? null : owner,
+            watching: true,
+            demandId: source === "thread" || source === "peer" ? owner : null,
           },
         ]);
       }),

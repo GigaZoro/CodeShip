@@ -1,8 +1,7 @@
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { DemandId, EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import { DemandId } from "@t3tools/contracts/orchestrationV2";
 import {
   McpCapabilityUnavailableError,
   PreviewAutomationUnavailableError,
