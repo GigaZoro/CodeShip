@@ -938,7 +938,11 @@ describe("cachedTestTasks", () => {
   it("normalizes every Windows PATH spelling and quoted wrapper before fingerprinting", () => {
     const tools = String.raw`C:\Windows\System32`;
     const path = String.raw`"C:\tmp\arg0\codex-arg0abc";${tools}`;
-    for (const source of [{ Path: path }, { PATH: path, Path: "stale", paTh: "other" }]) {
+    for (const source of [
+      { Path: path },
+      { PATH: undefined, Path: path },
+      { PATH: path, Path: "stale", paTh: "other" },
+    ]) {
       const env: NodeJS.ProcessEnv = changedTestRequestEnv(
         "file",
         "runtime",

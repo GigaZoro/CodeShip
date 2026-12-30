@@ -514,7 +514,11 @@ export function changedTestRequestEnv(
         .filter((name) => name.toUpperCase() === "PATH")
         .sort()
     : [];
-  const searchPath = (source.PATH ?? source[aliases[0] ?? "PATH"] ?? "")
+  const searchPath = (
+    source.PATH ??
+    aliases.map((key) => source[key]).find((value) => value !== undefined) ??
+    ""
+  )
     .split(path.delimiter)
     .filter((entry) => {
       const directory = windows ? entry.replace(/^"(.*)"$/, "$1") : entry;
