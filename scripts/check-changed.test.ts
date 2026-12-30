@@ -25,6 +25,8 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -6675,6 +6677,40 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
   expect(NodeFS.existsSync(staleDir)).toBe(false);
   expect(NodeFS.existsSync(freshDir)).toBe(true);
   expect(NodeFS.existsSync(unrelatedDir)).toBe(true);
+
+  // @test-input ../.github/workflows/windows-suite-fork.yml
+  const workflow = new URL("../.github/workflows/windows-suite-fork.yml", import.meta.url);
+  const step = Schema.Struct({
+    name: Schema.String,
+    shell: Schema.optional(Schema.String),
+    run: Schema.optional(Schema.String),
+    env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  });
+  const job = Schema.Struct({ steps: Schema.Array(step) });
+  const { jobs } = Schema.decodeSync(
+    fromYaml(Schema.Struct({ jobs: Schema.Record(Schema.String, job) })),
+  )(NodeFS.readFileSync(workflow, "utf8"));
+  for (const name of ["server", "upgrade", "web", "packages"]) {
+    const steps = jobs[name]!.steps;
+    const index = steps.findIndex((entry) => entry.name === "Test");
+    const setup = steps[index - 1]!;
+    const file = NodePath.join(outerTmp1, name);
+    let vars: NodeJS.ProcessEnv = tempDirEnv(outerTmp1);
+    if (setup.shell === "node {0}") {
+      NodeFS.writeFileSync(file + ".tmp", setup.run!);
+      NodeChildProcess.execFileSync(process.execPath, [file + ".tmp"], {
+        cwd: NodePath.resolve(import.meta.dirname, ".."),
+        env: { ...env, ...vars, GITHUB_ENV: file },
+      });
+      vars = NodeUtil.parseEnv(NodeFS.readFileSync(file, "utf8"));
+    }
+    const { TMP, TEMP } = { ...vars, ...steps[index]!.env };
+    expect(TMP).toBe(TEMP);
+    expect(NodeFS.statSync(TEMP!).isDirectory()).toBe(true);
+    expect(TEMP!.length - outerTmp1.length, name).toBeGreaterThanOrEqual(
+      groupTmp.length - expectedBase.length,
+    );
+  }
 
   const second = project.run("", "", project.source, [], {
     TMPDIR: outerTmp2,

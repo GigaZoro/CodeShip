@@ -526,6 +526,8 @@ export function changedTestRequestEnv(
 // check:changed's groups average this many files and hold at most twice as many. A changed input
 // reruns its whole group, while each group boots its own Vitest inside its server chain.
 export const CHANGED_TEST_GROUP_SIZE = 4;
+export const TEST_STEP_PREFIX = "t3-cct-";
+export const TEST_GROUP_PREFIX = "g-";
 
 // Cap concurrent apps/server test chains so parallel Vitest processes do not contend on CPU or RAM.
 export const MAX_SERVER_CHAINS = 4;

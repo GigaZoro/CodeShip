@@ -20,6 +20,7 @@ import {
   GROUP_TIME_MARKER,
   relativeTestPath,
   TEST_FILES_MARKER,
+  TEST_GROUP_PREFIX,
   type TestFileResult,
 } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
@@ -560,7 +561,7 @@ async function runCachedTestGroup(args: string[]) {
   let cleanupGroupTmp: (() => void) | undefined;
   if (baseTmp !== undefined) {
     try {
-      const groupTmp = NodeFS.mkdtempSync(NodePath.join(baseTmp, "g-"));
+      const groupTmp = NodeFS.mkdtempSync(NodePath.join(baseTmp, TEST_GROUP_PREFIX));
       setProcessTempDir(groupTmp);
       let removed = false;
       const cleanup = () => {
