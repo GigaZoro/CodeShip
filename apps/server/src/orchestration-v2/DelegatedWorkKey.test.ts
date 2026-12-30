@@ -3,7 +3,12 @@ import { NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
-import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
+import {
+  delegatedItemKey,
+  runningTaskForScopeKey,
+  supersedingTaskId,
+  tasksReplacedBy,
+} from "./DelegatedWorkKey.ts";
 
 type Task = Pick<
   OrchestrationV2Subagent,
@@ -23,6 +28,19 @@ const task = (id: string, status: Task["status"], extra: Partial<Task> = {}): Ta
 });
 
 describe("DelegatedWorkKey", () => {
+  it("identifies the delegated item without guessing between references in a brief", () => {
+    const parent = { workKey: "AB#11" };
+    const task = "Review AB#12 with its parent AB#13";
+    assert.equal(delegatedItemKey({ task, workKey: "AB#12", title: "AB#13" }, parent), "AB#12");
+    assert.equal(delegatedItemKey({ task, title: "Review AB#12" }, parent), "AB#12");
+    assert.equal(delegatedItemKey({ task, scopeKey: "AB#12-review-r2" }, parent), "AB#12");
+    assert.equal(delegatedItemKey({ task: "Check the fix" }, parent), "AB#11");
+    assert.equal(delegatedItemKey({ task: "Review AB#12." }, parent), "AB#12");
+    assert.isUndefined(delegatedItemKey({ task }, {}));
+    assert.isUndefined(delegatedItemKey({ task, title: "Review AB#12 and AB#13" }, parent));
+    assert.isUndefined(delegatedItemKey({ task, title: "AB#12..." }, {}));
+  });
+
   it("hands back only the app-owned task still doing the key's work", () => {
     const tasks = [
       task("done", "completed"),

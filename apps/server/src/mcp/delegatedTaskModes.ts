@@ -390,6 +390,7 @@ export function reviewRoundLimitFailure(
   refused: {
     readonly part: number;
     readonly rounds: number;
+    readonly workKey?: string | undefined;
     readonly rebaseRefusal: RebaseReviewRefusal;
     readonly approvedHead?: string | undefined;
   },
@@ -398,6 +399,7 @@ export function reviewRoundLimitFailure(
 ): OrchestratorMcpFailure {
   const part = refused.part === 1 ? "this change" : `part ${refused.part} of this change`;
   const approved = refused.approvedHead ?? "a commit";
+  const owner = refused.workKey ?? "this chat";
   const message =
     refused.rebaseRefusal === "unverified"
       ? [
@@ -407,32 +409,34 @@ export function reviewRoundLimitFailure(
         ]
       : refused.rebaseRefusal === "used"
         ? [
-            `Review refused: this chat already started the one rebase review of ${part} after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved ${approved}.`,
+            `Review refused: ${owner} already started the one rebase review of ${part} after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved ${approved}.`,
             NEW_REVIEW_PART_RETRY,
             'If not, review rule 8 (~/.agents/rules/review.md) applies: "A second rebase review in that slot and a fourth fix round are refused."',
           ]
         : [
-            `Review round ${refused.rounds + 1} refused: this chat already ran ${refused.rounds} review rounds of ${part}. Only one rebase review may follow, after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved one commit: every review of that round finished, and each verdict a pinned reviewer recorded approves that commit.`,
+            `Review round ${refused.rounds + 1} refused: ${owner} already ran ${refused.rounds} review rounds of ${part}. Only one rebase review may follow, after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved one commit: every review of that round finished, and each verdict a pinned reviewer recorded approves that commit.`,
             NEW_REVIEW_PART_RETRY,
             'If not, review rule 8 (~/.agents/rules/review.md) applies: "When round 3 still finds a Critical or Major finding, stop the fix loop, re-plan or split the change, and report why."',
           ];
   return new OrchestratorMcpFailure({ code: "review_round_limit", message: message.join("\n") });
 }
 
-/** How a result reports a review task's round in its parent thread. */
+/** How a result reports the review's round and which work owns it. */
 export function reviewRoundText(
   review: OrchestrationV2SubagentReview | undefined,
+  workKey?: string,
 ): string | undefined {
   if (review === undefined) return undefined;
+  const scope = workKey === undefined ? "in this chat" : `for ${workKey}`;
   const part = review.part === 1 ? "" : ` (part ${review.part})`;
   if (review.round === DELEGATED_REBASE_REVIEW_ROUND) {
-    return `Rebase review in this chat${part}: the one review after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved the change. If it finds a blocking defect, re-plan or split the change instead of starting another.`;
+    return `Rebase review ${scope}${part}: the one review after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved the change. If it finds a blocking defect, re-plan or split the change instead of starting another.`;
   }
   const next =
     review.round < DELEGATED_REVIEW_ROUND_LIMIT
       ? " A next round is a new `delegate_task`; its reviewer does not see this round, so restate the findings in its task."
       : " The last one: if it still finds a blocking defect, re-plan or split the change instead of starting another.";
-  return `Review round ${review.round} of ${DELEGATED_REVIEW_ROUND_LIMIT} in this chat${part}.${next}`;
+  return `Review round ${review.round} of ${DELEGATED_REVIEW_ROUND_LIMIT} ${scope}${part}.${next}`;
 }
 
 /** What a review task's results say about its round: an unrecorded verdict says how to retry. */
@@ -440,8 +444,9 @@ export function reviewRoundFields(
   review: OrchestrationV2SubagentReview | undefined,
   unrecorded: OrchestrationV2UnrecordedReview | undefined,
   head: string | undefined,
+  workKey?: string,
 ) {
-  const round = reviewRoundText(review);
+  const round = reviewRoundText(review, workKey);
   if (!round) return {};
   return unrecorded && head
     ? { reviewUnrecorded: unrecorded, reviewRound: `${round} ${reviewRetryHint(unrecorded, head)}` }
