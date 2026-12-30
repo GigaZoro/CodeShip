@@ -502,6 +502,30 @@ const environmentTaskStatusCommand = Command.make("task-status", {
 );
 
 const encodeLandingDecision = Schema.encodeEffect(Schema.fromJsonString(PeerLandingDecision));
+const reviewError = (reason: string) =>
+  new EnvironmentLinkUsageError({ detail: `landing-review: ${reason}` });
+
+const decodeReviewDecision = Effect.fn("environment.decodeReviewDecision")(function* (
+  response: HttpClientResponse.HttpClientResponse,
+) {
+  if (response.status !== 200)
+    yield* Effect.logError("Landing review endpoint refused the request.", {
+      status: response.status,
+    });
+  if (response.status === 404) return yield* reviewError("review origin needs an update");
+  if (response.status === 401) return yield* reviewError("review link refused");
+  if (response.status === 403) {
+    const disabled = yield* HttpClientResponse.schemaBodyJson(
+      Schema.Struct({ error: Schema.Literal("linked_environments_off") }),
+    )(response).pipe(Effect.isSuccess);
+    return yield* reviewError(disabled ? "review link disabled" : "review link refused");
+  }
+  if (response.status !== 200) return yield* reviewError("review origin unavailable");
+  return yield* HttpClientResponse.schemaBodyJson(PeerLandingDecision)(response).pipe(
+    Effect.mapError(() => reviewError("invalid review answer")),
+  );
+});
+
 const environmentLandingReviewCommand = Command.make("landing-review", {
   ...authLocationFlags,
   request: Argument.String("request").pipe(
@@ -516,11 +540,28 @@ const environmentLandingReviewCommand = Command.make("landing-review", {
       flags,
       (links) =>
         Effect.gen(function* () {
-          if (!(yield* links.enabled))
-            return yield* new EnvironmentLinkUsageError({
-              detail: PeerLinks.LINKED_ENVIRONMENTS_OFF,
-            });
-          const peer = yield* links.resolve(flags.request.origin);
+          if (!(yield* links.enabled)) return yield* reviewError("review link disabled");
+          const peer = yield* links.resolve(flags.request.origin).pipe(
+            Effect.tapError((error) =>
+              Effect.logError("Could not resolve the review link.", { reason: error.reason }),
+            ),
+            Effect.mapError((error) => {
+              switch (error.reason) {
+                case "unknown_link":
+                  return reviewError("review origin unlinked");
+                case "disabled":
+                  return reviewError("review link disabled");
+                case "expired":
+                  return reviewError("review link refused");
+                case "incompatible":
+                  return reviewError("review origin needs an update");
+                case "storage":
+                  return reviewError("review link storage unavailable");
+                default:
+                  return reviewError("review origin unavailable");
+              }
+            }),
+          );
           const client = yield* HttpClient.HttpClient;
           const answer = yield* client
             .execute(
@@ -531,15 +572,18 @@ const environmentLandingReviewCommand = Command.make("landing-review", {
             )
             .pipe(
               Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-              Effect.flatMap(HttpClientResponse.filterStatusOk),
-              Effect.flatMap(HttpClientResponse.schemaBodyJson(PeerLandingDecision)),
+              // Never log an HTTP error object containing the link's credential.
+              Effect.tapError((error) =>
+                Effect.logError("Could not reach the review origin.", {
+                  reason: error.reason._tag,
+                }),
+              ),
+              Effect.mapError(() => reviewError("review origin unavailable")),
+              Effect.flatMap(decodeReviewDecision),
               Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(16384)),
               Effect.timeout("20 seconds"),
-              Effect.mapError(
-                () =>
-                  new EnvironmentLinkUsageError({
-                    detail: "The linked review service did not answer.",
-                  }),
+              Effect.mapError((error) =>
+                error._tag === "TimeoutError" ? reviewError("review origin timed out") : error,
               ),
             );
           yield* Console.log(yield* encodeLandingDecision(answer));
