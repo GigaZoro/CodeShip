@@ -22,6 +22,8 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
+import * as LandingReview from "../peer/LandingReview.ts";
+import { landingReviewRoute } from "../peer/linkThreadHttp.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
@@ -152,6 +154,83 @@ it.effect("links a file of environments, reports each line, and fails when one d
       expect(redacted).toContain("http://192.168.1.20:3773: unreachable: ");
       expect(redacted).toContain("line 3: unreachable: ");
       expect(redacted).not.toMatch(/alice|hunter2|s3cret/);
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect("only the linked publisher can ask the review origin for a decision", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "landing-review-" });
+      const { settingsPath, environmentIdPath } = yield* ServerConfig.deriveServerPaths(
+        baseDir,
+        undefined,
+      );
+      yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+      yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
+      const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+      const calls: string[] = [];
+      const peer = yield* servePeer(
+        descriptorOf("source", "Workstation"),
+        Layer.empty,
+        landingReviewRoute.pipe(
+          Layer.provide(
+            Layer.succeed(LandingReview.LandingReview, {
+              decide: (caller, input) => {
+                calls.push(input.challenge);
+                return Effect.succeed(
+                  caller.peerEnvironmentId === input.host ? "approved" : "missing approval",
+                );
+              },
+            }),
+          ),
+        ),
+      ).pipe(Effect.provideContext(http));
+      const pairing = yield* peer.auth.issuePairingCredential({
+        access: "auto",
+        purpose: "peer-link",
+      });
+      yield* runCli([
+        "environment",
+        "link",
+        peer.url,
+        "--access",
+        "auto",
+        "--pairing-code",
+        pairing.credential,
+        "--base-dir",
+        baseDir,
+      ]);
+      const host = (yield* fs.readFileString(environmentIdPath)).trim();
+      const request = {
+        host,
+        origin: "source",
+        run: "run",
+        challenge: "7e13f6c1-c0fc-4681-8382-92093f567221",
+        repository: "a".repeat(64),
+        threadId: "author",
+        taskId: "review",
+        reviewer: "codex",
+        round: 1,
+        item: "AB#23400",
+        base: "b".repeat(40),
+        head: "c".repeat(40),
+        tree: "d".repeat(40),
+        oldMain: "b".repeat(40),
+        newMain: "c".repeat(40),
+        candidateTree: "d".repeat(40),
+      };
+      const read = (input: typeof request) =>
+        runCli(["environment", "landing-review", JSON.stringify(input), "--base-dir", baseDir]);
+      yield* read(request);
+      expect(JSON.parse(String((yield* TestConsole.logLines).at(-1)))).toEqual({
+        request,
+        verdict: "approved",
+      });
+      yield* read({ ...request, host: "another" }).pipe(Effect.flip);
+      yield* read({ ...request, origin: "unknown" }).pipe(Effect.flip);
+      expect(calls).toEqual([request.challenge]);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );

@@ -4,6 +4,7 @@
 // the lander's lease commit. Others wait in a first-come, first-served queue; the pre-push hook (`verify`) checks too.
 const LANDING_COMMANDS = ["land", "land-rebased"];
 const REMOTE_WORKER_ENV = "T3_LANDING_REMOTE_WORKER";
+const REMOTE_REVIEW_ENV = "T3_LANDING_REMOTE_REVIEW";
 
 /**
  * Reports a landing that ended with `code`. The initiating host owns the command receipt, even when the worker dies
@@ -27,7 +28,8 @@ if (require.main === module) {
   }
 }
 
-const { spawn, spawnSync } = require("node:child_process");
+const { execFile, spawn, spawnSync } = require("node:child_process");
+const { isDeepStrictEqual, promisify } = require("node:util");
 const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const { isIP } = require("node:net");
@@ -1193,23 +1195,21 @@ function reviewItems(cwd, base, head) {
 
 // The verifier can also compare two edits on the same base. Only a move forward on main
 // can carry approval here, and a previous carry is not itself an independent review.
-function reviewApplies(cwd, base, head, coverage, verifier) {
-  const { receipt, proof } = coverage;
-  const origin = receipt.carried_from ?? receipt;
-  if (origin.reviewed_commit === head) return true;
+function reviewApplies(cwd, base, head, oldBase, oldHead, verifier, proof) {
+  if (oldHead === head) return true;
   if (
-    origin.base === base ||
-    !git(cwd, ["merge-base", "--is-ancestor", origin.base, base], { allowFailure: true }).ok
+    oldBase === base ||
+    !git(cwd, ["merge-base", "--is-ancestor", oldBase, base], { allowFailure: true }).ok
   )
     return false;
-  const replay = receipt.carried_from
-    ? verifier.proveIdenticalRebase(cwd, {
-        oldBase: origin.base,
-        oldHead: origin.reviewed_commit,
-        newBase: base,
-        newHead: head,
-      })
-    : proof;
+  const replay =
+    proof ??
+    verifier.proveIdenticalRebase(cwd, {
+      oldBase,
+      oldHead,
+      newBase: base,
+      newHead: head,
+    });
   return replay?.identical === true;
 }
 
@@ -1236,11 +1236,117 @@ function recordCarry(cwd, base, head, receipt, verifier) {
   );
 }
 
+function environmentId() {
+  const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
+  return fs.readFileSync(path.join(home, "userdata", "environment-id"), "utf8").trim();
+}
+
+// Only a locator travels with the staged commit. No verdict from the initiating command
+// authorizes a push, and the locator stays fixed across reattachment and land-rebased.
+async function reviewLocator(cwd, tip) {
+  const fork = git(cwd, ["merge-base", "refs/remotes/origin/main", tip], { allowFailure: true });
+  if (!fork.ok || !reviewItems(cwd, fork.stdout, tip).size) return null;
+  const review = await reviewForPush(cwd, fork.stdout, tip);
+  const receipt = review?.receipt;
+  const proof = receipt?.provenance;
+  if (!proof?.task_id || !proof.thread_id) return null;
+  const original = receipt.carried_from ?? receipt;
+  return {
+    origin: environmentId(),
+    taskId: proof.task_id,
+    threadId: proof.thread_id,
+    reviewer: original.reviewer,
+    round: original.round,
+    item: receipt.item,
+    base: original.base,
+    head: original.reviewed_commit,
+    tree: git(cwd, ["rev-parse", original.reviewed_commit + "^{tree}"]).stdout,
+  };
+}
+
+async function peerDecision(request) {
+  // Never look up the verifier in the candidate's node_modules or on its PATH.
+  const cli = path.join(os.homedir(), ".local", "bin", "t3");
+  let answer;
+  try {
+    const { stdout } = await promisify(execFile)(
+      cli,
+      ["environment", "landing-review", JSON.stringify(request)],
+      {
+        cwd: os.homedir(),
+        timeout: 30_000,
+        maxBuffer: 16384,
+        killSignal: "SIGKILL",
+      },
+    );
+    answer = JSON.parse(stdout);
+  } catch {
+    return "review origin unavailable or unlinked";
+  }
+  if (!isDeepStrictEqual(answer?.request, request)) return "replayed or mismatched review answer";
+  if (answer.verdict === "approved") return null;
+  return typeof answer.verdict === "string" && /^[a-z ]{1,64}$/.test(answer.verdict)
+    ? answer.verdict
+    : "invalid review answer";
+}
+
+async function verifyRemoteReview(cwd, base, head, items, verifier) {
+  const encoded = process.env[REMOTE_REVIEW_ENV];
+  if (!encoded) return { reason: "missing approval on the review origin", reviewedCommit: null };
+  const locator = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  const reviewedCommit = locator.head;
+  const refuse = (reason) => ({ reviewedCommit, reason });
+  if (!OBJECT_ID.test(reviewedCommit) || !OBJECT_ID.test(locator.base) || !items.has(locator.item))
+    return refuse("wrong review scope");
+  const manifest = JSON.parse(git(cwd, ["show", base + ":machine-config.json"]).stdout);
+  const peers = Object.values(manifest.machines ?? {}).map(
+    (entry) => entry.codeship_environment_id,
+  );
+  const host = environmentId();
+  if (host === locator.origin || !peers.includes(host) || !peers.includes(locator.origin))
+    return refuse("unknown review peer");
+  if (git(cwd, ["rev-parse", reviewedCommit + "^{tree}"]).stdout !== locator.tree)
+    return refuse("wrong review tree");
+  if (reviewedCommit === head && locator.base !== base) return refuse("wrong review base");
+  if (!reviewApplies(cwd, base, head, locator.base, reviewedCommit, verifier))
+    return refuse("wrong review head or non-identical rebase");
+  for (const [subject, parent] of new Map([
+    [reviewedCommit, locator.base],
+    [head, base],
+  ])) {
+    const records = verifier.readCodeshipReviewRecords({ head: subject });
+    if (!records.available) return refuse("landing host review service unavailable");
+    if (
+      records.records.some(
+        (row) =>
+          row.status === "completed" && ["blocked", "changes_required"].includes(row.verdict),
+      ) ||
+      verifier.findCoveringApproval(cwd, { base: parent, head: subject }).vetoed
+    )
+      return refuse("review vetoed on the landing host");
+  }
+  const repository = normalizeOriginUrl(git(cwd, ["remote", "get-url", "origin"]).stdout);
+  const run = validateRemoteRunName(path.basename(process.env[REMOTE_RUN_DIR_ENV]));
+  const reason = await peerDecision({
+    ...locator,
+    host,
+    run,
+    challenge: randomUUID(),
+    repository: createHash("sha256").update(repository).digest("hex"),
+    oldMain: base,
+    newMain: head,
+    candidateTree: git(cwd, ["rev-parse", head + "^{tree}"]).stdout,
+  });
+  return reason ? refuse(reason) : { reviewedCommit };
+}
+
 async function reviewForPush(cwd, base, head) {
   const items = reviewItems(cwd, base, head);
   if (!items.size) return null;
   const file = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
   const verifier = await import(pathToFileURL(file).href);
+  if (process.env[REMOTE_WORKER_ENV] === "1")
+    return verifyRemoteReview(cwd, base, head, items, verifier);
   let reviewedCommit = null;
   // A stack gets one approval of the entire range. A Task's intermediate head never suffices.
   for (const item of items) {
@@ -1250,8 +1356,21 @@ async function reviewForPush(cwd, base, head) {
     reviewedCommit ??= subject?.carried_from?.reviewed_commit ?? subject?.reviewed_commit ?? null;
     if (!coverage.covered || receipt?.verdict !== "approved" || (item && receipt.item !== item))
       continue;
-    if (!reviewApplies(cwd, base, head, coverage, verifier)) continue;
+    const origin = receipt.carried_from ?? receipt;
+    if (
+      !reviewApplies(
+        cwd,
+        base,
+        head,
+        origin.base,
+        origin.reviewed_commit,
+        verifier,
+        receipt.carried_from ? undefined : coverage.proof,
+      )
+    )
+      continue;
     return {
+      receipt,
       reviewedCommit: receipt.carried_from?.reviewed_commit ?? receipt.reviewed_commit,
       landed: () => recordCarry(cwd, base, head, receipt, verifier),
     };
@@ -1270,7 +1389,7 @@ class ReviewRefused extends Error {
 
   constructor(base, commit, reviewedCommit, reason) {
     super(
-      `${ReviewRefused.prefix(base, commit)}(reviewed ${reviewedCommit ?? "none"}): ${reason}. Record a covering approval with review-receipt.mjs on the landing host.`,
+      `${ReviewRefused.prefix(base, commit)}(reviewed ${reviewedCommit ?? "none"}): ${reason}. Check the review on the environment that started it.`,
     );
     this.result = { status: "review-failed", commit, base, reviewedCommit };
   }
@@ -1618,7 +1737,7 @@ async function runWithTurn(
       const pushed = await pushUnderLease(branch, commit, base, review);
       if (pushed && review) {
         try {
-          review.landed();
+          review.landed?.();
         } catch (error) {
           warnLanding(`record the approval carried to ${commit}`, error);
         }
@@ -5997,6 +6116,7 @@ function withoutManagedCheckEnv(source = process.env) {
     // A check or finalize command that lands a fixture must not write this landing's cleanup record.
     REMOTE_WORKER_ENV,
     REMOTE_RUN_DIR_ENV,
+    REMOTE_REVIEW_ENV,
   ]);
 }
 
@@ -6678,7 +6798,9 @@ const REMOTE_RUN_SHELL = [
   "TMP_REF=$6",
   "CLEANUP_LOADER=$7",
   "CLEANUP_PAYLOAD=$8",
-  "FINALIZE_CMD=${9-}",
+  "REVIEW=$9",
+  "STAGED=${10}",
+  "FINALIZE_CMD=${11-}",
   'TMP_WT="$RUN_DIR/$TMP_BRANCH"',
   'CHILD_PID=""',
   "RC=1",
@@ -6694,10 +6816,11 @@ const REMOTE_RUN_SHELL = [
   'node -e "$CLEANUP_LOADER" -- "$CLEANUP_PAYLOAD" init "$REMOTE_DIR" "$RUN_DIR" "$TMP_BRANCH" "$TMP_REF" "$TIP" || true',
   'git -C "$REMOTE_DIR" fetch --quiet --no-tags --no-write-fetch-head origin "+$STAGING_REF:$TMP_REF" || exit 1',
   'FETCHED=$(git -C "$REMOTE_DIR" rev-parse --verify "${TMP_REF}^{commit}") || exit 1',
+  'if [ "$STAGED" != "$TIP" ] && [ "$FETCHED" = "$STAGED" ]; then FETCHED=$(git -C "$REMOTE_DIR" rev-parse --verify "${TMP_REF}^1") || exit 1; git -C "$REMOTE_DIR" update-ref "$TMP_REF" "$FETCHED" "$STAGED" || exit 1; fi',
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
   'git -C "$REMOTE_DIR" worktree add --quiet -b "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
   'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
-  `( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export ${REMOTE_WORKER_ENV}=1 ${REMOTE_RUN_DIR_ENV}="$RUN_DIR"; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!`,
+  `( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export ${REMOTE_WORKER_ENV}=1 ${REMOTE_RUN_DIR_ENV}="$RUN_DIR" ${REMOTE_REVIEW_ENV}="$REVIEW"; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!`,
   "RC=0",
   'wait "$CHILD_PID" || RC=$?',
   'CHILD_PID=""',
@@ -6817,7 +6940,15 @@ function validateRemoteRunName(runName) {
 }
 
 /** The command that starts the remote landing detached on the host; it returns once the run is started. */
-function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCommand }) {
+function buildRemoteLandCommand({
+  remoteDir,
+  stagingRef,
+  tip,
+  runId,
+  finalizeCommand,
+  locator,
+  staged = tip,
+}) {
   validateRemoteDir(remoteDir);
   if (!remoteDir) {
     throw new RemoteConfigError("landing turn: remote directory must not be empty");
@@ -6837,6 +6968,8 @@ function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCom
     tmpRef,
     REMOTE_CLEANUP_LOADER,
     remoteCleanupPayload(),
+    locator ? Buffer.from(JSON.stringify(locator)).toString("base64url") : "",
+    staged,
     ...(finalizeCommand ? [finalizeCommand] : []),
   ];
   return `exec sh -c ${shellQuote(REMOTE_LAUNCH_SHELL)} t3-remote-land-launch ${args.map(shellQuote).join(" ")}`;
@@ -7855,9 +7988,28 @@ async function landRemote({
       for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
 
       try {
+        const locator = await reviewLocator(cwd, tip).catch((error) => {
+          warnLanding("locate the originating review", error);
+          return null;
+        });
+        // A pre-rebased tip no longer reaches the commits the host must replay. Transport
+        // both histories on the same disposable ref; only its first parent is a candidate.
+        const staged =
+          locator && locator.head !== tip
+            ? git(cwd, [
+                "commit-tree",
+                tip + "^{tree}",
+                "-p",
+                tip,
+                "-p",
+                locator.head,
+                "-m",
+                "Remote landing inputs",
+              ]).stdout
+            : tip;
         stagingPushedOrStarted = true;
         await record.time("stagingPush", () =>
-          gitAsync(cwd, ["push", "--quiet", remote, `${tip}:${stagingRef}`], {
+          gitAsync(cwd, ["push", "--quiet", remote, `${staged}:${stagingRef}`], {
             timeoutMs: mainCallMs,
             after,
             trackChild,
@@ -7870,6 +8022,8 @@ async function landRemote({
           tip,
           runId,
           finalizeCommand,
+          locator,
+          staged,
         });
         const remoteExec = await record.time("remoteLand", () => {
           if (runRemote) {

@@ -209,6 +209,47 @@ export const peerLinkFailureKind = (
         ? "code_refused"
         : "other";
 
+export const PEER_LANDING_REVIEW_ROUTE = "/api/links/landing-review";
+const objectId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/));
+const reviewId = Schema.String.check(Schema.isPattern(/^[^\s\p{Cc}]{1,512}$/u));
+
+export const PeerLandingReview = Schema.Struct({
+  origin: EnvironmentId,
+  host: EnvironmentId,
+  run: reviewId,
+  challenge: Schema.String.check(Schema.isUUID()),
+  repository: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  threadId: ThreadId,
+  taskId: reviewId,
+  reviewer: reviewId,
+  round: Schema.Int.check(Schema.isGreaterThan(0)),
+  item: Schema.NullOr(Schema.String.check(Schema.isPattern(/^AB#[1-9]\d*$/))),
+  base: objectId,
+  head: objectId,
+  tree: objectId,
+  oldMain: objectId,
+  newMain: objectId,
+  candidateTree: objectId,
+});
+export type PeerLandingReview = typeof PeerLandingReview.Type;
+
+export const PeerLandingVerdict = Schema.Literals([
+  "approved",
+  "missing approval",
+  "review vetoed",
+  "wrong review task",
+  "wrong review base",
+  "wrong review tree",
+  "wrong review head",
+  "wrong repository",
+  "missing review seat",
+  "review service unavailable",
+]);
+export const PeerLandingDecision = Schema.Struct({
+  request: PeerLandingReview,
+  verdict: PeerLandingVerdict,
+});
+
 /**
  * Where an environment serves one of its threads to an environment linked to it, signed in with
  * the link's own session as on `/mcp`. The stream carries the same items the owner's thread

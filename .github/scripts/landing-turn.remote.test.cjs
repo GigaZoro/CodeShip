@@ -453,7 +453,7 @@ test("AB#7668: dirty local worktree and marked files fail immediately before SSH
   }
 });
 
-function reviewHome(home, verifier) {
+function reviewHome(home, verifier, id) {
   const { DatabaseSync } = require("node:sqlite");
   const env = {
     HOME: home,
@@ -468,6 +468,7 @@ function reviewHome(home, verifier) {
     fs.mkdirSync(dir, { recursive: true });
   }
   fs.symlinkSync(verifier, path.join(tools, "review-receipt.mjs"));
+  fs.writeFileSync(path.join(data, "environment-id"), id);
   const database = path.join(data, "statev2.sqlite");
   const reviews = new DatabaseSync(database);
   reviews.exec(`CREATE TABLE orchestration_v2_projection_subagents (
@@ -484,15 +485,19 @@ function reviewHome(home, verifier) {
   return { env, database, ledger };
 }
 
-async function workstationReview(t) {
+async function workstationReview(t, scenario = "") {
   const { DatabaseSync } = require("node:sqlite");
   const verifier = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
   const service = await import(pathToFileURL(verifier).href);
-  const repo = setupGatedRepo({ manifest: { project: "CodeShip" } });
+  const machines = {
+    source: { codeship_environment_id: "workstation" },
+    host: { codeship_environment_id: "publisher" },
+  };
+  const repo = setupGatedRepo({ manifest: { project: "CodeShip", machines } });
   const { root, git, origin, cloneGated, commitChange } = repo;
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const source = reviewHome(path.join(root, "source-home"), verifier);
-  const host = reviewHome(path.join(root, "remote-home"), verifier);
+  const source = reviewHome(path.join(root, "source-home"), verifier, "workstation");
+  const host = reviewHome(path.join(root, "remote-home"), verifier, "publisher");
   const remote = simulatedRemoteHost(repo, host.env);
   const previous = new Map(Object.keys(source.env).map((key) => [key, process.env[key]]));
   t.after(() => {
@@ -558,6 +563,51 @@ async function workstationReview(t) {
     false,
   );
 
+  // Only the link is simulated. The source runs the server's decision in its own home.
+  const { LANDING_REVIEW_PROGRAM } = require("../../apps/server/src/peer/landingReviewProgram.ts");
+  const bin = path.join(host.env.HOME, ".local", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const requests = path.join(root, "requests");
+  fs.writeFileSync(requests, "");
+  const reads = () =>
+    fs
+      .readFileSync(requests, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  const program = path.join(root, "decision.mjs");
+  fs.writeFileSync(program, LANDING_REVIEW_PROGRAM);
+  fs.writeFileSync(
+    path.join(bin, "t3"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const { DatabaseSync } = require("node:sqlite");
+const { execFileSync } = require("node:child_process");
+const [command, operation, input] = process.argv.slice(2);
+const request = JSON.parse(input);
+const scenario = ${JSON.stringify(scenario)};
+const source = ${JSON.stringify(source)};
+const requests = ${JSON.stringify(requests)};
+const previous = fs.readFileSync(requests, "utf8").split("\\n").filter(Boolean);
+fs.appendFileSync(requests, input + "\\n");
+if (command !== "environment" || operation !== "landing-review" || request.origin !== "workstation" ||
+    request.host !== "publisher" || scenario === "unreachable") process.exit(1);
+const verdict = execFileSync(process.execPath, [${JSON.stringify(program)}], {
+  env: { ...process.env, ...source.env }, encoding: "utf8", timeout: 15000,
+  input: JSON.stringify({ request, worktree: ${JSON.stringify(cwd)}, dbPath: source.database }),
+});
+if ((scenario === "late veto" && previous.length === 0) || (scenario === "hook veto" && previous.length === 1)) {
+  const db = new DatabaseSync(source.database);
+  db.prepare("INSERT INTO orchestration_v2_projection_subagents SELECT 'task:veto', thread_id, 'other', status, 'other', 'other', completed_at, json_set(payload_json, '$.review.outcome.verdict', ?, '$.review.outcome.reviewer.providerInstanceId', 'other') FROM orchestration_v2_projection_subagents WHERE subagent_id='task:whole'")
+    .run(scenario === "late veto" ? "changes_required" : "blocked");
+  db.close();
+}
+const answer = scenario === "replay" && previous.length ? JSON.parse(previous[0]) : request;
+process.stdout.write(JSON.stringify({ verdict, request: answer }));
+`,
+    { mode: 0o755 },
+  );
+
   // The simulated check must issue the real tree/base receipt that the hook consumes.
   fs.writeFileSync(
     path.join(root, "remote-bin", "vp"),
@@ -577,14 +627,14 @@ fi
     });
     return { code, ...JSON.parse(logs.at(-1)) };
   };
-  return { ...repo, cwd, base, head, host, submit };
+  return { ...repo, cwd, base, head, host, source, submit, reads };
 }
 
 test(
   "AB#23400: the server lands a stack approved only on the workstation",
   POSIX_ONLY,
   async (t) => {
-    const { cwd, base, head, host, submit, git, origin, readMainPushes } =
+    const { cwd, base, head, host, submit, git, origin, readMainPushes, reads } =
       await workstationReview(t);
     const before = fs.readFileSync(host.database);
     const result = await submit();
@@ -593,6 +643,9 @@ test(
     assert.equal(result.remote, "sim-linux");
     assert.equal(result.commit, head);
     assert.equal(result.reviewedCommit, head);
+    assert.equal(new Set(reads().map((row) => row.challenge)).size, 3);
+    assert.equal(new Set(reads().map((row) => row.run)).size, 1);
+    assert.ok(reads().every((row) => row.oldMain === base && row.newMain === head));
     assert.equal(recordsOf(cwd).at(-1).reviewedCommit, head);
     assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
     assert.equal(git(origin, "rev-parse", "main"), head);
@@ -600,6 +653,74 @@ test(
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX, "refs/heads/landing-lease"), "");
   },
 );
+
+for (const preRebase of [false, true]) {
+  test(
+    `AB#23400: server proves the stack after main advances (pre-rebased: ${preRebase})`,
+    POSIX_ONLY,
+    async (t) => {
+      const { cwd, head, submit, git, origin, clone, commit, reads, readMainPushes } =
+        await workstationReview(t);
+      const mover = clone("mover");
+      commit(mover, "unrelated.txt");
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      const advanced = git(origin, "rev-parse", "main");
+      if (preRebase) {
+        git(cwd, "fetch", "-q", "origin");
+        git(cwd, "rebase", "-q", "origin/main");
+      }
+      const result = await submit();
+      assert.equal(result.status, "landed");
+      assert.equal(result.reviewedCommit, head);
+      assert.notEqual(result.commit, head);
+      assert.equal(git(origin, "rev-parse", "main"), result.commit);
+      assert.deepEqual(readMainPushes().slice(1), [{ oldSha: advanced, newSha: result.commit }]);
+      assert.equal(reads().at(-1).oldMain, advanced);
+      assert.equal(reads().at(-1).newMain, result.commit);
+      assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX, "refs/heads/landing-lease"), "");
+    },
+  );
+}
+
+for (const [scenario, count] of [
+  ["missing approval", 0],
+  ["wrong head", 1],
+  ["wrong base", 1],
+  ["wrong tree", 1],
+  ["missing seat", 1],
+  ["late veto", 2],
+  ["hook veto", 3],
+  ["replay", 2],
+  ["unreachable", 1],
+]) {
+  test(`AB#23400: remote publication refuses ${scenario}`, POSIX_ONLY, async (t) => {
+    const { base, source, submit, git, origin, readMainPushes, reads } = await workstationReview(
+      t,
+      scenario,
+    );
+    const { DatabaseSync } = require("node:sqlite");
+    if (scenario === "missing approval") {
+      fs.unlinkSync(path.join(source.env.REVIEW_RECEIPT_STATE_DIR, "approvals.jsonl"));
+    } else if (scenario.startsWith("wrong ")) {
+      const db = new DatabaseSync(source.database);
+      db.prepare(
+        "UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json, ?, ?)",
+      ).run("$.review.subject." + scenario.slice(6), "e".repeat(40));
+      db.close();
+    } else if (scenario === "missing seat") {
+      const db = new DatabaseSync(source.ledger);
+      db.exec("DELETE FROM review_seats");
+      db.close();
+    }
+    const result = await submit();
+    assert.equal(result.status, "review-failed");
+    assert.equal(result.code, 1);
+    assert.equal(reads().length, count);
+    assert.deepEqual(readMainPushes(), []);
+    assert.equal(git(origin, "rev-parse", "main"), base);
+    assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX, "refs/heads/landing-lease"), "");
+  });
+}
 
 test(
   "AB#7668: end-to-end POSIX execution of real remote probe and land shell scripts",
