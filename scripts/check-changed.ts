@@ -928,17 +928,20 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           : Effect.asSome(effect);
       const isStopped =
         stopSignal !== undefined ? Deferred.isDone(stopSignal) : Effect.succeed(false);
-      const stoppedResult = () => ({
-        name: step.name,
-        outcome: "STOPPED" as const,
-        time: "",
-        note:
-          !options.landing && slowStopCause !== undefined
-            ? [`stopped after ${slowStopCause.name} ended ${slowStopCause.outcome}`]
-            : [],
-        slowTests: [] as ReadonlyArray<SlowPassingTest>,
-        checkedRun: undefined,
-      });
+      const stoppedResult = () => {
+        pending.delete(step);
+        return {
+          name: step.name,
+          outcome: "STOPPED" as const,
+          time: "",
+          note:
+            !options.landing && slowStopCause !== undefined
+              ? [`stopped after ${slowStopCause.name} ended ${slowStopCause.outcome}`]
+              : [],
+          slowTests: [] as ReadonlyArray<SlowPassingTest>,
+          checkedRun: undefined,
+        };
+      };
       const timed = Effect.fnUntraced(function* (slots: number) {
         const timeoutSeconds = step.timeoutSeconds ?? options.timeoutSeconds;
         const started = yield* monotonicMs;
