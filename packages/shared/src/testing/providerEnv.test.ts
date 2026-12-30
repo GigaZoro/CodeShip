@@ -51,4 +51,19 @@ describe("provider test setup", () => {
     expect(process.env).not.toHaveProperty("T3CODE_THREAD_ID");
     expect(givenToTests.filter((name) => process.env[name] === undefined)).toEqual([]);
   });
+
+  it.each([undefined, "24.14.0"])(
+    "starts the run's own Node where Vite+'s launcher would look a version up (inherited: %s)",
+    async (inherited) => {
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      vi.stubEnv("VP_NODE_VERSION", inherited);
+
+      vi.resetModules();
+      await import("./providerEnv.ts");
+
+      expect(process.env.VP_NODE_VERSION).toBe(process.versions.node);
+    },
+  );
 });
