@@ -2328,7 +2328,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         replayed.set(task.task_name, task.result.CacheHit !== undefined);
       }
     }
-    if (result.ok || (failFast && !retryAfterSleep) || !summary) output += timings.cleanedOutput;
+    if (result.ok || (!retryAfterSleep && (failFast || !summary))) output += timings.cleanedOutput;
     if (result.ok) break;
     if (retryAfterSleep) {
       sleepRetried = true;
@@ -2367,10 +2367,22 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       FAILURE_MARKER,
       decodeOutputMarker,
     );
-    output += failures.cleanedOutput;
+    const rejected = summary.tasks.filter(
+      (task) => task.result.Spawned?.outcome.Failed && settled.includes(task.task_name),
+    );
+    const retrySerially = limit > 1 && summary.tasks.some((task) => remaining.has(task.task_name));
+    const retrying = remaining.size > 0 && (retryAfterSleep || settled.length > 0 || retrySerially);
+    if (rejected.length || !retrying) {
+      output += failures.cleanedOutput;
+    } else {
+      // Passing groups won't run again. Keep their coverage and timing markers through a retry.
+      for (const line of failures.cleanedOutput.split(/\r?\n/)) {
+        if (line.includes(TEST_FILES_MARKER) || line.includes(SLOW_TEST_MARKER))
+          output += `\n${line}\n`;
+      }
+    }
     const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
-    for (const task of summary.tasks) {
-      if (!task.result.Spawned?.outcome.Failed || !settled.includes(task.task_name)) continue;
+    for (const task of rejected) {
       const files = groups.get(task.task_name)!;
       const tests = named.filter((test) => files.includes(test.file));
       if (!tests.length) yield* Console.log(`FAIL: ${task.task_name}`);
@@ -2388,7 +2400,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       continue;
     }
     if (settled.length === 0) {
-      if (limit === 1 || !summary.tasks.some((task) => remaining.has(task.task_name))) break;
+      if (!retrySerially) break;
       // A task can itself exit 137. A serial attempt makes that distinguishable from fail-fast.
       limit = 1;
       continue;
