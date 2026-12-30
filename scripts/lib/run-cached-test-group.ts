@@ -545,8 +545,9 @@ function annotateFailure(message: string) {
 }
 
 async function runCachedTestGroup(args: string[]) {
-  // check:changed passes the files its package config leaves out, as `vp test run` would, but a file that a
-  // Windows job or the render budget names has to run (`--require-all`).
+  // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
+  // Windows job names has to run (`--require-all`). Either mode also reports to check:changed. Neither
+  // decides whether a file that never started runs again.
   const checkChanged = args[0] === "--allow-excluded" || args[0] === "--require-all";
   const argv = checkChanged ? args.slice(1) : args;
   const separator = argv.indexOf("--");
@@ -712,14 +713,16 @@ async function runCachedTestGroup(args: string[]) {
       const discover = discovery.globTestSpecifications.bind(discovery);
       discovery.globTestSpecifications = async (filters) =>
         (await discover(filters)).filter((spec) => member(spec.moduleId));
-      if (!checkChanged || isRetry) return;
+      if (isRetry) return;
       // The exit code does not say what failed, so it could not be cleared safely after a second run.
       // Vitest leaves out an error this callback answers with false, so an exit code it sets is about
       // something else, and this runner answers for the files that never started.
       const configured = vitest.state.onUnhandledError;
       vitest.state.onUnhandledError = (error) => {
+        // The project's own handler sees every error, so what it does about a start failure still counts.
+        const verdict = configured?.(error);
         const covers = startFailure(error);
-        if (covers === undefined) return configured?.(error);
+        if (covers === undefined) return verdict;
         startErrors.push(error);
         vitest.logger.printError(error, { fullStack: true, type: error.type });
         // Vitest also fails a run over a file without a result, and over a run without files. It queues a
@@ -845,7 +848,13 @@ async function runCachedTestGroup(args: string[]) {
       process.stderr.write(`Never started in time: retrying ${retryFiles.join(", ")} once\n`);
       const retry = NodeChildProcess.spawnSync(
         process.execPath,
-        [import.meta.filename, args[0]!, ...retryFiles, "--", ...packageArgs],
+        [
+          import.meta.filename,
+          ...(checkChanged ? [args[0]!] : []),
+          ...retryFiles,
+          "--",
+          ...packageArgs,
+        ],
         {
           stdio: "inherit",
           timeout: 15 * 60_000,
@@ -862,7 +871,7 @@ async function runCachedTestGroup(args: string[]) {
             );
           }
         }
-        process.stdout.write(`\n${finishedFilesMarker}\n`);
+        if (finishedFilesMarker !== undefined) process.stdout.write(`\n${finishedFilesMarker}\n`);
         completed = true;
       } else {
         if (retry.error) process.stderr.write(`The second run failed: ${retry.error.message}\n`);

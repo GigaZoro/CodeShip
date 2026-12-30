@@ -1732,20 +1732,24 @@ describe("cachedTestTasks", () => {
   const groupRuns = async (directory: string) =>
     (await NodeFSP.readFile(NodePath.join(directory, "pkg/late-runs.txt"), "utf8")).length;
 
+  // check:changed passes a mode. test:cached and the render budget pass none.
   it.each([
-    { start: "worker", inWindowsJob: true, late: "{}" },
-    { start: "worker", inWindowsJob: false, late: "{}" },
-    { start: "browser page", inWindowsJob: false, late: latePage },
+    { start: "worker", mode: ["--allow-excluded"], inWindowsJob: true, late: "{}" },
+    { start: "worker", mode: ["--allow-excluded"], inWindowsJob: false, late: "{}" },
+    { start: "worker", mode: ["--require-all"], inWindowsJob: false, late: "{}" },
+    { start: "worker", mode: [], inWindowsJob: false, late: "{}" },
+    { start: "browser page", mode: ["--allow-excluded"], inWindowsJob: false, late: latePage },
+    { start: "browser page", mode: [], inWindowsJob: false, late: latePage },
   ])(
-    "runs files again when no $start started them in time (in a Windows job: $inWindowsJob)",
-    ({ inWindowsJob, late }) =>
+    "runs files again when no $start started them in time (mode $mode, Windows job: $inWindowsJob)",
+    ({ mode, inWindowsJob, late }) =>
       withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
         const receipt = NodePath.join(directory, "receipt.txt");
         if (inWindowsJob) runtimeEnv.T3_CI_WINDOWS_RECEIPT = receipt;
         await write("pkg/vite.config.ts", lateStart(late, 1));
         await writeLateFiles(write);
 
-        const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+        const result = runGroup("pkg", ...mode, ...lateFiles, "--");
         expect(result.status, result.stdout + result.stderr).toBe(0);
         // The file that did start is not run twice.
         expect(await startedFiles(directory)).toEqual(lateFiles);
@@ -1756,11 +1760,16 @@ describe("cachedTestTasks", () => {
           });
         const retried = ["pkg/Late1.test.ts", "pkg/Late2.test.ts"];
         expect(markers(RETRIED_TEST_MARKER).toSorted()).toEqual(retried);
-        // check:changed takes a file's least covered result.
-        expect(markers(TEST_FILES_MARKER)).toEqual([
-          { "pkg/Late1.test.ts": "passed", "pkg/Late2.test.ts": "passed" },
-          { "pkg/Prompt.test.ts": "passed" },
-        ]);
+        // check:changed takes a file's least covered result, and only a mode asks for results.
+        expect(markers(TEST_FILES_MARKER)).toEqual(
+          mode.length === 0
+            ? []
+            : [
+                { "pkg/Late1.test.ts": "passed", "pkg/Late2.test.ts": "passed" },
+                { "pkg/Prompt.test.ts": "passed" },
+              ],
+        );
+        expect(result.stdout.split(/\r?\n/)).not.toContain("undefined");
         const observed = await NodeFSP.readFile(receipt, "utf8").catch(() => "");
         expect(
           observed
@@ -1899,6 +1908,10 @@ describe("cachedTestTasks", () => {
       root: `{reporters: ["default", {onInit: (vitest) => vitest.enableCoverage(),
         onCoverage: ${failOnce}}],
         coverage: {provider: "custom", customProviderModule: "./coverage.mjs"}}`,
+    },
+    {
+      failure: "the project's handler for unhandled errors",
+      root: `{onUnhandledError: ${failOnce}}`,
     },
   ])("runs no file again when $failure fails a run with an unstarted file", ({ root }) =>
     withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
