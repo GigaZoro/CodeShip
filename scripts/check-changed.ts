@@ -103,6 +103,7 @@ import {
   isTestFile,
   MAX_SERVER_CHAINS,
   nameKey,
+  RETRIED_TEST_MARKER,
   serverTestChainCount,
   TEST_FILE,
   TEST_FILES_MARKER,
@@ -734,6 +735,21 @@ export const extractCheckedTests = (
   };
 };
 
+const decodeRetriedTest = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
+
+/** The summary's lines for test files their group ran a second time. */
+export const extractRetriedTests = (output: string) => {
+  const { entries, cleanedOutput } = extractOutputMarkers(
+    output,
+    RETRIED_TEST_MARKER,
+    decodeRetriedTest,
+  );
+  const note = [...new Set(entries)]
+    .toSorted()
+    .map((file) => `ran a second time, as nothing started it in time at first: ${file}`);
+  return { note, cleanedOutput };
+};
+
 const formatSlowTestDuration = (ms: number) =>
   ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
 
@@ -873,14 +889,16 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           : Effect.asSome(effect);
       const isStopped =
         stopSignal !== undefined ? Deferred.isDone(stopSignal) : Effect.succeed(false);
-      const stoppedResult = () => ({
+      const stoppedResult = (retried: ReadonlyArray<string> = []) => ({
         name: step.name,
         outcome: "STOPPED" as const,
         time: "",
-        note:
-          !options.landing && slowStopCause !== undefined
+        note: [
+          ...(!options.landing && slowStopCause !== undefined
             ? [`stopped after ${slowStopCause.name} ended ${slowStopCause.outcome}`]
-            : [],
+            : []),
+          ...retried,
+        ],
         slowTests: [] as ReadonlyArray<SlowPassingTest>,
         checkedRun: undefined,
       });
@@ -896,7 +914,9 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             timeoutSeconds,
           ),
         );
-        if (Option.isNone(ran)) return stoppedResult();
+        // Read from what the step wrote: one that is stopped or ends in an error does not return it.
+        const retried = extractRetriedTests(collected).note;
+        if (Option.isNone(ran)) return stoppedResult(retried);
         const result = ran.value;
         const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
         const outcome: Outcome = Option.match(result, {
@@ -924,13 +944,21 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           },
         });
         const { entries, cleanedOutput } = extractOutputMarkers(
-          output,
+          extractRetriedTests(output).cleanedOutput,
           FAILURE_MARKER,
           decodeOutputMarker,
         );
         if (cleanedOutput.trimEnd()) yield* Console.log(cleanedOutput.trimEnd());
         const failedTests = outcome === "pass" ? [] : parseTestFailures(entries);
-        return { name: step.name, outcome, time, note, slowTests, checkedRun, failedTests };
+        return {
+          name: step.name,
+          outcome,
+          time,
+          note: [...note, ...retried],
+          slowTests,
+          checkedRun,
+          failedTests,
+        };
       });
       const limited = Effect.scoped(
         Effect.gen(function* () {
@@ -3571,14 +3599,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   metrics.onFailedSteps(failedStepsOf(results));
   const checkedRun = results.find((result) => result.checkedRun)?.checkedRun;
 
-  const summary = ["check:changed summary"];
-  for (const result of results) {
-    summary.push(`  ${result.outcome}  ${result.name}  ${result.time}`);
-    for (const line of result.note) summary.push(`        ${line}`);
-  }
-  summary.push(
+  const reported = [
+    ...results.flatMap((result) => [
+      `  ${result.outcome}  ${result.name}  ${result.time}`,
+      ...result.note.map((line) => `        ${line}`),
+    ]),
     ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
-  );
+  ];
+  const summary = ["check:changed summary", ...reported];
   if (results.some((result) => result.outcome === "TIMEOUT")) {
     summary.push(
       "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
@@ -3630,6 +3658,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     if (!(yield* treeUnchanged)) return false;
     yield* Console.log("Checks passed with the previous run's summary.\n");
     for (const line of previousPass.value.summary) yield* Console.log(line);
+    // The tests ran again, and the previous run's summary cannot say what they reported now.
+    if (reported.length > 0) yield* Console.log(["\nTests of this run", ...reported].join("\n"));
     if (slotWaitLine !== undefined) yield* Console.log(slotWaitLine);
     return yield* recordCheckedPass(checkedRun);
   }

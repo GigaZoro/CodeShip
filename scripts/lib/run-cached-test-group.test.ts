@@ -1,13 +1,16 @@
 import { assert, describe, it } from "@effect/vitest";
+// @effect-diagnostics nodeBuiltinImport:off - builds the paths Vitest reports on this host.
+import * as NodePath from "node:path";
+
 import { SLOW_TEST_TIMEOUT_RATIO } from "./windows-stall.ts";
 
 import {
   classifySlowPassingTest,
-  unstartedWindowsFile,
   effectiveTestTimeoutMs,
   formatSlowTestMarker,
   formatTestFilesMarker,
   SLOW_TEST_MARKER,
+  unstartedTestFiles,
 } from "./run-cached-test-group.ts";
 
 describe("run-cached-test-group slow passing test reporting", () => {
@@ -145,58 +148,96 @@ it("reports each requested file once: passed in any project, else skipped, else 
   );
 });
 
-it("retries only the single uncollected spec whose Windows pool timed out starting", () => {
-  const file = String.raw`C:\work\src\one.test.ts`;
-  const spec = { taskId: "one", moduleId: "C:/work/src/one.test.ts" };
-  const error = { message: "[vitest-pool]: Timeout starting forks runner." };
-  assert.equal(unstartedWindowsFile([file], [spec], new Set(), [error], "passed"), file);
-  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(["one"]), [error], "failed"));
-  assert.isUndefined(unstartedWindowsFile([file], [spec, spec], new Set(), [error], "failed"));
-  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(), [error, error], "failed"));
-  assert.isUndefined(
-    unstartedWindowsFile([file], [spec], new Set(), [{ message: "failed assertion" }], "failed"),
-  );
-});
+describe("unstartedTestFiles", () => {
+  const spec = (name: string, pool = "forks", project = "unit") => ({
+    taskId: `${project} ${name}`,
+    // Vitest names a module with forward slashes on Windows too.
+    moduleId: NodePath.resolve(`src/${name}`).replaceAll("\\", "/"),
+    pool,
+    project: { name: project },
+  });
+  // A path can hold the ", " that joins the paths of the pool's message.
+  const comma = spec("four, five.test.ts");
+  const files = [
+    "./src/one.test.ts",
+    "./src/two.test.ts",
+    "./src/three.test.ts",
+    "./src/four, five.test.ts",
+  ];
+  const one = spec("one.test.ts");
+  const two = spec("two.test.ts");
+  const page = (name: string) => spec(name, "browser", "web (chromium)");
+  const slowWorker = new Error("[vitest-pool-runner]: Timeout waiting for worker to respond");
+  const worker = (moduleIds: string, cause: Error = slowWorker) =>
+    new Error(`[vitest-pool]: Failed to start forks worker for test files ${moduleIds}.`, {
+      cause,
+    });
+  const runner = new Error("[vitest-pool]: Timeout starting forks runner.");
+  const session = (project: string) =>
+    new Error(`Failed to connect to the browser session "0b0c" [${project}] within the timeout.`);
+  const none = new Set<string>();
 
-it("retries a Windows worker handshake timeout only for the matching uncollected file", () => {
-  const file = String.raw`D:\a\CodeShip\CodeShip\apps\server\src\orchestration-v2\GuestShare.test.ts`;
-  const spec = {
-    taskId: "guest",
-    moduleId: "D:/a/CodeShip/CodeShip/apps/server/src/orchestration-v2/GuestShare.test.ts",
-  };
-  const timeout = new Error("[vitest-pool-runner]: Timeout waiting for worker to respond");
-  const wrapped = (paths: string, cause: Error) =>
-    new Error(`[vitest-pool]: Failed to start forks worker for test files ${paths}.`, { cause });
-  const error = wrapped(spec.moduleId, timeout);
+  it("names every file whose start timed out, in a worker or a browser page", () => {
+    expectFiles([one], [worker(one.moduleId)], ["./src/one.test.ts"]);
+    expectFiles([one], [runner], ["./src/one.test.ts"]);
+    expectFiles([two, one], [worker(one.moduleId), worker(two.moduleId)], files.slice(0, 2));
+    expectFiles([one, two], [worker(`${one.moduleId}, ${two.moduleId}`)], files.slice(0, 2));
+    expectFiles(
+      [page("two.test.ts"), page("three.test.ts")],
+      [session("web (chromium)")],
+      files.slice(1, 3),
+    );
+    expectFiles([comma], [worker(comma.moduleId)], files.slice(3));
+    expectFiles(
+      [one, comma],
+      [worker(`${comma.moduleId}, ${one.moduleId}`)],
+      [files[0]!, files[3]!],
+    );
+    expectFiles(
+      [one, page("two.test.ts")],
+      [worker(one.moduleId), session("web (chromium)")],
+      files.slice(0, 2),
+    );
+  });
 
-  assert.equal(unstartedWindowsFile([file], [spec], new Set(), [error], "passed"), file);
-  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(), [error], "interrupted"));
-  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(["guest"]), [error], "passed"));
-  assert.isUndefined(
-    unstartedWindowsFile(
-      [file],
-      [spec],
-      new Set(),
-      [wrapped("D:/a/other.test.ts", timeout)],
-      "passed",
-    ),
-  );
-  assert.isUndefined(
-    unstartedWindowsFile(
-      [file],
-      [spec],
-      new Set(),
-      [wrapped(spec.moduleId + ", D:/a/other.test.ts", timeout)],
-      "passed",
-    ),
-  );
-  assert.isUndefined(
-    unstartedWindowsFile(
-      [file],
-      [spec],
-      new Set(),
-      [wrapped(spec.moduleId, new Error("Cannot start worker"))],
-      "passed",
-    ),
-  );
+  it("names no file when the run has any other problem", () => {
+    const failed = { message: "expected 1 to be 2" };
+    // Nothing went wrong, or something did and every file finished.
+    expectFiles([], [], []);
+    expectFiles([], [worker(one.moduleId)], []);
+    expectFiles([one], [], []);
+    expectFiles([one], [failed], []);
+    expectFiles([one], [worker(one.moduleId), failed], []);
+    expectFiles([one], [worker(one.moduleId, new Error("Cannot start worker"))], []);
+    // An error about another file, or a file no error explains.
+    expectFiles([one], [worker(two.moduleId)], []);
+    expectFiles([one, two], [worker(one.moduleId)], []);
+    expectFiles([one], [session("web (chromium)")], []);
+    expectFiles([page("one.test.ts")], [session("renders (chromium)")], []);
+    expectFiles([page("one.test.ts")], [runner], []);
+    // A start failure says which pool it is from.
+    expectFiles([spec("one.test.ts", "threads")], [runner], []);
+    expectFiles([one, spec("two.test.ts", "threads")], [runner], []);
+    expectFiles([spec("one.test.ts", "threads")], [worker(one.moduleId)], []);
+    expectFiles([page("one.test.ts")], [worker(one.moduleId)], []);
+    // A file whose tests were already collected did start.
+    assert.deepStrictEqual(
+      unstartedTestFiles(files, [one], new Set([one.taskId]), [worker(one.moduleId)], "failed"),
+      [],
+    );
+    assert.deepStrictEqual(
+      unstartedTestFiles(files, [one], none, [worker(one.moduleId)], "interrupted"),
+      [],
+    );
+  });
+
+  function expectFiles(
+    missing: Parameters<typeof unstartedTestFiles>[1],
+    errors: Parameters<typeof unstartedTestFiles>[3],
+    expected: string[],
+  ) {
+    // Vitest can report "passed" when a worker never registers a module.
+    for (const reason of ["passed", "failed"] as const)
+      assert.deepStrictEqual(unstartedTestFiles(files, missing, none, errors, reason), expected);
+  }
 });
