@@ -933,26 +933,61 @@ describe("windowsStartTurns", () => {
       ),
   );
 
-  it.live(
-    "a closed pool ends the launcher of an agent it gave up, which the kill still reached",
-    () =>
-      Effect.gen(function* () {
-        const pool = new SpawnWorker.__testing.SpawnWorkerPool("win32");
-        const running = yield* processPipe;
-        const agent = pool.spawn(process.execPath, ["-e", holdsPipe, running.path], {
-          stdio: "ignore",
-        });
-        yield* Effect.addFinalizer(() => Effect.sync(() => agent.kill("SIGKILL")));
-        agent.job = { host: "job-host", name: "job", stopped: true };
-        yield* running.started;
-        const left = NodeEvents.EventEmitter.once(agent.worker!.worker, "exit");
+  it.live.each([
+    "after its pool closed",
+    "before its pool closed",
+    "as the last sibling closes in a closed pool",
+    "as its launcher comes out of a start that hung",
+  ] as const)("ends the launcher of an agent given up %s once that has read the kill", (when) =>
+    Effect.gen(function* () {
+      const pool = new SpawnWorker.__testing.SpawnWorkerPool("win32");
+      yield* Effect.addFinalizer(() => Effect.sync(() => pool.close()));
+      const running = yield* processPipe;
+      const agent = pool.spawn(process.execPath, ["-e", holdsPipe, running.path], {
+        stdio: "ignore",
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => agent.kill("SIGKILL")));
+      agent.job = { host: "job-host", name: "job", stopped: true };
+      yield* running.started;
+      const launcher = agent.worker!;
+      const left = NodeEvents.EventEmitter.once(launcher.worker, "exit");
 
-        pool.close();
-        agent.kill("SIGKILL");
+      const endedUnread = yield* Effect.promise(
+        () =>
+          new Promise<boolean>((resolve) => {
+            // Runs after all that the current event sets off, and before the launcher can answer.
+            const look = () => queueMicrotask(() => resolve(launcher.closed));
+            const giveUp = () => {
+              agent.kill("SIGKILL");
+              look();
+            };
+            if (when === "before its pool closed") giveUp();
+            if (when === "as its launcher comes out of a start that hung") {
+              const late = pool.spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+              late.job = agent.job;
+              // The launcher reports the child first and the end of the start after it.
+              late.once("spawn", () => {
+                launcher.hang(late);
+                agent.kill("SIGKILL");
+                pool.turns.take(() => {
+                  look();
+                  return undefined;
+                });
+              });
+              return;
+            }
+            pool.close();
+            if (when === "after its pool closed") giveUp();
+            if (when === "as the last sibling closes in a closed pool") {
+              pool.spawn(process.execPath, ["-e", ""], { stdio: "ignore" }).once("close", giveUp);
+            }
+          }),
+      );
 
-        yield* running.ended;
-        yield* Effect.promise(() => left);
-      }).pipe(Effect.scoped),
+      assert.isFalse(endedUnread);
+      yield* running.ended;
+      yield* Effect.promise(() => left);
+    }).pipe(Effect.scoped),
   );
 
   it.live.each([

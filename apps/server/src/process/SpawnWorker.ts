@@ -516,15 +516,13 @@ class SpawnWorker {
   readonly worker: NodeWorkerThreads.Worker;
   readonly children = new Map<number, WorkerChild>();
   readonly pool: SpawnWorkerPool;
+  /** Requests it has not answered, so it may not have read what was sent before them either. */
   readonly #syncs = new Map<number, () => void>();
   #lastSync = 0;
   /** Ends once it has told all it knew of its children by now, or can tell no more. */
   readonly hear = Effect.callback<void>((resume) => {
     if (this.closed || this.hangs) return resume(Effect.void);
-    const id = ++this.#lastSync;
-    this.#syncs.set(id, () => resume(Effect.void));
-    this.post({ type: "sync", id });
-    return Effect.sync(() => this.#endSync(id));
+    this.#sync(() => resume(Effect.void));
   });
   #failure: Error | undefined;
   /** The turn of the start this worker is inside. */
@@ -551,6 +549,11 @@ class SpawnWorker {
     if (!this.closed) this.worker.postMessage(message, transfer);
   }
 
+  /** Whether nothing is lost when it ends now. */
+  get idle(): boolean {
+    return this.children.size === 0 && this.starting === undefined && this.#syncs.size === 0;
+  }
+
   /** Whether it is still inside a start that it was given up for. */
   get hangs(): boolean {
     return this.replaced && this.starting !== undefined;
@@ -571,17 +574,18 @@ class SpawnWorker {
     for (const child of this.children.values()) {
       if (child === starting || child.stopping) this.lose(child, hungError());
     }
-    this.#endSyncs();
+    this.#endWaits();
   }
 
-  #endSync(id: number): void {
-    const resume = this.#syncs.get(id);
-    this.#syncs.delete(id);
-    resume?.();
+  #sync(told: () => void): void {
+    const id = ++this.#lastSync;
+    this.#syncs.set(id, told);
+    this.post({ type: "sync", id });
   }
 
-  #endSyncs(): void {
-    for (const id of this.#syncs.keys()) this.#endSync(id);
+  /** Lets go of all who wait to hear from it. */
+  #endWaits(): void {
+    for (const told of this.#syncs.values()) told();
   }
 
   syncRef(): void {
@@ -601,7 +605,9 @@ class SpawnWorker {
       return;
     }
     if (message.type === "synced") {
-      this.#endSync(message.id);
+      this.#syncs.get(message.id)?.();
+      this.#syncs.delete(message.id);
+      this.pool.release(this);
       return;
     }
     const child = this.children.get(message.id);
@@ -670,13 +676,8 @@ class SpawnWorker {
   lose(child: WorkerChild, error: Error): void {
     if (!this.children.delete(child.id)) return;
     this.syncRef();
-    // Not before the worker has read the kill that was sent ahead of this.
-    Effect.runFork(
-      Effect.andThen(
-        this.hear,
-        Effect.sync(() => this.pool.release(this)),
-      ),
-    );
+    // Keeps the worker, which may own no other child, until it has read the kill sent ahead of this.
+    this.#sync(() => {});
     const end = () => {
       child.abandon();
       child.closed();
@@ -711,7 +712,7 @@ class SpawnWorker {
     this.closed = true;
     this.pool.workers.delete(this);
     this.#endTurn();
-    this.#endSyncs();
+    this.#endWaits();
     void this.worker.terminate();
   }
 }
@@ -836,10 +837,8 @@ class SpawnWorkerPool {
   }
 
   release(worker: SpawnWorker): void {
-    const isIdle = ({ children, starting }: SpawnWorker) =>
-      children.size === 0 && starting === undefined;
-    if (!isIdle(worker)) return;
-    const idle = [...this.workers].filter(isIdle);
+    if (!worker.idle) return;
+    const idle = [...this.workers].filter((other) => other.idle);
     if (this.#closed || worker.replaced || idle.length > MAX_IDLE_WORKERS) worker.close();
   }
 
