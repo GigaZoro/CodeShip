@@ -30,6 +30,15 @@ describe("t3code/no-unbounded-kill", () => {
       export const port = { kill: () => child.kill("SIGTERM") };
       export const timer = setTimeout(() => child.kill(), 1_000);
       export const stop = Effect.sync(() => child.kill()).pipe(Effect.asVoid);
+      export const told = Effect.map(Effect.void, () => child.kill());
+      export const failed = start.pipe(
+        Effect.mapError((cause) => {
+          return { cause, killed: child.kill() };
+        }),
+      );
+      export const checked = Effect.flatMap(start, () =>
+        child.kill() ? Effect.void : Effect.fail("It has ended."),
+      );
       export const scoped = Effect.acquireRelease(start, () =>
         Effect.sync(() => {
           child.kill();
@@ -58,6 +67,23 @@ describe("t3code/no-unbounded-kill", () => {
     "reports a release that is the kill itself",
     `
       export const start = Effect.acquireRelease(spawner.spawn(command), (child) => child.kill());
+    `,
+  );
+
+  rule.invalid(
+    "reports a kill that a callback returns out of its body",
+    `
+      export const stop = Effect.flatMap(spawner.spawn(command), (handle) => {
+        if (!isRunning) return Effect.void;
+        return handle.kill();
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports a kill that a callback gives a step as one of several effects",
+    `
+      export const stop = Effect.suspend(() => Effect.all([stopUnit, handle?.kill() ?? Effect.void]));
     `,
   );
 

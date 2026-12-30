@@ -263,7 +263,7 @@ const enclosing = (node: AstNode, stop: (ancestor: AstNode) => boolean): Array<A
 };
 
 /** The function `node` runs in: the nearest function it is in, or the program. */
-const runningFunction = (node: AstNode): AstNode => {
+export const runningFunction = (node: AstNode): AstNode => {
   let current = node;
   while (current.parent && !isFunction(current.parent)) current = current.parent;
   return current.parent ?? current;

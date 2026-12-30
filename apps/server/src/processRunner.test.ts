@@ -19,9 +19,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isFifoHolderHeld, layerHeldProcessGroups } from "@t3tools/shared/processGroup";
@@ -423,6 +425,13 @@ const hang = (helper: NodeChildProcess.ChildProcess) => {
 
 const die = (helper: NodeChildProcess.ChildProcess) => void helper.kill("SIGKILL");
 
+/** Has the server give up `helper`. `miss` fails to write it a message of that type. */
+type LoseHelper = (input: {
+  readonly helper: NodeChildProcess.ChildProcess;
+  readonly channel: Effect.Success<typeof makeChannelPause>;
+  readonly miss: (type: string) => void;
+}) => void;
+
 /** Aborts when a launcher test fails or times out, before any of its teardown. */
 class TestStopped extends Context.Service<TestStopped, AbortSignal>()(
   "t3/processRunner.test/TestStopped",
@@ -650,7 +659,8 @@ const channelOf = (helper: NodeChildProcess.ChildProcess) => {
 
 /**
  * Can stop this process from reading a helper's channel, as while it is busy. It reads on at the
- * latest when the scope closes, just before a launcher built earlier in that scope stops.
+ * latest when the scope closes, just before a launcher built or a command started earlier in that
+ * scope stops, which waits for what the channel still holds.
  */
 const makeChannelPause = Effect.gen(function* () {
   let channel: ReturnType<typeof channelOf> | undefined;
@@ -789,11 +799,20 @@ const holdGroups = (launched: Spawner) =>
 /** A command that only its start finds missing: `env` cannot start it, so nothing looks for it. */
 const missing = ChildProcess.make("/t3code=missing");
 
-/** Runs `true` as the server's own child, which waits for no helper. */
-const runWithoutHelper = ({ exitCode }: Spawner) =>
-  exitCode(ChildProcess.make("true")).pipe(
-    Effect.provideService(ProcessLauncher.OutlivesServer, true),
-  );
+/** Tells of the callers that `watch` is around, each once it waits for its turn to start a command. */
+const makeTurnWatch = Effect.map(Queue.unbounded<void>(), (waits) => {
+  const tracer = Tracer.make({
+    span: (options) => {
+      if (options.name === "ProcessLauncher.awaitTurn") Queue.offerUnsafe(waits, undefined);
+      return new Tracer.NativeSpan(options);
+    },
+  });
+  return {
+    watch: Effect.withTracer(tracer),
+    /** Waits until `count` more of them wait. One whose turn it is has asked for its command. */
+    waiting: (count: number) => Queue.takeN(waits, count),
+  };
+});
 
 interface StartInput {
   readonly launched: Spawner;
@@ -837,21 +856,6 @@ const waysToStart: ReadonlyArray<{
       ),
   },
 ];
-
-/** Cancels `caller` and then ends its wait. Tells whether it had left by then. */
-const giveUp = Effect.fnUntraced(function* <A, E>(
-  caller: Fiber.Fiber<A, E>,
-  launched: Spawner,
-  endWait: Effect.Effect<void>,
-) {
-  const givingUp = yield* Effect.forkScoped(Fiber.interrupt(caller), { startImmediately: true });
-  // This takes longer than it does to leave.
-  yield* runWithoutHelper(launched);
-  const hasLeft = caller.pollUnsafe() !== undefined;
-  yield* endWait;
-  yield* Fiber.join(givingUp);
-  return hasLeft;
-});
 
 /** Ends the helper while the folder of a command, which prints its parent's pid, is checked. */
 const loseHelperInCheck = Effect.fnUntraced(function* ({
@@ -941,7 +945,7 @@ const startUnread = Effect.fnUntraced(function* ({
   expect(yield* report.running, "how many commands the helper runs").toBe(1);
   yield* waitForRunning(1);
   if (leave !== undefined) yield* Effect.andThen(leave, ends.heard);
-  return { helper, stopServer: Scope.close(server, Exit.void), gone };
+  return { helper, readOn: channel.resume, stopServer: Scope.close(server, Exit.void), gone };
 });
 
 /** Starts a command in the server's process group, which then runs in one that it makes itself. */
@@ -1474,23 +1478,73 @@ describe("ProcessRunner.layer", () => {
       );
     });
 
-    // If the server is killed in between, a helper that goes on after all can still end them.
-    it.live("kills what a hung helper runs before that helper", () =>
+    // The server may be killed right after, and then nobody else would end them.
+    it.live.each<{ readonly helper: string; readonly lose: LoseHelper }>([
+      { helper: "hangs", lose: ({ helper }) => hang(helper) },
+      { helper: "misses a message", lose: ({ miss }) => miss("ping") },
+      {
+        helper: "dies with messages unread",
+        lose: ({ helper, channel }) => {
+          channel.pause(helper);
+          process.kill(helper.pid!, "SIGKILL");
+        },
+      },
+    ])("kills what its helper runs as soon as that $helper", ({ lose }) =>
       Effect.gen(function* () {
         const { command, gone, waitForRunning } = yield* makeWatchedCommand({ detached: true });
         const crashServer = yield* makeServerCrash;
+        let missed: string | undefined;
         let helper!: NodeChildProcess.ChildProcess;
-        yield* replaceHelper((start) => (helper = start()));
+        yield* replaceHelper((start) => {
+          helper = start();
+          interceptRequests(helper, (request, send, callback) => {
+            if (request.type !== missed) return send();
+            process.nextTick(callback, new Error("write ENOMEM"));
+            return true;
+          });
+          return helper;
+        });
         const { spawn } = yield* buildLauncher;
         yield* spawn(command);
+        const channel = yield* makeChannelPause;
         yield* waitForRunning(1);
         const kill = helper.kill.bind(helper);
         helper.kill = (signal) => {
           if (signal === "SIGKILL") crashServer();
           return kill(signal);
         };
+        // Told after the launcher.
+        helper.once("exit", crashServer);
 
-        hang(helper);
+        lose({
+          helper,
+          channel,
+          miss: (type) => {
+            missed = type;
+            makeChecks(1);
+          },
+        });
+
+        yield* gone;
+      }).pipe(testLauncher),
+    );
+
+    it.live("kills a command as soon as it reads its pid when the helper has died", () =>
+      Effect.gen(function* () {
+        const crashServer = yield* makeServerCrash;
+        const { helper, gone, readOn } = yield* startUnread(
+          yield* makeWatchedCommand({ detached: true }),
+        );
+        const helperGone = Deferred.makeUnsafe<void>();
+        helper.once("exit", () => Deferred.doneUnsafe(helperGone, Exit.void));
+        interceptMessages(helper, (message, socket, deliver) => {
+          deliver(message, socket);
+          if (message.type === "pid") crashServer();
+        });
+
+        die(helper);
+        yield* Deferred.await(helperGone);
+        readOn();
 
         yield* gone;
       }).pipe(testLauncher),
@@ -1614,20 +1668,15 @@ describe("ProcessRunner.layer", () => {
           for (const { pid } of running) process.kill(pid, "SIGKILL");
           yield* others.gone;
           const callers = yield* Scope.fork(yield* Effect.scope);
-          yield* Effect.forEach(
-            [
-              ...Array<ChildProcess.Command>(refused).fill(missing),
-              ...Array<ChildProcess.Command>(3).fill(command),
-            ],
-            (each) =>
-              Effect.forkIn(Scope.provide(spawn(each), callers), callers, {
-                startImmediately: true,
-              }),
+          const { watch, waiting } = yield* makeTurnWatch;
+          const wanted = [
+            ...Array<ChildProcess.Command>(refused).fill(missing),
+            ...Array<ChildProcess.Command>(3).fill(command),
+          ];
+          yield* Effect.forEach(wanted, (each) =>
+            Effect.forkIn(watch(Scope.provide(spawn(each), callers)), callers),
           );
-          // Looked up after all of those, and started without the helper.
-          yield* spawn(ChildProcess.make("true")).pipe(
-            Effect.provideService(ProcessLauncher.OutlivesServer, true),
-          );
+          yield* waiting(wanted.length);
           helper.send(report.request);
           yield* waitForRunning(yield* report.running);
           helper.kill("SIGKILL");
@@ -1748,11 +1797,12 @@ describe("ProcessRunner.layer", () => {
           );
           yield* folder.begun;
 
-          const hasLeft = yield* giveUp(caller, launched, folder.finish);
+          yield* Fiber.interrupt(caller);
+          yield* folder.finish;
+          yield* launched.exitCode(ChildProcess.make("echo"));
 
-          expect({ asked, hasLeft, hasSpawned }).toEqual({
-            asked: [],
-            hasLeft: true,
+          expect({ asked, hasSpawned }).toEqual({
+            asked: [expect.stringContaining("echo")],
             hasSpawned: false,
           });
         }).pipe(testLauncher),
@@ -1775,20 +1825,20 @@ describe("ProcessRunner.layer", () => {
           const onSpawn = () => {
             hasSpawned = true;
           };
-          const caller = yield* Effect.forkScoped(start({ launched, command: "true", onSpawn }), {
-            startImmediately: true,
-          });
-          // Looked up after that one, which has begun its wait once this ends.
-          yield* runWithoutHelper(launched);
+          const { watch, waiting } = yield* makeTurnWatch;
+          const caller = yield* Effect.forkScoped(
+            watch(start({ launched, command: "true", onSpawn })),
+          );
+          yield* waiting(1);
 
-          const hasLeft = yield* giveUp(caller, launched, Effect.sync(endWait));
+          yield* Fiber.interrupt(caller);
+          endWait();
+          yield* launched.exitCode(ChildProcess.make("echo"));
 
-          expect({ asked, hasLeft, hasSpawned }).toEqual({
-            asked: running.map((command) => expect.stringContaining(command)),
-            hasLeft: true,
+          expect({ asked, hasSpawned }).toEqual({
+            asked: [...running, "echo"].map((command) => expect.stringContaining(command)),
             hasSpawned: false,
           });
-          expect(yield* launched.exitCode(ChildProcess.make("true"))).toBe(0);
         }).pipe(testLauncher),
       );
     });
@@ -1807,7 +1857,11 @@ describe("ProcessRunner.layer", () => {
         );
         const endWait = yield* heldBack;
 
-        yield* giveUp(caller, launched, Effect.sync(endWait));
+        const givingUp = yield* Effect.forkScoped(Fiber.interrupt(caller), {
+          startImmediately: true,
+        });
+        endWait();
+        yield* Fiber.join(givingUp);
 
         expect(hasSpawned).toBe(true);
       }).pipe(testLauncher),
@@ -1899,16 +1953,16 @@ describe("ProcessRunner.layer", () => {
           const endWait = yield* heldBack;
           const cleanUp = Effect.exit(exitCode(ChildProcess.make("sh", ["-c", "exit 3"])));
           const cleanedUp = Deferred.makeUnsafe<Effect.Success<typeof cleanUp>>();
+          const { watch, waiting } = yield* makeTurnWatch;
           const caller = yield* Effect.forkIn(
             Effect.onInterrupt(Effect.never, () =>
-              Effect.flatMap(cleanUp, (exit) => Deferred.succeed(cleanedUp, exit)),
+              Effect.flatMap(watch(cleanUp), (exit) => Deferred.succeed(cleanedUp, exit)),
             ),
             server,
             { startImmediately: true },
           );
           yield* Effect.forkScoped(Fiber.interrupt(caller), { startImmediately: true });
-          // Looked up after that one, which has begun its wait once this ends.
-          yield* runWithoutHelper(launched);
+          yield* waiting(1);
           const isStopping = Deferred.makeUnsafe<void>();
           yield* Scope.addFinalizer(server, Deferred.succeed(isStopping, undefined));
 

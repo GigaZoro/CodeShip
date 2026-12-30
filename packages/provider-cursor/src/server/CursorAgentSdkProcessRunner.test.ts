@@ -646,14 +646,34 @@ describe("CursorAgentSdkProcessRunner", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.live.skipIf(isWindowsHost)(
-    "ends a worker that ignores SIGTERM when the server stops, and then its unit",
-    () =>
+  describe.skipIf(isWindowsHost)("when the server stops", () => {
+    it.live.each([
+      { worker: "runs", isHandedOver: true },
+      { worker: "is still being handed over", isHandedOver: false },
+    ])("ends a worker that $worker and ignores SIGTERM, and then its unit", ({ isHandedOver }) =>
       Effect.scoped(
         Effect.gen(function* () {
           const pipe = yield* processPipe;
           const executable = yield* HostProcess.ExecutablePath;
-          const stoppedUnits: Array<string> = [];
+          const native = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const handOver = yield* Deferred.make<void>();
+          if (isHandedOver) yield* Deferred.succeed(handOver, undefined);
+          const ended: Array<string> = [];
+          // Like the server's own, it returns a process that it has started, whoever gives up.
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.flatMap(Scope.make(), (processScope) =>
+              Effect.acquireRelease(
+                Effect.tap(Scope.provide(native.spawn(command), processScope), () =>
+                  Deferred.await(handOver),
+                ),
+                () =>
+                  Effect.andThen(
+                    Scope.close(processScope, Exit.void),
+                    Effect.sync(() => ended.push("worker")),
+                  ),
+              ),
+            ),
+          );
           const server = yield* Scope.fork(yield* Effect.scope);
           const runner = yield* CursorAgentSdkProcessRunner.makeCursorAgentSdkProcessRunner({
             resolveLaunch: Effect.succeed({
@@ -662,29 +682,32 @@ describe("CursorAgentSdkProcessRunner", () => {
             }),
             protocolLoggerFor: () => undefined,
           }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
             Effect.provideService(AgentScope, {
               ...AgentScope.defaultValue(),
               wrap: ({ command, args, name }) =>
                 Effect.succeed({ command, args, unit: `unit-${name}` }),
-              // Stopped before the worker has ended, the unit would never be.
-              stop: (unit) =>
-                Effect.andThen(
-                  pipe.ended,
-                  Effect.sync(() => stoppedUnits.push(unit)),
-                ),
+              stop: (unit) => Effect.sync(() => ended.push(unit)),
             }),
             Scope.provide(server),
           );
-          yield* Effect.forkScoped(Effect.exit(runner.open(openInput)));
+          const opening = yield* Effect.forkScoped(Effect.flip(runner.open(openInput)));
           yield* pipe.started;
 
           // Detached, as a worker that does not end would hold up the end of this test too.
-          yield* Fiber.join(yield* Effect.forkDetach(Scope.close(server, Exit.void)));
+          const stopping = yield* Effect.forkDetach(Scope.close(server, Exit.void), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(handOver, undefined);
+          yield* Fiber.join(stopping);
 
-          assert.deepEqual(stoppedUnits, ["unit-cursor-sdk"]);
+          assert.deepEqual(ended, ["worker", "unit-cursor-sdk"]);
+          yield* pipe.ended;
+          assert.equal((yield* Fiber.join(opening))._tag, "CursorAgentSdkRunnerError");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
-  );
+    );
+  });
 
   it.live("forwards cancel and runs textGenerate in a disposable child process", () =>
     Effect.scoped(

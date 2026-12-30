@@ -188,7 +188,8 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           yield* Scope.addFinalizer(workerScope, agentScope.stop(wrapped.unit));
         }
 
-        const handle = yield* spawner
+        // In the scope that ends it, so that a close during the start waits for the worker as well.
+        const starting = yield* spawner
           .spawn(
             ChildProcess.make(wrapped.command, wrapped.args, {
               stdin: { stream: "pipe", endOnDone: false },
@@ -199,11 +200,14 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               forceKillAfter: WORKER_EXIT_TIMEOUT,
             }),
           )
-          .pipe(
-            Scope.provide(workerScope),
-            Effect.onError(() => teardownScope()),
-            Effect.mapError((cause) => toRunnerError("worker.spawn", cause)),
-          );
+          .pipe(Scope.provide(workerScope), Effect.forkIn(workerScope));
+        const handle = yield* Fiber.join(starting).pipe(
+          Effect.onError(() => teardownScope()),
+          // Such a close interrupts the start, but not its caller.
+          Effect.catchCause((cause) =>
+            Effect.fail(toRunnerError("worker.spawn", Cause.squash(cause))),
+          ),
+        );
 
         if (launch.registerProcess !== undefined) {
           const unregister = yield* Effect.try({

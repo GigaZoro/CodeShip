@@ -1,13 +1,45 @@
 import { defineRule, type ESTree, type SourceCode } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { calleeName, chainRoot, resolvePropertyName, resolveStringValue } from "../utils.ts";
+import {
+  calleeName,
+  chainRoot,
+  isExpressionWrapper,
+  resolvePropertyName,
+  resolveStringValue,
+  runningFunction,
+} from "../utils.ts";
 
 const message =
   "Give this kill() a forceKillAfter. Without it the spawner sends SIGTERM and waits with no limit for the process to exit, whatever forceKillAfter its command has, so one that ignores SIGTERM holds its caller for good. A process that only has to end with its scope needs no kill(): spawn it in that scope, whose close stops it within its command's forceKillAfter.";
 
-/** The steps of Effect whose callback returns a plain value, where kill() is that of a Node process. */
-const PLAIN_CALLBACKS = new Set(["sync", "try", "promise", "tryPromise", "callback"]);
+/**
+ * The steps of Effect that take a plain value or a callback that returns one, where kill() is that of
+ * a Node process.
+ */
+const PLAIN_STEPS = new Set([
+  "as",
+  "callback",
+  "failSync",
+  "let",
+  "map",
+  "mapBoth",
+  "mapBothEager",
+  "mapEager",
+  "mapError",
+  "mapErrorEager",
+  "match",
+  "matchCause",
+  "matchCauseEager",
+  "matchEager",
+  "orElseSucceed",
+  "promise",
+  "succeed",
+  "sync",
+  "try",
+  "tryPromise",
+  "zipWith",
+]);
 
 /** Whether a call's options are written out here and leave the wait for the process without a limit. */
 const isUnbounded = (sourceCode: SourceCode, [options]: ESTree.CallExpression["arguments"]) => {
@@ -35,7 +67,10 @@ export default defineRule({
 
     /** Whether the call's result runs as an effect; the kill() of a Node process returns a boolean instead. */
     const isEffect = (call: ESTree.CallExpression): boolean => {
-      for (let node = call.parent; node; node = node.parent) {
+      let value: ESTree.Node = call;
+      let node: ESTree.Node | null = call.parent;
+      for (; node; value = node, node = node.parent) {
+        if (isExpressionWrapper(node)) continue;
         switch (node.type) {
           case "YieldExpression":
             return node.delegate;
@@ -44,13 +79,20 @@ export default defineRule({
           case "CallExpression":
             return (
               Option.contains(chainRoot(node.callee), "Effect") &&
-              !Option.exists(calleeName(sourceCode, node.callee), (name) =>
-                PLAIN_CALLBACKS.has(name),
-              )
+              !Option.exists(calleeName(sourceCode, node.callee), (name) => PLAIN_STEPS.has(name))
             );
           // What a callback returns belongs to the step it is given to, on its own or as an option.
-          case "ArrowFunctionExpression":
+          case "ReturnStatement":
+            node = runningFunction(node);
+            // A generator only hands the effect on.
+            if ("generator" in node && node.generator) return false;
+            continue;
           case "ConditionalExpression":
+            if (value === node.test) return false;
+            continue;
+          case "ArrowFunctionExpression":
+          case "ArrayExpression":
+          case "LogicalExpression":
           case "ObjectExpression":
           case "Property":
             continue;

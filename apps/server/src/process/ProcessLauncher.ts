@@ -72,6 +72,7 @@ class HostedChild
   started = false;
   /** Its launcher has no more to say: its spawn failed, it exited or its launcher is gone. */
   settled = false;
+  private isEnded = false;
   /** The fds requested as pipes, each of which must arrive before the child counts as started. */
   readonly pipes: ReadonlyArray<number>;
   /**
@@ -102,7 +103,9 @@ class HostedChild
 
   /** Ends the child when its launcher cannot, as the launcher would have. */
   end(): void {
-    if (this.pid === undefined) return;
+    // Once, as its pid may be another's after that.
+    if (this.pid === undefined || this.isEnded) return;
+    this.isEnded = true;
     // Before its group, which it may be about to make.
     if (!this.leadsGroup) this.kill("SIGKILL");
     signalGroup(this.pid, "SIGKILL");
@@ -227,13 +230,15 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
   let nextId = 0;
 
   /**
-   * Gives the launcher no more commands. Those it has are settled once its channel has ended: until
-   * then, what it wrote about them may still be unread.
+   * Gives the launcher no more commands and ends those it has. At once, as this server may be killed
+   * next, but they are settled only when its channel has ended: until then, what it wrote about them
+   * may still be unread.
    */
   const retire = (launcher: Launcher) => {
     if (current === launcher) current = undefined;
     if (!Deferred.isDoneUnsafe(launcher.ready)) unavailable = true;
     Deferred.doneUnsafe(launcher.ready, Exit.void);
+    for (const child of launcher.children.values()) child.end();
   };
 
   const kill = (launcher: Launcher) => {
@@ -247,12 +252,11 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
       if (error) kill(launcher);
     });
 
-  /** Reports the launcher's commands and ends them. One without a pid stays, to be ended once it has. */
+  /** Ends the launcher's commands and reports them. One without a pid stays, to be ended once it has. */
   const settle = (launcher: Launcher, reason: string) => {
     retire(launcher);
     for (const [id, child] of launcher.children) {
       if (child.pid !== undefined) launcher.children.delete(id);
-      child.end();
       if (child.settled) continue;
       if (child.started) child.exit(null, "SIGKILL");
       else child.fail(new Error(reason));
@@ -321,11 +325,9 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
         break;
       case "pid":
         child.pid = event.pid;
-        // At once: the server may be killed before the launcher's channel ends.
-        if (child.settled) {
-          launcher.children.delete(event.id);
-          child.end();
-        }
+        if (child.settled) launcher.children.delete(event.id);
+        // Its launcher was given up before this was read.
+        if (current !== launcher) child.end();
         break;
       case "spawn":
         if (child.settled) break;
@@ -454,14 +456,17 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
   // a pid goes out as its command starts, and is not lost in the launcher behind other messages.
   // The start itself cannot be cancelled, so whatever may take long comes before it.
   const turn = yield* Semaphore.make(1);
+  const awaitTurn = Effect.fn("ProcessLauncher.awaitTurn")(function* (turnScope: Scope.Scope) {
+    yield* Scope.provide(turn.takeScoped(1), turnScope);
+    yield* awaitLauncher;
+  });
   const inTurn = Layer.effect(
     ChildProcessSpawner.ChildProcessSpawner,
     Effect.map(ChildProcessSpawner.ChildProcessSpawner, ({ spawn }) =>
       ChildProcessSpawner.make((command) =>
         Effect.scopedWith((turnScope) =>
           checkCwds(path, command).pipe(
-            Effect.andThen(Scope.provide(turn.takeScoped(1), turnScope)),
-            Effect.andThen(awaitLauncher),
+            Effect.andThen(awaitTurn(turnScope)),
             beforeStart,
             Effect.andThen(spawn(command)),
           ),
