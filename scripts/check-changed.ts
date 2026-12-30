@@ -1467,6 +1467,10 @@ export const isTestSupport = (file: string) => {
 /** Whether `file` is a testkit of this repository, by its name. */
 export const isTestkitName = (file: string) =>
   /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !/\.test\./.test(file) && !isReferenceRepoPath(file);
+const MANIFEST = /(?:^|\/)package\.json$/;
+/** Whether `file` can start a bash, or can say which file a workspace import of one opens. */
+export const isMachineBashInput = (file: string) =>
+  (CODE.test(file) || MANIFEST.test(file)) && !isReferenceRepoPath(file);
 // Tests that list the checkout's files, each with the filter it lists them by. A glob beside the test
 // would state that filter a second time, and passes over hidden names.
 const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: string) => boolean]> = [
@@ -1474,9 +1478,11 @@ const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: stri
     "scripts/command-arguments.test.ts",
     (file) => isRepositoryCommandSource(file) || isRepositoryCommandManifest(file),
   ],
+  ["scripts/machine-bash-tests.test.ts", isMachineBashInput],
   ["scripts/testkit-names.test.ts", isTestkitName],
   ["scripts/worktree-release-suites.test.ts", isTestFile],
 ];
+export const checkoutListers = CHECKOUT_LISTERS.map(([test]) => test);
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
 // SQLite can move any read of a table to a new index, and only the read's own plan test sees it.
@@ -1819,7 +1825,7 @@ export const uncachedTests = [
   "apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts",
   "apps/server/src/provider/acp/AcpSessionRuntime.processTree.test.ts",
   // These list files through git, whose reads no input covers.
-  ...CHECKOUT_LISTERS.map(([test]) => test),
+  ...checkoutListers,
   // These fixtures start their own Vite+ task cache and file tracker.
   "scripts/check-changed.test.ts",
   "scripts/lib/cached-tests.test.ts",

@@ -1,0 +1,82 @@
+// @effect-diagnostics nodeBuiltinImport:off - Finds the checkout this test sits in.
+import * as NodePath from "node:path";
+import { expect, it } from "vite-plus/test";
+
+import { readWorkspace } from "../.github/scripts/ci-changes.cjs";
+import { checkoutListers, isMachineBashInput, testsReaching } from "./check-changed.ts";
+import { checkoutFiles } from "./checkout-files.testkit.ts";
+import { isTestFile, machineBashTests, relativeTestPath } from "./lib/cached-tests.ts";
+import type { ImportedPackage } from "./lib/import-targets.ts";
+
+// Any mention counts, comments included: a rule about what is code would have a way around it.
+const MENTION = /--no(?:profile|rc)\b|\bHOLDER_FLAGS\b/g;
+const mentions = (text = "") => text.match(MENTION)?.length ?? 0;
+
+// The process holder starts only a bash it has seen take the flags, so the tests that reach it can
+// stay tracked.
+const HOLDER = "packages/shared/src/processGroup.ts";
+const HOLDER_MENTIONS = 5;
+
+/** The tests that name bash's own flags, and those `check:changed` runs for a module that does. */
+function testsNamingFlags(
+  files: ReadonlyMap<string, string>,
+  packages: ReadonlyArray<ImportedPackage>,
+): ReadonlyArray<string> {
+  const naming = [...files.keys()].filter(
+    (file) => file !== HOLDER && mentions(files.get(file)) > 0,
+  );
+  const reaching = testsReaching({
+    changed: naming.filter((file) => !isTestFile(file)),
+    // Every changed file selects a test that lists the checkout, whatever that test imports.
+    files: new Set(files.keys()).difference(new Set(checkoutListers)),
+    packages,
+    read: (file) => files.get(file) ?? "",
+  });
+  return [...new Set([...naming.filter(isTestFile), ...reaching])];
+}
+
+it("keeps every test that starts bash with bash's own flags out of the file tracker", () => {
+  const root = NodePath.join(import.meta.dirname, "..");
+  const files = new Map(
+    checkoutFiles(root, isMachineBashInput).map(({ file, text }) => [file, text]),
+  );
+  // The cases below name the flags and start nothing.
+  files.delete(relativeTestPath(root, import.meta.filename));
+  expect(
+    mentions(files.get(HOLDER)),
+    `${HOLDER} names bash's own flags more or less often. Check that it still starts only a bash that took them, then update HOLDER_MENTIONS`,
+  ).toBe(HOLDER_MENTIONS);
+  const tests = testsNamingFlags(files, readWorkspace());
+  expect(tests).toContain("apps/server/src/project/ProjectSetupScriptRunner.test.ts");
+  expect(tests).toContain("scripts/scenarios/start-app.test.ts");
+  expect(
+    tests.filter((file) => !machineBashTests.includes(file)),
+    "On macOS a cached run gives these tests a shell that refuses bash's own flags. Add them to machineBashTests in scripts/lib/cached-tests.ts, or reword a comment that names a flag",
+  ).toEqual([]);
+});
+
+it("finds the flags in a test, and in a module that a test reaches", () => {
+  const files = {
+    "a/own.test.js": 'spawn("bash", ["--norc"]);',
+    "a/comment.test.ts": "/* why */ spawn(bash, [...HOLDER_FLAGS]);",
+    "a/other.test.ts": 'spawn("bash", ["-c", "--no-color"]);',
+    "a/shell.ts": 'spawn("bash", ["--noprofile"]);',
+    "a/relative.test.ts": 'import { run } from "./shell.ts";',
+    "a/package.test.ts": 'import { run } from "@t3tools/a/run";',
+    "a/runner.ts": 'import { run } from "./shell.ts";',
+    "a/runner.test.ts": 'import { runner } from "./runner.ts";',
+    // The same module name in another folder.
+    "b/shell.ts": "",
+    "b/relative.test.ts": 'import { run } from "./shell.ts";',
+    [HOLDER]: 'const HOLDER_FLAGS = ["--norc"];',
+    "packages/shared/src/processGroup.test.ts": 'import { hold } from "./processGroup.ts";',
+  };
+  const packages = [{ name: "@t3tools/a", dir: "a", exports: { "./run": "./shell.ts" } }];
+  expect(testsNamingFlags(new Map(Object.entries(files)), packages).toSorted()).toEqual([
+    "a/comment.test.ts",
+    "a/own.test.js",
+    "a/package.test.ts",
+    "a/relative.test.ts",
+    "a/runner.test.ts",
+  ]);
+});

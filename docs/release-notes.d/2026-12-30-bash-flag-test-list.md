@@ -1,0 +1,3 @@
+## 2026-12-30 — The check for tests that start bash with its own flags passes again
+
+- Maintainers: on macOS a cached test run replaces bash with a shell that refuses bash's own flags. The check that names the tests to keep out of it had failed since a server change started such a bash. Five tests are on the list now. The check is simpler too: every file that mentions one of the flags counts, together with the tests of that file. Only the process holder is exempt, because it tries a bash with those flags before it uses it, and the check fails when that file mentions them more often. It moved to `scripts/machine-bash-tests.test.ts` and runs for every changed code file, so a new flag shows up before it lands.
