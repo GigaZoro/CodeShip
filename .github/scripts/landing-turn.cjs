@@ -1251,14 +1251,22 @@ async function reviewLocator(cwd, tip) {
   const proof = receipt?.provenance;
   if (!proof?.task_id || !proof.thread_id) return null;
   const original = receipt.carried_from ?? receipt;
+  // Dispatch counts rounds per item. CodeShip counts them per review part in a thread.
+  const { round } = review.verifier.readDispatchRound({
+    item: receipt.item,
+    head: original.reviewed_commit,
+  });
+  if (!round) return null;
   return {
     origin: environmentId(),
     taskId: proof.task_id,
     threadId: proof.thread_id,
     reviewer: original.reviewer,
-    round: original.round,
+    round: proof.round,
+    dispatchRound: round.round,
     item: receipt.item,
     base: original.base,
+    reviewBase: proof.base,
     head: original.reviewed_commit,
     tree: git(cwd, ["rev-parse", original.reviewed_commit + "^{tree}"]).stdout,
   };
@@ -1296,8 +1304,13 @@ async function verifyRemoteReview(cwd, base, head, items, verifier) {
   const locator = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
   const reviewedCommit = locator.head;
   const refuse = (reason) => ({ reviewedCommit, reason });
-  if (!OBJECT_ID.test(reviewedCommit) || !OBJECT_ID.test(locator.base) || !items.has(locator.item))
-    return refuse("wrong review scope");
+  if (
+    ![reviewedCommit, locator.base, locator.reviewBase, locator.tree].every(
+      (id) => typeof id === "string" && OBJECT_ID.test(id),
+    ) ||
+    !items.has(locator.item)
+  )
+    return { reviewedCommit: null, reason: "wrong review scope" };
   const manifest = JSON.parse(git(cwd, ["show", base + ":machine-config.json"]).stdout);
   const peers = Object.values(manifest.machines ?? {}).map(
     (entry) => entry.codeship_environment_id,
@@ -1371,6 +1384,7 @@ async function reviewForPush(cwd, base, head) {
       continue;
     return {
       receipt,
+      verifier,
       reviewedCommit: receipt.carried_from?.reviewed_commit ?? receipt.reviewed_commit,
       landed: () => recordCarry(cwd, base, head, receipt, verifier),
     };
@@ -1392,6 +1406,8 @@ class ReviewRefused extends Error {
       `${ReviewRefused.prefix(base, commit)}(reviewed ${reviewedCommit ?? "none"}): ${reason}. Check the review on the environment that started it.`,
     );
     this.result = { status: "review-failed", commit, base, reviewedCommit };
+    if (process.env[REMOTE_WORKER_ENV] === "1" && /^[a-z ]{1,80}$/.test(reason))
+      this.result.reason = reason;
   }
 }
 
@@ -1682,18 +1698,20 @@ async function runWithTurn(
             continue;
           }
           if (!pushed.timedOut || awakeClock() - started >= leftMs) {
-            failure =
+            const refusal =
               review &&
               pushMessage
                 .split("\n")
-                .some((line) => line.startsWith(ReviewRefused.prefix(base, commit)))
-                ? new ReviewRefused(
-                    base,
-                    commit,
-                    review.reviewedCommit,
+                .find((line) => line.startsWith(ReviewRefused.prefix(base, commit)));
+            failure = refusal
+              ? new ReviewRefused(
+                  base,
+                  commit,
+                  review.reviewedCommit,
+                  refusal.match(/\): ([a-z ]{1,80})\./)?.[1] ??
                     "the pre-push hook refused approval",
-                  )
-                : new Error(`git push failed: ${pushMessage}`);
+                )
+              : new Error(`git push failed: ${pushMessage}`);
             break;
           }
         }
@@ -4948,8 +4966,8 @@ async function runLanding(
     if (unformatted) return unformatted;
     const notesFailure = releaseNotesFailure(cwd, checked, tip, report);
     if (notesFailure) return notesFailure;
-    // A finalizer can supply the receipt under the turn. Always check again at publication.
-    if (!finalize) {
+    // A local finalizer can supply its own receipt. A remote host always needs the origin.
+    if (!finalize || process.env[REMOTE_WORKER_ENV] === "1") {
       try {
         await requireReview(cwd, checked, tip);
       } catch (error) {

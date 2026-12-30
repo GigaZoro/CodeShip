@@ -17,6 +17,7 @@ const {
   setup,
   setupGatedRepo,
   simulatedRemoteHost,
+  reviewHome,
 } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -453,38 +454,6 @@ test("AB#7668: dirty local worktree and marked files fail immediately before SSH
   }
 });
 
-function reviewHome(home, verifier, id) {
-  const { DatabaseSync } = require("node:sqlite");
-  const env = {
-    HOME: home,
-    USERPROFILE: home,
-    T3CODE_HOME: path.join(home, ".t3"),
-    REVIEW_DISPATCH_STATE_DIR: path.join(home, "dispatch"),
-    REVIEW_RECEIPT_STATE_DIR: path.join(home, "receipts"),
-  };
-  const tools = path.join(home, ".agents", "tools");
-  const data = path.join(env.T3CODE_HOME, "userdata");
-  for (const dir of [tools, data, env.REVIEW_DISPATCH_STATE_DIR]) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  fs.symlinkSync(verifier, path.join(tools, "review-receipt.mjs"));
-  fs.writeFileSync(path.join(data, "environment-id"), id);
-  const database = path.join(data, "statev2.sqlite");
-  const reviews = new DatabaseSync(database);
-  reviews.exec(`CREATE TABLE orchestration_v2_projection_subagents (
-    subagent_id TEXT PRIMARY KEY, thread_id TEXT, child_thread_id TEXT, status TEXT,
-    driver TEXT, provider_instance_id TEXT, completed_at TEXT, payload_json TEXT)`);
-  reviews.close();
-  const ledger = path.join(env.REVIEW_DISPATCH_STATE_DIR, "rounds.sqlite");
-  const dispatch = new DatabaseSync(ledger);
-  dispatch.exec(`CREATE TABLE rounds (item INTEGER, head TEXT, reviewed TEXT, cause TEXT,
-      round INTEGER, tier INTEGER, started_at TEXT);
-    CREATE TABLE review_seats (item INTEGER, head TEXT, reviewer TEXT, chat TEXT,
-      restarts INTEGER, restart_reason TEXT, started_at TEXT)`);
-  dispatch.close();
-  return { env, database, ledger };
-}
-
 async function workstationReview(t, scenario = "") {
   const { DatabaseSync } = require("node:sqlite");
   const verifier = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
@@ -538,10 +507,9 @@ async function workstationReview(t, scenario = "") {
       reviewer,
       now,
       JSON.stringify({
-        role: "review",
         review: {
           part: 1,
-          round: 1,
+          round: 2,
           subject: { head, base, tree },
           outcome: {
             verdict: "approved",
@@ -620,11 +588,22 @@ fi
   const logs = [];
   t.mock.method(console, "log", (line) => logs.push(String(line)));
   const submit = async () => {
-    const code = await main(["land", "--remote", "sim-linux"], {
+    const finalize = scenario === "reattach" ? ["--finalize", "true"] : [];
+    let dropped = false;
+    const code = await main(["land", "--remote", "sim-linux", ...finalize], {
       cwd,
-      execSsh: ({ remoteCommand, onStdout }) =>
-        runShellStreaming(remoteCommand, remote.env, { onStdout }),
+      execSsh: async ({ remoteCommand, onStdout }) => {
+        const dropOnOutput =
+          scenario === "reattach" && !dropped && remoteCommand.includes("t3-remote-land-attach");
+        const result = await runShellStreaming(remoteCommand, remote.env, {
+          onStdout,
+          dropOnOutput,
+        });
+        if (dropOnOutput && result.code === 255) dropped = true;
+        return result;
+      },
     });
+    if (scenario === "reattach") assert.ok(dropped);
     return { code, ...JSON.parse(logs.at(-1)) };
   };
   return { ...repo, cwd, base, head, host, source, submit, reads };
@@ -682,25 +661,68 @@ for (const preRebase of [false, true]) {
   );
 }
 
-for (const [scenario, count] of [
-  ["missing approval", 0],
-  ["wrong head", 1],
-  ["wrong base", 1],
-  ["wrong tree", 1],
-  ["missing seat", 1],
-  ["late veto", 2],
-  ["hook veto", 3],
-  ["replay", 2],
-  ["unreachable", 1],
+test(
+  "AB#23400: a finalizer and a lost stream keep the same run and all three decisions",
+  POSIX_ONLY,
+  async (t) => {
+    const { submit, reads, readMainPushes } = await workstationReview(t, "reattach");
+    assert.equal((await submit()).status, "landed");
+    assert.equal(new Set(reads().map((row) => row.run)).size, 1);
+    assert.equal(new Set(reads().map((row) => row.challenge)).size, 3);
+    assert.equal(readMainPushes().length, 1);
+  },
+);
+
+for (const [scenario, count, reason] of [
+  ["missing approval", 0, "missing approval on the review origin"],
+  ["partial stack", 0, "missing approval on the review origin"],
+  ["replacement with equal tree", 0, "missing approval on the review origin"],
+  ["wrong head", 1, "wrong review head"],
+  ["wrong base", 1, "wrong review base"],
+  ["wrong tree", 1, "wrong review tree"],
+  ["wrong task", 1, "wrong review task"],
+  ["missing seat", 1, "missing review seat"],
+  ["unknown peer", 0, "unknown review peer"],
+  ["host veto", 0, "review vetoed on the landing host"],
+  ["late veto", 2, "review vetoed"],
+  ["hook veto", 3, "review vetoed"],
+  ["replay", 2, "replayed or mismatched review answer"],
+  ["unreachable", 1, "review origin unavailable or unlinked"],
 ]) {
   test(`AB#23400: remote publication refuses ${scenario}`, POSIX_ONLY, async (t) => {
-    const { base, source, submit, git, origin, readMainPushes, reads } = await workstationReview(
-      t,
-      scenario,
-    );
+    const {
+      base,
+      source,
+      host,
+      head,
+      cwd,
+      submit,
+      git,
+      origin,
+      readMainPushes,
+      reads,
+      commitChange,
+    } = await workstationReview(t, scenario);
     const { DatabaseSync } = require("node:sqlite");
     if (scenario === "missing approval") {
       fs.unlinkSync(path.join(source.env.REVIEW_RECEIPT_STATE_DIR, "approvals.jsonl"));
+    } else if (scenario === "partial stack") {
+      commitChange(cwd, "additional.txt", "One more change");
+    } else if (scenario === "replacement with equal tree") {
+      git(cwd, "commit", "--amend", "-qm", "A different head");
+      assert.equal(git(cwd, "rev-parse", "HEAD^{tree}"), git(cwd, "rev-parse", head + "^{tree}"));
+    } else if (scenario === "unknown peer") {
+      fs.writeFileSync(path.join(source.env.T3CODE_HOME, "userdata", "environment-id"), "unknown");
+    } else if (scenario === "host veto") {
+      const db = new DatabaseSync(host.database);
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_subagents VALUES ('veto', 'author', 'other', 'completed', 'other', 'other', NULL, ?)",
+      ).run(JSON.stringify({ review: { subject: { head }, outcome: { verdict: "blocked" } } }));
+      db.close();
+    } else if (scenario === "wrong task") {
+      const db = new DatabaseSync(source.database);
+      db.exec("UPDATE orchestration_v2_projection_subagents SET subagent_id='different'");
+      db.close();
     } else if (scenario.startsWith("wrong ")) {
       const db = new DatabaseSync(source.database);
       db.prepare(
@@ -714,6 +736,7 @@ for (const [scenario, count] of [
     }
     const result = await submit();
     assert.equal(result.status, "review-failed");
+    assert.equal(result.reason, reason);
     assert.equal(result.code, 1);
     assert.equal(reads().length, count);
     assert.deepEqual(readMainPushes(), []);

@@ -15,12 +15,19 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as Project from "../project/ProjectService.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
 import * as LandingReview from "../peer/LandingReview.ts";
 import { landingReviewRoute } from "../peer/linkThreadHttp.ts";
@@ -169,24 +176,60 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       );
       yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
       yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
-      const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
-      const calls: string[] = [];
-      const peer = yield* servePeer(
-        descriptorOf("source", "Workstation"),
-        Layer.empty,
-        landingReviewRoute.pipe(
-          Layer.provide(
-            Layer.succeed(LandingReview.LandingReview, {
-              decide: (caller, input) => {
-                calls.push(input.challenge);
-                return Effect.succeed(
-                  caller.peerEnvironmentId === input.host ? "approved" : "missing approval",
-                );
+      const calls: unknown[] = [];
+      const origin = descriptorOf("source", "Workstation");
+      const projectRoot = NodePath.join(baseDir, "project");
+      const peer = yield* servePeer(origin, Layer.empty, landingReviewRoute).pipe(
+        Effect.provide(LandingReview.layer),
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(baseDir, baseDir),
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getEnvironmentId: Effect.succeed(origin.environmentId),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(id === "author" ? liveThreadShell(id, { activeRunId: null }) : null),
+            }),
+            Layer.mock(Project.ProjectService)({
+              getById: (id) =>
+                Effect.succeed(
+                  Option.some({
+                    id,
+                    title: "CodeShip",
+                    workspaceRoot: projectRoot,
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: "2026-12-30T09:00:00.000Z",
+                    updatedAt: "2026-12-30T09:00:00.000Z",
+                    deletedAt: null,
+                  }),
+                ),
+            }),
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: ({ command, args, stdin, cwd }) => {
+                if (command === "git") {
+                  expect(cwd).toBe(projectRoot);
+                  expect(args).toEqual(["remote", "get-url", "origin"]);
+                } else {
+                  calls.push(JSON.parse(stdin ?? ""));
+                }
+                return Effect.succeed({
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdout:
+                    command === "git" ? "https://github.com/Example/CodeShip.git" : "approved",
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                });
               },
             }),
           ),
         ),
-      ).pipe(Effect.provideContext(http));
+      );
       const pairing = yield* peer.auth.issuePairingCredential({
         access: "auto",
         purpose: "peer-link",
@@ -208,13 +251,15 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
         origin: "source",
         run: "run",
         challenge: "7e13f6c1-c0fc-4681-8382-92093f567221",
-        repository: "a".repeat(64),
+        repository: "1c643963345ee9284938d06857fc962a8e6041cf291607dd4e07add715299cdf",
         threadId: "author",
         taskId: "review",
         reviewer: "codex",
-        round: 1,
+        round: 2,
+        dispatchRound: 1,
         item: "AB#23400",
         base: "b".repeat(40),
+        reviewBase: "b".repeat(40),
         head: "c".repeat(40),
         tree: "d".repeat(40),
         oldMain: "b".repeat(40),
@@ -230,7 +275,15 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       });
       yield* read({ ...request, host: "another" }).pipe(Effect.flip);
       yield* read({ ...request, origin: "unknown" }).pipe(Effect.flip);
-      expect(calls).toEqual([request.challenge]);
+      yield* read({ ...request, repository: "a".repeat(64) });
+      expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
+        "wrong repository",
+      );
+      yield* read({ ...request, threadId: "unknown" });
+      expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
+        "wrong review task",
+      );
+      expect(calls).toEqual([expect.objectContaining({ request, worktree: projectRoot })]);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
