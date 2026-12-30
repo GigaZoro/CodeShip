@@ -10,6 +10,8 @@ import { windowsSetupHost } from "./windows-worktree-files.ts";
 
 export const setupProofName = "t3-setup-proof-v1";
 export const setupStageName = "setup-stage";
+/** The private Git folder's archive of installed packages. Its work folders add to this name. */
+export const idleInstallName = "t3-idle-install-v1";
 export const setupMarkers = {
   running: "setup-running",
   done: "setup-done",

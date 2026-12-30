@@ -152,8 +152,8 @@ import {
 } from "./storageCleanup.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
-// Above what one sweep repeats for its own steps, so only a span per row can reach it.
-const PER_ROW_PROBE = 200;
+// Above what all sweeps of one test repeat for their own steps, so only a span per row reaches it.
+const PER_ROW_PROBE = 400;
 const DAY_MS = 24 * 60 * 60 * 1_000;
 
 function at(offsetMs: number): DateTime.Utc {
@@ -926,6 +926,17 @@ const cleanupFixture = (
   });
 /** `slept` waits until the minute check is asleep again: its lookups are real work `drain` skips, and
  * a clock moved during them leaves the next check a minute behind. */
+const firstEntry = (
+  service: StorageCleanup.StorageCleanup["Service"],
+  outcome: "kept" | "removed",
+) =>
+  service.reports.pipe(
+    Stream.map((report) => report?.entries.find((entry) => entry.outcome === outcome)),
+    Stream.filter((entry) => entry !== undefined),
+    Stream.runHead,
+    Effect.map(Option.getOrThrow),
+  );
+
 const minuteCheckFixture = Effect.fnUntraced(function* (storageCleanup?: StorageCleanupSettings) {
   const clock = yield* Clock.Clock;
   const sleeps = yield* Queue.unbounded<void>();
@@ -2789,6 +2800,102 @@ it.live(
     ),
 );
 
+it.live.each([
+  { failing: ["getWorkspace"], stage: "queued" },
+  { failing: ["getWorkspace", "setReleaseStage"], stage: "releasing" },
+] as const)("releases a checkout later when $failing failed once after the claim", (scenario) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const store = yield* WorktreeOwnershipStore;
+      const pending = new Set<string>();
+      const failOnce = <A>(
+        operation: "getWorkspace" | "setReleaseStage",
+        worktreePath: string,
+        effect: Effect.Effect<A, WorktreeOwnershipError>,
+      ) =>
+        Effect.suspend(() =>
+          pending.delete(operation)
+            ? Effect.fail(
+                new WorktreeOwnershipError({
+                  operation,
+                  worktreePath,
+                  detail: "database is locked",
+                }),
+              )
+            : effect,
+        );
+      let claims = 0;
+      const fixture = yield* savedWorkFixture().pipe(
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...store,
+          claimRelease: (claim) =>
+            store.claimRelease(claim).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (claims++ === 0) for (const step of scenario.failing) pending.add(step);
+                }),
+              ),
+            ),
+          getWorkspace: (target) => failOnce("getWorkspace", target, store.getWorkspace(target)),
+          setReleaseStage: (input) =>
+            failOnce("setReleaseStage", input.worktreePath, store.setReleaseStage(input)),
+        }),
+      );
+      yield* fixture.unload;
+
+      const first = (yield* fixture.service.runNow).entries[0];
+      const row = yield* store.getWorkspace(fixture.worktree);
+      const second = (yield* fixture.service.runNow).entries[0];
+
+      expect(first).toMatchObject({
+        outcome: "failed",
+        reason: expect.stringContaining("database is locked"),
+      });
+      expect([...pending]).toEqual([]);
+      expect(row?.releaseStage).toBe(scenario.stage);
+      expect(second?.outcome, second?.reason).toBe("removed");
+    }),
+  ),
+);
+
+it.live("finishes a release whose checkout is gone after its record could not be closed once", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const store = yield* WorktreeOwnershipStore;
+      let failures = 0;
+      const fixture = yield* savedWorkFixture().pipe(
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...store,
+          completeRelease: (input) =>
+            Effect.suspend(() =>
+              failures++ === 0
+                ? Effect.fail(
+                    new WorktreeOwnershipError({
+                      operation: "completeRelease",
+                      worktreePath: input.worktreePath,
+                      detail: "database is locked",
+                    }),
+                  )
+                : store.completeRelease(input),
+            ),
+        }),
+      );
+      yield* fixture.unload;
+      yield* fixture.command(fixture.repo, ["worktree", "remove", fixture.worktree]);
+
+      yield* fixture.service.runNow;
+      expect(yield* store.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "active",
+        releaseStage: "queued",
+      });
+      yield* fixture.service.runNow;
+
+      expect(failures).toBe(2);
+      expect((yield* fixture.list).state).toBe("saved");
+    }),
+  ),
+);
+
 it.live("keeps a replacement checkout when the release claim had no tracked modes", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -3713,14 +3820,14 @@ const removeLockedWindowsFile = (
   options?: Parameters<FileSystem.FileSystem["remove"]>[1],
 ) => withLockedWindowsFile(target, fs.remove(target, options));
 
-/** Adds a file to the checkout's Git metadata that cannot be deleted, like one a container wrote as root. */
+/** Leaves a file in the checkout's Git metadata that cannot be deleted, as after `git fetch` as root in a container. */
 const addUndeletableMetadata = Effect.fnUntraced(function* (
   { fs, command, undeletable }: Effect.Success<ReturnType<typeof cleanupFixture>>,
   checkout: string,
 ) {
   const adminDir = (yield* command(checkout, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
-  yield* fs.writeFileString(NodePath.join(adminDir, "made-by-root"), "x\n");
-  undeletable.add("made-by-root");
+  yield* fs.writeFileString(NodePath.join(adminDir, "FETCH_HEAD"), "x\n");
+  undeletable.add("FETCH_HEAD");
   const common = NodePath.resolve(adminDir, "../..");
   /** Where a removal left the metadata. */
   const leftovers = fs
@@ -7867,6 +7974,54 @@ it.live.skipIf(isWindowsHost)(
     ),
 );
 
+it.live("keeps a submodule repository that another worktree uses", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { service, fs, worktree, submodule, command } = yield* submoduleCleanupFixture();
+      const second = NodePath.join(
+        yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "second-" })),
+        "second",
+      );
+      yield* command(submodule, ["worktree", "add", "--detach", second, "HEAD"]);
+      yield* fs.writeFileString(`${second}/tracked.txt`, "staged only\n");
+      yield* command(second, ["add", "tracked.txt"]);
+      yield* command(second, ["restore", "--source=HEAD", "--worktree", "tracked.txt"]);
+
+      const entry = (yield* service.runNow).entries.find(({ path }) => path === worktree);
+
+      expect(entry).toMatchObject({
+        outcome: "kept",
+        reason: "Submodule repository is in use by another worktree",
+      });
+      expect((yield* command(second, ["show", ":tracked.txt"])).stdout).toBe("staged only\n");
+    }),
+  ),
+);
+
+it.live("keeps a task folder's checkout with Git data that only it holds", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* taskFolderFixture(nestedRepositories("api", "web"));
+      const { service, fs, command, taskFolder } = fixture;
+      const api = NodePath.join(taskFolder.root, "dist", "api");
+      const admin = (yield* command(api, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+      const patch = NodePath.join(admin, "lint-staged/1/unstaged.patch");
+      yield* fs.makeDirectory(NodePath.dirname(patch), { recursive: true });
+      yield* fs.writeFileString(patch, "only copy\n");
+      fixture.setThreads([shell({ branch: "task", worktreePath: taskFolder.root })]);
+
+      const { entries } = yield* service.runNow;
+
+      expect(entries.find(({ path }) => path === api)).toMatchObject({
+        outcome: "kept",
+        reason: "Has Git data that only this checkout holds (lint-staged/1/unstaged.patch)",
+      });
+      expect(yield* fs.readFileString(patch)).toBe("only copy\n");
+      expect(yield* fs.exists(NodePath.join(taskFolder.root, "dist", "web"))).toBe(false);
+    }),
+  ),
+);
+
 it.live("removes clean submodules recursively, including deinitialized repositories", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -9429,19 +9584,14 @@ describe("deleted thread worktrees", () => {
       const { service } = fixture;
       fixture.setDeletedThreads([parent(fixture.worktree)]);
       fixture.setThreads([]);
-      const reported = (outcome: "kept" | "removed") =>
-        service.reports.pipe(
-          Stream.map((report) => report?.entries.find((entry) => entry.outcome === outcome)),
-          Stream.filter((entry) => entry !== undefined),
-          Stream.runHead,
-          Effect.map(Option.getOrThrow),
-        );
       // The browser reads the Changes of a chat for some seconds after it is deleted.
       const viewer = yield* Scope.make();
       yield* admitWorkspaceProcess([fixture.worktree]).pipe(Scope.provide(viewer));
 
       yield* fixture.activate(Stream.empty);
-      expect(yield* reported("kept")).toMatchObject({ reason: "A workspace process is starting" });
+      expect(yield* firstEntry(service, "kept")).toMatchObject({
+        reason: "A workspace process is starting",
+      });
       yield* service.drain;
       yield* fixture.slept;
       const reads = fixture.snapshotReads();
@@ -9451,9 +9601,47 @@ describe("deleted thread worktrees", () => {
 
       yield* Scope.close(viewer, Exit.void);
       yield* TestClock.adjust("1 minute");
-      expect(yield* reported("removed")).toMatchObject({ reason: "Thread was deleted" });
+      expect(yield* firstEntry(service, "removed")).toMatchObject({ reason: "Thread was deleted" });
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
     }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  it.effect(
+    "removes a deleted thread's worktree within a minute of its park, without a sweep before",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* minuteCheckFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: null,
+          worktreeOnDelete: true,
+        });
+        const { service } = fixture;
+        fixture.setDeletedThreads([parent(fixture.worktree)]);
+        fixture.setThreads([]);
+        const parking = yield* Scope.make();
+        yield* observeWorkspaceStarts(fixture.worktree, { operation: "park" }).pipe(
+          Effect.asVoid,
+          Scope.provide(parking),
+        );
+        yield* fixture.activate(Stream.empty);
+        expect((yield* firstEntry(service, "kept")).reason).toBe("Parking is using this checkout");
+        yield* service.drain;
+        yield* fixture.slept;
+        const reads = [fixture.snapshotReads()];
+        for (let minute = 0; minute < 3; minute++) {
+          yield* TestClock.adjust("1 minute");
+          yield* fixture.slept;
+          reads.push(fixture.snapshotReads());
+        }
+        expect(reads).toEqual(reads.map(() => reads[0]));
+
+        yield* Scope.close(parking, Exit.void);
+        yield* TestClock.adjust("1 minute");
+        expect(yield* firstEntry(service, "removed")).toMatchObject({
+          reason: "Thread was deleted",
+        });
+      }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
   const deletedReason = "Thread was deleted";
@@ -11394,7 +11582,7 @@ describe("storage cleanup reports and local file policies", () => {
             }),
           ]);
           expect((yield* service.runNow).entries).toEqual(later.entries);
-          expect(yield* fs.readFileString(NodePath.join(leftover!, "made-by-root"))).toBe("x\n");
+          expect(yield* fs.readFileString(NodePath.join(leftover!, "FETCH_HEAD"))).toBe("x\n");
           yield* fs.remove(leftover!, { recursive: true });
           expect((yield* service.runNow).entries).toEqual([]);
         }),
@@ -12191,6 +12379,67 @@ describe("storage cleanup reports and local file policies", () => {
         yield* overwriteGitFile(fs, `${worktree}/.git`, gitFile);
         expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
         expect(fullStatusCalls()).toBe(0);
+      }),
+    ),
+  );
+  it.live.each(["inactive", "deleted"] as const)(
+    "keeps the edits that a merge stashed (%s chat)",
+    (chat) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, command, setDeletedThreads, setThreads } =
+            yield* cleanupFixture();
+          if (chat === "deleted") {
+            setDeletedThreads([
+              shell({ branch: "feature", worktreePath: worktree, deletedAt: at(-DAY_MS) }),
+            ]);
+            setThreads([]);
+          }
+          yield* command(worktree, ["branch", "topic", "main"]);
+          yield* command(worktree, ["checkout", "topic"]);
+          yield* command(worktree, ["commit", "--allow-empty", "-m", "topic"]);
+          yield* command(worktree, ["checkout", "feature"]);
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "autostashed\n");
+          yield* command(worktree, ["merge", "--autostash", "--no-ff", "--no-commit", "topic"]);
+          expect((yield* command(worktree, ["status", "--porcelain"])).stdout).toBe("");
+          expect((yield* command(worktree, ["stash", "list"])).stdout).toBe("");
+
+          const entry = (yield* service.runNow).entries[0];
+
+          expect(entry).toMatchObject({ outcome: "kept", reason: "Has an unfinished merge" });
+          yield* command(worktree, ["merge", "--abort"]);
+          expect(yield* fs.readFileString(`${worktree}/tracked.txt`)).toBe("autostashed\n");
+        }),
+      ),
+  );
+  it.live("removes a worktree once its cherry-pick and git am are over", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, repo, worktree, command } = yield* cleanupFixture();
+        const patches = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-patches-" });
+        yield* command(repo, ["format-patch", "--root", "-1", "-o", patches, "main"]);
+        const [patch] = yield* fs.readDirectory(patches);
+        const stopsAt = (args: string[]) =>
+          Effect.gen(function* () {
+            expect((yield* Effect.result(command(worktree, args)))._tag).toBe("Failure");
+            expect((yield* command(worktree, ["status", "--porcelain"])).stdout).toBe("");
+            return (yield* service.runNow).entries[0];
+          });
+
+        const picked = yield* stopsAt(["cherry-pick", "main"]);
+        yield* command(worktree, ["cherry-pick", "--abort"]);
+        const applied = yield* stopsAt(["am", NodePath.join(patches, patch!)]);
+        yield* command(worktree, ["am", "--abort"]);
+
+        expect(picked).toMatchObject({
+          outcome: "kept",
+          reason: "Has an unfinished cherry-pick",
+        });
+        expect(applied).toMatchObject({
+          outcome: "kept",
+          reason: "Has an unfinished rebase or git am",
+        });
+        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
       }),
     ),
   );

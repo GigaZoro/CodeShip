@@ -4,18 +4,24 @@ import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { assert, it } from "@effect/vitest";
+import type { GitCommandError } from "@t3tools/contracts/git";
 import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { processPipe } from "@t3tools/shared/testing/leftoverChild";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import type * as FileSystem from "effect/FileSystem";
+import type * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { preserveGroup, type SavedCopy } from "../workspace/worktreeBackup.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
+  commitInitialRepo,
   git,
+  gitHasReftable,
   initRepoWithCommit,
   layerTest,
   makeTmpDir,
@@ -82,10 +88,15 @@ const exists = (target: string) =>
 const LEFTOVERS = "Holds files that changed during the removal or could not be deleted";
 
 const makeCheckout = Effect.fn("test.makeCheckout")(function* (
-  options: { readonly submodule?: "linked" | "embedded"; readonly copies?: boolean } = {},
+  options: {
+    readonly submodule?: "linked" | "embedded";
+    readonly copies?: boolean;
+    readonly reftable?: boolean;
+  } = {},
 ) {
   const repo = yield* makeTmpDir("deletion-repo-");
-  yield* initRepoWithCommit(repo);
+  if (options.reftable) yield* commitInitialRepo(repo, ["--ref-format=reftable"]);
+  else yield* initRepoWithCommit(repo);
   for (const [relative, contents] of Object.entries(COMMITTED))
     yield* writeTextFile(repo, relative, contents);
   yield* Effect.promise(async () => {
@@ -929,6 +940,113 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
   );
 
   /** Stops a removal for good at one step, as a server that dies there does. */
+  const inMetadata = (relative: string) => (checkout: Checkout) =>
+    writeTextFile(checkout.metadata, relative, "only copy\n");
+  const inGit =
+    (...commands: ReadonlyArray<ReadonlyArray<string>>) =>
+    ({ root }: Checkout) =>
+      Effect.forEach(commands, (args) => git(root, args), { discard: true });
+  const stoppedGit =
+    (...args: ReadonlyArray<string>) =>
+    ({ root }: Checkout) =>
+      Effect.exit(git(root, [...author, ...args])).pipe(
+        Effect.map((exit) => assert.isTrue(Exit.isFailure(exit), "Git did not stop")),
+      );
+  const only = (name: string) => `has Git data that only this checkout holds (${name})`;
+  type Arrange = (
+    checkout: Checkout,
+  ) => Effect.Effect<
+    void,
+    GitCommandError | PlatformError,
+    FileSystem.FileSystem | Path.Path | GitVcsDriver.GitVcsDriver
+  >;
+  it.effect.each<readonly [string, Arrange]>([
+    [
+      "has an unfinished rebase",
+      stoppedGit("rebase", "--force-rebase", "--exec", "exit 1", "HEAD~1"),
+    ],
+    ["has an unfinished cherry-pick", stoppedGit("cherry-pick", "HEAD")],
+    ["has an unfinished revert", inGit(["revert", "--no-commit", "HEAD"])],
+    ["has an unfinished bisect", inGit(["bisect", "start"])],
+    [only("refs/worktree/review"), inGit(["update-ref", "refs/worktree/review", "HEAD"])],
+    [only("logs/refs/worktree/review"), inMetadata("logs/refs/worktree/review")],
+    [only("lint-staged/1/unstaged.patch"), inMetadata("lint-staged/1/unstaged.patch")],
+    [only("notes.txt"), inMetadata("notes.txt")],
+    [
+      "has Git settings that only this checkout holds (user.nickname)",
+      inGit(
+        ["config", "extensions.worktreeConfig", "true"],
+        ["config", "--worktree", "user.nickname", "tester"],
+      ),
+    ],
+  ])("refuses a checkout that %s", ([reason, arrange]) =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      yield* arrange(checkout);
+      const before = yield* Effect.promise(() => stateOf(checkout));
+
+      const failure = failureOf(yield* Effect.exit(prepare(checkout)));
+
+      assert.deepInclude(failure, { reason, refused: true, restored: true });
+      assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), before);
+    }),
+  );
+
+  it.effect(
+    "removes a checkout with what finished operations and CodeShip left in its Git data",
+    () =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const { repo, root, metadata } = checkout;
+        // Git copies the settings of the main checkout to each new worktree.
+        yield* git(repo, ["config", "extensions.worktreeConfig", "true"]);
+        for (const cwd of [repo, root])
+          yield* git(cwd, ["config", "--worktree", "user.nickname", "tester"]);
+        yield* git(root, ["sparse-checkout", "set", "--no-cone", "/*"]);
+        yield* stoppedGit("cherry-pick", "HEAD")(checkout);
+        yield* git(root, ["cherry-pick", "--skip"]);
+        yield* git(root, ["bisect", "start"]);
+        yield* git(root, ["bisect", "bad"]);
+        yield* git(root, ["bisect", "reset"]);
+        for (const name of [
+          "AUTO_MERGE",
+          "COMMIT_EDITMSG",
+          "FETCH_HEAD",
+          "MERGE_MSG",
+          "MERGE_RR",
+          "ORIG_HEAD",
+          "REBASE_HEAD",
+          "backup-source",
+          "landing.lock",
+          "t3-idle-install-v1/dependencies.tar.gz",
+          "t3-setup-proof-v1",
+          "upstream-sync.json",
+        ])
+          yield* writeTextFile(metadata, name, "leftover\n");
+        yield* Effect.promise(() => NodeFSP.mkdir(NodePath.join(metadata, "lint-staged")));
+
+        const removal = yield* prepare(checkout);
+
+        assert.isNull(yield* removal.remove);
+        assert.isFalse(yield* exists(root));
+        assert.isFalse(yield* exists(metadata));
+      }),
+  );
+
+  it.effect.runIf(gitHasReftable)("finds the refs of a checkout that Git keeps in a table", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout({ reftable: true });
+      yield* git(checkout.root, ["update-ref", "refs/worktree/review", "HEAD"]);
+      const failure = failureOf(yield* Effect.exit(prepare(checkout)));
+      assert.equal(failure.reason, only("refs/worktree/review"));
+
+      yield* git(checkout.root, ["update-ref", "-d", "refs/worktree/review"]);
+      const removal = yield* prepare(checkout);
+      assert.isNull(yield* removal.remove);
+      assert.isFalse(yield* exists(checkout.root));
+    }),
+  );
+
   const cutRemoval = Effect.fn("test.cutRemoval")(function* (
     checkout: Checkout,
     dies: { readonly afterRename?: string; readonly beforeUnlink?: string },
@@ -1205,6 +1323,91 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       assert.include(left[0]!.reason, "Could not read the record of a removal");
       assert.isTrue(yield* exists(checkout.root));
       assert.isTrue(yield* exists(file));
+    }),
+  );
+
+  it.effect("leaves a file at the metadata's place when another took the moved one's name", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const aside = yield* cutRemoval(checkout, { afterRename: checkout.metadata });
+      yield* Effect.promise(async () => {
+        await NodeFSP.rm(aside.metadata, { recursive: true });
+        await NodeFSP.writeFile(aside.metadata, "replacement\n");
+        await NodeFSP.mkdir(NodePath.dirname(checkout.metadata), { recursive: true });
+        await NodeFSP.writeFile(checkout.metadata, "only copy\n");
+      });
+
+      const [left] = yield* recoverRemovals(checkout.records);
+
+      assert.equal(yield* readText(checkout.metadata), "only copy\n");
+      assert.equal(yield* readText(aside.metadata), "replacement\n");
+      assert.include(left?.reason, `'${aside.metadata}' is not the folder that was moved`);
+    }),
+  );
+
+  it.effect("reports a folder that took the name of the moved checkout", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const aside = yield* cutRemoval(checkout, { afterRename: checkout.root });
+      const original = `${checkout.root}-original`;
+      yield* Effect.promise(async () => {
+        await NodeFSP.rename(aside.checkout, original);
+        await NodeFSP.mkdir(aside.checkout);
+        await NodeFSP.writeFile(NodePath.join(aside.checkout, "notes"), "only copy\n");
+      });
+
+      const [left] = yield* recoverRemovals(checkout.records);
+
+      assert.deepInclude(left, { worktreePath: checkout.root, whole: true });
+      assert.include(left!.reason, `'${aside.checkout}' is not the folder that was moved`);
+      assert.deepEqual(yield* namesIn(aside.checkout), ["notes"]);
+      assert.isFalse(yield* exists(checkout.root));
+      assert.isFalse(yield* exists(checkout.metadata));
+
+      yield* Effect.promise(async () => {
+        await NodeFSP.rm(aside.checkout, { recursive: true });
+        await NodeFSP.rename(original, aside.checkout);
+      });
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), aside.before);
+    }),
+  );
+
+  it.effect("does not replace an empty folder that took the place of the checkout", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const { before } = yield* cutRemoval(checkout, { afterRename: checkout.root });
+      yield* Effect.promise(() => NodeFSP.mkdir(checkout.root));
+
+      const [left] = yield* recoverRemovals(checkout.records);
+
+      assert.deepInclude(left, { worktreePath: checkout.root, whole: true });
+      assert.deepEqual(yield* namesIn(checkout.root), []);
+      yield* Effect.promise(() => NodeFSP.rmdir(checkout.root));
+      assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+      assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), before);
+    }),
+  );
+
+  it.effect("moves back a folder that replaced the checkout before the removal began", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout();
+      const removal = yield* prepare(checkout);
+      yield* Effect.promise(async () => {
+        await NodeFSP.cp(checkout.root, `${checkout.root}-copy`, {
+          recursive: true,
+          verbatimSymlinks: true,
+        });
+        await NodeFSP.rename(checkout.root, `${checkout.root}-original`);
+        await NodeFSP.rename(`${checkout.root}-copy`, checkout.root);
+      });
+      const before = yield* Effect.promise(() => stateOf(checkout));
+
+      const failure = failureOf(yield* Effect.exit(removal.remove));
+
+      assert.isTrue(failure.restored);
+      assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), before);
+      assert.deepEqual(yield* leftOf(checkout), []);
     }),
   );
 

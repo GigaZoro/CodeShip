@@ -245,6 +245,68 @@ it.effect(
     }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );
 
+it.effect("takes back only the release claims that a sweep of this server left", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const temp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-own-sweep-" }));
+    const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "this-server" });
+    const other = yield* makeWorktreeOwnershipStore({ bootEpoch: "other-server" });
+    const claim = Effect.fnUntraced(function* (
+      owner: typeof store,
+      name: string,
+      stage: "releasing" | "reconciling",
+    ) {
+      const worktreePath = NodePath.join(temp, name);
+      const queued = yield* owner.queueRelease({ request: makeRequest({ worktreePath }) });
+      const expectedRequestJson = queued.requestJson ?? undefined;
+      const claimed = yield* owner.claimRelease({ worktreePath, stage, expectedRequestJson });
+      assert.isTrue(claimed.claimed);
+      return { worktreePath, expectedRequestJson, claimToken: claimed.claimToken };
+    });
+    const releasing = yield* claim(store, "releasing", "releasing");
+    const reconciling = yield* claim(store, "reconciling", "reconciling");
+    const foreign = yield* claim(other, "foreign", "releasing");
+    const setup = yield* claim(store, "setup", "releasing");
+    for (const step of [
+      { claimToken: setup.claimToken },
+      { expectedReleaseStage: "setup", nextSetupToken: "preparing:first-setup" },
+    ] as const)
+      assert.isTrue(
+        yield* store.setReleaseStage({
+          ...step,
+          worktreePath: setup.worktreePath,
+          expectedRequestJson: setup.expectedRequestJson,
+          state: "active",
+          releaseStage: "setup",
+        }),
+      );
+    const untouched = Effect.all([
+      store.getWorkspace(foreign.worktreePath),
+      store.getWorkspace(setup.worktreePath),
+    ]);
+    const before = yield* untouched;
+
+    const taken = yield* store.takeBackOwnReleasing();
+
+    assert.deepEqual(
+      taken.map((row) => [NodePath.basename(row.canonicalPath), row.state, row.releaseStage]),
+      [
+        ["releasing", "quarantined", "releasing"],
+        ["reconciling", "active", "queued"],
+      ],
+    );
+    assert.deepEqual(yield* untouched, before);
+    const { worktreePath, expectedRequestJson } = releasing;
+    const again = yield* store.claimRelease({
+      worktreePath,
+      stage: "releasing",
+      expectedRequestJson,
+    });
+    assert.isTrue(again.claimed);
+    assert.isNull((yield* store.getWorkspace(reconciling.worktreePath))?.releaseClaimToken);
+  }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
+);
+
 it.effect("serializes concurrent launch-vs-release races atomically with zero torn ownership", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

@@ -43,6 +43,32 @@ it.effect("reports a checkout as in use until the use of a folder in it ends", (
   }),
 );
 
+it.effect("reports a checkout as in use while it is parked or any park commits", () =>
+  Effect.gen(function* () {
+    const sibling = `${checkout}/vcs`;
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Effect.asVoid(observeWorkspaceStarts(nested, { operation: "park" }));
+        assert.isTrue(yield* isWorkspaceInUse(checkout));
+        assert.isFalse(yield* isWorkspaceInUse(sibling));
+      }),
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        assert.isNull(yield* yield* observeWorkspaceStarts(sibling, { operation: "park" }));
+        assert.isTrue(yield* isWorkspaceInUse(nested));
+      }),
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Effect.asVoid(observeWorkspaceStarts(checkout));
+        assert.isFalse(yield* isWorkspaceInUse(checkout), "a removal is no use");
+      }),
+    );
+    assert.isFalse(yield* isWorkspaceInUse(nested));
+  }),
+);
+
 it.effect("makes a use of the checkout wait for a committing operation", () =>
   Effect.gen(function* () {
     const committed = yield* Deferred.make<void>();
