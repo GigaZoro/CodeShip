@@ -30,9 +30,13 @@ function decide() {
   const receipts = service.readApprovalReceipts();
   // Main may have moved on the publisher since submission. Use known history here;
   // the publisher checks the actual tip and its own known copies independently.
-  const tip = service.resolveCommit(worktree, request.oldMain, { env: process.env, gitEnv: {} });
+  const opts = { env: process.env, gitEnv: {} };
+  const tip = service.resolveCommit(worktree, request.oldMain, opts) ??
+    service.resolveCommit(worktree, "refs/remotes/origin/main", opts);
+  if (!tip) return "review service unavailable";
   const coverage = service.findCoveringApproval(worktree, { item, head, base, receipts, tip });
   if (coverage.vetoed) return "review vetoed";
+  if (!coverage.covered && coverage.landed) return "review already used on main";
   const receipt = coverage.receipt;
   if (!coverage.exact || !coverage.covered || receipt?.carried_from || receipt?.item !== item ||
       receipt.base !== base || receipt.provenance?.task_id !== taskId ||
