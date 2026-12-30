@@ -2008,6 +2008,11 @@ async function mainCopyOf({ cwd, remote, branch, tip, mainCallMs, after }, purpo
     const mainCall = { timeoutMs: mainCallMs, awakeClock: awakeNow, after };
     return landedOnMain(cwd, await fetchMain(cwd, remote, branch, randomUUID(), mainCall), tip);
   } catch (error) {
+    if (!(error instanceof RemoteFailure)) {
+      throw new Error(`Checking ${remote}/${branch} ${purpose}: ${error.message ?? error}`, {
+        cause: error,
+      });
+    }
     warnLanding(`read ${remote}/${branch} ${purpose}`, error);
     return undefined;
   }
@@ -7483,7 +7488,7 @@ async function settleRemoteAttempt({
   const landedAs = () =>
     mainCopyOf(
       { cwd, remote, branch, tip: head, mainCallMs, after },
-      `for the earlier landing ${runName}`,
+      `for the earlier landing ${runName} on ${host}`,
     );
   const forget = async () => {
     fs.rmSync(attemptFile, { force: true });
@@ -7875,7 +7880,7 @@ async function landRemote({
           // The run may have pushed before its answer was lost; main says whether it did.
           onMain = await mainCopyOf(
             { cwd, remote, branch, tip, mainCallMs, after },
-            "after losing the remote landing",
+            `after losing the remote landing ${runName} on ${selected.host}`,
           );
           if (onMain) parsed = { status: "landed", commit: onMain };
         }

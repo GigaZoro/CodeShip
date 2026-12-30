@@ -17,7 +17,7 @@ const {
     shellQuote,
   },
 } = require("./landing-turn.cjs");
-const { land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
+const { bindLanding, land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const {
   copyLanderScripts,
@@ -407,6 +407,43 @@ function remoteLander(fixture, { termOnAttach, finalizeCommand } = {}) {
 }
 
 const recordedRun = (local) => JSON.parse(fs.readFileSync(remoteAttemptFile(local), "utf8"));
+
+test("a local clock failure keeps the earlier run and names it, an origin failure leaves it pending", async (t) => {
+  const { root, local, startedAndDied } = remoteFixture();
+  try {
+    const { runName } = await startedAndDied({ launch: false });
+    const scripts = path.join(local, ".github/scripts");
+    let stopped = false;
+    t.mock.method(require(path.join(scripts, "awake-clock.cjs")), "awakeNow", () => {
+      if (stopped) throw new Error("clock unavailable");
+      return 0;
+    });
+    const options = {
+      cwd: local,
+      hosts: ["sim-linux"],
+      execSsh: async ({ remoteCommand }) => {
+        stopped = remoteCommand.includes("t3-remote-land-stop");
+        return { code: stopped ? 0 : 254, stdout: "", stderr: "", signal: null };
+      },
+      probeHost: async () => ({ ok: false, reason: "ssh-missing" }),
+    };
+    const script = bindLanding(require(path.join(scripts, "landing-turn.cjs")));
+    await assert.rejects(
+      script.landRemote(options),
+      new RegExp(`${runName} on sim-linux.*clock unavailable`),
+    );
+    assert.equal(recordedRun(local).runName, runName);
+    assert.equal(
+      (await landRemote({ ...options, branch: "missing" })).status,
+      "remote-disconnected",
+    );
+    assert.equal(recordedRun(local).runName, runName);
+    assert.equal((await landRemote(options)).status, "remote-refused");
+    assert.equal(fs.existsSync(remoteAttemptFile(local)), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 const landAgain = async (t, fixture) => {
   const logs = [];
