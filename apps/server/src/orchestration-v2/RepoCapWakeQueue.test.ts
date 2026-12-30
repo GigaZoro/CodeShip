@@ -52,8 +52,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import dropInheritedAutoRoute from "../persistence/CodeShipMigrations/116_ChildrenDropInheritedAutoRoute.ts";
-import routeParkedAutoRuns from "../persistence/CodeShipMigrations/117_RouteParkedAutoRuns.ts";
+import dropInheritedAutoRoute from "../persistence/CodeShipMigrations/118_ChildrenDropInheritedAutoRoute.ts";
+import routeParkedAutoRuns from "../persistence/CodeShipMigrations/119_RouteParkedAutoRuns.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";

@@ -158,7 +158,7 @@ const parkedChat = (
   ];
 };
 
-it.effect("117 releases the Auto messages only the server parked, and keeps that on rebuild", () =>
+it.effect("119 releases the Auto messages only the server parked, and keeps that on rebuild", () =>
   Effect.gen(function* () {
     yield* runMigrations({ toCodeShipMigrationInclusive: 118 });
     yield* Effect.gen(function* () {
@@ -241,9 +241,9 @@ it.effect("117 releases the Auto messages only the server parked, and keeps that
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("117 releases readable messages beside damaged ones, which stay held", () =>
+it.effect("119 releases readable messages beside damaged ones, which stay held", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 116 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 118 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* (yield* EventSink.EventSinkV2).write({
@@ -262,7 +262,7 @@ it.effect("117 releases readable messages beside damaged ones, which stay held",
       yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${damaged}
         WHERE thread_id = 'thread:thread'`;
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
 
       assert.deepEqual(
         yield* sql`SELECT run_id AS run,
@@ -281,9 +281,9 @@ it.effect("117 releases readable messages beside damaged ones, which stay held",
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("116 and 117 together leave each parked child what it asked for, also on rebuild", () =>
+it.effect("118 and 119 together leave each parked child what it asked for, also on rebuild", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 115 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -378,7 +378,7 @@ it.effect("116 and 117 together leave each parked child what it asked for, also 
           ('command:stop-auto', 'thread.stop', 'thread', 'thread:auto-stopped',
             '2026-12-28T00:00:01.000Z', 1, 'accepted')`;
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
 
       const readRuns = Effect.forEach(
         [
