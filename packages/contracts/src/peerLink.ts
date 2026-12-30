@@ -216,7 +216,7 @@ export const PeerLandingReview = Schema.Struct({
   taskId: reviewId,
   reviewer: reviewId,
   round: Schema.Int.check(Schema.isGreaterThan(0)),
-  dispatchRound: Schema.Int.check(Schema.isGreaterThan(0)),
+  dispatchRound: Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0))),
   item: Schema.String.check(Schema.isPattern(/^(?:AB#[1-9]\d*|commit:[a-f0-9]{7,64})$/)),
   base: objectId,
   reviewBase: objectId,
@@ -239,6 +239,8 @@ export const PeerLandingVerdict = Schema.Literals([
   "wrong repository",
   "missing review seat",
   "review service unavailable",
+  "review verifier failed",
+  "review verifier timed out",
 ]);
 export const PeerLandingDecision = Schema.Struct({
   request: PeerLandingReview,
