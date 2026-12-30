@@ -381,6 +381,9 @@ async function gitAsync(
   }
 }
 
+/** Git's answer for an address without a repository, which no later try changes. */
+const NO_REPOSITORY_RE = /does not appear to be a git repository/;
+
 /**
  * A fetch from origin's main, given `timeoutMs` of `awakeClock`. A call's limit counts the machine's sleep, so a fetch
  * that ran out of it with less time awake runs again. Under readPastFailures only the outer loop retries,
@@ -392,7 +395,8 @@ async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal, ret
     const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
     if (result.ok) return result;
     if (!result.timedOut || !retryOnWake || awakeClock() - started >= timeoutMs) {
-      throw new RemoteFailure(`git ${args[0]} failed: ${result.stderr}`);
+      const message = `git ${args[0]} failed: ${result.stderr}`;
+      throw NO_REPOSITORY_RE.test(result.stderr) ? new Error(message) : new RemoteFailure(message);
     }
   }
 }
@@ -5309,11 +5313,11 @@ async function runLanding(
           waited();
           await stopConflictWatch();
           const held = record.begin("leaseHold");
+          const lostTurn = () => ({ status: "lost-turn", reason: signal.reason.message });
           try {
             record.note({ stage: "under-turn" });
             const turnStarted = turnClock();
             const leftMs = turnEnd(JSON.parse(leaseLine(cwd, turn))) - now();
-            const lostTurn = () => ({ status: "lost-turn", reason: signal.reason.message });
             progress("fetch");
             const base = await fetchLatestMain(turn, signal);
             record.note({ base });
@@ -5626,6 +5630,10 @@ async function runLanding(
               if (turnWinController) turnWinController.abort();
               if (turnWinPromise) await turnWinPromise.catch(() => {});
             }
+          } catch (error) {
+            // A read of origin that the loss of the turn stops throws that loss.
+            if (signal.aborted && error === signal.reason) return lostTurn();
+            throw error;
           } finally {
             try {
               await stopSpeculative("turn ended");
