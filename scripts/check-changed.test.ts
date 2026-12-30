@@ -89,7 +89,6 @@ import {
   cachedTestTasks,
   changedTestRequestEnv,
   hostUncachedTests,
-  machineBashTests,
   TEST_FILES_MARKER,
 } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
@@ -315,41 +314,6 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       ).affected,
       [],
     );
-  });
-
-  it("keeps every test that starts bash with bash's own flags out of the file tracker", () => {
-    const root = NodePath.join(import.meta.dirname, "..");
-    const search = (pattern: string, ...files: ReadonlyArray<string>) =>
-      NodeChildProcess.execFileSync(
-        "git",
-        ["grep", "-lzE", "-e", pattern, "--", ...files, ":(exclude).repos"],
-        { cwd: root, encoding: "utf8" },
-      )
-        .split("\0")
-        .filter((file) => file !== "");
-    // The flag on a line of code; a comment starts no shell.
-    const starters = search("--no(profile|rc)", "*.ts", "*.tsx", "*.mjs", "*.cjs").filter((file) =>
-      /^(?!\s*(?:\/\/|\/?\*)).*--no(?:profile|rc)\b/m.test(
-        NodeFS.readFileSync(NodePath.join(root, file), "utf8"),
-      ),
-    );
-    const isTest = (file: string) => /\.test\.[a-z]+$/.test(file);
-    const modules = starters
-      .filter((file) => !isTest(file))
-      .map((file) => NodePath.parse(file).name);
-    // A test also starts the bash of a module it imports.
-    const tests = [
-      ...starters.filter(isTest),
-      ...search(
-        `from "[^"]*/(${modules.join("|")})(\\.[a-z]+)?"`,
-        "*.test.ts",
-        "*.test.tsx",
-        "*.test.mjs",
-      ),
-    ];
-    expect(tests).toContain("apps/server/src/project/ProjectSetupScriptRunner.test.ts");
-    expect(tests).toContain("scripts/scenarios/start-app.test.ts");
-    expect(tests.filter((file) => !machineBashTests.includes(file))).toEqual([]);
   });
 
   it("parses git ls-tree modes and rejects symlinks, gitlinks, missing paths, and non-regular files in uncached lists", () => {
@@ -4539,6 +4503,8 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     ["scripts/testkit-names.test.ts", ".github/scripts/added.TESTKIT.cjs"],
     ["scripts/testkit-names.test.ts", "scripts/.testkit.ts"],
     ["scripts/testkit-names.test.ts", "scripts/..hidden/addedTestKit.ts"],
+    ["scripts/machine-bash-suites.test.ts", "packages/shared/src/added.ts"],
+    ["scripts/machine-bash-suites.test.ts", "apps/web/src/added.test.tsx"],
   ])("selects %s when a file it lists, %s, is added or deleted", (reader, changed) => {
     const select = (files: ReadonlyArray<string>) =>
       testsReaching({
@@ -4556,6 +4522,8 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     ["scripts/testkit-names.test.ts", "scripts/added.testkit.md"],
     ["scripts/testkit-names.test.ts", "scripts/added.testkit.test.ts"],
     ["scripts/testkit-names.test.ts", ".repos/vendor/added.testkit.ts"],
+    ["scripts/machine-bash-suites.test.ts", "scripts/added.sh"],
+    ["scripts/machine-bash-suites.test.ts", ".repos/vendor/added.ts"],
   ])("does not select %s for %s, which it does not list", (reader, changed) => {
     assert.notInclude(
       testsReaching({
