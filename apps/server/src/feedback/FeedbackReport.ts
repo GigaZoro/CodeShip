@@ -144,6 +144,7 @@ export const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 auth session list",
   "t3 auth session revoke",
   "t3 environment",
+  "t3 environment landing-review",
   "t3 environment link",
   "t3 environment list",
   "t3 environment task-status",
