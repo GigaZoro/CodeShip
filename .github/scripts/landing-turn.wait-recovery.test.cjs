@@ -4,7 +4,14 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const { FAILING_MS, LEASE_REF, LEASE_TTL_MS } = require("./landing-turn.cjs");
-const { acquire, land, main, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
+const {
+  acquire,
+  land,
+  main,
+  pushChecked,
+  release,
+  tryAcquire,
+} = require("./landing-turn.api.testkit.cjs");
 const { QUEUE_STALE_MS } = require("./lease-queue.cjs");
 const { QUEUE_PREFIX, ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -66,6 +73,20 @@ test("AB#18406: abort during a pause starts no further read", async () => {
   assert.equal(calls, 1);
 });
 
+test("AB#18406: a turn lost during a read without patience is reported as the lost turn", async () => {
+  for (const end of [() => "read", () => Promise.reject(new RemoteFailure("stopped"))]) {
+    const controller = new AbortController();
+    const read = () => {
+      controller.abort(new Error("lost turn"));
+      return end();
+    };
+    await assert.rejects(
+      readPastFailures(read, { failingMs: 0, signal: controller.signal }),
+      /lost turn/,
+    );
+  }
+});
+
 test("AB#18406: the first main fetch can fail once", async (t) => {
   const { root, git, clone, commit } = setup();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -113,6 +134,71 @@ test("AB#18406: a landing survives any one failed read of origin under its turn"
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("AB#18406: the push of a checked commit survives any one failed read of origin under its turn", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const push = async (failedRead) => {
+    const cwd = clone(`sync-${failedRead}`);
+    commit(cwd, `sync-${failedRead}.txt`);
+    const head = git(cwd, "rev-parse", "HEAD");
+    const reads = failReads(root, cwd, git);
+    await pushChecked({
+      cwd,
+      remote: "origin",
+      head,
+      failingMs: FAILING_MS,
+      pollMs: 1,
+      every: () => {
+        reads.restart();
+        reads.fail(failedRead, failedRead);
+        return () => {};
+      },
+    });
+    assert.equal(git(origin, "rev-parse", "main"), head, `read ${failedRead} failed`);
+    return reads.count();
+  };
+  const reads = await push(0);
+  assert.ok(reads >= 1, "main is read under the turn");
+  for (let failedRead = 1; failedRead <= reads; failedRead += 1) await push(failedRead);
+});
+
+test("AB#18406: a turn lost while the push of a checked commit reads main again ends it without a push", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const [cwd, other] = [clone("sync"), clone("other")];
+  commit(cwd, "sync.txt");
+  const before = git(origin, "rev-parse", "main");
+  const othersLease = tryAcquire({ cwd: other, remote: "origin", runId: "other" });
+  release({ cwd: other, remote: "origin" }, othersLease);
+  const reads = failReads(root, cwd, git);
+  let renew;
+  t.mock.method(process.stderr, "write", (text) => {
+    if (!String(text).startsWith("landing: git ls-remote failed")) return true;
+    reads.fail(0, 0);
+    git(origin, "update-ref", LEASE_REF, othersLease);
+    renew();
+    return true;
+  });
+  await assert.rejects(
+    pushChecked({
+      cwd,
+      remote: "origin",
+      head: git(cwd, "rev-parse", "HEAD"),
+      failingMs: FAILING_MS,
+      pollMs: 1,
+      every: (_ms, renewHeld) => {
+        renew = renewHeld;
+        reads.restart();
+        reads.fail(1, 1);
+        return () => {};
+      },
+    }),
+    /lost main's landing turn before the push/,
+  );
+  assert.equal(git(origin, "rev-parse", "main"), before);
+  assert.equal(git(origin, "rev-parse", LEASE_REF), othersLease);
 });
 
 test("AB#18406: origin that keeps failing under the turn ends the landing, which gives the turn back", async () => {

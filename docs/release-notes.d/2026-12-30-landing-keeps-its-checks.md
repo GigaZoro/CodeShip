@@ -1,6 +1,6 @@
 ## 2026-12-30 — Maintenance: a landing keeps the checks it already passed
 
-- Maintainers: landings retry stalled reads of `origin` from the first fetch through the final check of main. The pre-push hook also retries failed lease reads.
+- Maintainers: landings retry stalled reads of `origin` from the first fetch through the final check of main, and so does the push of the upstream sync. The pre-push hook also retries failed lease reads.
 - Maintainers: a Windows pass is kept for the same code and the same `main`, so a landing that is tried again does not ask Windows a second time.
 - Maintainers: a landing that changes the landing scripts is checked early too, like any other. Landing reports count each early check that started and show how many candidates were skipped for each reason.
 - Maintainers: a landing or `vp run check:changed` started on another Node version goes on with the pinned one, or stops at once with both versions and the command to use.

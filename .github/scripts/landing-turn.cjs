@@ -381,8 +381,13 @@ async function gitAsync(
   }
 }
 
-/** Git's answer for an address without a repository, which no later try changes. */
-const NO_REPOSITORY_RE = /does not appear to be a git repository/;
+/** The error of a read of origin that failed. An address without a repository gives the same answer to every later try. */
+function readFailure(command, stderr) {
+  const message = `git ${command} failed: ${stderr}`;
+  return /does not appear to be a git repository/.test(stderr)
+    ? new Error(message)
+    : new RemoteFailure(message);
+}
 
 /**
  * A fetch from origin's main, given `timeoutMs` of `awakeClock`. A call's limit counts the machine's sleep, so a fetch
@@ -395,8 +400,7 @@ async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal, ret
     const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
     if (result.ok) return result;
     if (!result.timedOut || !retryOnWake || awakeClock() - started >= timeoutMs) {
-      const message = `git ${args[0]} failed: ${result.stderr}`;
-      throw NO_REPOSITORY_RE.test(result.stderr) ? new Error(message) : new RemoteFailure(message);
+      throw readFailure(args[0], result.stderr);
     }
   }
 }
@@ -433,13 +437,12 @@ async function readPastFailures(
   let failure;
   for (;;) {
     signal?.throwIfAborted();
-    if (failingMs === 0) return read(Infinity);
-    const left = deadline - awakeClock();
+    const left = failingMs === 0 ? Infinity : deadline - awakeClock();
     if (left <= 0) throw failure ?? new RemoteFailure("Origin read deadline expired");
     try {
-      const result = await read(Math.min(LEASE_CALL_MS, left));
+      const result = await read(left === Infinity ? left : Math.min(LEASE_CALL_MS, left));
       signal?.throwIfAborted();
-      if (awakeClock() < deadline) return result;
+      if (left === Infinity || awakeClock() < deadline) return result;
       throw new RemoteFailure("Origin read deadline expired");
     } catch (error) {
       signal?.throwIfAborted();
@@ -486,9 +489,7 @@ async function remoteRefsAsync({ cwd, remote, callMs = LEASE_CALL_MS }, refs, { 
     signal,
   });
   if (signal?.aborted) return null;
-  if (!result.ok) {
-    throw new RemoteFailure(`git ls-remote failed: ${result.stderr}`);
-  }
+  if (!result.ok) throw readFailure("ls-remote", result.stderr);
   return parseRemoteRefs(result.stdout);
 }
 
@@ -536,9 +537,7 @@ async function readHolderAsync(
       signal,
     });
     if (signal?.aborted) return null;
-    if (!fetched.ok) {
-      throw new RemoteFailure(`git fetch failed: ${fetched.stderr}`);
-    }
+    if (!fetched.ok) throw readFailure("fetch", fetched.stderr);
   }
   if (signal?.aborted) return null;
   let holder;
@@ -1366,21 +1365,25 @@ async function runWithTurn(
     if (!released) releaseConfirmed = false;
     return released;
   };
+  const patience = { failingMs: options.failingMs, pollMs: options.pollMs, awakeClock };
+  /** The commit origin's `branch` is at, or null, read past failures of origin until `signal` aborts. */
+  const readTip = async (branch, signal) => {
+    const ref = `refs/heads/${branch}`;
+    const refs = await readPastFailures(
+      (limit) => {
+        const callMs = Math.min(options.callMs ?? LEASE_CALL_MS, limit);
+        return remoteRefsAsync({ ...options, callMs }, [ref], { signal });
+      },
+      { ...patience, signal },
+    );
+    return refs.get(ref) ?? null;
+  };
   /**
    * Whether origin's `branch` is at `candidate` or descends from it: once a push that gave back the lease reached
    * origin, other landers may move main on before this one reads it.
    */
   const mainHolds = async (branch, candidate) => {
-    const ref = `refs/heads/${branch}`;
-    const patience = { failingMs: options.failingMs, pollMs: options.pollMs, awakeClock };
-    const refs = await readPastFailures(
-      (limit) =>
-        remoteRefsAsync({ ...options, callMs: Math.min(options.callMs ?? LEASE_CALL_MS, limit) }, [
-          ref,
-        ]),
-      patience,
-    );
-    const tip = refs.get(ref) ?? null;
+    const tip = await readTip(branch);
     if (tip === null || tip === candidate) return tip === candidate;
     const fetchTip = [...FETCH_OBJECTS, options.remote, tip];
     await readPastFailures(
@@ -1599,7 +1602,16 @@ async function runWithTurn(
       lose("another lander took the lease before the push.");
       return false;
     };
-    const pushMain = async (branch, commit, base = remoteRef(options, `refs/heads/${branch}`)) => {
+    /** Pushes `commit`, checked on `base` or else on origin's tip, and tells whether it landed: false when the turn was lost. */
+    const pushMain = async (branch, commit, base) => {
+      if (base === undefined) {
+        try {
+          base = await readTip(branch, lost.signal);
+        } catch (error) {
+          if (lost.signal.aborted) return false;
+          throw error;
+        }
+      }
       progress("verify");
       const review = await requireReview(options.cwd, base, commit);
       if (review) options.onReview?.(review.reviewedCommit);
