@@ -126,11 +126,16 @@ test("AB#15348: Windows is asked once for the same code against the same main, a
     assert.deepEqual(windowsBases, [firstBase]);
     assert.deepEqual(readLandings(lander, git).at(-1).reusedChecks, ["windows", "preWait"]);
 
-    commit(mover, "mover.txt");
+    commit(lander, "changed.txt");
+    assert.equal((await landing({ finalized: false })).status, "finalize-failed");
+    assert.deepEqual(windowsBases, [firstBase, firstBase]);
+    const tree = git(lander, "rev-parse", "HEAD^{tree}");
+    git(mover, "commit", "--allow-empty", "-qm", "move main");
     git(mover, "push", "-q", "origin", "HEAD:main");
     git(lander, "pull", "-q", "--rebase", "origin", "main");
     assert.equal((await landing({ finalized: true })).status, "landed");
-    assert.deepEqual(windowsBases, [firstBase, git(mover, "rev-parse", "HEAD")]);
+    assert.equal(git(lander, "rev-parse", "HEAD^{tree}"), tree);
+    assert.deepEqual(windowsBases, [firstBase, firstBase, git(mover, "rev-parse", "HEAD")]);
     assert.equal(readLandings(lander, git).at(-1).reusedChecks, undefined);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
