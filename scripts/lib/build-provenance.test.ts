@@ -56,6 +56,21 @@ async function checkout() {
 const noGitHub = {};
 
 describe("resolveBuildProvenance", () => {
+  // @test-input ../../apps/server/vite.config.ts
+  it("loads the server config under Vitest without starting Git", async () => {
+    const trace = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "config-trace-"));
+    roots.push(trace);
+    NodeChildProcess.execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", 'await import("./apps/server/vite.config.ts")'],
+      {
+        cwd: NodePath.resolve(import.meta.dirname, "../.."),
+        env: { ...fixtureEnv, VITEST: "true", APP_VERSION: "", GIT_TRACE2_PERF: trace },
+      },
+    );
+    expect(await NodeFSP.readdir(trace)).toEqual([]);
+  });
+
   it("reports a clean default-branch checkout as its own commit", async () => {
     const { root, main } = await checkout();
 
