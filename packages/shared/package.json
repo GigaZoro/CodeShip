@@ -468,6 +468,10 @@
       "types": "./src/windowsProcessTreeScript.ts",
       "import": "./src/windowsProcessTreeScript.ts"
     },
+    "./processDeadline": {
+      "types": "./src/processDeadline.ts",
+      "import": "./src/processDeadline.ts"
+    },
     "./processStartTurns": {
       "types": "./src/processStartTurns.ts",
       "import": "./src/processStartTurns.ts"

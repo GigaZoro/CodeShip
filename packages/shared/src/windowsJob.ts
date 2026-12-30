@@ -5,7 +5,9 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
+import type * as Fiber from "effect/Fiber";
 import * as Context from "effect/Context";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as HostProcess from "./HostProcess.ts";
@@ -766,13 +768,19 @@ export interface WindowsJob {
   readonly name: string;
   child?: { readonly pid: number; readonly created: string };
   hostExited?: true;
+  /** The last stop that was begun, which may still run. */
+  emptying?: Fiber.Fiber<void, PlatformError.PlatformError>;
+  /** A stop emptied it for good: nothing can join it any more, and its host exits by itself. */
+  stopped?: true;
+  /** Ends once the exit of its host is reported, soon even if nothing is heard of it. */
+  hostEnd?: Effect.Effect<void>;
 }
 
 const jobs = new WeakMap<object, WindowsJob>();
 
-/** Retain OS ownership when an adapter passes a handle through another spawner. */
-export const attachWindowsJob = (handle: object, job: WindowsJob): void => {
-  jobs.set(handle, job);
+/** Retain OS ownership when an adapter passes a handle, or a host's command, through another spawner. */
+export const attachWindowsJob = (owned: object, job: WindowsJob): void => {
+  jobs.set(owned, job);
 };
 
-export const windowsJobOf = (handle: object): WindowsJob | undefined => jobs.get(handle);
+export const windowsJobOf = (owned: object): WindowsJob | undefined => jobs.get(owned);

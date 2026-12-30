@@ -1,12 +1,12 @@
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { addChildFinalizer } from "./processDeadline.ts";
 import { attachWindowsJob, windowsJobOf, type WindowsJob } from "./windowsJob.ts";
-import { owningWindowsJobs } from "./windowsJobSpawner.ts";
+import { owningWindowsJobs, stopWindowsJob } from "./windowsJobSpawner.ts";
 
 /** Process ids are diagnostic only; stopping requires retained OS membership. */
 export interface WindowsProcessTreeRoot {
@@ -25,30 +25,15 @@ export const withWindowsTreeRoot = <A extends { readonly pid: number }, E, R>(
     });
   });
 
-/** Share successful cleanup, but retry a failed stop while retaining the same job ownership. */
-export const withWindowsTreeStop = Effect.fn("WindowsProcessTree.withStop")(function* <
-  A extends { readonly pid: number },
-  E,
-  R,
->(spawn: Effect.Effect<A, E, R>) {
-  const { handle, root } = yield* withWindowsTreeRoot(spawn);
-  const stopTree = yield* Effect.cachedWithTTL(stopWindowsProcessTree(root), (exit) =>
-    Exit.isSuccess(exit) ? Duration.infinity : Duration.zero,
-  );
-  return { handle, root, stopTree };
-});
-
-const STOP_TIMEOUT = Duration.seconds(30);
-const STDERR_TAIL_CHARS = 4_096;
-
-const stopFailed = (root: WindowsProcessTreeRoot, tag: PlatformError.SystemErrorTag, why: string) =>
-  PlatformError.systemError({
-    _tag: tag,
-    module: "ChildProcess",
-    method: "kill",
-    pathOrDescriptor: root.pid,
-    description: `Could not stop the process tree of ${root.pid}: ${why}`,
-  });
+/** Pairs a spawned handle with the stop of its tree. */
+export const withWindowsTreeStop = <A extends { readonly pid: number }, E, R>(
+  spawn: Effect.Effect<A, E, R>,
+) =>
+  Effect.map(withWindowsTreeRoot(spawn), ({ handle, root }) => ({
+    handle,
+    root,
+    stopTree: stopWindowsProcessTree(root),
+  }));
 
 type Spawner = ChildProcessSpawner.ChildProcessSpawner["Service"];
 
@@ -59,55 +44,23 @@ export const withoutWindowsTreeEnding = (spawner: Spawner): Spawner =>
   beneath.get(spawner) ?? spawner;
 
 /** Runs on the spawner beneath `endingWindowsTrees`, so a stop never stops a tree of its own. */
-export const stopWindowsProcessTree = Effect.fn("WindowsProcessTree.stop")(
-  function* (root: WindowsProcessTreeRoot) {
-    const spawner = withoutWindowsTreeEnding(yield* ChildProcessSpawner.ChildProcessSpawner);
-    // Without a published child, host exit closes its last job handle and ends any suspended child.
-    if (root.job?.hostExited && root.job.child === undefined) return;
-    if (root.job?.child === undefined)
-      return yield* stopFailed(
-        root,
-        "BadResource",
-        "No published child identity proves Windows job ownership",
-      );
-    const handle = yield* spawner.spawn(
-      ChildProcess.make(
-        root.job.host,
-        ["stop", root.job.name, String(root.job.child.pid), String(root.job.child.created)],
-        {
-          stdin: "ignore",
-          stdout: "ignore",
-          forceKillAfter: "1 second",
-        },
-      ),
-    );
-    const [stderr, exitCode] = yield* Effect.all(
-      [
-        handle.stderr.pipe(
-          Stream.decodeText(),
-          Stream.runFold(
-            () => "",
-            (tail, chunk: string) => (tail + chunk).slice(-STDERR_TAIL_CHARS),
-          ),
-        ),
-        handle.exitCode,
-      ],
-      { concurrency: "unbounded" },
-    );
-    if (exitCode !== 0) {
-      return yield* stopFailed(root, "Unknown", `Stop helper exited ${exitCode}: ${stderr.trim()}`);
-    }
-  },
-  (effect, root) =>
-    effect.pipe(
-      Effect.scoped,
-      Effect.timeoutOrElse({
-        duration: STOP_TIMEOUT,
-        orElse: () =>
-          Effect.fail(stopFailed(root, "TimedOut", "The stop helper did not finish within 30 s")),
-      }),
-    ),
-);
+export const stopWindowsProcessTree = Effect.fn("WindowsProcessTree.stop")(function* (
+  root: WindowsProcessTreeRoot,
+) {
+  const spawner = withoutWindowsTreeEnding(yield* ChildProcessSpawner.ChildProcessSpawner);
+  // Without a published child, host exit closes its last job handle and ends any suspended child.
+  if (root.job?.hostExited && root.job.child === undefined) return;
+  if (root.job?.child === undefined) {
+    return yield* PlatformError.systemError({
+      _tag: "BadResource",
+      module: "ChildProcess",
+      method: "kill",
+      pathOrDescriptor: root.pid,
+      description: `Could not stop the process tree of ${root.pid}: No published child identity proves Windows job ownership`,
+    });
+  }
+  yield* stopWindowsJob(spawner, root.job, root.job.child);
+});
 
 /**
  * A function that starts a stop of a tree at once, for a Node callback such as a child's `exit`, and
@@ -165,12 +118,11 @@ export const endingWindowsTrees = (
       const stopTree = stopOwnedTree.pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, inner),
       );
-      // The leader ends first, so its exit is known before the inner spawner's release looks.
+      // The leader ends first, so its exit is known before the inner spawner's release looks. Where
+      // that failed, the second stop decides.
       const kill = (options?: ChildProcess.KillOptions) =>
-        Effect.exit(handle.kill(options)).pipe(
-          Effect.flatMap((killed) => Effect.andThen(stopTree, killed)),
-        );
-      yield* Effect.addFinalizer((exit) =>
+        handle.kill(options).pipe(Effect.ignore({ log: "Warn" }), Effect.andThen(stopTree));
+      yield* addChildFinalizer((exit) =>
         Effect.gen(function* () {
           if (!referenced) return;
           if (yield* handle.isRunning) return yield* kill();

@@ -53,12 +53,12 @@ import {
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
-import { timeoutProcessOption } from "../process/processDeadline.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {

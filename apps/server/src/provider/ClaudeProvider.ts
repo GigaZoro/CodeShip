@@ -29,7 +29,7 @@ import {
   processLaunches,
   timeoutProcessOption,
   waitForWorker,
-} from "../process/processDeadline.ts";
+} from "@t3tools/shared/processDeadline";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {

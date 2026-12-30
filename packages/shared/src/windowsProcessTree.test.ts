@@ -2,14 +2,20 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import type * as PlatformError from "effect/PlatformError";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 
+import { processStart, timeoutProcessOption } from "./processDeadline.ts";
 import { leaderLeavingChild, processPipe } from "./testing/leftoverChild.ts";
 import { isWindowsHost } from "./testing/hostPlatform.ts";
+import { startElsewhere } from "./testing/processStarts.ts";
 import { attachWindowsJob, type WindowsJob } from "./windowsJob.ts";
 import { markWindowsJobSpawner } from "./windowsJobSpawner.ts";
 import {
@@ -127,6 +133,84 @@ describe("endingWindowsTrees stops a Windows tree", () => {
       );
       assert.equal(error.reason._tag, "BadResource");
     }),
+  );
+
+  /** Stops a tree with a helper that waits a minute to start. */
+  const stopWithLateHelper = Effect.fnUntraced(function* ({ exits }: { readonly exits: boolean }) {
+    const job = {
+      host: "job-host.exe",
+      name: "Global\\CodeShip.Job.waits",
+      child: { pid: 1, created: "134395200001234567" },
+    };
+    const { spawner } = fakeWindowsSpawner({ running: false, output: "ends", job });
+    const waits = ChildProcessSpawner.make((command) =>
+      spawner.spawn(command).pipe(
+        Effect.delay("1 minute"),
+        Effect.map((handle) =>
+          exits ? handle : ChildProcessSpawner.makeHandle({ ...handle, exitCode: Effect.never }),
+        ),
+      ),
+    );
+    return yield* stopWindowsProcessTree({ pid: 1, job }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, waits),
+      Effect.result,
+      Effect.forkScoped({ startImmediately: true }),
+    );
+  });
+
+  it.effect.each([
+    { helper: "ended", exits: true },
+    { helper: "hung", exits: false },
+  ])("limits a stop helper from its start: it waited to start and then $helper", ({ exits }) =>
+    Effect.gen(function* () {
+      const stop = yield* stopWithLateHelper({ exits });
+
+      yield* TestClock.adjust("1 minute");
+      if (!exits) assert.isUndefined(stop.pollUnsafe());
+      yield* TestClock.adjust("30 seconds");
+
+      const result = yield* Fiber.join(stop);
+      assert.equal(result._tag, exits ? "Success" : "Failure");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not count the time other processes take to start against a stop helper", () =>
+    Effect.gen(function* () {
+      const stop = yield* stopWithLateHelper({ exits: false });
+      yield* TestClock.adjust("1 minute");
+      const endOther = yield* startElsewhere;
+
+      yield* TestClock.adjust("3 minutes");
+      assert.isUndefined(stop.pollUnsafe());
+      endOther();
+      yield* TestClock.adjust("31 seconds");
+
+      assert.equal((yield* Fiber.join(stop))._tag, "Failure");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not count the start of a stop helper against a deadline of the close alone", () =>
+    Effect.gen(function* () {
+      const { jobsStopped, spawner } = fakeWindowsSpawner({ running: false, output: "ends" });
+      const startsLate = ChildProcessSpawner.make((command) =>
+        command._tag === "StandardCommand" && command.args[0] === "stop"
+          ? processStart(Effect.delay(spawner.spawn(command), "1 minute"))
+          : spawner.spawn(command),
+      );
+      const scope = yield* Scope.make();
+      yield* endingWindowsTrees(markWindowsJobSpawner(startsLate), "win32")
+        .spawn(ChildProcess.make("leader"))
+        .pipe(Scope.provide(scope), timeoutProcessOption("1 hour"));
+
+      const closing = yield* Effect.forkScoped(
+        Scope.close(scope, Exit.void).pipe(timeoutProcessOption("1 second")),
+        { startImmediately: true },
+      );
+      yield* TestClock.adjust("1 minute");
+
+      assert.isTrue(Option.isSome(yield* Fiber.join(closing)));
+      assert.lengthOf(jobsStopped, 1);
+    }).pipe(Effect.scoped),
   );
 
   it.effect("retains the owned job through wrappers and stops its members without a PID walk", () =>

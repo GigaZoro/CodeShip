@@ -2,7 +2,8 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import type * as Exit from "effect/Exit";
+import * as Exit from "effect/Exit";
+import { identity } from "effect/Function";
 import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
@@ -47,7 +48,7 @@ class Deadline {
 
 /** The deadlines around the work that reads this. */
 const Deadlines = Context.Reference<ReadonlyArray<Deadline>>(
-  "t3/process/processDeadline/Deadlines",
+  "@t3tools/shared/processDeadline/Deadlines",
   { defaultValue: () => [] },
 );
 
@@ -111,6 +112,25 @@ export const whileHearing = <A, E, R>(hear: HearWorker, work: Effect.Effect<A, E
 export const addChildFinalizer = (
   finalizer: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>,
 ) => Effect.flatMap(Effect.scope, (scope) => Scope.addFinalizerExit(scope, finalizer));
+
+/**
+ * Launches a child in a scope of its own, which the caller's scope closes once the launch succeeded.
+ * One that fails or is cancelled has ended all it began when it returns, and leaves the caller
+ * nothing. `closing` runs each close.
+ */
+export const launchInOwnScope = Effect.fnUntraced(function* <A, E, R>(
+  launch: Effect.Effect<A, E, R>,
+  closing: (close: Effect.Effect<void>) => Effect.Effect<void> = identity,
+) {
+  const scope = yield* Scope.make();
+  const close = (exit: Exit.Exit<unknown, unknown>) => closing(Scope.close(scope, exit));
+  return yield* Effect.uninterruptibleMask((restore) =>
+    restore(Scope.provide(launch, scope)).pipe(
+      Effect.onError((cause) => close(Exit.failCause(cause))),
+      Effect.tap(() => addChildFinalizer(close)),
+    ),
+  );
+});
 
 /** A child process, with `hear` when a worker started it. */
 export interface LaunchedChild {

@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Cause from "effect/Cause";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 import * as Exit from "effect/Exit";
@@ -19,7 +20,10 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { EDITORS } from "@t3tools/contracts/editor";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { whileHearing } from "@t3tools/shared/processDeadline";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { WindowsJobHost } from "@t3tools/shared/windowsJob";
+import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import * as ExternalLauncher from "./externalLauncher.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
 
@@ -31,6 +35,8 @@ interface MockSpawnResult {
   readonly exitCode?: number;
   readonly stdout?: string;
   readonly stall?: boolean;
+  /** Another start holds the answer back for this long. */
+  readonly heldBackFor?: Duration.Input;
 }
 
 function makeMockDetachedHandle(input: MockSpawnResult & { readonly onUnref?: () => void } = {}) {
@@ -66,21 +72,50 @@ const layerTest = (input: {
   readonly onUnref?: () => void;
   readonly spawnResult?: (command: ChildProcess.StandardCommand) => MockSpawnResult | undefined;
   readonly existingPaths?: ReadonlyArray<string>;
+  /** Commands run in a job, as on the server, whose host tells of each start this late. */
+  readonly jobHostReportsAfter?: Duration.Input | undefined;
 }) => {
+  const reportsAfter = input.jobHostReportsAfter;
   const layerSpawner = Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
-    ChildProcessSpawner.make((command) =>
+    ChildProcessSpawner.make((launched) =>
       Effect.gen(function* () {
-        assert.equal(ChildProcess.isStandardCommand(command), true);
-        if (!ChildProcess.isStandardCommand(command)) {
+        assert.equal(ChildProcess.isStandardCommand(launched), true);
+        if (!ChildProcess.isStandardCommand(launched)) {
           throw new Error("Expected a standard command");
         }
+        // The host gets the command it starts after its own mode, job and channel.
+        const command =
+          reportsAfter === undefined
+            ? launched
+            : ChildProcess.make(String(launched.args[3]), launched.args.slice(4), launched.options);
         input.onSpawn?.(command);
         const result = input.spawnResult?.(command);
         if (result?.spawnError) return yield* result.spawnError;
-        return makeMockDetachedHandle({
+        const handle = makeMockDetachedHandle({
           ...(input.onUnref === undefined ? {} : { onUnref: input.onUnref }),
           ...result,
+        });
+        if (reportsAfter !== undefined) {
+          const reported = TestClock.adjust(reportsAfter).pipe(
+            Effect.as(new TextEncoder().encode("S 1 134395200001234567\n")),
+          );
+          return ChildProcessSpawner.makeHandle({
+            ...handle,
+            isRunning: Effect.succeed(false),
+            getOutputFd: () => Stream.concat(Stream.fromEffect(reported), Stream.never),
+          });
+        }
+        if (result?.heldBackFor === undefined) return handle;
+        const told = yield* Deferred.make<void>();
+        yield* TestClock.adjust(result.heldBackFor).pipe(
+          Effect.andThen(Deferred.succeed(told, undefined)),
+          Effect.forkScoped,
+        );
+        const hear = Deferred.await(told);
+        return ChildProcessSpawner.makeHandle({
+          ...handle,
+          exitCode: whileHearing(hear, Effect.andThen(hear, handle.exitCode)),
         });
       }),
     ),
@@ -91,7 +126,14 @@ const layerTest = (input: {
       Layer.provide(
         Layer.mergeAll(
           NodeServices.layer,
-          layerSpawner,
+          reportsAfter === undefined
+            ? layerSpawner
+            : Layer.effect(
+                ChildProcessSpawner.ChildProcessSpawner,
+                Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
+                  endingWindowsTrees(spawner, "win32", "leftBehind"),
+                ),
+              ).pipe(Layer.provide(layerSpawner)),
           input.path ? Layer.succeed(Path.Path, input.path) : Layer.empty,
           // Reveal fixtures name paths that do not exist on the test host.
           Layer.effect(
@@ -752,6 +794,21 @@ it.effect.each([
     false,
   ],
   ["keeps the PowerShell reveal when the registry lookup fails", { exitCode: 1 }, false],
+  [
+    "selects the file with Explorer when other processes held up the registry lookup",
+    { stdout: STOCK_FOLDER_VERB, heldBackFor: "3 seconds" },
+    true,
+  ],
+  [
+    "selects the file with Explorer when the job host of the registry lookup started late",
+    { stdout: STOCK_FOLDER_VERB, jobHostReportsAfter: "3 seconds" },
+    true,
+  ],
+  [
+    "keeps the PowerShell reveal when the registry lookup hangs",
+    { stall: true, heldBackFor: "2 seconds" },
+    false,
+  ],
 ] as const)("%s", ([, registry, native]) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -773,6 +830,7 @@ it.effect.each([
       Effect.provideService(WindowsVerbatimSpawn, (command, args) =>
         Effect.sync(() => verbatim.push([command, args])),
       ),
+      Effect.provideService(WindowsJobHost, Effect.succeed("job-host.exe")),
       Effect.provide(
         layerTest({
           platform: "win32",
@@ -780,6 +838,8 @@ it.effect.each([
           existingPaths: ["C:/Users/t3/my project/a,b.ts"],
           onSpawn: (command) => spawned.push(command),
           spawnResult: (command) => (command.command.endsWith("reg.exe") ? registry : undefined),
+          jobHostReportsAfter:
+            "jobHostReportsAfter" in registry ? registry.jobHostReportsAfter : undefined,
         }),
       ),
     );

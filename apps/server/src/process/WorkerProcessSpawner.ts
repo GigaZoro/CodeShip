@@ -2,6 +2,12 @@ import * as NodeWorkerThreads from "node:worker_threads";
 
 import { flattenCommand } from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  addChildFinalizer,
+  processStart,
+  waitForWorker,
+  whileHearing,
+} from "@t3tools/shared/processDeadline";
 import { HOLDER_LINES, holdProcessGroup } from "@t3tools/shared/processGroup";
 import {
   type BeginStart,
@@ -37,8 +43,6 @@ import type * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-
-import { addChildFinalizer, processStart, waitForWorker, whileHearing } from "./processDeadline.ts";
 
 const STOP_TREE_TIMEOUT_MS = 30_000;
 

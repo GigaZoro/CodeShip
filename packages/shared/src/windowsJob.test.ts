@@ -12,10 +12,13 @@ import * as Schema from "effect/Schema";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -23,9 +26,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import * as HostProcess from "./HostProcess.ts";
+import { timeoutProcessOption } from "./processDeadline.ts";
 import { resolveSpawnCommand } from "./shell.ts";
 import { isWindowsHost } from "./testing/hostPlatform.ts";
 import { processPipe } from "./testing/leftoverChild.ts";
+import { startElsewhere } from "./testing/processStarts.ts";
 import { windowsJobSpawn } from "./windowsJobNode.ts";
 import {
   prepareWindowsJobHost,
@@ -39,7 +44,7 @@ import {
   WINDOWS_JOB_START_TIMEOUT_SECONDS,
   WindowsJobStartTimeout,
 } from "./windowsJobSpawner.ts";
-import { stopWindowsProcessTree } from "./windowsProcessTree.ts";
+import { endingWindowsTrees, stopWindowsProcessTree } from "./windowsProcessTree.ts";
 
 vi.mock("node:child_process", { spy: true });
 vi.mock("node:fs/promises", { spy: true });
@@ -122,43 +127,84 @@ it.effect("preserves a rejected standalone host spawn and its system error", () 
   }),
 );
 
-// A host stalled before its start reply: its channel stays open until it exits, which it does
-// only when killed or when the test calls `exit`.
-const stalledHostLaunch = Effect.gen(function* () {
+// A host that writes `reply` and no more: its channel stays open until it exits, which it does only
+// when killed or when the test calls `exit`.
+const silentHost = Effect.fnUntraced(function* (
+  reply: string | Effect.Effect<string> = "",
+  options: {
+    readonly stopCodes?: ReadonlyArray<number>;
+    /** Its stops end once the test calls `endStops`. */
+    readonly stopsWait?: boolean;
+    /** Its `exitCode` fails while it runs, as when a stream that feeds it fails. */
+    readonly inputFails?: boolean;
+  } = {},
+) {
   const ended = yield* Deferred.make<void>();
+  const stopsEnd = yield* Deferred.make<void>();
+  if (!options.stopsWait) yield* Deferred.succeed(stopsEnd, undefined);
   // The launch's scope waits for the host to exit, so a failed assertion would hang the test.
   yield* Effect.addFinalizer(() => Deferred.succeed(ended, undefined));
-  const stalled = { kills: 0 };
-  const spawner = ChildProcessSpawner.make(() =>
-    Effect.succeed(
-      ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.as(Deferred.await(ended), ChildProcessSpawner.ExitCode(1)),
-        isRunning: Effect.map(Deferred.isDone(ended), (done) => !done),
-        kill: () =>
-          Effect.sync(() => {
-            stalled.kills++;
-            Deferred.doneUnsafe(ended, Effect.void);
+  const host = { kills: 0, stops: 0 };
+  const handle = ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(1),
+    exitCode: options.inputFails
+      ? Effect.fail(
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "ChildProcess",
+            method: "fromWritable(stdin)",
           }),
-        stdin: Sink.drain,
-        stdout: Stream.never,
-        stderr: Stream.never,
-        all: Stream.never,
-        getInputFd: () => Sink.drain,
-        getOutputFd: () => Stream.fromEffectDrain(Deferred.await(ended)),
-        unref: Effect.succeed(Effect.void),
+        )
+      : Effect.as(Deferred.await(ended), ChildProcessSpawner.ExitCode(1)),
+    isRunning: Effect.map(Deferred.isDone(ended), (done) => !done),
+    kill: () =>
+      Effect.sync(() => {
+        host.kills++;
+        Deferred.doneUnsafe(ended, Effect.void);
       }),
-    ),
+    stdin: Sink.drain,
+    stdout: Stream.never,
+    stderr: Stream.never,
+    all: Stream.never,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () =>
+      Stream.concat(
+        Stream.encodeText(
+          typeof reply === "string" ? Stream.make(reply) : Stream.fromEffect(reply),
+        ),
+        Stream.fromEffectDrain(Deferred.await(ended)),
+      ),
+    unref: Effect.succeed(Effect.void),
+  });
+  const spawner = ChildProcessSpawner.make((command) =>
+    Effect.sync(() => {
+      if (command._tag !== "StandardCommand" || command.args[0] !== "stop") return handle;
+      const code = options.stopCodes?.[host.stops] ?? 0;
+      host.stops++;
+      return ChildProcessSpawner.makeHandle({
+        ...handle,
+        exitCode: Effect.as(Deferred.await(stopsEnd), ChildProcessSpawner.ExitCode(code)),
+        stderr: Stream.empty,
+      });
+    }),
   );
-  const launch = yield* owningWindowsJobs(spawner, "win32")
-    .spawn(ChildProcess.make("provider.exe"))
-    .pipe(
-      Effect.provideService(WindowsJobHost, Effect.succeed("C:/cache/job-host.exe")),
-      Effect.scoped,
-      Effect.flip,
-      Effect.forkChild,
-    );
-  return { launch, stalled, exit: Deferred.succeed(ended, undefined) };
+  const launchThrough = (owner: typeof spawner) =>
+    owner
+      .spawn(ChildProcess.make("provider.exe"))
+      .pipe(Effect.provideService(WindowsJobHost, Effect.succeed("C:/cache/job-host.exe")));
+  return {
+    launch: launchThrough(owningWindowsJobs(spawner, "win32")),
+    launchEndingTree: launchThrough(endingWindowsTrees(spawner, "win32")),
+    host,
+    exit: Deferred.succeed(ended, undefined),
+    endStops: Deferred.succeed(stopsEnd, undefined),
+  };
+});
+
+const stalledHostLaunch = Effect.gen(function* () {
+  const { launch, host, exit } = yield* silentHost();
+  const failed = yield* launch.pipe(Effect.scoped, Effect.flip, Effect.forkChild);
+  return { launch: failed, stalled: host, exit };
 });
 
 it.effect("stops a job host that never reports its child and fails the launch", () =>
@@ -172,6 +218,205 @@ it.effect("stops a job host that never reports its child and fails the launch", 
     assert.include(error.message, "did not start the command within 30 s");
     assert.equal(stalled.kills, 1);
   }),
+);
+
+it.effect("does not count the time other processes take to start against a job host", () =>
+  Effect.gen(function* () {
+    const endOther = yield* startElsewhere;
+    const { launch, stalled } = yield* stalledHostLaunch;
+    yield* TestClock.adjust("3 minutes");
+    assert.equal(stalled.kills, 0);
+    endOther();
+    // The second in which the other start ended does not count either.
+    yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS} seconds`);
+    assert.equal(stalled.kills, 0);
+    yield* TestClock.adjust("1 second");
+    assert.equal(stalled.kills, 1);
+    assert.equal((yield* Fiber.join(launch)).reason._tag, "TimedOut");
+  }).pipe(Effect.scoped),
+);
+
+const STARTED = "S 1 134395200001234567\n";
+
+it.effect.each([
+  { ending: "a stop", close: false, inputFails: false },
+  { ending: "the close of its scope", close: true, inputFails: false },
+  { ending: "a stop after its input failed", close: false, inputFails: true },
+  { ending: "the close of its scope after its input failed", close: true, inputFails: true },
+])("$ending ends a job host whose launcher reports no exit", ({ close, inputFails }) =>
+  Effect.gen(function* () {
+    const { launch, host } = yield* silentHost(STARTED, { inputFails });
+    const scope = yield* Scope.make();
+    const child = yield* launch.pipe(Scope.provide(scope));
+    const ending = yield* Effect.forkScoped(close ? Scope.close(scope, Exit.void) : child.kill(), {
+      startImmediately: true,
+    });
+
+    yield* TestClock.adjust("4 seconds");
+    assert.equal(host.kills, 0);
+    yield* TestClock.adjust("1 second");
+
+    assert.equal(host.kills, 1);
+    yield* Fiber.join(ending);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a failed input of a command does not pass for the end of its job host", () =>
+  Effect.gen(function* () {
+    const { launch, host, exit } = yield* silentHost(STARTED, { inputFails: true });
+    const child = yield* launch;
+    yield* Effect.addFinalizer(() => exit);
+    const stopped = yield* Effect.forkScoped(child.kill(), { startImmediately: true });
+
+    yield* TestClock.adjust("1 second");
+    assert.isUndefined(stopped.pollUnsafe());
+    yield* exit;
+    yield* TestClock.adjust("1 second");
+
+    assert.isDefined(stopped.pollUnsafe());
+    assert.equal(host.kills, 0);
+  }).pipe(Effect.scoped),
+);
+
+const REFUSED = `E 2 ${Buffer.from("no such program").toString("base64")}\n`;
+
+it.effect.each([
+  { launched: "refused", reply: REFUSED, cancelled: false },
+  { launched: "cancelled before its host answers", reply: "", cancelled: true },
+  { launched: "cancelled while its host waits for a word", reply: "W\n", cancelled: true },
+])(
+  "a launch $launched has ended its job host and leaves nothing in its caller's scope",
+  ({ reply, cancelled }) =>
+    Effect.gen(function* () {
+      const { launch, host } = yield* silentHost(reply);
+      const scope = yield* Scope.make();
+      const launching = yield* Effect.forkScoped(launch.pipe(Scope.provide(scope)), {
+        startImmediately: true,
+      });
+      if (cancelled) {
+        assert.isUndefined(launching.pollUnsafe());
+        yield* Effect.forkScoped(Fiber.interrupt(launching), { startImmediately: true });
+      }
+      yield* TestClock.adjust("5 seconds");
+
+      assert.isTrue(Exit.isFailure(yield* Fiber.await(launching)));
+      assert.equal(host.kills, 1);
+      assert.equal(scope.state._tag, "Empty");
+    }).pipe(Effect.scoped),
+);
+
+it.effect("a process deadline does not count the wait for a job host to start its command", () =>
+  Effect.gen(function* () {
+    const reported = yield* Deferred.make<string>();
+    const { launch, exit } = yield* silentHost(Deferred.await(reported));
+    const scope = yield* Scope.make();
+    const started = yield* Effect.forkScoped(
+      launch.pipe(Scope.provide(scope), timeoutProcessOption("1 second")),
+      { startImmediately: true },
+    );
+    yield* Effect.addFinalizer(() => exit);
+
+    yield* TestClock.adjust("10 seconds");
+    assert.isUndefined(started.pollUnsafe());
+    yield* Deferred.succeed(reported, STARTED);
+
+    assert.isTrue(Option.isSome(yield* Fiber.join(started)));
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  { helper: "one helper", stopCodes: [0], stops: 1 },
+  { helper: "one more helper after the first failed", stopCodes: [1, 0], stops: 2 },
+])("stops of one job that overlap share $helper", ({ stopCodes, stops }) =>
+  Effect.gen(function* () {
+    const { launchEndingTree, host, exit, endStops } = yield* silentHost(STARTED, {
+      stopCodes,
+      stopsWait: true,
+    });
+    const scope = yield* Scope.make();
+    const child = yield* launchEndingTree.pipe(Scope.provide(scope));
+    const endings = yield* Effect.forEach(
+      [child.kill(), child.kill(), Scope.close(scope, Exit.void)],
+      (ending) => Effect.forkScoped(ending, { startImmediately: true }),
+    );
+
+    yield* exit;
+    yield* endStops;
+    yield* Effect.forEach(endings, Fiber.join);
+
+    assert.equal(host.stops, stops);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a stop goes on for its other callers when the one that began it leaves", () =>
+  Effect.gen(function* () {
+    const { launchEndingTree, host, exit, endStops } = yield* silentHost(STARTED, {
+      stopsWait: true,
+    });
+    const child = yield* launchEndingTree;
+    yield* Effect.addFinalizer(() => Effect.andThen(exit, endStops));
+    const [first, second] = yield* Effect.all([
+      Effect.forkScoped(child.kill(), { startImmediately: true }),
+      Effect.forkScoped(child.kill(), { startImmediately: true }),
+    ]);
+
+    yield* Fiber.interrupt(first);
+    assert.isUndefined(second.pollUnsafe());
+    yield* exit;
+    yield* endStops;
+    yield* Fiber.join(second);
+
+    assert.equal(host.stops, 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a stopped job is not stopped again, by a second stop or the close of its scope", () =>
+  Effect.gen(function* () {
+    const { launchEndingTree, host, exit } = yield* silentHost(STARTED);
+    const scope = yield* Scope.make();
+    const child = yield* launchEndingTree.pipe(Scope.provide(scope));
+    yield* exit;
+
+    yield* child.kill();
+    yield* child.kill();
+    yield* Scope.close(scope, Exit.void);
+
+    assert.equal(host.stops, 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "a second stop that succeeds after a failed one ends the job host as the first would",
+  () =>
+    Effect.gen(function* () {
+      const { launchEndingTree, host, exit } = yield* silentHost(STARTED, { stopCodes: [1, 0] });
+      const child = yield* launchEndingTree;
+      yield* Effect.addFinalizer(() => exit);
+      const stopped = yield* Effect.forkScoped(Effect.exit(child.kill()), {
+        startImmediately: true,
+      });
+
+      yield* TestClock.adjust("5 seconds");
+
+      assert.deepEqual(host, { kills: 1, stops: 2 });
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(stopped)));
+    }).pipe(Effect.scoped),
+);
+
+it.effect("releasing a command fails once its job host had the time to answer", () =>
+  Effect.gen(function* () {
+    const { launch, exit } = yield* silentHost(STARTED);
+    const child = yield* launch;
+    yield* Effect.addFinalizer(() => exit);
+    const released = yield* Effect.forkScoped(Effect.flip(Effect.asVoid(child.unref)), {
+      startImmediately: true,
+    });
+
+    yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS} seconds`);
+
+    assert.isDefined(released.pollUnsafe());
+    assert.equal((yield* Fiber.join(released)).reason._tag, "TimedOut");
+  }).pipe(Effect.scoped),
 );
 
 it.effect("keeps waiting for a job host past its start limit once a live test lifts it", () =>

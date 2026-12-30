@@ -9,8 +9,11 @@ export const ProcessId = Context.Reference<number>("@t3tools/shared/HostProcess/
   defaultValue: () => process.pid,
 });
 
+// Effect keeps a default from its first read, which can come while a test fakes another platform.
+const platform = process.platform;
+
 export const Platform = Context.Reference<NodeJS.Platform>("@t3tools/shared/HostProcess/Platform", {
-  defaultValue: () => process.platform,
+  defaultValue: () => platform,
 });
 
 export const Architecture = Context.Reference<NodeJS.Architecture>(

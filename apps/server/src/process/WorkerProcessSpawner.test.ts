@@ -4,6 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { windowsStartTurns } from "@t3tools/shared/processStartTurns";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -40,7 +41,6 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
-import { timeoutProcessOption } from "./processDeadline.ts";
 import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
 
 // The worker records its signals to freed process groups while watchFreedGroupSignals is in scope.

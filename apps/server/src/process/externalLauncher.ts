@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts/editor";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import {
   isCommandAvailable,
   makeResolvedCommand,
@@ -801,7 +802,8 @@ const hasStockWindowsFolderVerb = Effect.fn("externalLauncher.hasStockWindowsFol
     return exitCode === 0 && /REG_SZ\s+none\s*$/im.test(stdout);
   },
   Effect.scoped,
-  Effect.timeout("2 seconds"),
+  timeoutProcessOption("2 seconds"),
+  Effect.map(Option.getOrElse(() => false)),
   Effect.orElseSucceed(() => false),
 );
 

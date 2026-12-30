@@ -8,9 +8,9 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { protectStart } from "@t3tools/shared/protectedStart";
 import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
-import { timeoutProcessOption } from "./process/processDeadline.ts";
 import * as WorkerProcessSpawner from "./process/WorkerProcessSpawner.ts";
 import {
   collectUint8StreamText,

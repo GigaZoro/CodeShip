@@ -11,30 +11,29 @@ import type * as Fiber from "effect/Fiber";
 import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
-import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  launchInOwnScope,
+  processLaunches,
+  waitForWorker,
+  whileHearing,
+} from "@t3tools/shared/processDeadline";
+import {
   type BeginStart,
   sleepOutsideStarts,
   StartTurns,
   windowsStartTurns,
 } from "@t3tools/shared/processStartTurns";
+import { type WindowsJob, windowsJobOf } from "@t3tools/shared/windowsJob";
 import {
   type WindowsProcessTreeRoot,
   windowsStopTreeArgs,
 } from "@t3tools/shared/windowsProcessTreeScript";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
-
-import {
-  addChildFinalizer,
-  processLaunches,
-  waitForWorker,
-  whileHearing,
-} from "./processDeadline.ts";
 
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
@@ -240,6 +239,8 @@ class WorkerChild
   exited = false;
   stopTreeOnKill = false;
   isTreeStop = false;
+  /** The job that holds all it started. Once that is stopped, nothing is left to end. */
+  job: WindowsJob | undefined;
   /** Its end was asked for, which a launcher that hangs cannot bring about. */
   stopping = false;
   #treeStopping: { close?: () => void } | undefined;
@@ -448,7 +449,8 @@ class WorkerChild
     this.#post({ type: "kill", id: this.id, signal });
     if (signal === 0) return true;
     this.stopping = true;
-    if (this.worker?.hangs) this.worker.lose(this, hungError());
+    // Only its launcher can end the child by its handle, but a stopped job left nothing to end.
+    if (this.job?.stopped || this.worker?.hangs) this.worker?.lose(this, hungError());
     return true;
   }
 
@@ -687,7 +689,7 @@ class SpawnWorker {
       child.exit(null, "SIGKILL");
       end();
     };
-    if (child.treeRoot === undefined || child.isTreeStop) finish();
+    if (child.treeRoot === undefined || child.isTreeStop || child.job?.stopped) finish();
     else this.pool.killTree(child.treeRoot, finish);
   }
 
@@ -901,16 +903,21 @@ export const layer = Layer.unwrap(
         Effect.fnUntraced(function* (command) {
           const { hear, launch } = yield* processLaunches;
           const native = NodeChildProcessSpawner.layerWithSpawn((file, args, options) =>
-            launch(() => pool.spawn(file, args, options)),
+            launch(() => {
+              const child = pool.spawn(file, args, options);
+              child.job = windowsJobOf(command);
+              return child;
+            }),
           );
           const { spawn } = yield* Effect.provide(
             ChildProcessSpawner.ChildProcessSpawner,
             Layer.provide(native, Layer.succeedContext(services)),
           );
           // Effect's spawner ends the agent with its scope, and waits for the exit there.
-          const scope = yield* Scope.make();
-          yield* addChildFinalizer((exit) => whileHearing(hear, Scope.close(scope, exit)));
-          return hearing(yield* Scope.provide(spawn(command), scope), hear);
+          const handle = yield* launchInOwnScope(spawn(command), (close) =>
+            whileHearing(hear, close),
+          );
+          return hearing(handle, hear);
         }),
       ),
     );
