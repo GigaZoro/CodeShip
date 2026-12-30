@@ -1521,6 +1521,56 @@ describe("cachedTestTasks", () => {
       ]);
     }));
 
+  it("keeps the failure of a hook or a file when the group hits its limit after it", () =>
+    withTestPackage("vp test run", async ({ write, runGroup }) => {
+      await write(
+        "pkg/vite.config.ts",
+        `const waiting = new Set(["Broken.test.ts", "blocked"]);
+        const saw = (name) => {
+          if (waiting.delete(name) && !waiting.size)
+            setTimeout(() => process.kill(process.pid, "SIGKILL"), 100);
+        };
+        export default { test: { pool: "threads", maxWorkers: 2, reporters: [{
+          onTestCaseReady: (test) => saw(test.name),
+          onTestModuleEnd: (module) => saw(module.moduleId.split("/").at(-1)),
+        }] } };`,
+      );
+      await write(
+        "pkg/Broken.test.ts",
+        `import { afterAll, test } from "vite-plus/test";
+        process.stdout.write("an unfinished line");
+        afterAll(() => { throw Error("file hook"); });
+        test("passes", () => {});`,
+      );
+      await write(
+        "pkg/Blocked.test.ts",
+        `import { beforeAll, describe, test } from "vite-plus/test";
+        describe("suite", () => {
+          beforeAll(() => { throw Error("suite hook"); });
+          test("skipped", () => {});
+        });
+        test("blocked", () => new Promise(() => {}));`,
+      );
+      const files = ["./Broken.test.ts", "./Blocked.test.ts"];
+      const result = runGroup("pkg", "--require-all", ...files, "--");
+      expect(result.error).toBeUndefined();
+      expect(result.signal ?? result.status, result.stderr).toBe(isWindowsHost ? 1 : "SIGKILL");
+      expect(result.stdout.match(/^__T3_TEST_FAILURE__=.*/gm)?.toSorted()).toEqual([
+        '__T3_TEST_FAILURE__={"file":"pkg/Blocked.test.ts","name":"suite"}',
+        '__T3_TEST_FAILURE__={"file":"pkg/Broken.test.ts","name":"(file)"}',
+      ]);
+    }));
+
+  it("names a file that fails without a failed test once", () =>
+    withTestPackage("vp test run", async ({ write, runGroup }) => {
+      await write("pkg/Broken.test.ts", 'throw Error("import");');
+      const result = runGroup("pkg", "--require-all", "./Broken.test.ts", "--");
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stdout.match(/__T3_TEST_FAILURE__=.*/g)).toEqual([
+        '__T3_TEST_FAILURE__={"file":"pkg/Broken.test.ts","name":"(file)"}',
+      ]);
+    }));
+
   it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>
     withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
       runtimeEnv.T3_CI_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));
