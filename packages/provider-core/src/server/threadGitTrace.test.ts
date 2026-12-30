@@ -13,7 +13,7 @@ import {
   type SpawnExecutableResolver,
   SpawnExecutableResolution,
 } from "@t3tools/shared/shell";
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { attachWindowsJob, type WindowsJob } from "@t3tools/shared/windowsJob";
 import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
 import * as Effect from "effect/Effect";
@@ -101,6 +101,12 @@ describe("withThreadGitTraceEnvironment", () => {
 });
 
 /**
+ * SentinelOne kills an `sh -lc` on macOS once its working folder and script pass 1,024 bytes together.
+ * Half of that leaves room for the folder.
+ */
+const SHELL_ARGUMENT_MAX = 512;
+
+/**
  * Runs the probes through real shells, each case with a home folder of its own. A test ends by
  * expecting `refusedForAnotherReason` to be empty: a shell that cannot start is refused too, which
  * would hide that its files were not read. That comes last, so that a changed wording never hides a
@@ -148,10 +154,16 @@ const makeShellStartupFixture = Effect.fnUntraced(function* () {
       'for _vendor in "${XDG_DATA_DIRS:-/usr/share}"/fish/vendor_conf.d/*.fish; do',
       '  if [ -f "$_vendor" ]; then . "$_vendor"; fi',
       "done",
-      // The canary script is written for fish, so this stand-in runs its Git and lists no shell.
+      // The script it gets is written for fish, so this stand-in runs the Git of that script and lists
+      // no shell. It does start the ones a probe names by path, as every Mac has a /bin/zsh.
       '_canary() { git -c "advice.t3tracecanary=$T3_GIT_TRACE_CANARY_KEY" --version >/dev/null; }',
       "_canary",
       'T3_GIT_TRACE_CANARY_START="$T3_GIT_TRACE_CANARY_START (git from PATH)" _canary',
+      'case "$2" in *T3_GIT_TRACE_PROBE_SCRIPT*)',
+      '  _by_path="command env T3_GIT_TRACE_CANARY_START=\'/[^&]*&"',
+      '  eval "$(printf "%s" "$T3_GIT_TRACE_PROBE_SCRIPT" | grep -oE "$_by_path")"',
+      "  wait ;;",
+      "esac",
       "",
     ].join("\n"),
   );
@@ -1345,7 +1357,8 @@ exec '${realGit}' "$@"
         }) => ({
           files: onlyLastLoginSh("unset POSIXLY_CORRECT"),
           envOverrides: { BASH_ENV: bashEnvScript, POSIXLY_CORRECT: "1" },
-          expectRecorded: false,
+          // The sh of macOS is a bash that sets the variable again for the shells it starts.
+          expectRecorded: isDarwinHost,
           refusedBecause: deeperShellsUnprobed,
         }),
         // Git cannot report an empty variable, and bash does not care what this one holds.
@@ -1628,7 +1641,7 @@ exec '${realGit}' "$@"
                     startupFile === undefined
                       ? {}
                       : { [startupFile]: `export GIT_TRACE2_EVENT="${externalTraceDir}"\n` },
-                  // The stand-in for fish starts no shell, so a fish outside PATH would refuse every run.
+                  // The stand-in for fish lists no shell, so a fish outside PATH would refuse every run.
                   envOverrides: { SHELL, PATH: `${zshOnPath}${NodePath.delimiter}${fakeFishBin}` },
                   expectRecorded: startupFile === undefined,
                 };
@@ -1733,6 +1746,47 @@ exec '${realGit}' "$@"
     )(
       "probes every shell a provider falls back to and every zsh startup file: %s",
       checkStartupCase,
+    );
+
+    it.effect("starts no shell with a long argument, which endpoint security can refuse", () =>
+      Effect.gen(function* () {
+        const { fs, hostEnv, recordStartupCase, tmp } = yield* makeShellStartupFixture();
+        const shimBin = NodePath.join(tmp, "shim-bin");
+        const argumentLog = NodePath.join(tmp, "shell-arguments");
+        yield* fs.makeDirectory(shimBin, { recursive: true });
+        for (const [name, shell] of [
+          ["sh", "/bin/sh"],
+          ["bash", "/bin/bash"],
+          ["zsh", "/bin/bash -O expand_aliases"],
+        ] as const) {
+          const shim = NodePath.join(shimBin, name);
+          // Every path here is absolute: a shell looked up on PATH would be this file again.
+          yield* fs.writeFileString(
+            shim,
+            `#!/bin/sh\necho "${name} $1 \${#2}" >> "${argumentLog}"\nexec ${shell} "$@"\n`,
+          );
+          yield* fs.chmod(shim, 0o755);
+        }
+        const { recorded } = yield* recordStartupCase({
+          name: "short-shell-arguments",
+          envOverrides: {
+            SHELL: "/bin/bash",
+            PATH: `${shimBin}${NodePath.delimiter}${hostEnv.PATH ?? ""}`,
+          },
+          shellLaunch: CODEX_GIT_TRACE_SHELL_LAUNCH,
+          accountShell: NodePath.join(shimBin, "zsh"),
+        });
+
+        const starts = (yield* fs.readFileString(argumentLog))
+          .trim()
+          .split("\n")
+          .map((line) => line.split(" "));
+        expect(starts.filter(([, , length]) => Number(length) > SHELL_ARGUMENT_MAX)).toEqual([]);
+        expect(recorded).toBe(true);
+        expect(new Set(starts.map(([name, flag]) => `${name} ${flag}`))).toEqual(
+          new Set(["sh -c", "sh -lc", "bash -c", "bash -lc", "zsh -c", "zsh -lc"]),
+        );
+      }),
     );
 
     it.effect("ends what a probe leaves running and waits for none of it", () =>

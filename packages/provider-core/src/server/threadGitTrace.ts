@@ -81,6 +81,8 @@ const STARTUP_ENV_NAMES = [
   ...new Set(["HOME", ...Object.values(STARTUP_ENV_BY_SHELL_KIND).flat()]),
 ];
 const CANARY_KEY_ENV = "T3_GIT_TRACE_CANARY_KEY";
+/** The script of the shell a probe starts. The shells that one starts in turn run the two below. */
+const PROBE_SCRIPT_ENV = "T3_GIT_TRACE_PROBE_SCRIPT";
 const CANARY_SCRIPT_ENV = "T3_GIT_TRACE_CANARY_SCRIPT";
 const FISH_CANARY_SCRIPT_ENV = "T3_GIT_TRACE_FISH_CANARY_SCRIPT";
 /** Tells how the shell that ran the canary was started, and how that shell found Git. */
@@ -107,6 +109,12 @@ const CANARY_REPORT = [
   ...SHELL_NAMES.map(shellPathEnvOf),
   ...STARTUP_ENV_NAMES.filter((name) => !COMMAND_REPORT_NAMES.includes(name)),
 ].join(",");
+/**
+ * What a POSIX shell or fish gets as its argument to run the script in `variable`. The script itself
+ * is too long for one: SentinelOne on macOS takes the argument of `sh -lc` for a path and kills the
+ * shell when that path is too long to check.
+ */
+const runScriptIn = (variable: string) => `eval "$${variable}"`;
 const GIT_CANARY_COMMAND = `git -c "${TRACE2_CANARY_CONFIG_KEY}=$${CANARY_KEY_ENV}" --version >/dev/null`;
 /**
  * Valid in every POSIX shell and in fish. Git runs as a command types it, where `eval` lets an alias
@@ -170,7 +178,7 @@ const nestedCanariesOf = (
   const ids = shellStartIdsOf(kind, shell);
   return shellStartsOf(kind).map(
     ([variables, flag], index) =>
-      `command env ${CANARY_START_ENV}='${ids[index]}' ${variables}${shellWord} ${flag} "$${script}" &`,
+      `command env ${CANARY_START_ENV}='${ids[index]}' ${variables}${shellWord} ${flag} '${runScriptIn(script)}' &`,
   );
 };
 
@@ -791,6 +799,8 @@ interface ShellProbeSpec {
   readonly label: string;
   readonly file: string;
   readonly args: ReadonlyArray<string>;
+  /** What `args` run from `PROBE_SCRIPT_ENV`. */
+  readonly script?: string;
   /** Whether its canary starts and reports the shells a command can start. */
   readonly startsShells: boolean;
   readonly isPowerShell?: true;
@@ -810,7 +820,8 @@ function buildPosixShellProbes(
     probes.push({
       label: `${shellPath} ${flag}${labelSuffix}`,
       file: shellPath,
-      args: [flag, script],
+      args: [flag, runScriptIn(PROBE_SCRIPT_ENV)],
+      script,
       startsShells: true,
     });
   };
@@ -1251,7 +1262,12 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
       yield* makePrivateDirectory(fileSystem, eventsDir);
       const probe = yield* runProcessProbe(spec.file, spec.args, {
         cwd: input.rootDir,
-        env: { ...probeEnv, [GIT_TRACE2_EVENT_ENV]: eventsDir, [CANARY_KEY_ENV]: probeKey },
+        env: {
+          ...probeEnv,
+          [GIT_TRACE2_EVENT_ENV]: eventsDir,
+          [CANARY_KEY_ENV]: probeKey,
+          ...(spec.script === undefined ? {} : { [PROBE_SCRIPT_ENV]: spec.script }),
+        },
         timeoutMs: Math.min(input.probeTimeoutMs, remaining),
         platform,
       });
