@@ -31,6 +31,7 @@ export class StartTurns {
   readonly #waiting = new Set<BeginStart>();
   readonly #underWay = new Map<BeginStart, Fiber.Fiber<void> | undefined>();
   readonly #atOnce: number;
+  #begun = 0;
 
   constructor(atOnce: number) {
     this.#atOnce = atOnce;
@@ -39,6 +40,11 @@ export class StartTurns {
   /** Whether no worker is inside a start, which would keep it from its running children. */
   get idle(): boolean {
     return this.#underWay.size === 0;
+  }
+
+  /** How many starts have begun so far. */
+  get begun(): number {
+    return this.#begun;
   }
 
   take(begin: BeginStart): void {
@@ -61,6 +67,7 @@ export class StartTurns {
       if (this.#underWay.size >= this.#atOnce) return;
       this.#waiting.delete(begin);
       this.#underWay.set(begin, undefined);
+      this.#begun++;
       const hang = begin();
       if (hang === undefined) {
         this.#underWay.delete(begin);
@@ -87,17 +94,20 @@ export class StartTurns {
  */
 export const windowsStartTurns = new StartTurns(1);
 
-const TICK_MS = 1_000;
+// Short enough that some pass between starts that follow each other, long enough for a worker that
+// comes out of a start to relay what it held back.
+const TICK_MS = 100;
 
 /**
- * Waits until a child of a worker had `limit` of awake time to answer. While a process starts, the
- * worker that relays the answer may be inside that start, so such a second does not count.
+ * Waits until a child of a worker had `limit` to answer. While a process starts, the worker that
+ * relays the answer may be inside that start, so only ticks that no start touched count. A tick
+ * counts as one however late it ends, so time asleep or blocked does not count either.
  */
 export const sleepOutsideStarts = Effect.fnUntraced(function* (limit: Duration.Duration) {
   for (let leftMs = Duration.toMillis(limit); leftMs > 0;) {
-    const { idle } = windowsStartTurns;
-    yield* sleepAwake(TICK_MS);
-    if (idle && windowsStartTurns.idle) leftMs -= TICK_MS;
+    const { begun, idle } = windowsStartTurns;
+    yield* Effect.sleep(TICK_MS);
+    if (idle && windowsStartTurns.begun === begun) leftMs -= TICK_MS;
   }
   yield* deliverMessages;
 });

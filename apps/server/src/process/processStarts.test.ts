@@ -933,6 +933,28 @@ describe("windowsStartTurns", () => {
       ),
   );
 
+  it.live(
+    "a closed pool ends the launcher of an agent it gave up, which the kill still reached",
+    () =>
+      Effect.gen(function* () {
+        const pool = new SpawnWorker.__testing.SpawnWorkerPool("win32");
+        const running = yield* processPipe;
+        const agent = pool.spawn(process.execPath, ["-e", holdsPipe, running.path], {
+          stdio: "ignore",
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => agent.kill("SIGKILL")));
+        agent.job = { host: "job-host", name: "job", stopped: true };
+        yield* running.started;
+        const left = NodeEvents.EventEmitter.once(agent.worker!.worker, "exit");
+
+        pool.close();
+        agent.kill("SIGKILL");
+
+        yield* running.ended;
+        yield* Effect.promise(() => left);
+      }).pipe(Effect.scoped),
+  );
+
   it.live.each([
     { stops: "two stops and the close of its scope at once", together: true },
     { stops: "two stops and then the close of its scope", together: false },

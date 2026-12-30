@@ -4,7 +4,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { addChildFinalizer } from "./processDeadline.ts";
+import { addChildFinalizer, launchInOwnScope } from "./processDeadline.ts";
 import { attachWindowsJob, windowsJobOf, type WindowsJob } from "./windowsJob.ts";
 import { owningWindowsJobs, stopWindowsJob } from "./windowsJobSpawner.ts";
 
@@ -99,75 +99,79 @@ export const endingWindowsTrees = (
   const inner = withoutWindowsTreeEnding(spawner);
   const owner = owningWindowsJobs(inner, platform);
   const wrapped = ChildProcessSpawner.make(
-    Effect.fnUntraced(function* (command) {
-      if (command._tag === "PipedCommand") {
-        return yield* PlatformError.badArgument({
-          module: "ChildProcess",
-          method: "spawn",
-          description:
-            "endingWindowsTrees ends one process's tree; spawn a pipeline's stages one by one",
-        });
-      }
-      const {
-        handle,
-        root,
-        stopTree: stopOwnedTree,
-      } = yield* withWindowsTreeStop(owner.spawn(command));
-      let referenced = true;
-      let unendedReads = 0;
-      const stopTree = stopOwnedTree.pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, inner),
-      );
-      // The leader ends first, so its exit is known before the inner spawner's release looks. Where
-      // that failed, the second stop decides.
-      const kill = (options?: ChildProcess.KillOptions) =>
-        handle.kill(options).pipe(Effect.ignore({ log: "Warn" }), Effect.andThen(stopTree));
-      yield* addChildFinalizer((exit) =>
-        Effect.gen(function* () {
-          if (!referenced) return;
-          if (yield* handle.isRunning) return yield* kill();
-          if (ending === "always" || Exit.hasInterrupts(exit) || unendedReads > 0) {
-            yield* stopTree;
-          }
-        }).pipe(Effect.ignore({ log: "Error" })),
-      );
-      const read = <E>(output: Stream.Stream<Uint8Array, E>) =>
-        Stream.suspend(() => {
-          unendedReads++;
-          return Stream.onEnd(
-            output,
-            Effect.sync(() => {
-              unendedReads--;
-            }),
-          );
-        });
-      const wrappedHandle = ChildProcessSpawner.makeHandle({
-        ...handle,
-        stdout: read(handle.stdout),
-        stderr: read(handle.stderr),
-        all: read(handle.all),
-        getOutputFd: (fd) => read(handle.getOutputFd(fd)),
-        kill,
-        unref: handle.unref.pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              referenced = false;
-            }),
-          ),
-          Effect.map((reref) =>
-            reref.pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  referenced = true;
-                }),
+    Effect.fnUntraced(
+      function* (command) {
+        if (command._tag === "PipedCommand") {
+          return yield* PlatformError.badArgument({
+            module: "ChildProcess",
+            method: "spawn",
+            description:
+              "endingWindowsTrees ends one process's tree; spawn a pipeline's stages one by one",
+          });
+        }
+        const {
+          handle,
+          root,
+          stopTree: stopOwnedTree,
+        } = yield* withWindowsTreeStop(owner.spawn(command));
+        let referenced = true;
+        let unendedReads = 0;
+        const stopTree = stopOwnedTree.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, inner),
+        );
+        // The leader ends first, so its exit is known before the inner spawner's release looks. Where
+        // that failed, the second stop decides.
+        const kill = (options?: ChildProcess.KillOptions) =>
+          handle.kill(options).pipe(Effect.ignore({ log: "Warn" }), Effect.andThen(stopTree));
+        yield* addChildFinalizer((exit) =>
+          Effect.gen(function* () {
+            if (!referenced) return;
+            if (yield* handle.isRunning) return yield* kill();
+            if (ending === "always" || Exit.hasInterrupts(exit) || unendedReads > 0) {
+              yield* stopTree;
+            }
+          }).pipe(Effect.ignore({ log: "Error" })),
+        );
+        const read = <E>(output: Stream.Stream<Uint8Array, E>) =>
+          Stream.suspend(() => {
+            unendedReads++;
+            return Stream.onEnd(
+              output,
+              Effect.sync(() => {
+                unendedReads--;
+              }),
+            );
+          });
+        const wrappedHandle = ChildProcessSpawner.makeHandle({
+          ...handle,
+          stdout: read(handle.stdout),
+          stderr: read(handle.stderr),
+          all: read(handle.all),
+          getOutputFd: (fd) => read(handle.getOutputFd(fd)),
+          kill,
+          unref: handle.unref.pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                referenced = false;
+              }),
+            ),
+            Effect.map((reref) =>
+              reref.pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    referenced = true;
+                  }),
+                ),
               ),
             ),
           ),
-        ),
-      });
-      if (root.job !== undefined) attachWindowsJob(wrappedHandle, root.job);
-      return wrappedHandle;
-    }),
+        });
+        if (root.job !== undefined) attachWindowsJob(wrappedHandle, root.job);
+        return wrappedHandle;
+      },
+      // A caller's parallel scope would wait for the job host while its job is still being stopped.
+      (launch) => launchInOwnScope(launch),
+    ),
   );
   beneath.set(wrapped, inner);
   return wrapped;

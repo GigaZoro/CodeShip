@@ -106,13 +106,39 @@ describe("sleepOutsideStarts", () => {
 
       yield* TestClock.adjust("1 minute");
       endOther();
-      // The second in which the other start ended does not count either.
+      // The tick in which the other start ended does not count either.
       yield* TestClock.adjust("2 seconds");
       yield* afterMessages;
       assert.isUndefined(slept.pollUnsafe());
       yield* TestClock.adjust("1 second");
 
       yield* Fiber.join(slept);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { starts: "starts longer than a tick", before: 100, takes: 800, after: 100 },
+    { starts: "starts within a tick", before: 20, takes: 60, after: 120 },
+  ])("counts the ticks between $starts, and no others", ({ before, takes, after }) =>
+    Effect.gen(function* () {
+      const slept = yield* Effect.forkScoped(sleepOutsideStarts(Duration.seconds(1)), {
+        startImmediately: true,
+      });
+      // One tick of each round is free of starts.
+      const startOnce = Effect.gen(function* () {
+        yield* TestClock.adjust(before);
+        const endStart = yield* startElsewhere;
+        yield* TestClock.adjust(takes);
+        endStart();
+        yield* TestClock.adjust(after);
+        yield* afterMessages;
+      });
+
+      yield* Effect.forEach(Array.from({ length: 9 }), () => startOnce);
+      assert.isUndefined(slept.pollUnsafe());
+      yield* startOnce;
+
+      assert.isDefined(slept.pollUnsafe());
     }).pipe(Effect.scoped),
   );
 

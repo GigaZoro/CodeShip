@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import { processStart, whileHearing } from "@t3tools/shared/processDeadline";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -144,6 +145,41 @@ it.effect("abandons a hung refresh so a later call can start another", () =>
     yield* Fiber.await(yield* Deferred.await(refreshed));
     assert.equal(yield* Ref.get(calls), 3);
     assert.equal(yield* read, 3);
+  }),
+);
+
+it.effect.each([
+  { held: "took long to start", wait: processStart },
+  {
+    held: "answered in time through a worker that was busy",
+    wait: (answer: Effect.Effect<void>) => whileHearing(answer, answer),
+  },
+])("keeps the refresh of a process that $held", ({ wait }) =>
+  Effect.gen(function* () {
+    const calls = yield* Ref.make(0);
+    const answered = yield* Deferred.make<void>();
+    const refreshed = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+    const read = yield* makeStaleWhileRevalidate(
+      Effect.gen(function* () {
+        const call = yield* Ref.updateAndGet(calls, (count) => count + 1);
+        if (call > 1) {
+          yield* Deferred.succeed(refreshed, yield* Effect.fiber);
+          yield* wait(Deferred.await(answered));
+        }
+        return call;
+      }),
+      "60 seconds",
+    );
+    yield* read;
+    yield* TestClock.adjust("61 seconds");
+    yield* read;
+    const refresh = yield* Deferred.await(refreshed);
+
+    yield* TestClock.adjust("31 seconds");
+    yield* Deferred.succeed(answered, undefined);
+    yield* Fiber.await(refresh);
+
+    assert.equal(yield* read, 2);
   }),
 );
 

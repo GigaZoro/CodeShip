@@ -1,3 +1,4 @@
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -18,7 +19,8 @@ type Entry<A> =
     };
 
 // Shared scans survive caller cancellation; monotonic TTL bounds cache age.
-// Warm reads return stale data while a scope-owned, bounded refresh runs.
+// Warm reads return stale data while a scope-owned, bounded refresh runs. The bound leaves out the
+// starts of processes, as the limits inside a scan do, or it would cut such a scan short.
 export const makeStaleWhileRevalidate = Effect.fn("StaleWhileRevalidate.make")(function* <A>(
   discover: Effect.Effect<A>,
   ttl: Duration.Input,
@@ -50,7 +52,7 @@ export const makeStaleWhileRevalidate = Effect.fn("StaleWhileRevalidate.make")(f
         Effect.onExit((exit) => settle(exit).pipe(Effect.andThen(Deferred.done(scan, exit)))),
       ),
     );
-  const refresh = fork(discover.pipe(Effect.onExit(settle), Effect.timeoutOption(REFRESH_TIMEOUT)));
+  const refresh = fork(discover.pipe(Effect.onExit(settle), timeoutProcessOption(REFRESH_TIMEOUT)));
 
   return Effect.gen(function* () {
     const now = yield* Clock.monotonicTimeNanos;

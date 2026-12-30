@@ -670,6 +670,13 @@ class SpawnWorker {
   lose(child: WorkerChild, error: Error): void {
     if (!this.children.delete(child.id)) return;
     this.syncRef();
+    // Not before the worker has read the kill that was sent ahead of this.
+    Effect.runFork(
+      Effect.andThen(
+        this.hear,
+        Effect.sync(() => this.pool.release(this)),
+      ),
+    );
     const end = () => {
       child.abandon();
       child.closed();

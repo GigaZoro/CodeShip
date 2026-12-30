@@ -227,7 +227,7 @@ it.effect("does not count the time other processes take to start against a job h
     yield* TestClock.adjust("3 minutes");
     assert.equal(stalled.kills, 0);
     endOther();
-    // The second in which the other start ended does not count either.
+    // The tick in which the other start ended does not count either.
     yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS} seconds`);
     assert.equal(stalled.kills, 0);
     yield* TestClock.adjust("1 second");
@@ -383,6 +383,28 @@ it.effect("a stopped job is not stopped again, by a second stop or the close of 
 
     assert.equal(host.stops, 1);
   }).pipe(Effect.scoped),
+);
+
+it.effect.each(["sequential", "parallel"] as const)(
+  "the close of a %s scope waits for the end of a job host only once its job is stopped",
+  (strategy) =>
+    Effect.gen(function* () {
+      const { launchEndingTree, host, endStops } = yield* silentHost(STARTED, { stopsWait: true });
+      const scope = yield* Scope.make(strategy);
+      yield* launchEndingTree.pipe(Scope.provide(scope));
+      const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void), {
+        startImmediately: true,
+      });
+      yield* Effect.addFinalizer(() => endStops);
+
+      yield* TestClock.adjust("6 seconds");
+      assert.equal(host.kills, 0);
+      yield* endStops;
+      yield* TestClock.adjust("5 seconds");
+
+      assert.equal(host.kills, 1);
+      yield* Fiber.join(closing);
+    }).pipe(Effect.scoped),
 );
 
 it.effect(
