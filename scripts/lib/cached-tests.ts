@@ -480,7 +480,7 @@ export function shareTestSlots(
 ) {
   const serverChains = Math.max(
     1,
-    Math.min(MAX_SERVER_CHAINS, slots, Math.max(2, Math.floor(slots / 2))),
+    slots <= 3 ? slots : Math.min(MAX_SERVER_CHAINS, Math.floor(slots / 2)),
   );
   const runningServerGroups = Math.min(groups.server, serverChains);
   const wanted = slots <= 3 ? slots : Math.max(2, Math.floor(slots / 3), runningServerGroups);
