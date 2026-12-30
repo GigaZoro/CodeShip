@@ -347,7 +347,8 @@ What names them moves too: their files, imports and entries, and in any tracked 
 So do the stop points written as `toMigrationInclusive: N` or `toCodeShipMigrationInclusive: N` in TypeScript files at the migrations renumbered so far, on the lines the branch added since the previous renumbering.
 A stop point the rewriting misses, such as one a commit after the last renumbering adds, keeps its old number, so the landing stops instead when the rebased branch still names an old number or file.
 A number held in a variable or computed, or a path written another way, such as without its extension, is neither rewritten nor seen by those checks: only the landing's typecheck and tests catch it.
-Any other conflict still stops the landing too.
+While checks run before the queue and while waiting for the turn, the lander probes changes on main without touching the topic worktree.
+A conflict stops both checks and reports the affected files.
 
 ### Lease lifetime
 
