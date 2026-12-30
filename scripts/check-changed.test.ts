@@ -2156,6 +2156,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         const testInterrupted = yield* Deferred.make<void>();
         const finishSiblingStatic = yield* Deferred.make<void>();
         const waitingTestStarted = yield* Deferred.make<void>();
+        const logs: string[] = [];
         const fiber = yield* runSteps(
           [
             {
@@ -2188,10 +2189,19 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
                 ),
             },
           ],
-          { concurrency: 3, timeoutSeconds: 60, slotDirectory: yield* slotDirectory },
-        ).pipe(Effect.forkChild);
+          { concurrency: 3, timeoutSeconds: 120, slotDirectory: yield* slotDirectory },
+        ).pipe(
+          Effect.provideService(Console.Console, {
+            ...globalThis.console,
+            log: (line: string) => void logs.push(line),
+          } as Console.Console),
+          Effect.forkChild,
+        );
 
         yield* Deferred.await(testInterrupted);
+        yield* TestClock.adjust("1 minute");
+        expect(logs.at(-1)).toContain("typecheck");
+        expect(logs.at(-1)).not.toContain("queued");
         yield* Deferred.succeed(finishSiblingStatic, undefined);
         const results = yield* Fiber.join(fiber);
 
