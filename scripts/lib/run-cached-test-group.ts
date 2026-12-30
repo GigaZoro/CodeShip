@@ -578,6 +578,7 @@ async function runCachedTestGroup(args: string[]) {
   const collected = new Set<string>();
   const active = new Map<string, string>();
   const finished = new Set<string>();
+  const failed = new Set<string>();
   const slowTests = new Map<string, SlowPassingTest>();
   const outliersPath = checkChanged ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
   const jobStarted = Number(process.env.T3_CI_WINDOWS_JOB_START);
@@ -599,18 +600,28 @@ async function runCachedTestGroup(args: string[]) {
     finished.delete(key);
     active.set(spec.taskId, key);
   }
+  function checkoutFile(module: TestModule) {
+    const relative = relativeTestPath(checkout, module.moduleId);
+    return relative.startsWith("..") || NodePath.isAbsolute(relative)
+      ? module.relativeModuleId
+      : relative;
+  }
+  /** Written as it happens: a group stopped at its limit never reaches the end of its run. */
+  function reportFailure(module: TestModule, name: string) {
+    if (!checkChanged || !member(module.moduleId)) return;
+    failed.add(module.id);
+    process.stdout.write(`\n${formatTestFailureMarker({ file: checkoutFile(module), name })}`);
+  }
+  /** Names the file when nothing in it was named: it failed at its import, or in a hook outside any suite. */
+  function reportFailedFile(module: TestModule) {
+    if (module.state() === "failed" && !failed.has(module.id)) reportFailure(module, "(file)");
+  }
   function observeTestCase(test: TestCase) {
     if (!member(test.module.moduleId)) return;
-    const relative = relativeTestPath(checkout, test.module.moduleId);
-    const file =
-      relative.startsWith("..") || NodePath.isAbsolute(relative)
-        ? test.module.relativeModuleId
-        : relative;
+    const file = checkoutFile(test.module);
     const key = JSON.stringify([test.project.name, file, test.id]);
     const state = test.result().state;
-    if (checkChanged && state === "failed") {
-      process.stdout.write(formatTestFailureMarker({ file, name: test.fullName }));
-    }
+    if (state === "failed") reportFailure(test.module, test.fullName);
     const diagnostic = test.diagnostic();
     const timeoutMs = effectiveTestTimeoutMs(test.options.timeout, test.project.config.testTimeout);
     if (outliersPath && !outlierWriteFailed) {
@@ -669,7 +680,11 @@ async function runCachedTestGroup(args: string[]) {
       collected.add(module.toTestSpecification().taskId);
     },
     onTestCaseResult: observeTestCase,
+    onTestSuiteResult(suite) {
+      if (suite.errors().length > 0) reportFailure(suite.module, suite.fullName);
+    },
     onTestModuleEnd(module) {
+      reportFailedFile(module);
       const spec = module.toTestSpecification();
       const key = identity(spec);
       if (active.get(spec.taskId) !== key) return;
@@ -721,15 +736,7 @@ async function runCachedTestGroup(args: string[]) {
         );
         process.stdout.write(`\n${marker}\n`);
       }
-      if (checkChanged && reason === "failed") {
-        for (const module of _modules) {
-          if (!member(module.moduleId)) continue;
-          const file = relativeTestPath(checkout, module.moduleId);
-          if (module.state() === "failed" && module.children.allTests("failed").next().done) {
-            process.stdout.write(formatTestFailureMarker({ file, name: "(file)" }));
-          }
-        }
-      }
+      _modules.forEach(reportFailedFile);
     },
   };
   let context: Awaited<ReturnType<typeof startVitest>> | undefined;
