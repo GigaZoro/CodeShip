@@ -430,7 +430,7 @@ test("a local clock failure keeps the earlier run and names it, an origin failur
     const script = bindLanding(require(path.join(scripts, "landing-turn.cjs")));
     await assert.rejects(
       script.landRemote(options),
-      new RegExp(`${runName} on sim-linux.*clock unavailable`),
+      new RegExp(`${runName} on sim-linux.*may still push.*land.*again.*follow.*clock unavailable`),
     );
     assert.equal(recordedRun(local).runName, runName);
     assert.equal(
@@ -440,6 +440,45 @@ test("a local clock failure keeps the earlier run and names it, an origin failur
     assert.equal(recordedRun(local).runName, runName);
     assert.equal((await landRemote(options)).status, "remote-refused");
     assert.equal(fs.existsSync(remoteAttemptFile(local)), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a local error after launch warns that the lost run may still push", async (t) => {
+  const fixture = remoteFixture();
+  const { local, root } = fixture;
+  try {
+    const scripts = path.join(local, ".github/scripts");
+    let lost = false;
+    t.mock.method(require(path.join(scripts, "awake-clock.cjs")), "awakeNow", () => {
+      if (lost) throw new Error("clock unavailable");
+      return 0;
+    });
+    const script = bindLanding(require(path.join(scripts, "landing-turn.cjs")));
+    await assert.rejects(
+      script.landRemote({
+        cwd: local,
+        hosts: ["sim-linux"],
+        execSsh: async (options) => {
+          if (options.remoteCommand.includes("t3-remote-land-launch"))
+            return { code: 0, stdout: "", stderr: "", signal: null };
+          if (!options.remoteCommand.includes("t3-remote-land-attach"))
+            return fixture.execSsh(options);
+          lost = true;
+          return { code: 254, stdout: "", stderr: "", signal: null };
+        },
+      }),
+      (error) => {
+        assert.match(
+          error.message,
+          new RegExp(
+            `${recordedRun(local).runName} on sim-linux.*may still push.*land.*again.*follow.*clock unavailable`,
+          ),
+        );
+        return true;
+      },
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
