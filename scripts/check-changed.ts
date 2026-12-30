@@ -3594,7 +3594,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               groupSize: CHANGED_TEST_GROUP_SIZE,
               uncached: requestUncached,
               serverChains,
-              ...(edited ? { edited } : {}),
+              ...(edited ? { edited: edited.filter((file) => vitestSet.has(file)) } : {}),
               ...(priorityTests.length > 0 ? { priority: priorityTests } : {}),
             },
             groupsAtOnce,

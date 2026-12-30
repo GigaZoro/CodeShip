@@ -513,6 +513,9 @@ export function unstartedWindowsFile(
   return files.find((file) => NodePath.win32.resolve(file) === path);
 }
 
+const annotationText = (text: string) =>
+  text.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+
 async function runCachedTestGroup(args: string[]) {
   const checkChanged = args[0] === "--allow-excluded" || args[0] === "--require-all";
   const argv = checkChanged ? args.slice(1) : args;
@@ -685,7 +688,7 @@ async function runCachedTestGroup(args: string[]) {
             ? " (test_upgrade_chaos)"
             : "";
         process.stdout.write(
-          `\n::notice title=Windows edited test excluded::${path.replaceAll("%", "%25")} not run here${job}\n`,
+          `\n::notice title=Windows edited test excluded::${annotationText(path)} not run here${job}\n`,
         );
         return false;
       });
@@ -810,7 +813,7 @@ async function runCachedTestGroup(args: string[]) {
       const message = `Vitest did not discover: ${names}. The package's test config leaves it out.`;
       // The caller of a Windows job reads its failures from annotations, as Vitest reports a failed test there.
       if (process.env.GITHUB_ACTIONS === "true") {
-        process.stdout.write(`\n::error::${message.replaceAll("%", "%25")}\n`);
+        process.stdout.write(`\n::error::${annotationText(message)}\n`);
       }
       throw new Error(message);
     }

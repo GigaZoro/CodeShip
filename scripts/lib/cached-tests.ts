@@ -736,7 +736,7 @@ function resolveTestPackages(
     entries.push(file);
     packages.set(directory, entries);
   }
-  return { packages, testScript, uncachedFiles, priorityFiles };
+  return { packages, testScript, uncachedFiles, priorityFiles, onDisk };
 }
 
 function groupPackageTestFiles(
@@ -978,13 +978,14 @@ export function cachedTestTasks(
     files.push(file);
   }
   refuseBackslashNames(files);
-  const { packages, testScript, uncachedFiles, priorityFiles } = resolveTestPackages(
+  const { packages, testScript, uncachedFiles, priorityFiles, onDisk } = resolveTestPackages(
     normalizedRoot,
     files,
     uncached,
     platform,
     priority,
   );
+  const editedFiles = new Set(edited.map(onDisk));
   const tasks: Record<string, CachedTestTask> = {};
   const nodeCommand = [
     ...missingVitePlusTestEnv().map(([name, value]) => `${name}=${quoteArgument(value)}`),
@@ -1007,10 +1008,7 @@ export function cachedTestTasks(
     // named its files refuse one.
     const mode = changed ? (named ? " --require-all" : " --allow-excluded") : "";
     const program = `${nodeCommand} ${quoteArgument(runner)}${mode}`;
-    const allowEmpty =
-      changed &&
-      (!named || edited.length > 0) &&
-      !command.split(/\s+/).includes("--passWithNoTests");
+
     // Each install has its own module cache, which separate Vitest runs would race to rebuild.
     const moduleCache = relativeTestPath(
       directory,
@@ -1020,9 +1018,10 @@ export function cachedTestTasks(
         process.env[testInstallEnv] ?? "",
       ),
     );
-    const options = `${command.slice("vp test run".length)}${allowEmpty ? " --passWithNoTests" : ""}${changed ? ` --fsModuleCachePath ${quoteArgument(moduleCache)}` : ""}`;
+    const options = (allowEmpty: boolean) =>
+      `${command.slice("vp test run".length)}${allowEmpty ? " --passWithNoTests" : ""}${changed ? ` --fsModuleCachePath ${quoteArgument(moduleCache)}` : ""}`;
     const argument = (file: string) =>
-      packageArgument(normalizedRoot, directory, file, edited.includes(file) ? EDITED_TEST : "");
+      packageArgument(normalizedRoot, directory, file, editedFiles.has(file) ? EDITED_TEST : "");
     const groups = groupPackageTestFiles(
       normalizedRoot,
       directory,
@@ -1077,8 +1076,12 @@ export function cachedTestTasks(
       // Vite+ reports VITE_CACHE_PATH to Vite's loadEnv and keys the group by it, so it is set
       // empty here and removed again in each test by packages/shared/src/testing/providerEnv.ts.
       const prefix = changed ? `${uncachedGroup ? `${requestFile}= ` : ""}VITE_CACHE_PATH= ` : "";
+      const allowEmpty =
+        changed &&
+        (!named || group.some((file) => editedFiles.has(file))) &&
+        !command.split(/\s+/).includes("--passWithNoTests");
       tasks[task] = {
-        command: `${prefix}${program} ${group.map(argument).join(" ")} --${options}`,
+        command: `${prefix}${program} ${group.map(argument).join(" ")} --${options(allowEmpty)}`,
         ...(directory === normalizedRoot
           ? {}
           : { cwd: relativeTestPath(normalizedRoot, directory) }),

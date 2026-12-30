@@ -955,6 +955,37 @@ describe("cachedTestTasks", () => {
     }
   });
 
+  it("limits edited flags to the files in the requested Vitest group", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "edited-"));
+    try {
+      const request = NodePath.join(directory, "request.json");
+      vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+      await NodeFSP.writeFile(NodePath.join(directory, "Choice.test.ts"), "");
+      const edited = (await NodeFSP.stat(NodePath.join(directory, "choice.test.ts")).catch(
+        () => undefined,
+      ))
+        ? "choice.test.ts"
+        : "Choice.test.ts";
+      await NodeFSP.writeFile(
+        request,
+        JSON.stringify({
+          files: [edited, "explicit.test.ts"],
+          edited: [edited, ".github/scripts/node.test.cjs"],
+          groupSize: 1,
+        }),
+      );
+      const tasks = cachedTestTasks(undefined, directory, "win32");
+      const commands = Object.values(tasks).map((task) => task.command);
+      expect(commands.find((command) => command?.includes("Choice.test.ts"))).toContain(":edited:");
+      expect(commands.find((command) => command?.includes("explicit.test.ts"))).not.toContain(
+        "--passWithNoTests",
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("runs direct shared tests before other groups without changing commands or cache keys", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-shared-"));
     try {
@@ -2112,6 +2143,20 @@ it("receives none of them", () => {
       expect(await run()).toBe(1);
       expect(await hits()).toBe(1);
     }));
+
+  it.skipIf(isWindowsHost)("escapes line breaks in edited test annotations", () =>
+    withFixture(async ({ runGroup }) => {
+      const result = runGroup(
+        "",
+        "--require-all",
+        ":edited:./missing%\r\n.test.ts",
+        "./b.test.ts",
+        "--",
+        "--passWithNoTests",
+      );
+      expect(result.stdout, result.stderr).toContain("::missing%25%0D%0A.test.ts not run here");
+    }),
+  );
 
   it("runs uncached files every time", () =>
     withFixture(async ({ directory, write, run }) => {
