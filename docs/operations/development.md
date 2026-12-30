@@ -194,8 +194,9 @@ also preserves POSIX backslashes, file type changes and raw file contents despit
 The hook stops on unreadable Git output, non-UTF-8 file names, or an obstruction that restoring a
 tracked file would delete. Rename the file or move the obstruction aside before retrying.
 
-Run `CHECK_CHANGED_FAIL_FAST=1 vp run check:changed` with `t3_command_run` (`timeoutMinutes: 720`) on
-the committed head before any review round. The limit is the runner's maximum. Node tests, web scenarios, Vitest and the React
+Run `vp run check:changed` with `t3_command_run` (`timeoutMinutes: 720`) on the committed head before
+any review round. Set `CHECK_CHANGED_FAIL_FAST=1` for it, so that it ends and wakes you soon after the first
+failed test group; without it the run goes on and lists every failure. The limit is the runner's maximum. Node tests, web scenarios, Vitest and the React
 compiler check can each take three hours in sequence. Slot waits, setup and extra batches can
 put a healthy run over that limit. Rerun an interrupted check to reuse its completed groups. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
 a pass covers a commit for review: it exits 0 when one does, 1 when none does, and 2 when it cannot
