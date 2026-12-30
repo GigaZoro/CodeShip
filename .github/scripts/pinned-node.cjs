@@ -89,7 +89,9 @@ function usePinnedNode() {
 function restartOn(node) {
   const args = [...process.execArgv, ...process.argv.slice(1)];
   // The same process goes on, so its starter's stop signals, exit code and death reach the script as before.
-  if (process.execve) process.execve(node, [node, ...args]);
+  // On Windows Node has the function too, and it only throws.
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+  if (process.platform !== "win32" && process.execve) process.execve(node, [node, ...args]);
   const { status, signal, error } = spawnSync(node, args, { stdio: "inherit" });
   if (error) throw error;
   if (signal) process.kill(process.pid, signal);
