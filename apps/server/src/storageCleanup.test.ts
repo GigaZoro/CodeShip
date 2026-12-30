@@ -7601,17 +7601,22 @@ it.live("keeps a worktree whose gitfile target exists only with its trailing spa
 const submoduleCleanupFixture = () =>
   Effect.gen(function* () {
     const fixture = yield* cleanupFixture();
-    const { command, repo, worktree } = fixture;
+    const { repo, worktree } = fixture;
+    // Not in the settings of a submodule, where it would be the user's own.
+    const command = (cwd: string, args: string[]) =>
+      fixture.command(cwd, args, {
+        GIT_AUTHOR_NAME: "Cleanup test",
+        GIT_AUTHOR_EMAIL: "cleanup@example.test",
+        GIT_COMMITTER_NAME: "Cleanup test",
+        GIT_COMMITTER_EMAIL: "cleanup@example.test",
+      });
     const submodule = `${worktree}/module`;
     const child = `${submodule}/child`;
     for (const [cwd, name] of [
       [worktree, "module"],
       [submodule, "child"],
-    ] as const) {
+    ] as const)
       yield* command(cwd, ["-c", "protocol.file.allow=always", "submodule", "add", repo, name]);
-      yield* command(`${cwd}/${name}`, ["config", "user.name", "Cleanup test"]);
-      yield* command(`${cwd}/${name}`, ["config", "user.email", "cleanup@example.test"]);
-    }
     const recordSubmodules = () =>
       Effect.gen(function* () {
         yield* command(submodule, ["commit", "-am", "record child"]);
@@ -7619,7 +7624,7 @@ const submoduleCleanupFixture = () =>
         yield* command(worktree, ["commit", "-am", "record module"]);
       });
     yield* recordSubmodules();
-    return { ...fixture, submodule, child, recordSubmodules };
+    return { ...fixture, command, submodule, child, recordSubmodules };
   });
 
 it.live("keeps edits that Git does not show because it reads another folder", () =>
@@ -7998,6 +8003,73 @@ it.live("keeps a submodule repository that another worktree uses", () =>
   ),
 );
 
+it.live("keeps a submodule repository with a tag, ref or setting that no clone would have", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      let isOffline = true;
+      const { service, fs, repo, worktree, submodule, command } =
+        yield* submoduleCleanupFixture().pipe(
+          Effect.provideService(GitVcsDriver.GitVcsDriver, {
+            ...git,
+            executeRemote: (input) =>
+              git.executeRemote(
+                isOffline && input.args[0] === "ls-remote"
+                  ? { ...input, args: ["ls-remote", "--", "file:///unreachable"] }
+                  : input,
+              ),
+          }),
+        );
+      const outcomeOf = Effect.map(service.runNow, ({ entries }) => {
+        const entry = entries.find(({ path }) => path === worktree);
+        return entry?.outcome === "kept" ? entry.reason : entry?.outcome;
+      });
+      yield* command(repo, ["tag", "-a", "v1", "-m", "release"]);
+      yield* command(submodule, ["fetch", "--tags"]);
+      expect(yield* outcomeOf).toBe("Submodule tags could not be compared with the remote");
+
+      isOffline = false;
+      const elsewhere = "https://example.test/private.git";
+      for (const [what, arrange, undo] of [
+        ["tag (refs/tags/note)", ["tag", "-a", "note", "-m", "only copy"], ["tag", "-d", "note"]],
+        ["tag (refs/tags/draft)", ["tag", "draft", "HEAD:tracked.txt"], ["tag", "-d", "draft"]],
+        ["tag (refs/tags/v1)", ["tag", "-f", "v1", "HEAD"], ["fetch", "--tags", "--force"]],
+        [
+          "ref (refs/private/draft)",
+          ["update-ref", "refs/private/draft", "HEAD:tracked.txt"],
+          ["update-ref", "-d", "refs/private/draft"],
+        ],
+        [
+          "configuration (user.email)",
+          ["config", "user.email", "work@example.test"],
+          ["config", "--unset", "user.email"],
+        ],
+        [
+          "configuration (remote.private.url)",
+          ["remote", "add", "private", elsewhere],
+          ["remote", "remove", "private"],
+        ],
+        [
+          "configuration (remote.origin.url)",
+          ["remote", "set-url", "origin", elsewhere],
+          ["remote", "set-url", "origin", repo],
+        ],
+        [
+          "configuration (submodule.child.url)",
+          ["config", "submodule.child.url", elsewhere],
+          ["config", "submodule.child.url", repo],
+        ],
+      ] as const) {
+        yield* command(submodule, [...arrange]);
+        expect(yield* outcomeOf).toBe(`Submodule repository has local ${what}`);
+        yield* command(submodule, [...undo]);
+      }
+      expect(yield* outcomeOf).toBe("removed");
+      expect(yield* fs.exists(worktree)).toBe(false);
+    }),
+  ),
+);
+
 it.live("keeps a task folder's checkout with Git data that only it holds", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -8047,7 +8119,7 @@ it.live("removes clean submodules recursively, including deinitialized repositor
         "protocol.file.allow=always",
         "submodule",
         "add",
-        repo,
+        `../${NodePath.basename(repo)}`,
         "stored",
       ]);
       const legacy = `${worktree}/legacy`;
