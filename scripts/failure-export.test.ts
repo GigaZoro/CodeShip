@@ -58,7 +58,7 @@ const allowed = new Set([
   "@effect/platform-node/NodePath",
   "@effect/platform-node/NodeRuntime",
   "@t3tools/shared/redaction",
-  "../../../../.github/scripts/git-history.cjs",
+  "../../../../.github/scripts/git-limits.cjs",
   "../cli/config.ts",
   "../cli/consoleStdin.ts",
   "../cli/printJson.ts",

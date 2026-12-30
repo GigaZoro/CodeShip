@@ -28,7 +28,7 @@ import {
   type OwnedProcessGroup,
 } from "@t3tools/shared/processGroup";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../../.github/scripts/git-limits.cjs";
 const { values } = parseCommandLine({
   options: {
     model: { type: "string", default: "claude-sonnet-4-6" },

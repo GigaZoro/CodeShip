@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-limits.cjs";
 import { GIT_REPOSITORY_ENV } from "./gitEnv.ts";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { unsetInheritedGitRepositoryEnv } from "./gitRepositoryEnv.ts";

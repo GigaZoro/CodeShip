@@ -6,7 +6,7 @@ import * as NodeURL from "node:url";
 
 import { describe, expect, it } from "vite-plus/test";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 import {
   NEEDS_RUN_SKIP_EXIT_CODE,
   checkUpstreamDrift,

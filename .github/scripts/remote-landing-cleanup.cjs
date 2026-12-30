@@ -4,7 +4,8 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 const { TURN_MAX_MS, WORKTREE_LOCK_FILE } = require("./worktree-lock.cjs");
 
 const REMOTE_RUN_PREFIX = "t3-remote-land-";

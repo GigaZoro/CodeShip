@@ -11,7 +11,7 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import { onTestFinished, vi } from "vite-plus/test";
 
-import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 
 /** A repository on `main` with the Git settings of no one. `commit` writes a file, or deletes it for null. */
 export function fixtureRepository() {

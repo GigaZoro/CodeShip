@@ -52,7 +52,7 @@ import { Tool } from "effect/ai";
 import * as McpSchema from "effect/ai/McpSchema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { runConditionCommandProblem } from "../../apps/server/src/scheduledTasks/RunConditionCheck.ts";
 import { nextScheduledRunAt } from "../../apps/server/src/scheduledTasks/Schedule.ts";
 import {

@@ -4,7 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { releasePackageFiles } from "./tagged-source-version.ts";
 
 /** Which source a server build came from; every field is null when Git cannot tell. */

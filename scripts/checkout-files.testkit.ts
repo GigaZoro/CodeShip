@@ -3,7 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 import { gitPaths, isFileAt } from "./lib/cached-tests.ts";
 
 /** The files of the checkout at `root` that `keep` takes, with their text: new ones too, ignored ones not. */

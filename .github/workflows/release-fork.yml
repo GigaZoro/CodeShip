@@ -67,7 +67,7 @@ jobs:
             /docs/release-notes.md
             /docs/release-notes.d/
             /.github/scripts/fork-release.cjs
-            /.github/scripts/git-history.cjs
+            /.github/scripts/git-limits.cjs
             /.github/scripts/release-notes.cjs
           sparse-checkout-cone-mode: false
 
@@ -237,7 +237,7 @@ jobs:
             /docs/release-notes.md
             /docs/release-notes.d/
             /.github/scripts/fork-release.cjs
-            /.github/scripts/git-history.cjs
+            /.github/scripts/git-limits.cjs
             /.github/scripts/release-notes.cjs
             /scripts/install.sh
           sparse-checkout-cone-mode: false

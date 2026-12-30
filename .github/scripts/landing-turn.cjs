@@ -29,7 +29,8 @@ const {
 } = require("../../packages/shared/src/machineCheckPolicy.ts");
 const { awakeNow } = require("./awake-clock.cjs");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
-const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
+const { REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 const {
   REMOTE_FALLBACKS,
   checkFailureOf,
@@ -6493,7 +6494,8 @@ function remoteCleanupPayload() {
       JSON.stringify({
         source,
         dependencies: {
-          "./git-history.cjs": { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV },
+          "./git-history.cjs": { REAL_HISTORY_ENV },
+          "./git-limits.cjs": { GIT_OUTPUT_MAX_BYTES },
           "./worktree-lock.cjs": { TURN_MAX_MS, WORKTREE_LOCK_FILE },
         },
       }),

@@ -11,7 +11,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { GIT_CALL_TIMEOUT_MS, REAL_HISTORY_ENV } from "../../.github/scripts/git-history.cjs";
+import { REAL_HISTORY_ENV } from "../../.github/scripts/git-history.cjs";
+import { GIT_CALL_TIMEOUT_MS } from "../../.github/scripts/git-limits.cjs";
 import { gitPaths } from "./cached-tests.ts";
 
 /** A partial clone fails instead of fetching what it lacks into the repository. Git before 2.45 knows only the second. */

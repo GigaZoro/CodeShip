@@ -155,7 +155,7 @@ Read the matching doc in `docs/internals/` before changing code in that area; co
 - Server features are Effect services using `Effect.fn("Service.operation")` with thin transport handlers; see [02_effect-services.md](docs/internals/02_effect-services.md).
 - `apps/web/src/components/ui` exports own their look (`shadcn/no-restyle` enforces this); see [10_web-ui.md](docs/internals/10_web-ui.md).
 - Inferred types over annotations. `any` is the enemy.
-- Node's `spawnSync`, `execFileSync`, `execSync`, `execFile` and `exec` kill a child whose buffered output passes 1 MiB. A git call Node buffers sets `maxBuffer: GIT_OUTPUT_MAX_BYTES` from `.github/scripts/git-history.cjs`, workflow scripts included.
+- Node's `spawnSync`, `execFileSync`, `execSync`, `execFile` and `exec` kill a child whose buffered output passes 1 MiB. A git call Node buffers sets `maxBuffer: GIT_OUTPUT_MAX_BYTES` from `.github/scripts/git-limits.cjs`, workflow scripts included.
 - Default to no comment; write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines; `t3code/no-low-value-comments` enforces this).
 - React effects only synchronize with external systems: derive in render, act in handlers, and state any remaining effect's reason via `// oxlint-disable-next-line t3code/no-unreasoned-state-sync -- <why>`.
 - No continuously repainting animations; they peg the GPU on high-refresh displays.

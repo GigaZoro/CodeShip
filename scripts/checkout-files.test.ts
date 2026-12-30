@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 import { expect, it } from "vite-plus/test";
 
-import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 import { checkoutFiles } from "./checkout-files.testkit.ts";
 
 function checkout() {

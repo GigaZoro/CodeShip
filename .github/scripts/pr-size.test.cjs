@@ -5,7 +5,7 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
 
-const { GIT_OUTPUT_MAX_BYTES } = require("./git-history.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const repoRoot = join(__dirname, "../..");
 const workflow = readFileSync(join(__dirname, "../workflows/pr-size.yml"), "utf8");

@@ -1,7 +1,7 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { GIT_OUTPUT_MAX_BYTES } = require("./git-history.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const NOTES_PATH = "docs/release-notes.md";
 // A shipment adds its entry as a file here, so shipments never edit the same file. The notes everyone reads are

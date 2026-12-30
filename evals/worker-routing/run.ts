@@ -9,7 +9,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import type * as CodexSchema from "../../packages/effect-codex-app-server/src/_generated/schema.gen.ts";
 import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { parseCommandLine, positiveInteger } from "../../scripts/lib/command-line.ts";
 import { accountRequest, accountRequests, type RequestAccountingInput } from "./accounting.ts";
 import { cases } from "./cases.ts";

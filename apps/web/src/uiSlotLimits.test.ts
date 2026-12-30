@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import { SIDEBAR_NAV_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
 import { describe, expect, it } from "vite-plus/test";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../../.github/scripts/git-limits.cjs";
 import { COMPOSER_RESTING_CONTROLS } from "./components/chat/composerRunChip";
 import { THREAD_DETAILS_ITEMS } from "./components/chat/threadDetailsItems";
 

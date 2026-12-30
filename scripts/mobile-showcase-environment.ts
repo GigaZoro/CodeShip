@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 

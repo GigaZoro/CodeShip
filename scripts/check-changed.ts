@@ -72,7 +72,8 @@ import {
   type CheckedTests,
   workingTree,
 } from "../.github/scripts/check-changed-receipt.cjs";
-import { GIT_CALL_TIMEOUT_MS, REAL_HISTORY_ENV } from "../.github/scripts/git-history.cjs";
+import { REAL_HISTORY_ENV } from "../.github/scripts/git-history.cjs";
+import { GIT_CALL_TIMEOUT_MS } from "../.github/scripts/git-limits.cjs";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
@@ -1110,7 +1111,7 @@ const decodeRootPackageJson = Schema.decodeEffect(
 const collectBytes = (stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>) =>
   Stream.runCollect(stream).pipe(Effect.map((chunks) => Buffer.concat(chunks)));
 
-// The landing's limit for one git call (git-history.cjs): past it the call fails the run.
+// The landing's limit for one git call (git-limits.cjs): past it the call fails the run.
 export const GIT_TIMEOUT = `${GIT_CALL_TIMEOUT_MS / 60_000} minutes` as const;
 
 // Reports git's exit code; a call past GIT_TIMEOUT fails. Without forceKillAfter the spawner sends

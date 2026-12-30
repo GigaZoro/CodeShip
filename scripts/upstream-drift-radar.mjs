@@ -5,11 +5,8 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
-import {
-  GIT_CALL_LIMITS,
-  GIT_OUTPUT_MAX_BYTES,
-  REAL_HISTORY_ENV,
-} from "../.github/scripts/git-history.cjs";
+import { REAL_HISTORY_ENV } from "../.github/scripts/git-history.cjs";
+import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 
 export const UPSTREAM_URL = "https://github.com/pingdotgg/t3code.git";
 export const NEEDS_RUN_SKIP_EXIT_CODE = 10;
