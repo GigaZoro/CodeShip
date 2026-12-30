@@ -315,7 +315,7 @@ When a holder must run `finalize`, an under-turn re-check, or await an in-flight
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,
 and if the holder lands that exact commit and the rebased tree matches, the waiter reuses the pass (still running `finalize` if configured), skips `underTurnCheck`, and pushes straight to `main`.
-A candidate that changes the landing's own scripts is checked early too. When an early check never starts, the record says why in `speculativeSkipped`.
+A candidate that changes the landing's own scripts is checked early too. The `speculativeChecks` counts show how many started and why each other candidate was skipped.
 Before it queues for a warm checkout, `land` checks the format of the files the branch changes with the worktree's own formatter and stops with `format-failed`,
 because `git rebase --continue` runs no pre-commit hook on a conflict resolved by hand.
 The early check installs nothing: a worktree without the gate's formatter, or one that cannot run it, is left to `check:changed`.

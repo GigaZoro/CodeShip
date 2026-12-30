@@ -224,6 +224,9 @@ test("every status a landing can end in has a failed step", () => {
 
 test("a landing counts its installs and the check cache's replayed and run test groups", async () => {
   const line = await written("landed", (record) => {
+    record.tally("speculativeChecks", "no-slot");
+    record.tally("speculativeChecks", "rebase-failed");
+    record.tally("speculativeChecks", "no-slot");
     record.tally("installs", "ran");
     record.tally("installs", "skipped");
     record.tally("installs", "skipped");
@@ -235,6 +238,9 @@ test("a landing counts its installs and the check cache's replayed and run test 
     record.tally("testCache", "misses", 1.5);
     record.tally("installs", "toString");
   });
+  assert.equal(line.speculativeChecks["no-slot"], 2);
+  assert.equal(line.speculativeChecks["rebase-failed"], 1);
+  assert.equal(line.speculativeChecks.ran, 0);
   assert.deepEqual(line.installs, { ran: 1, skipped: 2 });
   assert.deepEqual(line.testCache, { hits: 10, misses: 2 });
   const bare = await written("landed");

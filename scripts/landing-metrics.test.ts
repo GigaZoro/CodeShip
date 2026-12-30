@@ -48,6 +48,33 @@ describe("renderTimeLost", () => {
 });
 
 describe("renderLandingMetrics", () => {
+  it("reports all skipped candidates without counting skipped checks as runs", () => {
+    const line = (fields: object) =>
+      JSON.stringify({
+        schema: 2,
+        startedAt: "2026-12-01",
+        status: "landed",
+        durationMs: 1,
+        ...fields,
+      });
+    const old = line({ speculativeSkipped: "no-slot", speculativeReused: false });
+    expect(aggregateLandings([old]).days[0]?.speculative.ran).toBe(0);
+    const metrics = aggregateLandings([
+      old,
+      line({
+        speculativeChecks: { ran: 2, "no-slot": 1, "rebase-failed": 1 },
+        speculativeReused: true,
+      }),
+    ]);
+    expect(metrics.days[0]?.speculative).toEqual({
+      ran: 2,
+      reused: 1,
+      rate: 0.5,
+      skipped: { "no-slot": 2, "rebase-failed": 1 },
+    });
+    expect(renderLandingMetrics(metrics)).toContain("no-slot 2, rebase-failed 1");
+  });
+
   it("says how many lines it skipped even when none was a record", () => {
     expect(renderLandingMetrics(aggregateLandings(["not json\n"]))).toBe(
       "No landing records.\n1 unreadable line(s) skipped.",
