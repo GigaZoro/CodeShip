@@ -21,4 +21,8 @@ function alignRefs(cwd, base) {
 
 module.exports = { alignRefs };
 
-if (require.main === module) alignRefs(process.cwd(), process.argv[2]);
+if (require.main === module) {
+  const { positionals } = require("node:util").parseArgs({ allowPositionals: true });
+  if (positionals.length !== 1) throw new Error("Usage: align-windows-check-refs.cjs <base>");
+  alignRefs(process.cwd(), positionals[0]);
+}

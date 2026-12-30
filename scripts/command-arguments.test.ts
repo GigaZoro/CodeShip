@@ -68,6 +68,10 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [[UNREAD], 1, unknownOption(UNREAD)],
     [["one", "one"], 1, "Usage: serve.mjs <out-dir> [--reuse]"],
   ],
+  "../.github/scripts/align-windows-check-refs.cjs": [
+    [[UNREAD], 1, unknownOption(UNREAD)],
+    [["0".repeat(40), "extra"], 1, "Usage: align-windows-check-refs.cjs <base>"],
+  ],
   "../.github/scripts/set-mobile-version.cjs": [
     [[UNREAD], 1, unknownOption(UNREAD)],
     [["1.2.3", "extra"], 1, "Usage: set-mobile-version.cjs <version>"],
@@ -414,6 +418,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
     "covered by the replay recorder parser tests",
   "./build-desktop-artifact.ts": "reads it only in the probe it runs in a child Node",
   "./mobile-native-client.ts": "reads it only in the code it runs with node -e",
+  "../.github/scripts/pinned-node.cjs":
+    "passes its command line to the same script on the pinned Node, which checks it",
   "../.github/scripts/landing-turn.receive-pack.testkit.cjs":
     "Git supplies the remote path to this test transport",
   "../.github/scripts/landing-turn.signals.testkit.cjs":
