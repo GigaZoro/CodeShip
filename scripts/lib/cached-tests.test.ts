@@ -1493,6 +1493,34 @@ describe("cachedTestTasks", () => {
       expect(await executionReceipt(directory, "Included.test.ts")).toBe("ran");
     }));
 
+  it("keeps a final failure when the group hits its limit in the next test", () =>
+    withTestPackage("vp test run", async ({ write, runGroup }) => {
+      await write(
+        "pkg/vite.config.ts",
+        `export default { test: { pool: "threads", reporters: [{
+        onTestCaseReady(test) {
+          if (test.name === "blocked") setTimeout(() => process.kill(process.pid, "SIGKILL"), 100);
+        }
+      }] } };`,
+      );
+      await write(
+        "pkg/Selected.test.ts",
+        `
+        import { test } from "vite-plus/test";
+        let tries = 0;
+        test("recovers", { retry: 1 }, () => { if (!tries++) throw Error("retry"); });
+        test("broken", { retry: 1 }, () => { throw Error("failure"); });
+        test("blocked", () => new Promise(() => {}));
+      `,
+      );
+      const result = runGroup("pkg", "--require-all", "./Selected.test.ts", "--");
+      expect(result.error).toBeUndefined();
+      expect(result.signal ?? result.status, result.stderr).toBe(isWindowsHost ? 1 : "SIGKILL");
+      expect(result.stdout.match(/__T3_TEST_FAILURE__=.*/g)).toEqual([
+        '__T3_TEST_FAILURE__={"file":"pkg/Selected.test.ts","name":"broken"}',
+      ]);
+    }));
+
   it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>
     withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
       runtimeEnv.T3_CI_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));

@@ -608,6 +608,9 @@ async function runCachedTestGroup(args: string[]) {
         : relative;
     const key = JSON.stringify([test.project.name, file, test.id]);
     const state = test.result().state;
+    if (checkChanged && state === "failed") {
+      process.stdout.write(formatTestFailureMarker({ file, name: test.fullName }));
+    }
     const diagnostic = test.diagnostic();
     const timeoutMs = effectiveTestTimeoutMs(test.options.timeout, test.project.config.testTimeout);
     if (outliersPath && !outlierWriteFailed) {
@@ -722,11 +725,7 @@ async function runCachedTestGroup(args: string[]) {
         for (const module of _modules) {
           if (!member(module.moduleId)) continue;
           const file = relativeTestPath(checkout, module.moduleId);
-          const failures = [...module.children.allTests("failed")];
-          for (const test of failures) {
-            process.stdout.write(formatTestFailureMarker({ file, name: test.fullName }));
-          }
-          if (failures.length === 0 && module.state() === "failed") {
+          if (module.state() === "failed" && module.children.allTests("failed").next().done) {
             process.stdout.write(formatTestFailureMarker({ file, name: "(file)" }));
           }
         }
