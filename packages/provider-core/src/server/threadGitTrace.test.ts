@@ -58,6 +58,11 @@ const bash = isWindowsHost
   ? gitForWindowsBash((await resolveSpawnExecutableWithNode("git", "win32", process.env)) ?? "")
   : "/bin/bash";
 
+/** Every Mac has one; elsewhere zsh is an extra. */
+const zsh = isWindowsHost
+  ? undefined
+  : await resolveSpawnExecutableWithNode("zsh", HostProcess.Platform.defaultValue(), process.env);
+
 /**
  * A busy test machine can use up any time that production gives the probes, also the moment it waits
  * for the output of one that ended. Only a test that names a limit is about these.
@@ -1297,6 +1302,11 @@ exec '${realGit}' "$@"
           files: { ".bashrc": `alias sh='GIT_TRACE2_EVENT="${externalTraceDir}" sh'\n` },
           expectRecorded: false,
         }),
+        // A command there never types these words of the probe itself.
+        "bashrc-aliases-words-the-probe-uses": () => ({
+          files: { ".bashrc": "alias wait=false\n" },
+          expectRecorded: true,
+        }),
         // A command can turn them on again.
         "bashrc-leaves-its-aliases-turned-off": ({ externalTraceDir }) => ({
           files: {
@@ -1584,9 +1594,6 @@ exec '${realGit}' "$@"
               ),
             { concurrency: "unbounded" },
           );
-          const zsh = yield* Effect.promise(() =>
-            resolveSpawnExecutableWithNode("zsh", HostProcess.Platform.defaultValue(), process.env),
-          );
           // sh, bash, zsh where there is one, and $SHELL, each with both flags, and the last command.
           const starts = 2 * (zsh === undefined ? 3 : 4) + 1;
           expect((yield* fs.readDirectory(run.eventsDir)).length - before).toBe(
@@ -1743,6 +1750,33 @@ exec '${realGit}' "$@"
       "probes every shell a provider falls back to and every zsh startup file: %s",
       checkStartupCase,
     );
+
+    // The stand-in for zsh is a bash, which cannot tell a startup file how it is being read.
+    describe.skipIf(zsh === undefined)("with a real zsh", () => {
+      it.effect.each(
+        Object.entries<StartupCaseBuilder>({
+          "sends-traces-elsewhere-unless-an-eval-reads-it": ({ externalTraceDir }) => ({
+            files: {
+              ".zshrc": `[[ "$ZSH_EVAL_CONTEXT" == *eval* ]] || export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
+            },
+            envOverrides: { SHELL: zsh! },
+            expectRecorded: false,
+          }),
+          "sends-traces-elsewhere-only-where-an-eval-reads-it": ({ externalTraceDir }) => ({
+            files: {
+              ".zshrc": `[[ "$ZSH_EVAL_CONTEXT" != *eval* ]] || export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
+            },
+            envOverrides: { SHELL: zsh! },
+            expectRecorded: true,
+          }),
+          "aliases-words-the-probe-uses": () => ({
+            files: { ".zshrc": "alias wait=false\nalias -g env=false\n" },
+            envOverrides: { SHELL: zsh! },
+            expectRecorded: true,
+          }),
+        }),
+      )("reads .zshrc in a probe as the provider's shell does: %s", checkStartupCase);
+    });
 
     it.effect("starts no shell with a long argument, which endpoint security can refuse", () =>
       Effect.gen(function* () {
