@@ -13,6 +13,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -39,7 +40,9 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Tracer from "effect/Tracer";
@@ -213,12 +216,13 @@ const seedParentWithTerminalTask = (input: {
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed" | "rolled_back" | "failed";
   readonly parentAutoRoute?: OrchestrationV2Run["autoRoute"];
-  readonly taskStatus?: "running" | "completed";
+  readonly taskStatus?: "running" | "completed" | "failed";
   readonly taskResult?: string | null;
   readonly childThreadId?: ThreadId;
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
     readonly deliveryState: "delivered" | "claimed";
+    readonly status?: "completed" | "failed";
   }>;
   readonly now: DateTime.Utc;
 }) =>
@@ -324,8 +328,11 @@ const seedParentWithTerminalTask = (input: {
           },
         },
         ...[
-          { id: input.taskId, deliveryState: input.deliveryState },
-          ...(input.siblingTasks ?? []),
+          { id: input.taskId, deliveryState: input.deliveryState, status: input.taskStatus },
+          ...(input.siblingTasks ?? []).map((task) => ({
+            ...task,
+            status: task.status ?? input.taskStatus,
+          })),
         ].map((task) => ({
           id: EventId.make(`event:seed-task:${input.threadId}:${task.id}`),
           type: "subagent.updated" as const,
@@ -359,7 +366,7 @@ const seedParentWithTerminalTask = (input: {
                     observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
                   },
                 }),
-            status: input.taskStatus ?? ("completed" as const),
+            status: task.status ?? ("completed" as const),
             result: input.taskResult === undefined ? "child finished" : input.taskResult,
             startedAt: input.now,
             completedAt: input.now,
@@ -2638,6 +2645,172 @@ const queueCompletionWakeBesideRunningSibling = (key: string) =>
       completeSibling,
     };
   });
+
+it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer), perTest)(
+  "late delegated completions",
+  (it) => {
+    it.effect("keeps retired worktrees settled across a restart burst and an isolated notice", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const owner = path.join(root, "attached");
+        yield* fs.makeDirectory(owner);
+        const now = yield* DateTime.now;
+        const old = DateTime.subtract(now, { days: 25 });
+        const seed = (
+          key: string,
+          kind: "reserved" | "mixed" | "undecided" | "failed" | "open" | "attached",
+        ) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(`thread:late-${key}`);
+            const runId = RunId.make(`run:late-${key}`);
+            const taskId = NodeId.make(`task:late-${key}`);
+            const failedSiblingId = NodeId.make(`task:late-${key}-failed`);
+            const taskIds = kind === "mixed" ? [taskId, failedSiblingId] : [taskId];
+            const worktreePath = path.join(root, key);
+            yield* seedParentWithTerminalTask({
+              threadId,
+              runId,
+              taskId,
+              projectId: ProjectId.make(`project:late-${key}`),
+              rootNodeId: NodeId.make(`node:late-${key}`),
+              parentRunStatus: "completed",
+              taskStatus: kind === "failed" ? "failed" : "completed",
+              taskResult: `result for ${key}`,
+              ...(kind === "reserved" || kind === "mixed"
+                ? { deliveryState: "claimed", deliveryTaskIds: taskIds, completionWake: "always" }
+                : { deliveryState: "undecided" }),
+              ...(kind === "mixed"
+                ? {
+                    siblingTasks: [
+                      { id: failedSiblingId, deliveryState: "claimed", status: "failed" },
+                    ],
+                  }
+                : {}),
+              now: old,
+            });
+            const { thread, runs } = yield* orchestrator.getThreadProjection(threadId);
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`event:scheduled-${key}`),
+                  type: "message.updated",
+                  threadId,
+                  runId,
+                  occurredAt: old,
+                  payload: {
+                    id: runs[0]!.userMessageId,
+                    threadId,
+                    runId,
+                    nodeId: null,
+                    role: "user",
+                    createdBy: "agent",
+                    creationSource: "server",
+                    scheduledTaskId: ScheduledTaskId.make("schedule:late"),
+                    text: "Check the project",
+                    streaming: false,
+                    attachments: [],
+                    createdAt: old,
+                    updatedAt: old,
+                  },
+                },
+                {
+                  id: EventId.make(`event:checkout-${key}`),
+                  type: kind === "open" ? "thread.metadata-updated" : "thread.settled",
+                  threadId,
+                  occurredAt: old,
+                  payload: {
+                    ...thread,
+                    branch: "feature/reused",
+                    worktreePath,
+                    lastVisitedAt: old,
+                    settledAt: kind === "open" ? null : old,
+                    settledOverride: kind === "open" ? null : "settled",
+                    settledReason:
+                      kind === "open"
+                        ? null
+                        : kind === "reserved"
+                          ? "agent"
+                          : "agent_started_complete",
+                  },
+                },
+              ],
+            });
+            return { threadId, runId, taskIds, worktreePath, key, kind };
+          });
+        const replay = (parents: ReadonlyArray<Effect.Success<ReturnType<typeof seed>>>) =>
+          Effect.gen(function* () {
+            const afterSequence = yield* sink.latestSequence();
+            yield* orchestrator.recoverDelegatedTasks;
+            for (const { threadId } of parents) {
+              yield* sink.stream({ afterSequence, threadId }).pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.created" ||
+                    (event.type === "turn-item.updated" && event.payload.type === "system_notice"),
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+              );
+            }
+          });
+
+        const burst = [
+          yield* seed("first", "undecided"),
+          yield* seed("second", "reserved"),
+          yield* seed("third", "failed"),
+          yield* seed("mixed", "mixed"),
+        ];
+        yield* replay(burst);
+        const isolated = yield* seed("isolated", "undecided");
+        yield* replay([isolated]);
+        const unread = yield* seed("unread", "open");
+        const attached = yield* seed("attached", "attached");
+        yield* replay([unread, attached]);
+        yield* orchestrator.recoverDelegatedTasks;
+
+        for (const { threadId, runId, taskIds, worktreePath, key, kind } of [...burst, isolated]) {
+          const needsAttention = kind === "failed" || kind === "mixed";
+          const parent = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(parent.thread.settledOverride, "settled");
+          assert.deepEqual(parent.thread.settledAt, old);
+          assert.deepEqual(
+            parent.runs.map((run) => run.id),
+            [runId],
+          );
+          assert.isEmpty(parent.providerTurns);
+          assert.isNull(parent.runs[0]!.delegatedCompletion?.delivery);
+          assert.deepEqual(
+            parent.subagents.map((task) => [task.id, task.completionDelivery]),
+            taskIds.map((id) => [id, { state: "delivered" as const, observedByRunId: null }]),
+          );
+          assert.deepEqual(
+            parent.thread.lastVisitedAt,
+            needsAttention ? DateTime.subtract(old, { milliseconds: 1 }) : old,
+          );
+          const notices = parent.turnItems.filter((item) => item.type === "system_notice");
+          assert.lengthOf(notices, 1);
+          for (const taskId of taskIds) assert.include(notices[0]!.message, taskId);
+          assert.include(notices[0]!.message, `result for ${key}`);
+          assert.equal(notices[0]!.needsAttention, needsAttention ? true : undefined);
+          assert.isFalse(yield* fs.exists(worktreePath));
+        }
+        assert.isTrue(yield* fs.exists(owner));
+        for (const { threadId, taskIds } of [unread, attached]) {
+          const active = yield* orchestrator.getThreadProjection(threadId);
+          assert.lengthOf(active.runs, 2);
+          assert.deepEqual(
+            active.messages.flatMap((message) => message.delegatedCompletion?.taskIds ?? []),
+            taskIds,
+          );
+        }
+      }),
+    );
+  },
+);
 
 it.layer(layerContinuationWorkerTest, perTest)("interrupted completion wakes", (it) => {
   it.effect("delivers the recovered guard report once without replaying the child's change", () =>
