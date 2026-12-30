@@ -460,6 +460,7 @@ Once remote execution has started, a remote check failure, conflict, or lost con
 The worktree's Git folder remembers the run until the lander knows how it ended,
 so a landing run again after its lander died, or was stopped while the run outlived the stop, follows that run again (`reattached: true`) instead of starting another.
 It starts afresh only once the host says the run ended without landing and main lacks the change.
+If a local error interrupts the check of main, fix the reported error and land again to follow the same run.
 When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, and main does not hold the change, it reports `remote-disconnected`: land again later to follow the same run.
 If the run exits without reporting a result (`remote-failed`), inspect its output for the cause.
 To land on this machine after either outcome, first confirm the remote run has stopped and fetch `origin/main`.
