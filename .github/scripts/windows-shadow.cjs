@@ -4,7 +4,8 @@ const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const repository = "GigaZoro/CodeShip";
 const target = 20;

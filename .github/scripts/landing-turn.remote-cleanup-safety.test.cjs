@@ -19,7 +19,7 @@ const {
   teardownRemoteRun,
   writeRunMeta,
 } = require("./remote-landing-cleanup.cjs");
-const { GIT_OUTPUT_MAX_BYTES, GIT_CALL_LIMITS } = require("./git-history.cjs");
+const { GIT_OUTPUT_MAX_BYTES, GIT_CALL_LIMITS } = require("./git-limits.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { checkoutFixture, setup } = require("./landing-turn.repo.testkit.cjs");
 const { land, main } = require("./landing-turn.api.testkit.cjs");

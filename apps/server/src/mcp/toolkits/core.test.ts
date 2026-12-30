@@ -56,7 +56,7 @@ import { FetchHttpClient } from "effect/http";
 import {
   GIT_CALL_LIMITS,
   GIT_OUTPUT_MAX_BYTES,
-} from "../../../../../.github/scripts/git-history.cjs";
+} from "../../../../../.github/scripts/git-limits.cjs";
 import { makeFixtureDirectory } from "../../testUtils/fixtureDirectory.ts";
 import {
   OrchestratorCommandRejectedError,

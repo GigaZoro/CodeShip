@@ -24,7 +24,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { vi } from "vite-plus/test";
 
-import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-history.cjs";
+import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-limits.cjs";
 import {
   ACP_GIT_TRACE_SHELL_LAUNCH,
   CLAUDE_GIT_TRACE_SHELL_LAUNCH,

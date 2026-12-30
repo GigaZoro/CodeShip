@@ -6,7 +6,8 @@ import * as NodePath from "node:path";
 // The compiler API; TypeScript 7 no longer exports it.
 import ts from "typescript-legacy";
 
-import { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } from "../../.github/scripts/git-history.cjs";
+import { REAL_HISTORY_ENV } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { gitPaths } from "./cached-tests.ts";
 import {
   collectSourceMessages,

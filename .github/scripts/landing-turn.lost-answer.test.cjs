@@ -3,7 +3,7 @@ const { execFile, execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
-const { GIT_CALL_LIMITS, GIT_CALL_TIMEOUT_MS, GIT_OUTPUT_MAX_BYTES } = require("./git-history.cjs");
+const { GIT_CALL_LIMITS, GIT_CALL_TIMEOUT_MS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 const { CANDIDATE_REF, LEASE_REF } = require("./landing-turn.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const {

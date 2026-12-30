@@ -10,7 +10,7 @@ import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { parseSync } from "vite-plus";
 
-import { GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-limits.cjs";
 import { codeShipMigrationManifest, migrationManifest, runMigrations } from "./Migrations.ts";
 import { reconciledCodeShipMigrationHistory } from "./reconcileCodeShipMigrationLedger.ts";
 import retiredSchemaJson from "./retiredSchema.json" with { type: "json" };

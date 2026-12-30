@@ -2,7 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
-import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { parseCommandLine, positiveInteger } from "../../scripts/lib/command-line.ts";
 import { parseDiff } from "./diff.ts";
 

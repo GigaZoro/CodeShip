@@ -10,7 +10,8 @@ import {
   readServerDurations,
   serverDurationMs,
 } from "./server-test-durations.ts";
-import { GIT_OUTPUT_MAX_BYTES, rerunAfterTimeout } from "../../.github/scripts/git-history.cjs";
+import { rerunAfterTimeout } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 
 // vp test supplies these defaults before Node loads Vitest, preserving even empty overrides.
 const vitePlusTestDefaults = {

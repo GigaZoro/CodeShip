@@ -565,7 +565,7 @@ function readsArgv(text: string): boolean {
 // Give these commands only their argument helpers. Importing the evaluation or
 // provider runtime before refusing bad input must fail even on a fast machine.
 const isolatedCommands = new Map<string, readonly string[]>([
-  ["../.github/scripts/release-notes.cjs", [".github/scripts/git-history.cjs"]],
+  ["../.github/scripts/release-notes.cjs", [".github/scripts/git-limits.cjs"]],
   ["../evals/mcp-tool-use/compare-arms.ts", []],
   ["../evals/mcp-tool-use/regrade.ts", ["scripts/lib/command-line.ts"]],
   [

@@ -1,6 +1,8 @@
 // @test-input ../.github/workflows/release-*.yml
+// @test-input ../.github/scripts/release-notes.cjs
 // @effect-diagnostics nodeBuiltinImport:off - Reads the workflow files as plain text, like GitHub does.
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as Schema from "effect/Schema";
@@ -290,6 +292,28 @@ describe("fork release", () => {
       .filter((patterns) => patterns.includes("/docs/release-notes.md"));
     expect(checkouts.length).toBeGreaterThan(0);
     for (const patterns of checkouts) expect(patterns).toContain("/docs/release-notes.d/");
+  });
+
+  it("checks out every script the release note commands load", () => {
+    const scripts = NodePath.join(import.meta.dirname, "../.github/scripts");
+    const checkouts = Object.values(readWorkflow("release-fork.yml").jobs)
+      .flatMap((job) => job.steps ?? [])
+      .map((step) => String(step.with?.["sparse-checkout"] ?? "").split("\n"))
+      .filter((patterns) => patterns.includes("/.github/scripts/release-notes.cjs"));
+    expect(checkouts.length).toBeGreaterThan(0);
+    for (const patterns of checkouts) {
+      const listed = patterns.flatMap(
+        (pattern) => /^\/\.github\/scripts\/(.+\.cjs)$/.exec(pattern)?.[1] ?? [],
+      );
+      const loaded = listed.flatMap((script) =>
+        [
+          ...NodeFS.readFileSync(NodePath.join(scripts, script), "utf8").matchAll(
+            /require\("\.\/([^"]+)"\)/g,
+          ),
+        ].map((match) => match[1]!),
+      );
+      expect(listed).toEqual(expect.arrayContaining(loaded));
+    }
   });
 
   it("stages the native metadata package built for each released server", () => {

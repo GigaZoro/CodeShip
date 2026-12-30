@@ -4534,6 +4534,36 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     );
   });
 
+  it("AB#22096: a change to what a landing reads runs no test that only takes a git limit", () => {
+    const readers = [
+      ".github/scripts/check-changed-receipt.test.cjs",
+      "scripts/lib/upstream-sync.test.ts",
+    ];
+    const limited = [
+      "apps/server/src/persistence/Migrations.previousRelease.test.ts",
+      "apps/web/src/uiSlotLimits.test.ts",
+      "packages/provider-core/src/server/gitTraceReader.test.ts",
+    ];
+    const history = ".github/scripts/git-history.cjs";
+    const limits = ".github/scripts/git-limits.cjs";
+    const reaching = (changed: string) =>
+      testsReaching({
+        changed: [changed],
+        files: new Set([
+          ...readers,
+          ...limited,
+          history,
+          limits,
+          ".github/scripts/check-changed-receipt.cjs",
+          "scripts/lib/upstream-sync.ts",
+        ]),
+        packages: [],
+        read: (file) => NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"),
+      });
+    assert.deepStrictEqual(reaching(history), readers);
+    assert.includeMembers(reaching(limits), limited);
+  });
+
   const admissionStartPathsTest = "apps/server/src/peer/AdmissionStartPaths.test.ts";
   const readAdmissionStartPathsTest = () =>
     NodeFS.readFileSync(
@@ -5313,6 +5343,7 @@ function cachedGroupFixture() {
     "scripts/lib/windows-stall.ts",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/git-history.cjs",
+    ".github/scripts/git-limits.cjs",
   ]) {
     write(file, NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"));
   }
@@ -5449,6 +5480,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/lease-queue.cjs",
     ".github/scripts/release-notes.cjs",
     ".github/scripts/git-history.cjs",
+    ".github/scripts/git-limits.cjs",
   ]) {
     write(file, NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"));
   }

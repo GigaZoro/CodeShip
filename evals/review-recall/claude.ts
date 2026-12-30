@@ -3,7 +3,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-limits.cjs";
 import { isPersonalClaudeGuestLogin } from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { claudeEnv, claudeExecutable } from "./claudeEnv.ts";
 import { readClaudeFunding, type ClaudeFundingFacts } from "./claudeFunding.ts";

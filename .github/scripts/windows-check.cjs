@@ -4,7 +4,8 @@ const { spawnSync } = require("node:child_process");
 const os = require("node:os");
 const { FAILED_OUTLIERS_TITLE, MINUTE_MS } = require("../../scripts/lib/windows-stall.ts");
 const { desktopPackagingChange } = require("./desktop-package-changes.cjs");
-const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { REAL_HISTORY_ENV } = require("./git-history.cjs");
+const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const WORKFLOW = "windows-check-fork.yml";
 const WORKFLOW_PATH = `.github/workflows/${WORKFLOW}`;

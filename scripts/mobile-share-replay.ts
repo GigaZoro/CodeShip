@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off - a synchronous read-only report over local git history.
 import * as NodeChildProcess from "node:child_process";
-import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { parseCommandLine, positiveInteger } from "./lib/command-line.ts";
 
