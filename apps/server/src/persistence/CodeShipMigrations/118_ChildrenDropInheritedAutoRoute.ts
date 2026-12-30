@@ -1,8 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
-  parkedForInheritedRoute,
   patchParkedRun,
+  readChatAutoAtParking,
   readParkedRunHistory,
 } from "../serverParkedRuns.ts";
 
@@ -32,7 +32,7 @@ export default Effect.gen(function* () {
     const history = yield* readParkedRunHistory({ runId, threadId, parentThreadId });
     // Migration 117 looks at every other run, and names those that stay held.
     if (history?.asked?.for !== "named" || history.parkedAt === null) continue;
-    if (!(yield* parkedForInheritedRoute(threadId, history.parkedAt))) continue;
+    if ((yield* readChatAutoAtParking(threadId, history.parkedAt)) !== "inherited") continue;
     yield* patchParkedRun(runId, history.sequence, {
       ...history.asked.patch,
       queueNeedsAutoRoute: null,

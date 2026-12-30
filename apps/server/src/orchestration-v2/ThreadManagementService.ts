@@ -647,12 +647,13 @@ export interface ThreadManagementServiceShape {
   >;
   /**
    * Gives the queued Auto run that would start next a verified route, or records that no account
-   * has room. Does nothing when none needs a route now, or `isDue` refuses its request.
+   * has room. Does nothing when none needs a route now, or `isDue` refuses its request. Answers
+   * `declined` when it found a route that the run could not take, since its chat changed meanwhile.
    */
   readonly routeQueuedRun: (
     threadId: ThreadId,
     isDue: (request: QueuedRouteRequest) => boolean,
-  ) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
+  ) => Effect.Effect<"declined" | undefined, Orchestrator.OrchestratorV2Error>;
   readonly getThreadHistoryPage: Orchestrator.OrchestratorV2["Service"]["getThreadHistoryPage"];
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
@@ -2209,7 +2210,7 @@ const make = Effect.gen(function* () {
           ThreadManagementProviderInstanceDisabledError: () => Effect.undefined,
         }),
       );
-      yield* orchestrator.dispatch({
+      const { storedEvents } = yield* orchestrator.dispatch({
         type: "run.auto-route",
         commandId,
         threadId,
@@ -2217,8 +2218,9 @@ const make = Effect.gen(function* () {
         demand,
         ...(route === undefined ? {} : { queuedAutoRoute: route }),
       });
+      return route !== undefined && storedEvents.length === 0 ? ("declined" as const) : undefined;
     });
-    yield* quotaRouting ? quotaRouting.withAdmission(check) : check;
+    return yield* quotaRouting ? quotaRouting.withAdmission(check) : check;
   });
 
   const dispatchRouted = Effect.fn("ThreadManagementService.dispatchRouted")(function* (

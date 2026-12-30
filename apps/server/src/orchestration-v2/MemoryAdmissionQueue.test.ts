@@ -684,6 +684,7 @@ it.effect("a task that waits for memory starts beside starts whose rows are dama
     const parent = yield* startThread("damaged-parent");
     const broken = yield* delegateWhileShort(parent, "Broken row");
     const unknown = yield* delegateWhileShort(parent, "Unknown shape");
+    const admitted = yield* delegateWhileShort(parent, "Unknown admission");
     yield* TestClock.adjust("1 second");
     const next = yield* delegateWhileShort(parent, "Readable row");
     yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{'
@@ -691,6 +692,9 @@ it.effect("a task that waits for memory starts beside starts whose rows are dama
     yield* sql`UPDATE orchestration_v2_projection_runs
       SET payload_json = json_set(payload_json, '$.requestedAt', 'never')
       WHERE run_id = ${unknown.runId}`;
+    yield* sql`UPDATE orchestration_v2_projection_runs
+      SET payload_json = json_set(payload_json, '$.memoryAdmission.admittedAt', 'never')
+      WHERE run_id = ${admitted.runId}`;
 
     yield* Ref.set(memory, null);
     yield* queue.queueChanged;
@@ -699,6 +703,36 @@ it.effect("a task that waits for memory starts beside starts whose rows are dama
     const { waiting, admittedStarting } = yield* projections.getMemoryAdmissionQueue();
     assert.deepEqual(waiting, []);
     assert.isTrue(admittedStarting);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// regression: AB#14894 a first page of damaged rows read as an empty queue
+it.effect("a task that waits for memory starts behind a whole page of damaged rows", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const memory = yield* Ref.make<MemoryShortage | null>(short);
+    const queue = yield* queueReading(memory).pipe(
+      Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+        ...projections,
+        getMemoryAdmissionQueue: (offset) => projections.getMemoryAdmissionQueue(offset, 2),
+      }),
+    );
+    const parent = yield* startThread("damaged-page-parent");
+    const damaged = yield* Effect.forEach(["First", "Second", "Third"], (name) =>
+      delegateWhileShort(parent, name),
+    );
+    yield* TestClock.adjust("1 second");
+    const next = yield* delegateWhileShort(parent, "Readable row");
+    for (const { runId } of damaged)
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_set(payload_json, '$.requestedAt', 'never')
+        WHERE run_id = ${runId}`;
+
+    yield* Ref.set(memory, null);
+    yield* queue.queueChanged;
+
+    assert.deepEqual(yield* started([next]), [next.name]);
   }).pipe(Effect.provide(layerTest)),
 );
 

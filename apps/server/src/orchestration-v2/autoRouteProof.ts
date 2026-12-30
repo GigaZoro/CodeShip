@@ -2,6 +2,8 @@ import type { RunId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   AutoRouteDecision,
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -9,6 +11,7 @@ import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/mode
 import * as Effect from "effect/Effect";
 
 import type { OrchestratorV2 } from "./Orchestrator.ts";
+import { followsCurrentConversation } from "./QueuedRunOrder.ts";
 
 type RouteOwner = Pick<OrchestrationV2Run, "id" | "ordinal" | "autoRoute">;
 
@@ -50,4 +53,31 @@ export function matchingAutoRoute(
     modelSelectionsEqual(route.selection, current.modelSelection)
     ? route
     : null;
+}
+
+/** The decision a run that has none of its own shares with its chat. The options and the review its
+ * owner asked for stay the owner's; its constraints hold for all later work in the chat. */
+export function inheritedAutoRoute(
+  ownerId: RunId | undefined,
+  run: { readonly ordinal: number; readonly modelSelection: ModelSelection },
+  runs: readonly RouteOwner[],
+): AutoRouteDecision | undefined {
+  const { ordinal, modelSelection } = run;
+  const route = matchingAutoRoute(ownerId, { ordinal, modelSelection }, runs);
+  if (route === null) return undefined;
+  const { requiredOptions: _options, reviewOfInstanceId: _review, ...shared } = route;
+  return shared;
+}
+
+/** A run that waits in the queue, or returns to it, with the decision it shares with its chat. On its
+ * own, the model it holds would read as one its message named. */
+export function withChatRoute(
+  thread: Pick<OrchestrationV2AppThread, "autoRouteOwnerRunId">,
+  run: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
+  runs: readonly RouteOwner[],
+): OrchestrationV2Run {
+  if (run.autoRoute !== undefined || followsCurrentConversation(message)) return run;
+  const autoRoute = inheritedAutoRoute(thread.autoRouteOwnerRunId, run, runs);
+  return autoRoute === undefined ? run : { ...run, autoRoute };
 }
