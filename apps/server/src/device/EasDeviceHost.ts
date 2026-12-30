@@ -250,6 +250,7 @@ export const make = Effect.fn("EasDeviceHost.make")(function* (config: EasDevice
     if (closed) return yield* unavailable(`${config.label} was replaced or removed.`);
     const entries = update(yield* readLedger);
     yield* writeFileStringAtomically({
+      replaces: "any",
       filePath: ledgerPath,
       contents: encodeLedger(entries),
     }).pipe(

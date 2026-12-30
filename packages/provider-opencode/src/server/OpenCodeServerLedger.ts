@@ -257,6 +257,7 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
             yield* fs.makeDirectory(directory, { recursive: true });
             const id = path.join(directory, yield* random.uuidV4());
             yield* writeFileStringAtomically({
+              replaces: "any",
               filePath: `${id}${LAUNCH_SUFFIX}`,
               contents: yield* encodeLaunch({ version: 1, stateDir: input.stateDir, owner }),
             }).pipe(
@@ -316,6 +317,7 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
         ...(server.holder === undefined ? {} : { holder: server.holder }),
       };
       yield* writeFileStringAtomically({
+        replaces: "any",
         filePath: entryPath,
         contents: yield* encodeEntry(entry),
       }).pipe(

@@ -119,7 +119,7 @@ export const layer = Layer.effectDiscard(
       });
       const contents = `${encodeClaudeAccountFolders(folders)}\n`;
       if (contents === written?.contents) return;
-      yield* writeFileStringAtomically({ filePath, contents, mode: 0o600 });
+      yield* writeFileStringAtomically({ replaces: "any", filePath, contents, mode: 0o600 });
       written = { contents, folders };
     }).pipe(
       Effect.catch((error) =>

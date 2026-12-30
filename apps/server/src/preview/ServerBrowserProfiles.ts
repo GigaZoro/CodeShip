@@ -120,7 +120,7 @@ export const make = Effect.fn("ServerBrowserProfiles.make")(function* (stateDir:
       recordingFrameRate,
     });
     if (contents === savedContents) return Effect.void;
-    return writeFileStringAtomically({ filePath: savedPath, contents }).pipe(
+    return writeFileStringAtomically({ replaces: "any", filePath: savedPath, contents }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
       Effect.andThen(

@@ -395,6 +395,7 @@ const make = Effect.gen(function* () {
     writeFileStringAtomically({
       filePath: appliedMigrationsPath,
       contents: `${[...new Set(ids)].join("\n")}\n`,
+      replaces: "any",
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
@@ -415,6 +416,7 @@ const make = Effect.gen(function* () {
         writeFileStringAtomically({
           filePath: keybindingsConfigPath,
           contents: encoded,
+          replaces: "any",
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),

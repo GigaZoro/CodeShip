@@ -90,6 +90,7 @@ export const makeAcpRegistryLearnedModelOptionsStore = Effect.fn(
   const lock = yield* Semaphore.make(1);
   const persist = (current: LearnedState) =>
     writeFileStringAtomically({
+      replaces: "any",
       filePath,
       contents: JSON.stringify({
         binding,

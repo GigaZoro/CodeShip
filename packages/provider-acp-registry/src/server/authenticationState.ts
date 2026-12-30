@@ -65,6 +65,7 @@ export const makeAcpRegistryAuthenticationState = Effect.fn("makeAcpRegistryAuth
     const lock = yield* Semaphore.make(1);
     const persist = (authenticated: boolean) =>
       writeFileStringAtomically({
+        replaces: "any",
         filePath,
         contents: JSON.stringify({ binding, authenticated }),
       }).pipe(

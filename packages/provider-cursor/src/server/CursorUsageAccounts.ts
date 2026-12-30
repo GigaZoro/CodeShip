@@ -87,7 +87,9 @@ const make = Effect.gen(function* () {
     if (!cacheDirty) return;
     cacheDirty = false;
     yield* Effect.sync(() => encodeCursorAccountCaches(caches)).pipe(
-      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
+      Effect.flatMap((contents) =>
+        writeFileStringAtomically({ replaces: "any", filePath: cachePath, contents }),
+      ),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
       Effect.catchCause(() =>

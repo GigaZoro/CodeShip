@@ -871,7 +871,11 @@ const withCodexSkillsClient = Effect.fn("withCodexSkillsClient")(function* (
     Effect.filterOrElse(
       (config) => config === CODEX_SKILLS_LAUNCH_CONFIG,
       () =>
-        writeFileStringAtomically({ filePath: configPath, contents: CODEX_SKILLS_LAUNCH_CONFIG }),
+        writeFileStringAtomically({
+          replaces: "any",
+          filePath: configPath,
+          contents: CODEX_SKILLS_LAUNCH_CONFIG,
+        }),
     ),
     Effect.andThen(fileSystem.realPath(folder)),
     Effect.mapError(codexAppServerSpawnError(input.binaryPath)),

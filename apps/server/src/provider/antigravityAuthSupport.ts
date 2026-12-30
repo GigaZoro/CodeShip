@@ -421,7 +421,12 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
               "Antigravity finished sign-in but did not save it where T3.CodeShip reads it. Update T3.CodeShip, then sign in again.",
             )(new Error(`Expected ${tokenFileNames.join(" or ")}, found ${found.join(", ")}`));
           }
-          yield* writeFileStringAtomically({ filePath: selector, contents: id, mode: 0o600 });
+          yield* writeFileStringAtomically({
+            replaces: "any",
+            filePath: selector,
+            contents: id,
+            mode: 0o600,
+          });
           published = true;
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
@@ -814,6 +819,7 @@ const carryOverAntigravitySignIn = Effect.fn("carryOverAntigravitySignIn")(funct
     );
     if (saved?.refresh_token === undefined) return;
     yield* writeFileStringAtomically({
+      replaces: "any",
       filePath,
       contents: encodeAntigravityCliToken(saved.refresh_token),
       mode: 0o600,

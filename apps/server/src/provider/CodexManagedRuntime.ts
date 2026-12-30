@@ -130,6 +130,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     // The catalog's multi_agent_version enables Codex subagents whatever `features.*` says,
     // and ChatGPT sharing rejects the agent_message items they exchange.
     yield* writeFileStringAtomically({
+      replaces: "any",
       filePath: catalogPath,
       contents: encodeCatalog({
         models: catalog.models.map((model) => ({ ...model, multi_agent_version: null })),

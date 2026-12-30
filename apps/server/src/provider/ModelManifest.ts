@@ -267,7 +267,9 @@ export const make = Effect.gen(function* () {
     manifest = fetched;
     fetchedAtMs = now;
     yield* encodeManifestCache({ fetchedAtMs: now, manifest: fetched }).pipe(
-      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
+      Effect.flatMap((contents) =>
+        writeFileStringAtomically({ replaces: "any", filePath: cachePath, contents }),
+      ),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
       Effect.ignoreCause,
