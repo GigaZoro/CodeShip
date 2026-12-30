@@ -501,6 +501,7 @@ const environmentTaskStatusCommand = Command.make("task-status", {
   ),
 );
 
+const encodeLandingDecision = Schema.encodeEffect(Schema.fromJsonString(PeerLandingDecision));
 const environmentLandingReviewCommand = Command.make("landing-review", {
   ...authLocationFlags,
   request: Argument.String("request").pipe(
@@ -540,7 +541,7 @@ const environmentLandingReviewCommand = Command.make("landing-review", {
                   }),
               ),
             );
-          yield* Console.log(JSON.stringify(answer));
+          yield* Console.log(yield* encodeLandingDecision(answer));
         }).pipe(Effect.provide(FetchHttpClient.layer)),
       { quietLogs: true },
     ),

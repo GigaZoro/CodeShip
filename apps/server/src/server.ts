@@ -1179,11 +1179,7 @@ const layerMakeRoutes = Layer.mergeAll(
     GuestHttp.layer,
     ThreadPageCheckAccessHttp.layer,
     LinkThreadHttp.layer,
-    LinkThreadHttp.landingReviewRoute.pipe(
-      Layer.provide(LandingReview.layer),
-      Layer.provide(RuntimeLayer.layerProjectService),
-      Layer.provide(ProcessRunner.layer),
-    ),
+    LinkThreadHttp.landingReviewRoute,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
@@ -1600,6 +1596,7 @@ const layerMakeServer = Layer.unwrap(
       withRootRequestSpans,
       // Route handlers resolve their services here, so the update and the route share one.
       Layer.provide(layerMachineRestartHold),
+      Layer.provide(LandingReview.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService))),
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
     );
     const layerServerApplication = Layer.mergeAll(

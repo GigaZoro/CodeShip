@@ -163,6 +163,38 @@ function simulatedRemoteHost({ root, git, clone, cloneGated }, extraEnv = {}) {
   return { checkout, tmp, env: { ...process.env, HOME: home, TMPDIR: tmp, ...extraEnv } };
 }
 
+function reviewHome(home, verifier, id) {
+  const { DatabaseSync } = require("node:sqlite");
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    T3CODE_HOME: path.join(home, ".t3"),
+    REVIEW_DISPATCH_STATE_DIR: path.join(home, "dispatch"),
+    REVIEW_RECEIPT_STATE_DIR: path.join(home, "receipts"),
+  };
+  const tools = path.join(home, ".agents", "tools");
+  const data = path.join(env.T3CODE_HOME, "userdata");
+  for (const dir of [tools, data, env.REVIEW_DISPATCH_STATE_DIR]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.symlinkSync(verifier, path.join(tools, "review-receipt.mjs"));
+  fs.writeFileSync(path.join(data, "environment-id"), id);
+  const database = path.join(data, "statev2.sqlite");
+  const reviews = new DatabaseSync(database);
+  reviews.exec(`CREATE TABLE orchestration_v2_projection_subagents (
+    subagent_id TEXT PRIMARY KEY, thread_id TEXT, child_thread_id TEXT, status TEXT,
+    driver TEXT, provider_instance_id TEXT, completed_at TEXT, payload_json TEXT)`);
+  reviews.close();
+  const ledger = path.join(env.REVIEW_DISPATCH_STATE_DIR, "rounds.sqlite");
+  const dispatch = new DatabaseSync(ledger);
+  dispatch.exec(`CREATE TABLE rounds (item INTEGER, head TEXT, reviewed TEXT, cause TEXT,
+      round INTEGER, tier INTEGER, started_at TEXT);
+    CREATE TABLE review_seats (item INTEGER, head TEXT, reviewer TEXT, chat TEXT,
+      restarts INTEGER, restart_reason TEXT, started_at TEXT)`);
+  dispatch.close();
+  return { env, database, ledger };
+}
+
 /** Sets up an origin + gated clone fixture with tracked landing scripts, real pre-push hook, and push log. */
 function setupGatedRepo({ extraHooks = [], manifest } = {}) {
   const env = setup();
@@ -312,6 +344,7 @@ module.exports = {
   setup,
   copyLanderScripts,
   simulatedRemoteHost,
+  reviewHome,
   setupGatedRepo,
   gitReportsSymrefUpdates,
   checkoutFixture,

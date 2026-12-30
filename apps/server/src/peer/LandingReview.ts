@@ -1,7 +1,8 @@
-import { PeerLandingVerdict, type PeerLandingReview } from "@t3tools/contracts/peerLink";
+import { PeerLandingVerdict, PeerLandingReview } from "@t3tools/contracts/peerLink";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -9,7 +10,6 @@ import * as Schema from "effect/Schema";
 import type { McpClientSession } from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { instructionDigest } from "../orchestration-v2/reviewRecord.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
@@ -17,6 +17,15 @@ import { LANDING_REVIEW_PROGRAM } from "./landingReviewProgram.ts";
 
 type Verdict = typeof PeerLandingVerdict.Type;
 const isVerdict = Schema.is(PeerLandingVerdict);
+const encodeInput = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      dbPath: Schema.String,
+      worktree: Schema.String,
+      request: PeerLandingReview,
+    }),
+  ),
+);
 export class LandingReview extends Context.Service<
   LandingReview,
   {
@@ -29,6 +38,7 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projects = yield* Project.ProjectService;
   const runner = yield* ProcessRunner.ProcessRunner;
+  const digest = yield* Digest.Digest;
   const { dbPath } = yield* ServerConfig.ServerConfig;
   const node = yield* HostProcess.ExecutablePath;
   const home = yield* HostProcess.HomeDirectory;
@@ -54,18 +64,16 @@ const make = Effect.gen(function* () {
         timeout: "5 seconds",
         maxOutputBytes: 4096,
       });
-      if (
-        remote.code !== 0 ||
-        !remote.stdout.trim() ||
-        instructionDigest(normalizeGitRemoteUrl(remote.stdout.trim())) !== request.repository
-      )
-        return "wrong repository";
+      if (remote.code !== 0 || !remote.stdout.trim()) return "wrong repository";
+      const repository = normalizeGitRemoteUrl(remote.stdout.trim());
+      const key = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(repository));
+      if (key !== request.repository) return "wrong repository";
       const result = yield* runner.run({
         command: node,
         args: ["--input-type=module", "-e", LANDING_REVIEW_PROGRAM],
         env: { ELECTRON_RUN_AS_NODE: "1" },
         cwd: home,
-        stdin: JSON.stringify({ dbPath, worktree, request }),
+        stdin: yield* encodeInput({ dbPath, worktree, request }),
         timeout: "15 seconds",
         maxOutputBytes: 4096,
       });
