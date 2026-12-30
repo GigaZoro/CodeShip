@@ -80,7 +80,7 @@ const make = Effect.gen(function* () {
       if (result.code !== 0 || !isVerdict(result.stdout)) return "review service unavailable";
       return result.stdout;
     },
-    Effect.catch(() => Effect.succeed("review service unavailable" as const)),
+    Effect.orElseSucceed(() => "review service unavailable" as const),
   );
   return LandingReview.of({ decide });
 });
