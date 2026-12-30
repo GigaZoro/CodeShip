@@ -20,6 +20,11 @@ const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 const NO_RENEWAL = () => () => {};
 const NOW = 1_800_000_000_000;
 
+const pauseRequest = (ready, resume) => () => {
+  ready.resolve();
+  return resume.promise;
+};
+
 function readOriginLeasePayload(origin, git) {
   const sha = git(origin, "rev-parse", "--verify", LEASE_REF);
   const firstLine = git(origin, "show", "-s", "--format=%B", sha).split("\n")[0];
@@ -38,7 +43,7 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
     const initialWaiterHead = git(waiter, "rev-parse", "HEAD");
     const initialBase = git(origin, "rev-parse", "main");
 
-    // Both landers enter preWaitCheck against initialBase before `other` moves main so `holder` must rebase under turn.
+    // Both landers finish their last read of initialBase before `other` moves main so `holder` must rebase under turn.
     const holderPreDone = Promise.withResolvers();
     const waiterPreDone = Promise.withResolvers();
     const allowHolderAcquire = Promise.withResolvers();
@@ -55,6 +60,7 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
 
     const holderPromise = land({
       cwd: holder,
+      onTurnRequest: pauseRequest(holderPreDone, allowHolderAcquire),
       remote: "origin",
       every: (_ms, tick) => {
         triggerHolderRenewal = tick;
@@ -62,8 +68,6 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
       },
       check: async (turn, base, _budget, directory) => {
         if (!turn) {
-          holderPreDone.resolve();
-          await allowHolderAcquire.promise;
           return true;
         }
         holderUnderTurnBase = base;
@@ -76,6 +80,7 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
 
     const waiterPromise = land({
       cwd: waiter,
+      onTurnRequest: pauseRequest(waiterPreDone, holderInUnderTurn),
       remote: "origin",
       every: NO_RENEWAL,
       sleep: async () => {
@@ -85,8 +90,6 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
       },
       check: async (turn, base, budgetSeconds, directory, signal, checkoutContext) => {
         if (!turn && base === initialBase) {
-          waiterPreDone.resolve();
-          await holderInUnderTurn.promise;
           return true;
         }
         if (!turn) {
@@ -121,7 +124,7 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
 
     await Promise.all([holderPreDone.promise, waiterPreDone.promise]);
 
-    // Move main while holder is still before wait, so holder rebases under its turn and publishes its candidate.
+    // Move main just as holder requests its turn, so holder rebases under its turn and publishes its candidate.
     commit(other, "other.txt");
     git(other, "push", "-q", "origin", "HEAD:main");
     const movedMain = git(origin, "rev-parse", "main");
@@ -219,12 +222,11 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
 
       const holderPromise = land({
         cwd: holder,
+        onTurnRequest: pauseRequest(holderPreDone, allowHolderAcquire),
         remote: "origin",
         every: NO_RENEWAL,
         check: async (turn) => {
           if (!turn) {
-            holderPreDone.resolve();
-            await allowHolderAcquire.promise;
             return true;
           }
           holderInUnderTurn.resolve();
@@ -236,6 +238,7 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
       let promoted = false;
       const waiterPromise = land({
         cwd: waiter,
+        onTurnRequest: pauseRequest(waiterPreDone, holderInUnderTurn),
         remote: "origin",
         every: NO_RENEWAL,
         sleep: async () => {
@@ -246,8 +249,6 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
         },
         check: async (turn, base, _budget, directory, _signal, context) => {
           if (!turn && base === initialBase) {
-            waiterPreDone.resolve();
-            await holderInUnderTurn.promise;
             return true;
           }
           if (!turn) {
@@ -329,13 +330,12 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
 
       const holderPromise = land({
         cwd: holder,
+        onTurnRequest: pauseRequest(holderPreDone, allowHolderAcquire),
         remote: "origin",
         now: () => NOW,
         every: NO_RENEWAL,
         check: async (turn) => {
           if (!turn) {
-            holderPreDone.resolve();
-            await allowHolderAcquire.promise;
             return true;
           }
           holderInUnderTurn.resolve();
@@ -346,6 +346,7 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
 
       const waiterPromise = land({
         cwd: waiter,
+        onTurnRequest: pauseRequest(waiterPreDone, holderInUnderTurn),
         remote: "origin",
         now: () => NOW,
         every: (_ms, tick) => {
@@ -360,8 +361,6 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
         },
         check: async (turn, base, _budget, _directory, signal) => {
           if (!turn && base === initialBase) {
-            waiterPreDone.resolve();
-            await holderInUnderTurn.promise;
             return true;
           }
           if (!turn) {
@@ -431,12 +430,11 @@ test("AB#7666: holder failure cleans CANDIDATE_REF and waiter falls back; holder
 
       const holderPromise = land({
         cwd: holder,
+        onTurnRequest: pauseRequest(holderPreDone, allowHolderAcquire),
         remote: "origin",
         every: NO_RENEWAL,
         check: async (turn) => {
           if (!turn) {
-            holderPreDone.resolve();
-            await allowHolderAcquire.promise;
             return true;
           }
           holderInUnderTurn.resolve();
@@ -447,6 +445,7 @@ test("AB#7666: holder failure cleans CANDIDATE_REF and waiter falls back; holder
 
       const waiterPromise = land({
         cwd: waiter,
+        onTurnRequest: pauseRequest(waiterPreDone, holderInUnderTurn),
         remote: "origin",
         every: NO_RENEWAL,
         sleep: async () => {
@@ -460,8 +459,6 @@ test("AB#7666: holder failure cleans CANDIDATE_REF and waiter falls back; holder
         },
         check: async (turn, base) => {
           if (!turn && base === initialBase) {
-            waiterPreDone.resolve();
-            await holderInUnderTurn.promise;
             return true;
           }
           if (!turn) {

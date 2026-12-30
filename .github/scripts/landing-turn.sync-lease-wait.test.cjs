@@ -425,12 +425,19 @@ test("resuming after a sync-lease wait on unchanged main reuses the earlier Wind
   }
 });
 
-test("a short origin outage after preWaitCheck or during localSlotWait does not abort the landing", async () => {
+test("a short origin outage after preWaitCheck or during localSlotWait does not abort the landing", async (t) => {
   const { root, git, clone, commit } = setup();
   try {
     const lander = clone("lander");
     commit(lander, "feature.txt");
     let reconnected = false;
+    t.mock.method(process.stderr, "write", (line) => {
+      if (String(line).startsWith("landing: git ls-remote failed")) {
+        reconnected = true;
+        git(lander, "config", "--unset", "remote.origin.uploadpack");
+      }
+      return true;
+    });
 
     const result = await land({
       cwd: lander,
@@ -438,15 +445,9 @@ test("a short origin outage after preWaitCheck or during localSlotWait does not 
       failingMs: 60_000,
       pollMs: 50,
       check: () => {
-        // Break origin reads right before heldAfterPreWait runs.
+        // Break origin reads right before the turn request.
         git(lander, "config", "remote.origin.uploadpack", "false");
         return true;
-      },
-      sleep: async () => {
-        if (!reconnected) {
-          reconnected = true;
-          git(lander, "config", "--unset", "remote.origin.uploadpack");
-        }
       },
       report: () => {},
     });

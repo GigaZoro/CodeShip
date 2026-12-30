@@ -139,6 +139,7 @@ export interface DayMetrics {
   readonly failures: Readonly<Record<FailureClass, FailureCounts>>;
   /** The Linux check on the composed tree under the turn: attempts that ran it, how many failed, failed / ran. */
   readonly underTurnCheck: {
+    readonly mainMovedBeforeRequest: number;
     readonly ran: number;
     readonly failed: number;
     readonly rate: number | null;
@@ -204,6 +205,7 @@ interface LandingRecord {
   readonly failedStep: string | undefined;
   readonly status: string;
   readonly durationMs: number;
+  readonly mainMovedBeforeRequest: boolean;
   readonly speculativeReused: boolean;
   readonly speculativeChecks: Record<string, number>;
   readonly phases: Readonly<Record<string, number>>;
@@ -292,6 +294,7 @@ function parseRecord(line: string): LandingRecord | null {
         ? record.failedStep
         : undefined,
     durationMs: record.durationMs,
+    mainMovedBeforeRequest: record.mainMovedBeforeRequest === true,
     speculativeReused: record.speculativeReused === true,
     speculativeChecks: speculativeCounts(record),
     phases:
@@ -453,6 +456,7 @@ function summarizeDay(
     },
     queueing: { minutes: roundMinutes(queuedMs), share: ratio(queuedMs, measuringMs) },
     underTurnCheck: {
+      mainMovedBeforeRequest: underTurnRan.filter((record) => record.mainMovedBeforeRequest).length,
       ran: underTurnRan.length,
       failed: underTurnFailed,
       rate: ratio(underTurnFailed, underTurnRan.length),

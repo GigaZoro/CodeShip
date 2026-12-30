@@ -262,13 +262,12 @@ test("land re-runs Windows check under the turn after an under-turn rebase and r
     const result = await land({
       cwd: lander,
       remote: origin,
+      onTurnRequest: () => {
+        commit(racer, "raced.txt");
+        racedBase = git(racer, "rev-parse", "HEAD");
+        git(racer, "push", "-q", "origin", "HEAD:main");
+      },
       check: async (turn, _base, _budget, _directory, signal) => {
-        if (turn === null && !racedBase) {
-          // Move main while lander is about to acquire the turn so it must rebase under the turn.
-          commit(racer, "raced.txt");
-          racedBase = git(racer, "rev-parse", "HEAD");
-          git(racer, "push", "-q", "origin", "HEAD:main");
-        }
         if (turn !== null) {
           underTurnStarted.resolve();
           await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
@@ -329,7 +328,6 @@ test("under the turn the local and Windows checks both start before either finis
       const lander = clone("lander");
       const racer = clone("racer");
       commit(lander, "mine.txt");
-      let raced = false;
       const firstBase = git(origin, "rev-parse", "main");
       const localStarted = Promise.withResolvers();
       const windowsStarted = Promise.withResolvers();
@@ -337,15 +335,12 @@ test("under the turn the local and Windows checks both start before either finis
       const result = await land({
         cwd: lander,
         remote: origin,
+        onTurnRequest: () => {
+          commit(racer, "raced.txt");
+          git(racer, "push", "-q", "origin", "HEAD:main");
+        },
         check: async (turn) => {
-          if (turn === null) {
-            if (!raced) {
-              raced = true;
-              commit(racer, "raced.txt");
-              git(racer, "push", "-q", "origin", "HEAD:main");
-            }
-            return true;
-          }
+          if (turn === null) return true;
           localStarted.resolve();
           await windowsStarted.promise;
           return localPasses;

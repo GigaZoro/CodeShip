@@ -82,7 +82,13 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
       `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.timeLost.minutes} (${percent(day.timeLost.share)}) | ${day.queueing.minutes} (${percent(day.queueing.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${day.installs.skipped}/${day.installs.ran + day.installs.skipped} (${percent(day.installs.skipRate)}) | ${day.testCache.hits}/${day.testCache.hits + day.testCache.misses} (${percent(day.testCache.hitRate)}) | ${remoteCell(day.remote)} |`,
     );
   }
-  for (const { date, speculative } of metrics.days) {
+  for (const { date, speculative, underTurnCheck } of metrics.days) {
+    if (underTurnCheck.ran) {
+      lines.push(
+        "",
+        `${date} under-turn checks where main moved before the request — ${underTurnCheck.mainMovedBeforeRequest}/${underTurnCheck.ran}`,
+      );
+    }
     const reasons = Object.entries(speculative.skipped).map(
       ([reason, count]) => `${reason} ${count}`,
     );

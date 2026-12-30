@@ -77,15 +77,14 @@ const path = require("node:path");
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
     },
+    onTurnRequest: () => {
+      fs.writeFileSync(path.join(process.env.MOVER, "advance.txt"), "moved\\n");
+      spawnSync("git", ["-C", process.env.MOVER, "add", "advance.txt"], { stdio: "ignore" });
+      spawnSync("git", ["-C", process.env.MOVER, "commit", "-qm", "advance"], { stdio: "ignore" });
+      spawnSync("git", ["-C", process.env.MOVER, "push", "-q", "origin", "HEAD:main"], { stdio: "ignore" });
+    },
     check: async (turn, base, budget, directory, signal, checkoutContext) => {
-      if (turn === null) {
-        // Advance origin before the turn so underTurnCheck runs in an extra slot while slot 0 is held.
-        fs.writeFileSync(path.join(process.env.MOVER, "advance.txt"), "moved\\n");
-        spawnSync("git", ["-C", process.env.MOVER, "add", "advance.txt"], { stdio: "ignore" });
-        spawnSync("git", ["-C", process.env.MOVER, "commit", "-qm", "advance"], { stdio: "ignore" });
-        spawnSync("git", ["-C", process.env.MOVER, "push", "-q", "origin", "HEAD:main"], { stdio: "ignore" });
-        return true;
-      }
+      if (turn === null) return true;
       console.log("EXTRA_DIR " + directory);
       const command = \`"\${process.execPath}" -e "console.log('EXTRA_CHILD ' + process.pid); setInterval(() => {}, 60 * 60 * 1000)"\`;
       return runCheck(directory, turn, base, budget, signal, {

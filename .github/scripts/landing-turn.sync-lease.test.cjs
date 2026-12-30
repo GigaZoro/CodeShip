@@ -799,22 +799,18 @@ test("a sync lease taken during an under-turn check aborts it and releases main'
     const mover = clone("mover");
     const lander = clone("lander");
     commit(lander, "contested.txt");
-    let pushed = false;
     let underTurnAborted = false;
 
     const result = await land({
       cwd: lander,
       remote: origin,
       conflictWatchMs: 20,
+      onTurnRequest: () => {
+        commit(mover, "unrelated.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
+      },
       check: (turn, _base, _budget, _dir, signal) => {
-        if (turn === null) {
-          if (!pushed) {
-            pushed = true;
-            commit(mover, "unrelated.txt");
-            git(mover, "push", "-q", "origin", "HEAD:main");
-          }
-          return true;
-        }
+        if (turn === null) return true;
         claimContested(sync, origin);
         return new Promise((resolve) => {
           signal.addEventListener(
@@ -846,7 +842,6 @@ test("a sync lease taken during an under-turn Windows check aborts it and releas
     const mover = clone("mover");
     const lander = clone("lander");
     commit(lander, "contested.txt");
-    let pushed = false;
     let winCalls = 0;
     let underTurnWinAborted = false;
     const winStarted = Promise.withResolvers();
@@ -866,15 +861,12 @@ test("a sync lease taken during an under-turn Windows check aborts it and releas
           if (claimOnFinish) claimContested(sync, origin);
         };
       },
+      onTurnRequest: () => {
+        commit(mover, "unrelated.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
+      },
       check: async (turn) => {
-        if (turn === null) {
-          if (!pushed) {
-            pushed = true;
-            commit(mover, "unrelated.txt");
-            git(mover, "push", "-q", "origin", "HEAD:main");
-          }
-          return true;
-        }
+        if (turn === null) return true;
         await winStarted.promise;
         awaitingVerify = true;
         return true;

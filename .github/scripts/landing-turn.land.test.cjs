@@ -30,6 +30,33 @@ const {
 } = require("./landing-turn.records.testkit.cjs");
 const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 
+test("AB#15191: main advancing during checks triggers a fresh check before any turn request", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = clone("lander");
+  const mover = clone("mover");
+  const original = git(origin, "rev-parse", "main");
+  commit(cwd, "topic.txt");
+  commit(mover, "other.txt");
+  const latest = git(mover, "rev-parse", "HEAD");
+  const transactions = logTransactions(origin);
+  const checks = [];
+  const check = (turn, base, _budget, directory) => {
+    assert.equal(turn, null);
+    for (const { ref } of transactions().flat()) assert.ok(!ref.startsWith("refs/heads/landing-"));
+    assert.equal(git(directory, "rev-parse", "HEAD^"), base);
+    checks.push(base);
+    if (base === original) git(mover, "push", "-q", "origin", "HEAD:main");
+    return true;
+  };
+  const rebased = await land({ cwd, remote: origin, check });
+  assert.equal(rebased.status, "rebased");
+  assert.equal(rebased.base, latest);
+  assert.equal((await land({ cwd, remote: origin, check, rebased })).status, "landed");
+  assert.deepEqual(checks, [original, latest]);
+  assert.equal(git(origin, "rev-parse", "main^"), latest);
+});
+
 test("a second lander cannot push to main while the first holds the turn, and the first checks under it only against a main that moved during its wait", async () => {
   const { root, origin, git, clone, commit } = setup();
   try {
@@ -633,13 +660,10 @@ test("a landing's git calls leave the event loop free, so its renewals run while
       cwd: dir,
       remote: origin,
       every: (_ms, tick) => ((renew = tick), () => {}),
-      check: (turn) => {
-        // Main moves after the check before the wait, so the lander rebases under the turn.
-        if (turn === null) {
-          commit(mover, "mover.txt");
-          git(mover, "push", "-q", "origin", "HEAD:main");
-        }
-        return true;
+      check: () => true,
+      onTurnRequest: () => {
+        commit(mover, "mover.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
       },
     });
     assert.equal(result.status, "landed");
@@ -677,12 +701,14 @@ test("land passes the budget the turn has left, measured from the turn's start",
         wall = epoch + 60 * 60 * 1000;
         return ticks.shift();
       },
+      onTurnRequest: () => {
+        commit(mover, "new-main.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
+      },
       check: (turn, _base, seconds) => {
         if (turn) budget = seconds;
         else {
           assert.equal(seconds, undefined);
-          commit(mover, "new-main.txt");
-          git(mover, "push", "-q", "origin", "HEAD:main");
         }
         return true;
       },
@@ -784,17 +810,15 @@ test("a landing continued after its rebase checks against the main it rebased on
     git(lander, "switch", "-q", "-");
 
     const checks = [];
-    const result = await land({
-      cwd: lander,
-      remote: origin,
-      rebased,
-      check: (turn, base) => (checks.push([turn !== null, base]), true),
-    });
-
+    const check = (turn, base) => (checks.push([turn !== null, base]), true);
+    const resume = (state) => land({ cwd: lander, remote: origin, rebased: state, check });
+    const caughtUp = await resume(rebased);
+    assert.equal(caughtUp.status, "rebased");
+    const result = await resume(caughtUp);
     assert.equal(result.status, "landed");
     assert.deepEqual(checks, [
       [false, first],
-      [true, git(mover, "rev-parse", "HEAD")],
+      [false, git(mover, "rev-parse", "HEAD")],
     ]);
     // The mover's branch is behind the commit that landed, as a rebased branch that was reset would be.
     git(mover, "fetch", "-q", "origin");

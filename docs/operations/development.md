@@ -321,6 +321,8 @@ When Windows rejects the candidate first, the lander stops the local work before
 Once a waiting lander takes a slot, it re-checks its worktree and rebases onto fresh `origin/main` in place if main moved while it waited.
 Only the turn holder (`turn !== null`, for `finalize` or an under-turn re-check) falls back to a transient overflow checkout when all warm slots are busy,
 stopping any active child tree before removing it after the run or on stop, so it never stalls behind pre-turn landers.
+Just before requesting the turn, the lander reads main again. If it moved, the lander rebases and restarts the checks outside the queue.
+The daily landing metrics count checks under the turn where main had already moved before the request.
 Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a turn lasts for the push alone unless main moved during the wait; then the lander rebases and checks again under the turn.
 A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
 and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:

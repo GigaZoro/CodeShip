@@ -4412,6 +4412,7 @@ async function runLanding(
     onSpeculativeSettled = () => {},
     conflictWatchMs = SLOT_WAIT_REBASE_MS,
     onConflictLook = () => {},
+    onTurnRequest,
     syncWaitMaxMs = SYNC_WAIT_MAX_MS,
     syncWaitPollMs = SLOT_WAIT_REBASE_MS,
     onSyncWaitPoll = () => {},
@@ -4761,6 +4762,17 @@ async function runLanding(
     record.note({ reviewedCommit: error.result.reviewedCommit });
     return error.result;
   };
+  const restartOn = async (base) => {
+    record.note({ base });
+    const already = await landedAlready(base);
+    if (already) return already;
+    await record.time("rebase", () =>
+      rebaseOnto(cwd, base, { remote, report, mainCallMs, onRebasedHead: recordRemoteRebase }),
+    );
+    const head = git(cwd, ["rev-parse", "HEAD"]).stdout;
+    worktreeLock.updateHead(head);
+    return { status: "rebased", base, head };
+  };
   const attemptLanding = async (attemptRebased) => {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -4775,16 +4787,9 @@ async function runLanding(
     // Another process can move the checkout at any moment; each check below covers what it is now.
     if (movedFrom(tip)) return { status: "head-moved" };
     if (attemptRebased && !holds(cwd, checked)) return { status: "head-moved" };
+    if (!holds(cwd, checked)) return restartOn(checked);
     const landedBefore = await landedAlready(checked);
     if (landedBefore) return landedBefore;
-    if (!holds(cwd, checked)) {
-      await record.time("rebase", () =>
-        rebaseOnto(cwd, checked, { remote, report, mainCallMs, onRebasedHead: recordRemoteRebase }),
-      );
-      const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
-      worktreeLock.updateHead(rebasedHead);
-      return { status: "rebased", base: checked, head: rebasedHead };
-    }
     const failures = failedChecksOf(commonGitDir(cwd), tipTree, checked);
     if (failures.length >= CHECK_FAILURES_MAX) {
       const named = failures.map(({ startedAt, stage, failedSteps }) => ({
@@ -5038,8 +5043,18 @@ async function runLanding(
     } finally {
       preSlot.release();
     }
-    const heldAfterPreWait = await checkSyncLeaseAsync(checked, { onRemoteFailure: "ignore" });
-    if (heldAfterPreWait) return heldAfterPreWait;
+    const { refusal, branchSha } = await readPastFailures(
+      (limit) => readSyncLease(checked, { includeBranch: true, limit }),
+      patience,
+    );
+    if (refusal) return refusal;
+    record.note({ mainMovedBeforeRequest: branchSha !== checked });
+    if (branchSha !== checked) {
+      const latest = await fetchLatestMain();
+      const issue = movedFrom(tip) ?? checkLocalWorktree(cwd) ?? endedStarter();
+      if (issue) return issue;
+      return restartOn(latest);
+    }
     const checkHeadDrift = () => movedFrom(tip);
     // The pre-wait check's checkout holds this commit's install and caches.
     const preferredIndex = preSlot.index;
@@ -5303,6 +5318,7 @@ async function runLanding(
         await looking;
       };
     }
+    await onTurnRequest?.();
     const stopConflictWatch = watchForConflict();
     record.note({ stage: "waiting" });
     const waited = record.begin("waitForTurn");
@@ -8096,6 +8112,7 @@ async function main(
     syncWaitMaxMs,
     syncWaitPollMs,
     onSyncWaitPoll,
+    onTurnRequest,
     check,
     finalize,
     execSsh,
@@ -8191,6 +8208,7 @@ async function main(
         orphaned,
         starterPollMs,
         ...(onSyncWaitPoll === undefined ? {} : { onSyncWaitPoll }),
+        onTurnRequest,
         onRebased: (state) => (carry = state),
         onCheckFailed: (failure) => (checkFailure = failure),
         finalize:

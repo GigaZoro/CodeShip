@@ -408,6 +408,7 @@ function startLandingRecord({ now, clock, carried }) {
           ...(REMOTE_FALLBACKS.includes(fields.remoteFallback)
             ? { remoteFallback: fields.remoteFallback }
             : {}),
+          ...(fields.mainMovedBeforeRequest ? { mainMovedBeforeRequest: true } : {}),
           ...(fields.reusedChecks ? { reusedChecks: fields.reusedChecks } : {}),
           ...(typeof tree === "string" ? { tree } : {}),
           ...(fields.windowsResults?.length ? { windowsResults: fields.windowsResults } : {}),

@@ -392,20 +392,15 @@ test("a landing reports an unconfirmed lease release without throwing from final
     const lander = clone("lander");
     const mover = clone("mover");
     commit(lander, "change.txt");
-    let checks = 0;
     const failedCheck = await land({
       cwd: lander,
       remote: origin,
       every: () => () => {},
-      check: () => {
-        checks += 1;
-        if (checks === 1) {
-          commit(mover, "other.txt");
-          git(mover, "push", "-q", "origin", "HEAD:main");
-          return true;
-        }
-        return false;
+      onTurnRequest: () => {
+        commit(mover, "other.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
       },
+      check: (turn) => turn === null,
     });
     assert.deepEqual(failedCheck, { status: "check-failed", releaseConfirmed: false });
     const [record] = fs
@@ -429,7 +424,8 @@ test("a landing reports an unconfirmed lease release without throwing from final
     t.mock.method(console, "log", (line) => reports.push(line));
     const landExitCode = await main(["land"], {
       cwd: cliLander,
-      check: () => (git(latePush, "push", "-q", "origin", `${head}:main`), true),
+      check: () => true,
+      onTurnRequest: () => git(latePush, "push", "-q", "origin", `${head}:main`),
     });
     assert.equal(landExitCode, 1);
     assert.deepEqual(reports, [

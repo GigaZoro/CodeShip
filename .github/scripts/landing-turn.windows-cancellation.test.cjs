@@ -146,22 +146,19 @@ test("a failed local check before or under the turn asks its Windows check to ca
       const racer = clone("racer");
       commit(lander, "mine.txt");
       const firstBase = git(origin, "rev-parse", "main");
-      let raced = false;
       const reasons = [];
       // A local check that fails before the temporary ref is pushed stops the Windows check before it dispatches.
       const windowsStarted = Promise.withResolvers();
       const result = await land({
         cwd: lander,
         remote: origin,
+        onTurnRequest: () => {
+          if (stage !== "underTurn") return;
+          commit(racer, "raced.txt");
+          git(racer, "push", "-q", "origin", "HEAD:main");
+        },
         check: async (turn) => {
-          if (turn === null && stage === "underTurn") {
-            if (!raced) {
-              raced = true;
-              commit(racer, "raced.txt");
-              git(racer, "push", "-q", "origin", "HEAD:main");
-            }
-            return true;
-          }
+          if (turn === null && stage === "underTurn") return true;
           await windowsStarted.promise;
           return false;
         },
@@ -224,19 +221,15 @@ test("a Windows check stopped mid-run because finalize refused the commit is not
     const racer = clone("racer");
     commit(lander, "mine.txt");
     const firstBase = git(origin, "rev-parse", "main");
-    let raced = false;
     const reasons = [];
     const windowsStarted = Promise.withResolvers();
     const result = await land({
       cwd: lander,
       remote: origin,
-      check: async (turn) => {
-        if (turn === null && !raced) {
-          raced = true;
-          commit(racer, "raced.txt");
-          git(racer, "push", "-q", "origin", "HEAD:main");
-        }
-        return true;
+      check: () => true,
+      onTurnRequest: () => {
+        commit(racer, "raced.txt");
+        git(racer, "push", "-q", "origin", "HEAD:main");
       },
       finalize: async () => {
         await windowsStarted.promise;

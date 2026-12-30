@@ -47,7 +47,7 @@ describe("aggregateLandings", () => {
             byStep: { unattributed: { attempts: 1, minutes: 5 } },
           },
           queueing: { minutes: 0, share: null },
-          underTurnCheck: { ran: 1, failed: 0, rate: 0 },
+          underTurnCheck: { ran: 1, mainMovedBeforeRequest: 0, failed: 0, rate: 0 },
           speculative: { skipped: {}, ran: 0, reused: 0, rate: null },
           installs: { ran: 0, skipped: 0, skipRate: null },
           testCache: { hits: 0, misses: 0, hitRate: null },
@@ -98,7 +98,7 @@ describe("aggregateLandings", () => {
             byStep: { unattributed: { attempts: 2, minutes: 11.7 } },
           },
           queueing: { minutes: 0, share: null },
-          underTurnCheck: { ran: 1, failed: 0, rate: 0 },
+          underTurnCheck: { ran: 1, mainMovedBeforeRequest: 0, failed: 0, rate: 0 },
           speculative: { skipped: {}, ran: 2, reused: 1, rate: 0.5 },
           installs: { ran: 0, skipped: 0, skipRate: null },
           testCache: { hits: 0, misses: 0, hitRate: null },
@@ -215,6 +215,7 @@ describe("failure classes", () => {
       record({
         status: "check-failed",
         stage: "under-turn",
+        mainMovedBeforeRequest: true,
         phases: { underTurnCheck: 5 },
         failedSteps: [{ name: "test", outcome: "FAIL" }],
       }),
@@ -222,6 +223,7 @@ describe("failure classes", () => {
     ].join("\n");
     expect(aggregateLandings([text]).days[0]!.underTurnCheck).toEqual({
       ran: 2,
+      mainMovedBeforeRequest: 1,
       failed: 1,
       rate: 0.5,
     });

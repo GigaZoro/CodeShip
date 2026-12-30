@@ -15,7 +15,7 @@ function listingCheck(git, onCheck = () => {}) {
   const checked = [];
   const check = (turn, base, _budget, directory) => {
     checked.push(`${git(directory, "rev-parse", "HEAD^{tree}")} ${base}`);
-    onCheck(turn, checked.length);
+    onCheck(turn);
     return true;
   };
   return { check, checked };
@@ -71,9 +71,7 @@ test("AB#9668: a candidate that passed under the turn is not checked again by th
     commit(lander, "lander.txt");
     commit(mover, "mover.txt");
     const underTurnDone = Promise.withResolvers();
-    const { check, checked } = listingCheck(git, (turn, count) => {
-      // Main moves during the check before the wait, so the turn has a new candidate to check.
-      if (count === 1) git(mover, "push", "-q", "origin", "HEAD:main");
+    const { check, checked } = listingCheck(git, (turn) => {
       // After the lander has seen the pass.
       if (turn) setImmediate(underTurnDone.resolve);
     });
@@ -86,7 +84,14 @@ test("AB#9668: a candidate that passed under the turn is not checked again by th
       return REJECTED;
     };
     const landing = () =>
-      land({ cwd: lander, remote: "origin", check, windowsCheck, report: () => {} });
+      land({
+        cwd: lander,
+        remote: "origin",
+        check,
+        windowsCheck,
+        report: () => {},
+        onTurnRequest: () => git(mover, "push", "-q", "origin", "HEAD:main"),
+      });
 
     assert.equal((await landing()).status, "windows-check-failed");
     assert.equal((await landing()).status, "landed");

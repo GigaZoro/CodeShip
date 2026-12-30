@@ -743,29 +743,25 @@ async function landQueuedBehindMigration({ edit = (text) => text, stacked, frees
       runId: "holder",
       machine: ELSEWHERE,
     });
-    let pushed = false;
     let looks = 0;
     return await land({
       cwd: lander,
       remote: origin,
-      check: () => {
-        if (!pushed) {
-          pushed = true;
-          const theirs = stacked
-            ? [...mine, [3, "Theirs"]]
-            : [
-                [1, "First"],
-                [2, "Theirs"],
-              ];
-          if (stacked) {
-            // The first commit lands under another id, as a rebased parent branch does.
-            commit(mover, "other.txt");
-            commitMigrations(git, mover, mine, [[2, "Mine"]], "mine");
-          }
-          commitMigrations(git, mover, theirs, [theirs.at(-1)], "theirs");
-          git(mover, "push", "-q", "origin", "HEAD:main");
+      check: () => true,
+      onTurnRequest: () => {
+        const theirs = stacked
+          ? [...mine, [3, "Theirs"]]
+          : [
+              [1, "First"],
+              [2, "Theirs"],
+            ];
+        if (stacked) {
+          // The first commit lands under another id, as a rebased parent branch does.
+          commit(mover, "other.txt");
+          commitMigrations(git, mover, mine, [[2, "Mine"]], "mine");
         }
-        return true;
+        commitMigrations(git, mover, theirs, [theirs.at(-1)], "theirs");
+        git(mover, "push", "-q", "origin", "HEAD:main");
       },
       // The wait's poll blocks the event loop while it runs git; a short pause would starve the conflict watch.
       pollMs: 2000,

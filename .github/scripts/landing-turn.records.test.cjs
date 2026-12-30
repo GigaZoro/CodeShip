@@ -68,17 +68,20 @@ test("a landing records a check that failed under the turn apart from one that f
     commit(dir, "change.txt");
     const mover = clone("mover");
     let elapsed = 0;
-    const failing = (check) =>
-      land({ cwd: dir, remote: origin, recordClock: () => elapsed, check });
+    const failing = (check, onTurnRequest) =>
+      land({ cwd: dir, remote: origin, recordClock: () => elapsed, check, onTurnRequest });
 
     assert.equal((await failing(() => false)).status, "check-failed");
-    const underTurn = await failing((turn) => {
-      elapsed += turn === null ? 1000 : 3000;
-      if (turn !== null) return false;
-      commit(mover, "mover.txt");
-      git(mover, "push", "-q", "origin", "HEAD:main");
-      return true;
-    });
+    const underTurn = await failing(
+      (turn) => {
+        elapsed += turn === null ? 1000 : 3000;
+        return turn === null;
+      },
+      () => {
+        commit(mover, "mover.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
+      },
+    );
 
     assert.equal(underTurn.status, "check-failed");
     const records = recordsOf(dir);
@@ -712,13 +715,14 @@ test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and 
     const result = await land({
       cwd: dir,
       remote: origin,
+      onTurnRequest: () => {
+        commit(mover, "moved.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
+      },
       check: async (turn, base, budgetSeconds, directory, signal, checkoutContext) => {
         checkCalls += 1;
         const waitMs = turn === null ? 1200 : 800;
-        if (turn === null) {
-          commit(mover, "moved.txt");
-          git(mover, "push", "-q", "origin", "HEAD:main");
-        }
+
         return runCheck(directory, turn, base, budgetSeconds, signal, {
           ...checkoutContext,
           installCommand: noopInstall,

@@ -293,21 +293,17 @@ test("a queued lander retries an unavailable conflict probe against the same mai
       }
       return spawnSync(command, args, options);
     });
-    let pushed = false;
     let looks = 0;
     const reports = [];
     const result = await bindLanding(script).land({
       cwd: lander,
       remote: origin,
-      check: () => {
-        if (!pushed) {
-          pushed = true;
-          fs.writeFileSync(path.join(mover, "shared.txt"), "theirs\n");
-          git(mover, "add", ".");
-          git(mover, "commit", "-qm", "theirs");
-          git(mover, "push", "-q", "origin", "HEAD:main");
-        }
-        return true;
+      check: () => true,
+      onTurnRequest: () => {
+        fs.writeFileSync(path.join(mover, "shared.txt"), "theirs\n");
+        git(mover, "add", ".");
+        git(mover, "commit", "-qm", "theirs");
+        git(mover, "push", "-q", "origin", "HEAD:main");
       },
       pollMs: 20,
       conflictWatchMs: 20,

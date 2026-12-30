@@ -103,13 +103,12 @@ test("a lander whose turn another lander took during its check pushes nothing", 
       remote: origin,
       now: () => wall,
       every: (_ms, tick) => ((renew = tick), () => {}),
+      onTurnRequest: () => {
+        commit(mover, "mover.txt");
+        git(mover, "push", "-q", "origin", "HEAD:main");
+      },
       check: async (turn, _base, _seconds, _directory, signal) => {
-        if (turn === null) {
-          // Main moves after the check before the wait, so the lander checks again under the turn.
-          commit(mover, "mover.txt");
-          git(mover, "push", "-q", "origin", "HEAD:main");
-          return true;
-        }
+        if (turn === null) return true;
         // The lander's machine sleeps through its renewals, and a lander on another machine takes the lease that ran out.
         wall += 2 * LEASE_TTL_MS;
         taken = acquire({
