@@ -247,6 +247,12 @@ const ZSH_EXPAND_ALIASES_AND_HOME_RC = `setopt aliases 2>/dev/null || true; if [
 const ZSH_EXPAND_ALIASES_AND_ZDOTDIR_RC = `setopt aliases 2>/dev/null || true; _t3_zdot="\${ZDOTDIR:-\${HOME:-}}"; if [ -n "\${_t3_zdot}" ] && [ -f "\${_t3_zdot}/.zshrc" ]; then . "\${_t3_zdot}/.zshrc"; fi; ${SOURCE_CLAUDE_ENV_FILE}`;
 const SH_ENV_RC = `if [ -n "\${ENV:-}" ] && [ -f "\${ENV}" ]; then . "\${ENV}"; fi; ${SOURCE_CLAUDE_ENV_FILE}`;
 
+/**
+ * After a startup file, so that its aliases change no word of the canary, which turns them on again
+ * for the commands it runs. Dash cannot turn them off.
+ */
+const PARSE_WITHOUT_ALIASES = `if [ -n "\${ZSH_VERSION-}" ]; then unsetopt aliases; elif [ -n "\${BASH_VERSION-}" ]; then shopt -u expand_aliases; fi; `;
+
 type ThreadGitTraceZshRcLocation = "home" | "zdotdir";
 type ThreadGitTraceZshRcLocations = readonly [
   ThreadGitTraceZshRcLocation,
@@ -816,25 +822,28 @@ function buildPosixShellProbes(
   const kind = classifyPosixShell(shellPath);
   if (kind === "unknown") return undefined;
   const probes: Array<ShellProbeSpec> = [];
-  const add = (flag: "-c" | "-lc", script: string, labelSuffix = "") => {
+  const script = kind === "fish" ? canaries.fish : canaries.posix;
+  // `sourceStartup` stays in the argument, where a provider has it: zsh tells a startup file when an
+  // `eval` reads it.
+  const add = (flag: "-c" | "-lc", sourceStartup = "", labelSuffix = "") => {
     probes.push({
       label: `${shellPath} ${flag}${labelSuffix}`,
       file: shellPath,
-      args: [flag, runScriptIn(PROBE_SCRIPT_ENV)],
+      args: [flag, `${sourceStartup}${runScriptIn(PROBE_SCRIPT_ENV)}`],
       script,
       startsShells: true,
     });
   };
-  const addWithLogin = (script: string, labelSuffix?: string) => {
-    add("-c", script, labelSuffix);
-    add("-lc", script, labelSuffix);
+  const addWithLogin = (sourceStartup?: string, labelSuffix?: string) => {
+    add("-c", sourceStartup, labelSuffix);
+    add("-lc", sourceStartup, labelSuffix);
   };
   switch (kind) {
     case "fish":
-      addWithLogin(canaries.fish);
+      addWithLogin();
       break;
     case "bash":
-      addWithLogin(`${BASH_EXPAND_ALIASES_AND_RC}${canaries.posix}`);
+      addWithLogin(`${BASH_EXPAND_ALIASES_AND_RC}${PARSE_WITHOUT_ALIASES}`);
       break;
     case "zsh":
       for (const rcLocation of zshRcLocations) {
@@ -842,16 +851,16 @@ function buildPosixShellProbes(
           rcLocation === "home"
             ? ZSH_EXPAND_ALIASES_AND_HOME_RC
             : ZSH_EXPAND_ALIASES_AND_ZDOTDIR_RC;
-        addWithLogin(`${sourceRc}${canaries.posix}`, ` (${rcLocation}-rc)`);
+        addWithLogin(`${sourceRc}${PARSE_WITHOUT_ALIASES}`, ` (${rcLocation}-rc)`);
       }
       break;
     case "sh":
-      addWithLogin(canaries.posix);
+      addWithLogin();
       if (
         getProbeEnvValue(probeEnv, "ENV", platform) !== undefined ||
         getProbeEnvValue(probeEnv, "CLAUDE_ENV_FILE", platform) !== undefined
       ) {
-        add("-c", `${SH_ENV_RC}${canaries.posix}`, " (env-rc)");
+        add("-c", `${SH_ENV_RC}${PARSE_WITHOUT_ALIASES}`, " (env-rc)");
       }
       break;
   }
