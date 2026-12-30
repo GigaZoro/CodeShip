@@ -1,4 +1,5 @@
 // The guard below reads every script that can be an entry point.
+// @test-input ../../package.json
 // @test-input ./*.cjs
 // @test-input ../../scripts/**/*.ts
 const assert = require("node:assert/strict");
@@ -16,6 +17,7 @@ const OLDER = "24.14.0";
 const POSE_AS_OLDER = `
 if (process.env.POSE_AS_OLDER) {
   delete process.env.POSE_AS_OLDER;
+  delete process.env.NODE_OPTIONS;
   Object.defineProperty(process, "versions", { value: { ...process.versions, node: "${OLDER}" } });
 }
 `;
@@ -70,11 +72,24 @@ process.exitCode = 7;
   );
   // A command that cannot run, so the report of a stopped landing goes to the fixture's outbox alone.
   env.T3CODE_CLI_PATH = path.join(root, "no-cli");
-  return (script, args, { posing = true } = {}) =>
+  return (script, args, { posing = true, check = false } = {}) =>
     spawnSync(
       process.execPath,
-      ["--require", path.join(root, "pose.cjs"), path.resolve(root, script), ...args],
-      { cwd: root, env: posing ? env : { ...env, POSE_AS_OLDER: "" }, encoding: "utf8" },
+      [
+        "--require",
+        path.join(root, "pose.cjs"),
+        ...(check ? [] : [path.resolve(root, script)]),
+        ...args,
+      ],
+      {
+        cwd: check ? repoRoot : root,
+        env: check
+          ? { ...env, NODE_OPTIONS: "--no-strip-types" }
+          : posing
+            ? env
+            : { ...env, POSE_AS_OLDER: "" },
+        encoding: "utf8",
+      },
     );
 }
 
@@ -120,6 +135,17 @@ test("AB#18298: land goes on on the pinned Node, or stops before it reads anythi
   assert.match(stopped.stderr, new RegExp(`^landing: .*${PINNED}.*${OLDER}`));
 });
 
+test("AB#18298: check:changed guards the real entry before Node parses TypeScript", (t) => {
+  const [, ...args] = require("../../package.json").scripts["check:changed"].split(" ");
+  const run = (shims) => checkout(t, { shims })("", [...args, "--help"], { check: true });
+  const stopped = run(false);
+  assert.equal(stopped.status, 1, stopped.stderr);
+  assert.match(stopped.stderr, new RegExp(`^check:changed: .*${PINNED}.*${OLDER}`));
+  const restarted = run(true);
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.match(restarted.stdout, /check-changed/);
+});
+
 test("every entry point that reads the awake clock starts on the pinned Node", () => {
   const scripts = [
     ...fs.globSync(".github/scripts/*.cjs", { cwd: repoRoot }),
@@ -134,9 +160,14 @@ test("every entry point that reads the awake clock starts on the pinned Node", (
     return isEntryPoint && /(?:require\(|from )"[./\w]*awake-clock\.cjs"/.test(source);
   });
   assert.ok(readers.length >= 2, `found only ${readers.join(", ")}`);
-  const unguarded = readers.filter(
-    (file) => !fs.readFileSync(path.join(repoRoot, file), "utf8").includes("usePinnedNode()"),
-  );
+  const unguarded = readers.filter((file) => {
+    const command = require("../../package.json").scripts["check:changed"];
+    const guard =
+      command === `node --require ./.github/scripts/check-node.cjs ${file}`
+        ? ".github/scripts/check-node.cjs"
+        : file;
+    return !fs.readFileSync(path.join(repoRoot, guard), "utf8").includes("usePinnedNode()");
+  });
   assert.deepEqual(
     unguarded,
     [],
