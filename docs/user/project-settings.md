@@ -1004,13 +1004,11 @@ meantime stay, and the results name their folder until you move or delete it.
 Results also list folders in the worktree folder that no thread uses, with their sizes; cleanup never removes them, so remove them manually if you want.
 
 The inactive and settled retention periods also apply to the folders of
-[threads without a project](./thread-sidebar.md#start-without-a-project). Those folders are not
-Git repositories, so their files are deleted with them and cannot be recovered; the thread stays,
-and its next turn starts in a new, empty folder. A folder is kept when it has a Git repository
-anywhere inside it or when its thread has an enabled scheduled task. Every file in such a folder
-counts as untracked, so only **Edited tracked files** removes a folder that holds anything other
-than `node_modules`; the other two rules remove only empty folders. Folders that no thread uses
-are listed here too.
+[threads without a project](./thread-sidebar.md#start-without-a-project), but only once such a
+folder is empty. A folder that holds any file or a Git repository stays, and so does one whose
+thread has an enabled scheduled task. The results name a file that keeps a folder. After an empty
+folder is removed, the thread stays, and its next turn starts in a new, empty folder. Folders that
+no thread uses are listed here too.
 
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
 working. Current logs, message attachments, and browser profiles are kept.

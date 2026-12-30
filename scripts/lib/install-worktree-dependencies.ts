@@ -27,6 +27,7 @@ import {
   replaceSetupProof,
   inspectInstallCopy,
   sameSetupFile,
+  idleInstallName,
   setupProofName,
   setupLinkParent,
   matchesSetupProof,
@@ -621,8 +622,7 @@ export const installWorktreeDependencies = async (
 // still hold had it never been archived, whatever changed around it since. Release and setup judge
 // whether that install still fits, as for any other. It lives beside the original proof so release
 // checks keep the Git registration until a tools consumer has taken the install back.
-const idleName = "t3-idle-install-v1";
-const idleStagePrefix = `${idleName}-stage-`;
+const idleStagePrefix = `${idleInstallName}-stage-`;
 const archiveName = "dependencies.tar.gz";
 const receiptName = "receipt.json";
 const journalName = "journal.json";
@@ -918,7 +918,7 @@ const reconcileLockedIdleFolder = async (
   }
   await discardIdleFolder(admin, trial);
   if (!journal) return "present";
-  const detached = NodePath.join(admin, `${idleName}-original`);
+  const detached = NodePath.join(admin, `${idleInstallName}-original`);
   if (journal.phase === "removing-original") {
     await discardIdleFolder(admin, detached);
     await NodeFSP.rm(NodePath.join(folder, journalName));
@@ -944,7 +944,7 @@ export const reconcileIdleInstall = async (
   const ctx = await setupCheckout(worktree, projectRoot);
   if (!ctx) return false;
   await sweepAbandonedIdleStaging(ctx.admin);
-  const folder = NodePath.join(ctx.admin, idleName);
+  const folder = NodePath.join(ctx.admin, idleInstallName);
   const info = await NodeFSP.lstat(folder).catch(missingSetupPath);
   if (
     !info?.isDirectory() ||
@@ -977,7 +977,7 @@ const withIdleInstall = async <T>(
   if (!stat?.isFile() || stat.size > 8192) return null;
   const pointer = /^gitdir: (.+)\r?\n?$/.exec(await NodeFSP.readFile(gitFile, "utf8"));
   if (!pointer) return null;
-  const folder = NodePath.join(NodePath.resolve(worktree, pointer[1]!), idleName);
+  const folder = NodePath.join(NodePath.resolve(worktree, pointer[1]!), idleInstallName);
   const adminFromGitFile = NodePath.dirname(folder);
   await sweepAbandonedIdleStaging(adminFromGitFile);
   const info = await NodeFSP.lstat(folder).catch(missingSetupPath);
@@ -987,7 +987,7 @@ const withIdleInstall = async <T>(
     !ctx ||
     !info.isDirectory() ||
     (info.mode & 0o077) !== 0 ||
-    (await NodeFSP.realpath(folder)) !== NodePath.join(ctx.admin, idleName)
+    (await NodeFSP.realpath(folder)) !== NodePath.join(ctx.admin, idleInstallName)
   )
     throw new Error("Unverified offline setup location");
   const lock = await lockOfflineInstall(folder);
@@ -1031,7 +1031,7 @@ export const releaseIdleInstall = async (
   const ctx = await setupCheckout(worktree, projectRoot);
   if (!ctx) return false;
   await reconcileIdleInstall(projectRoot, worktree);
-  const folder = NodePath.join(ctx.admin, idleName);
+  const folder = NodePath.join(ctx.admin, idleInstallName);
   if (await hasSetupEntry(folder)) return false;
   // Every sweep would add a copy next to a leftover that cannot be deleted.
   if ((await NodeFSP.readdir(ctx.admin)).some((name) => name.startsWith(idleStagePrefix)))
@@ -1061,7 +1061,7 @@ export const releaseIdleInstall = async (
   const { bavail, bsize } = await NodeFSP.statfs(ctx.admin);
   if (!(bavail * bsize >= needed) || (reserveCopy && !(await reserveCopy(needed)))) return false;
 
-  const detached = NodePath.join(ctx.admin, `${idleName}-original`);
+  const detached = NodePath.join(ctx.admin, `${idleInstallName}-original`);
   if (await hasSetupEntry(detached)) return false;
   const staging = NodePath.join(ctx.admin, `${idleStagePrefix}${NodeCrypto.randomUUID()}`);
   const stagingArchive = NodePath.join(staging, archiveName);
