@@ -7905,6 +7905,32 @@ it("surfaces slow passing tests in check:changed summary across cached runs and 
   expect(testCacheReplay.stdout).not.toContain(SLOW_TEST_MARKER);
 });
 
+it("names a file this run ran a second time when it reuses the previous run's summary", () => {
+  using project = launcherFixture();
+  // Outside the checkout, so both runs have the same inputs and only the second one reports the file.
+  const late = NodePath.join(project.home, "late");
+  // A test that is never cached, so an unchanged checkout runs it again.
+  project.write(
+    "scripts/lib/cached-tests.test.ts",
+    `import { existsSync } from "node:fs";
+    import { it } from "vite-plus/test";
+    it("reports a second run", () => {
+      if (existsSync(${JSON.stringify(late)})) console.log(${JSON.stringify(`${RETRIED_TEST_MARKER}"late.test.ts"`)});
+    });`,
+  );
+  const note = "ran a second time, as nothing started it in time at first: late.test.ts";
+
+  const first = project.run("");
+  expect(first.status, first.stdout + first.stderr).toBe(0);
+  expect(first.stdout).not.toContain(note);
+
+  NodeFS.writeFileSync(late, "");
+  const reused = project.run("");
+  expect(reused.status, reused.stdout + reused.stderr).toBe(0);
+  expect(reused.stdout).toContain("Checks passed with the previous run's summary.");
+  expect(reused.stdout).toContain(note);
+});
+
 it("keeps in the pass receipt what became of each test file, whatever a test prints, when the run or its groups are replayed", () => {
   using project = launcherFixture();
   const config = "vite.config.mjs";

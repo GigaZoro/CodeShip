@@ -3597,14 +3597,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   metrics.onFailedSteps(failedStepsOf(results));
   const checkedRun = results.find((result) => result.checkedRun)?.checkedRun;
 
-  const summary = ["check:changed summary"];
-  for (const result of results) {
-    summary.push(`  ${result.outcome}  ${result.name}  ${result.time}`);
-    for (const line of result.note) summary.push(`        ${line}`);
-  }
-  summary.push(
+  const reported = [
+    ...results.flatMap((result) => [
+      `  ${result.outcome}  ${result.name}  ${result.time}`,
+      ...result.note.map((line) => `        ${line}`),
+    ]),
     ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
-  );
+  ];
+  const summary = ["check:changed summary", ...reported];
   if (results.some((result) => result.outcome === "TIMEOUT")) {
     summary.push(
       "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
@@ -3656,6 +3656,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     if (!(yield* treeUnchanged)) return false;
     yield* Console.log("Checks passed with the previous run's summary.\n");
     for (const line of previousPass.value.summary) yield* Console.log(line);
+    // The tests ran again, and the previous run's summary cannot say what they reported now.
+    if (reported.length > 0) yield* Console.log(["\nTests of this run", ...reported].join("\n"));
     if (slotWaitLine !== undefined) yield* Console.log(slotWaitLine);
     return yield* recordCheckedPass(checkedRun);
   }
