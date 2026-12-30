@@ -11,6 +11,14 @@ for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete pro
 const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 const SCRIPT = path.join(__dirname, "align-windows-check-refs.cjs");
 const CHECK_BRANCH = "landing-win-check/3f243164";
+/** The short-lived branches of the landings that may run beside the check. */
+const LANDING_BRANCHES = [
+  "landing-lease/main",
+  "landing-lease/candidate",
+  "landing-lease/queue/3f243164",
+  "landing-lease/sync",
+  "landing-staging/3f243164",
+];
 
 /** An origin with a candidate two commits ahead of main on a check branch, and `runner`, which fetches as actions/checkout does. */
 function fixture(t) {
@@ -40,12 +48,7 @@ function fixture(t) {
   git(origin, "checkout", "--quiet", "-b", CHECK_BRANCH);
   commit("first change");
   const candidate = commit("second change");
-  for (const ref of [
-    "landing-lease/main",
-    "landing-lease/candidate",
-    "landing-win-check/other",
-    "feature",
-  ]) {
+  for (const ref of [...LANDING_BRANCHES, "landing-win-check/other", "feature"]) {
     git(origin, "branch", ref, candidate);
   }
   /** The checkout of a run on `candidate`: every branch fetched, HEAD detached at the commit. */
@@ -80,7 +83,7 @@ test("AB#14490: a check before the push finds the refs the run on the push finds
   git(origin, "branch", "-f", "main", candidate);
   git(origin, "checkout", "--quiet", "main");
   git(origin, "branch", "-D", CHECK_BRANCH, "--quiet");
-  git(origin, "branch", "-D", "landing-lease/main", "landing-lease/candidate", "--quiet");
+  git(origin, "branch", "-D", ...LANDING_BRANCHES, "--quiet");
   const after = runner("on-the-push");
   assert.equal(align(after).status, 0);
   assert.deepEqual(refs(beforePush), refs(after));
