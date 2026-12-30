@@ -2260,6 +2260,31 @@ const hostBudgetDirectory = Effect.fn("checkChanged.hostBudgetDirectory")(functi
   return directory;
 });
 
+function settledGroupOutput(
+  output: string,
+  passing: ReadonlySet<string>,
+  failing: ReadonlySet<string>,
+) {
+  const coverage = extractOutputMarkers(output, TEST_FILES_MARKER, decodeTestFileResults);
+  const slow = extractOutputMarkers(
+    coverage.cleanedOutput,
+    SLOW_TEST_MARKER,
+    decodeSlowPassingTest,
+  );
+  // Only a confirmed failure needs its stack trace in the final report.
+  let kept = failing.size ? slow.cleanedOutput : "";
+  for (const entry of coverage.entries) {
+    const files = Object.entries(entry).filter(([file]) => passing.has(file));
+    if (files.length)
+      kept += `\n${TEST_FILES_MARKER}${JSON.stringify(Object.fromEntries(files))}\n`;
+  }
+  for (const test of slow.entries) {
+    if (passing.has(test.file) || failing.has(test.file))
+      kept += `\n${SLOW_TEST_MARKER}${JSON.stringify(test)}\n`;
+  }
+  return kept;
+}
+
 export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   cache: string,
   requestFile: string,
@@ -2308,9 +2333,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     for (const file of yield* summaries) yield* fs.remove(file);
     yield* fs.writeFileString(requestFile, yield* encodeTestRequest({ ...request, completed }));
     const result = yield* run(limit);
-    const timings = extractOutputMarkers(result.output, GROUP_TIME_MARKER, decodeTime);
-    for (const timing of timings.entries) durations.set(testGroupTask(timing.files), timing);
-    const retryAfterSleep = result.slept === true && !sleepRetried;
+    const retryAfterSleep = !result.ok && result.slept === true && !sleepRetried;
     const summary = yield* summaries.pipe(
       Effect.flatMap(([summaryFile]) =>
         summaryFile === undefined
@@ -2323,90 +2346,88 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         () => Effect.undefined,
       ),
     );
-    for (const task of summary?.tasks ?? []) {
-      if (groups.has(task.task_name)) {
+    // Vite+ 1.4 kills in-flight siblings after a failure. Leave those groups pending so they get a
+    // complete run and report their own failures. Unix reports a killed task as exit 137; Windows
+    // gives it a status a failed task can have, so there only a serial attempt settles one.
+    const tasks = summary?.tasks ?? [];
+    const settled = new Set<string>();
+    const passedFiles = new Set<string>();
+    const failedFiles = new Set<string>();
+    const rejected: string[] = [];
+    const resume = !result.ok && (!failFast || retryAfterSleep);
+    if (resume) {
+      for (const task of tasks) {
+        const failure = task.result.Spawned?.outcome.Failed;
+        if (
+          failure &&
+          (retryAfterSleep ||
+            (limit > 1 && (killedExit === undefined || failure.exit_code === killedExit)))
+        )
+          continue;
+        if (!remaining.delete(task.task_name)) continue;
+        settled.add(task.task_name);
+        if (failure) rejected.push(task.task_name);
+        const files = failure ? failedFiles : passedFiles;
+        for (const file of groups.get(task.task_name)!) files.add(file);
+      }
+    }
+    const retrySerially = limit > 1 && tasks.some((task) => remaining.has(task.task_name));
+    const retrying =
+      resume && remaining.size > 0 && (retryAfterSleep || settled.size > 0 || retrySerially);
+    const recorded = retrying ? settled : groups;
+    const timings = extractOutputMarkers(result.output, GROUP_TIME_MARKER, decodeTime);
+    for (const timing of timings.entries) {
+      const task = testGroupTask(timing.files);
+      if (recorded.has(task)) durations.set(task, timing);
+    }
+    for (const task of tasks) {
+      if (recorded.has(task.task_name)) {
         replayed.set(task.task_name, task.result.CacheHit !== undefined);
       }
     }
-    if (result.ok || (!retryAfterSleep && (failFast || !summary))) output += timings.cleanedOutput;
-    if (result.ok) break;
-    if (retryAfterSleep) {
+    if (result.ok) {
+      output += timings.cleanedOutput;
+      break;
+    }
+    if (retryAfterSleep && retrying) {
       sleepRetried = true;
       output +=
         "\ncheck:changed: the machine slept during the tests; retrying unfinished or failed groups.\n";
     } else {
       ok = false;
-      if (failFast) {
-        output += options.landing
-          ? "\ncheck:changed: a test group failed under the landing turn; the remaining groups were not run.\n"
-          : "\ncheck:changed: a test group failed in fail-fast mode; the remaining groups were not run.\n";
-        break;
-      }
     }
-
-    // Vite+ 1.4 kills in-flight siblings after a failure. Leave those groups pending so they get a
-    // complete run and report their own failures. Unix reports a killed task as exit 137; Windows
-    // gives it a status a failed task can have, so there only a serial attempt settles one.
-    if (summary === undefined) {
-      if (retryAfterSleep) continue;
-      break;
-    }
-    const settled = summary.tasks
-      .filter((task) => {
-        const failure = task.result.Spawned?.outcome.Failed;
-        return (
-          failure === undefined ||
-          (!retryAfterSleep &&
-            (limit === 1 || (killedExit !== undefined && failure.exit_code !== killedExit)))
-        );
-      })
-      .map((task) => task.task_name)
-      .filter((task) => remaining.delete(task));
     const failures = extractOutputMarkers(
       timings.cleanedOutput,
       FAILURE_MARKER,
       decodeOutputMarker,
     );
-    const rejected = summary.tasks.filter(
-      (task) => task.result.Spawned?.outcome.Failed && settled.includes(task.task_name),
-    );
-    const retrySerially = limit > 1 && summary.tasks.some((task) => remaining.has(task.task_name));
-    const retrying = remaining.size > 0 && (retryAfterSleep || settled.length > 0 || retrySerially);
-    if (rejected.length || !retrying) {
-      output += failures.cleanedOutput;
-    } else {
-      // Passing groups won't run again. Keep their coverage and timing markers through a retry.
-      for (const line of failures.cleanedOutput.split(/\r?\n/)) {
-        if (line.includes(TEST_FILES_MARKER) || line.includes(SLOW_TEST_MARKER))
-          output += `\n${line}\n`;
-      }
-    }
+    output += retrying
+      ? settledGroupOutput(failures.cleanedOutput, passedFiles, failedFiles)
+      : failures.cleanedOutput;
     const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
     for (const task of rejected) {
-      const files = groups.get(task.task_name)!;
-      const tests = named.filter((test) => files.includes(test.file));
-      if (!tests.length) yield* Console.log(`FAIL: ${task.task_name}`);
-      for (const test of tests) {
-        const key = formatTestFailureMarker(test);
-        if (reported.has(key)) continue;
-        reported.add(key);
-        output += `\n${key}`;
-        yield* Console.log(`FAIL: ${test.file} > ${test.name}`);
-      }
+      const files = groups.get(task)!;
+      if (!named.some((test) => files.includes(test.file))) yield* Console.log(`FAIL: ${task}`);
     }
-    if (retryAfterSleep) {
-      completed.push(...settled);
-      if (remaining.size === 0) ok = false;
-      continue;
+    for (const test of named) {
+      const confirmed = failedFiles.has(test.file);
+      if (retrying && !confirmed) continue;
+      const key = formatTestFailureMarker(test);
+      if (reported.has(key)) continue;
+      reported.add(key);
+      output += `\n${key}`;
+      if (confirmed) yield* Console.log(`FAIL: ${test.file} > ${test.name}`);
     }
-    if (settled.length === 0) {
-      if (!retrySerially) break;
-      // A task can itself exit 137. A serial attempt makes that distinguishable from fail-fast.
-      limit = 1;
-      continue;
+    if (!retrying) {
+      if (failFast && !retryAfterSleep)
+        output += options.landing
+          ? "\ncheck:changed: a test group failed under the landing turn; the remaining groups were not run.\n"
+          : "\ncheck:changed: a test group failed in fail-fast mode; the remaining groups were not run.\n";
+      break;
     }
     completed.push(...settled);
-    if (killedExit === undefined) limit = 1;
+    // A task can itself exit 137. A serial attempt makes that distinguishable from fail-fast.
+    if (!retryAfterSleep && (settled.size === 0 || killedExit === undefined)) limit = 1;
   }
   const hits = [...replayed.values()].filter(Boolean).length;
   const slowest = [...durations.entries()]

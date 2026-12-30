@@ -92,8 +92,10 @@ import { localVitePlusCommand } from "./check-changed-command.ts";
 import {
   cachedTestTasks,
   changedTestRequestEnv,
+  GROUP_TIME_MARKER,
   hostUncachedTests,
   TEST_FILES_MARKER,
+  testGroupTask,
 } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
@@ -567,12 +569,11 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         const version = NodePath.join(cache, "v18");
         const requestFile = NodePath.join(directory, "request.json");
         yield* fs.makeDirectory(version, { recursive: true });
-        const request = {
-          files: ["packages/shared/a.test.ts", "packages/shared/b.test.ts"],
-          groupSize: 1,
-          uncached: ["packages/shared/a.test.ts"],
-        };
-        const [first, second] = cachedTestTasks(JSON.stringify(request))["test-cache"]!.dependsOn!;
+        const cached = "packages/shared/b.test.ts";
+        const uncached = "packages/shared/a.test.ts";
+        const request = { files: [uncached, cached], groupSize: 1, uncached: [uncached] };
+        const first = testGroupTask([cached]);
+        const second = testGroupTask([uncached]);
         const log = vi.fn();
         let runs = 0;
         const result = yield* runTestGroups(cache, requestFile, request, 1, "darwin", () =>
@@ -582,7 +583,13 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             const requested = JSON.parse(yield* fs.readFileString(requestFile));
             assert.deepStrictEqual(requested.completed, retry ? [first] : []);
             const ok = retry && passes;
-            const tasks = retry ? [failed(second!, 1)] : [hit(first!), failed(second!, 1)];
+            const tasks = retry
+              ? [
+                  ok
+                    ? { task_name: second, result: { Spawned: { outcome: {} } } }
+                    : failed(second, 1),
+                ]
+              : [hit(first), failed(second, 1)];
             yield* fs.writeFileString(
               NodePath.join(version, "last-summary.json"),
               JSON.stringify({ tasks }),
@@ -591,7 +598,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
               ok,
               output: retry
                 ? "final"
-                : `stale\n${TEST_FILES_MARKER}{"packages/shared/a.test.ts":"passed"}\n`,
+                : `stale\n${TEST_FILES_MARKER}${JSON.stringify({ [cached]: "passed" })}\n`,
               slept: !ok,
             };
           }).pipe(Effect.orDie),
@@ -601,9 +608,150 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         assert.deepStrictEqual([runs, result.ok], [2, passes]);
         expect(result.output).not.toContain("stale");
         expect(extractCheckedTests(result.output, request.files).checkedTests.passed).toEqual([
-          "packages/shared/a.test.ts",
+          cached,
         ]);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  const runAttempts = (
+    files: string[],
+    platform: NodeJS.Platform,
+    attempts: Array<{ tasks: Task[]; output: string; ok: boolean; slept?: boolean }>,
+    failFast = false,
+  ) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* slotDirectory;
+      const cache = NodePath.join(directory, "cache");
+      const version = NodePath.join(cache, "v18");
+      yield* fs.makeDirectory(version, { recursive: true });
+      const printed: string[] = [];
+      const result = yield* runTestGroups(
+        cache,
+        NodePath.join(directory, "request.json"),
+        { files, groupSize: 1, uncached: [] },
+        2,
+        platform,
+        () =>
+          Effect.gen(function* () {
+            const attempt = attempts.shift()!;
+            yield* fs.writeFileString(
+              NodePath.join(version, "last-summary.json"),
+              JSON.stringify({ tasks: attempt.tasks }),
+            );
+            return attempt;
+          }).pipe(Effect.orDie),
+        { failFast },
+      ).pipe(
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (line: string) => void printed.push(line),
+        } as Console.Console),
+      );
+      expect(attempts).toEqual([]);
+      return { ...result, printed };
+    }).pipe(Effect.provide(NodeServices.layer));
+
+  const groupTime = (file: string, ms: number) =>
+    `${GROUP_TIME_MARKER}${JSON.stringify({ files: [file], ms })}\n`;
+  const slowMarker = (file: string, name: string) =>
+    `${SLOW_TEST_MARKER}${JSON.stringify({ file, name, durationMs: 400, timeoutMs: 1000 })}\n`;
+
+  it.effect("discards sleeping groups that fail-fast never reaches again", () =>
+    Effect.gen(function* () {
+      const a = "apps/server/a.test.ts";
+      const b = "apps/server/b.test.ts";
+      const result = yield* runAttempts(
+        [a, b],
+        "darwin",
+        [
+          {
+            ok: false,
+            slept: true,
+            tasks: [failed(testGroupTask([a]), 1), failed(testGroupTask([b]), 1)],
+            output: groupTime(a, 600_000) + groupTime(b, 600_000) + slowMarker(b, "during sleep"),
+          },
+          { ok: false, tasks: [failed(testGroupTask([a]), 1)], output: groupTime(a, 1000) },
+        ],
+        true,
+      );
+      expect(result.cache).toEqual({ hits: 0, misses: 1 });
+      expect(result.printed).toEqual([`Slowest test groups run:\n  1.00s  ${a}`]);
+      expect(extractSlowPassingTests(result.output).tests).toEqual([]);
+    }),
+  );
+
+  it.effect.each(["darwin", "win32", "linux"] as const)(
+    "keeps only settled group markers in the report and receipt on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const a = "packages/shared/a.test.ts";
+        const b = "packages/shared/b.test.ts";
+        const c = "apps/server/c.test.ts";
+        const killed = platform === "linux";
+        const files = killed ? [a, b, c] : [a, b];
+        const settledFailure = formatTestFailureMarker({ file: c, name: "broken" });
+        const result = yield* runAttempts(files, platform, [
+          {
+            ok: false,
+            slept: platform === "darwin",
+            tasks: [
+              hit(testGroupTask([a])),
+              failed(testGroupTask([b]), killed ? 137 : 1),
+              ...(killed ? [failed(testGroupTask([c]), 1)] : []),
+            ],
+            output:
+              groupTime(b, 600_000) +
+              slowMarker(a, "settled") +
+              slowMarker(b, "discarded") +
+              formatTestFailureMarker({ file: b, name: "discarded" }) +
+              `${TEST_FILES_MARKER}${JSON.stringify({ [a]: "passed", [b]: "skipped" })}\n` +
+              (killed
+                ? settledFailure + groupTime(c, 2000) + slowMarker(c, "before failure")
+                : `AssertionError: expected line ${TEST_FILES_MARKER}foo\n`),
+          },
+          {
+            ok: true,
+            tasks: [{ task_name: testGroupTask([b]), result: { Spawned: { outcome: {} } } }],
+            output: `${TEST_FILES_MARKER}${JSON.stringify({ [b]: "passed" })}\n`,
+          },
+        ]);
+        const slow = extractSlowPassingTests(result.output);
+        const receipt = extractCheckedTests(slow.cleanedOutput, files);
+        expect(receipt.checkedTests).toEqual({ passed: [a, b], skipped: [] });
+        expect(slow.tests.map((test) => test.name).sort()).toEqual(
+          killed ? ["before failure", "settled"] : ["settled"],
+        );
+        expect(receipt.cleanedOutput).not.toMatch(/discarded|AssertionError/);
+        expect(result.ok).toBe(platform === "darwin");
+        expect(result.cache).toEqual({ hits: 1, misses: killed ? 2 : 1 });
+        expect(result.printed).toEqual(
+          killed ? [`FAIL: ${c} > broken`, `Slowest test groups run:\n  2.00s  ${c}`] : [],
+        );
+        if (killed) expect(receipt.cleanedOutput).toContain(settledFailure);
+      }),
+  );
+
+  it.effect.each(["empty", "all passed", "other failure"])(
+    "keeps unmatched final failure markers when the summary is %s",
+    (summary) =>
+      Effect.gen(function* () {
+        const file = "apps/server/a.test.ts";
+        const task = testGroupTask([file]);
+        const marker = formatTestFailureMarker({ file: "apps/server/b.test.ts", name: "broken" });
+        const result = yield* runAttempts([file], "darwin", [
+          {
+            ok: false,
+            slept: summary === "all passed",
+            tasks:
+              summary === "empty" ? [] : [summary === "all passed" ? hit(task) : failed(task, 1)],
+            output: marker + "stack trace\n",
+          },
+        ]);
+        expect(result.ok).toBe(false);
+        expect(result.output).toContain(marker);
+        expect(result.output).toContain("stack trace");
+      }),
   );
 
   it.effect("names settled failures once before continuing and keeps details for the end", () =>
