@@ -60,7 +60,6 @@ it("runs every scenario file with the runner that retries a page that never conn
     [
       process.execPath,
       NodePath.resolve(import.meta.dirname, "lib/run-cached-test-group.ts"),
-      "--require-all",
       ...scenarios.toSorted().map((file) => `./test/${file}`),
       "--",
       "--project",

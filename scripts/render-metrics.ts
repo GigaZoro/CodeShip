@@ -77,7 +77,7 @@ export function runOnce(): RenderMetrics {
     const runner = NodePath.join(root, "scripts/lib/run-cached-test-group.ts");
     const result = NodeChildProcess.spawnSync(
       process.execPath,
-      [runner, "--require-all", ...scenarios, "--", "--project", "renders"],
+      [runner, ...scenarios, "--", "--project", "renders"],
       {
         cwd: web,
         env: { ...process.env, T3CODE_RENDER_REPORT_DIR: directory },
