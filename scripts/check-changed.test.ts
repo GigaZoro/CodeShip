@@ -669,12 +669,22 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             ok: false,
             slept: true,
             tasks: [failed(testGroupTask([a]), 1), failed(testGroupTask([b]), 1)],
-            output: groupTime(a, 600_000) + groupTime(b, 600_000) + slowMarker(b, "during sleep"),
+            output:
+              groupTime(a, 600_000) +
+              groupTime(b, 600_000) +
+              slowMarker(b, "during sleep") +
+              formatTestFailureMarker({ file: b, name: "during sleep" }),
           },
-          { ok: false, tasks: [failed(testGroupTask([a]), 1)], output: groupTime(a, 1000) },
+          {
+            ok: false,
+            tasks: [failed(testGroupTask([a]), 1)],
+            output: groupTime(a, 1000) + formatTestFailureMarker({ file: a, name: "awake" }),
+          },
         ],
         true,
       );
+      expect(result.output).toContain(formatTestFailureMarker({ file: a, name: "awake" }));
+      expect(result.output).not.toContain("during sleep");
       expect(result.cache).toEqual({ hits: 0, misses: 1 });
       expect(result.printed).toEqual([`Slowest test groups run:\n  1.00s  ${a}`]);
       expect(extractSlowPassingTests(result.output).tests).toEqual([]);
@@ -729,14 +739,93 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             formatTestFailureMarker({ file: b, name: "discarded" }),
           );
           expect(receipt.cleanedOutput).toContain("AssertionError: expected line");
-          expect(receipt.cleanedOutput).toContain("failed beside other groups and passed alone");
-        } else expect(receipt.cleanedOutput).not.toMatch(/discarded|AssertionError|passed alone/);
+          expect(receipt.cleanedOutput).toContain("not confirmed by a retry");
+        } else expect(receipt.cleanedOutput).not.toMatch(/discarded|AssertionError|not confirmed/);
         expect(result.cache).toEqual({ hits: 1, misses: killed ? 2 : 1 });
         expect(result.printed).toEqual(
           killed ? [`FAIL: ${c} > broken`, `Slowest test groups run:\n  2.00s  ${c}`] : [],
         );
         if (killed) expect(receipt.cleanedOutput).toContain(settledFailure);
       }),
+  );
+
+  // A retry can end red without failing a group itself: Vite+ crashes, or every group it lists passed.
+  it.effect.each(
+    (["darwin", "linux", "win32"] as const).flatMap((platform) =>
+      [false, true].flatMap((failFast) =>
+        ["no task", "only passed tasks"].map((retry) => ({ platform, failFast, retry })),
+      ),
+    ),
+  )(
+    "names what failed first when the retry lists $retry on $platform (fail-fast: $failFast)",
+    ({ platform, failFast, retry }) =>
+      Effect.gen(function* () {
+        const a = "packages/shared/a.test.ts";
+        const b = "packages/shared/b.test.ts";
+        const marker = formatTestFailureMarker({ file: b, name: "broken" });
+        const result = yield* runAttempts(
+          [a, b],
+          platform,
+          [
+            {
+              ok: false,
+              // Fail-fast repeats a failed run only after a sleep.
+              slept: failFast || platform === "darwin",
+              tasks: [
+                hit(testGroupTask([a])),
+                failed(testGroupTask([b]), platform === "win32" ? 1 : 137),
+              ],
+              output: marker + "AssertionError: first\n",
+            },
+            {
+              ok: false,
+              tasks: retry === "no task" ? [] : [hit(testGroupTask([a])), hit(testGroupTask([b]))],
+              output: "vp crashed\n",
+            },
+          ],
+          failFast,
+        );
+        expect(result.ok).toBe(false);
+        for (const text of [marker, "AssertionError: first", "vp crashed", "not confirmed"])
+          expect(result.output).toContain(text);
+      }),
+  );
+
+  it.effect("keeps every unconfirmed failure until one is confirmed", () =>
+    Effect.gen(function* () {
+      const [a, b, c] = ["a", "b", "c"].map((name) => `packages/shared/${name}.test.ts`) as [
+        string,
+        string,
+        string,
+      ];
+      const marker = formatTestFailureMarker({ file: b, name: "broken" });
+      const attempts = () => [
+        {
+          ok: false,
+          tasks: [hit(testGroupTask([a])), failed(testGroupTask([b]), 1)],
+          output: marker + "AssertionError: first\n",
+        },
+        { ok: false, tasks: [hit(testGroupTask([b]))], output: "vp crashed\n" },
+      ];
+      const passed = yield* runAttempts([a, b, c], "win32", [
+        ...attempts(),
+        { ok: true, tasks: [hit(testGroupTask([c]))], output: "" },
+      ]);
+      expect(passed.ok).toBe(false);
+      for (const text of [marker, "AssertionError: first", "vp crashed", "not confirmed"])
+        expect(passed.output).toContain(text);
+
+      const confirmed = yield* runAttempts([a, b, c], "win32", [
+        ...attempts(),
+        {
+          ok: false,
+          tasks: [failed(testGroupTask([c]), 1)],
+          output: formatTestFailureMarker({ file: c, name: "broken" }),
+        },
+      ]);
+      expect(confirmed.printed).toEqual([`FAIL: ${c} > broken`]);
+      expect(confirmed.output).not.toMatch(/b\.test\.ts|AssertionError|not confirmed/);
+    }),
   );
 
   it.effect.each(["empty", "all passed", "other failure"])(

@@ -85,7 +85,8 @@ executable, and with at least 2 GiB free, under `/tmp` on POSIX when the system 
 otherwise the system temp folder) that is removed when the group ends.
 Within each package (each balanced chain for the server), groups with an edited test, a test
 beside an edited file, or one naming it by relative path or `@test-input` run first.
-The order preserves group membership and cache keys. The final report keeps all confirmed failures.
+The order preserves group membership and cache keys. The final report keeps all confirmed failures. A red check with
+none keeps every failure it saw and says that a retry did not confirm them.
 The [duration table](../../apps/server/src/testUtils/shardWeights.json) holds milliseconds by
 platform for both server shards and these chains. When deleting or renaming a measured test,
 remove or rename its key in the same change. A new file uses the platform median until the

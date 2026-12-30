@@ -2319,7 +2319,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   let output = "";
   let ok = true;
   let sleepRetried = false;
-  // Set while the check is red only for groups whose retry may pass: its report has to say what failed.
+  // What failed so far without a confirmed failure: a check that ends red without one has to say it.
   let unconfirmed = "";
   const killedExit = platform === "win32" ? undefined : 137;
   const summaries = Effect.gen(function* () {
@@ -2404,6 +2404,9 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       decodeOutputMarker,
     );
     const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
+    // Fail-fast rejects no group: what its last attempt names is final.
+    const explained = rejected.length > 0 || (!resume && named.length > 0);
+    if (explained) unconfirmed = "";
     if (retrying) {
       const { kept, details } = settledGroupOutput(
         failures.cleanedOutput,
@@ -2411,15 +2414,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         failedFiles,
       );
       output += kept;
-      if (rejected.length) unconfirmed = "";
-      else if (!retryAfterSleep)
-        unconfirmed =
-          details +
-          named.map((test) => `\n${formatTestFailureMarker(test)}`).join("") +
-          "\ncheck:changed: the test groups above failed beside other groups and passed alone.\n";
+      if (!explained)
+        unconfirmed += details + named.map((test) => `\n${formatTestFailureMarker(test)}`).join("");
     } else {
       output += failures.cleanedOutput;
-      unconfirmed = "";
     }
     for (const task of rejected) {
       const files = groups.get(task)!;
@@ -2445,7 +2443,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     // A task can itself exit 137. A serial attempt makes that distinguishable from fail-fast.
     if (!retryAfterSleep && (settled.size === 0 || killedExit === undefined)) limit = 1;
   }
-  output += unconfirmed;
+  if (!ok && unconfirmed)
+    output += `${unconfirmed}\ncheck:changed: the failures above were not confirmed by a retry.\n`;
   const hits = [...replayed.values()].filter(Boolean).length;
   const slowest = [...durations.entries()]
     .filter(([task]) => replayed.get(task) === false)
