@@ -445,7 +445,7 @@ test("a local clock failure keeps the earlier run and names it, an origin failur
   }
 });
 
-test("a local error after launch warns that the lost run may still push", async (t) => {
+test("a local error after launch warns that the lost run may still push", POSIX_ONLY, async (t) => {
   const fixture = remoteFixture();
   const { local, root } = fixture;
   try {
