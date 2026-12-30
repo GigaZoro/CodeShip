@@ -6367,6 +6367,20 @@ const windowsTests = (...files: Array<string>) => ({
 });
 const failingTest = `import { it } from "vite-plus/test";\nit("fails", () => {\n  throw new Error("ran");\n});\n`;
 
+it("runs Cursor cleanup uncached on an unsharded Windows shadow replay", () => {
+  using project = launcherFixture();
+  project.write(
+    "packages/provider-cursor/src/server/adapter.test.ts",
+    `import { it, expect } from "vite-plus/test";
+    it("gets the receipt", () => expect(process.env.T3_CI_WINDOWS_RECEIPT).toBeTruthy());`,
+  );
+  const result = project.run("", "", project.source, [], {
+    T3_CI_WINDOWS_RECEIPT: NodePath.join(project.root, ".git", "shadow"),
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("T3_CHECK_CHANGED_TEST_REQUEST= ");
+});
+
 it("runs every test file a Windows job names, past a failure, and nothing else", () => {
   using project = launcherFixture();
   const metricsFile = NodePath.join(project.root, ".git", "named-tests-metrics.json");
