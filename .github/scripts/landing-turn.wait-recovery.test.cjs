@@ -11,6 +11,132 @@ const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { loseNextAnswer } = require("./landing-turn.records.testkit.cjs");
 const { running } = require("./landing-turn.signals.testkit.cjs");
 
+/** Counts a clone's reads of origin since `restart()`, and fails those numbered `from` to `to`. */
+function failReads(root, clone, git) {
+  const folder = fs.mkdtempSync(path.join(root, "reads-"));
+  const file = (name) => path.join(folder, name).replaceAll("\\", "/");
+  const fail = (from, to) => fs.writeFileSync(file("span"), `${from} ${to}\n`);
+  const restart = () => fs.writeFileSync(file("log"), "");
+  restart();
+  fail(0, 0);
+  git(
+    clone,
+    "config",
+    "remote.origin.uploadpack",
+    `echo >>"${file("log")}"; n=$(wc -l <"${file("log")}"); read from to <"${file("span")}"; test $n -lt $from -o $n -gt $to && git-upload-pack`,
+  );
+  return { fail, restart, count: () => fs.readFileSync(file("log"), "utf8").length };
+}
+
+test("AB#18406: a landing survives any one failed read of origin under its turn", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const landing = async (failedRead) => {
+      const lander = clone(`lander-${failedRead}`);
+      commit(lander, `lander-${failedRead}.txt`);
+      const reads = failReads(root, lander, git);
+      const result = await land({
+        cwd: lander,
+        remote: "origin",
+        failingMs: FAILING_MS,
+        pollMs: 1,
+        every: () => {
+          reads.restart();
+          reads.fail(failedRead, failedRead);
+          return () => {};
+        },
+        check: () => true,
+        finalize: () => true,
+        report: () => {},
+      });
+      assert.equal(result.status, "landed", `read ${failedRead} failed`);
+      assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
+      return reads.count();
+    };
+    const reads = await landing(0);
+    assert.ok(
+      reads >= 4,
+      "main and the sync lease are read when the turn starts and again at the push",
+    );
+    for (let failedRead = 1; failedRead <= reads; failedRead += 1) await landing(failedRead);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#18406: origin that keeps failing under the turn ends the landing, which gives the turn back", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    commit(lander, "lander.txt");
+    const before = git(origin, "rev-parse", "main");
+    const reads = failReads(root, lander, git);
+    let failingTicks = null;
+    await assert.rejects(
+      land({
+        cwd: lander,
+        remote: "origin",
+        failingMs: 4,
+        pollMs: 1,
+        // Origin answers again once the landing gave up on it, so that the release is what is seen last.
+        awakeClock: () => {
+          if (failingTicks === null) return 0;
+          failingTicks += 1;
+          if (failingTicks > 5) reads.fail(0, 0);
+          return failingTicks;
+        },
+        every: () => {
+          reads.restart();
+          reads.fail(1, 1000);
+          failingTicks = 0;
+          return () => {};
+        },
+        check: () => true,
+        report: () => {},
+      }),
+      /git fetch failed/,
+    );
+    assert.equal(git(origin, "rev-parse", "main"), before);
+    assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#18406: a push whose answer was lost counts as landed although the read that confirms it fails once", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  let lost = null;
+  try {
+    const lander = clone("lander");
+    commit(lander, "lander.txt");
+    let ticks = 0;
+    t.mock.method(process.stderr, "write", (text) => {
+      if (String(text).startsWith("landing: git ls-remote failed")) lost.reconnect();
+      return true;
+    });
+    const result = await land({
+      cwd: lander,
+      remote: "origin",
+      failingMs: 3,
+      pollMs: 1,
+      awakeClock: () => (lost?.cuts().length ? (ticks += 1) : 0),
+      every: () => () => {},
+      check: () => true,
+      finalize: () => {
+        lost = loseNextAnswer(lander, origin, git, true);
+        return true;
+      },
+      report: () => {},
+    });
+    assert.equal(result.status, "landed");
+    assert.equal(lost.cuts().length, 1);
+    assert.equal(git(origin, "rev-parse", "main"), result.commit);
+  } finally {
+    lost?.uninstall();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a waiting lander that cannot fetch the holder's lease leaves it in place", () => {
   const { root, origin, git, clone } = setup();
   try {

@@ -3,9 +3,11 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 
 const { land } = require("./landing-turn.api.testkit.cjs");
+const { readLandings } = require("./landing-turn.records.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 const PASSED = { status: "passed", url: null };
+const UNANSWERED = { status: "none", url: null, reason: "skipped" };
 const REJECTED = { status: "failed", url: null, failures: [] };
 
 /** A check that always passes and lists what it was asked to check, as `<tree> <base>`. */
@@ -97,6 +99,69 @@ test("AB#9668: a candidate that passed under the turn is not checked again by th
   }
 });
 
+test("AB#15348: Windows is asked once for the same code against the same main, and again when main moved", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    const mover = clone("mover");
+    commit(lander, "lander.txt");
+    const windowsBases = [];
+    const landing = ({ finalized, onWindows = () => {} }) =>
+      land({
+        cwd: lander,
+        remote: "origin",
+        check: () => true,
+        windowsCheck: async ({ base }) => {
+          windowsBases.push(base);
+          onWindows();
+          return PASSED;
+        },
+        finalize: () => finalized,
+        report: () => {},
+      });
+    const firstBase = git(origin, "rev-parse", "main");
+
+    assert.equal((await landing({ finalized: false })).status, "finalize-failed");
+    assert.equal((await landing({ finalized: false })).status, "finalize-failed");
+    assert.deepEqual(windowsBases, [firstBase]);
+    assert.deepEqual(readLandings(lander, git).at(-1).reusedChecks, ["windows", "preWait"]);
+
+    commit(mover, "mover.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    git(lander, "pull", "-q", "--rebase", "origin", "main");
+    assert.equal((await landing({ finalized: true })).status, "landed");
+    assert.deepEqual(windowsBases, [firstBase, git(mover, "rev-parse", "HEAD")]);
+    assert.equal(readLandings(lander, git).at(-1).reusedChecks, undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#15348: a Windows answer that is no pass is asked for again", async () => {
+  const { root, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    commit(lander, "lander.txt");
+    let windowsRuns = 0;
+    const answers = [UNANSWERED, REJECTED, PASSED];
+    const landing = (finalized) =>
+      land({
+        cwd: lander,
+        remote: "origin",
+        check: () => true,
+        windowsCheck: async () => answers[windowsRuns++],
+        finalize: () => finalized,
+        report: () => {},
+      });
+    assert.equal((await landing(false)).status, "finalize-failed");
+    assert.equal((await landing(true)).status, "windows-check-failed");
+    assert.equal((await landing(true)).status, "landed");
+    assert.equal(windowsRuns, 3);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("AB#9668: a changed candidate and a failed check are checked again", async () => {
   const { root, clone, commit } = setup();
   try {
@@ -113,7 +178,7 @@ test("AB#9668: a changed candidate and a failed check are checked again", async 
         windows,
       );
 
-    assert.equal((await landing(false, PASSED)).status, "check-failed");
+    assert.equal((await landing(false, UNANSWERED)).status, "check-failed");
     assert.equal((await landing(true, REJECTED)).status, "windows-check-failed");
     commit(lander, "fix.txt");
     assert.equal((await landing(true, REJECTED)).status, "windows-check-failed");

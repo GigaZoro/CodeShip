@@ -24,7 +24,7 @@ function readOriginLeasePayload(origin, git) {
   return { sha, data: JSON.parse(firstLine) };
 }
 
-test("AB#7666: speculative rebase conflict does not fail wait; .github/scripts change skips speculation; rebuild restores specTip", async () => {
+test("AB#7666, AB#20868: speculative rebase conflict does not fail wait; .github/scripts change is checked early too; rebuild restores specTip", async () => {
   // Subcase A: speculative rebase conflict caught cleanly; waiter lands when holder fails.
   {
     const { root, origin, git, clone } = setup();
@@ -84,13 +84,14 @@ test("AB#7666: speculative rebase conflict does not fail wait; .github/scripts c
       assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
       const records = readLandings(waiter, git);
       assert.equal(records.at(-1).speculativeReused, false);
+      assert.equal(records.at(-1).speculativeSkipped, "rebase-failed");
       assert.equal(typeof records.at(-1).phases.speculativeCheck, "number");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
 
-  // Subcase B: candidate touching .github/scripts/ skips speculative pre-check.
+  // Subcase B: a candidate touching .github/scripts/ is pre-checked, and the pass spares the check under the turn.
   {
     const { root, origin, git, clone, commit } = setup();
     try {
@@ -119,18 +120,17 @@ test("AB#7666: speculative rebase conflict does not fail wait; .github/scripts c
 
       let specCheckRan = false;
       let underTurnRan = false;
-      let pollCount = 0;
+      const specSettled = Promise.withResolvers();
 
       const waiterResult = await land({
         cwd: waiter,
         remote: "origin",
         every: NO_RENEWAL,
+        onSpeculativeSettled: (info) => specSettled.resolve(info),
         sleep: async () => {
-          pollCount += 1;
-          if (pollCount === 2) {
-            releaseHolder.resolve();
-            await holderPromise;
-          }
+          await specSettled.promise;
+          releaseHolder.resolve();
+          await holderPromise;
         },
         check: (turn, base) => {
           if (!turn && base === initialBase) return true;
@@ -144,11 +144,12 @@ test("AB#7666: speculative rebase conflict does not fail wait; .github/scripts c
       });
 
       assert.equal(waiterResult.status, "landed");
-      assert.equal(specCheckRan, false);
-      assert.equal(underTurnRan, true);
+      assert.equal(specCheckRan, true);
+      assert.equal(underTurnRan, false);
       assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
       const records = readLandings(waiter, git);
-      assert.equal(records.at(-1).phases.speculativeCheck, undefined);
+      assert.equal(records.at(-1).speculativeReused, true);
+      assert.equal(records.at(-1).speculativeSkipped, undefined);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -355,6 +356,7 @@ test("AB#7666: active turn holder aborts unstarted speculation queued on warm sl
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
     const records = readLandings(waiter, git);
     assert.equal(records.at(-1).speculativeReused, false);
+    assert.equal(records.at(-1).speculativeSkipped, "no-slot");
   } finally {
     occupiedSlot?.release();
     fs.rmSync(root, { recursive: true, force: true });
