@@ -19,6 +19,7 @@ const {
   },
 } = require("./landing-turn.cjs");
 const { bindLanding, land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
+const { recordPass } = require("./check-changed-receipt.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const {
   copyLanderScripts,
@@ -118,6 +119,44 @@ for (const remote of [true, false]) {
 }
 
 test(
+  "AB#23400: a publisher killed after pushing a rebased tip remembers its use",
+  POSIX_ONLY,
+  async (t) => {
+    const { root, cwd, origin, git, clone, commit, base, head, readMainPushes } =
+      await setupReviewedStack(t);
+    const mover = clone("publisher");
+    commit(mover, "elsewhere.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    git(cwd, "fetch", "-q", "origin");
+    git(cwd, "rebase", "-q", "origin/main");
+    const rebased = git(cwd, "rev-parse", "HEAD");
+    assert.notEqual(rebased, head);
+    recordPass(cwd, git(cwd, "rev-parse", "HEAD^{tree}"), git(cwd, "rev-parse", "origin/main"));
+    const stopKilling = killOnMainUpdate(root, origin);
+    const crashed = crashedLanding(root, cwd, "after-push");
+    stopKilling();
+    assert.equal(crashed.signal, "SIGKILL", crashed.stderr);
+    assert.equal(git(origin, "rev-parse", "main"), rebased);
+    const recovered = await land({
+      cwd,
+      remote: "origin",
+      check: () => assert.fail("already on main"),
+    });
+    assert.equal(recovered.alreadyOnMain, true);
+    git(mover, "pull", "-q", "--ff-only", "origin", "main");
+    git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    git(cwd, "fetch", "-q", "origin");
+    git(cwd, "switch", "-qc", "cs/resubmit", "origin/main");
+    git(cwd, "cherry-pick", base + ".." + head);
+    const before = readMainPushes();
+    const retry = await land({ cwd, remote: "origin", check: () => false });
+    assert.deepEqual(readMainPushes(), before);
+    assert.equal(retry.status, "review-failed");
+  },
+);
+
+test(
   "AB#23400: an unavailable receipt after publication does not prevent checkout sync",
   POSIX_ONLY,
   async (t) => {
@@ -137,7 +176,8 @@ test(
 );
 
 test("AB#23400: an old topic cannot hide a carry behind its fork point", POSIX_ONLY, async (t) => {
-  const { cwd, git, base, head, landed, mover, remote, readMainPushes } = await unconfirmedCopy(t);
+  const { cwd, git, base, head, landed, mover, origin, remote, readMainPushes } =
+    await unconfirmedCopy(t);
   await syncLocalAfterRemoteLand({
     cwd,
     remote: "origin",
@@ -151,6 +191,7 @@ test("AB#23400: an old topic cannot hide a carry behind its fork point", POSIX_O
   assert.equal(git(cwd, "rev-parse", "HEAD"), head);
   git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
   git(mover, "push", "-q", "origin", "HEAD:main");
+  const reverted = git(mover, "rev-parse", "HEAD");
   const before = readMainPushes();
   const result = await landRemote({
     cwd,
@@ -161,9 +202,10 @@ test("AB#23400: an old topic cannot hide a carry behind its fork point", POSIX_O
       return { ...answer, stdout: onStdout ? "" : answer.stdout };
     },
   });
+  assert.deepEqual(readMainPushes(), before);
+  assert.equal(git(origin, "rev-parse", "main"), reverted);
   assert.equal(result.status, "review-failed");
   assert.equal(result.reason, "review already used on main");
-  assert.deepEqual(readMainPushes(), before);
 });
 
 test("AB#12200: a commit main already holds is named as main's own copy, and nothing else is", () => {
