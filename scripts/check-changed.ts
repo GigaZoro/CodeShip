@@ -96,6 +96,7 @@ import {
   gitEnvironmentChanges,
   type GitEnvironment,
   gitPaths,
+  GROUP_TIME_MARKER,
   hostUncachedTests,
   machineBashTests,
   installFingerprint,
@@ -107,6 +108,7 @@ import {
   shareTestSlots,
   TEST_FILE,
   TEST_FILES_MARKER,
+  testGroupTask,
   type TestFileResult,
   unlessAbsent,
 } from "./lib/cached-tests.ts";
@@ -2191,6 +2193,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const completed: Array<string> = [];
   // Each group's latest result: replayed from the cache or run.
   const replayed = new Map<string, boolean>();
+  const durations = new Map<string, { files: readonly string[]; ms: number }>();
+  const decodeTime = Schema.decodeUnknownOption(
+    Schema.fromJsonString(Schema.Struct({ files: Schema.Array(Schema.String), ms: Schema.Finite })),
+  );
   let output = "";
   let ok = true;
   let sleepRetried = false;
@@ -2208,10 +2214,15 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     for (const file of yield* summaries) yield* fs.remove(file);
     yield* fs.writeFileString(requestFile, yield* encodeTestRequest({ ...request, completed }));
     const result = yield* run(limit);
-    output += result.output;
+    const timings = extractOutputMarkers(result.output, GROUP_TIME_MARKER, decodeTime);
+    output += timings.cleanedOutput;
+    for (const timing of timings.entries) durations.set(testGroupTask(timing.files), timing);
     const retryAfterSleep = result.slept === true && !sleepRetried;
     if (!result.ok && !retryAfterSleep) {
-      const visible = extractCheckedTests(extractSlowPassingTests(result.output).cleanedOutput, []);
+      const visible = extractCheckedTests(
+        extractSlowPassingTests(timings.cleanedOutput).cleanedOutput,
+        [],
+      );
       const { cleanedOutput } = extractOutputMarkers(
         visible.cleanedOutput,
         FAILURE_MARKER,
@@ -2284,6 +2295,17 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     if (killedExit === undefined) limit = 1;
   }
   const hits = [...replayed.values()].filter(Boolean).length;
+  const slowest = [...durations.entries()]
+    .filter(([task]) => replayed.get(task) === false)
+    .sort(([, a], [, b]) => b.ms - a.ms)
+    .slice(0, 5);
+  if (slowest.length)
+    yield* Console.log(
+      "Slowest test groups run:\n" +
+        slowest
+          .map(([, { files, ms }]) => `  ${formatSlowTestDuration(ms)}  ${files.join(", ")}`)
+          .join("\n"),
+    );
   return { ok, output, cache: { hits, misses: replayed.size - hits } };
 });
 

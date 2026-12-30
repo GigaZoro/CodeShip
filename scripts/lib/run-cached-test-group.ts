@@ -16,6 +16,7 @@ import {
 } from "vite-plus/test/node";
 import {
   CHECKOUT_HEAD_ENV,
+  GROUP_TIME_MARKER,
   relativeTestPath,
   TEST_FILES_MARKER,
   type TestFileResult,
@@ -811,6 +812,12 @@ async function runCachedTestGroup(args: string[]) {
         checkGitTrace?.();
       } finally {
         cleanupGroupTmp?.();
+        if (checkChanged && !isRetry) {
+          const files = [...requested].map((file) => relativeTestPath(checkout, file));
+          process.stdout.write(
+            `\n${GROUP_TIME_MARKER}${JSON.stringify({ files, ms: Math.round(process.uptime() * 1000) })}\n`,
+          );
+        }
       }
     }
   }

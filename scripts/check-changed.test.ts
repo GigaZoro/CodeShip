@@ -7006,6 +7006,7 @@ it("reuses passes in another worktree with the same inputs and tracked environme
   );
   expect(first.status, first.stdout + first.stderr).toBe(0);
   expect(first.stdout).toContain("pass  test (2 files)");
+  expect(first.stdout).toMatch(/Slowest test groups run:[\s\S]*clean\.test\.ts/);
   expect(project.testWorkers(firstCheckout)).toEqual(["2"]);
 
   project.write(
@@ -7024,6 +7025,7 @@ it("reuses passes in another worktree with the same inputs and tracked environme
   expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
   expect(repeat.stdout).toContain("pass  test (2 files)");
   expect(repeat.stdout).toContain("cache hit, replaying");
+  expect(repeat.stdout).not.toContain("Slowest test groups run:");
   expect(project.testWorkers(retryCheckout)).toEqual(["1"]);
   expect(NodeFS.readdirSync(NodePath.join(project.root, ".git/t3-check-changed/tests"))).toEqual([
     expect.stringMatching(/^[0-9a-f]{64}\.0$/),

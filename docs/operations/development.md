@@ -103,7 +103,9 @@ A run under the landing turn stops every remaining step at its first failure ins
 once that cache reaches 3 GiB, runs start a new one with its newest results. A replaced cache is removed 13 hours after its last run started,
 and the newest cache of an install after three days without a run.
 While the tests run, the step publishes the groups that passed every 15 seconds whenever HEAD and runtime inputs match,
-and again when it ends, even after a timeout or interruption.
+and again when it ends, even after a timeout or interruption. The log lists the five slowest
+groups that ran, excluding replays. Cached tests get named environment inputs. When adding one,
+include it in `testEnv` in [cached-tests.ts](../../scripts/lib/cached-tests.ts).
 A mid-run difference (such as a short-lived test scratch executable) holds back only that publish, and later clean checks resume publishing;
 only the comparison after the tests end decides whether the test step is discarded. A force-killed
 run loses the groups no publish has reached yet: those that passed after its last publish, or whose
