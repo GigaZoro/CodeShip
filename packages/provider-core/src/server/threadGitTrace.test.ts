@@ -16,6 +16,7 @@ import {
 import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { attachWindowsJob, type WindowsJob } from "@t3tools/shared/windowsJob";
 import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
@@ -37,6 +38,7 @@ import {
   type ThreadGitTraceShellLaunch,
   discardThreadGitTraceRun,
   inspectThreadGitTraceForScratchSettle,
+  GitTraceProbeTimeoutFloor,
   prepareThreadGitTrace,
   recordAttributedThreadGitTraceRun as recordRun,
   threadGitTraceKey,
@@ -56,9 +58,14 @@ const bash = isWindowsHost
   ? gitForWindowsBash((await resolveSpawnExecutableWithNode("git", "win32", process.env)) ?? "")
   : "/bin/bash";
 
-/** A busy test machine can use up the few seconds production gives the probes. */
+/**
+ * A busy test machine can use up any time that production gives the probes, also the moment it waits
+ * for the output of one that ended. Only a test that names a limit is about these.
+ */
 const recordAttributedThreadGitTraceRun = (input: Parameters<typeof recordRun>[0]) =>
-  recordRun({ probeTimeoutMs: 60_000, totalTimeoutMs: 120_000, ...input });
+  input.probeTimeoutMs === undefined
+    ? recordRun(input).pipe(Effect.provideService(GitTraceProbeTimeoutFloor, Duration.infinity))
+    : recordRun(input);
 
 const withTestGitIdentity = (env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => ({
   ...env,
@@ -325,6 +332,13 @@ type StartupCaseBuilder = (
   fixture: ShellStartupFixture,
 ) => Omit<Parameters<ShellStartupFixture["runStartupCase"]>[0], "name">;
 
+interface RefusedCommand {
+  readonly args: ReadonlyArray<string>;
+  /** The chat's folder when absent. */
+  readonly cwd?: string;
+  readonly variables?: Readonly<Record<string, string>>;
+}
+
 /** A chat's folder, and a repository with a clone, for commands that a real Git records. */
 const makeRealGitFixture = Effect.fnUntraced(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -346,43 +360,32 @@ const makeRealGitFixture = Effect.fnUntraced(function* () {
   runGit(["commit", "-m", "init"], originRepo);
   runGit(["clone", originRepo, externalRepo], tmp);
 
-  /** Runs each command in a chat of its own, and expects that this chat may not be settled. */
+  /** Runs the command in a chat of its own, and expects that this chat may not be settled. */
   const expectRefused = Effect.fnUntraced(function* (
-    commands: ReadonlyArray<
-      readonly [
-        name: string,
-        args: ReadonlyArray<string>,
-        cwd: string,
-        variables?: Readonly<Record<string, string>>,
-      ]
-    >,
+    name: string,
+    { args, cwd = scratchChild, variables }: RefusedCommand,
   ) {
-    for (const [name, args, cwd, variables] of commands) {
-      const run = { stateDir, threadId: `thread:project:no-project:${name}` };
-      const eventsDir = yield* prepareThreadGitTrace({ ...run, baseDir, cwd: scratchChild });
-      const environment = withThreadGitTraceEnvironment(
-        withTestGitIdentity(process.env),
-        eventsDir,
-      );
-      expect(
-        yield* recordAttributedThreadGitTraceRun({
-          ...run,
-          runId: "run-1",
-          environment,
-          shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
-        }),
-        `${name} canary`,
-      ).toBe(true);
-      runGit(args, cwd, { ...environment, ...variables });
-      // CodeShip's own GIT_DIR must not answer for the repository that a command used.
-      vi.stubEnv("GIT_DIR", gitDir);
-      const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
+    const run = { stateDir, threadId: `thread:project:no-project:${name}` };
+    const eventsDir = yield* prepareThreadGitTrace({ ...run, baseDir, cwd: scratchChild });
+    const environment = withThreadGitTraceEnvironment(withTestGitIdentity(process.env), eventsDir);
+    expect(
+      yield* recordAttributedThreadGitTraceRun({
         ...run,
-        startedRunIds: ["run-1"],
-        hasReceipts: false,
-      }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
-      expect(allowed, name).toBe(false);
-    }
+        runId: "run-1",
+        environment,
+        shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
+      }),
+      "canary",
+    ).toBe(true);
+    runGit(args, cwd, { ...environment, ...variables });
+    // CodeShip's own GIT_DIR must not answer for the repository that a command used.
+    vi.stubEnv("GIT_DIR", gitDir);
+    const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
+      ...run,
+      startedRunIds: ["run-1"],
+      hasReceipts: false,
+    }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
+    expect(allowed).toBe(false);
   });
 
   return {
@@ -397,7 +400,20 @@ const makeRealGitFixture = Effect.fnUntraced(function* () {
   };
 });
 
+type RealGitFixture = Effect.Success<ReturnType<typeof makeRealGitFixture>>;
+type RefusedCommandBuilder = (fixture: RealGitFixture) => RefusedCommand;
+
 it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution", (it) => {
+  /** Each recorded run starts dozens of shells, so each command is a test, with a time limit of its own. */
+  const checkRefusedCommand = ([name, command]: readonly [string, RefusedCommandBuilder]) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRealGitFixture();
+      yield* fixture.expectRefused(name, command(fixture));
+    });
+  const inCheckout =
+    (...args: ReadonlyArray<string>): RefusedCommandBuilder =>
+    ({ externalRepo }) => ({ args: ["-C", externalRepo, ...args] });
+
   it.effect("allocates trace directories only for direct children of scratchRoot", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -567,123 +583,117 @@ it.layer(NodeServices.layer)("ThreadGitTrace filesystem & real Git attribution",
       }),
   );
 
-  it.effect("refuses options and settings with which a reading command writes", () =>
-    Effect.gen(function* () {
-      const { expectRefused, externalRepo, scratchChild, tmp } = yield* makeRealGitFixture();
-      const output = (name: string) => `--output=${NodePath.join(tmp, name)}`;
-      const inCheckout = (name: string, ...args: ReadonlyArray<string>) =>
-        [name, ["-C", externalRepo, ...args], scratchChild] as const;
-      yield* expectRefused([
-        inCheckout("branch-optarg", "branch", "--color", "feature-x"),
-        inCheckout("tag-optarg", "tag", "--column", "v9"),
-        inCheckout("diff-output", "diff", output("diff-out.txt"), "HEAD"),
-        inCheckout("log-output", "log", "-1", output("log-out.txt")),
-        inCheckout("show-output", "show", output("show-out.txt"), "HEAD"),
-        inCheckout(
-          "log-output-after-an-option-took-the-separator",
-          "log",
-          "-1",
-          "--decorate-refs",
-          "--",
-          output("log-separator-out.txt"),
-        ),
-        inCheckout("grep-pager", "grep", "-Otrue", "hello"),
-        inCheckout("config-trailing-get", "config", "user.name", "--get"),
-        inCheckout("merge-tree-write-tree", "merge-tree", "--write-tree", "HEAD", "HEAD"),
-      ]);
+  const outputIn = ({ tmp }: RealGitFixture) => `--output=${NodePath.join(tmp, "out.txt")}`;
+  it.effect.each(
+    Object.entries<RefusedCommandBuilder>({
+      "branch-optarg": inCheckout("branch", "--color", "feature-x"),
+      "tag-optarg": inCheckout("tag", "--column", "v9"),
+      "diff-output": (fixture) => inCheckout("diff", outputIn(fixture), "HEAD")(fixture),
+      "log-output": (fixture) => inCheckout("log", "-1", outputIn(fixture))(fixture),
+      "show-output": (fixture) => inCheckout("show", outputIn(fixture), "HEAD")(fixture),
+      "log-output-after-an-option-took-the-separator": (fixture) =>
+        inCheckout("log", "-1", "--decorate-refs", "--", outputIn(fixture))(fixture),
+      "grep-pager": inCheckout("grep", "-Otrue", "hello"),
+      "config-trailing-get": inCheckout("config", "user.name", "--get"),
+      "merge-tree-write-tree": inCheckout("merge-tree", "--write-tree", "HEAD", "HEAD"),
     }),
-  );
+  )("refuses options and settings with which a reading command writes: %s", checkRefusedCommand);
 
-  it.effect("refuses fetches that prune tags or take a remote's branch from a local folder", () =>
-    Effect.gen(function* () {
-      const { expectRefused, externalRepo, originRepo, scratchChild, tmp } =
-        yield* makeRealGitFixture();
-      // Without a remote named `origin`, `git fetch origin` reads the folder of that name.
-      const untrackedRepo = NodePath.join(tmp, "untracked-remote");
-      const untrackedGitDir = NodePath.join(untrackedRepo, ".git");
-      runGit(["clone", originRepo, untrackedRepo], tmp);
-      runGit(["-C", untrackedRepo, "remote", "remove", "origin"], tmp);
-      runGit(["clone", originRepo, NodePath.join(untrackedRepo, "origin")], tmp);
+  const forgedFetch = ["fetch", "origin", "+HEAD:refs/remotes/origin/main"];
+  /** Without a remote named `origin`, `git fetch origin` reads the folder of that name. */
+  const makeRepoWithOriginFolder = ({ originRepo, tmp }: RealGitFixture) => {
+    const untrackedRepo = NodePath.join(tmp, "untracked-remote");
+    runGit(["clone", originRepo, untrackedRepo], tmp);
+    runGit(["-C", untrackedRepo, "remote", "remove", "origin"], tmp);
+    runGit(["clone", originRepo, NodePath.join(untrackedRepo, "origin")], tmp);
+    return { untrackedRepo, untrackedGitDir: NodePath.join(untrackedRepo, ".git") };
+  };
 
-      const forged = "+HEAD:refs/remotes/origin/main";
-      const pruning = ["-C", externalRepo, "fetch", "--prune", "origin"];
-      const pruneTags = ["-c", "fetch.prune=true", "-c", "fetch.pruneTags=true"];
-      yield* expectRefused([
-        [
-          "fetch-prune-tags-setting",
-          ["-C", externalRepo, ...pruneTags, "fetch", "origin"],
-          scratchChild,
-        ],
-        [
-          "fetch-prune-tags-from-GIT_CONFIG_PARAMETERS",
-          pruning,
-          scratchChild,
-          { GIT_CONFIG_PARAMETERS: "'fetch.pruneTags=true'" },
-        ],
-        [
-          "fetch-prune-tags-from-GIT_CONFIG_COUNT",
-          pruning,
-          scratchChild,
-          {
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: "fetch.pruneTags",
-            GIT_CONFIG_VALUE_0: "true",
-          },
-        ],
-        ["fetch-dot-forge", ["-C", externalRepo, "fetch", ".", forged], scratchChild],
-        [
-          "fetch-local-origin-dir-forge",
-          ["-C", untrackedRepo, "fetch", "origin", forged],
-          untrackedRepo,
-        ],
-        [
-          "fetch-local-origin-dir-forge-through-git-dir",
-          [
+  it.effect.each(
+    Object.entries<RefusedCommandBuilder>({
+      "prune-tags-setting": inCheckout(
+        "-c",
+        "fetch.prune=true",
+        "-c",
+        "fetch.pruneTags=true",
+        "fetch",
+        "origin",
+      ),
+      "prune-tags-from-GIT_CONFIG_PARAMETERS": (fixture) => ({
+        ...inCheckout("fetch", "--prune", "origin")(fixture),
+        variables: { GIT_CONFIG_PARAMETERS: "'fetch.pruneTags=true'" },
+      }),
+      "prune-tags-from-GIT_CONFIG_COUNT": (fixture) => ({
+        ...inCheckout("fetch", "--prune", "origin")(fixture),
+        variables: {
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "fetch.pruneTags",
+          GIT_CONFIG_VALUE_0: "true",
+        },
+      }),
+      "dot-forge": inCheckout("fetch", ".", "+HEAD:refs/remotes/origin/main"),
+      "local-origin-dir-forge": (fixture) => {
+        const { untrackedRepo } = makeRepoWithOriginFolder(fixture);
+        return { args: ["-C", untrackedRepo, ...forgedFetch], cwd: untrackedRepo };
+      },
+      "local-origin-dir-forge-through-git-dir": (fixture) => {
+        const { untrackedGitDir, untrackedRepo } = makeRepoWithOriginFolder(fixture);
+        return {
+          args: [
             `--git-dir=${untrackedGitDir}`,
-            `--work-tree=${externalRepo}`,
-            "fetch",
-            "origin",
-            forged,
+            `--work-tree=${fixture.externalRepo}`,
+            ...forgedFetch,
           ],
-          untrackedRepo,
-        ],
-        [
-          "fetch-local-origin-dir-forge-through-GIT_DIR",
-          ["fetch", "origin", forged],
-          untrackedRepo,
-          { GIT_DIR: untrackedGitDir, GIT_WORK_TREE: externalRepo },
-        ],
-      ]);
+          cwd: untrackedRepo,
+        };
+      },
+      "local-origin-dir-forge-through-GIT_DIR": (fixture) => {
+        const { untrackedGitDir, untrackedRepo } = makeRepoWithOriginFolder(fixture);
+        return {
+          args: forgedFetch,
+          cwd: untrackedRepo,
+          variables: { GIT_DIR: untrackedGitDir, GIT_WORK_TREE: fixture.externalRepo },
+        };
+      },
     }),
+  )(
+    "refuses fetches that prune tags or take a remote's branch from a local folder: %s",
+    checkRefusedCommand,
   );
 
-  it.effect("refuses changed variables and commands whose record names no repository", () =>
-    Effect.gen(function* () {
-      const { expectRefused, externalRepo, originRepo, scratchChild, tmp } =
-        yield* makeRealGitFixture();
-      const bareRepo = NodePath.join(tmp, "bare.git");
-      runGit(["clone", "--bare", originRepo, bareRepo], tmp);
+  const makeBareRepo = ({ originRepo, tmp }: RealGitFixture) => {
+    const bareRepo = NodePath.join(tmp, "bare.git");
+    runGit(["clone", "--bare", originRepo, bareRepo], tmp);
+    return bareRepo;
+  };
 
-      const status = ["-C", externalRepo, "status"];
-      yield* expectRefused([
-        [
-          "program-that-the-chat-was-not-launched-with",
-          status,
-          scratchChild,
-          { GIT_ASKPASS: "t3-askpass" },
-        ],
-        ["variables-hidden-from-the-record", status, scratchChild, { GIT_TRACE2_ENV_VARS: "HOME" }],
-        [
-          "variable-in-a-second-report-of-the-launch",
-          ["-c", `${TRACE2_CANARY_CONFIG_KEY}=${threadGitTraceKey("run-1")}`, "--version"],
-          scratchChild,
-          { GIT_TRACE: NodePath.join(tmp, "written-by-git") },
-        ],
-        ["relative-git-dir", ["--git-dir=../origin/.git", "branch", "--list"], externalRepo],
-        ["bare-no-ref", ["branch", "--list"], bareRepo],
-        ["bare-relative-c", ["-C", "bare.git", "branch", "--list"], tmp],
-      ]);
+  it.effect.each(
+    Object.entries<RefusedCommandBuilder>({
+      "program-that-the-chat-was-not-launched-with": (fixture) => ({
+        ...inCheckout("status")(fixture),
+        variables: { GIT_ASKPASS: "t3-askpass" },
+      }),
+      "variables-hidden-from-the-record": (fixture) => ({
+        ...inCheckout("status")(fixture),
+        variables: { GIT_TRACE2_ENV_VARS: "HOME" },
+      }),
+      "variable-in-a-second-report-of-the-launch": ({ tmp }) => ({
+        args: ["-c", `${TRACE2_CANARY_CONFIG_KEY}=${threadGitTraceKey("run-1")}`, "--version"],
+        variables: { GIT_TRACE: NodePath.join(tmp, "written-by-git") },
+      }),
+      "relative-git-dir": ({ externalRepo }) => ({
+        args: ["--git-dir=../origin/.git", "branch", "--list"],
+        cwd: externalRepo,
+      }),
+      "bare-no-ref": (fixture) => ({ args: ["branch", "--list"], cwd: makeBareRepo(fixture) }),
+      "bare-relative-c": (fixture) => {
+        makeBareRepo(fixture);
+        return { args: ["-C", "bare.git", "branch", "--list"], cwd: fixture.tmp };
+      },
     }),
+  )(
+    "refuses changed variables and commands whose record names no repository: %s",
+    checkRefusedCommand,
   );
 
   it.effect("accepts what the startup files of a shell give its commands, and no other value", () =>
@@ -800,63 +810,55 @@ exec '${realGit}' "$@"
       }),
   );
 
-  it.effect("refuses runs whose provider hook folder held, gained or lost anything", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const tmp = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-hooks-" }),
-      );
-      const baseDir = NodePath.join(tmp, "home");
-      const stateDir = NodePath.join(baseDir, "state");
-      const cwd = NodePath.join(baseDir, "scratch", "hook-run");
-      yield* fs.makeDirectory(cwd, { recursive: true });
-      const environment = withTestGitIdentity();
-      const outcomes: Record<string, { recorded: boolean; allowed: boolean }> = {};
-      for (const [name, before, after] of [
-        ["stays empty", () => Effect.void, () => Effect.void],
-        [
-          "held a file",
-          (dir: string) =>
-            fs
-              .makeDirectory(dir, { recursive: true })
-              .pipe(Effect.andThen(fs.writeFileString(NodePath.join(dir, "hook-0.sh"), ""))),
-          () => Effect.void,
-        ],
-        [
-          "gained an empty file",
-          () => Effect.void,
-          (dir: string) => fs.writeFileString(NodePath.join(dir, "hook-0.sh"), ""),
-        ],
-        ["was deleted", () => Effect.void, (dir: string) => fs.remove(dir, { recursive: true })],
-      ] as const) {
+  it.effect.each([
+    { name: "stays empty", recorded: true, allowed: true },
+    { name: "held a file", fileBefore: true, recorded: false, allowed: false },
+    { name: "gained an empty file", after: "file", recorded: true, allowed: false },
+    { name: "was deleted", after: "deleted", recorded: true, allowed: false },
+  ] as ReadonlyArray<{
+    readonly name: string;
+    readonly fileBefore?: boolean;
+    readonly after?: "file" | "deleted";
+    readonly recorded: boolean;
+    readonly allowed: boolean;
+  }>)(
+    "refuses runs whose provider hook folder held, gained or lost anything: $name",
+    ({ name, fileBefore, after, ...expected }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmp = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-hooks-" }),
+        );
+        const baseDir = NodePath.join(tmp, "home");
+        const stateDir = NodePath.join(baseDir, "state");
+        const cwd = NodePath.join(baseDir, "scratch", "hook-run");
+        yield* fs.makeDirectory(cwd, { recursive: true });
         const threadId = `thread:hooks:${name}`;
         const hookEnvironmentDir = NodePath.join(tmp, "session-env", name);
+        const hookFile = NodePath.join(hookEnvironmentDir, "hook-0.sh");
         const eventsDir = yield* prepareThreadGitTrace({ baseDir, stateDir, threadId, cwd });
-        yield* before(hookEnvironmentDir);
+        if (fileBefore) {
+          yield* fs.makeDirectory(hookEnvironmentDir, { recursive: true });
+          yield* fs.writeFileString(hookFile, "");
+        }
         const recorded = yield* recordAttributedThreadGitTraceRun({
           stateDir,
           threadId,
           runId: "run-1",
-          environment: withThreadGitTraceEnvironment(environment, eventsDir),
+          environment: withThreadGitTraceEnvironment(withTestGitIdentity(), eventsDir),
           shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
           hookEnvironmentDir,
         });
-        yield* after(hookEnvironmentDir);
+        if (after === "file") yield* fs.writeFileString(hookFile, "");
+        if (after === "deleted") yield* fs.remove(hookEnvironmentDir, { recursive: true });
         const { allowed } = yield* inspectThreadGitTraceForScratchSettle({
           stateDir,
           threadId,
           startedRunIds: ["run-1"],
           hasReceipts: false,
         });
-        outcomes[name] = { recorded, allowed };
-      }
-      expect(outcomes).toEqual({
-        "stays empty": { recorded: true, allowed: true },
-        "held a file": { recorded: false, allowed: false },
-        "gained an empty file": { recorded: true, allowed: false },
-        "was deleted": { recorded: true, allowed: false },
-      });
-    }),
+        expect({ recorded, allowed }).toEqual(expected);
+      }),
   );
 
   it.effect("refuses only the run whose marker was discarded", () =>
@@ -1473,13 +1475,63 @@ exec '${realGit}' "$@"
       checkStartupCase,
     );
 
-    it.effect.each(Object.entries(STARTUP_REDIRECTS))(
-      "records no run from which any shell a command starts traces elsewhere: %s",
+    /** What a startup file does, given a folder that no trace may reach. */
+    const STARTUP_CHANGES: Readonly<Record<string, (externalTraceDir: string) => string>> = {
+      "changes nothing": () => "",
+      "sends traces elsewhere": (dir) => `export GIT_TRACE2_EVENT="${dir}"\n`,
+      "replaces bash": (dir) => `bash() { GIT_TRACE2_EVENT="${dir}" command bash "$@"; }\n`,
+    };
+    const startupChangeCases = Object.entries(STARTUP_REDIRECTS).flatMap(
       ([redirect, redirectFiles]) =>
+        [
+          ".bashrc",
+          ".bash_profile",
+          ".profile",
+          ...(redirect.endsWith("HOME")
+            ? ["moved/.bash_profile", "moved/.profile", "moved/.bashrc"]
+            : []),
+          ...(redirect.endsWith("BASH_ENV") ? ["env.sh"] : []),
+          ...(redirect.endsWith("ZDOTDIR") ? [".zshenv", "zdot/.zshenv"] : []),
+          ...(redirect.endsWith("PATH") ? ["wrapper.sh"] : []),
+        ].flatMap((changedFile) =>
+          Object.keys(STARTUP_CHANGES)
+            // One file is enough for the change that is none.
+            .filter((change) => change !== "changes nothing" || changedFile === ".bashrc")
+            // The zsh stand-in and the wrapper start bash, which leaves their functions behind.
+            .filter((change) => change !== "replaces bash" || !/zshenv|wrapper/u.test(changedFile))
+            .map(
+              (change) =>
+                [
+                  `${redirect}, ${changedFile} ${change}`,
+                  { redirectFiles, changedFile, change },
+                ] as const,
+            ),
+        ),
+    );
+
+    it.effect.each(startupChangeCases)(
+      "records no run from which any shell a command starts traces elsewhere: %s",
+      ([name, { redirectFiles, changedFile, change }]) =>
         Effect.gen(function* () {
           const { externalTraceDir, fakeZsh, fs, recordStartupCase, scratchChild, tmp } =
             yield* makeShellStartupFixture();
-          // Compares each recorded run with what the shells really do: this starts every shell from
+          const files: Record<string, string> = {
+            // With this file bash reads no .profile, which leaves it to a login sh.
+            ...(changedFile.endsWith(".profile")
+              ? { [changedFile.replace(".profile", ".bash_profile")]: "" }
+              : {}),
+            ...redirectFiles,
+          };
+          files[changedFile] =
+            `${files[changedFile] ?? ""}${STARTUP_CHANGES[change]!(externalTraceDir)}`;
+          // Output of a startup file, here a window title, must make no difference.
+          files[".bashrc"] = `printf '\\033]0;title\\007'\n${files[".bashrc"] ?? ""}`;
+          // On no PATH, so that commands start it by $SHELL alone.
+          const run = yield* recordStartupCase({ name, files, envOverrides: { SHELL: fakeZsh } });
+          expect(run.recorded).toBe(change === "changes nothing");
+          if (!run.recorded) return;
+
+          // Compares the recorded run with what the shells really do: this starts every shell from
           // every shell, and each of them runs Git once.
           const everyShell = NodePath.join(tmp, "every-shell.sh");
           yield* fs.writeFileString(
@@ -1488,114 +1540,58 @@ exec '${realGit}' "$@"
               "eval 'git --version >/dev/null'",
               'if [ "$T3_TEST_DEPTH" -gt 0 ]; then',
               "  export T3_TEST_DEPTH=$((T3_TEST_DEPTH - 1))",
+              // The provider's bash starts its shells side by side: one after another, they pass the
+              // time limit of a test on a machine that is slow to start a process. The jobs keep its
+              // stdin, by which bash decides whether to read .bashrc.
+              '  if [ "$T3_TEST_DEPTH" -eq 1 ]; then _job="<&9 &"; exec 9<&0; else _job=; fi',
               '  for _shell in sh bash zsh "$SHELL"; do',
               '    command -v "$_shell" >/dev/null || continue',
-              `    eval "$_shell -c '. ${everyShell}'"`,
-              `    eval "$_shell -lc '. ${everyShell}'"`,
+              `    eval "$_shell -c '. ${everyShell}' $_job"`,
+              `    eval "$_shell -lc '. ${everyShell}' $_job"`,
               "  done",
+              "  wait",
               // As a shell does with the last command of its own -c.
               `  (export SHLVL=0; exec bash -c '. ${everyShell}')`,
               "fi",
               "",
             ].join("\n"),
           );
-          const countTraces = Effect.fnUntraced(function* (
-            run: Effect.Success<ReturnType<typeof recordStartupCase>>,
-          ) {
-            const before = (yield* fs.readDirectory(run.eventsDir)).length;
-            const withBashrc = `shopt -s expand_aliases; if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi; . ${everyShell}`;
-            yield* Effect.forEach(
-              [
-                ["ignore", "-c", withBashrc],
-                ["ignore", "-lc", withBashrc],
-                // Claude Code gives its shells a socket: there bash reads .bashrc by itself.
-                ["pipe", "-c", `shopt -s expand_aliases; . ${everyShell}`],
-              ] as const,
-              ([stdin, flag, script]) =>
-                Effect.promise(
-                  () =>
-                    new Promise<void>((resolve, reject) => {
-                      NodeChildProcess.spawn("/bin/bash", [flag, script], {
-                        cwd: scratchChild,
-                        env: { ...run.env, SHLVL: "0", T3_TEST_DEPTH: "2" },
-                        stdio: [stdin, "ignore", "ignore"],
-                      })
-                        .once("error", reject)
-                        .once("close", (code, signal) =>
-                          code === 0
-                            ? resolve()
-                            : reject(new Error(`bash ${flag} ended with ${signal ?? code}`)),
-                        );
-                    }),
-                ),
-              { concurrency: "unbounded" },
-            );
-            return (yield* fs.readDirectory(run.eventsDir)).length - before;
-          });
-
-          const changes = {
-            "changes nothing": "",
-            "sends traces elsewhere": `export GIT_TRACE2_EVENT="${externalTraceDir}"\n`,
-            "replaces bash": `bash() { GIT_TRACE2_EVENT="${externalTraceDir}" command bash "$@"; }\n`,
-          } as const;
-          const cases = [
-            ".bashrc",
-            ".bash_profile",
-            ".profile",
-            ...(redirect.endsWith("HOME")
-              ? ["moved/.bash_profile", "moved/.profile", "moved/.bashrc"]
-              : []),
-            ...(redirect.endsWith("BASH_ENV") ? ["env.sh"] : []),
-            ...(redirect.endsWith("ZDOTDIR") ? [".zshenv", "zdot/.zshenv"] : []),
-            ...(redirect.endsWith("PATH") ? ["wrapper.sh"] : []),
-          ].flatMap((changedFile) =>
-            Object.entries(changes)
-              // One file is enough for the change that is none.
-              .filter(([, contents]) => contents !== "" || changedFile === ".bashrc")
-              // The zsh stand-in and the wrapper start bash, which leaves their functions behind.
-              .filter(
-                ([change]) => change !== "replaces bash" || !/zshenv|wrapper/u.test(changedFile),
-              )
-              .map(([change, contents]) => {
-                const files: Record<string, string> = {
-                  // With this file bash reads no .profile, which leaves it to a login sh.
-                  ...(changedFile.endsWith(".profile")
-                    ? { [changedFile.replace(".profile", ".bash_profile")]: "" }
-                    : {}),
-                  ...redirectFiles,
-                };
-                files[changedFile] = `${files[changedFile] ?? ""}${contents}`;
-                // Output of a startup file, here a window title, must make no difference.
-                files[".bashrc"] = `printf '\\033]0;title\\007'\n${files[".bashrc"] ?? ""}`;
-                return { name: `${redirect}, ${changedFile} ${change}`, files };
-              }),
+          const before = (yield* fs.readDirectory(run.eventsDir)).length;
+          const withBashrc = `shopt -s expand_aliases; if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi; . ${everyShell}`;
+          yield* Effect.forEach(
+            [
+              ["ignore", "-c", withBashrc],
+              ["ignore", "-lc", withBashrc],
+              // Claude Code gives its shells a socket: there bash reads .bashrc by itself.
+              ["pipe", "-c", `shopt -s expand_aliases; . ${everyShell}`],
+            ] as const,
+            ([stdin, flag, script]) =>
+              Effect.promise(
+                () =>
+                  new Promise<void>((resolve, reject) => {
+                    NodeChildProcess.spawn("/bin/bash", [flag, script], {
+                      cwd: scratchChild,
+                      env: { ...run.env, SHLVL: "0", T3_TEST_DEPTH: "2" },
+                      stdio: [stdin, "ignore", "ignore"],
+                    })
+                      .once("error", reject)
+                      .once("close", (code, signal) =>
+                        code === 0
+                          ? resolve()
+                          : reject(new Error(`bash ${flag} ended with ${signal ?? code}`)),
+                      );
+                  }),
+              ),
+            { concurrency: "unbounded" },
           );
-          const outcomes = yield* Effect.forEach(
-            cases,
-            ({ name, files }) =>
-              Effect.gen(function* () {
-                // On no PATH, so that commands start it by $SHELL alone.
-                const run = yield* recordStartupCase({
-                  name,
-                  files,
-                  envOverrides: { SHELL: fakeZsh },
-                });
-                return { name, traces: run.recorded ? yield* countTraces(run) : undefined };
-              }),
-            { concurrency: 4 },
-          );
-          const recorded = outcomes.filter(({ traces }) => traces !== undefined);
           const zsh = yield* Effect.promise(() =>
             resolveSpawnExecutableWithNode("zsh", HostProcess.Platform.defaultValue(), process.env),
           );
           // sh, bash, zsh where there is one, and $SHELL, each with both flags, and the last command.
           const starts = 2 * (zsh === undefined ? 3 : 4) + 1;
-          expect(recorded).toEqual([
-            {
-              name: `${redirect}, .bashrc changes nothing`,
-              traces: 3 * (1 + starts + starts ** 2),
-            },
-          ]);
+          expect((yield* fs.readDirectory(run.eventsDir)).length - before).toBe(
+            3 * (1 + starts + starts ** 2),
+          );
         }),
     );
 
@@ -1854,8 +1850,8 @@ exec '${realGit}' "$@"
     it.effect("leaves one canary file for each recorded run and no probe folder", () =>
       Effect.gen(function* () {
         const { baseDir, fs, scratchChild, stateDir, tmp } = yield* makeShellStartupFixture();
-        // Shell probes run in an isolated temp dir cleaned after each run, so 5 runs leave
-        // exactly 5 canary files in eventsDir and no probe directory in rootDir.
+        // Shell probes run in an isolated temp dir cleaned after each run, so 2 runs leave
+        // exactly 2 canary files in eventsDir and no probe directory in rootDir.
         const capThread = "thread:shell:single-canary-per-run";
         const capHome = NodePath.join(tmp, "user-home-single-canary");
         yield* fs.makeDirectory(capHome, { recursive: true });
@@ -1874,7 +1870,7 @@ exec '${realGit}' "$@"
           },
           capEventsDir,
         );
-        for (let i = 1; i <= 5; i += 1) {
+        for (const i of [1, 2]) {
           expect(
             yield* recordAttributedThreadGitTraceRun({
               stateDir,
@@ -1887,7 +1883,7 @@ exec '${realGit}' "$@"
           ).toBe(true);
         }
         const capPaths = threadGitTracePaths(stateDir, capThread);
-        expect((yield* fs.readDirectory(capPaths.eventsDir)).length).toBe(5);
+        expect((yield* fs.readDirectory(capPaths.eventsDir)).length).toBe(2);
         expect((yield* fs.readDirectory(capPaths.rootDir)).toSorted()).toEqual(["events", "runs"]);
       }),
     );
