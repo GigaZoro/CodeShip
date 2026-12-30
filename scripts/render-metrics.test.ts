@@ -15,12 +15,15 @@ import {
 
 const mountReport = { commits: 2, renders: 10, components: { Row: 10 } };
 
+const spawned = vi.hoisted((): string[][] => []);
+
 vi.mock("node:child_process", () => ({
   spawnSync: (
-    _command: string,
-    _args: string[],
+    command: string,
+    args: string[],
     options: { env: { T3CODE_RENDER_REPORT_DIR: string } },
   ) => {
+    spawned.push([command, ...args]);
     NodeFS.writeFileSync(
       NodePath.join(options.env.T3CODE_RENDER_REPORT_DIR, "mount.json"),
       JSON.stringify(mountReport),
@@ -45,6 +48,25 @@ describe("runOnce", () => {
       NodeFS.rmSync(home, { recursive: true, force: true });
     }
   });
+});
+
+it("runs every scenario file with the runner that retries a page that never connected", () => {
+  spawned.length = 0;
+  runOnce();
+  const web = NodePath.resolve(import.meta.dirname, "../apps/web/test");
+  const scenarios = NodeFS.readdirSync(web).filter((file) => file.endsWith(".renders.tsx"));
+  expect(scenarios.length).toBeGreaterThan(0);
+  expect(spawned).toEqual([
+    [
+      process.execPath,
+      NodePath.resolve(import.meta.dirname, "lib/run-cached-test-group.ts"),
+      "--require-all",
+      ...scenarios.toSorted().map((file) => `./test/${file}`),
+      "--",
+      "--project",
+      "renders",
+    ],
+  ]);
 });
 
 describe("nondeterministic", () => {

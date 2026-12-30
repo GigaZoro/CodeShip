@@ -52,6 +52,7 @@ import {
   prepare,
   docReaderTests,
   extractCheckedTests,
+  extractRetriedTests,
   extractSlowPassingTests,
   formatErasedTypeOnlyMessage,
   formatSlowPassingTestsSummary,
@@ -95,6 +96,7 @@ import {
   changedTestRequestEnv,
   GROUP_TIME_MARKER,
   hostUncachedTests,
+  RETRIED_TEST_MARKER,
   TEST_FILES_MARKER,
   testGroupTask,
 } from "./lib/cached-tests.ts";
@@ -2799,6 +2801,20 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     ]);
   });
 
+  it("names each file its group ran a second time", () => {
+    const retried = (file: string) => `${RETRIED_TEST_MARKER}${JSON.stringify(file)}`;
+    const extracted = extractRetriedTests(
+      ["start", retried("b.test.ts"), retried("a.test.ts"), retried("b.test.ts"), "end"].join("\n"),
+    );
+    assert.deepStrictEqual(extracted, {
+      note: [
+        "ran a second time, as nothing started it in time at first: a.test.ts",
+        "ran a second time, as nothing started it in time at first: b.test.ts",
+      ],
+      cleanedOutput: "start\nend",
+    });
+  });
+
   it("counts a selected file only by its least covered result, so printed text never adds coverage", () => {
     const marker = (results: Record<string, string>) =>
       `${TEST_FILES_MARKER}${JSON.stringify(results)}`;
@@ -2978,6 +2994,66 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
       );
       assert.deepStrictEqual(yield* summarize([hung("node --test (2 files)", "running\n")]), [
         noFailure,
+      ]);
+    }),
+  );
+
+  it.effect("names the files a step ran a second time however the step ends", () =>
+    Effect.gen(function* () {
+      const retried = "ran a second time, as nothing started it in time at first: late.test.ts";
+      const retrying = (
+        name: string,
+        end: Effect.Effect<{ readonly ok: boolean; readonly output: string }>,
+      ): Step<never> => ({
+        name,
+        slowTest: true,
+        run: (_slots, collect) =>
+          Effect.sync(() => collect(`${RETRIED_TEST_MARKER}"late.test.ts"\n`)).pipe(
+            Effect.andThen(end),
+          ),
+      });
+      const notes = (
+        results: ReadonlyArray<{
+          readonly name: string;
+          readonly outcome: string;
+          readonly note: ReadonlyArray<string>;
+        }>,
+      ) => results.map(({ name, outcome, note }) => [name, outcome, note]);
+
+      for (const landing of [false, true]) {
+        const written = yield* Deferred.make<void>();
+        const stopped = yield* runSteps(
+          [
+            retrying(
+              "test",
+              Deferred.succeed(written, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+            {
+              name: "lint",
+              run: () =>
+                Deferred.await(written).pipe(Effect.as({ ok: false, output: "lint error" })),
+            },
+          ],
+          { concurrency: 2, timeoutSeconds: 60, slotDirectory: yield* slotDirectory, landing },
+        );
+        assert.deepStrictEqual(notes(stopped), [
+          ["test", "STOPPED", landing ? [retried] : ["stopped after lint ended FAIL", retried]],
+          ["lint", "FAIL", []],
+        ]);
+      }
+
+      const fiber = yield* runSteps(
+        [
+          retrying("hangs", Effect.never),
+          // A step that ends in an error returns only that error.
+          retrying("errors", Effect.succeed({ ok: false, output: "git failed" })),
+        ],
+        { concurrency: 2, timeoutSeconds: 10, slotDirectory: yield* slotDirectory },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      assert.deepStrictEqual(notes(yield* Fiber.join(fiber)), [
+        ["hangs", "TIMEOUT", [retried]],
+        ["errors", "FAIL", [retried]],
       ]);
     }),
   );
@@ -8574,6 +8650,32 @@ it("surfaces slow passing tests in check:changed summary across cached runs and 
     "fixture.test.ts :: takes over 25 percent of timeout (3.00s / 10.00s, 30%)",
   );
   expect(testCacheReplay.stdout).not.toContain(SLOW_TEST_MARKER);
+});
+
+it("names a file this run ran a second time when it reuses the previous run's summary", () => {
+  using project = launcherFixture();
+  // Outside the checkout, so both runs have the same inputs and only the second one reports the file.
+  const late = NodePath.join(project.home, "late");
+  // A test that is never cached, so an unchanged checkout runs it again.
+  project.write(
+    "scripts/lib/cached-tests.test.ts",
+    `import { existsSync } from "node:fs";
+    import { it } from "vite-plus/test";
+    it("reports a second run", () => {
+      if (existsSync(${JSON.stringify(late)})) console.log(${JSON.stringify(`${RETRIED_TEST_MARKER}"late.test.ts"`)});
+    });`,
+  );
+  const note = "ran a second time, as nothing started it in time at first: late.test.ts";
+
+  const first = project.run("");
+  expect(first.status, first.stdout + first.stderr).toBe(0);
+  expect(first.stdout).not.toContain(note);
+
+  NodeFS.writeFileSync(late, "");
+  const reused = project.run("");
+  expect(reused.status, reused.stdout + reused.stderr).toBe(0);
+  expect(reused.stdout).toContain("Checks passed with the previous run's summary.");
+  expect(reused.stdout).toContain(note);
 });
 
 it("keeps in the pass receipt what became of each test file, whatever a test prints, when the run or its groups are replayed", () => {

@@ -131,6 +131,12 @@ export const GROUP_TIME_MARKER = "__T3_GROUP_TIME__=";
 export const testGroupTask = (files: readonly string[]) =>
   "test-cache:" + NodeCrypto.createHash("sha256").update(files.join("\0")).digest("hex");
 
+/**
+ * Names, as a JSON string, one test file that runs a second time, because no worker or browser page
+ * started it the first time. The second run prints it as it starts. check:changed's summary lists them.
+ */
+export const RETRIED_TEST_MARKER = "__T3_RETRIED_TEST__=";
+
 /** `skipped`: ran with no passing test. `excluded`: the package's test config leaves the file out. */
 export type TestFileResult = "passed" | "skipped" | "excluded";
 
