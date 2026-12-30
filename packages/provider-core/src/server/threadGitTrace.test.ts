@@ -1923,477 +1923,506 @@ exec '${realGit}' "$@"
     );
   });
 
-  it.effect(
-    "bounds Windows probe hangs and leftover stdout holders through endingWindowsTrees job teardown",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const tmp = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-win-tree-" }),
-        );
-        const baseDir = NodePath.join(tmp, "home");
-        const stateDir = NodePath.join(baseDir, "state");
-        const scratchChild = NodePath.join(baseDir, "scratch", "win-run");
-        yield* fs.makeDirectory(scratchChild, { recursive: true });
+  describe("through the shells of Windows", () => {
+    const apps = (user: string) =>
+      "C:\\Users\\" + user + "\\AppData\\Local\\Microsoft\\WindowsApps";
+    const storePowerShell = NodePath.win32.join(apps("store"), "pwsh.EXE");
+    const storeBash = NodePath.win32.join(apps("wsl"), "bash.EXE");
+    const wslTarget =
+      "C:\\Program Files\\WindowsApps\\MicrosoftCorporationII.WindowsSubsystemForLinux_2.0.0.0_x64__8wekyb3d8bbwe\\bash.exe";
+    const cmd = "C:\\Windows\\System32\\cmd.exe";
+    const otherCmd = "D:\\tools\\cmd.exe";
+    const gitBash = "C:\\Git\\bin\\bash.exe";
+    const otherBash = "D:\\msys64\\usr\\bin\\bash.exe";
+    const powerShellPath = "D:\\tools\\pwsh.exe";
+    const path = "C:\\T3Test\\bin;C:\\Git\\cmd";
+    const launchEnv = {
+      COMSPEC: cmd,
+      PATHEXT: ".COM;.EXE;.CMD",
+      CLAUDE_CODE_GIT_BASH_PATH: "C:/Git/bin/bash.exe",
+      PATH: path,
+      HOME: "C:\\Users\\me",
+      ZDOTDIR: "C:\\Users\\me\\zsh",
+    };
+    interface WindowsCase {
+      readonly mode?: "stdout-held" | "hang";
+      /** What the agent's environment has besides `launchEnv`, or lacks. */
+      readonly launch?: Readonly<Record<string, string | undefined>>;
+      readonly startup?: Readonly<Record<string, string | undefined>>;
+      readonly onlyShell?: string;
+      readonly unreported?: string;
+      /** CLAUDE_CODE_SHELL, a shell besides cmd and Git Bash. */
+      readonly shell?: string;
+      /** What the machine has, by the name or the path that finds it. */
+      readonly programs?: Readonly<Record<string, string>>;
+      readonly pathFiles?: Readonly<Record<string, "file" | "denied">>;
+      /** The shells probed, if not cmd, the configured Git Bash and `shell`. */
+      readonly probed?: ReadonlyArray<string>;
+      readonly recorded: boolean;
+    }
+    const noConfiguredBash = { CLAUDE_CODE_GIT_BASH_PATH: undefined };
 
-        const makeFakeWinSpawner = (
-          mode: "stdout-held" | "hang" | "answers",
-          startup: Readonly<Record<string, string | undefined>> = {},
-          /** The only shell that `startup` applies to, if not to all. */
-          onlyShell?: string,
-          /** A variable that startup files take off the list of those Git reports. */
-          unreported?: string,
-        ) => {
-          const answers = mode === "answers";
-          const job: WindowsJob = {
-            host: "job-host.exe",
-            name: `Global\\CodeShip.Job.trace-${mode}`,
-            child: { pid: 42, created: "134395200001234567" },
-          };
-          const jobsStopped: Array<string> = [];
-          const forceKillAfters: Array<unknown> = [];
-          const traceDirs: Array<string> = [];
-          const shellsStarted: Array<string> = [];
-          const spawner = markWindowsJobSpawner(
-            ChildProcessSpawner.make((command) =>
-              Effect.gen(function* () {
-                if (command._tag === "StandardCommand" && command.command === job.host) {
-                  jobsStopped.push(job.name);
-                  return ChildProcessSpawner.makeHandle({
-                    pid: ChildProcessSpawner.ProcessId(99),
-                    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-                    isRunning: Effect.succeed(false),
-                    kill: () => Effect.void,
-                    stdin: Sink.drain,
-                    stdout: Stream.empty,
-                    stderr: Stream.empty,
-                    all: Stream.empty,
-                    getInputFd: () => Sink.drain,
-                    getOutputFd: () => Stream.empty,
-                    unref: Effect.succeed(Effect.void),
-                  });
-                }
-                if (command._tag === "StandardCommand") {
-                  forceKillAfters.push(command.options.forceKillAfter);
-                }
-                let running = mode === "hang";
-                const { args, options } =
-                  command._tag === "StandardCommand" ? command : { args: [], options: {} };
-                const probeEnv: Record<string, string | undefined> = Object.fromEntries(
-                  Object.entries(options.env ?? {}).filter(
-                    (entry): entry is [string, string] => typeof entry[1] === "string",
-                  ),
-                );
-                const traceDir = probeEnv["GIT_TRACE2_EVENT"];
-                if (traceDir !== undefined) traceDirs.push(traceDir);
-                if (command._tag === "StandardCommand" && command.command !== "git") {
-                  shellsStarted.push(command.command);
-                }
-                if (answers && traceDir !== undefined) {
-                  // Git started by a shell records what its startup made of the environment.
-                  const shell =
-                    command._tag === "StandardCommand" && command.command !== "git"
-                      ? command.command
-                      : undefined;
-                  const changes =
-                    shell !== undefined && (onlyShell ?? shell) === shell ? startup : {};
-                  const gitEnv: Record<string, string | undefined> = {
-                    // Git names its own folder even when nothing sets one.
-                    GIT_EXEC_PATH: "C:/Git/mingw64/libexec/git-core",
-                    ...probeEnv,
-                    ...changes,
-                  };
-                  const reported = gitEnv["GIT_TRACE2_ENV_VARS"]!.split(",").filter(
-                    (name) => shell === undefined || name !== unreported,
-                  );
-                  gitEnv["GIT_TRACE2_ENV_VARS"] = reported.join(",");
-                  const canary =
-                    shell === undefined
-                      ? String(args[1])
-                      : `advice.t3tracecanary=${gitEnv["T3_GIT_TRACE_CANARY_KEY"]}`;
-                  const isGitBash = shell?.toLowerCase().endsWith("bash.exe") ?? false;
-                  if (shell !== undefined) {
-                    gitEnv["T3_GIT_TRACE_WINDOWS_PATH"] = isGitBash
-                      ? `C:\\Git\\mingw64\\bin;C:\\Git\\usr\\bin;${gitEnv["PATH"]}`
-                      : gitEnv["PATH"];
-                  }
-                  for (const start of isGitBash ? ["", " (git from PATH)"] : [""]) {
-                    const canaryEnv = {
-                      ...gitEnv,
-                      T3_GIT_TRACE_CANARY_START: `${gitEnv["T3_GIT_TRACE_CANARY_START"]}${start}`,
-                    } as Record<string, string | undefined>;
-                    yield* fs.writeFileString(
-                      NodePath.join(traceDir, `fake-${canary.slice(-64)}${start.length}.jsonl`),
-                      [
-                        { event: "start", argv: ["git", "-c", canary, "--version"] },
-                        { event: "cmd_name", name: "version", hierarchy: "version" },
-                        ...reported.flatMap((param) =>
-                          canaryEnv[param]
-                            ? [{ event: "def_param", param, value: canaryEnv[param] }]
-                            : [],
-                        ),
-                        { event: "exit", code: 0 },
-                      ]
-                        .map((entry) => `${JSON.stringify({ sid: "sid-1", ...entry })}\n`)
-                        .join(""),
-                    );
-                  }
-                }
-                const stdout = answers
-                  ? Stream.empty
-                  : mode === "stdout-held"
-                    ? Stream.concat(Stream.make(new TextEncoder().encode("held\r\n")), Stream.never)
-                    : Stream.never;
-                const handle = ChildProcessSpawner.makeHandle({
-                  pid: ChildProcessSpawner.ProcessId(42),
-                  exitCode:
-                    mode === "hang"
-                      ? Effect.never
-                      : Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-                  isRunning: Effect.sync(() => running),
-                  kill: () =>
-                    Effect.sync(() => {
-                      running = false;
-                    }),
+    /** Stands in for the job that ends a Windows process tree, and for the folders on PATH. */
+    const makeWindowsFixture = Effect.fnUntraced(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmp = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-git-trace-win-tree-" }),
+      );
+      const baseDir = NodePath.join(tmp, "home");
+      const stateDir = NodePath.join(baseDir, "state");
+      const scratchChild = NodePath.join(baseDir, "scratch", "win-run");
+      yield* fs.makeDirectory(scratchChild, { recursive: true });
+
+      const makeFakeWinSpawner = (
+        mode: "stdout-held" | "hang" | "answers",
+        startup: Readonly<Record<string, string | undefined>> = {},
+        /** The only shell that `startup` applies to, if not to all. */
+        onlyShell?: string,
+        /** A variable that startup files take off the list of those Git reports. */
+        unreported?: string,
+      ) => {
+        const answers = mode === "answers";
+        const job: WindowsJob = {
+          host: "job-host.exe",
+          name: `Global\\CodeShip.Job.trace-${mode}`,
+          child: { pid: 42, created: "134395200001234567" },
+        };
+        const jobsStopped: Array<string> = [];
+        const forceKillAfters: Array<unknown> = [];
+        const traceDirs: Array<string> = [];
+        const shellsStarted: Array<string> = [];
+        const spawner = markWindowsJobSpawner(
+          ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (command._tag === "StandardCommand" && command.command === job.host) {
+                jobsStopped.push(job.name);
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(99),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
                   stdin: Sink.drain,
-                  stdout,
+                  stdout: Stream.empty,
                   stderr: Stream.empty,
-                  all: stdout,
+                  all: Stream.empty,
                   getInputFd: () => Sink.drain,
-                  getOutputFd: () => stdout,
+                  getOutputFd: () => Stream.empty,
                   unref: Effect.succeed(Effect.void),
                 });
-                attachWindowsJob(handle, job);
-                return handle;
-              }),
-            ),
-          );
-          return { spawner, job, jobsStopped, forceKillAfters, traceDirs, shellsStarted };
-        };
-
-        const folderWith = Effect.fnUntraced(function* (program: string) {
-          const folder = NodePath.join(tmp, `folder-with-${program}`);
-          yield* fs.makeDirectory(folder);
-          yield* fs.writeFileString(NodePath.join(folder, program), "");
-          return folder;
-        });
-        const withTool = yield* folderWith("tool.exe");
-        const withGit = yield* folderWith("git.cmd");
-        const withBash = yield* folderWith("Bash");
-        const withPowerShell = yield* folderWith("pwsh.exe");
-        const directoryStat = yield* Effect.promise(() => NodeFS.promises.stat(tmp));
-        const fileStat = yield* Effect.promise(() =>
-          NodeFS.promises.stat(NodePath.join(withTool, "tool.exe")),
-        );
-        const apps = (user: string) =>
-          "C:\\Users\\" + user + "\\AppData\\Local\\Microsoft\\WindowsApps";
-        const storePowerShell = NodePath.win32.join(apps("store"), "pwsh.EXE");
-        const storeBash = NodePath.win32.join(apps("wsl"), "bash.EXE");
-        const wslTarget =
-          "C:\\Program Files\\WindowsApps\\MicrosoftCorporationII.WindowsSubsystemForLinux_2.0.0.0_x64__8wekyb3d8bbwe\\bash.exe";
-        const resolveInFolder =
-          (
-            folder: string,
-            files: Readonly<Record<string, "file" | "denied">>,
-          ): SpawnExecutableResolver =>
-          async (...args) => {
-            const directory: { readdir(path: string): Promise<string[]> } = NodeFS.promises;
-            using _listing = vi.spyOn(directory, "readdir").mockResolvedValue(Object.keys(files));
-            using _stat = vi
-              .spyOn(NodeFS.promises, "stat")
-              .mockImplementation(async (candidate) => {
-                if (candidate === folder) return directoryStat;
-                const path = String(candidate);
-                const kind =
-                  NodePath.win32.dirname(path) === folder
-                    ? files[NodePath.win32.basename(path).toLowerCase()]
+              }
+              if (command._tag === "StandardCommand") {
+                forceKillAfters.push(command.options.forceKillAfter);
+              }
+              let running = mode === "hang";
+              const { args, options } =
+                command._tag === "StandardCommand" ? command : { args: [], options: {} };
+              const probeEnv: Record<string, string | undefined> = Object.fromEntries(
+                Object.entries(options.env ?? {}).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === "string",
+                ),
+              );
+              const traceDir = probeEnv["GIT_TRACE2_EVENT"];
+              if (traceDir !== undefined) traceDirs.push(traceDir);
+              if (command._tag === "StandardCommand" && command.command !== "git") {
+                shellsStarted.push(command.command);
+              }
+              if (answers && traceDir !== undefined) {
+                // Git started by a shell records what its startup made of the environment.
+                const shell =
+                  command._tag === "StandardCommand" && command.command !== "git"
+                    ? command.command
                     : undefined;
-                if (kind === "file") return fileStat;
-                const code = kind === "denied" ? "EACCES" : "ENOENT";
-                throw Object.assign(new Error(code), { code });
+                const changes =
+                  shell !== undefined && (onlyShell ?? shell) === shell ? startup : {};
+                const gitEnv: Record<string, string | undefined> = {
+                  // Git names its own folder even when nothing sets one.
+                  GIT_EXEC_PATH: "C:/Git/mingw64/libexec/git-core",
+                  ...probeEnv,
+                  ...changes,
+                };
+                const reported = gitEnv["GIT_TRACE2_ENV_VARS"]!.split(",").filter(
+                  (name) => shell === undefined || name !== unreported,
+                );
+                gitEnv["GIT_TRACE2_ENV_VARS"] = reported.join(",");
+                const canary =
+                  shell === undefined
+                    ? String(args[1])
+                    : `advice.t3tracecanary=${gitEnv["T3_GIT_TRACE_CANARY_KEY"]}`;
+                const isGitBash = shell?.toLowerCase().endsWith("bash.exe") ?? false;
+                if (shell !== undefined) {
+                  gitEnv["T3_GIT_TRACE_WINDOWS_PATH"] = isGitBash
+                    ? `C:\\Git\\mingw64\\bin;C:\\Git\\usr\\bin;${gitEnv["PATH"]}`
+                    : gitEnv["PATH"];
+                }
+                for (const start of isGitBash ? ["", " (git from PATH)"] : [""]) {
+                  const canaryEnv = {
+                    ...gitEnv,
+                    T3_GIT_TRACE_CANARY_START: `${gitEnv["T3_GIT_TRACE_CANARY_START"]}${start}`,
+                  } as Record<string, string | undefined>;
+                  yield* fs.writeFileString(
+                    NodePath.join(traceDir, `fake-${canary.slice(-64)}${start.length}.jsonl`),
+                    [
+                      { event: "start", argv: ["git", "-c", canary, "--version"] },
+                      { event: "cmd_name", name: "version", hierarchy: "version" },
+                      ...reported.flatMap((param) =>
+                        canaryEnv[param]
+                          ? [{ event: "def_param", param, value: canaryEnv[param] }]
+                          : [],
+                      ),
+                      { event: "exit", code: 0 },
+                    ]
+                      .map((entry) => `${JSON.stringify({ sid: "sid-1", ...entry })}\n`)
+                      .join(""),
+                  );
+                }
+              }
+              const stdout = answers
+                ? Stream.empty
+                : mode === "stdout-held"
+                  ? Stream.concat(Stream.make(new TextEncoder().encode("held\r\n")), Stream.never)
+                  : Stream.never;
+              const handle = ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(42),
+                exitCode:
+                  mode === "hang" ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.sync(() => running),
+                kill: () =>
+                  Effect.sync(() => {
+                    running = false;
+                  }),
+                stdin: Sink.drain,
+                stdout,
+                stderr: Stream.empty,
+                all: stdout,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => stdout,
+                unref: Effect.succeed(Effect.void),
               });
-            return await resolveSpawnExecutableWithNode(...args);
-          };
-        // A probe must check the alias even though a normal launch looks past it.
+              attachWindowsJob(handle, job);
+              return handle;
+            }),
+          ),
+        );
+        return { spawner, job, jobsStopped, forceKillAfters, traceDirs, shellsStarted };
+      };
+
+      const folderWith = Effect.fnUntraced(function* (program: string) {
+        const folder = NodePath.join(tmp, `folder-with-${program}`);
+        yield* fs.makeDirectory(folder);
+        yield* fs.writeFileString(NodePath.join(folder, program), "");
+        return folder;
+      });
+      const withTool = yield* folderWith("tool.exe");
+      const withGit = yield* folderWith("git.cmd");
+      const withBash = yield* folderWith("Bash");
+      const withPowerShell = yield* folderWith("pwsh.exe");
+      const directoryStat = yield* Effect.promise(() => NodeFS.promises.stat(tmp));
+      const fileStat = yield* Effect.promise(() =>
+        NodeFS.promises.stat(NodePath.join(withTool, "tool.exe")),
+      );
+      const resolveInFolder =
+        (
+          folder: string,
+          files: Readonly<Record<string, "file" | "denied">>,
+        ): SpawnExecutableResolver =>
+        async (...args) => {
+          const directory: { readdir(path: string): Promise<string[]> } = NodeFS.promises;
+          using _listing = vi.spyOn(directory, "readdir").mockResolvedValue(Object.keys(files));
+          using _stat = vi.spyOn(NodeFS.promises, "stat").mockImplementation(async (candidate) => {
+            if (candidate === folder) return directoryStat;
+            const path = String(candidate);
+            const kind =
+              NodePath.win32.dirname(path) === folder
+                ? files[NodePath.win32.basename(path).toLowerCase()]
+                : undefined;
+            if (kind === "file") return fileStat;
+            const code = kind === "denied" ? "EACCES" : "ENOENT";
+            throw Object.assign(new Error(code), { code });
+          });
+          return await resolveSpawnExecutableWithNode(...args);
+        };
+      return {
+        baseDir,
+        fs,
+        makeFakeWinSpawner,
+        resolveInFolder,
+        scratchChild,
+        stateDir,
+        withBash,
+        withGit,
+        withPowerShell,
+        withTool,
+      };
+    });
+    type WindowsCaseBuilder = (
+      fixture: Effect.Success<ReturnType<typeof makeWindowsFixture>>,
+    ) => WindowsCase;
+
+    it.effect("finds the alias of a Store app, which a normal launch looks past", () =>
+      Effect.gen(function* () {
+        const { resolveInFolder } = yield* makeWindowsFixture();
         const resolveAlias = resolveInFolder(apps("store"), { "pwsh.exe": "denied" });
         expect(
           yield* Effect.promise(async () => resolveAlias("pwsh", "win32", { PATH: apps("store") })),
         ).toBeUndefined();
-        const cmd = "C:\\Windows\\System32\\cmd.exe";
-        const otherCmd = "D:\\tools\\cmd.exe";
-        const gitBash = "C:\\Git\\bin\\bash.exe";
-        const otherBash = "D:\\msys64\\usr\\bin\\bash.exe";
-        const powerShellPath = "D:\\tools\\pwsh.exe";
-        const path = "C:\\T3Test\\bin;C:\\Git\\cmd";
-        const longerProbeDirs: Array<string> = [];
-        const launchEnv = {
-          COMSPEC: cmd,
-          PATHEXT: ".COM;.EXE;.CMD",
-          CLAUDE_CODE_GIT_BASH_PATH: "C:/Git/bin/bash.exe",
-          PATH: path,
-          HOME: "C:\\Users\\me",
-          ZDOTDIR: "C:\\Users\\me\\zsh",
+      }),
+    );
+
+    const checkWindowsCase = ([name, build]: readonly [string, WindowsCaseBuilder]) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeWindowsFixture();
+        const { baseDir, fs, makeFakeWinSpawner, resolveInFolder, scratchChild, stateDir } =
+          fixture;
+        const options = build(fixture);
+        const { launch, mode, onlyShell, programs, shell, startup, unreported } = options;
+        const environment = {
+          ...launchEnv,
+          ...launch,
+          ...(shell === undefined ? {} : { CLAUDE_CODE_SHELL: shell }),
         };
-        interface WindowsCase {
-          readonly mode?: "stdout-held" | "hang";
-          /** What the agent's environment has besides `launchEnv`, or lacks. */
-          readonly launch?: Readonly<Record<string, string | undefined>>;
-          readonly startup?: Readonly<Record<string, string | undefined>>;
-          readonly onlyShell?: string;
-          readonly unreported?: string;
-          /** CLAUDE_CODE_SHELL, a shell besides cmd and Git Bash. */
-          readonly shell?: string;
-          /** What the machine has, by the name or the path that finds it. */
-          readonly programs?: Readonly<Record<string, string>>;
-          readonly pathFiles?: Readonly<Record<string, "file" | "denied">>;
-          /** The shells probed, if not cmd, the configured Git Bash and `shell`. */
-          readonly probed?: ReadonlyArray<string>;
-          readonly recorded: boolean;
+        const threadId = `thread:win:${name}`;
+        const eventsDir = yield* prepareThreadGitTrace({
+          baseDir,
+          stateDir,
+          threadId,
+          cwd: scratchChild,
+        });
+        expect(eventsDir).toBeDefined();
+        const fake = makeFakeWinSpawner(mode ?? "answers", startup, onlyShell, unreported);
+        const recorded = yield* recordAttributedThreadGitTraceRun({
+          stateDir,
+          threadId,
+          runId: `run:win:${name}`,
+          environment: withThreadGitTraceEnvironment(environment, eventsDir),
+          shellLaunch: CLAUDE_GIT_TRACE_SHELL_LAUNCH,
+          ...(mode === undefined ? {} : { probeTimeoutMs: 300, totalTimeoutMs: 1_500 }),
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.Environment, environment),
+          Effect.provideService(
+            SpawnExecutableResolution,
+            options.pathFiles === undefined
+              ? (command) => programs?.[command]
+              : resolveInFolder(environment.PATH, options.pathFiles),
+          ),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readLink: (path) =>
+              path === storeBash ? Effect.succeed(wslTarget) : fs.readLink(path),
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner),
+        );
+        expect(fake.forceKillAfters.length, name).toBeGreaterThan(0);
+        for (const forceKillAfter of fake.forceKillAfters) {
+          expect(forceKillAfter, name).toBe("1 second");
         }
-        const noConfiguredBash = { CLAUDE_CODE_GIT_BASH_PATH: undefined };
-        const cases: Readonly<Record<string, WindowsCase>> = {
-          "store-powershell-redirects": {
-            launch: { PATH: apps("store") },
-            pathFiles: { "pwsh.exe": "denied" },
-            startup: { GIT_TRACE2_MAX_FILES: "1" },
-            onlyShell: storePowerShell,
-            probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, storePowerShell],
-            recorded: false,
-          },
-          "store-powershell-keeps-traces": {
-            launch: { PATH: apps("store") },
-            pathFiles: { "pwsh.exe": "denied" },
-            probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, storePowerShell],
-            recorded: true,
-          },
-          "store-wsl-alias": {
-            launch: { ...noConfiguredBash, PATH: apps("wsl") },
-            pathFiles: { "bash.exe": "denied" },
-            probed: [cmd],
-            recorded: true,
-          },
-          "regular-bash-in-alias-directory": {
-            launch: { ...noConfiguredBash, PATH: apps("regular") },
-            pathFiles: { "bash.exe": "file" },
-            probed: [cmd, NodePath.win32.join(apps("regular"), "bash.EXE")],
-            recorded: true,
-          },
-          "powershell-prefers-a-script-over-the-executable": {
-            launch: { PATH: "D:\\scripts" },
-            pathFiles: { "bash.ps1": "file", "bash.exe": "file" },
-            probed: [],
-            recorded: false,
-          },
-          clean: { recorded: true },
-          harmless: { startup: { PROMPT: "$G" }, recorded: true },
-          "user-shell-is-another-path-of-bash": {
-            startup: { SHELL: "C:/Git/usr/bin/bash" },
-            recorded: true,
-          },
-          "user-shell-is-a-zsh-elsewhere": {
-            startup: { SHELL: "C:/tools/zsh.exe" },
-            recorded: false,
-          },
-          "user-shell-is-a-zsh-elsewhere-in-cmd-alone": {
-            startup: { SHELL: "C:/tools/zsh.exe" },
-            onlyShell: cmd,
-            recorded: false,
-          },
-          "trace-file-limit": { startup: { GIT_TRACE2_MAX_FILES: "1" }, recorded: false },
-          "startup-file-added": { startup: { BASH_ENV: "C:\\override.sh" }, recorded: false },
-          "startup-folder-removed": { startup: { ZDOTDIR: undefined }, recorded: false },
-          "home-moved": { startup: { HOME: "C:\\override" }, recorded: false },
-          "startup-file-added-and-hidden": {
-            startup: { BASH_ENV: "C:\\override.sh" },
-            unreported: "BASH_ENV",
-            recorded: false,
-          },
-          "path-gains-other-programs": {
-            startup: { PATH: `${withTool};${path};C:\\T3Test\\gone` },
-            recorded: true,
-          },
-          "path-ends-in-a-space": {
-            launch: { PATH: `${withGit};${path};C:\\T3Test\\last ` },
-            recorded: true,
-          },
-          "path-gains-git-in-front": { startup: { PATH: `${withGit};${path}` }, recorded: false },
-          "path-gains-git-in-front-in-cmd-alone": {
-            startup: { PATH: `${withGit};${path}` },
-            onlyShell: cmd,
-            recorded: false,
-          },
-          "path-gains-bash-at-the-end": {
-            startup: { PATH: `${path};${withBash}` },
-            recorded: false,
-          },
-          "programs-found-by-another-extension": {
-            startup: { PATHEXT: ".CMD;.COM;.EXE" },
-            onlyShell: cmd,
-            recorded: false,
-          },
-          "programs-started-by-another-cmd": {
-            startup: { COMSPEC: otherCmd },
-            onlyShell: cmd,
-            recorded: false,
-          },
-          "cmd-names-itself-where-nothing-did": {
-            launch: { COMSPEC: undefined, SystemRoot: "C:\\Windows" },
-            startup: { COMSPEC: cmd },
-            recorded: true,
-          },
-          "another-cmd-where-nothing-named-one": {
-            launch: { COMSPEC: undefined, SystemRoot: "C:\\Windows" },
-            startup: { COMSPEC: otherCmd },
-            onlyShell: cmd,
-            recorded: false,
-          },
-          "configured-cmd": { shell: otherCmd, recorded: true },
-          "configured-cmd-redirects": {
-            shell: otherCmd,
-            startup: { GIT_TRACE2_MAX_FILES: "1" },
-            onlyShell: otherCmd,
-            recorded: false,
-          },
-          "powershell-adds-its-own-folder-and-extension": {
-            shell: powerShellPath,
-            startup: {
-              PATH: `${withPowerShell};${path}`,
-              PATHEXT: ".COM;.EXE;.CMD;.CPL",
-              T3_GIT_TRACE_POWERSHELL_HOME: withPowerShell,
-            },
-            onlyShell: powerShellPath,
-            recorded: true,
-          },
-          "powershell-adds-another-powershell": {
-            shell: powerShellPath,
-            startup: {
-              PATH: `${withPowerShell};${path}`,
-              T3_GIT_TRACE_POWERSHELL_HOME: "D:\\tools",
-            },
-            onlyShell: powerShellPath,
-            recorded: false,
-          },
-          "cmd-says-it-is-in-a-folder-of-powershell": {
-            startup: {
-              PATH: `${withPowerShell};${path}`,
-              T3_GIT_TRACE_POWERSHELL_HOME: withPowerShell,
-            },
-            onlyShell: cmd,
-            recorded: false,
-          },
-          "bash-of-the-git-that-runs": {
-            launch: noConfiguredBash,
-            programs: { [gitBash]: gitBash },
-            probed: [cmd, gitBash],
-            recorded: true,
-          },
-          "bash-of-the-git-that-runs-redirects": {
-            launch: noConfiguredBash,
-            programs: { [gitBash]: gitBash },
-            startup: { GIT_TRACE2_MAX_FILES: "1" },
-            onlyShell: gitBash,
-            probed: [cmd, gitBash],
-            recorded: false,
-          },
-          "bash-on-path-where-git-has-none": {
-            launch: noConfiguredBash,
-            programs: { bash: otherBash },
-            probed: [cmd, otherBash],
-            recorded: true,
-          },
-          // It starts Linux programs, which no probe here speaks for.
-          "bash-of-wsl": {
-            launch: noConfiguredBash,
-            programs: { bash: "C:\\Windows\\System32\\bash.exe" },
-            probed: [cmd],
-            recorded: true,
-          },
-          "zsh-on-path-where-no-bash-can-start-it": {
-            launch: noConfiguredBash,
-            programs: { zsh: "D:\\tools\\zsh.exe" },
-            probed: [],
-            recorded: false,
-          },
-          "another-cmd-on-path": {
-            programs: { cmd: otherCmd },
-            probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, otherCmd],
-            recorded: true,
-          },
-          "script-on-path-by-the-name-of-cmd": {
-            programs: { cmd: "D:\\tools\\cmd.bat" },
-            probed: [],
-            recorded: false,
-          },
-          "script-on-path-by-the-name-of-bash": {
-            programs: { bash: "D:\\tools\\bash.ps1" },
-            probed: [],
-            recorded: false,
-          },
-          "stdout-held": { mode: "stdout-held", recorded: false },
-          hang: { mode: "hang", recorded: false },
-        };
-        for (const [name, options] of Object.entries(cases)) {
-          const { launch, mode, onlyShell, programs, shell, startup, unreported } = options;
-          const environment = {
-            ...launchEnv,
-            ...launch,
-            ...(shell === undefined ? {} : { CLAUDE_CODE_SHELL: shell }),
-          };
-          const threadId = `thread:win:${name}`;
-          const eventsDir = yield* prepareThreadGitTrace({
-            baseDir,
-            stateDir,
-            threadId,
-            cwd: scratchChild,
-          });
-          expect(eventsDir).toBeDefined();
-          const fake = makeFakeWinSpawner(mode ?? "answers", startup, onlyShell, unreported);
-          const recorded = yield* recordAttributedThreadGitTraceRun({
-            stateDir,
-            threadId,
-            runId: `run:win:${name}`,
-            environment: withThreadGitTraceEnvironment(environment, eventsDir),
-            shellLaunch: CLAUDE_GIT_TRACE_SHELL_LAUNCH,
-            ...(mode === undefined ? {} : { probeTimeoutMs: 300, totalTimeoutMs: 1_500 }),
-          }).pipe(
-            Effect.provideService(HostProcess.Platform, "win32"),
-            Effect.provideService(HostProcess.Environment, environment),
-            Effect.provideService(
-              SpawnExecutableResolution,
-              options.pathFiles === undefined
-                ? (command) => programs?.[command]
-                : resolveInFolder(environment.PATH, options.pathFiles),
+        expect(recorded, name).toBe(options.recorded);
+        expect(fake.jobsStopped, name).toEqual(mode === undefined ? [] : [fake.job.name]);
+        if (mode === undefined) {
+          expect(new Set(fake.shellsStarted), name).toEqual(
+            new Set(
+              options.probed ?? [
+                cmd,
+                launchEnv.CLAUDE_CODE_GIT_BASH_PATH,
+                ...(shell === undefined ? [] : [shell]),
+              ],
             ),
-            Effect.provideService(FileSystem.FileSystem, {
-              ...fs,
-              readLink: (path) =>
-                path === storeBash ? Effect.succeed(wslTarget) : fs.readLink(path),
-            }),
-            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner),
           );
-          expect(fake.forceKillAfters.length, name).toBeGreaterThan(0);
-          for (const forceKillAfter of fake.forceKillAfters) {
-            expect(forceKillAfter, name).toBe("1 second");
-          }
-          expect(recorded, name).toBe(options.recorded);
-          expect(fake.jobsStopped, name).toEqual(mode === undefined ? [] : [fake.job.name]);
-          if (mode === undefined) {
-            expect(new Set(fake.shellsStarted), name).toEqual(
-              new Set(
-                options.probed ?? [
-                  cmd,
-                  launchEnv.CLAUDE_CODE_GIT_BASH_PATH,
-                  ...(shell === undefined ? [] : [shell]),
-                ],
-              ),
-            );
-          }
-          const { eventsDir: commandsDir } = threadGitTracePaths(stateDir, threadId);
-          longerProbeDirs.push(...fake.traceDirs.filter((dir) => dir.length > commandsDir.length));
         }
+        const { eventsDir: commandsDir } = threadGitTracePaths(stateDir, threadId);
         // Windows Git opens no trace file whose path passes 260 characters, so a probe must not
         // need a longer path than the commands it stands for.
-        expect(longerProbeDirs).toEqual([]);
+        expect(fake.traceDirs.filter((dir) => dir.length > commandsDir.length)).toEqual([]);
+      });
+
+    it.effect.each(
+      Object.entries<WindowsCaseBuilder>({
+        "store-powershell-redirects": () => ({
+          launch: { PATH: apps("store") },
+          pathFiles: { "pwsh.exe": "denied" },
+          startup: { GIT_TRACE2_MAX_FILES: "1" },
+          onlyShell: storePowerShell,
+          probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, storePowerShell],
+          recorded: false,
+        }),
+        "store-powershell-keeps-traces": () => ({
+          launch: { PATH: apps("store") },
+          pathFiles: { "pwsh.exe": "denied" },
+          probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, storePowerShell],
+          recorded: true,
+        }),
+        "store-wsl-alias": () => ({
+          launch: { ...noConfiguredBash, PATH: apps("wsl") },
+          pathFiles: { "bash.exe": "denied" },
+          probed: [cmd],
+          recorded: true,
+        }),
+        "regular-bash-in-alias-directory": () => ({
+          launch: { ...noConfiguredBash, PATH: apps("regular") },
+          pathFiles: { "bash.exe": "file" },
+          probed: [cmd, NodePath.win32.join(apps("regular"), "bash.EXE")],
+          recorded: true,
+        }),
+        "powershell-prefers-a-script-over-the-executable": () => ({
+          launch: { PATH: "D:\\scripts" },
+          pathFiles: { "bash.ps1": "file", "bash.exe": "file" },
+          probed: [],
+          recorded: false,
+        }),
+        clean: () => ({ recorded: true }),
+        harmless: () => ({ startup: { PROMPT: "$G" }, recorded: true }),
+        "user-shell-is-another-path-of-bash": () => ({
+          startup: { SHELL: "C:/Git/usr/bin/bash" },
+          recorded: true,
+        }),
+        "user-shell-is-a-zsh-elsewhere": () => ({
+          startup: { SHELL: "C:/tools/zsh.exe" },
+          recorded: false,
+        }),
+        "user-shell-is-a-zsh-elsewhere-in-cmd-alone": () => ({
+          startup: { SHELL: "C:/tools/zsh.exe" },
+          onlyShell: cmd,
+          recorded: false,
+        }),
+        "trace-file-limit": () => ({ startup: { GIT_TRACE2_MAX_FILES: "1" }, recorded: false }),
+        "startup-file-added": () => ({ startup: { BASH_ENV: "C:\\override.sh" }, recorded: false }),
+        "startup-folder-removed": () => ({ startup: { ZDOTDIR: undefined }, recorded: false }),
+        "home-moved": () => ({ startup: { HOME: "C:\\override" }, recorded: false }),
+        "startup-file-added-and-hidden": () => ({
+          startup: { BASH_ENV: "C:\\override.sh" },
+          unreported: "BASH_ENV",
+          recorded: false,
+        }),
+        "path-gains-other-programs": ({ withTool }) => ({
+          startup: { PATH: `${withTool};${path};C:\\T3Test\\gone` },
+          recorded: true,
+        }),
+        "path-ends-in-a-space": ({ withGit }) => ({
+          launch: { PATH: `${withGit};${path};C:\\T3Test\\last ` },
+          recorded: true,
+        }),
+        "path-gains-git-in-front": ({ withGit }) => ({
+          startup: { PATH: `${withGit};${path}` },
+          recorded: false,
+        }),
+        "path-gains-git-in-front-in-cmd-alone": ({ withGit }) => ({
+          startup: { PATH: `${withGit};${path}` },
+          onlyShell: cmd,
+          recorded: false,
+        }),
+        "path-gains-bash-at-the-end": ({ withBash }) => ({
+          startup: { PATH: `${path};${withBash}` },
+          recorded: false,
+        }),
+        "programs-found-by-another-extension": () => ({
+          startup: { PATHEXT: ".CMD;.COM;.EXE" },
+          onlyShell: cmd,
+          recorded: false,
+        }),
+        "programs-started-by-another-cmd": () => ({
+          startup: { COMSPEC: otherCmd },
+          onlyShell: cmd,
+          recorded: false,
+        }),
+        "cmd-names-itself-where-nothing-did": () => ({
+          launch: { COMSPEC: undefined, SystemRoot: "C:\\Windows" },
+          startup: { COMSPEC: cmd },
+          recorded: true,
+        }),
+        "another-cmd-where-nothing-named-one": () => ({
+          launch: { COMSPEC: undefined, SystemRoot: "C:\\Windows" },
+          startup: { COMSPEC: otherCmd },
+          onlyShell: cmd,
+          recorded: false,
+        }),
+        "configured-cmd": () => ({ shell: otherCmd, recorded: true }),
+        "configured-cmd-redirects": () => ({
+          shell: otherCmd,
+          startup: { GIT_TRACE2_MAX_FILES: "1" },
+          onlyShell: otherCmd,
+          recorded: false,
+        }),
+        "powershell-adds-its-own-folder-and-extension": ({ withPowerShell }) => ({
+          shell: powerShellPath,
+          startup: {
+            PATH: `${withPowerShell};${path}`,
+            PATHEXT: ".COM;.EXE;.CMD;.CPL",
+            T3_GIT_TRACE_POWERSHELL_HOME: withPowerShell,
+          },
+          onlyShell: powerShellPath,
+          recorded: true,
+        }),
+        "powershell-adds-another-powershell": ({ withPowerShell }) => ({
+          shell: powerShellPath,
+          startup: {
+            PATH: `${withPowerShell};${path}`,
+            T3_GIT_TRACE_POWERSHELL_HOME: "D:\\tools",
+          },
+          onlyShell: powerShellPath,
+          recorded: false,
+        }),
+        "cmd-says-it-is-in-a-folder-of-powershell": ({ withPowerShell }) => ({
+          startup: {
+            PATH: `${withPowerShell};${path}`,
+            T3_GIT_TRACE_POWERSHELL_HOME: withPowerShell,
+          },
+          onlyShell: cmd,
+          recorded: false,
+        }),
+        "bash-of-the-git-that-runs": () => ({
+          launch: noConfiguredBash,
+          programs: { [gitBash]: gitBash },
+          probed: [cmd, gitBash],
+          recorded: true,
+        }),
+        "bash-of-the-git-that-runs-redirects": () => ({
+          launch: noConfiguredBash,
+          programs: { [gitBash]: gitBash },
+          startup: { GIT_TRACE2_MAX_FILES: "1" },
+          onlyShell: gitBash,
+          probed: [cmd, gitBash],
+          recorded: false,
+        }),
+        "bash-on-path-where-git-has-none": () => ({
+          launch: noConfiguredBash,
+          programs: { bash: otherBash },
+          probed: [cmd, otherBash],
+          recorded: true,
+        }),
+        // It starts Linux programs, which no probe here speaks for.
+        "bash-of-wsl": () => ({
+          launch: noConfiguredBash,
+          programs: { bash: "C:\\Windows\\System32\\bash.exe" },
+          probed: [cmd],
+          recorded: true,
+        }),
+        "zsh-on-path-where-no-bash-can-start-it": () => ({
+          launch: noConfiguredBash,
+          programs: { zsh: "D:\\tools\\zsh.exe" },
+          probed: [],
+          recorded: false,
+        }),
+        "another-cmd-on-path": () => ({
+          programs: { cmd: otherCmd },
+          probed: [cmd, launchEnv.CLAUDE_CODE_GIT_BASH_PATH, otherCmd],
+          recorded: true,
+        }),
+        "script-on-path-by-the-name-of-cmd": () => ({
+          programs: { cmd: "D:\\tools\\cmd.bat" },
+          probed: [],
+          recorded: false,
+        }),
+        "script-on-path-by-the-name-of-bash": () => ({
+          programs: { bash: "D:\\tools\\bash.ps1" },
+          probed: [],
+          recorded: false,
+        }),
+        "stdout-held": () => ({ mode: "stdout-held", recorded: false }),
+        hang: () => ({ mode: "hang", recorded: false }),
       }),
-  );
+    )(
+      "records a run only if every shell keeps its traces, and ends what a probe leaves: %s",
+      checkWindowsCase,
+    );
+  });
 });
