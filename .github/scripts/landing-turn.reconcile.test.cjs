@@ -132,6 +132,12 @@ test(
     const rebased = git(cwd, "rev-parse", "HEAD");
     assert.notEqual(rebased, head);
     recordPass(cwd, git(cwd, "rev-parse", "HEAD^{tree}"), git(cwd, "rev-parse", "origin/main"));
+    // The failed first push must leave this review usable by the retry.
+    const reject = path.join(origin, "hooks", "update");
+    fs.writeFileSync(reject, '#!/bin/sh\n[ "$1" != refs/heads/main ]\n', { mode: 0o755 });
+    await assert.rejects(land({ cwd, remote: "origin", check: () => true }), /git push failed/);
+    fs.unlinkSync(reject);
+    assert.equal(git(origin, "rev-parse", "main"), git(mover, "rev-parse", "HEAD"));
     const stopKilling = killOnMainUpdate(root, origin);
     const crashed = crashedLanding(root, cwd, "after-push");
     stopKilling();
