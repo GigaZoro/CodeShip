@@ -1241,6 +1241,18 @@ function environmentId() {
   return fs.readFileSync(path.join(home, "userdata", "environment-id"), "utf8").trim();
 }
 
+// A detached worker can outlive its caller. This host-local marker can only refuse reuse,
+// even if the caller never reconnects to record the carry in its own receipt log.
+function remoteCarryFile(cwd, reviewedCommit) {
+  return path.join(commonGitDir(cwd), "t3-landing", "carried", reviewedCommit);
+}
+
+function warnReview(stage, error) {
+  // Child errors can include the entire command, request and stderr.
+  const code = error?.code ?? error?.name;
+  warnLanding(stage, /^[A-Z][A-Za-z0-9_]{0,48}$/.test(code) ? code : "review operation failed");
+}
+
 // Only a locator travels with the staged commit. No verdict from the initiating command
 // authorizes a push, and the locator stays fixed across reattachment and land-rebased.
 async function reviewLocator(cwd, tip) {
@@ -1253,18 +1265,19 @@ async function reviewLocator(cwd, tip) {
   if (!proof?.task_id || !proof.thread_id) return null;
   const original = receipt.carried_from ?? receipt;
   // Dispatch counts rounds per item. CodeShip counts them per review part in a thread.
-  const { round } = review.verifier.readDispatchRound({
+  const { round, available, reason } = review.verifier.readDispatchRound({
     item: receipt.item,
     head: original.reviewed_commit,
   });
-  if (!round) return { missingSeat: true };
+  if (!available && reason !== "dispatch_ledger_missing") return { unavailable: true };
+  if (!round && receipt.item.startsWith("AB#")) return { missingSeat: true };
   return {
     origin: environmentId(),
     taskId: proof.task_id,
     threadId: proof.thread_id,
     reviewer: original.reviewer,
     round: proof.round,
-    dispatchRound: round.round,
+    dispatchRound: round?.round ?? null,
     item: receipt.item,
     base: original.base,
     reviewBase: proof.base,
@@ -1289,8 +1302,23 @@ async function peerDecision(request) {
       },
     );
     answer = JSON.parse(stdout);
-  } catch {
-    return "review origin unavailable or unlinked";
+  } catch (error) {
+    warnReview("ask the review origin", error);
+    if (error.code === "ENOENT") return "landing review cli missing";
+    if (error.killed || error.signal === "SIGKILL") return "review origin timed out";
+    if (error instanceof SyntaxError) return "invalid review answer";
+    const reason = /landing-review: ([a-z ]{1,64})/.exec(error.stderr)?.[1]?.trim();
+    return [
+      "review origin unlinked",
+      "review link disabled",
+      "review link refused",
+      "review origin needs an update",
+      "review origin timed out",
+      "invalid review answer",
+      "review link storage unavailable",
+    ].includes(reason)
+      ? reason
+      : "review origin unavailable";
   }
   if (!isDeepStrictEqual(answer?.request, request)) return "replayed or mismatched review answer";
   if (answer.verdict === "approved") return null;
@@ -1299,9 +1327,7 @@ async function peerDecision(request) {
     : "invalid review answer";
 }
 
-async function verifyRemoteReview(cwd, base, head, items, verifier) {
-  const encoded = process.env[REMOTE_REVIEW_ENV];
-  if (!encoded) return { reason: "missing approval on the review origin", reviewedCommit: null };
+async function verifyRemoteReview(cwd, base, head, items, verifier, encoded) {
   const locator = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
   if (locator.vetoed) return { reviewedCommit: null, reason: "review vetoed on the review origin" };
   if (locator.missingSeat) return { reviewedCommit: null, reason: "missing review seat" };
@@ -1330,28 +1356,8 @@ async function verifyRemoteReview(cwd, base, head, items, verifier) {
   if (reviewedCommit === head && locator.base !== base) return refuse("wrong review base");
   if (!reviewApplies(cwd, base, head, locator.base, reviewedCommit, verifier))
     return refuse("wrong review head or non-identical rebase");
-  const receipts = verifier.readApprovalReceipts();
-  if (verifier.approvalLandedOn(cwd, { reviewed_commit: reviewedCommit }, base, { receipts }))
-    return refuse("review already used on main");
-  for (const [subject, parent] of new Map([
-    [reviewedCommit, locator.base],
-    [head, base],
-  ])) {
-    const records = verifier.readCodeshipReviewRecords({ head: subject });
-    if (!records.available) return refuse("landing host review service unavailable");
-    if (
-      records.records.some(
-        (row) =>
-          row.status === "completed" && ["blocked", "changes_required"].includes(row.verdict),
-      ) ||
-      verifier.findCoveringApproval(cwd, {
-        base: parent,
-        head: subject,
-        receipts: receipts.filter((entry) => entry.reviewed_commit === subject),
-      }).vetoed
-    )
-      return refuse("review vetoed on the landing host");
-  }
+  const refusal = publisherRefusal(cwd, verifier, reviewedCommit, locator.base, head, base);
+  if (refusal) return refuse(refusal);
   const repository = normalizeOriginUrl(git(cwd, ["remote", "get-url", "origin"]).stdout);
   const run = validateRemoteRunName(path.basename(process.env[REMOTE_RUN_DIR_ENV]));
   const reason = await peerDecision({
@@ -1364,7 +1370,44 @@ async function verifyRemoteReview(cwd, base, head, items, verifier) {
     newMain: head,
     candidateTree: git(cwd, ["rev-parse", head + "^{tree}"]).stdout,
   });
-  return reason ? refuse(reason) : { reviewedCommit };
+  if (reason) return refuse(reason);
+  return {
+    reviewedCommit,
+    landed() {
+      if (head === reviewedCommit) return;
+      const file = remoteCarryFile(cwd, reviewedCommit);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      writeFileAtomic(file, head);
+    },
+  };
+}
+
+function publisherRefusal(cwd, verifier, reviewedCommit, originalBase, head, base) {
+  const receipts = verifier.readApprovalReceipts();
+  if (fs.statSync(remoteCarryFile(cwd, reviewedCommit), { throwIfNoEntry: false }))
+    return "review already used on main";
+  if (verifier.approvalLandedOn(cwd, { reviewed_commit: reviewedCommit }, base, { receipts }))
+    return "review already used on main";
+  for (const [subject, parent] of new Map([
+    [reviewedCommit, originalBase],
+    [head, base],
+  ])) {
+    const records = verifier.readCodeshipReviewRecords({ head: subject });
+    if (!records.available) return "landing host review service unavailable";
+    if (
+      records.records.some(
+        (row) =>
+          row.status === "completed" && ["blocked", "changes_required"].includes(row.verdict),
+      ) ||
+      verifier.findCoveringApproval(cwd, {
+        base: parent,
+        head: subject,
+        receipts: receipts.filter((entry) => entry.reviewed_commit === subject),
+      }).vetoed
+    )
+      return "review vetoed on the landing host";
+  }
+  return null;
 }
 
 async function reviewForPush(cwd, base, head) {
@@ -1372,8 +1415,10 @@ async function reviewForPush(cwd, base, head) {
   if (!items.size) return null;
   const file = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
   const verifier = await import(pathToFileURL(file).href);
-  if (process.env[REMOTE_WORKER_ENV] === "1")
-    return verifyRemoteReview(cwd, base, head, items, verifier);
+  const worker = process.env[REMOTE_WORKER_ENV] === "1";
+  const encoded = process.env[REMOTE_REVIEW_ENV];
+  // A named origin (including a refusal there) is authoritative throughout this run.
+  if (worker && encoded) return verifyRemoteReview(cwd, base, head, items, verifier, encoded);
   let reviewedCommit = null;
   // A stack gets one approval of the entire range. A Task's intermediate head never suffices.
   for (const item of items) {
@@ -1397,6 +1442,32 @@ async function reviewForPush(cwd, base, head) {
       )
     )
       continue;
+    if (worker) {
+      const subject = origin.reviewed_commit;
+      const reason = publisherRefusal(cwd, verifier, subject, origin.base, head, base);
+      if (reason) return { reviewedCommit: subject, reason };
+      const proof = receipt.provenance;
+      if (!proof?.task_id) return { reviewedCommit: subject, reason: "missing review task" };
+      const dispatch = verifier.readDispatchRound({ item: receipt.item, head: subject });
+      if (
+        (!dispatch.available && dispatch.reason !== "dispatch_ledger_missing") ||
+        ((item || dispatch.round) &&
+          !dispatch.seats.some(
+            (seat) => seat.chat === proof.thread_id && seat.reviewer === proof.reviewer,
+          ))
+      )
+        return { reviewedCommit: subject, reason: "missing review seat" };
+      const evidence = verifier.verifyReviewEvidence({
+        item: receipt.item,
+        taskId: proof.task_id,
+        commit: subject,
+        base: origin.base,
+        reviewer: origin.reviewer,
+        worktree: cwd,
+      });
+      if (!evidence.ok || evidence.provenance.round !== proof.round)
+        return { reviewedCommit: subject, reason: "missing approval on the landing host" };
+    }
     return {
       receipt,
       verifier,
@@ -1407,7 +1478,11 @@ async function reviewForPush(cwd, base, head) {
   const scope = [...items].join(", ");
   return {
     reviewedCommit,
-    reason: scope ? `no covering approval for ${scope}` : "no covering approval",
+    reason: worker
+      ? "missing approval on the review origin"
+      : scope
+        ? `no covering approval for ${scope}`
+        : "no covering approval",
   };
 }
 
@@ -1428,6 +1503,7 @@ class ReviewRefused extends Error {
 
 async function requireReview(cwd, base, head) {
   const review = await reviewForPush(cwd, base, head).catch((error) => {
+    if (process.env[REMOTE_WORKER_ENV] === "1") warnReview("verify on the landing host", error);
     throw new ReviewRefused(
       base,
       head,
@@ -7565,6 +7641,18 @@ async function cleanupStagingRef({ cwd, remote, stagingRef, after = runAfter }) 
   }
 }
 
+// The return channel carries no approval. Reconstruct the landed range from the original
+// linear stack and let the local verifier prove the rebase before recording its use.
+async function recordRemoteCarry(cwd, original, commit) {
+  if (!original || original.head === commit) return;
+  const count = git(cwd, ["rev-list", "--count", original.base + ".." + original.head]).stdout;
+  const base = git(cwd, ["rev-parse", commit + "~" + count]).stdout;
+  const review = await reviewForPush(cwd, base, commit);
+  if (!review?.landed || review.reviewedCommit !== original.head)
+    throw new Error("Cannot prove the landed copy of the original review.");
+  review.landed();
+}
+
 async function syncLocalAfterRemoteLand({
   cwd,
   remote,
@@ -7572,6 +7660,8 @@ async function syncLocalAfterRemoteLand({
   tip,
   topic,
   landedCommit,
+  original,
+  move = true,
   mainCallMs = MAIN_CALL_MS,
   after = runAfter,
   trackChild,
@@ -7596,6 +7686,8 @@ async function syncLocalAfterRemoteLand({
       allowFailure: true,
     }).ok;
     if (!isAncestor) return;
+    await recordRemoteCarry(cwd, original, landedCommit);
+    if (!move) return;
     const headResult = git(cwd, ["rev-parse", "HEAD"], { allowFailure: true });
     const topicResult = git(cwd, ["branch", "--show-current"], { allowFailure: true });
     const statusResult = git(cwd, ["status", "--porcelain", "--untracked-files=all"], {
@@ -7653,12 +7745,14 @@ function readRemoteAttempt(file) {
     throw error;
   }
   try {
-    const { host, dir, runName, stagingRef, head } = JSON.parse(raw);
+    const { host, dir, runName, stagingRef, head, original } = JSON.parse(raw);
     validateRemoteHost(host);
     validateRemoteRunName(runName);
     validateStagingRef(stagingRef);
     if (!OBJECT_ID.test(head ?? "")) throw new Error(`invalid commit ${JSON.stringify(head)}`);
-    return { host, dir: validateRemoteDir(dir), runName, stagingRef, head };
+    if (original && (!OBJECT_ID.test(original.base) || !OBJECT_ID.test(original.head)))
+      throw new Error("invalid remote review range");
+    return { host, dir: validateRemoteDir(dir), runName, stagingRef, head, original };
   } catch (error) {
     warnLanding(`read the earlier remote landing in ${file}; it is set aside`, error);
     fs.rmSync(file, { force: true });
@@ -7699,14 +7793,8 @@ async function settleRemoteAttempt({
     await cleanupStagingRef({ cwd, remote, stagingRef, after });
   };
   const settled = async (result) => {
-    await forget();
-    if (head !== tip) {
-      process.stderr.write(
-        `landing turn: the earlier landing of ${head.slice(0, 12)} (${runName} on ${host}) ended ${result.status}; this landing of ${tip.slice(0, 12)} goes on.\n`,
-      );
-      return null;
-    }
-    if (result.status === "landed" && result.releaseConfirmed !== false) {
+    const move = head === tip && result.releaseConfirmed !== false;
+    if (result.status === "landed" && (move || earlier.original)) {
       await syncLocalAfterRemoteLand({
         cwd,
         remote,
@@ -7714,10 +7802,19 @@ async function settleRemoteAttempt({
         tip,
         topic,
         landedCommit: result.commit,
+        original: earlier.original,
+        move,
         mainCallMs,
         after,
         trackChild,
       });
+    }
+    await forget();
+    if (head !== tip) {
+      process.stderr.write(
+        `landing turn: the earlier landing of ${head.slice(0, 12)} (${runName} on ${host}) ended ${result.status}; this landing of ${tip.slice(0, 12)} goes on.\n`,
+      );
+      return null;
     }
     return { ...result, remote: host, reattached: true };
   };
@@ -8028,7 +8125,11 @@ async function landRemote({
       for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
 
       try {
-        const locator = await reviewLocator(cwd, tip).catch(() => ({ unavailable: true }));
+        const locator = await reviewLocator(cwd, tip).catch((error) => {
+          warnReview("locate the original review", error);
+          return { unavailable: true };
+        });
+        const original = locator?.head ? { base: locator.base, head: locator.head } : undefined;
         // A pre-rebased tip no longer reaches the commits the host must replay. Transport
         // both histories on the same disposable ref; only its first parent is a candidate.
         const staged =
@@ -8082,6 +8183,7 @@ async function landRemote({
             runName,
             stagingRef,
             head: tip,
+            original,
             startedAt: new Date(now()).toISOString(),
           });
           return followRemoteLanding({
@@ -8107,7 +8209,7 @@ async function landRemote({
           );
           if (onMain) parsed = { status: "landed", commit: onMain };
         }
-        if (parsed || !lost) fs.rmSync(attemptFile, { force: true });
+        if (!parsed && !lost) fs.rmSync(attemptFile, { force: true });
         if (parsed) {
           const finalResult = { ...parsed, remote: selected.host };
           status = finalResult.status;
@@ -8130,7 +8232,7 @@ async function landRemote({
           }
           if (finalResult.status === "landed") {
             record.note({ releaseConfirmed: finalResult.releaseConfirmed ?? true });
-            if (finalResult.releaseConfirmed !== false) {
+            if (finalResult.releaseConfirmed !== false || original) {
               await syncLocalAfterRemoteLand({
                 cwd,
                 remote,
@@ -8138,6 +8240,8 @@ async function landRemote({
                 tip,
                 topic,
                 landedCommit: finalResult.commit,
+                original,
+                move: finalResult.releaseConfirmed !== false,
                 mainCallMs,
                 after,
                 trackChild,
@@ -8145,6 +8249,7 @@ async function landRemote({
               await waitIfStopping();
             }
           }
+          fs.rmSync(attemptFile, { force: true });
           return finalResult;
         }
         const retryHere = `run \`git fetch ${remote} ${branch}\` and \`git cherry ${remote}/${branch} HEAD\`. Only retry with \`node .github/scripts/landing-turn.cjs land --local\` if a + remains and the problem is specific to the host.`;

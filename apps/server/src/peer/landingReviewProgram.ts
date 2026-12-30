@@ -19,9 +19,12 @@ function decide() {
   if (record.base !== request.reviewBase) return "wrong review base";
   if (record.tree !== tree) return "wrong review tree";
   const dispatch = service.readDispatchRound({ item, head });
-  if (!dispatch.available || dispatch.round?.round !== request.dispatchRound ||
+  if (!dispatch.available && dispatch.reason !== "dispatch_ledger_missing") return "review service unavailable";
+  // Commit-scoped work has no item to dispatch. Never ignore a round that does exist.
+  if ((item.startsWith("AB#") || dispatch.round || request.dispatchRound !== null) &&
+      (!dispatch.round || dispatch.round.round !== request.dispatchRound ||
       !service.FULL_REVIEW_SCOPES.includes(dispatch.round.cause) ||
-      !dispatch.seats.some(seat => seat.chat === threadId && seat.reviewer === record.reviewer.providerInstanceId)) {
+      !dispatch.seats.some(seat => seat.chat === threadId && seat.reviewer === record.reviewer.providerInstanceId))) {
     return "missing review seat";
   }
   const receipts = service.readApprovalReceipts();
@@ -42,7 +45,7 @@ function decide() {
         receipts.some(row => row.reviewed_commit === newMain && row.verdict !== "approved")) return "review vetoed";
   }
   const verified = service.verifyReviewEvidence({
-    taskId, item, commit: head, base, reviewer, worktree, codeshipDb: dbPath,
+    taskId, item, commit: head, base, reviewer, worktree, codeshipDb: dbPath, existingReceipts: receipts,
   });
   if (!verified.ok) return ["unresolved_changes_required", "verdict_not_approved", "verdict_mismatch"].includes(verified.reason)
     ? "review vetoed" : "missing approval";
