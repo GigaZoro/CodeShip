@@ -1250,6 +1250,7 @@ function remoteCarryFile(cwd, reviewedCommit) {
 function warnReview(stage, error) {
   // Child errors can include the entire command, request and stderr.
   const code = error?.code ?? error?.name;
+  if (Number.isInteger(code)) return warnLanding(stage, `exit ${code}`);
   warnLanding(stage, /^[A-Z][A-Za-z0-9_]{0,48}$/.test(code) ? code : "review operation failed");
 }
 
@@ -1260,6 +1261,7 @@ async function reviewLocator(cwd, tip) {
   if (!fork.ok) return null;
   const review = await reviewForPush(cwd, fork.stdout, tip);
   if (review?.vetoed) return { vetoed: true };
+  if (review?.used) return { used: true };
   const receipt = review?.receipt;
   const proof = receipt?.provenance;
   if (!proof?.task_id || !proof.thread_id) return null;
@@ -1330,6 +1332,7 @@ async function peerDecision(request) {
 async function verifyRemoteReview(cwd, base, head, items, verifier, encoded) {
   const locator = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
   if (locator.vetoed) return { reviewedCommit: null, reason: "review vetoed on the review origin" };
+  if (locator.used) return { reviewedCommit: null, reason: "review already used on main" };
   if (locator.missingSeat) return { reviewedCommit: null, reason: "missing review seat" };
   if (locator.unavailable) return { reviewedCommit: null, reason: "review origin unavailable" };
   const reviewedCommit = locator.head;
@@ -1382,7 +1385,46 @@ async function verifyRemoteReview(cwd, base, head, items, verifier, encoded) {
   };
 }
 
-function publisherRefusal(cwd, verifier, reviewedCommit, originalBase, head, base) {
+function hostReviewRefusal(cwd, verifier, receipt, records, receipts) {
+  const { item, provenance: proof } = receipt;
+  const { reviewed_commit: head, base, reviewer } = receipt.carried_from ?? receipt;
+  const task = records.find((row) => row.taskId === proof?.task_id);
+  if (!proof?.task_id || !task || task.threadId !== proof.thread_id) return "missing review task";
+  const dispatch = verifier.readDispatchRound({ item, head });
+  if (!dispatch.available && dispatch.reason !== "dispatch_ledger_missing")
+    return "landing host review service unavailable";
+  if (
+    (item.startsWith("AB#") || dispatch.round) &&
+    (!verifier.FULL_REVIEW_SCOPES.includes(dispatch.round?.cause) ||
+      !dispatch.seats.some(
+        (seat) => seat.chat === task.threadId && seat.reviewer === task.reviewer.providerInstanceId,
+      ))
+  )
+    return "missing review seat";
+  const evidence = verifier.verifyReviewEvidence({
+    item,
+    taskId: proof.task_id,
+    commit: head,
+    base,
+    reviewer,
+    worktree: cwd,
+    existingReceipts: receipts,
+  });
+  if (!evidence.ok) return "missing approval on the landing host";
+  const verified = evidence.provenance;
+  if (
+    verified.reviewer !== proof.reviewer ||
+    verified.reviewer_thread_id !== proof.reviewer_thread_id ||
+    verified.thread_id !== proof.thread_id ||
+    verified.round !== proof.round
+  )
+    return "wrong review task";
+  if (verified.base !== proof.base) return "wrong review base";
+  if (verified.tree !== proof.tree) return "wrong review tree";
+  return null;
+}
+
+function publisherRefusal(cwd, verifier, reviewedCommit, originalBase, head, base, receipt) {
   const receipts = verifier.readApprovalReceipts();
   if (fs.statSync(remoteCarryFile(cwd, reviewedCommit), { throwIfNoEntry: false }))
     return "review already used on main";
@@ -1406,6 +1448,10 @@ function publisherRefusal(cwd, verifier, reviewedCommit, originalBase, head, bas
       }).vetoed
     )
       return "review vetoed on the landing host";
+    if (receipt && subject === reviewedCommit) {
+      const reason = hostReviewRefusal(cwd, verifier, receipt, records.records, receipts);
+      if (reason) return reason;
+    }
   }
   return null;
 }
@@ -1420,9 +1466,11 @@ async function reviewForPush(cwd, base, head) {
   // A named origin (including a refusal there) is authoritative throughout this run.
   if (worker && encoded) return verifyRemoteReview(cwd, base, head, items, verifier, encoded);
   let reviewedCommit = null;
+  let used = false;
   // A stack gets one approval of the entire range. A Task's intermediate head never suffices.
   for (const item of items) {
     const coverage = verifier.findCoveringApproval(cwd, { base, head, item });
+    if (coverage.landed) used = true;
     if (coverage.vetoed) return { reviewedCommit: head, vetoed: true, reason: "review vetoed" };
     const { receipt } = coverage;
     const subject = receipt ?? coverage.nearest?.receipt ?? coverage.landed?.receipt;
@@ -1444,29 +1492,8 @@ async function reviewForPush(cwd, base, head) {
       continue;
     if (worker) {
       const subject = origin.reviewed_commit;
-      const reason = publisherRefusal(cwd, verifier, subject, origin.base, head, base);
+      const reason = publisherRefusal(cwd, verifier, subject, origin.base, head, base, receipt);
       if (reason) return { reviewedCommit: subject, reason };
-      const proof = receipt.provenance;
-      if (!proof?.task_id) return { reviewedCommit: subject, reason: "missing review task" };
-      const dispatch = verifier.readDispatchRound({ item: receipt.item, head: subject });
-      if (
-        (!dispatch.available && dispatch.reason !== "dispatch_ledger_missing") ||
-        ((item || dispatch.round) &&
-          !dispatch.seats.some(
-            (seat) => seat.chat === proof.thread_id && seat.reviewer === proof.reviewer,
-          ))
-      )
-        return { reviewedCommit: subject, reason: "missing review seat" };
-      const evidence = verifier.verifyReviewEvidence({
-        item: receipt.item,
-        taskId: proof.task_id,
-        commit: subject,
-        base: origin.base,
-        reviewer: origin.reviewer,
-        worktree: cwd,
-      });
-      if (!evidence.ok || evidence.provenance.round !== proof.round)
-        return { reviewedCommit: subject, reason: "missing approval on the landing host" };
     }
     return {
       receipt,
@@ -1476,6 +1503,7 @@ async function reviewForPush(cwd, base, head) {
     };
   }
   const scope = [...items].join(", ");
+  if (used) return { reviewedCommit, used, reason: "review already used on main" };
   return {
     reviewedCommit,
     reason: worker

@@ -9,7 +9,13 @@ const {
   REMOTE_DIR_ENV,
   REMOTE_HOST_ENV,
   STAGING_REF_PREFIX,
-  testing: { buildRemoteProbeCommand, normalizedLoad, selectRemoteHost, shellQuote },
+  testing: {
+    buildRemoteProbeCommand,
+    normalizedLoad,
+    remoteAttemptFile,
+    selectRemoteHost,
+    shellQuote,
+  },
 } = require("./landing-turn.cjs");
 const { land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const {
@@ -523,10 +529,13 @@ fi
   t.mock.method(console, "log", (line) => logs.push(String(line)));
   const submit = async () => {
     const finalize = scenario === "reattach" ? ["--finalize", "true"] : [];
+    let attempt;
     let dropped = false;
     const code = await main(["land", "--remote", "sim-linux", ...finalize], {
       cwd,
       execSsh: async ({ remoteCommand, onStdout }) => {
+        if (remoteCommand.includes("t3-remote-land-launch"))
+          attempt = fs.readFileSync(remoteAttemptFile(cwd));
         const dropOnOutput =
           scenario === "reattach" && !dropped && remoteCommand.includes("t3-remote-land-attach");
         const result = await runShellStreaming(remoteCommand, remote.env, {
@@ -538,7 +547,7 @@ fi
       },
     });
     if (scenario === "reattach") assert.ok(dropped);
-    return { code, ...JSON.parse(logs.at(-1)) };
+    return { code, attempt, ...JSON.parse(logs.at(-1)) };
   };
   return { ...repo, cwd, base, head, host, source, submit, reads };
 }
@@ -602,6 +611,16 @@ test(
     const carry = JSON.parse(fs.readFileSync(receipts, "utf8").trim().split("\n").at(-1));
     assert.equal(carry.reviewed_commit, landed.commit);
     assert.equal(carry.carried_from.reviewed_commit, head);
+    // Restart from the state just after launch, before the original caller saw the result.
+    git(cwd, "switch", "-qc", "cs/restart", head);
+    fs.writeFileSync(receipts, beforeCarry);
+    fs.writeFileSync(remoteAttemptFile(cwd), landed.attempt);
+    const resumed = await submit();
+    assert.equal(resumed.reattached, true);
+    assert.equal(resumed.commit, landed.commit);
+    const recovered = JSON.parse(fs.readFileSync(receipts, "utf8").trim().split("\n").at(-1));
+    assert.equal(recovered.reviewed_commit, landed.commit);
+    assert.equal(recovered.carried_from.reviewed_commit, head);
     git(mover, "pull", "--ff-only", "origin", "main");
     git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
     git(mover, "push", "-q", "origin", "HEAD:main");
@@ -610,7 +629,9 @@ test(
     git(cwd, "switch", "-qc", "cs/retry", "origin/main");
     git(cwd, "cherry-pick", base + ".." + head);
     const before = readMainPushes();
-    assert.equal((await submit()).status, "review-failed");
+    const refused = await submit();
+    assert.equal(refused.status, "review-failed");
+    assert.equal(refused.reason, "review already used on main");
     // Even when the initiator never heard back, the same publisher must remember the push.
     fs.writeFileSync(receipts, beforeCarry);
     assert.equal((await submit()).reason, "review already used on main");
