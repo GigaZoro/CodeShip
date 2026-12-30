@@ -2,9 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
 const {
   REMOTE_DIR_ENV,
   REMOTE_HOST_ENV,
@@ -21,11 +19,8 @@ const { land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const {
   copyLanderScripts,
   setup,
-  setupGatedRepo,
   simulatedRemoteHost,
-  reviewHome,
-  seedReview,
-  simulateReviewLink,
+  setupReviewedStack,
 } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -462,58 +457,62 @@ test("AB#7668: dirty local worktree and marked files fail immediately before SSH
   }
 });
 
-async function workstationReview(t, scenario = "") {
-  const verifier = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
-  const service = await import(pathToFileURL(verifier).href);
-  const machines = {
-    source: { codeship_environment_id: "workstation" },
-    host: { codeship_environment_id: "publisher" },
-  };
-  const repo = setupGatedRepo({ manifest: { project: "CodeShip", machines } });
-  const { root, git, origin, cloneGated, commitChange } = repo;
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const source = reviewHome(path.join(root, "source-home"), verifier, "workstation");
-  const host = reviewHome(path.join(root, "remote-home"), verifier, "publisher");
-  const remote = simulatedRemoteHost(repo, host.env);
-  const previous = new Map(Object.keys(source.env).map((key) => [key, process.env[key]]));
-  t.after(() => {
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-  Object.assign(process.env, source.env);
-  const cwd = cloneGated("workstation");
-  const base = git(origin, "rev-parse", "main");
-  git(cwd, "switch", "-qc", "cs/workstation");
-  const untagged = scenario === "untagged";
-  commitChange(cwd, "first.txt", untagged ? "First change" : "First change AB#23400");
-  commitChange(cwd, "last.txt", "Finish the stack");
-  const head = git(cwd, "rev-parse", "HEAD");
-  const tree = git(cwd, "rev-parse", "HEAD^{tree}");
-  const holder = scenario === "host only" ? host : source;
-  const { taskId, reviewer } = seedReview(holder, { base, head, tree, untagged });
-  const item = untagged ? `commit:${head.slice(0, 12)}` : "AB#23400";
-  const recorded = service.recordApprovalReceipt(
-    { item, reviewed_commit: head, base, reviewer, round: 1, tier: 2, verdict: "approved" },
-    { worktree: cwd, taskId, env: holder.env },
+function simulateReviewLink({ root, cwd, host, source, scenario }) {
+  // Only the link is simulated. The source runs the server's decision in its own home.
+  const { LANDING_REVIEW_PROGRAM } = require("../../apps/server/src/peer/landingReviewProgram.ts");
+  const bin = path.join(host.env.HOME, ".local", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const requests = path.join(root, "requests");
+  fs.writeFileSync(requests, "");
+  const reads = () =>
+    fs
+      .readFileSync(requests, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  fs.writeFileSync(
+    path.join(bin, "t3"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const { DatabaseSync } = require("node:sqlite");
+const { execFileSync } = require("node:child_process");
+const [command, operation, input] = process.argv.slice(2);
+const request = JSON.parse(input);
+const scenario = ${JSON.stringify(scenario)};
+const source = ${JSON.stringify(source)};
+const requests = ${JSON.stringify(requests)};
+const previous = fs.readFileSync(requests, "utf8").split("\\n").filter(Boolean);
+fs.appendFileSync(requests, input + "\\n");
+if (scenario === "unsupported") {
+  console.error("landing-review: review origin needs an update");
+  process.exit(1);
+}
+if (command !== "environment" || operation !== "landing-review" || request.origin !== "workstation" ||
+    request.host !== "publisher" || scenario === "unreachable") process.exit(1);
+const verdict = execFileSync(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(LANDING_REVIEW_PROGRAM)}], {
+  env: { ...process.env, ...source.env }, encoding: "utf8", timeout: 15000,
+  input: JSON.stringify({ request, worktree: ${JSON.stringify(cwd)}, dbPath: source.database }),
+});
+if ((scenario === "late veto" && previous.length === 0) || (scenario === "hook veto" && previous.length === 1)) {
+  const db = new DatabaseSync(source.database);
+  db.prepare("INSERT INTO orchestration_v2_projection_subagents SELECT 'task:veto', thread_id, 'other', status, 'other', 'other', completed_at, json_set(payload_json, '$.review.outcome.verdict', ?, '$.review.outcome.reviewer.providerInstanceId', 'other') FROM orchestration_v2_projection_subagents WHERE subagent_id='task:whole'")
+    .run(scenario === "late veto" ? "changes_required" : "blocked");
+  db.close();
+}
+const answer = scenario === "replay" && previous.length ? JSON.parse(previous[0]) : request;
+process.stdout.write(JSON.stringify({ verdict, request: answer }));
+`,
+    { mode: 0o755 },
   );
-  assert.equal(recorded.ok, true, recorded.reason);
-  assert.equal(
-    service.findCoveringApproval(cwd, { base, head, item, env: source.env }).covered,
-    holder === source,
-  );
-  assert.equal(
-    service.findCoveringApproval(cwd, { base, head, item, env: host.env }).covered,
-    holder === host,
-  );
-  if (scenario === "prior veto") {
-    service.recordApprovalReceipt(
-      { item, reviewed_commit: head, base, reviewer, round: 1, tier: 2, verdict: "blocked" },
-      { worktree: cwd },
-    );
-  }
 
+  if (scenario === "missing cli") fs.unlinkSync(path.join(bin, "t3"));
+
+  return reads;
+}
+
+async function workstationReview(t, scenario = "") {
+  const repo = await setupReviewedStack(t, scenario);
+  const { root, remote, cwd, host, source } = repo;
   const reads = simulateReviewLink({ root, cwd, host, source, scenario });
 
   // The simulated check must issue the real tree/base receipt that the hook consumes.
@@ -549,7 +548,7 @@ fi
     if (scenario === "reattach") assert.ok(dropped);
     return { code, attempt, ...JSON.parse(logs.at(-1)) };
   };
-  return { ...repo, cwd, base, head, host, source, submit, reads };
+  return { ...repo, submit, reads };
 }
 
 test(

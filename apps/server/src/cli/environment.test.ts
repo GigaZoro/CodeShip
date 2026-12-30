@@ -269,12 +269,14 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
         request,
         verdict: "approved",
       });
-      expect(yield* read({ ...request, host: "another" }).pipe(Effect.flip)).toMatchObject({
-        detail: "landing-review: review link refused",
-      });
-      expect(yield* read({ ...request, origin: "unknown" }).pipe(Effect.flip)).toMatchObject({
-        detail: "landing-review: review origin unlinked",
-      });
+      yield* read({ ...request, host: "another" }).pipe(Effect.flip);
+      expect((yield* TestConsole.errorLines).at(-1)).toContain(
+        "landing-review: review link refused",
+      );
+      yield* read({ ...request, origin: "unknown" }).pipe(Effect.flip);
+      expect((yield* TestConsole.errorLines).at(-1)).toContain(
+        "landing-review: review origin unlinked",
+      );
       yield* read({ ...request, repository: "a".repeat(64) });
       expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
         "wrong repository",
@@ -299,9 +301,10 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
         "review verifier failed",
       );
       yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: false }));
-      expect(yield* read(request).pipe(Effect.flip)).toMatchObject({
-        detail: "landing-review: review link disabled",
-      });
+      yield* read(request).pipe(Effect.flip);
+      expect((yield* TestConsole.errorLines).at(-1)).toContain(
+        "landing-review: review link disabled",
+      );
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
