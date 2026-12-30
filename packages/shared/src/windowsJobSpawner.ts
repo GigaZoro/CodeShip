@@ -65,13 +65,18 @@ const emptyWindowsJob = Effect.fnUntraced(function* (
       pathOrDescriptor: child.pid,
       description: `Could not stop the process tree of ${child.pid}: ${why}`,
     });
-  // Outside the limit below: the start can wait for others on Windows, and ends by itself.
-  const stop = yield* spawner.spawn(
-    ChildProcess.make(job.host, ["stop", job.name, String(child.pid), String(child.created)], {
-      stdin: "ignore",
-      stdout: "ignore",
-      forceKillAfter: "1 second",
-    }),
+  // Outside the limit below: the start can wait for others on Windows, and ends by itself. Some
+  // spawners give the helper a job of its own, and the close of a scope knows of no host for that.
+  const stop = yield* Effect.provideService(
+    spawner.spawn(
+      ChildProcess.make(job.host, ["stop", job.name, String(child.pid), String(child.created)], {
+        stdin: "ignore",
+        stdout: "ignore",
+        forceKillAfter: "1 second",
+      }),
+    ),
+    WindowsJobHost,
+    Effect.succeed(job.host),
   );
   const [stderr, exitCode] = yield* Effect.all(
     [
@@ -102,7 +107,7 @@ const emptyWindowsJob = Effect.fnUntraced(function* (
  * Empties `job` with `empty`, once: a stop that comes while another runs shares its outcome, and an
  * emptied job needs none. It goes on when its callers leave. After a failure the next caller's runs.
  */
-const emptyWindowsJobOnce = (
+export const emptyWindowsJobOnce = (
   job: WindowsJob,
   empty: Effect.Effect<void, PlatformError.PlatformError>,
 ): Effect.Effect<void, PlatformError.PlatformError> =>

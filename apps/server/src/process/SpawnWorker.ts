@@ -516,13 +516,17 @@ class SpawnWorker {
   readonly worker: NodeWorkerThreads.Worker;
   readonly children = new Map<number, WorkerChild>();
   readonly pool: SpawnWorkerPool;
-  /** Requests it has not answered, so it may not have read what was sent before them either. */
-  readonly #syncs = new Map<number, () => void>();
+  /**
+   * Requests it has not answered, so it may not have read what was sent before them either, each
+   * with the caller that still waits for the answer.
+   */
+  readonly #syncs = new Map<number, (() => void) | undefined>();
   #lastSync = 0;
   /** Ends once it has told all it knew of its children by now, or can tell no more. */
   readonly hear = Effect.callback<void>((resume) => {
     if (this.closed || this.hangs) return resume(Effect.void);
-    this.#sync(() => resume(Effect.void));
+    const id = this.#sync(() => resume(Effect.void));
+    return Effect.sync(() => this.#takeWaiter(id));
   });
   #failure: Error | undefined;
   /** The turn of the start this worker is inside. */
@@ -577,15 +581,23 @@ class SpawnWorker {
     this.#endWaits();
   }
 
-  #sync(told: () => void): void {
+  #sync(told?: () => void): number {
     const id = ++this.#lastSync;
     this.#syncs.set(id, told);
     this.post({ type: "sync", id });
+    return id;
+  }
+
+  /** The caller that waits for an answer, which stays owed. */
+  #takeWaiter(id: number): (() => void) | undefined {
+    const told = this.#syncs.get(id);
+    if (told !== undefined) this.#syncs.set(id, undefined);
+    return told;
   }
 
   /** Lets go of all who wait to hear from it. */
   #endWaits(): void {
-    for (const told of this.#syncs.values()) told();
+    for (const id of this.#syncs.keys()) this.#takeWaiter(id)?.();
   }
 
   syncRef(): void {
@@ -677,7 +689,7 @@ class SpawnWorker {
     if (!this.children.delete(child.id)) return;
     this.syncRef();
     // Keeps the worker, which may own no other child, until it has read the kill sent ahead of this.
-    this.#sync(() => {});
+    this.#sync();
     const end = () => {
       child.abandon();
       child.closed();

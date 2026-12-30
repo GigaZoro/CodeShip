@@ -1,6 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - blocks real worker threads inside real process starts.
 import * as NodeEvents from "node:events";
 import * as NodeNet from "node:net";
+import * as NodeV8 from "node:v8";
+import * as NodeVM from "node:vm";
 import * as NodeWorkerThreads from "node:worker_threads";
 
 import { query as claudeQuery } from "@anthropic-ai/claude-agent-sdk";
@@ -29,6 +31,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -42,6 +45,9 @@ import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines
 import * as SpawnWorker from "./SpawnWorker.ts";
 import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
 
+NodeV8.setFlagsFromString("--expose-gc");
+const collectGarbage = NodeVM.runInNewContext("gc") as () => void;
+
 vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
 
 const threads = vi.hoisted(() => ({
@@ -49,9 +55,10 @@ const threads = vi.hoisted(() => ({
   refused: false,
   /**
    * 1 lets the starts that hang go on; the thread that hung last; how many starts hung so far; how
-   * many stop helpers were started.
+   * many stop helpers were started; 1 has the workers take the host for Windows; 1 has the next
+   * start of a stop helper hang.
    */
-  stall: new Int32Array(new SharedArrayBuffer(16)),
+  stall: new Int32Array(new SharedArrayBuffer(24)),
 }));
 
 // A worker blocks inside each start whose command has the argument "hangs", as CreateProcessW can.
@@ -60,15 +67,27 @@ vi.mock("node:worker_threads", async (importOriginal) => {
   const preamble = `{
     const { threadId, workerData: stall } = require("node:worker_threads");
     const childProcess = require("node:child_process");
-    const { spawn } = childProcess;
-    childProcess.spawn = (command, args, options) => {
-      if (args.includes("stop")) Atomics.add(stall, 3, 1);
-      if (args.includes("hangs")) {
+    const { execFile, spawn } = childProcess;
+    const { platform } = process;
+    Object.defineProperty(process, "platform", {
+      get: () => (Atomics.load(stall, 4) === 1 ? "win32" : platform),
+    });
+    const enterStart = (args) => {
+      const stops = args.includes("stop");
+      if (stops) Atomics.add(stall, 3, 1);
+      if (args.includes("hangs") || (stops && Atomics.exchange(stall, 5, 0) === 1)) {
         Atomics.store(stall, 1, threadId);
         Atomics.add(stall, 2, 1);
         Atomics.notify(stall, 2);
         Atomics.wait(stall, 0, 0);
       }
+    };
+    childProcess.execFile = (command, args, ...rest) => {
+      enterStart(args);
+      return execFile(command, args, ...rest);
+    };
+    childProcess.spawn = (command, args, options) => {
+      enterStart(args);
       return spawn(command, args, options);
     };
   }`;
@@ -100,6 +119,8 @@ const agentsOn = (platform: NodeJS.Platform) =>
     Layer.provide(Layer.succeed(HostProcess.Platform, platform)),
   );
 const commands = WorkerProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer));
+const commandsOn = (platform: NodeJS.Platform) =>
+  Layer.provide(commands, Layer.succeed(HostProcess.Platform, platform));
 const starters = [
   { starter: "a command", spawner: commands },
   { starter: "an agent", spawner: agentsOn("win32") },
@@ -135,9 +156,14 @@ const killsAsOnWindows = Effect.acquireRelease(
   Effect.sync(() => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    Atomics.store(threads.stall, 4, 1);
     return platform;
   }),
-  (platform) => Effect.sync(() => Object.defineProperty(process, "platform", platform)),
+  (platform) =>
+    Effect.sync(() => {
+      Atomics.store(threads.stall, 4, 0);
+      Object.defineProperty(process, "platform", platform);
+    }),
 );
 
 /** Answers how many stop helpers were started since. */
@@ -194,22 +220,30 @@ const jobHostOf = Effect.fnUntraced(function* (options: JobHostOptions) {
   return Effect.succeed(host);
 });
 
-/** A child in a job whose launch `spawner` makes, in a scope that ends with the test at the latest. */
-const startInJob = Effect.fnUntraced(function* (
-  { spawn }: ChildProcessSpawner.ChildProcessSpawner["Service"],
-  options: JobHostOptions = {},
-) {
+/** What launches a command into a job with a spawner, and the pipe the command holds. */
+const commandInJob = Effect.fnUntraced(function* (options: JobHostOptions = {}) {
   yield* killsAsOnWindows;
   const host = yield* jobHostOf(options);
   const running = yield* processPipe;
   const command = ChildProcess.make(process.execPath, ["-e", holdsPipe, running.path], quiet);
+  return {
+    host,
+    launch: ({ spawn }: ChildProcessSpawner.ChildProcessSpawner["Service"]) =>
+      Effect.provideService(spawn(command), WindowsJobHost, host),
+    running,
+  };
+});
+
+/** A child in a job whose launch `spawner` makes, in a scope that ends with the test at the latest. */
+const startInJob = Effect.fnUntraced(function* (
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  options?: JobHostOptions,
+) {
+  const { host, launch, running } = yield* commandInJob(options);
   const scope = yield* Effect.acquireRelease(Scope.make(), Scope.close);
-  const child = yield* spawn(command).pipe(
-    Effect.provideService(WindowsJobHost, host),
-    Scope.provide(scope),
-  );
+  const child = yield* Scope.provide(launch(spawner), scope);
   yield* running.started;
-  return { child, running, scope };
+  return { child, host, running, scope };
 });
 
 /** An agent in a job, as the server starts them, with what its launchers start it through. */
@@ -241,6 +275,21 @@ const forkUntilAsked = Effect.fnUntraced(function* <A, E, R>(work: Effect.Effect
   const fiber = yield* Effect.forkScoped(work, { startImmediately: true });
   yield* Effect.promise(() => asked.promise);
   return fiber;
+});
+
+/** Runs a stop whose helper gets its turn only after the deadline around that stop. */
+const stopPastDeadline = Effect.fnUntraced(function* <E, R>(stop: Effect.Effect<void, E, R>) {
+  const endOther = yield* startElsewhere;
+  const stopping = yield* forkUntilAsked(stop.pipe(timeoutProcessOption("1 second")));
+
+  yield* TestClock.adjust("1 second");
+  // A deadline that has passed hears the worker before it ends the stop.
+  yield* WorkerProcessSpawner.__testing.settle;
+  yield* afterMessages;
+  assert.isUndefined(stopping.pollUnsafe());
+  endOther();
+
+  assert.isTrue(Option.isSome(yield* Fiber.join(stopping)));
 });
 
 /** Ends a child that reads its stdin, so its worker still serves it. */
@@ -729,6 +778,31 @@ describe("windowsStartTurns", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.live("an agent's launcher that hangs keeps nothing of those who no longer wait for it", () =>
+    Effect.gen(function* () {
+      const pass = yield* pausedStartLimit;
+      const { agent, end } = yield* hearInHungStart("process.stdin.resume()");
+      const waiting = Effect.fnUntraced(function* () {
+        const heard = yield* Effect.forkChild(agent.hear, { startImmediately: true });
+        return { left: Fiber.interrupt(heard), told: Fiber.join(heard), ref: new WeakRef(heard) };
+      });
+      const cancelled = yield* Effect.flatMap(waiting(), ({ left, ref }) => Effect.as(left, ref));
+      const givenUp = yield* Effect.flatMap(waiting(), ({ told, ref }) =>
+        Effect.as(Effect.andThen(pass(60), told), ref),
+      );
+
+      yield* afterMessages;
+      collectGarbage();
+
+      assert.deepEqual(
+        [cancelled, givenUp].map((ref) => ref.deref()),
+        [undefined, undefined],
+      );
+      yield* end;
+      agent.stdin.end();
+    }).pipe(Effect.scoped),
+  );
+
   it.live("a hung start fails with all that waits for its worker, and the next gets another", () =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -990,45 +1064,337 @@ describe("windowsStartTurns", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.live.each([
-    { stops: "two stops and the close of its scope at once", together: true },
-    { stops: "two stops and then the close of its scope", together: false },
-  ])("$stops start one stop helper for an agent", ({ together }) =>
+  const inJobs = [
+    { starter: "an agent", spawner: agentsOn("win32"), ending: true },
+    { starter: "a command", spawner: commandsOn("win32"), ending: true },
+    {
+      starter: "a command without its tree's own stop",
+      spawner: commandsOn("win32"),
+      ending: false,
+    },
+  ];
+  it.live.each(
+    inJobs.flatMap((row) => [
+      { ...row, stops: "two stops and the close of its scope at once", together: true },
+      { ...row, stops: "two stops and then the close of its scope", together: false },
+    ]),
+  )("$stops start one stop helper for $starter", ({ spawner, ending, together }) =>
     Effect.gen(function* () {
-      const { agent, running, scope } = yield* startAgentInJob();
+      const starter = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const { child, running, scope } = yield* startInJob(
+        ending ? endingWindowsTrees(starter, "win32") : starter,
+      );
       const helpers = yield* countStopHelpers;
 
-      yield* Effect.all([agent.kill(), agent.kill(), Scope.close(scope, Exit.interrupt())], {
+      yield* Effect.all([child.kill(), child.kill(), Scope.close(scope, Exit.interrupt())], {
         concurrency: together ? "unbounded" : 1,
         discard: true,
       });
 
       yield* running.ended;
-      assert.isFalse(yield* agent.isRunning);
+      assert.isFalse(yield* child.isRunning);
       assert.equal(helpers(), 1);
     }).pipe(
       Effect.scoped,
-      Effect.provide([NodeServices.layer, agentsOn("win32"), layerLiftedProcessDeadlines]),
+      Effect.provide([NodeServices.layer, spawner, layerLiftedProcessDeadlines]),
     ),
   );
 
-  it.live.skipIf(isWindowsHost)(
-    "a stop helper that failed gets one more for all stops of an agent",
-    () =>
+  it.effect.each(
+    inJobs.slice(1).flatMap((row) => [
+      { ...row, stop: "a stop", close: false },
+      { ...row, stop: "the close of the scope", close: true },
+    ]),
+  )(
+    "a deadline around $stop of $starter does not count the wait of its helper for a turn",
+    ({ spawner, ending, close }) =>
       Effect.gen(function* () {
-        const { agent, running, scope } = yield* startAgentInJob({ refusesStop: true });
-        const helpers = yield* countStopHelpers;
+        const starter = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { child, running, scope } = yield* startInJob(
+          ending ? endingWindowsTrees(starter, "win32") : starter,
+        );
 
-        yield* Effect.all([agent.kill(), agent.kill()], { concurrency: "unbounded" });
-        yield* Scope.close(scope, Exit.interrupt());
+        yield* stopPastDeadline(close ? Scope.close(scope, Exit.void) : child.kill());
 
         yield* running.ended;
-        assert.equal(helpers(), 2);
       }).pipe(
         Effect.scoped,
-        Effect.provide([NodeServices.layer, agentsOn("win32"), layerLiftedProcessDeadlines]),
+        Effect.provide([NodeServices.layer, spawner, layerLiftedProcessDeadlines]),
       ),
   );
+
+  const commandsInJobs = Layer.mergeAll(
+    NodeServices.layer,
+    commandsOn("win32"),
+    layerLiftedProcessDeadlines,
+  );
+
+  describe("a command whose worker hangs in a start", () => {
+    /** A command in a job whose worker hangs in a start that `work` makes, by default another one's. */
+    const startThenHang = Effect.fnUntraced(function* ({
+      ending = true,
+      stopped = false,
+      work,
+    }: {
+      /** A stop empties the job through another worker if need be. */
+      readonly ending?: boolean;
+      /** The command is stopped before the worker hangs. */
+      readonly stopped?: boolean;
+      readonly work?: (
+        child: ChildProcessSpawner.ChildProcessHandle,
+      ) => Effect.Effect<void, PlatformError.PlatformError>;
+    } = {}) {
+      const starter = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const { host, ...started } = yield* startInJob(
+        ending ? endingWindowsTrees(starter, "win32") : starter,
+      );
+      const helpers = yield* countStopHelpers;
+      if (stopped) yield* started.child.kill();
+      const pass = yield* pausedStartLimit;
+      const { begun, end } = yield* hang;
+      const hung = yield* Effect.forkScoped(
+        Effect.exit(work?.(started.child) ?? starter.spawn(hangs)).pipe(
+          Effect.provideService(WindowsJobHost, host),
+        ),
+        { startImmediately: true },
+      );
+      const worker = yield* begun;
+      const left = NodeEvents.EventEmitter.once(worker, "exit");
+      return {
+        ...started,
+        end,
+        helpers,
+        hung,
+        /** The worker comes back, and leaves once nobody holds the command. */
+        leaves: Effect.gen(function* () {
+          yield* end;
+          yield* Scope.close(started.scope, Exit.void);
+          yield* Effect.promise(() => left);
+        }),
+        pass,
+        worker,
+      };
+    });
+    it.live.each([
+      { stopped: "before", early: true },
+      { stopped: "after", early: false },
+    ])("ends by one stop helper when it is stopped $stopped that worker is given up", ({ early }) =>
+      Effect.gen(function* () {
+        const { child, helpers, leaves, pass, running, scope } = yield* startThenHang();
+        const stop = Effect.forkScoped(child.kill(), { startImmediately: true });
+        const stopping = early ? yield* stop : undefined;
+        yield* pass(60);
+        yield* Fiber.join(stopping ?? (yield* stop));
+        yield* running.ended;
+
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void), {
+          startImmediately: true,
+        });
+        yield* WorkerProcessSpawner.__testing.settle;
+        assert.isDefined(closing.pollUnsafe());
+
+        yield* leaves;
+        assert.equal(helpers(), 1);
+      }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+
+    it.live.each([
+      { starter: "a command", ending: true },
+      { starter: "a command without its tree's own stop", ending: false },
+    ])(
+      "ends another stop and the close of its scope at once when $starter was stopped before",
+      ({ ending }) =>
+        Effect.gen(function* () {
+          const { child, end, helpers, scope } = yield* startThenHang({ ending, stopped: true });
+
+          const stopping = yield* Effect.forkScoped(child.kill(), { startImmediately: true });
+          const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void), {
+            startImmediately: true,
+          });
+          // Before the interrupt of a stop that would wait for the worker.
+          yield* Effect.addFinalizer(() => end);
+          yield* afterMessages;
+
+          assert.deepEqual([stopping.pollUnsafe(), closing.pollUnsafe()], [Exit.void, Exit.void]);
+          assert.equal(helpers(), 1);
+        }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+
+    it.live.each([
+      { dies: "exits", die: (worker: NodeWorkerThreads.Worker) => worker.terminate() },
+      {
+        dies: "fails",
+        die: async (worker: NodeWorkerThreads.Worker) =>
+          void worker.emit("error", new Error("out of memory")),
+      },
+    ])("holds up no other start when that worker $dies while a stop helper waits", ({ die }) =>
+      Effect.gen(function* () {
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { child, host, running } = yield* startInJob(spawner);
+        const { begun } = yield* hang;
+        const endOther = yield* startElsewhere;
+        const hung = yield* forkUntilAsked(
+          Effect.exit(Effect.provideService(spawner.spawn(hangs), WindowsJobHost, host)),
+        );
+        const stopping = yield* forkUntilAsked(Effect.exit(child.kill()));
+        endOther();
+        const worker = yield* begun;
+        yield* Effect.addFinalizer(() => Effect.promise(() => worker.terminate()));
+
+        yield* Effect.promise(() => die(worker));
+
+        assert.isTrue(windowsStartTurns.idle);
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(hung)));
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(stopping)));
+        yield* Effect.promise(() => worker.terminate());
+        yield* running.ended;
+      }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+
+    it.live(
+      "starts no second stop helper when its worker comes back before that of another has run",
+      () =>
+        Effect.gen(function* () {
+          const { child, end, helpers, leaves, pass, running, worker } = yield* startThenHang();
+          const stopping = yield* Effect.forkScoped(child.kill(), { startImmediately: true });
+          const endOther = yield* startElsewhere;
+          yield* pass(60);
+          const back = new Promise<void>((resolve) =>
+            worker.on("message", ({ type }) => {
+              if (type === "over") resolve();
+            }),
+          );
+          yield* end;
+          yield* Effect.promise(() => back);
+          assert.isUndefined(stopping.pollUnsafe());
+
+          endOther();
+
+          yield* Fiber.join(stopping);
+          yield* running.ended;
+          yield* leaves;
+          assert.equal(helpers(), 1);
+        }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+
+    it.live("ends by the stop helper of another worker when the start of its own hangs", () =>
+      Effect.gen(function* () {
+        const { child, helpers, hung, leaves, pass, running } = yield* startThenHang({
+          work: ({ kill }) => {
+            Atomics.store(threads.stall, 5, 1);
+            return kill();
+          },
+        });
+
+        yield* pass(60);
+
+        assert.deepEqual(yield* Fiber.join(hung), Exit.void);
+        yield* running.ended;
+        yield* leaves;
+        assert.isFalse(yield* child.isRunning);
+        assert.equal(helpers(), 2);
+      }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+
+    it.live("ends with its job host once its worker comes back, if nothing else stopped it", () =>
+      Effect.gen(function* () {
+        const { child, helpers, leaves, pass, running } = yield* startThenHang({ ending: false });
+        const stopping = yield* Effect.forkScoped(Effect.flip(child.kill()), {
+          startImmediately: true,
+        });
+
+        yield* pass(60);
+
+        assert.include((yield* Fiber.join(stopping)).reason, { _tag: "TimedOut" });
+        yield* leaves;
+        yield* running.ended;
+        assert.equal(helpers(), 0);
+      }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+  });
+
+  it.live("a command whose caller leaves before it hears of the start ends with its job host", () =>
+    Effect.gen(function* () {
+      const { launch, running } = yield* commandInJob();
+      const helpers = yield* countStopHelpers;
+      const told = Promise.withResolvers<void>();
+      const { emit } = NodeWorkerThreads.Worker.prototype;
+      using _unheard = vi
+        .spyOn(NodeWorkerThreads.Worker.prototype, "emit")
+        .mockImplementation(function (this: NodeWorkerThreads.Worker, event, ...args) {
+          if (args[0]?.type !== "spawned") return emit.call(this, event, ...args);
+          told.resolve();
+          return true;
+        });
+      const starting = yield* forkUntilAsked(
+        launch(yield* ChildProcessSpawner.ChildProcessSpawner),
+      );
+      yield* running.started;
+      yield* Effect.promise(() => told.promise);
+
+      yield* Fiber.interrupt(starting);
+
+      yield* running.ended;
+      assert.equal(helpers(), 0);
+    }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+  );
+
+  describe.skipIf(isWindowsHost)("with a job host that fails", () => {
+    it.live.each(inJobs.filter(({ ending }) => ending))(
+      "a stop helper that failed gets one more for all stops of $starter",
+      ({ spawner }) =>
+        Effect.gen(function* () {
+          const starter = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const { child, running, scope } = yield* startInJob(
+            endingWindowsTrees(starter, "win32"),
+            { refusesStop: true },
+          );
+          const helpers = yield* countStopHelpers;
+
+          yield* Effect.all([child.kill(), child.kill()], { concurrency: "unbounded" });
+          yield* Scope.close(scope, Exit.interrupt());
+
+          yield* running.ended;
+          assert.equal(helpers(), 2);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide([NodeServices.layer, spawner, layerLiftedProcessDeadlines]),
+        ),
+    );
+
+    it.effect(
+      "a stop that failed can run again, and does not count its wait for a turn either",
+      () =>
+        Effect.gen(function* () {
+          const { child, running } = yield* startInJob(
+            yield* ChildProcessSpawner.ChildProcessSpawner,
+            { refusesStop: true },
+          );
+          const stop = child.kill();
+          yield* Effect.flip(stop);
+
+          yield* stopPastDeadline(stop);
+
+          yield* running.ended;
+        }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+
+    it.live("a stop ends a command whose job host outlives its job", () =>
+      Effect.gen(function* () {
+        const { child, running } = yield* startInJob(
+          yield* ChildProcessSpawner.ChildProcessSpawner,
+          {
+            lingers: true,
+          },
+        );
+
+        yield* child.kill();
+
+        yield* running.ended;
+        assert.isFalse(yield* child.isRunning);
+      }).pipe(Effect.scoped, Effect.provide(commandsInJobs)),
+    );
+  });
 
   it.live("a failed launch of an agent leaves nothing in its caller's scope", () =>
     Effect.gen(function* () {

@@ -22,6 +22,7 @@ import {
   type WindowsJob,
 } from "@t3tools/shared/windowsJob";
 import {
+  emptyWindowsJobOnce,
   markWindowsJobSpawner,
   WindowsJobStartTimeout,
   windowsJobStartTimeoutMessage,
@@ -65,20 +66,15 @@ const post = (message, transfer) => parentPort.postMessage(message, transfer);
 
 // Between two immediates runs a whole poll, which relays every exit and all output from before.
 const afterPoll = (done) => setImmediate(() => setImmediate(done));
-// The server gives the turns to start a process, and each spawn request is one.
+// The server gives the turns to start a process, and each request for a start is one.
 const turnOver = () => afterPoll(() => post({ type: "over" }));
-const stopsWaiting = [];
-const whenAlone = (start) => {
-  stopsWaiting.push(start);
-  post({ type: "turn" });
-};
 // The server gave up on this worker during a start and has another one for new commands.
 let replaced = false;
 const leaveWhenDone = () => {
   if (!replaced) return;
   // After the replies that follow this in the same turn of the loop.
   setImmediate(() => {
-    if (children.size === 0 && stopsWaiting.length === 0) parentPort.close();
+    if (children.size === 0) parentPort.close();
   });
 };
 const describe = (error) => ({
@@ -114,30 +110,33 @@ const isAlive = (entry) => {
     return false;
   }
 };
-const stopTree = ({ job }, done) => {
-  if (!job || !job.child) return done(new Error("Windows process ownership is missing"));
-  whenAlone(() => {
-    try {
-      execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
-        done(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
-      });
-    } catch (error) { done(error); }
-  });
+// Keeps the entry until the returned callback tells that its stop is over.
+const terminating = (entry, done) => {
+  entry.terminating += 1;
+  return (error) => {
+    entry.terminating -= 1;
+    retire(entry);
+    done(error);
+  };
+};
+// Only the server asks for this: another worker's helper can have emptied the job, or be at it.
+const emptyJob = (entry, done) => {
+  if (entry === undefined) return done(released());
+  const { job } = entry.root;
+  const settle = terminating(entry, done);
+  try {
+    execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
+      settle(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
+    });
+  } catch (error) { settle(error); }
 };
 const signalGroup = (entry, signal, done) => {
   const fallback = () =>
     done(entry.child.kill(signal) ? undefined : new Error("Failed to kill child process"));
+  // A job that the server did not empty ends with its host.
   if (process.platform === "win32") {
-    if (!entry.root.job?.child) {
-      if (entry.exit === null) entry.child.kill(signal);
-      return done(undefined);
-    }
-    return stopTree(entry.root, (error) => {
-      if ((error !== undefined || signal === "SIGKILL") && entry.exit === null) {
-        entry.child.kill(signal);
-      }
-      done(error);
-    });
+    if (entry.exit === null) entry.child.kill(signal);
+    return done(undefined);
   }
   if (!entry.detached) return entry.exit === null ? fallback() : done(undefined);
   if (entry.exit !== null && !entry.held) return done(undefined);
@@ -170,24 +169,23 @@ const whenExited = (entry, done) => {
   if (entry.exit !== null) done();
   else entry.child.once("exit", () => done());
 };
-const terminate = (entry, signal, forceKillAfterMs, done) => {
-  entry.terminating += 1;
-  const settle = (error) => {
-    entry.terminating -= 1;
-    retire(entry);
-    done(error);
-  };
-  signalGroup(entry, signal, (error) => {
+const terminate = (entry, { signal, forceKillAfterMs, emptied }, done) => {
+  const settle = terminating(entry, done);
+  const signalled = (error) => {
     if (error !== undefined) return settle(error);
     const finish = () => whenExited(entry, () => settle(undefined));
-    if (forceKillAfterMs === undefined) return awaitGroup(entry, GRACE_MS, finish);
-    awaitGroup(entry, forceKillAfterMs, () => {
+    // The host of an emptied job exits by itself. Nothing is lost by ending one that does not.
+    const forceAfterMs = forceKillAfterMs ?? (entry.root.job ? GRACE_MS : undefined);
+    if (forceAfterMs === undefined) return awaitGroup(entry, GRACE_MS, finish);
+    awaitGroup(entry, forceAfterMs, () => {
       if (!isAlive(entry)) return finish();
       signalGroup(entry, "SIGKILL", (error) =>
         error !== undefined ? settle(error) : awaitGroup(entry, GRACE_MS, finish),
       );
     });
-  });
+  };
+  if (emptied) signalled(undefined);
+  else signalGroup(entry, signal, signalled);
 };
 
 const relayOutput = (entry, fd) => {
@@ -364,12 +362,12 @@ const discard = (entry) => {
   }
 };
 // POSIX groups can outlive their leader; Windows hosts end their jobs before their exit.
-const leftBehind = (entry, referenced, interrupted) => {
-  if (process.platform === "win32") return referenced && (interrupted || entry.open.size > 0);
+const leftBehind = (entry, referenced) => {
   const failed = entry.exit.code !== 0 && entry.exit.code !== null;
   return entry.held && (failed || referenced);
 };
-const release = (entry, { id, seq, referenced, interrupted, signal, forceKillAfterMs }) => {
+const release = (entry, message) => {
+  const { id, seq, referenced } = message;
   entry.released = true;
   if (referenced) discard(entry);
   const finish = (error) => {
@@ -377,12 +375,10 @@ const release = (entry, { id, seq, referenced, interrupted, signal, forceKillAft
     reply(id, seq, error);
   };
   if (entry.exit !== null) {
-    return leftBehind(entry, referenced, interrupted)
-      ? terminate(entry, signal, forceKillAfterMs, finish)
-      : finish(undefined);
+    return leftBehind(entry, referenced) ? terminate(entry, message, finish) : finish(undefined);
   }
   if (!referenced) return finish(undefined);
-  terminate(entry, signal, forceKillAfterMs, finish);
+  terminate(entry, message, finish);
 };
 
 parentPort.on("message", (message) => {
@@ -390,8 +386,8 @@ parentPort.on("message", (message) => {
     case "spawn":
       start(message);
       return turnOver();
-    case "turn":
-      stopsWaiting.shift()();
+    case "emptyJob":
+      emptyJob(children.get(message.id), (error) => reply(message.id, message.seq, error));
       return turnOver();
     case "sync":
       return afterPoll(() => post({ type: "synced", seq: message.seq }));
@@ -437,7 +433,7 @@ parentPort.on("message", (message) => {
       entry.ownership.write(message.referenced ? "R" : "U");
       return;
     case "terminate":
-      return terminate(entry, message.signal, message.forceKillAfterMs, (error) => reply(id, seq, error));
+      return terminate(entry, message, (error) => reply(id, seq, error));
     case "release":
       return release(entry, message);
     // At its pipe's end, as when this worker stops, a holder ends a referenced child's group.
@@ -450,7 +446,6 @@ parentPort.on("message", (message) => {
         id,
         seq: undefined,
         referenced: true,
-        interrupted: true,
         signal: entry.killSignal,
         forceKillAfterMs: entry.forceKillAfterMs,
       });
@@ -492,8 +487,7 @@ type WorkerEvent =
       readonly error: WorkerError | undefined;
     }
   | { readonly type: "synced"; readonly seq: number }
-  // It needs a turn for a start of its own, and is out of the start it had the turn for.
-  | { readonly type: "turn" }
+  // It is out of the start it had the turn for.
   | { readonly type: "over" };
 
 type ExitStatus = readonly [code: number | null, signal: string | null];
@@ -516,8 +510,6 @@ interface Connection {
   starting: BeginStart | undefined;
   // It did not come back from its last start. Another worker takes the new commands.
   hangs: boolean;
-  // Turns it asked for that came while it hung.
-  turnsOwed: number;
   stopped: Error | undefined;
 }
 
@@ -725,7 +717,6 @@ const stop = (connection: Connection, cause: Error) => {
   if (connection.stopped !== undefined) return;
   connection.stopped = cause;
   if (current === connection) current = undefined;
-  endTurn(connection);
   for (const resume of connection.syncs.values()) resume();
   connection.syncs.clear();
   for (const reply of connection.replies.values()) {
@@ -740,27 +731,14 @@ const stop = (connection: Connection, cause: Error) => {
     Deferred.doneUnsafe(child.exit, Exit.fail(error));
   }
   connection.children.clear();
+  // Last: the next turn can be for a start on this worker, which is off once its reply is gone.
+  endTurn(connection);
 };
 
 const endTurn = (connection: Connection) => {
   const begin = connection.starting;
   connection.starting = undefined;
   if (begin !== undefined) windowsStartTurns.end(begin);
-};
-
-/** Gives the worker a turn for a start of its own, which stops a Windows job. */
-const giveTurn = (connection: Connection) => {
-  const begin = () => {
-    if (connection.stopped !== undefined) return undefined;
-    if (connection.hangs) {
-      connection.turnsOwed++;
-      return undefined;
-    }
-    connection.starting = begin;
-    post(connection, { type: "turn" });
-    return () => replace(connection);
-  };
-  windowsStartTurns.take(begin);
 };
 
 const hungError = (command: ChildProcess.StandardCommand, method: string) =>
@@ -798,15 +776,9 @@ const replace = (connection: Connection) => {
 };
 
 const receive = (connection: Connection, event: WorkerEvent) => {
-  if (event.type === "turn") {
-    giveTurn(connection);
-    return;
-  }
   if (event.type === "over") {
     endTurn(connection);
-    if (!connection.hangs) return;
     connection.hangs = false;
-    for (; connection.turnsOwed > 0; connection.turnsOwed--) giveTurn(connection);
     return;
   }
   if (event.type === "synced") {
@@ -896,7 +868,6 @@ const connect = (): Connection => {
     held: 0,
     starting: undefined,
     hangs: false,
-    turnsOwed: 0,
     stopped: undefined,
   };
   worker.on("message", (event: WorkerEvent) => receive(connection, event));
@@ -941,7 +912,18 @@ const logSlowStart = <A, E, R>(
     ),
   );
 
-const request = (child: RemoteChild, method: string, message: object) => {
+interface RequestMessage {
+  readonly id: number;
+  /** Its worker answers with this. Nobody waits for the answer to one without it. */
+  readonly seq?: number;
+}
+
+const request = (
+  child: RemoteChild,
+  method: string,
+  message: object,
+  send: (connection: Connection, message: RequestMessage) => void = post,
+) => {
   const reply = Effect.callback<void, PlatformError.PlatformError>((resume) => {
     const connection = child.connection;
     if (connection.stopped !== undefined) {
@@ -950,7 +932,7 @@ const request = (child: RemoteChild, method: string, message: object) => {
     }
     if (connection.hangs) {
       // It serves the request if it comes back, but nobody waits for that.
-      post(connection, { ...message, id: child.id });
+      send(connection, { ...message, id: child.id });
       resume(Effect.fail(hungError(child.command, method)));
       return;
     }
@@ -961,12 +943,60 @@ const request = (child: RemoteChild, method: string, message: object) => {
       resume: (error) => resume(error === undefined ? Effect.void : Effect.fail(error)),
     });
     hold(connection);
-    post(connection, { ...message, id: child.id, seq });
+    send(connection, { ...message, id: child.id, seq });
     return Effect.sync(() => {
       if (connection.replies.delete(seq)) unhold(connection);
     });
   });
   return whileHearing(child.connection.hear, reply);
+};
+
+/**
+ * Has the worker of `child` empty its Windows job with a stop helper, which it starts in a turn. As
+ * any process start, that of the helper does not count for the process deadlines around this.
+ */
+const emptyJob = (child: RemoteChild) =>
+  // A stop that failed can run again, with a helper that waits for a turn of its own.
+  Effect.suspend(() => {
+    const begun = Deferred.makeUnsafe<void>();
+    const emptied = request(child, "kill", { type: "emptyJob" }, (connection, message) => {
+      const begin = () => {
+        // Nobody waits for the reply of a worker that died or was given up meanwhile.
+        if (message.seq === undefined || !connection.replies.has(message.seq)) return undefined;
+        connection.starting = begin;
+        post(connection, message);
+        Deferred.doneUnsafe(begun, Exit.void);
+        return () => replace(connection);
+      };
+      windowsStartTurns.take(begin);
+    });
+    const started = Effect.andThen(Deferred.await(begun), child.connection.hear);
+    return Effect.raceFirst(emptied, Effect.andThen(processStart(started), Effect.never));
+  });
+
+/**
+ * Has the worker end `child` as `message` says. On Windows its job is emptied first, once for all
+ * stops, unless nothing of it is `left`. The worker then sees that the host of the job exits.
+ */
+const endChild = (
+  child: RemoteChild,
+  method: string,
+  message: object,
+  left = true,
+): Effect.Effect<void, PlatformError.PlatformError> => {
+  const job = child.root?.job;
+  if (job === undefined) return request(child, method, message);
+  return Effect.matchEffect(left ? emptyWindowsJobOnce(job, emptyJob(child)) : Effect.void, {
+    // The job ends with its host then.
+    onFailure: (error) =>
+      Effect.andThen(Effect.ignore(request(child, method, message)), Effect.fail(error)),
+    onSuccess: () => {
+      const emptied = { ...message, emptied: true };
+      if (!Deferred.isDoneUnsafe(child.exit)) return request(child, method, emptied);
+      // The host has exited, so nothing is left to wait for. The worker may be inside another start.
+      return Effect.sync(() => post(child.connection, { ...emptied, id: child.id }));
+    },
+  });
 };
 
 const launch = (
@@ -1189,17 +1219,15 @@ const make = Effect.gen(function* () {
       hosted,
     );
     const release = (child: RemoteChild, exit: Exit.Exit<unknown, unknown>) =>
-      // A stopped worker's children were ended by killOrphans, which reports its own failures.
-      (child.connection.stopped === undefined
-        ? request(child, "release", {
-            type: "release",
-            referenced: child.referenced,
-            interrupted: Exit.hasInterrupts(exit),
-            signal: killSignal,
-            forceKillAfterMs,
-          }).pipe(Effect.ignore({ log: "Error" }))
-        : Effect.void
-      ).pipe(Effect.ensuring(Effect.sync(() => forget(child))));
+      Effect.suspend(() => {
+        // A stopped worker's children were ended by killOrphans, which reports its own failures.
+        if (child.connection.stopped !== undefined) return Effect.void;
+        const { referenced } = child;
+        const ended =
+          Deferred.isDoneUnsafe(child.exit) && !Exit.hasInterrupts(exit) && child.open.size === 0;
+        const message = { type: "release", referenced, signal: killSignal, forceKillAfterMs };
+        return endChild(child, "release", message, referenced && !ended);
+      }).pipe(Effect.ignore({ log: "Error" }), Effect.ensuring(Effect.sync(() => forget(child))));
     const child = yield* Effect.uninterruptibleMask((restore) =>
       logSlowStart(
         processStart(
@@ -1307,7 +1335,7 @@ const make = Effect.gen(function* () {
       ),
       isRunning: Effect.map(Deferred.isDone(child.exit), (done) => !done),
       kill: (killOptions) =>
-        request(child, "kill", {
+        endChild(child, "kill", {
           type: "terminate",
           signal: killOptions?.killSignal ?? "SIGTERM",
           forceKillAfterMs: forceKillMillis(killOptions?.forceKillAfter),
