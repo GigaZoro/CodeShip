@@ -3600,7 +3600,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           const request = path.join(temp, "tests.json");
           const { serverChains, groupsAtOnce, workers } = shareTestSlots(slots, testGroups);
           const env = {
-            ...changedTestRequestEnv(request, testRuntime, workers, cache, state.hash, install),
+            ...changedTestRequestEnv(
+              request,
+              testRuntime,
+              workers,
+              cache,
+              state.hash,
+              head,
+              install,
+            ),
             ...hostCapabilitiesEnv(hostCapabilities),
             ...tempDirEnv(stepTmp),
           };

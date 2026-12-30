@@ -499,6 +499,7 @@ describe("cachedTestTasks", () => {
         3,
         NodePath.join(directory, "cache"),
         "state",
+        "head",
       );
       vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", env.T3_CHECK_CHANGED_TEST_REQUEST);
 
@@ -944,6 +945,7 @@ describe("cachedTestTasks", () => {
         1,
         "cache",
         "state",
+        "head",
         "install",
         source,
         NodePath.win32,
@@ -1143,7 +1145,6 @@ describe("cachedTestTasks", () => {
     body: (fixture: {
       directory: string;
       runtimeEnv: NodeJS.ProcessEnv;
-      output: () => string;
       write: (file: string, content: string) => Promise<void>;
       run: (files?: Array<string>, uncached?: Array<string>) => Promise<number | null>;
       /** Runs the groups as check:changed does. */
@@ -1219,7 +1220,6 @@ describe("cachedTestTasks", () => {
       await write(".gitignore", "node_modules/\ncache/\nscripts/\n.github/\n");
       return subprocess(directory, [NodePath.join(scripts, "test-cached.ts"), ...args]);
     };
-    let output = "";
     const runTestCache = (requestEnv: NodeJS.ProcessEnv) =>
       new Promise<number | null>((resolve, reject) => {
         const child = NodeChildProcess.spawn(
@@ -1235,13 +1235,9 @@ describe("cachedTestTasks", () => {
               VITE_CACHE_PATH: NodePath.join(directory, "cache"),
               PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${requestEnv.PATH ?? process.env.PATH}`,
             },
-            stdio: ["ignore", "pipe", "pipe"],
+            stdio: "ignore",
           },
         );
-        for (const stream of [child.stdout, child.stderr])
-          stream.on("data", (chunk) => {
-            output += chunk;
-          });
         child.once("error", reject);
         child.once("close", resolve);
       });
@@ -1253,10 +1249,16 @@ describe("cachedTestTasks", () => {
       const cache = NodePath.join(directory, "cache");
       return runTestCache({
         ...changedEnv,
-        ...changedTestRequestEnv(request, "runtime", 1, cache, "checkout-state", "install", {
-          ...env,
-          ...changedEnv,
-        }),
+        ...changedTestRequestEnv(
+          request,
+          "runtime",
+          1,
+          cache,
+          "checkout-state",
+          "head",
+          "install",
+          { ...env, ...changedEnv },
+        ),
       });
     };
     const readLastSummary = async () => {
@@ -1333,7 +1335,6 @@ describe("cachedTestTasks", () => {
       await body({
         directory,
         runtimeEnv,
-        output: () => output,
         write,
         run,
         runChanged,
@@ -2156,36 +2157,6 @@ it("receives none of them", () => {
       expect(result.stdout, result.stderr).toContain("::missing%25%0D%0A.test.ts not run here");
     }),
   );
-
-  it("rejects a cached checkout Git read and names the command", () =>
-    withFixture(async ({ write, runChanged, output }) => {
-      await write(
-        "git.test.ts",
-        'import {test} from "vite-plus/test"; import {execFileSync} from "node:child_process"; test("reads checkout", () => { execFileSync("git", ["status", "--short"]); });',
-      );
-      expect(await runChanged(["git.test.ts"], {}), output()).toBe(1);
-      expect(output()).toContain("git status");
-    }));
-
-  it("replays an independent test after only HEAD moves", () =>
-    withFixture(async ({ git, runChanged, hits }) => {
-      for (const message of ["first", "second"]) {
-        git(
-          "-c",
-          "user.name=Test",
-          "-c",
-          "user.email=test@example.invalid",
-          "-c",
-          "commit.gpgsign=false",
-          "commit",
-          "--allow-empty",
-          "-m",
-          message,
-        );
-        expect(await runChanged(["b.test.ts"], {})).toBe(0);
-        expect(await hits()).toBe(message === "first" ? 0 : 1);
-      }
-    }));
 
   it("runs uncached files every time", () =>
     withFixture(async ({ directory, write, run }) => {
