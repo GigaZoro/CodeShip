@@ -1241,10 +1241,20 @@ function environmentId() {
   return fs.readFileSync(path.join(home, "userdata", "environment-id"), "utf8").trim();
 }
 
-// A detached worker can outlive its caller. This host-local marker can only refuse reuse,
-// even if the caller never reconnects to record the carry in its own receipt log.
-function remoteCarryFile(cwd, reviewedCommit) {
+// A publisher can die before Git answers. This local hint never grants approval.
+// Only a copy in main's history counts, so a failed push can be retried.
+function proposedCarryFile(cwd, reviewedCommit) {
   return path.join(commonGitDir(cwd), "t3-landing", "carried", reviewedCommit);
+}
+
+function proposedCarryLanded(cwd, reviewedCommit, main) {
+  const file = proposedCarryFile(cwd, reviewedCommit);
+  if (!fs.statSync(file, { throwIfNoEntry: false })) return false;
+  const copy = fs.readFileSync(file, "utf8").trim();
+  if (!OBJECT_ID.test(copy)) throw new Error("Invalid proposed landing commit.");
+  const held = git(cwd, ["merge-base", "--is-ancestor", copy, main], { allowFailure: true });
+  if (!held.ok && held.status !== 1) throw new Error("Cannot check the proposed landing on main.");
+  return held.ok;
 }
 
 function warnReview(stage, error) {
@@ -1385,15 +1395,7 @@ async function verifyRemoteReview(cwd, base, head, items, verifier, locator) {
     candidateTree: git(cwd, ["rev-parse", head + "^{tree}"]).stdout,
   });
   if (reason) return refuse(reason);
-  return {
-    reviewedCommit,
-    landed() {
-      if (head === reviewedCommit) return;
-      const file = remoteCarryFile(cwd, reviewedCommit);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      writeFileAtomic(file, head);
-    },
-  };
+  return { reviewedCommit };
 }
 
 function hostReviewRefusal(cwd, verifier, receipt, records, receipts) {
@@ -1437,8 +1439,7 @@ function hostReviewRefusal(cwd, verifier, receipt, records, receipts) {
 
 function publisherRefusal(cwd, verifier, reviewedCommit, originalBase, head, base, receipt) {
   const receipts = verifier.readApprovalReceipts();
-  if (fs.statSync(remoteCarryFile(cwd, reviewedCommit), { throwIfNoEntry: false }))
-    return "review already used on main";
+  if (proposedCarryLanded(cwd, reviewedCommit, base)) return "review already used on main";
   if (verifier.approvalLandedOn(cwd, { reviewed_commit: reviewedCommit }, base, { receipts }))
     return "review already used on main";
   for (const [subject, parent] of new Map([
@@ -1506,6 +1507,12 @@ async function reviewForPush(cwd, base, head, tip = base) {
       const subject = origin.reviewed_commit;
       const reason = publisherRefusal(cwd, verifier, subject, origin.base, head, base, receipt);
       if (reason) return { reviewedCommit: subject, reason };
+    } else if (proposedCarryLanded(cwd, origin.reviewed_commit, tip)) {
+      return {
+        reviewedCommit: origin.reviewed_commit,
+        used: true,
+        reason: "review already used on main",
+      };
     }
     return {
       receipt,
@@ -1890,6 +1897,11 @@ async function runWithTurn(
       progress("verify");
       const review = await requireReview(options.cwd, base, commit);
       if (review) options.onReview?.(review.reviewedCommit);
+      if (branch === "main" && review?.reviewedCommit && review.reviewedCommit !== commit) {
+        const file = proposedCarryFile(options.cwd, review.reviewedCommit);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        writeFileAtomic(file, commit);
+      }
       const pushed = await pushUnderLease(branch, commit, base, review);
       if (pushed && review) {
         try {
