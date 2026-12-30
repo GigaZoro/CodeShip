@@ -19,6 +19,7 @@ import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -45,6 +46,7 @@ import {
   defaultConcurrency,
   dependencyChangeFiles,
   directTests,
+  prepare,
   docReaderTests,
   extractCheckedTests,
   extractSlowPassingTests,
@@ -2481,8 +2483,10 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         Effect.provideService(Clock.Clock, {
           ...clock,
           currentTimeMillis: Effect.sync(() => asleepMillis),
-          sleep: () =>
+          monotonicTimeNanos: Effect.sync(() => BigInt(asleepMillis) * 1_000_000n),
+          sleep: (delay) =>
             Effect.suspend(() => {
+              if (Duration.toMillis(delay) !== 1_000) return clock.sleep(delay);
               const wake = Deferred.makeUnsafe<void>();
               return Queue.offer(timers, wake).pipe(Effect.andThen(Deferred.await(wake)));
             }),
@@ -2533,6 +2537,51 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     }),
   );
 
+  it.effect("bounds preparation and names a stalled install", () =>
+    Effect.gen(function* () {
+      const fiber = yield* prepare("vp install", Effect.never, 3).pipe(
+        Effect.flip,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("3 seconds");
+      expect(yield* Fiber.join(fiber)).toContain("TIMEOUT preparing vp install");
+    }),
+  );
+
+  it.effect("reports running steps, limits, slots and waits once a minute", () =>
+    Effect.gen(function* () {
+      const logs: string[] = [];
+      const fiber = yield* runSteps(
+        [
+          { name: "suite", workers: 2, run: () => Effect.never },
+          { name: "queued", run: () => Effect.never },
+        ],
+        { concurrency: 2, timeoutSeconds: 240, slotDirectory: yield* slotDirectory },
+      ).pipe(
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (line: string) => void logs.push(line),
+        } as Console.Console),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("59 seconds");
+      assert.deepStrictEqual(logs, []);
+      yield* TestClock.adjust("121 seconds");
+      assert.strictEqual(logs.length, 3);
+      expect(logs[2]).toMatch(/suite 180s\/240s.*2 slots.*queued.*worker/);
+      expect(logs[2]!.length).toBeLessThanOrEqual(1024);
+      yield* Fiber.interrupt(fiber);
+      expect(logs.at(-1)).toContain("interrupted");
+    }),
+  );
+
+  it("explains a landing timeout without advising a flag", () => {
+    const timeouts = [{ name: "suite", outcome: "TIMEOUT" }] as const;
+    const advice = timeoutSummary(timeouts, () => "CHECK_CHANGED_TEST_STEP_MAX").join("");
+    expect(advice).toContain("CHECK_CHANGED_TEST_STEP_MAX");
+    expect(advice).not.toContain("--timeout");
+  });
+
   it.effect("names the tests that failed in a step its time limit killed", () =>
     Effect.gen(function* () {
       const hung = (name: string, output: string): Step<never> => ({
@@ -2551,8 +2600,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         return timeoutSummary(yield* Fiber.join(fiber));
       });
       const noFailure =
-        "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
-        "Raise --timeout or lower --concurrency.";
+        "  TIMEOUT: node --test (2 files) exceeded its default limit. Check the last output for stalled work.";
 
       assert.deepStrictEqual(
         yield* summarize([
@@ -2606,7 +2654,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         Effect.provideService(Console.Console, {
           ...globalThis.console,
           log: (...args: ReadonlyArray<unknown>) => {
-            if (args.join(" ").includes("hold every slot")) {
+            if (args.join(" ").includes("check:changed: waiting for ")) {
               Deferred.doneUnsafe(waitingEntered, Exit.void);
             }
           },
@@ -2701,7 +2749,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           Effect.provideService(Console.Console, {
             ...globalThis.console,
             log: (...args: ReadonlyArray<unknown>) => {
-              if (args.join(" ").includes("hold every slot")) {
+              if (args.join(" ").includes("check:changed: waiting for ")) {
                 Deferred.doneUnsafe(waitingEntered, Exit.void);
               }
             },
@@ -2763,7 +2811,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           Effect.provideService(Console.Console, {
             ...globalThis.console,
             log: (...args: ReadonlyArray<unknown>) => {
-              if (args.join(" ").includes("hold every slot")) {
+              if (args.join(" ").includes("check:changed: waiting for ")) {
                 Deferred.doneUnsafe(waitingEntered, Exit.void);
               }
             },
@@ -2847,7 +2895,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           Effect.provideService(Console.Console, {
             ...globalThis.console,
             log: (...args: ReadonlyArray<unknown>) => {
-              if (args.join(" ").includes("hold every slot")) {
+              if (args.join(" ").includes("check:changed: waiting for ")) {
                 Deferred.doneUnsafe(waitingEntered, Exit.void);
               }
             },
@@ -2937,7 +2985,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           Effect.provideService(Console.Console, {
             ...globalThis.console,
             log: (...args: ReadonlyArray<unknown>) => {
-              if (args.join(" ").includes("hold every slot")) {
+              if (args.join(" ").includes("check:changed: waiting for ")) {
                 Deferred.doneUnsafe(raceWaitEntered, Exit.void);
               }
             },
@@ -3052,7 +3100,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           Effect.provideService(Console.Console, {
             ...globalThis.console,
             log: (...args: ReadonlyArray<unknown>) => {
-              if (args.join(" ").includes("hold every slot")) {
+              if (args.join(" ").includes("check:changed: waiting for ")) {
                 Deferred.doneUnsafe(markerWaitEntered, Exit.void);
               }
             },
@@ -3102,7 +3150,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         const watchWait = (entered: Deferred.Deferred<void>) => ({
           ...globalThis.console,
           log: (...args: ReadonlyArray<unknown>) => {
-            if (args.join(" ").includes("hold every slot")) {
+            if (args.join(" ").includes("check:changed: waiting for ")) {
               Deferred.doneUnsafe(entered, Exit.void);
             }
           },
@@ -6177,6 +6225,9 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
     `const { test } = require("node:test");
      const assert = require("node:assert/strict");
      test("strips the landing's env", () => {
+       const progress = JSON.parse(require("node:fs").readFileSync(${JSON.stringify(metricsFile)}, "utf8"));
+       assert.equal(progress.complete, false);
+       assert.ok(progress.steps.some(step => step.name === "lint" && step.outcome === "pass"));
        assert.equal(process.env.CHECK_CHANGED_FAIL_FAST, undefined);
        assert.equal(process.env.CHECK_CHANGED_PROMOTION_FILE, undefined);
        assert.equal(process.env.CHECK_CHANGED_SLOT_BUDGET, undefined);
@@ -6210,6 +6261,8 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
   ).toEqual([]);
   expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8"))).toEqual({
     schema: 1,
+    complete: true,
+    steps: expect.any(Array),
     slotWaitMs: 0,
     turnSlotWaitMs: 0,
     failedSteps: [],
@@ -6237,6 +6290,8 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
   expect(failed.stdout).toContain("stopped after node --test (1 files) ended FAIL");
   expect(JSON.parse(NodeFS.readFileSync(failedMetrics, "utf8"))).toEqual({
     schema: 1,
+    complete: true,
+    steps: expect.any(Array),
     slotWaitMs: 0,
     failedSteps: [
       {
@@ -7894,7 +7949,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
       });
       child.stdout.on("data", (chunk: Buffer) => {
         firstStdout += chunk.toString("utf8");
-        if (slotDb.isOpen && firstStdout.includes("hold every slot")) slotDb.close();
+        if (slotDb.isOpen && firstStdout.includes("check:changed: waiting for ")) slotDb.close();
       });
       child.stderr.on("data", (chunk: Buffer) => {
         firstStderr += chunk.toString("utf8");
@@ -7939,6 +7994,8 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
     expect(project.calls().filter(({ args }) => args[0] === "lint")).toHaveLength(1);
     expect(JSON.parse(NodeFS.readFileSync(secondMetrics, "utf8"))).toEqual({
       schema: 1,
+      complete: true,
+      steps: expect.any(Array),
       slotWaitMs: 0,
       failedSteps: [],
       checkMode: "full",
@@ -7953,6 +8010,8 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
     expect(failed.status, failed.stdout + failed.stderr).toBe(1);
     expect(JSON.parse(NodeFS.readFileSync(failedMetrics, "utf8"))).toEqual({
       schema: 1,
+      complete: true,
+      steps: expect.any(Array),
       slotWaitMs: 0,
       failedSteps: [{ name: "lint", outcome: "FAIL" }],
       checkMode: "full",

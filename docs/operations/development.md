@@ -64,7 +64,10 @@ The steps run side by side within one host-sized slot pool shared by every run o
 while each run caps its own take at one worker per two cores and per 6 GiB of available memory,
 with a typecheck per affected package and the test step's workers counted too.
 Runs in every worktree and clone on the host share that slot set, so several agents checking at once
-take turns instead of overloading the machine; a run that finds every slot taken says so and waits.
+take turns instead of overloading the machine. Each minute a status line shows the active
+steps, elapsed time, limits, slots and waits. The Node probe, dependency install and each
+Chromium install have separate 15-minute limits. When `CHECK_CHANGED_METRICS_FILE` is set,
+completed steps are saved atomically as they finish. An interrupted run leaves `complete` false.
 A step keeps the slots it starts with, so the test step first waits for its own run's static checks and
 then takes every slot no other run holds.
 On a large machine a run takes about as long as its slowest step, usually

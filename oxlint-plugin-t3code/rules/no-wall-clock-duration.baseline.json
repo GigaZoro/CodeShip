@@ -163,7 +163,7 @@
   "packages/source-control-github/src/server/GitHubQuota.ts": 1,
   "packages/source-control-github/src/server/githubStackActions.ts": 2,
   "packages/source-control-tanstack-source/src/server/tanStackSourceEvents.ts": 1,
-  "scripts/check-changed.ts": 3,
+  "scripts/check-changed.ts": 2,
   "scripts/lib/staged-test-cache.ts": 3,
   "scripts/metrics/mobile/cases.ts": 2,
   "scripts/mobile-behavior/device.ts": 2,
