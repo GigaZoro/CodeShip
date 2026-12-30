@@ -123,7 +123,7 @@ test("PC verdicts require an actual failure and leave timeout-only results incon
 });
 
 test("replay verifies public history before checking and resumes after the last saved result", (t) => {
-  const { replay, pcVerdict } = require("./windows-shadow.cjs");
+  const { replay, pcVerdict, checkOnPc } = require("./windows-shadow.cjs");
   const fs = require("node:fs");
   const path = require("node:path");
   const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "windows-replay-test-"));
@@ -147,11 +147,30 @@ test("replay verifies public history before checking and resumes after the last 
     if (args.at(-1) === "origin/main") publicHead = args.at(-2);
   }
   let checks = 0;
-  function check(_, from) {
+  const receipts = new Set();
+  const workflow = path.join(__dirname, "../workflows/windows-check-fork.yml");
+  assert.match(fs.readFileSync(workflow, "utf8"), /T3_CI_WINDOWS_RECEIPT: \S/);
+  function check(cwd, from, metrics) {
     assert.equal(publicHead, samples[checks].head);
     assert.equal(from, base);
     checks++;
-    return { verdict: "success", durationMs: 8000 };
+    const result = checkOnPc(cwd, from, metrics, {
+      install() {},
+      run(_, args, { env }) {
+        const receipt = env.T3_CI_WINDOWS_RECEIPT;
+        assert.ok(
+          receipt && receipt !== process.env.T3_CI_WINDOWS_RECEIPT,
+          "private Windows receipt",
+        );
+        assert.equal(path.dirname(receipt), path.dirname(metrics));
+        assert.notEqual(receipt, metrics);
+        receipts.add(receipt);
+        fs.writeFileSync(receipt, "", { flag: "wx" });
+        fs.writeFileSync(metrics, '{"failedSteps":[]}');
+        return { status: 0 };
+      },
+    });
+    return { ...result, durationMs: 8000 };
   }
   assert.throws(
     () =>
@@ -177,5 +196,11 @@ test("replay verifies public history before checking and resumes after the last 
   assert.equal(read().paired, 1);
   replay(file, git, check);
   assert.equal(checks, 20);
+  assert.equal(receipts.size, 20);
+  for (const receipt of receipts) assert.equal(fs.existsSync(receipt), false);
   assert.equal(read().decision, "go");
+  const legacy = read();
+  delete legacy.samples[0].pc.receiptPolicy;
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  assert.throws(() => replay(file, git, check), /new sample/);
 });

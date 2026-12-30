@@ -256,6 +256,8 @@ Keep that file private. On Zoro-PC run `node .github/scripts/windows-shadow.cjs 
 with that same sample. It uses a temporary public clone and saves after each check. Repeat
 with the same file to resume. Hosted time includes queueing through the last Windows shard.
 PC time includes installation and the unsharded check. Both exclude desktop packaging.
+Each replay uses a private receipt for Windows worker retries and Cursor cleanup quarantine.
+Collect a fresh sample if you have results from before replays used receipts.
 Only consider planning a move to an organization after all 20 verdicts agree and the hosted
 median is at most 20 minutes. An incomplete sample leaves the decision at no-go.
 

@@ -3509,9 +3509,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   });
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
 
+  const windowsReceipt = yield* Config.String("T3_CI_WINDOWS_RECEIPT").pipe(Config.withDefault(""));
   const requestUncached = keepProviderEnv
     ? vitestTests
-    : shard === undefined
+    : shard === undefined && !windowsReceipt
       ? uncachedTests
       : [...uncachedTests, "packages/provider-cursor/src/server/adapter.test.ts"];
   // Each apps/server Vitest runs one file at a time (fileParallelism in apps/server/vite.config.ts),

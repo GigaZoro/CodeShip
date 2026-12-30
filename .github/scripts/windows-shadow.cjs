@@ -168,7 +168,7 @@ function report(samples) {
   };
 }
 
-function checkOnPc(cwd, base, metrics) {
+function checkOnPc(cwd, base, metrics, { install = execFileSync, run = spawnSync } = {}) {
   const { localVitePlusCommand } = require("../../scripts/check-changed-command.ts");
   const started = performance.now();
   const env = Object.fromEntries(
@@ -179,18 +179,20 @@ function checkOnPc(cwd, base, metrics) {
     ),
   );
   const options = { cwd, env, stdio: "inherit", timeout: 360 * 60_000 };
-  execFileSync(...localVitePlusCommand(["install", "--frozen-lockfile"]), options);
-  execFileSync(
+  install(...localVitePlusCommand(["install", "--frozen-lockfile"]), options);
+  install(
     ...localVitePlusCommand(["run", "--filter", "@t3tools/desktop", "ensure:electron"]),
     options,
   );
   env.CHECK_CHANGED_METRICS_FILE = metrics;
+  env.T3_CI_WINDOWS_RECEIPT = path.join(path.dirname(metrics), randomUUID() + ".receipt");
   env.CHECK_CHANGED_TIMEOUT = "20400";
-  const check = spawnSync(...localVitePlusCommand(["run", "check:changed", base]), options);
+  const check = run(...localVitePlusCommand(["run", "check:changed", base]), options);
   if (check.error) throw check.error;
   const { failedSteps } = JSON.parse(fs.readFileSync(metrics, "utf8"));
   return {
     verdict: pcVerdict(check.status, failedSteps),
+    receiptPolicy: true,
     durationMs: Math.round(performance.now() - started),
   };
 }
@@ -204,6 +206,8 @@ function pcVerdict(status, steps) {
 function replay(file, gitCommand, check) {
   const { samples } = JSON.parse(fs.readFileSync(file, "utf8"));
   report(samples);
+  if (samples.some((row) => row.pc && !row.pc.receiptPolicy))
+    throw new Error("This replay predates Windows receipts. Collect a new sample.");
   if (samples.length !== target) throw new Error("Expected 20 different trees.");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "windows-shadow-"));
   const cwd = path.join(root, "public");
@@ -256,4 +260,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { landingRuns, observation, report, replay, pcVerdict };
+module.exports = { landingRuns, observation, report, replay, pcVerdict, checkOnPc };
