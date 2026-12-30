@@ -96,6 +96,11 @@ import {
   type WorktreeDeletionError,
 } from "./vcs/worktreeDeletion.ts";
 import {
+  isRemadeByGit,
+  REMADE_SETTING,
+  unfinishedOperationReason,
+} from "./vcs/gitAdministration.ts";
+import {
   isLinkedWorktree,
   prepareLinkedWorktreeRemoval,
   windowsRemovalStages,
@@ -1260,24 +1265,6 @@ const make = Effect.gen(function* () {
     if (head === null) return true;
     // Removal keeps branches but drops a detached HEAD, so only commits held elsewhere are safe.
     if (head.exitCode !== 0) {
-      // A paused rebase, merge or bisect would lose its progress (and any autostash) on removal.
-      const operations = yield* read([
-        "rev-parse",
-        "--git-path",
-        "rebase-merge",
-        "--git-path",
-        "rebase-apply",
-        "--git-path",
-        "MERGE_HEAD",
-        "--git-path",
-        "MERGE_AUTOSTASH",
-        "--git-path",
-        "BISECT_LOG",
-      ]);
-      if (operations === null) return true;
-      for (const state of operations.stdout.trim().split(/\r?\n/)) {
-        if (yield* fs.exists(path.resolve(cwd, state))) return true;
-      }
       const unreachable = yield* read([
         "rev-list",
         "--max-count=1",
@@ -1475,9 +1462,8 @@ const make = Effect.gen(function* () {
     return null;
   });
 
-  // Git recreates none of this from a remote: it only exists in the embedded repository.
-  const RECREATABLE_GIT_ENTRIES = new Set([
-    "HEAD",
+  /** The rest of what a clone makes. Other checks read the ones that can hold more than that. */
+  const REPOSITORY_ENTRIES = new Set([
     "config",
     "description",
     "hooks",
@@ -1486,24 +1472,25 @@ const make = Effect.gen(function* () {
     "refs",
     "packed-refs",
     "logs",
-    "index",
     "modules",
-    "ORIG_HEAD",
-    "FETCH_HEAD",
-    "COMMIT_EDITMSG",
     "shallow",
-    "gitdir",
-    "commondir",
     "worktrees",
   ]);
-  const RECREATABLE_CONFIG_KEY =
-    /^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|worktree|ignorecase|precomposeunicode|symlinks)|remote\.[^.\n]+\.(url|fetch)|branch\..+\.(remote|merge)|submodule\..+\.(url|active)|user\.(name|email))$/;
 
   const localAdministrationReason = Effect.fn("StorageCleanup.localAdministrationReason")(
     function* (directory: string) {
       const reason = (what: string) => `submodule repository has local ${what}`;
-      for (const name of yield* fs.readDirectory(directory))
-        if (!RECREATABLE_GIT_ENTRIES.has(name)) return reason(`file (${name})`);
+      const names = new Set(yield* fs.readDirectory(directory));
+      const operation = unfinishedOperationReason(names);
+      if (operation !== null) return `submodule repository ${operation}`;
+      for (const name of names)
+        if (!REPOSITORY_ENTRIES.has(name) && !isRemadeByGit(name)) return reason(`file (${name})`);
+      // Another folder can be a worktree of this repository, and its index and commits are in here.
+      if (
+        names.has("worktrees") &&
+        (yield* fs.readDirectory(path.join(directory, "worktrees"))).length > 0
+      )
+        return "submodule repository is in use by another worktree";
       const config = yield* git.execute({
         operation: "StorageCleanup.submoduleConfig",
         cwd: directory,
@@ -1513,7 +1500,7 @@ const make = Effect.gen(function* () {
       if (config.stdoutTruncated) return "submodule inspection exceeded the limit";
       const key = config.stdout
         .split("\0")
-        .find((entry) => entry !== "" && !RECREATABLE_CONFIG_KEY.test(entry));
+        .find((entry) => entry !== "" && !REMADE_SETTING.test(entry));
       if (key !== undefined) return reason(`configuration (${key})`);
       const info = path.join(directory, "info");
       if (yield* fs.exists(info)) {
@@ -2190,6 +2177,28 @@ const make = Effect.gen(function* () {
       Effect.map((row) => row?.requestJson === release.contents),
       Effect.orElseSucceed(() => false),
     );
+  const backToQueue = (release: PendingReleaseRecord, claimToken: string, holdReason: string) =>
+    ownershipStore.setReleaseStage({
+      claimToken,
+      worktreePath: release.canonicalPath,
+      state: "active",
+      releaseStage: "queued",
+      expectedRequestJson: release.contents,
+      holdReason: sentence(holdReason),
+    });
+  /** Gives the claim back unless the checks before a removal end without a hold. */
+  const requeueUnlessClear =
+    (release: PendingReleaseRecord, claimToken: string) =>
+    <E, R>(checks: Effect.Effect<string | null, E, R>) =>
+      checks.pipe(
+        Effect.onExit((exit) => {
+          const hold = Exit.isSuccess(exit) ? exit.value : removalStopReason(exit.cause);
+          // The next sweep takes back what this cannot.
+          return hold === null
+            ? Effect.void
+            : backToQueue(release, claimToken, hold).pipe(Effect.ignore({ log: true }));
+        }),
+      );
   const withdrawRelease = Effect.fnUntraced(function* (release: PendingReleaseRecord) {
     const ok = yield* ownershipStore.withdrawRelease({
       worktreePath: release.canonicalPath,
@@ -3176,16 +3185,16 @@ const make = Effect.gen(function* () {
               ),
             );
           if (!exists && isWindowsHost) {
-            const stages: string[] = [];
-            for (const candidate of windowsRemovalStages(
-              release.request.worktreePath,
-              release.request.identity,
-            )) {
-              if (yield* fs.exists(candidate)) stages.push(candidate);
-            }
             const stageResult = yield* quarantineOnAbort(
               Effect.scoped(
                 Effect.gen(function* () {
+                  const stages: string[] = [];
+                  for (const candidate of windowsRemovalStages(
+                    release.request.worktreePath,
+                    release.request.identity,
+                  )) {
+                    if (yield* fs.exists(candidate)) stages.push(candidate);
+                  }
                   const begins: Array<Effect.Effect<string | null>> = [];
                   for (const stage of stages) {
                     begins.push(yield* observeWorkspaceStarts(stage));
@@ -3308,37 +3317,8 @@ const make = Effect.gen(function* () {
               .pipe(Effect.ignore({ log: true }));
           }
         }
-        if (!exists && (!release || release.stage === "releasing")) {
-          if (release) {
-            if (!project) return keep("project is unavailable");
-            const resumedClaim = yield* ownershipStore.claimRelease({
-              worktreePath: release.canonicalPath,
-              stage: "releasing",
-              expectedRequestJson: release.contents,
-            });
-            if (!resumedClaim.claimed) return keep(resumedClaim.reason);
-            const hold = yield* finishInterruptedRemoval(project.workspaceRoot, release.request);
-            if (!(yield* releaseStillMatches(release))) return keep(withdrawn);
-            if (hold) {
-              yield* ownershipStore
-                .quarantineRelease({
-                  claimToken: resumedClaim.claimToken,
-                  worktreePath: release.canonicalPath,
-                  holdReason: sentence(hold),
-                  expectedRequestJson: release.contents,
-                })
-                .pipe(Effect.ignore({ log: true }));
-              return keep(hold);
-            }
-            const completed = yield* ownershipStore.completeRelease({
-              claimToken: resumedClaim.claimToken,
-              worktreePath: release.canonicalPath,
-              expectedRequestJson: release.contents,
-            });
-            if (!completed) return keep(withdrawn);
-          }
-          return;
-        }
+        if (!exists && !release) return;
+        if (!exists && release?.stage === "releasing") return keep("project is unavailable");
         if (!exists && release && release.request.threadId === thread.id && deleted) {
           const result = yield* withWorkspaceLease(
             worktreePath,
@@ -3775,32 +3755,29 @@ const make = Effect.gen(function* () {
                     Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
                   );
                 if (syncHold !== null) return syncHold;
-                const claimed = yield* ownershipStore.claimRelease({
-                  worktreePath: release.canonicalPath,
-                  stage: "reconciling",
-                  expectedRequestJson: release.contents,
-                  allowedOwnerThreadIds: group.map((member) => member.id),
-                });
-                if (!claimed.claimed) return claimed.reason;
-                if (yield* directoryEntryExists(worktreePath)) {
-                  yield* ownershipStore
-                    .setReleaseStage({
-                      claimToken: claimed.claimToken,
+                const claimHold = yield* Effect.uninterruptible(
+                  Effect.gen(function* () {
+                    const claimed = yield* ownershipStore.claimRelease({
                       worktreePath: release.canonicalPath,
-                      state: "active",
-                      releaseStage: "queued",
-                      holdReason: "Checkout path reappeared during removal",
+                      stage: "reconciling",
                       expectedRequestJson: release.contents,
-                    })
-                    .pipe(Effect.ignore({ log: true }));
-                  return "checkout path reappeared during removal";
-                }
-                const completed = yield* ownershipStore.completeRelease({
-                  claimToken: claimed.claimToken,
-                  worktreePath: release.canonicalPath,
-                  expectedRequestJson: release.contents,
-                });
-                if (!completed) return withdrawn;
+                      allowedOwnerThreadIds: group.map((member) => member.id),
+                    });
+                    if (!claimed.claimed) return claimed.reason;
+                    const { claimToken } = claimed;
+                    return yield* Effect.gen(function* () {
+                      if (yield* directoryEntryExists(worktreePath))
+                        return "checkout path reappeared during removal";
+                      const completed = yield* ownershipStore.completeRelease({
+                        claimToken,
+                        worktreePath: release.canonicalPath,
+                        expectedRequestJson: release.contents,
+                      });
+                      return completed ? null : withdrawn;
+                    }).pipe(requeueUnlessClear(release, claimToken));
+                  }),
+                );
+                if (claimHold !== null) return claimHold;
                 if (!deleted && group.length === 1) {
                   yield* retireIfUnused(release.request, project.workspaceRoot, release.contents);
                 }
@@ -4238,38 +4215,25 @@ const make = Effect.gen(function* () {
                     });
                     if (!claimed.claimed) return claimed.reason;
                     const { claimToken } = claimed;
-                    const backToQueue = (holdReason: string) =>
-                      ownershipStore.setReleaseStage({
-                        claimToken,
-                        worktreePath: canonicalPath,
-                        state: "active",
-                        releaseStage: "queued",
-                        expectedRequestJson: contents,
-                        holdReason,
-                      });
                     // A different writer may have replaced the checkout while this claim waited.
                     const hold = yield* interruptible(
-                      releaseHold(request, project.workspaceRoot, { backups: releaseBackups }).pipe(
-                        Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
-                      ),
-                    ).pipe(
-                      Effect.onError((cause) =>
-                        backToQueue(removalStopReason(cause)).pipe(Effect.ignore({ log: true })),
-                      ),
-                    );
-                    const current = yield* ownershipStore.getWorkspace(canonicalPath);
-                    if (
-                      current?.state !== "releasing" ||
-                      current.releaseStage !== "releasing" ||
-                      current.releaseEpoch !== claimed.workspace.releaseEpoch ||
-                      current.releaseClaimToken !== claimToken ||
-                      current.requestJson !== contents
-                    )
-                      return withdrawn;
-                    if (hold !== null) {
-                      yield* backToQueue(hold);
-                      return hold;
-                    }
+                      Effect.gen(function* () {
+                        const held = yield* releaseHold(request, project.workspaceRoot, {
+                          backups: releaseBackups,
+                        }).pipe(
+                          Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+                        );
+                        const current = yield* ownershipStore.getWorkspace(canonicalPath);
+                        const isOurs =
+                          current?.state === "releasing" &&
+                          current.releaseStage === "releasing" &&
+                          current.releaseEpoch === claimed.workspace.releaseEpoch &&
+                          current.releaseClaimToken === claimToken &&
+                          current.requestJson === contents;
+                        return isOurs ? held : withdrawn;
+                      }),
+                    ).pipe(requeueUnlessClear(release, claimToken));
+                    if (hold !== null) return hold;
                     const { left, stopped } = yield* interruptible(remove).pipe(
                       Effect.map((left) => ({ left, stopped: null })),
                       Effect.catchIf(
@@ -4290,13 +4254,17 @@ const make = Effect.gen(function* () {
                             ? Effect.succeed(false)
                             : fs.exists(canonicalPath);
                         return whole.pipe(
-                          Effect.flatMap((back) => (back ? backToQueue(holdReason) : quarantine)),
+                          Effect.flatMap((back) =>
+                            back ? backToQueue(release, claimToken, holdReason) : quarantine,
+                          ),
                           Effect.ignore({ log: true }),
                         );
                       }),
                     );
                     if (stopped !== null) {
-                      yield* backToQueue(stopped);
+                      yield* backToQueue(release, claimToken, stopped).pipe(
+                        Effect.ignore({ log: true }),
+                      );
                       return stopped;
                     }
                     if (left !== null) reportUnfinished(left, entry, entries);
@@ -4980,6 +4948,8 @@ const make = Effect.gen(function* () {
     const settings = serverSettings.storageCleanup;
     const entries: StorageCleanupReportEntry[] = [];
     unfinishedRemovals = yield* recoverRemovals(removalRecords);
+    // Without this a claim that could not be given back would hold its checkout until a restart.
+    yield* ownershipStore.takeBackOwnReleasing().pipe(Effect.ignore({ log: true }));
     if (!requestsOnly) {
       for (const removal of unfinishedRemovals)
         reportUnfinished(removal, unownedWorktreeEntry, entries);

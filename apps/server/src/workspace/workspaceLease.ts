@@ -345,17 +345,31 @@ const startTouchesRoot = Effect.fn("WorkspaceLease.startTouchesRoot")(function* 
   return false;
 });
 
-/** Whether an admitted use of the checkout is still open. One that cannot be resolved counts as used. */
+const rootsOverlap = (
+  left: Pick<CheckoutObserver, "root">,
+  right: Pick<CheckoutObserver, "root">,
+  isWindows: boolean,
+) =>
+  overlapsRoot(left.root, [right.root], isWindows) ||
+  overlapsRoot(right.root, [left.root], isWindows);
+
+/**
+ * Whether what holds a removal of the checkout back is still there: an admitted use of it, a park of
+ * it, or any park that commits. A checkout that cannot be resolved counts as used.
+ */
 export const isWorkspaceInUse = Effect.fn("WorkspaceLease.isWorkspaceInUse")(function* (
   checkout: string,
 ) {
   const [root] = yield* canonicalPaths([checkout]);
-  return !root || (yield* startTouchesRoot(root, [...starts], yield* HostProcess.isWindows));
+  if (!root) return true;
+  const isWindows = yield* HostProcess.isWindows;
+  if (yield* startTouchesRoot(root, [...starts], isWindows)) return true;
+  return [...observers].some(
+    (observer) =>
+      observer.operation === "park" &&
+      (observer.committing || rootsOverlap({ root }, observer, isWindows)),
+  );
 });
-
-const rootsOverlap = (left: CheckoutObserver, right: CheckoutObserver, isWindows: boolean) =>
-  overlapsRoot(left.root, [right.root], isWindows) ||
-  overlapsRoot(right.root, [left.root], isWindows);
 
 /** The commit of an operation: null once starts wait for it, or why it must not act. */
 const commitCheckout = (observer: CheckoutObserver, isWindows: boolean) => () => {
