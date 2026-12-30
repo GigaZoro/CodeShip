@@ -76,7 +76,6 @@ import { REAL_HISTORY_ENV } from "../.github/scripts/git-history.cjs";
 import { GIT_CALL_TIMEOUT_MS } from "../.github/scripts/git-limits.cjs";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
-import { usePinnedNode } from "../.github/scripts/pinned-node.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
 import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
@@ -3840,11 +3839,6 @@ const spawnerLayer = Layer.effect(
 ).pipe(Layer.provideMerge(NodeServices.layer));
 
 if (import.meta.main) {
-  const wrongNode = usePinnedNode();
-  if (wrongNode !== null) {
-    process.stderr.write(`check:changed: ${wrongNode}\n`);
-    process.exit(1);
-  }
   Command.run(checkChangedCommand, { version: "0.0.0" }).pipe(
     Effect.provide(spawnerLayer),
     NodeRuntime.runMain,
