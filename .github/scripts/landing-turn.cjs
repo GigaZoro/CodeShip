@@ -383,21 +383,15 @@ async function gitAsync(
 
 /**
  * A fetch from origin's main, given `timeoutMs` of `awakeClock`. A call's limit counts the machine's sleep, so a fetch
- * that ran out of it with less time awake runs again.
+ * that ran out of it with less time awake runs again. Under readPastFailures only the outer loop retries,
+ * so even a retry after sleep gets no more than the remaining budget.
  */
-async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal }) {
+async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal, retryOnWake = true }) {
   const started = awakeClock();
   for (;;) {
-    const remaining = timeoutMs - (awakeClock() - started);
-    if (remaining <= 0) throw new RemoteFailure(`git ${args[0]} failed: deadline expired`);
-    const result = await gitAsync(cwd, args, {
-      timeoutMs: remaining,
-      after,
-      signal,
-      allowFailure: true,
-    });
+    const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
     if (result.ok) return result;
-    if (!result.timedOut || awakeClock() - started >= timeoutMs) {
+    if (!result.timedOut || !retryOnWake || awakeClock() - started >= timeoutMs) {
       throw new RemoteFailure(`git ${args[0]} failed: ${result.stderr}`);
     }
   }
@@ -1389,6 +1383,7 @@ async function runWithTurn(
       (limit) =>
         fetchAwake(options.cwd, fetchTip, {
           timeoutMs: Math.min(mainCallMs, limit),
+          retryOnWake: limit === Infinity,
           awakeClock,
           after,
         }),
@@ -4514,6 +4509,7 @@ async function runLanding(
   const readCall = (limit, signal) => ({
     ...mainCall,
     timeoutMs: Math.min(mainCallMs, limit),
+    retryOnWake: limit === Infinity,
     signal,
   });
   const fetchLatestMain = (name = randomUUID(), signal = undefined) =>
