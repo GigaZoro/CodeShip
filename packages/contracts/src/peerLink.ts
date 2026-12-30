@@ -239,6 +239,7 @@ export const PeerLandingVerdict = Schema.Literals([
   "approved",
   "missing approval",
   "review vetoed",
+  "review already used on main",
   "wrong review task",
   "wrong review base",
   "wrong review tree",
