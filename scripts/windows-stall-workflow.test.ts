@@ -178,13 +178,13 @@ describe("Windows stall diagnostics", () => {
       ).toEqual([]);
     });
 
-    it("publishes the bounded diagnostics once, last, whatever the tests did", () => {
+    it("publishes the bounded diagnostics once, last, whatever the tests did, unless the checkout failed", () => {
       expect(publish).toHaveLength(1);
       expect(namedOutside("windows-stall-report.cjs", publish)).toBe(false);
       expect(steps.at(-1)).toBe(publish[0]);
       expect(publish[0]).toEqual({
         name: "Publish Windows stall diagnostics",
-        if: "always()",
+        if: "always() && hashFiles('.github/scripts/windows-stall-report.cjs') != ''",
         "continue-on-error": true,
         "timeout-minutes": 2,
         shell: "pwsh",
