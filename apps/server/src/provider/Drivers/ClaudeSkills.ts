@@ -342,6 +342,7 @@ const writeOverride = Effect.fn("writeClaudeSkillOverride")(function* (
     filePath: settingsPath,
     contents: `${yield* encodeUserSettingsObject(updated)}\n`,
     preserveMode: true,
+    replaces: "any",
   });
 });
 

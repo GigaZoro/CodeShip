@@ -51,6 +51,18 @@ export const FilesystemBrowseFailure = Schema.Literals([
 ]);
 export type FilesystemBrowseFailure = typeof FilesystemBrowseFailure.Type;
 
+export const FileRewriteRefusalReason = Schema.Literals(["changed", "link-target-missing"]);
+export type FileRewriteRefusalReason = typeof FileRewriteRefusalReason.Type;
+
+export const formatFileRewriteRefusedMessage = (
+  filePath: string,
+  reason: FileRewriteRefusalReason,
+  targetPath?: string,
+): string =>
+  reason === "changed"
+    ? `${filePath} changed while it was being saved. Try again.`
+    : `${filePath} links to a file that is missing${targetPath === undefined ? "" : `: ${targetPath}`}. Put that file back or remove the link, then save again.`;
+
 function decodedFilesystemBrowseErrorMessage(props: object): string | undefined {
   if (!("message" in props)) return undefined;
   return typeof props.message === "string" ? props.message : undefined;

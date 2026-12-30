@@ -496,7 +496,11 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       if (recorded !== true) return;
       for (const file of [stallFile, options.exitFile])
         yield* guardAsync(() => NodeFSP.rm(file, { force: true }));
-      yield* writeFileStringAtomically({ filePath: runFile, contents: stateJson(stoppedAt) });
+      yield* writeFileStringAtomically({
+        replaces: "any",
+        filePath: runFile,
+        contents: stateJson(stoppedAt),
+      });
     },
     Effect.provide(context),
     Effect.catchCause((cause) => Effect.sync(() => failed(Cause.squash(cause)))),

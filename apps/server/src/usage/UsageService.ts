@@ -484,7 +484,7 @@ export const make = Effect.gen(function* () {
 
   const ratesCachePath = path.join(config.stateDir, "usage-model-rates.json");
   const writeCacheFile = (filePath: string, contents: string) =>
-    writeFileStringAtomically({ filePath, contents }).pipe(
+    writeFileStringAtomically({ replaces: "any", filePath, contents }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );

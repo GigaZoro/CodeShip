@@ -2199,6 +2199,7 @@ const make = Effect.gen(function* () {
       : writeFileStringAtomically({
           filePath: leftoversPath,
           contents: `${JSON.stringify(leftovers, null, 2)}\n`,
+          replaces: "any",
         });
   const worktreeAdminDir = Effect.fn("StorageCleanup.worktreeAdminDir")(function* (
     worktreePath: string,

@@ -676,6 +676,7 @@ const shareFileOnWindows = Effect.fn("CodexHomeLayout.shareFileOnWindows")(funct
     const sharedNow = yield* windowsFileVersion(target);
     if (installed.identity !== sharedNow.identity || installed.fingerprint === undefined) return;
     yield* writeFileStringAtomically({
+      replaces: "any",
       filePath: recordPath,
       contents: encodeWindowsLinkRecord({
         target,

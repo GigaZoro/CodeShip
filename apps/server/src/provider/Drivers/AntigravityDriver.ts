@@ -838,6 +838,7 @@ export const AntigravityDriver: ProviderDriver<
         writeFileStringAtomically({
           filePath: runtimeModesPath,
           contents: encodeRememberedRuntimeModes({ authMethod: auth.authMethod, modes }),
+          replaces: "any",
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),

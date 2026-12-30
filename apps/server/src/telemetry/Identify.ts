@@ -119,7 +119,11 @@ const upsertAnonymousId = Effect.gen(function* () {
         }),
     ),
   );
-  yield* writeFileStringAtomically({ filePath: anonymousIdPath, contents: anonymousId }).pipe(
+  yield* writeFileStringAtomically({
+    replaces: "any",
+    filePath: anonymousIdPath,
+    contents: anonymousId,
+  }).pipe(
     Effect.mapError(
       (cause) =>
         new TelemetryAnonymousIdPersistenceError({
