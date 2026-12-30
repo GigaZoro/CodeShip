@@ -176,6 +176,7 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
       yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
       const calls: unknown[] = [];
+      let verifierExit = 0;
       const origin = descriptorOf("source", "Workstation");
       const projectRoot = NodePath.join(baseDir, "project");
       const dependencies = Layer.mergeAll(
@@ -209,7 +210,7 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
               calls.push(JSON.parse(stdin ?? ""));
             }
             return Effect.succeed({
-              code: ChildProcessSpawner.ExitCode(0),
+              code: ChildProcessSpawner.ExitCode(command === "git" ? 0 : verifierExit),
               timedOut: false,
               stdout: command === "git" ? "https://github.com/Example/CodeShip.git" : "approved",
               stderr: "",
@@ -260,15 +261,20 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
         newMain: "c".repeat(40),
         candidateTree: "d".repeat(40),
       };
-      const read = (input: typeof request) =>
-        runCli(["environment", "landing-review", JSON.stringify(input), "--base-dir", baseDir]);
+      const read = (
+        input: Omit<typeof request, "dispatchRound"> & { dispatchRound: number | null },
+      ) => runCli(["environment", "landing-review", JSON.stringify(input), "--base-dir", baseDir]);
       yield* read(request);
       expect(JSON.parse(String((yield* TestConsole.logLines).at(-1)))).toEqual({
         request,
         verdict: "approved",
       });
-      yield* read({ ...request, host: "another" }).pipe(Effect.flip);
-      yield* read({ ...request, origin: "unknown" }).pipe(Effect.flip);
+      expect(yield* read({ ...request, host: "another" }).pipe(Effect.flip)).toMatchObject({
+        detail: "landing-review: review link refused",
+      });
+      expect(yield* read({ ...request, origin: "unknown" }).pipe(Effect.flip)).toMatchObject({
+        detail: "landing-review: review origin unlinked",
+      });
       yield* read({ ...request, repository: "a".repeat(64) });
       expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
         "wrong repository",
@@ -277,12 +283,25 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
         "wrong review task",
       );
-      const untagged = { ...request, item: `commit:${request.head.slice(0, 12)}` };
+      const untagged = {
+        ...request,
+        dispatchRound: null,
+        item: `commit:${request.head.slice(0, 12)}`,
+      };
       yield* read(untagged);
       expect(calls).toEqual([
         expect.objectContaining({ request, worktree: projectRoot }),
         expect.objectContaining({ request: untagged, worktree: projectRoot }),
       ]);
+      verifierExit = 1;
+      yield* read(request);
+      expect(JSON.parse(String((yield* TestConsole.logLines).at(-1))).verdict).toBe(
+        "review verifier failed",
+      );
+      yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: false }));
+      expect(yield* read(request).pipe(Effect.flip)).toMatchObject({
+        detail: "landing-review: review link disabled",
+      });
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
