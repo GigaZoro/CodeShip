@@ -3290,23 +3290,40 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     assert.strictEqual(testStepTimeoutSeconds(Option.some(600), none), 600);
   });
 
-  it("tells whoever starts a check a caller limit longer than its test step", () => {
+  // @test-input ../AGENTS.md
+  // @test-input ../.agents/skills/{ship,upstream-sync}/SKILL.md
+  // @test-input ../automations/upstream-sync.md
+  // @test-input ../docs/operations/development.md
+  it("tells whoever starts a check the caller limit for sequential test steps", () => {
     const guides = [
       new URL("../AGENTS.md", import.meta.url),
       new URL("../.agents/skills/ship/SKILL.md", import.meta.url),
       new URL("../docs/operations/development.md", import.meta.url),
+      new URL("../automations/upstream-sync.md", import.meta.url),
+      new URL("../.agents/skills/upstream-sync/SKILL.md", import.meta.url),
     ];
     const none = Option.none<number>();
+    const source = NodeFS.readFileSync(new URL("./check-changed.ts", import.meta.url), "utf8");
+    const steps = source
+      .slice(source.indexOf("const scenarios = webScenarioSteps("))
+      .match(/\btestStepMaxSeconds,/g);
+    // Node, scenarios, Vitest and React compiler, before any extra batches.
+    expect(steps).toHaveLength(4);
+    const needed = (steps!.length * testStepTimeoutSeconds(none, none)) / 60 + 60;
     for (const guide of guides) {
       const text = NodeFS.readFileSync(guide, "utf8").replace(/\s+/g, " ");
-      const told = [...text.matchAll(/Run `vp run check:changed`(.{0,80})/g)];
-      expect(told, guide.pathname).not.toHaveLength(0);
+      const sync = guide.pathname.includes("upstream-sync");
+      const told = [
+        ...text.matchAll(
+          sync
+            ? /`node scripts\/upstream-sync\.ts (?:check|suites [^`]+)`(.{0,80})/g
+            : /Run `vp run check:changed`(.{0,80})/g,
+        ),
+      ];
+      expect(told.length, guide.pathname).toBeGreaterThanOrEqual(sync ? 2 : 1);
       for (const [instruction, rest] of told) {
         const minutes = Number(/`timeoutMinutes: (\d+)`/.exec(rest!)?.[1]);
-        // An hour for the other steps and the wait for a slot.
-        expect(minutes, `${guide.pathname}: ${instruction}`).toBeGreaterThanOrEqual(
-          testStepTimeoutSeconds(none, none) / 60 + 60,
-        );
+        expect(minutes, `${guide.pathname}: ${instruction}`).toBe(Math.min(720, needed));
       }
     }
   });

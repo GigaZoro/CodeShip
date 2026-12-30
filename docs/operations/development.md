@@ -186,9 +186,10 @@ also preserves POSIX backslashes, file type changes and raw file contents despit
 The hook stops on unreadable Git output, non-UTF-8 file names, or an obstruction that restoring a
 tracked file would delete. Rename the file or move the obstruction aside before retrying.
 
-Run `vp run check:changed` with `t3_command_run` (`timeoutMinutes: 480`) on the committed head before
-any review round, so a review starts on a commit that can land. A shorter limit cuts off a healthy run:
-its test step alone may take three hours, after the other steps and a wait for a check slot. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
+Run `vp run check:changed` with `t3_command_run` (`timeoutMinutes: 720`) on the committed head before
+any review round. This is the runner's maximum. Node tests, web scenarios, Vitest and the React
+compiler check can each take three hours in sequence. Slot waits, setup and extra batches can
+put a healthy run over that limit. Rerun an interrupted check to reuse its completed groups. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
 a pass covers a commit for review: it exits 0 when one does, 1 when none does, and 2 when it cannot
 tell or the commit is on a remote's `main` already. A review does not wait for `main`, so the pass
 it accepts compared the commit's tree with its merge-base with a remote's `main`, the base a run with
