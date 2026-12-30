@@ -57,6 +57,7 @@ import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "./config.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import { parseConfigList } from "./git/repositorySnapshot.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import { scratchFolderRoot } from "./project/ManagedProjectFolders.ts";
 import {
@@ -97,7 +98,10 @@ import {
 } from "./vcs/worktreeDeletion.ts";
 import {
   isRemadeByGit,
-  REMADE_SETTING,
+  privateSubmoduleSetting,
+  remoteUrls,
+  resolveSubmoduleUrl,
+  submoduleUrls,
   unfinishedOperationReason,
 } from "./vcs/gitAdministration.ts";
 import {
@@ -208,6 +212,7 @@ class WorktreeDirectoryReadError extends Schema.TaggedError<WorktreeDirectoryRea
 const DAY_MS = 86_400_000;
 // Windows runners under load stall plain Git reads past the 30 s default, which fails a release that is otherwise safe.
 const CLEANUP_GIT_TIMEOUT_MS = 300_000;
+const SUBMODULE_OUTPUT_BYTES = 16 * 1024 * 1024;
 // Give settle scripts time to open terminals that protect the worktree.
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
@@ -1466,6 +1471,7 @@ const make = Effect.gen(function* () {
   const REPOSITORY_ENTRIES = new Set([
     "config",
     "description",
+    "fsmonitor--daemon",
     "hooks",
     "info",
     "objects",
@@ -1478,7 +1484,11 @@ const make = Effect.gen(function* () {
   ]);
 
   const localAdministrationReason = Effect.fn("StorageCleanup.localAdministrationReason")(
-    function* (directory: string) {
+    function* (
+      directory: string,
+      settings: ReturnType<typeof parseConfigList>,
+      declaredUrls: ReadonlySet<string>,
+    ) {
       const reason = (what: string) => `submodule repository has local ${what}`;
       const names = new Set(yield* fs.readDirectory(directory));
       const operation = unfinishedOperationReason(names);
@@ -1491,16 +1501,7 @@ const make = Effect.gen(function* () {
         (yield* fs.readDirectory(path.join(directory, "worktrees"))).length > 0
       )
         return "submodule repository is in use by another worktree";
-      const config = yield* git.execute({
-        operation: "StorageCleanup.submoduleConfig",
-        cwd: directory,
-        args: ["config", "--file", path.join(directory, "config"), "--list", "--name-only", "-z"],
-        maxOutputBytes: 64 * 1024,
-      });
-      if (config.stdoutTruncated) return "submodule inspection exceeded the limit";
-      const key = config.stdout
-        .split("\0")
-        .find((entry) => entry !== "" && !REMADE_SETTING.test(entry));
+      const key = privateSubmoduleSetting(settings, declaredUrls);
       if (key !== undefined) return reason(`configuration (${key})`);
       const info = path.join(directory, "info");
       if (yield* fs.exists(info)) {
@@ -1520,6 +1521,56 @@ const make = Effect.gen(function* () {
     },
   );
 
+  /** Why a ref of a submodule repository is the only copy of something, or null. */
+  const privateRefReason = Effect.fn("StorageCleanup.privateRefReason")(function* (
+    cwd: string,
+    directory: string,
+    remotes: ReadonlyArray<string>,
+  ) {
+    const reason = (what: string) => `submodule repository has local ${what}`;
+    const listed = yield* git.execute({
+      operation: "StorageCleanup.submoduleRefs",
+      cwd,
+      args: [
+        "--git-dir",
+        directory,
+        "--work-tree",
+        cwd,
+        "for-each-ref",
+        "--format=%(objectname)%09%(refname)",
+      ],
+      maxOutputBytes: SUBMODULE_OUTPUT_BYTES,
+    });
+    if (listed.stdoutTruncated) return "submodule inspection exceeded the limit";
+    const nameOf = (ref: string) => ref.slice(ref.indexOf("\t") + 1);
+    // The commits of the others were checked, and a branch is only a name for one: `git branch -d`
+    // deletes it too.
+    const refs = listed.stdout
+      .split("\n")
+      .filter((ref) => ref !== "" && !/^refs\/(heads|remotes|t3)\//.test(nameOf(ref)));
+    const other = refs.find((ref) => !nameOf(ref).startsWith("refs/tags/"));
+    if (other !== undefined) return reason(`ref (${nameOf(other)})`);
+    if (refs.length === 0) return null;
+    // Nothing in a repository tells a fetched tag from one that was made in it.
+    const published = new Set<string>();
+    for (const remote of remotes) {
+      const tags = yield* Effect.result(
+        git.executeRemote({
+          operation: "StorageCleanup.submoduleTags",
+          cwd,
+          args: ["ls-remote", "--tags", "--refs", "--", remote],
+          timeoutMs: 20_000,
+          fallbackErrorDetail: "Git could not read the remote's tags.",
+        }),
+      );
+      if (Result.isFailure(tags) || tags.success.stdoutTruncated)
+        return "submodule tags could not be compared with the remote";
+      for (const tag of tags.success.stdout.split(/\r?\n/)) published.add(tag);
+    }
+    const unpublished = refs.find((ref) => !published.has(ref));
+    return unpublished === undefined ? null : reason(`tag (${nameOf(unpublished)})`);
+  });
+
   const submoduleRemoval = Effect.fn("StorageCleanup.submoduleRemoval")(
     function* (cwd: string) {
       const inspect = (args: string[], maxOutputBytes = 64 * 1024) =>
@@ -1529,10 +1580,25 @@ const make = Effect.gen(function* () {
           args,
           maxOutputBytes,
         });
+      const readSettings = (args: string[], allowNonZeroExit = false) =>
+        git
+          .execute({
+            operation: "StorageCleanup.submoduleSettings",
+            cwd,
+            args: [...args, "--list", "-z"],
+            maxOutputBytes: SUBMODULE_OUTPUT_BYTES,
+            allowNonZeroExit,
+          })
+          .pipe(
+            Effect.map((result) =>
+              result.stdoutTruncated ? null : parseConfigList(result.stdout),
+            ),
+          );
       const admin = yield* inspect(["rev-parse", "--absolute-git-dir"]);
       if (admin.stdoutTruncated || admin.stderrTruncated)
         return { reason: "submodule inspection exceeded the limit" };
-      const modules = path.join(admin.stdout.replace(/\n$/, ""), "modules");
+      const adminDirectory = admin.stdout.replace(/\n$/, "");
+      const modules = path.join(adminDirectory, "modules");
       const stored = yield* fs.exists(modules);
       if (!stored && !(yield* fs.exists(path.join(cwd, ".gitmodules"))))
         return { reason: null, paths: [] };
@@ -1591,8 +1657,28 @@ const make = Effect.gen(function* () {
             pending.push(path.join(directory, name));
         }
       }
-      for (const repository of repositories) {
-        const local = yield* localAdministrationReason(repository);
+      const shared = yield* readSettings(["config"]);
+      if (shared === null) return { reason: "submodule inspection exceeded the limit" };
+      const checks = [{ directory: adminDirectory, settings: shared }];
+      for (const directory of repositories) {
+        const settings = yield* readSettings(["config", "--file", path.join(directory, "config")]);
+        if (settings === null) return { reason: "submodule inspection exceeded the limit" };
+        checks.push({ directory, settings });
+      }
+      const declaredUrls = new Set(submoduleUrls(shared));
+      for (const { directory, settings } of checks) {
+        const modulesFile = yield* readSettings(
+          ["--git-dir", directory, "--work-tree", cwd, "config", "--blob", "HEAD:.gitmodules"],
+          true,
+        );
+        for (const url of submoduleUrls(modulesFile ?? []))
+          for (const remote of ["", ...remoteUrls(settings)])
+            declaredUrls.add(resolveSubmoduleUrl(url, remote));
+      }
+      for (const { directory, settings } of checks.slice(1)) {
+        const local =
+          (yield* localAdministrationReason(directory, settings, declaredUrls)) ??
+          (yield* privateRefReason(cwd, directory, remoteUrls(settings)));
         if (local !== null) return { reason: local };
       }
       // Check files after walking stored history to shorten the gap before forced removal.
@@ -1608,7 +1694,7 @@ const make = Effect.gen(function* () {
         for (const repository of [root, ...paths]) {
           const index = yield* inspect(
             ["-C", repository, "ls-files", "--stage", "-z"],
-            16 * 1024 * 1024,
+            SUBMODULE_OUTPUT_BYTES,
           );
           if (index.stdoutTruncated || index.stderrTruncated)
             return { reason: "submodule inspection exceeded the limit" };
