@@ -953,6 +953,25 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
         Effect.map((exit) => assert.isTrue(Exit.isFailure(exit), "Git did not stop")),
       );
   const only = (name: string) => `has Git data that only this checkout holds (${name})`;
+  const ownSetting = (name: string, value: string): readonly [string, Arrange] => [
+    `has Git settings that only this checkout holds (${name})`,
+    inGit(["config", "extensions.worktreeConfig", "true"], ["config", "--worktree", name, value]),
+  ];
+  /** Leaves edits only in the autostash, as Ctrl-C does while a hook of the merge runs. */
+  const killedMerge = Effect.fnUntraced(function* ({ repo, root }: Checkout) {
+    yield* git(root, ["checkout", "-b", "topic"]);
+    yield* git(root, [...author, "commit", "--allow-empty", "-m", "topic"]);
+    yield* git(root, ["checkout", "feature"]);
+    yield* writeTextFile(root, "src/a.ts", "only copy\n");
+    const hook = ".git/hooks/pre-merge-commit";
+    yield* writeTextFile(repo, hook, "#!/bin/sh\nkill -9 $PPID\n");
+    yield* Effect.promise(() => NodeFSP.chmod(NodePath.join(repo, hook), 0o755));
+    const merge = ["merge", "--autostash", "--no-ff", "-m", "merge", "topic"];
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(git(root, [...author, ...merge]))));
+    assert.equal(yield* git(root, ["status", "--porcelain"]), "");
+    assert.equal(yield* git(root, ["show", "MERGE_AUTOSTASH:src/a.ts"]), "only copy");
+  });
+  const refBackends = gitHasReftable ? (["files", "a table"] as const) : (["files"] as const);
   type Arrange = (
     checkout: Checkout,
   ) => Effect.Effect<
@@ -960,7 +979,8 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
     GitCommandError | PlatformError,
     FileSystem.FileSystem | Path.Path | GitVcsDriver.GitVcsDriver
   >;
-  it.effect.each<readonly [string, Arrange]>([
+  const PRIVATE_DATA: ReadonlyArray<readonly [string, Arrange]> = [
+    ...(isWindowsHost ? [] : [["has an unfinished merge", killedMerge] as const]),
     [
       "has an unfinished rebase",
       stoppedGit("rebase", "--force-rebase", "--exec", "exit 1", "HEAD~1"),
@@ -971,17 +991,21 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
     [only("refs/worktree/review"), inGit(["update-ref", "refs/worktree/review", "HEAD"])],
     [only("logs/refs/worktree/review"), inMetadata("logs/refs/worktree/review")],
     [only("lint-staged/1/unstaged.patch"), inMetadata("lint-staged/1/unstaged.patch")],
-    [only("notes.txt"), inMetadata("notes.txt")],
-    [
-      "has Git settings that only this checkout holds (user.nickname)",
-      inGit(
-        ["config", "extensions.worktreeConfig", "true"],
-        ["config", "--worktree", "user.nickname", "tester"],
-      ),
-    ],
-  ])("refuses a checkout that %s", ([reason, arrange]) =>
+    [only("NOTES_MERGE_REF"), inGit(["update-ref", "NOTES_MERGE_REF", "HEAD"])],
+    ...["notes.txt", "sharedindex.backup", "fsmonitor--daemon.old", "reftable/notes.txt"].map(
+      (name) => [only(name), inMetadata(name)] as const,
+    ),
+    ownSetting("user.nickname", "tester"),
+    ownSetting("user.email", "work@example.test"),
+    ownSetting("remote.private.url", "https://example.test/private.git"),
+  ];
+  it.effect.each(
+    PRIVATE_DATA.flatMap(([reason, arrange]) =>
+      refBackends.map((refs) => [reason, refs, arrange] as const),
+    ),
+  )("refuses a checkout that %s (refs in %s)", ([reason, refs, arrange]) =>
     Effect.gen(function* () {
-      const checkout = yield* makeCheckout();
+      const checkout = yield* makeCheckout({ reftable: refs === "a table" });
       yield* arrange(checkout);
       const before = yield* Effect.promise(() => stateOf(checkout));
 
@@ -992,11 +1016,11 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
     }),
   );
 
-  it.effect(
-    "removes a checkout with what finished operations and CodeShip left in its Git data",
-    () =>
+  it.effect.each(refBackends)(
+    "removes a checkout with what finished operations and CodeShip left in its Git data (refs in %s)",
+    (refs) =>
       Effect.gen(function* () {
-        const checkout = yield* makeCheckout();
+        const checkout = yield* makeCheckout({ reftable: refs === "a table" });
         const { repo, root, metadata } = checkout;
         // Git copies the settings of the main checkout to each new worktree.
         yield* git(repo, ["config", "extensions.worktreeConfig", "true"]);
@@ -1033,18 +1057,53 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       }),
   );
 
-  it.effect.runIf(gitHasReftable)("finds the refs of a checkout that Git keeps in a table", () =>
-    Effect.gen(function* () {
-      const checkout = yield* makeCheckout({ reftable: true });
-      yield* git(checkout.root, ["update-ref", "refs/worktree/review", "HEAD"]);
-      const failure = failureOf(yield* Effect.exit(prepare(checkout)));
-      assert.equal(failure.reason, only("refs/worktree/review"));
+  /** Git sets the times of the shared part of a split index on every read. */
+  const splitIndexes = Effect.fnUntraced(function* ({ root, library }: Checkout) {
+    const shared: string[] = [];
+    for (const cwd of [root, library]) {
+      yield* git(cwd, ["update-index", "--split-index"]);
+      const admin = yield* git(cwd, ["rev-parse", "--absolute-git-dir"]);
+      const names = yield* Effect.promise(() => NodeFSP.readdir(admin));
+      shared.push(
+        NodePath.join(
+          admin,
+          names.find((name) => name.startsWith("sharedindex."))!,
+        ),
+      );
+    }
+    return shared;
+  });
 
-      yield* git(checkout.root, ["update-ref", "-d", "refs/worktree/review"]);
-      const removal = yield* prepare(checkout);
-      assert.isNull(yield* removal.remove);
-      assert.isFalse(yield* exists(checkout.root));
-    }),
+  it.effect.each(["linked", "embedded"] as const)(
+    "removes a checkout with split indexes (%s submodule)",
+    (submodule) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout({ submodule });
+        yield* splitIndexes(checkout);
+        const removal = yield* prepare(checkout);
+        for (const cwd of [checkout.root, checkout.library]) yield* git(cwd, ["ls-files"]);
+
+        assert.isNull(yield* removal.remove);
+        assert.isFalse(yield* exists(checkout.root));
+      }).pipe(withGitFileProtocol),
+  );
+
+  it.effect("keeps a checkout when another file takes the place of its shared index", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout({ submodule: "embedded" });
+      for (const shared of yield* splitIndexes(checkout)) {
+        const removal = yield* prepare(checkout);
+        yield* Effect.promise(async () => {
+          await NodeFSP.copyFile(shared, `${checkout.parent}/copy`);
+          await NodeFSP.rename(`${checkout.parent}/copy`, shared);
+        });
+
+        const failure = failureOf(yield* Effect.exit(removal.remove));
+
+        assert.isTrue(failure.restored);
+        assert.include(failure.reason, NodePath.basename(shared));
+      }
+    }).pipe(withGitFileProtocol),
   );
 
   const cutRemoval = Effect.fn("test.cutRemoval")(function* (
@@ -1371,6 +1430,38 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
       assert.deepEqual(yield* recoverRemovals(checkout.records), []);
       assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), aside.before);
     }),
+  );
+
+  it.effect.each(["metadata", "checkout"] as const)(
+    "moves nothing back and keeps its record while the %s is at neither of its places",
+    (missing) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const aside = yield* cutRemoval(checkout, { afterRename: checkout.root });
+        const elsewhere = NodePath.join(checkout.parent, "elsewhere");
+        yield* Effect.promise(() => NodeFSP.rename(aside[missing], elsewhere));
+        // Git gives the free place of the metadata to this one, and the clone has a Git folder.
+        const other = NodePath.join(yield* makeTmpDir("deletion-other-"), "feature");
+        yield* git(checkout.repo, ["worktree", "add", "-b", "other", other]);
+        if (missing === "checkout")
+          yield* git(checkout.repo, ["clone", checkout.repo, checkout.root]);
+        const left = yield* leftOf(checkout);
+
+        const [reported] = yield* recoverRemovals(checkout.records);
+
+        const from = missing === "metadata" ? checkout.metadata : checkout.root;
+        assert.deepInclude(reported, { worktreePath: checkout.root, whole: true });
+        assert.include(reported?.reason, `the folder from '${from}' is neither there nor at`);
+        assert.deepEqual(yield* leftOf(checkout), left);
+
+        yield* git(checkout.repo, ["worktree", "remove", other]);
+        yield* Effect.promise(async () => {
+          if (missing === "checkout") await NodeFSP.rm(checkout.root, { recursive: true });
+          await NodeFSP.rename(elsewhere, aside[missing]);
+        });
+        assert.deepEqual(yield* recoverRemovals(checkout.records), []);
+        assert.deepEqual(yield* Effect.promise(() => stateOf(checkout)), aside.before);
+      }),
   );
 
   it.effect("does not replace an empty folder that took the place of the checkout", () =>

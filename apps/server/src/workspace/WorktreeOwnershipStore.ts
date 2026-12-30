@@ -32,6 +32,9 @@ export const CODESHIP_WORKTREE_OWNERS_V1 = "codeship_worktree_owners_v1" as cons
 
 export const SAVED_WORK_PREFIX = "refs/archive/t3-saved/";
 export const SETUP_PREPARING_PREFIX = "preparing:";
+/** SQLite uses the partial index on `state` only when the query repeats its condition. */
+export const RELEASING_WORKSPACES_SQL =
+  "SELECT * FROM workspaces WHERE state = 'releasing' AND state <> 'active'";
 // An idle save only reclaims disk, so its pin must never make the work private.
 export const AUTOMATIC_SAVED_WORK_PREFIX = SAVED_WORK_PREFIX + "idle/";
 export const savedWorkRef = (
@@ -1628,8 +1631,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
             Effect.gen(function* () {
               const now = yield* nowIso;
               const stale = yield* sql<RawWorkspaceRow>`
-                SELECT * FROM workspaces
-                WHERE state = 'releasing'
+                ${sql.literal(RELEASING_WORKSPACES_SQL)}
                   AND (release_epoch IS NULL OR release_epoch <> ${bootEpoch} OR release_claim_token IS NULL)
               `;
               const updated = yield* takeBackClaims(stale, now, "prior server boot epoch");
@@ -1657,7 +1659,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
         .withTransaction(
           Effect.gen(function* () {
             const own = yield* sql<RawWorkspaceRow>`
-              SELECT * FROM workspaces WHERE state = 'releasing' AND release_epoch = ${bootEpoch}
+              ${sql.literal(RELEASING_WORKSPACES_SQL)} AND release_epoch = ${bootEpoch}
             `;
             return yield* takeBackClaims(own, yield* nowIso, "an earlier sweep");
           }),
