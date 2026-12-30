@@ -177,6 +177,7 @@ const clearsGitEnv = (file: string, seen = new Set<string>()): boolean => {
   return false;
 };
 
+// @test-input ../../../../.github/scripts/*.test.{cjs,mjs,js}
 it("clears git's variables in every node:test file that runs git", () => {
   const files = NodeFS.globSync(".github/scripts/*.test.{cjs,mjs,js}", { cwd: repoRoot });
   const unguarded = files.filter((file) => {
