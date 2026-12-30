@@ -15,7 +15,6 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
@@ -179,56 +178,51 @@ it.effect("only the linked publisher can ask the review origin for a decision", 
       const calls: unknown[] = [];
       const origin = descriptorOf("source", "Workstation");
       const projectRoot = NodePath.join(baseDir, "project");
+      const dependencies = Layer.mergeAll(
+        ServerConfig.layerTest(baseDir, baseDir),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(origin.environmentId),
+        }),
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (id) =>
+            Effect.succeed(id === "author" ? liveThreadShell(id, { activeRunId: null }) : null),
+        }),
+        Layer.mock(Project.ProjectService)({
+          getById: (id) =>
+            Effect.succeedSome({
+              id,
+              title: "CodeShip",
+              workspaceRoot: projectRoot,
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-12-30T09:00:00.000Z",
+              updatedAt: "2026-12-30T09:00:00.000Z",
+              deletedAt: null,
+            }),
+        }),
+        Layer.mock(ProcessRunner.ProcessRunner)({
+          run: ({ command, args, stdin, cwd }) => {
+            if (command === "git") {
+              expect(cwd).toBe(projectRoot);
+              expect(args).toEqual(["remote", "get-url", "origin"]);
+            } else {
+              calls.push(JSON.parse(stdin ?? ""));
+            }
+            return Effect.succeed({
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdout: command === "git" ? "https://github.com/Example/CodeShip.git" : "approved",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            });
+          },
+        }),
+      );
       const peer = yield* servePeer(origin, Layer.empty, landingReviewRoute).pipe(
-        Effect.provide(LandingReview.layer),
-        Effect.provide(
-          Layer.mergeAll(
-            ServerConfig.layerTest(baseDir, baseDir),
-            Layer.mock(ServerEnvironment.ServerEnvironment)({
-              getEnvironmentId: Effect.succeed(origin.environmentId),
-            }),
-            Layer.mock(ThreadManagement.ThreadManagementService)({
-              getThreadShell: (id) =>
-                Effect.succeed(id === "author" ? liveThreadShell(id, { activeRunId: null }) : null),
-            }),
-            Layer.mock(Project.ProjectService)({
-              getById: (id) =>
-                Effect.succeed(
-                  Option.some({
-                    id,
-                    title: "CodeShip",
-                    workspaceRoot: projectRoot,
-                    defaultModelSelection: null,
-                    scripts: [],
-                    createdAt: "2026-12-30T09:00:00.000Z",
-                    updatedAt: "2026-12-30T09:00:00.000Z",
-                    deletedAt: null,
-                  }),
-                ),
-            }),
-            Layer.mock(ProcessRunner.ProcessRunner)({
-              run: ({ command, args, stdin, cwd }) => {
-                if (command === "git") {
-                  expect(cwd).toBe(projectRoot);
-                  expect(args).toEqual(["remote", "get-url", "origin"]);
-                } else {
-                  calls.push(JSON.parse(stdin ?? ""));
-                }
-                return Effect.succeed({
-                  code: ChildProcessSpawner.ExitCode(0),
-                  timedOut: false,
-                  stdout:
-                    command === "git" ? "https://github.com/Example/CodeShip.git" : "approved",
-                  stderr: "",
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                  stdoutInvalidUtf8: false,
-                  stderrInvalidUtf8: false,
-                });
-              },
-            }),
-          ),
-        ),
+        Effect.provide(LandingReview.layer.pipe(Layer.provide(dependencies))),
       );
       const pairing = yield* peer.auth.issuePairingCredential({
         access: "auto",
