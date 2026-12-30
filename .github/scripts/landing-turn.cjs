@@ -1245,8 +1245,9 @@ function environmentId() {
 // authorizes a push, and the locator stays fixed across reattachment and land-rebased.
 async function reviewLocator(cwd, tip) {
   const fork = git(cwd, ["merge-base", "refs/remotes/origin/main", tip], { allowFailure: true });
-  if (!fork.ok || !reviewItems(cwd, fork.stdout, tip).size) return null;
+  if (!fork.ok) return null;
   const review = await reviewForPush(cwd, fork.stdout, tip);
+  if (review?.vetoed) return { vetoed: true };
   const receipt = review?.receipt;
   const proof = receipt?.provenance;
   if (!proof?.task_id || !proof.thread_id) return null;
@@ -1256,7 +1257,7 @@ async function reviewLocator(cwd, tip) {
     item: receipt.item,
     head: original.reviewed_commit,
   });
-  if (!round) return null;
+  if (!round) return { missingSeat: true };
   return {
     origin: environmentId(),
     taskId: proof.task_id,
@@ -1302,13 +1303,19 @@ async function verifyRemoteReview(cwd, base, head, items, verifier) {
   const encoded = process.env[REMOTE_REVIEW_ENV];
   if (!encoded) return { reason: "missing approval on the review origin", reviewedCommit: null };
   const locator = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  if (locator.vetoed) return { reviewedCommit: null, reason: "review vetoed on the review origin" };
+  if (locator.missingSeat) return { reviewedCommit: null, reason: "missing review seat" };
+  if (locator.unavailable) return { reviewedCommit: null, reason: "review origin unavailable" };
   const reviewedCommit = locator.head;
   const refuse = (reason) => ({ reviewedCommit, reason });
   if (
     ![reviewedCommit, locator.base, locator.reviewBase, locator.tree].every(
       (id) => typeof id === "string" && OBJECT_ID.test(id),
     ) ||
-    !items.has(locator.item)
+    !(items.has(null)
+      ? /^commit:[a-f0-9]{7,64}$/.test(locator.item) &&
+        reviewedCommit.startsWith(locator.item.slice(7))
+      : items.has(locator.item))
   )
     return { reviewedCommit: null, reason: "wrong review scope" };
   const manifest = JSON.parse(git(cwd, ["show", base + ":machine-config.json"]).stdout);
@@ -1323,6 +1330,9 @@ async function verifyRemoteReview(cwd, base, head, items, verifier) {
   if (reviewedCommit === head && locator.base !== base) return refuse("wrong review base");
   if (!reviewApplies(cwd, base, head, locator.base, reviewedCommit, verifier))
     return refuse("wrong review head or non-identical rebase");
+  const receipts = verifier.readApprovalReceipts();
+  if (verifier.approvalLandedOn(cwd, { reviewed_commit: reviewedCommit }, base, { receipts }))
+    return refuse("review already used on main");
   for (const [subject, parent] of new Map([
     [reviewedCommit, locator.base],
     [head, base],
@@ -1334,7 +1344,11 @@ async function verifyRemoteReview(cwd, base, head, items, verifier) {
         (row) =>
           row.status === "completed" && ["blocked", "changes_required"].includes(row.verdict),
       ) ||
-      verifier.findCoveringApproval(cwd, { base: parent, head: subject }).vetoed
+      verifier.findCoveringApproval(cwd, {
+        base: parent,
+        head: subject,
+        receipts: receipts.filter((entry) => entry.reviewed_commit === subject),
+      }).vetoed
     )
       return refuse("review vetoed on the landing host");
   }
@@ -1364,6 +1378,7 @@ async function reviewForPush(cwd, base, head) {
   // A stack gets one approval of the entire range. A Task's intermediate head never suffices.
   for (const item of items) {
     const coverage = verifier.findCoveringApproval(cwd, { base, head, item });
+    if (coverage.vetoed) return { reviewedCommit: head, vetoed: true, reason: "review vetoed" };
     const { receipt } = coverage;
     const subject = receipt ?? coverage.nearest?.receipt ?? coverage.landed?.receipt;
     reviewedCommit ??= subject?.carried_from?.reviewed_commit ?? subject?.reviewed_commit ?? null;
@@ -1413,7 +1428,14 @@ class ReviewRefused extends Error {
 
 async function requireReview(cwd, base, head) {
   const review = await reviewForPush(cwd, base, head).catch((error) => {
-    throw new ReviewRefused(base, head, null, error.message);
+    throw new ReviewRefused(
+      base,
+      head,
+      null,
+      process.env[REMOTE_WORKER_ENV] === "1"
+        ? "landing host review service unavailable"
+        : error.message,
+    );
   });
   if (review?.reason) throw new ReviewRefused(base, head, review.reviewedCommit, review.reason);
   return review;
@@ -8006,14 +8028,11 @@ async function landRemote({
       for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
 
       try {
-        const locator = await reviewLocator(cwd, tip).catch((error) => {
-          warnLanding("locate the originating review", error);
-          return null;
-        });
+        const locator = await reviewLocator(cwd, tip).catch(() => ({ unavailable: true }));
         // A pre-rebased tip no longer reaches the commits the host must replay. Transport
         // both histories on the same disposable ref; only its first parent is a candidate.
         const staged =
-          locator && locator.head !== tip
+          locator?.head && locator.head !== tip
             ? git(cwd, [
                 "commit-tree",
                 tip + "^{tree}",

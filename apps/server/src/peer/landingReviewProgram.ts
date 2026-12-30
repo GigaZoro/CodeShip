@@ -25,7 +25,10 @@ function decide() {
     return "missing review seat";
   }
   const receipts = service.readApprovalReceipts();
-  const coverage = service.findCoveringApproval(worktree, { item, head, base, receipts });
+  // Main may have moved on the publisher since submission. Use known history here;
+  // the publisher checks the actual tip and its own known copies independently.
+  const tip = service.resolveCommit(worktree, request.oldMain, { env: process.env, gitEnv: {} });
+  const coverage = service.findCoveringApproval(worktree, { item, head, base, receipts, tip });
   if (coverage.vetoed) return "review vetoed";
   const receipt = coverage.receipt;
   if (!coverage.exact || !coverage.covered || receipt?.carried_from || receipt?.item !== item ||
@@ -43,7 +46,11 @@ function decide() {
   });
   if (!verified.ok) return ["unresolved_changes_required", "verdict_not_approved", "verdict_mismatch"].includes(verified.reason)
     ? "review vetoed" : "missing approval";
-  return verified.provenance.reviewer === receipt.provenance.reviewer ? "approved" : "wrong review task";
+  const proof = verified.provenance;
+  if (proof.thread_id !== threadId || proof.reviewer_thread_id !== receipt.provenance.reviewer_thread_id ||
+      proof.reviewer !== reviewer || proof.round !== round) return "wrong review task";
+  if (proof.base !== request.reviewBase) return "wrong review base";
+  return proof.tree === tree ? "approved" : "wrong review tree";
 }
 process.stdout.write(decide());
 `;
