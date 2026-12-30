@@ -229,7 +229,7 @@ function seedReview(home, { base, head, tree, untagged }) {
           subject: { head, base, tree },
           outcome: {
             verdict: "approved",
-            reviewer: { driver: reviewer, providerInstanceId: reviewer },
+            reviewer: { driver: reviewer, providerInstanceId: reviewer, executedModel: "fixture" },
           },
         },
       }),

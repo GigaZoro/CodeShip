@@ -589,14 +589,19 @@ test(
   "AB#23400: a reverted remote rebase cannot reuse the original approval",
   POSIX_ONLY,
   async (t) => {
-    const { cwd, git, origin, clone, commit, base, head, submit, readMainPushes } =
+    const { cwd, git, origin, clone, commit, base, head, source, submit, readMainPushes } =
       await workstationReview(t);
+    const receipts = path.join(source.env.REVIEW_RECEIPT_STATE_DIR, "approvals.jsonl");
+    const beforeCarry = fs.readFileSync(receipts);
     const mover = clone("mover");
     commit(mover, "unrelated.txt");
     git(mover, "push", "-q", "origin", "HEAD:main");
     const landed = await submit();
     assert.equal(landed.status, "landed");
     assert.notEqual(landed.commit, head);
+    const carry = JSON.parse(fs.readFileSync(receipts, "utf8").trim().split("\n").at(-1));
+    assert.equal(carry.reviewed_commit, landed.commit);
+    assert.equal(carry.carried_from.reviewed_commit, head);
     git(mover, "pull", "--ff-only", "origin", "main");
     git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
     git(mover, "push", "-q", "origin", "HEAD:main");
@@ -606,6 +611,9 @@ test(
     git(cwd, "cherry-pick", base + ".." + head);
     const before = readMainPushes();
     assert.equal((await submit()).status, "review-failed");
+    // Even when the initiator never heard back, the same publisher must remember the push.
+    fs.writeFileSync(receipts, beforeCarry);
+    assert.equal((await submit()).reason, "review already used on main");
     assert.deepEqual(readMainPushes(), before);
     assert.equal(git(origin, "rev-parse", "main"), reverted);
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX, "refs/heads/landing-lease"), "");
