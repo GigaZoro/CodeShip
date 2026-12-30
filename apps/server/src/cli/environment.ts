@@ -503,7 +503,7 @@ const environmentTaskStatusCommand = Command.make("task-status", {
 
 const encodeLandingDecision = Schema.encodeEffect(Schema.fromJsonString(PeerLandingDecision));
 const reviewError = (reason: string) =>
-  new EnvironmentLinkUsageError({ detail: `landing-review: ${reason}` });
+  new CliError.UserError({ cause: reason, userMessage: `landing-review: ${reason}` });
 
 const decodeReviewDecision = Effect.fn("environment.decodeReviewDecision")(function* (
   response: HttpClientResponse.HttpClientResponse,
