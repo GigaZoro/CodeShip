@@ -1,9 +1,48 @@
 import type { NodeId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
+  resolveWorkReference,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
+
+export const ITEM_DELEGATE_LIMIT = 12;
+const isItem = (value: string | undefined): value is string =>
+  typeof value === "string" && /^AB#[1-9][0-9]{0,15}$/.test(value);
+
+/**
+ * A coordinator can own several changes. A delegate's own item takes precedence over
+ * the coordinator's. A process key or a round-specific scope key is not an item id.
+ */
+export function delegatedItemKey(
+  input: {
+    readonly workKey?: string | undefined;
+    readonly title?: string | null | undefined;
+    readonly scopeKey?: string | undefined;
+    readonly task: string;
+  },
+  parent: { readonly workKey?: string | undefined },
+): string | undefined {
+  if (isItem(input.workKey)) return input.workKey;
+  for (const text of [input.title, input.scopeKey]) {
+    if (typeof text !== "string") continue;
+    const { key, ambiguous } = resolveWorkReference({ title: text });
+    if (ambiguous || key) return key;
+  }
+  // A brief often cites related issues alongside the target. Never select its first match.
+  const task = typeof input.task === "string" ? input.task : "";
+  const brief = resolveWorkReference({ title: task });
+  if (brief.key) return brief.key;
+  if (brief.ambiguous) {
+    // A review heading can name its item and round before it lists related issues.
+    // Use that identity only when all such headings agree. Never trust the round number.
+    const headings = task.match(
+      /^[^#\r\n]{0,100}\breview[ \t]+(?:of[ \t]+)?AB#\d+,?[ \t]+(?:dispatched[ \t]+)?round[ \t]+\d+\b/gim,
+    );
+    if (headings) return resolveWorkReference({ title: headings.join(" ") }).key;
+  }
+  return isItem(parent.workKey) ? parent.workKey : undefined;
+}
 
 /**
  * A delegation's work key is its parent thread and `scopeKey`. The parent's newest task for a key

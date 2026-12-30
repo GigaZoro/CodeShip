@@ -3,7 +3,12 @@ import { NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
-import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
+import {
+  delegatedItemKey,
+  runningTaskForScopeKey,
+  supersedingTaskId,
+  tasksReplacedBy,
+} from "./DelegatedWorkKey.ts";
 
 type Task = Pick<
   OrchestrationV2Subagent,
@@ -23,6 +28,29 @@ const task = (id: string, status: Task["status"], extra: Partial<Task> = {}): Ta
 });
 
 describe("DelegatedWorkKey", () => {
+  it("identifies the delegated item without guessing between references in a brief", () => {
+    const parent = { workKey: "AB#11" };
+    const task = "Review AB#12 with its parent AB#13";
+    assert.equal(delegatedItemKey({ task, workKey: "AB#12", title: "AB#13" }, parent), "AB#12");
+    assert.equal(delegatedItemKey({ task, title: "Review AB#12" }, parent), "AB#12");
+    assert.equal(delegatedItemKey({ task, scopeKey: "AB#12-review-r2" }, parent), "AB#12");
+    assert.equal(delegatedItemKey({ task: "Check the fix" }, parent), "AB#11");
+    assert.equal(delegatedItemKey({ task: "Review AB#12." }, parent), "AB#12");
+    assert.isUndefined(delegatedItemKey({ task }, {}));
+    assert.isUndefined(delegatedItemKey({ task, title: "Review AB#12 and AB#13" }, parent));
+    assert.isUndefined(delegatedItemKey({ task, title: "AB#12..." }, {}));
+  });
+
+  it("takes the item from a unique review heading with related issues in the brief", () => {
+    const heading = "Independent read-only closed rebase review AB#23315 round 2, cause rebase.";
+    const task =
+      "Act as the review sub-agent for this task.\n\n" +
+      heading +
+      " Also check AB#23328 and AB#23245.";
+    assert.equal(delegatedItemKey({ task }, {}), "AB#23315");
+    assert.isUndefined(delegatedItemKey({ task: task + "\nReview AB#23245 round 1" }, {}));
+  });
+
   it("hands back only the app-owned task still doing the key's work", () => {
     const tasks = [
       task("done", "completed"),

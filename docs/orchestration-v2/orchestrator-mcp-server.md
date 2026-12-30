@@ -100,8 +100,17 @@ original brief, prior findings, responses, and unresolved objections. Track each
 reviewer by its own `taskId` and give each reviewer call its own
 `clientRequestId`, reused only to retry that call: parallel reviewers share a
 round, and a repeated key returns the first reviewer instead of starting another.
-The parent thread counts in rounds each task with `role: "review"`, given in the
-call or declared by its workflow participant. The result's
+Every task with `role: "review"`, given in the call or declared by its workflow
+participant, counts toward the work item's review rounds across coordinator chats
+on this server. This includes reviewers on linked machines. Pass `workKey: "AB#123"`
+to identify the item explicitly. The server can also identify a single item in the
+title, scope key or brief, or inherit the parent’s item. Reviews without an identifiable
+item share a separate count in their parent chat.
+Each work item can start up to 12 delegate chats across all roles, parts and rounds,
+including rebase reviews. Follow-ups to an existing delegate do not start another
+chat. Only an explicit `capExemption` of `broken_main` or `incident` can exceed this
+total. The review round limit still applies.
+The result's
 `reviewRound` reports the task's round. Reviewers started while the latest round
 is unanswered join that round, so parallel reviewers of one diff share it. A
 review that would be round 4 is refused with `review_round_limit`, quoting the

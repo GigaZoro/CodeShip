@@ -920,6 +920,7 @@ const make = Effect.gen(function* () {
       // Both are scoped to the provider session, as every key a caller passes is:
       // the forwarder scopes the launch's, and the record's names it.
       const title = input.title ?? parent.thread.title;
+      const work = threadWork(input, parent.thread);
       const reviewRequestInfo = yield* reviewRequest(input);
       const review =
         reviewRequestInfo !== undefined && commit !== undefined
@@ -1060,7 +1061,7 @@ const make = Effect.gen(function* () {
           target.environmentId,
           {
             ...where.target,
-            ...threadWork(input, parent.thread),
+            ...work,
             title: input.title ?? parent.thread.title,
             launchId: remoteThreadId,
             delegatedFrom,
@@ -1140,6 +1141,8 @@ const make = Effect.gen(function* () {
       const record = threads
         .dispatch({
           type: "delegated_task.remote.request",
+          ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
+          ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
           ...(input.workflowParticipation
             ? {
                 workflowParticipation: input.workflowParticipation,
@@ -1241,7 +1244,7 @@ const make = Effect.gen(function* () {
               remoteChild,
               arguments: {
                 ...where.target,
-                ...threadWork(input, parent.thread),
+                ...work,
                 ...(where.matchedRemote === undefined
                   ? {}
                   : { matchedRemote: where.matchedRemote }),

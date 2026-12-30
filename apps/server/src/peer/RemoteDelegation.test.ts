@@ -5503,15 +5503,67 @@ it.effect("a task that could not start there is failed once that can be recorded
 /** Counts the launches this side sends the box. */
 const countingLaunches = Effect.gen(function* () {
   const nativeFetch = yield* FetchHttpClient.Fetch;
-  const sent = { launches: 0 };
+  const sent = { launches: 0, workKeys: [] as Array<string | undefined> };
   const fetch: typeof globalThis.fetch = (input, init) => {
     const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
-    const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
-    if (rpc.params?.name === "t3_thread_launch") sent.launches += 1;
+    const rpc: { params?: { name?: string; arguments?: { workKey?: string } } } = body?.startsWith(
+      "{",
+    )
+      ? JSON.parse(body)
+      : {};
+    if (rpc.params?.name === "t3_thread_launch") {
+      sent.launches += 1;
+      sent.workKeys.push(rpc.params.arguments?.workKey);
+    }
     return nativeFetch(input, init);
   };
   return { sent, fetch };
 });
+
+it.effect("linked Auto previews, records and launches the delegate's own work item", () =>
+  Effect.gen(function* () {
+    const { sent, fetch } = yield* countingLaunches;
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, boxProjects, {
+          previewQuotaRoute: () =>
+            Effect.succeed({
+              kind: "ready" as const,
+              selection: modelSelection,
+              driver,
+              entitlement: "verified-box-entitlement",
+              onCredits: false,
+            }),
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const a = yield* makeLaptop(yield* SqlitePersistence.layerMemory.pipe(Layer.build), offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        const result = yield* a.call("delegate_task", {
+          task: "Implement AB#9421",
+          auto: true,
+          target: { environmentId: box.environmentId },
+          clientRequestId: "linked-item",
+        });
+        expect(result.isError, JSON.stringify(result.content)).toBe(false);
+        const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
+        expect(parent.thread.workKey).toBe("AB#9452");
+        expect(parent.subagents[0]?.workKey).toBe("AB#9421");
+        expect(sent.workKeys, "linked preview and launch must use the delegated item").toEqual([
+          "AB#9421",
+          "AB#9421",
+        ]);
+        expect((yield* Ref.get(thread.launched))?.workKey).toBe("AB#9421");
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+    );
+  }),
+);
 
 const refusedLaunchRequest = (clientRequestId: string) => ({
   task: "Run the full suite on the box.",

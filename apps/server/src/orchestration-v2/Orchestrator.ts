@@ -261,7 +261,13 @@ import {
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
 import { ABORT_WAKE_WINDOW_MS, ABORT_WAKE_MAX_CHARS } from "./RunAbort.ts";
-import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
+import {
+  delegatedItemKey,
+  ITEM_DELEGATE_LIMIT,
+  runningTaskForScopeKey,
+  supersedingTaskId,
+  tasksReplacedBy,
+} from "./DelegatedWorkKey.ts";
 import {
   delegateWork,
   handsBackBlocker,
@@ -634,6 +640,15 @@ export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<O
   }
 }
 
+export class OrchestratorItemDelegateLimitError extends Schema.TaggedError<OrchestratorItemDelegateLimitError>()(
+  "OrchestratorItemDelegateLimitError",
+  { workKey: Schema.String },
+) {
+  override get message(): string {
+    return `${this.workKey} already started ${ITEM_DELEGATE_LIMIT} delegates. Re-plan or split the work into a separate item before starting another delegate.`;
+  }
+}
+
 export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<OrchestratorReviewRoundLimitError>()(
   "OrchestratorReviewRoundLimitError",
   {
@@ -641,6 +656,7 @@ export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<Orches
     threadId: ThreadId,
     part: Schema.Number,
     rounds: Schema.Number,
+    workKey: Schema.optional(Schema.String),
     /** Why the part's one rebase review after its last regular round was not this review. */
     rebaseRefusal: Schema.Literals(REBASE_REVIEW_REFUSALS),
     /** The commit the part's last regular round approved. */
@@ -649,13 +665,14 @@ export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<Orches
 ) {
   override get message(): string {
     const approved = this.approvedHead ?? "a commit";
+    const owner = this.workKey ?? `Thread ${this.threadId}`;
     switch (this.rebaseRefusal) {
       case "not_approved":
-        return `Thread ${this.threadId} already delegated ${this.rounds} review rounds of part ${this.part} of its change. Re-plan or split the change before another.`;
+        return `${owner} already delegated ${this.rounds} review rounds of part ${this.part} of its change. Re-plan or split the change before another.`;
       case "unverified":
-        return `Thread ${this.threadId} may review part ${this.part} of its change once more only as ${approved}, which its last round approved, rebased onto a later base, and this review was not verified as that.`;
+        return `${owner} may review part ${this.part} of its change once more only as ${approved}, which its last round approved, rebased onto a later base, and this review was not verified as that.`;
       case "used":
-        return `Thread ${this.threadId} already started the one rebase review of part ${this.part} of its change after its last round approved ${approved}.`;
+        return `${owner} already started the one rebase review of part ${this.part} of its change after its last round approved ${approved}.`;
     }
   }
 }
@@ -830,6 +847,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorRecoveryLimitReachedError,
   OrchestratorRecoveryDeferredError,
   OrchestratorResumeRefusedError,
+  OrchestratorItemDelegateLimitError,
   OrchestratorReviewRoundLimitError,
   OrchestratorRepoCapAdmissionRequiredError,
   OrchestratorRepoCapQueueHeldError,
@@ -2999,6 +3017,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
+  const itemIntake = yield* KeyedLock.make<string>();
   const updateDrain = yield* UpdateDrain;
   const isUpdateDraining = Effect.gen(function* () {
     const admitted = yield* UpdateDrainAdmission;
@@ -15159,8 +15178,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Parent node ${command.parentNodeId} is not part of active run ${parentRun.id}.`,
         });
       }
+      const workKey = delegatedItemKey(command, parentProjection.thread);
       const { review, verdictSchema } = withReviewEvidence(
-        yield* reviewRound(command),
+        yield* placeDelegation(command, workKey),
         command.reviewEvidence,
         command.task,
       );
@@ -15216,7 +15236,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : [...new Set([...(inheritedTags ?? []), ...command.tags])];
       const childThread: OrchestrationV2AppThread = {
         ...baseChildThread,
-        ...threadWork(command, baseChildThread),
+        ...threadWork(command, workKey === undefined ? baseChildThread : { workKey }),
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
         ...(mergedTags === undefined ? {} : { tags: mergedTags }),
@@ -15254,6 +15274,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
         ...(command.worktreeTarget === undefined ? {} : { worktreeTarget: command.worktreeTarget }),
+        ...(workKey === undefined ? {} : { workKey }),
         ...(review === undefined ? {} : { review }),
         status: "running",
         result: null,
@@ -15551,6 +15572,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       cancelledRunId: undefined,
       // A follow-up is unkeyed work of its own, never a second live task for the original key.
       scopeKey: undefined,
+      workKey: undefined,
       replacedByTaskId: undefined,
       // A message to a reviewer is not a review round of its own.
       review: undefined,
@@ -15707,8 +15729,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     // The run there is asked for the verdict; the subject here is what it is recorded for.
+    const workKey =
+      followsUp && command.review === undefined
+        ? undefined
+        : delegatedItemKey(command, parentProjection.thread);
     const { review } = withReviewEvidence(
-      yield* reviewRound(command),
+      yield* placeDelegation(command, workKey),
       command.reviewEvidence,
       command.task,
     );
@@ -15785,6 +15811,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
         ...(command.worktreeTarget === undefined ? {} : { worktreeTarget: command.worktreeTarget }),
+        ...(workKey === undefined ? {} : { workKey }),
         ...(review === undefined ? {} : { review }),
         status: "running",
         result: null,
@@ -18683,14 +18710,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .getSubagentCount(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
 
-  /** A review past its part's regular rounds, placed by `placeRebaseReview` from the parent's tasks. */
+  /** Check all verdicts in the same review scope before granting the rebase exception. */
   const rebaseReviewRound = Effect.fn("orchestrationV2.rebaseReviewRound")(function* (
     command: ReviewRoundCommand,
     latest: ProjectionReviewRound,
+    workKey: string | undefined,
   ) {
     const threadId = command.parentThreadId;
-    const { subagents } = yield* projectionStore
-      .getThreadRecords(threadId, ["subagents"])
+    const tasks = yield* projectionStore
+      .getReviewHistory(threadId, workKey)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     const subject = command.reviewEvidence?.subject;
     const pinnedHead =
@@ -18699,7 +18727,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : undefined;
     const place = placeRebaseReview({
       latest,
-      tasks: subagents,
+      tasks,
       head: command.review?.head,
       pinnedHead,
       rebase: command.reviewRebase,
@@ -18710,6 +18738,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId,
         part: latest.part,
         rounds: latest.round,
+        ...(workKey === undefined ? {} : { workKey }),
         rebaseRefusal: place.refused,
         ...(place.approvedHead === undefined ? {} : { approvedHead: place.approvedHead }),
       });
@@ -18717,19 +18746,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return place;
   });
 
-  /** A review task's round in its parent thread, placed by `placeReviewRound`. */
-  const reviewRound = Effect.fn("orchestrationV2.reviewRound")(function* (
-    command: ReviewRoundCommand,
+  const placeDelegation = Effect.fn("orchestrationV2.placeDelegation")(function* (
+    command: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "delegated_task.request" | "delegated_task.remote.request" }
+    >,
+    workKey: string | undefined,
   ) {
-    if (command.review === undefined) return undefined;
     const threadId = command.parentThreadId;
+    if (
+      workKey !== undefined &&
+      command.capExemption === undefined &&
+      (yield* projectionStore
+        .itemDelegateLimitReached(workKey)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))))
+    ) {
+      return yield* new OrchestratorItemDelegateLimitError({ workKey });
+    }
+    if (command.review === undefined) return undefined;
     const latest = yield* projectionStore
-      .getLatestReviewRound(threadId)
+      .getLatestReviewRound(threadId, workKey)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     const reason = command.review.newPartReason;
     const regular = placeReviewRound(latest, reason);
     const place =
-      "refused" in regular ? yield* rebaseReviewRound(command, regular.refused) : regular;
+      "refused" in regular ? yield* rebaseReviewRound(command, regular.refused, workKey) : regular;
     return {
       part: place.part,
       round: place.round,
@@ -24500,6 +24541,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorContinuationSnoozedError" ||
             cause._tag === "OrchestratorRecoveryDeferredError" ||
+            cause._tag === "OrchestratorItemDelegateLimitError" ||
             cause._tag === "OrchestratorReviewRoundLimitError" ||
             cause._tag === "OrchestratorReviewRunningError" ||
             cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
@@ -24836,6 +24878,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Repo-cap admission starts the queue inside the lock and retries on its own schedule.
     if (command.type === "run.repo-cap-admit") yield* proveQueuedFunding(command.threadId);
+    if (
+      command.type === "delegated_task.request" ||
+      command.type === "delegated_task.remote.request"
+    ) {
+      // Resolve under the parent lock, then serialize the item read through the event
+      // commit so two coordinators cannot both take its last seat.
+      return yield* threadDispatch.withLock(
+        command.parentThreadId,
+        Effect.gen(function* () {
+          const key = delegatedItemKey(command, (yield* findThread(command.parentThreadId)) ?? {});
+          const accept = dispatchWithReceiptEffect(command);
+          return yield* key === undefined ? accept : itemIntake.withLock(key, accept);
+        }),
+      );
+    }
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),
       dispatchWithReceiptEffect(command),

@@ -225,6 +225,7 @@ describe("supersededReviews", () => {
       review("same-head", newHead),
       review("finished", oldHead, { status: "completed" }),
       review("other-part", oldHead, { part: 2 }),
+      { ...review("other-item", oldHead), workKey: "AB#42" },
       review("head-unread", undefined),
       { id: "not-a-review", origin: "app_owned" as const, status: "running" as const },
     ];
