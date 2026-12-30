@@ -935,6 +935,26 @@ describe("cachedTestTasks", () => {
     }
   });
 
+  it("normalizes every Windows PATH spelling and quoted wrapper before fingerprinting", () => {
+    const tools = String.raw`C:\Windows\System32`;
+    const path = String.raw`"C:\tmp\arg0\codex-arg0abc";${tools}`;
+    for (const source of [{ Path: path }, { PATH: path, Path: "stale", paTh: "other" }]) {
+      const env: NodeJS.ProcessEnv = changedTestRequestEnv(
+        "file",
+        "runtime",
+        1,
+        "cache",
+        "state",
+        "head",
+        "install",
+        source,
+        NodePath.win32,
+      );
+      for (const key of ["PATH", ...Object.keys(source)]) expect(env[key]).toBe(tools);
+      expect(env.T3_CHECK_CHANGED_TEST_PATH).toBe(JSON.stringify([tools]));
+    }
+  });
+
   it("runs direct shared tests before other groups without changing commands or cache keys", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-shared-"));
     try {
