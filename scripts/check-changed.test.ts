@@ -4553,6 +4553,20 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     );
   });
 
+  it("selects the Git environment guard when only the cleanup helper changes", () => {
+    const guard = "packages/shared/src/testing/gitEnv.test.ts";
+    const helper = ".github/scripts/landing-turn.env.testkit.cjs";
+    assert.include(
+      testsReaching({
+        changed: [helper],
+        files: new Set([guard, helper]),
+        packages: [],
+        read: (file) => NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"),
+      }),
+      guard,
+    );
+  });
+
   it("AB#22096: a change to what a landing reads runs no test that only takes a git limit", () => {
     const readers = [
       ".github/scripts/check-changed-receipt.test.cjs",
