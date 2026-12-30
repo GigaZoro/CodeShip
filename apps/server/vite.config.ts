@@ -8,7 +8,10 @@ import {
 import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
-import { resolveBuildProvenance } from "../../scripts/lib/build-provenance.ts";
+import {
+  resolveBuildProvenance,
+  UNKNOWN_BUILD_PROVENANCE,
+} from "../../scripts/lib/build-provenance.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
 import rootPackageJson from "../../package.json" with { type: "json" };
@@ -24,15 +27,18 @@ import {
 export { shouldBundleCliDependency };
 
 const repoEnv = loadRepoEnv();
-const buildProvenance = await resolveBuildProvenance({
-  repoRoot: NodePath.resolve(import.meta.dirname, "../.."),
-});
+// Git trace2 would otherwise make every server test group depend on HEAD.
+const testing = process.env.VITEST === "true";
+const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+const buildProvenance = testing
+  ? UNKNOWN_BUILD_PROVENANCE
+  : await resolveBuildProvenance({ repoRoot });
 const UPGRADE_CHAOS_TEST = "integration/upgradeChaos.integration.test.ts";
 const serverManifestPath = NodePath.join(import.meta.dirname, "package.json");
 // The desktop packager passes APP_VERSION; it can equal the manifest at a commit tagged otherwise.
-const buildVersion =
-  process.env.APP_VERSION?.trim() ||
-  resolveTaggedSourceVersion(NodePath.join(import.meta.dirname, "../.."), packageJson.version);
+const buildVersion = testing
+  ? packageJson.version
+  : process.env.APP_VERSION?.trim() || resolveTaggedSourceVersion(repoRoot, packageJson.version);
 const cliBuildChannel = /^[^-+]+-(?:nightly|preview)\./.test(buildVersion) ? "nightly" : "latest";
 // Official release workflows set the telemetry channel; local builds and forks use "dev".
 const TELEMETRY_CHANNELS = ["stable", "nightly", "preview", "dev"];

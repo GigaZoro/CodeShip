@@ -117,7 +117,8 @@ and later runs rerun its groups. Retries and rebases across
 worktrees and chats, each with its own install, reuse a group when the tree's file modes, link
 targets and gitlinks, execute access, the group's inputs, install state, tracked environment, user,
 umask, and host capabilities match, at any commit. A group's inputs are the checkout files its tests
-read, hashed when the group ends. A group in which a Git process opens, clones or fetches from this
+read, hashed when the group ends. Vitest skips the server build's Git metadata lookups.
+A group in which a Git process opens, clones or fetches from this
 checkout, or names it or its Git directories in an argument or a `GIT_DIR`-style variable, as Git's
 trace2 events report, also keys on HEAD, so it reruns at every commit. Git run with `GIT_*`
 variables removed or replaced, Git given a relative path to the checkout from a folder outside it,
