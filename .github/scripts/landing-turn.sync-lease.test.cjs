@@ -235,9 +235,9 @@ test("land stops before any check when the sync lease covers its change, and lan
 });
 
 test("a sync lease taken while a lander checks stops it under its turn, which it gives back", async () => {
-  const { root, git, origin, ready, claim, feature, originMain } = leaseFixture();
+  const { root, git, origin, commitChange, claim, feature, originMain } = leaseFixture();
   try {
-    ready(feature, "contested.txt");
+    commitChange(feature, "contested.txt", "Contested change");
     const before = originMain();
     const result = await land({
       cwd: feature,

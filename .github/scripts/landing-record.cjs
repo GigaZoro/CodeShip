@@ -13,7 +13,7 @@ const FILE_MAX_LINES = 1000;
 const STALE_LOCK_MS = 60 * 1000;
 const RECORDS_FOLDER = "t3-landing";
 const PASSES_FOLDER = "passed";
-// The tree names the code and its lockfile, not the machine's toolchain, so a pass is trusted for a day.
+// Only the separate Windows verdict lives here. Local checks write the push gate's receipt.
 const PASS_TTL_MS = 24 * 60 * 60 * 1000;
 // Oldest first: the rotated file, then the current one.
 const RECORD_FILES = ["landings.1.jsonl", "landings.jsonl"];
@@ -490,11 +490,7 @@ const passFile = (gitDir, tree, base, check) =>
     [tree, base, ...(check ? [check] : [])].join("."),
   );
 
-/**
- * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. `check` names one other than
- * check:changed ("windows"). Only landings write these, so a note means the check read a private checkout, which a
- * `vp run check:changed` in a worktree does not. It never throws: without the note the next landing checks again.
- */
+// A failed write only costs another Windows run on the next attempt.
 function recordLandingPass(gitDir, tree, base, check) {
   try {
     const file = passFile(gitDir(), tree, base, check);

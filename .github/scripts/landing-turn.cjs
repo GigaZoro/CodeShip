@@ -64,6 +64,7 @@ const {
   recordLandingPass,
   startLandingRecord,
 } = require("./landing-record.cjs");
+const { readPass } = require("./check-changed-receipt.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
 const { checkReleaseNotes, readNotesAt } = require("./release-notes.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
@@ -4718,16 +4719,14 @@ async function runLanding(
   // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
   // checked again at any stage; the pass check:changed recorded for the push gate then still covers it.
   const checkOnce = async (stage, tree, base, run) => {
-    if (landingPassed(gitDir, tree, base)) {
+    if (readPass(cwd, tree, base)) {
       noteReuse(stage);
       report(
         `landing: check:changed already passed for this code against ${base.slice(0, 12)}, so it does not run again`,
       );
       return true;
     }
-    const passed = await run();
-    if (passed) recordLandingPass(gitDir, tree, base);
-    return passed;
+    return (await run()) === true;
   };
   if (rebased && tip !== rebased.head) return { status: "head-moved" };
   const preflightIssue = checkLocalWorktree(cwd);
@@ -4862,8 +4861,8 @@ async function runLanding(
       }
       checked = latestBase;
     };
-    try {
-      preSlot = await acquireCheckoutSlot({
+    const reserveSlot = () =>
+      acquireCheckoutSlot({
         cwd,
         role: "preWait",
         warmLimit,
@@ -4879,6 +4878,8 @@ async function runLanding(
           await rebaseWhileWaiting();
         },
       });
+    try {
+      if (!readPass(cwd, tipTree, checked)) preSlot = await reserveSlot();
       if (!endSlotWait) record.measure("localSlotWait", 0);
     } catch (error) {
       if (error instanceof AlreadyLanded || error instanceof WaitAbortedError) return error.result;
@@ -4911,7 +4912,7 @@ async function runLanding(
       recordCheckMode,
     };
     try {
-      if (preSlot.waited) {
+      if (preSlot?.waited) {
         if (movedFrom(tip)) return { status: "head-moved" };
         if (stoppedRebase(cwd)) return { status: "rebase-in-progress" };
         const uncommittedAfterWait = git(cwd, ["status", "--porcelain"]).stdout;
@@ -4988,8 +4989,9 @@ async function runLanding(
         const { signal: localSignal } = localController;
         let preWaitPassed;
         try {
-          preWaitPassed = await checkOnce("preWait", tipTree, checked, () =>
-            record.time("preWaitCheck", () =>
+          preWaitPassed = await checkOnce("preWait", tipTree, checked, () => {
+            if (!preSlot) return false;
+            return record.time("preWaitCheck", () =>
               runInCheckoutSlot(
                 preSlot,
                 tip,
@@ -5000,12 +5002,12 @@ async function runLanding(
                   }),
                 { signal: localSignal },
               ),
-            ),
-          );
+            );
+          });
         } finally {
           // Nothing after the local check reads the checkout, so other landers on this machine can use it while this
           // one waits on Windows or stops it.
-          preSlot.release();
+          preSlot?.release();
         }
         if (!preWaitPassed && !localSignal.aborted) {
           if (preWinController) preWinController.abort(new WindowsRunUnwanted());
@@ -5041,7 +5043,7 @@ async function runLanding(
       }
       preTurnWindowsChecked = { commit: tip, base: checked };
     } finally {
-      preSlot.release();
+      preSlot?.release();
     }
     const { refusal, branchSha } = await readPastFailures(
       (limit) => readSyncLease(checked, { includeBranch: true, limit }),
@@ -5057,7 +5059,7 @@ async function runLanding(
     }
     const checkHeadDrift = () => movedFrom(tip);
     // The pre-wait check's checkout holds this commit's install and caches.
-    const preferredIndex = preSlot.index;
+    const preferredIndex = preSlot?.index;
     const checkUnderTurn = (turn, base, budgetSeconds, signal) =>
       withPrivateCheckout(
         { cwd, commit: tip, role: "underTurn", warmLimit, preferredIndex, now, signal },

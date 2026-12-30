@@ -131,12 +131,39 @@ function readWorkingTree(cwd, objects) {
   }
 }
 
-// The push gate reads only the receipt's name; `run`, the test files the pass ran and the commit it ran them at, is
-// what an upstream sync's `suites` need not run again.
+// The tree pins Vite+, pnpm and the frozen install. Git and the runtime come from the host.
+const toolchain = (cwd) =>
+  [process.version, os.platform(), os.arch(), git(cwd, ["--version"])].join("/");
+
+function cleanHead(cwd, tree) {
+  return (
+    git(cwd, ["rev-parse", "HEAD^{tree}"]) === tree &&
+    !git(cwd, ["status", "--porcelain", "--untracked-files=normal"]) &&
+    markedFiles(cwd).length === 0
+  );
+}
+
+function readPass(cwd, tree, base, directory = receiptDirectory(cwd)) {
+  if (!OBJECT_ID.test(tree) || !OBJECT_ID.test(base)) return undefined;
+  let pass;
+  try {
+    pass = JSON.parse(fs.readFileSync(path.join(directory, `${tree}.${base}`), "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT" || error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+  if (pass?.tree !== tree || pass.base !== base || !Number.isSafeInteger(pass.passedAt))
+    return undefined;
+  // oxlint-disable-next-line t3code/no-wall-clock-duration -- Another process wrote this timestamp to disk.
+  const age = Date.now() - pass.passedAt;
+  return age >= 0 && age <= DAY_MS && pass.toolchain === toolchain(cwd) ? pass : undefined;
+}
+
 function recordPass(cwd, tree, base, run) {
   if (!OBJECT_ID.test(tree) || !OBJECT_ID.test(base)) {
     throw new Error(`check-changed-receipt: not object ids: ${tree} ${base}`);
   }
+  if (!cleanHead(cwd, tree)) return false;
   const directory = receiptDirectory(cwd);
   fs.mkdirSync(directory, { recursive: true });
   const now = Date.now();
@@ -147,22 +174,10 @@ function recordPass(cwd, tree, base, run) {
   }
   // Written then renamed, so a reader never finds half of it. The temporary name names no tree.
   const temp = path.join(directory, `writing-${process.pid}-${tree}.${base}`);
-  fs.writeFileSync(temp, run === undefined ? "" : JSON.stringify(run));
+  const pass = { tree, base, passedAt: now, toolchain: toolchain(cwd), run };
+  fs.writeFileSync(temp, JSON.stringify(pass));
   fs.renameSync(temp, path.join(directory, `${tree}.${base}`));
-}
-
-// The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that recorded them:
-// one with no test step or by an older check:changed did not, and a pass of another commit with the same tree
-// replaces this one's.
-function checkedTests(cwd, commit, base) {
-  const tree = rerunAfterTimeout(() =>
-    git(cwd, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`]),
-  );
-  const receipt = path.join(receiptDirectory(cwd), `${tree}.${base}`);
-  const text = fs.existsSync(receipt) ? fs.readFileSync(receipt, "utf8") : "";
-  if (text === "") return undefined;
-  const { commit: ranAt, ...tests } = JSON.parse(text);
-  return ranAt === commit ? tests : undefined;
+  return true;
 }
 
 // The commits each recorded pass of `tree` was compared against.
@@ -170,16 +185,23 @@ function passedBases(cwd, tree) {
   const directory = receiptDirectory(cwd);
   return (fs.existsSync(directory) ? fs.readdirSync(directory) : [])
     .filter((name) => name.startsWith(`${tree}.`))
-    .map((name) => name.slice(tree.length + 1));
+    .map((name) => name.slice(tree.length + 1))
+    .filter((base) => readPass(cwd, tree, base, directory));
 }
 
 // Throws unless check:changed passed for `localSha`'s tree compared with `remoteSha`, the commit main is at:
 // against an older main, a file main changed and the push changes back looks unchanged and goes unchecked.
-// `remoteSha` is empty when the push creates the branch.
+// Returns the tests run at this exact commit for upstream sync. An empty remoteSha creates the branch.
 function requirePass(cwd, localSha, remoteSha) {
   const tree = rerunAfterTimeout(() =>
     git(cwd, ["rev-parse", "--verify", "--end-of-options", `${localSha}^{tree}`]),
   );
+  const pass = readPass(cwd, tree, remoteSha);
+  if (pass) {
+    if (pass.run?.commit !== localSha) return undefined;
+    const { passed, skipped } = pass.run;
+    return { passed, skipped };
+  }
   const bases = passedBases(cwd, tree);
   const commit = localSha.slice(0, 12);
   if (bases.length === 0) {
@@ -262,7 +284,8 @@ function reviewCoverage(cwd, sha) {
 
 module.exports = {
   alternateObjectDirectory,
-  checkedTests,
+  cleanHead,
+  readPass,
   recordPass,
   requirePass,
   reviewCoverage,

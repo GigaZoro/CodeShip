@@ -1,6 +1,6 @@
 ---
 name: ship
-description: Finish a T3.CodeShip branch end to end without a PR. Commit the work, land it on main under the landing turn (`land` runs `vp run check:changed`; a commit sent to review runs it first), confirm it landed, verify the requested delivery, then release its disposable worktree and retire its topic branch. Use for "commit, push, merge to main", "ship it", "land this", "merge and delete the branch", "finish this branch" or "/ship", and when a task in this repository is done (AGENTS.md, "Ship finished work"). Not for when the developer asked for a PR or review first, or asked only to commit.
+description: Finish a T3.CodeShip branch end to end without a PR. Commit the work, land it on main under the landing turn (`land` reuses a matching `vp run check:changed` pass or runs the check), confirm it landed, verify the requested delivery, then release its disposable worktree and retire its topic branch. Use for "commit, push, merge to main", "ship it", "land this", "merge and delete the branch", "finish this branch" or "/ship", and when a task in this repository is done (AGENTS.md, "Ship finished work"). Not for when the developer asked for a PR or review first, or asked only to commit.
 ---
 
 # Ship
@@ -21,14 +21,14 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 ## 2. Stage deliberately
 
 - Read the diff. Stage paths by name, never `git add -A`.
-- Leave out plans, scratch files, screenshots, logs, `.env`, `.t3/`, and secrets. Move untracked files you cannot place out of the worktree, to your scratchpad, and name them in your report. The push gate accepts only the tree `check:changed` checked, and that tree includes untracked files.
+- Leave out plans, scratch files, screenshots, logs, `.env`, `.t3/`, and secrets. Move untracked files you cannot place out of the worktree, to your scratchpad, and name them in your report. Only a clean checkout earns a push receipt.
 - Add a release note fragment, `docs/release-notes.d/<YYYY-MM-DD>-<slug>.md` (`## YYYY-MM-DD — Title`, then user-facing bullets), even for docs or maintenance. Leave `docs/release-notes.md` unchanged. See [Release notes](../../../docs/operations/release.md#release-notes-for-every-shipment).
 
 ## 3. Pre-check
 
 - For code changes, run the harness's pre-commit step (such as `/simplify`) first when it has one. Skip it when only docs or tests changed.
 - Before you land, run `vp test run <files>` on the test files you touched and those beside the source files you changed, and `vp run typecheck` in each package you touched (`node --test <file>` for `.github/scripts/*.test.cjs`). When you moved, renamed or removed a server export, typecheck `evals` too: it imports server source by path. When you added, removed or stopped using an export or a file, also run `vp run knip:check`: an unused export fails `land` otherwise. `land` is not the first test run: its `check:changed` takes a check slot every other lander waits for.
-- Fix what they find before you commit. The check that counts runs in step 5.
+- Fix what they find before you commit. Step 5 can reuse the pass from step 4.
 
 ## 4. Commit
 
@@ -44,7 +44,7 @@ Main grants its landing turn in arrival order, so a pass of `vp run check:change
 
 `node .github/scripts/landing-turn.cjs land`
 
-A branch behind main is rebased onto it first, and the landing then starts again from the rebased tree, so it waits with the rebased copy of the script, which holds main's changes to it. It runs `vp run check:changed` against main before the wait, in a private checkout of the commit so nothing in your worktree can reach it, like any other run, and reads main again before requesting the turn. If main moved, it rebases and restarts outside the queue. Otherwise it takes the turn (a lease on `refs/heads/landing-lease/main` on origin, which it renews while it holds it), pushes `HEAD` to `main` as a fast-forward and gives the turn back in the same atomic push. When main moved during the wait, it rebases and runs the checks again under the turn first, where they get the next free check slot ahead of other runs. A pass records the tree it checked, uncommitted and untracked files included, so `land` refuses to start in a worktree with anything uncommitted or untracked. Main refuses a push without the turn, independent approval or a `check:changed` pass for the tree (`.vite-hooks/pre-push`), so never push to main any other way, never pass `--no-verify`, and never use `--force` or `--force-with-lease`.
+A branch behind main is rebased onto it first, and the landing then starts again from the rebased tree, so it waits with the rebased copy of the script, which holds main's changes to it. Before the wait, `land` reuses a clean `vp run check:changed` pass from the past day for the same tree, main commit and toolchain. Otherwise it runs the check in a private checkout. It reads main again before requesting the turn. If main moved, it rebases and restarts outside the queue. Otherwise it takes the turn (a lease on `refs/heads/landing-lease/main` on origin, which it renews while it holds it), pushes `HEAD` to `main` as a fast-forward and gives the turn back in the same atomic push. When main moved during the wait, it rebases and runs the checks again under the turn first, where they get the next free check slot ahead of other runs. `land` refuses to start in a worktree with anything uncommitted or untracked. Main refuses a push without the turn, independent approval or a `check:changed` pass for the tree (`.vite-hooks/pre-push`), so never push to main any other way, never pass `--no-verify`, and never use `--force` or `--force-with-lease`.
 
 - A check that fails ends the landing with exit status 1, before it waits or with the turn released: fix the cause, commit, and land again.
 - `review-failed` means the landing host could not establish approval for the final candidate. Check the receipt there, or use `land --local` if only this host has the evidence. A proven-identical rebase keeps its approval. Otherwise obtain a review of the changed candidate and record it before landing again.

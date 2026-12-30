@@ -94,7 +94,7 @@ test("land waits outside main's queue, slots, and worktree lock across a lease r
     assert.equal(result.status, "landed");
     assert.equal(originMain(), head);
     assert.equal(polls, 2);
-    assert.equal(checks, 1);
+    assert.equal(checks, 0);
     assert.equal(lockDuringWait, false);
     assert.equal(queueDuringWait, "");
     assert.equal(leaseDuringWait, "");

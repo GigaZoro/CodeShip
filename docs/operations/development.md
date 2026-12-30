@@ -156,14 +156,13 @@ the run with no failing test. `--timeout` and `CHECK_CHANGED_TIMEOUT` set anothe
 also stops it.
 
 The checks select their files from the tree a commit of the checkout would get under Git's own
-settings: tracked changes and untracked files that are not ignored. Each pass, a cached one
-included, records that tree. The receipt lives in the repository's git
+settings: tracked changes and untracked files that are not ignored. Only a check that starts and finishes on a clean committed tree records a pass for review, landing and push. The receipt lives in the repository's git
 directory, so every worktree shares it. The tracked pre-push hook
 ([.vite-hooks/pre-push](../../.vite-hooks/pre-push), through
 [check-changed-receipt.cjs](../../.github/scripts/check-changed-receipt.cjs)) refuses a push to
 `main` unless a pass covers the pushed commit's tree and compared it against the commit the remote's
 `main` is at, so every change the push brings was checked. Land from a worktree with nothing to commit
-and no scratch files: the landing (below) runs the checks after its rebase, against that commit. Git runs these
+and no scratch files: the landing (below) requires a pass against that commit. Git runs these
 hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` declares that, and
 `node ~/.agents/tools/machine-config.mjs check <checkout> --fix` applies it. A checkout with no
 install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
@@ -324,10 +323,10 @@ stopping any active child tree before removing it after the run or on stop, so i
 Just before requesting the turn, the lander reads main again. If it moved, the lander rebases and restarts the checks outside the queue.
 The daily landing metrics count checks under the turn where main had already moved before the request.
 Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a turn lasts for the push alone unless main moved during the wait; then the lander rebases and checks again under the turn.
-A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
-and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
-a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
-Only a landing's own passes count because they read a private checkout. A `vp run check:changed` in a worktree is not reused.
+`check:changed` records a clean pass in `t3-check-changed/passed/` in the clone's common Git folder.
+For 24 hours the review gate, lander and push hook accept it for the same tree, base, Node and Git versions, platform and architecture. The tree pins the frozen dependencies.
+A matching review pass skips the local checkout slot. Without a match, including after a rebase, the lander runs the check in a private checkout.
+The record names skipped stages in `reusedChecks`. A partial run or a run stopped at its deadline earns no pass.
 A Windows pass is noted and reused the same way (`windows` in `reusedChecks`); a run that was skipped, stopped or unreadable never counts as one.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;

@@ -39,6 +39,7 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
     const other = clone("other");
 
     commit(holder, "holder.txt");
+    fs.writeFileSync(path.join(waiter, ".gitignore"), "node_modules/\n");
     commit(waiter, "waiter.txt");
     const initialWaiterHead = git(waiter, "rev-parse", "HEAD");
     const initialBase = git(origin, "rev-parse", "main");

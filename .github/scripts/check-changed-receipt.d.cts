@@ -9,9 +9,9 @@ export interface CheckedTests {
 export interface CheckedRun extends CheckedTests {
   readonly commit: string;
 }
-export function recordPass(cwd: string, tree: string, base: string, run?: CheckedRun): void;
-export function checkedTests(cwd: string, commit: string, base: string): CheckedTests | undefined;
-export function requirePass(cwd: string, localSha: string, remoteSha: string): void;
+export function cleanHead(cwd: string, tree: string): boolean;
+export function recordPass(cwd: string, tree: string, base: string, run?: CheckedRun): boolean;
+export function requirePass(cwd: string, local: string, remote: string): CheckedTests | undefined;
 export function sweepStaleTempDirs(options?: {
   readonly dir?: string;
   readonly maxAgeMs?: number;

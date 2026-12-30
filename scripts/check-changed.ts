@@ -66,6 +66,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
   alternateObjectDirectory,
+  cleanHead,
   recordPass,
   sweepStaleTempDirs,
   type CheckedRun,
@@ -2980,6 +2981,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     catch: (cause) => `check:changed cannot read the working tree: ${String(cause)}`,
   });
   const tree = yield* checkedTree;
+  const clean = yield* Effect.try({ try: () => cleanHead(root, tree), catch: String });
   const changesBetween = (earlier: string, current: string) =>
     paths("diff-tree", "-r", "--no-renames", "--name-status", earlier, current).pipe(
       Effect.map((fields) =>
@@ -2996,16 +2998,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return false;
   });
   const recordCheckedPass = Effect.fnUntraced(function* (run?: CheckedRun) {
-    yield* Effect.try({
-      try: () => recordPass(root, tree, base, run),
+    const recorded = yield* Effect.try({
+      try: () => clean && recordPass(root, tree, base, run),
       catch: (cause) =>
         `check:changed passed but cannot record it for the push gate: ${String(cause)}`,
     });
-    const head = (yield* git(root, ["rev-parse", "HEAD^{tree}"])).toString().trim();
     yield* Console.log(
-      head === tree
+      recorded
         ? "  push gate: recorded this pass for HEAD"
-        : "  push gate: recorded this pass for the working tree, not HEAD: commit every change as it is, untracked files included, or main refuses the push",
+        : "  push gate: no receipt for uncommitted changes. Commit and rerun check:changed.",
     );
     return true;
   });

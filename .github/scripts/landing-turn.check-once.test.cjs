@@ -1,10 +1,59 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const fs = require("node:fs");
+const path = require("node:path");
 
+const { recordPass, requirePass } = require("./check-changed-receipt.cjs");
+const { acquireCheckoutSlot, runCheck } = require("./landing-turn.cjs").testing;
 const { land } = require("./landing-turn.api.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");
-const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { setup, setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
+
+test("AB#8927: a clean review pass skips the slot and satisfies the real pre-push hook", async (t) => {
+  const { root, git, cloneGated, commitChange, readMainPushes } = setupGatedRepo();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = cloneGated("reviewed");
+  const base = git(cwd, "rev-parse", "HEAD");
+  commitChange(cwd, "topic.txt", "Reviewed change");
+  recordPass(cwd, git(cwd, "rev-parse", "HEAD^{tree}"), base);
+  const slot = await acquireCheckoutSlot({ cwd, warmLimit: 1 });
+  t.after(() => slot.release());
+  const result = await land({
+    cwd,
+    remote: "origin",
+    warmLimit: 1,
+    waitSlot: () => assert.fail("queued for a redundant check"),
+    check: () => assert.fail("repeated the review check"),
+  });
+  assert.equal(result.status, "landed");
+  assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: result.commit }]);
+});
+
+test("AB#8927: stale or foreign passes and exit 75 leave the candidate unchecked", async (t) => {
+  const { root, clone, git, commit } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = clone("lander");
+  const base = git(cwd, "rev-parse", "HEAD");
+  commit(cwd, "topic.txt");
+  const tree = git(cwd, "rev-parse", "HEAD^{tree}");
+  const file = path.join(cwd, ".git/t3-check-changed/passed", `${tree}.${base}`);
+  recordPass(cwd, tree, base);
+  const receipt = JSON.parse(fs.readFileSync(file, "utf8"));
+  for (const change of [{ toolchain: "other" }, { passedAt: 1 }, { base: tree }, { tree: base }]) {
+    fs.writeFileSync(file, JSON.stringify({ ...receipt, ...change }));
+    assert.throws(() => requirePass(cwd, "HEAD", base), /has not passed/);
+    const result = await land({
+      cwd,
+      remote: "origin",
+      check: (turn, against, budget, directory, signal) =>
+        runCheck(directory, turn, against, budget, signal, {
+          command: `"${process.execPath}" -e "process.exit(75)"`,
+        }),
+    });
+    assert.equal(result.status, "check-failed");
+    assert.throws(() => requirePass(cwd, "HEAD", base), /has not passed/);
+  }
+});
 
 const PASSED = { status: "passed", url: null };
 const UNANSWERED = { status: "none", url: null, reason: "skipped" };
@@ -14,7 +63,9 @@ const REJECTED = { status: "failed", url: null, failures: [] };
 function listingCheck(git, onCheck = () => {}) {
   const checked = [];
   const check = (turn, base, _budget, directory) => {
-    checked.push(`${git(directory, "rev-parse", "HEAD^{tree}")} ${base}`);
+    const tree = git(directory, "rev-parse", "HEAD^{tree}");
+    recordPass(directory, tree, base);
+    checked.push(`${tree} ${base}`);
     onCheck(turn);
     return true;
   };
@@ -83,15 +134,9 @@ test("AB#9668: a candidate that passed under the turn is not checked again by th
       await underTurnDone.promise;
       return REJECTED;
     };
+    const onTurnRequest = () => git(mover, "push", "-q", "origin", "HEAD:main");
     const landing = () =>
-      land({
-        cwd: lander,
-        remote: "origin",
-        check,
-        windowsCheck,
-        report: () => {},
-        onTurnRequest: () => git(mover, "push", "-q", "origin", "HEAD:main"),
-      });
+      land({ cwd: lander, remote: "origin", check, windowsCheck, report: () => {}, onTurnRequest });
 
     assert.equal((await landing()).status, "windows-check-failed");
     assert.equal((await landing()).status, "landed");
@@ -115,7 +160,8 @@ test("AB#15348: Windows is asked once for the same code against the same main, a
       land({
         cwd: lander,
         remote: "origin",
-        check: () => true,
+        check: (_turn, base, _budget, directory) =>
+          recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base),
         windowsCheck: async ({ base }) => {
           windowsBases.push(base);
           onWindows();

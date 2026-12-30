@@ -8310,13 +8310,15 @@ it("keeps in the pass receipt what became of each test file, whatever a test pri
   );
   project.write("excluded.test.ts", 'throw new Error("the config leaves this file out");');
 
+  project.commit("test cases");
+  const check = () => project.run("", "", project.source, [], {}, project.root, "HEAD^");
   const receipts = NodePath.join(project.root, ".git/t3-check-changed/passed");
   const takeReceipts = () =>
     NodeFS.readdirSync(receipts).map((name) => {
       const file = NodePath.join(receipts, name);
       const text = NodeFS.readFileSync(file, "utf8");
       NodeFS.rmSync(file);
-      return JSON.parse(text);
+      return JSON.parse(text).run;
     });
   const expected = [
     {
@@ -8326,18 +8328,18 @@ it("keeps in the pass receipt what became of each test file, whatever a test pri
     },
   ];
 
-  const first = project.run();
+  const first = check();
   expect(first.status, first.stdout + first.stderr).toBe(0);
   expect(first.stdout).toContain("pass  test (3 files)");
   expect(first.stdout).not.toContain(TEST_FILES_MARKER);
   expect(takeReceipts()).toEqual(expected);
 
-  const reusedPass = project.run();
+  const reusedPass = check();
   expect(reusedPass.stdout).toContain("Checks passed with the previous run's summary.");
   expect(takeReceipts()).toEqual(expected);
 
   NodeFS.rmSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json"));
-  const replayedGroups = project.run();
+  const replayedGroups = check();
   const cacheHits = ({ stdout }: { stdout: string }) => stdout.split("cache hit, replaying").length;
   expect(cacheHits(replayedGroups)).toBeGreaterThan(cacheHits(first));
   expect(replayedGroups.stdout).not.toContain("Checks passed with the previous run's summary.");
@@ -8349,9 +8351,18 @@ it("records the test files of a pass for the commit their tests ran at, not the 
   project.write("fixture.test.ts", 'import { it } from "vite-plus/test"; it("passes", () => {});');
   project.write(".github/scripts/first.test.cjs", "");
   project.write("scripts/render-metrics.ts", "export {};\n");
+  project.commit("test cases");
   const head = project.git("rev-parse", "HEAD").toString().trim();
 
-  const result = project.run("", "", project.source, [], { MOVE_HEAD: "around the tests" });
+  const result = project.run(
+    "",
+    "",
+    project.source,
+    [],
+    { MOVE_HEAD: "around the tests" },
+    project.root,
+    "HEAD^",
+  );
 
   expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(project.git("rev-parse", "HEAD").toString().trim()).toBe(head);
@@ -8359,8 +8370,8 @@ it("records the test files of a pass for the commit their tests ran at, not the 
   expect(ranAt).not.toBe(head);
   const receipts = NodePath.join(project.root, ".git/t3-check-changed/passed");
   expect(
-    NodeFS.readdirSync(receipts).map((name) =>
-      JSON.parse(NodeFS.readFileSync(NodePath.join(receipts, name), "utf8")),
+    NodeFS.readdirSync(receipts).map(
+      (name) => JSON.parse(NodeFS.readFileSync(NodePath.join(receipts, name), "utf8")).run,
     ),
   ).toEqual([{ commit: ranAt, passed: ["fixture.test.ts"], skipped: [] }]);
 });
@@ -8434,7 +8445,7 @@ it("narrows runtime importer fan-out for provably erased type-only edits while r
   );
   expect(erasedRun.stdout).toContain("pass  typecheck example");
   expect(erasedRun.stdout).toContain("pass  test (2 files)");
-  expect(erasedRun.stdout).toContain("push gate: recorded this pass for the working tree");
+  expect(erasedRun.stdout).toContain("push gate: no receipt for uncommitted changes");
 
   // Negative control: a runtime value edit keeps full importer fan-out (including consumer.test.ts).
   project.write(
@@ -8453,7 +8464,7 @@ it("narrows runtime importer fan-out for provably erased type-only edits while r
   expect(runtimeRun.stdout).not.toContain("skipping runtime importer fan-out");
   expect(runtimeRun.stdout).toContain("pass  typecheck example");
   expect(runtimeRun.stdout).toContain("pass  test (3 files)");
-  expect(runtimeRun.stdout).toContain("push gate: recorded this pass for the working tree");
+  expect(runtimeRun.stdout).toContain("push gate: no receipt for uncommitted changes");
 
   // Negative control (fail open on pragma/uncertain change): adding a bundler pragma comment keeps full selection.
   project.write(

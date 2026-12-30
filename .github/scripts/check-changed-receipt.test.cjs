@@ -7,7 +7,6 @@ const path = require("node:path");
 
 const {
   alternateObjectDirectory,
-  checkedTests,
   recordPass,
   requirePass,
   sweepStaleTempDirs,
@@ -194,11 +193,13 @@ test("main refuses a push until check:changed passed for the exact tree it pushe
     assert.notEqual(spelled.status, 0);
     assert.match(spelled.stderr, /check:changed` has not passed/);
 
-    // The pass covered helper.txt while it was untracked, so it does not describe a commit without it.
+    // A check with an untracked helper cannot authorize even the commit that adds it.
     recordPass(work, workingTree(work, objects), base);
     assert.notEqual(pushGivingBack().status, 0);
 
     commit("helper.txt");
+    assert.notEqual(pushGivingBack().status, 0);
+    recordPass(work, workingTree(work, objects), base);
     // A push of main that keeps the lease is no landing, however well checked.
     const keepingLease = push();
     assert.notEqual(keepingLease.status, 0);
@@ -322,28 +323,24 @@ test("a pass keeps the test files it ran for its own commit and base, the latest
     const first = { passed: ["a.test.ts"], skipped: ["b.test.ts"] };
     const second = { passed: ["研究.test.ts"], skipped: [] };
 
-    assert.equal(checkedTests(work, head, base), undefined);
+    assert.throws(() => requirePass(work, head, base), /check:changed/);
     recordPass(work, tree, base, { commit: head, ...first });
-    assert.deepEqual(checkedTests(work, head, base), first);
-    assert.equal(checkedTests(work, head, head), undefined);
-    assert.equal(checkedTests(work, base, base), undefined);
+    assert.deepEqual(requirePass(work, head, base), first);
+    assert.throws(() => requirePass(work, head, head), /check:changed/);
+    assert.throws(() => requirePass(work, base, base), /check:changed/);
     recordPass(work, tree, base, { commit: head, ...second });
-    assert.deepEqual(checkedTests(work, head, base), second);
-    requirePass(work, head, base);
+    assert.deepEqual(requirePass(work, head, base), second);
     // Another commit with the same files: one push gate answer for both, and only its own test files.
     git("-c", "core.hooksPath=", "commit", "-q", "--allow-empty", "-m", "same tree");
     const twin = git("rev-parse", "HEAD");
     assert.equal(git("rev-parse", "HEAD^{tree}"), tree);
-    assert.equal(checkedTests(work, twin, base), undefined);
+    assert.equal(requirePass(work, twin, base), undefined);
     recordPass(work, tree, base, { commit: twin, ...first });
-    assert.deepEqual(checkedTests(work, twin, base), first);
-    assert.equal(checkedTests(work, head, base), undefined);
-    requirePass(work, head, base);
-    requirePass(work, twin, base);
+    assert.deepEqual(requirePass(work, twin, base), first);
+    assert.equal(requirePass(work, head, base), undefined);
     // An older check:changed records its pass without them.
     recordPass(work, tree, base);
-    assert.equal(checkedTests(work, head, base), undefined);
-    requirePass(work, head, base);
+    assert.equal(requirePass(work, head, base), undefined);
   }));
 
 test("covers refuses a commit no pass of its tree against its own base covers, naming check:changed and no push", () =>

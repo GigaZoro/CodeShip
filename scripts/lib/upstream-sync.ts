@@ -2,11 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import {
-  checkedTests,
-  requirePass,
-  type CheckedTests,
-} from "../../.github/scripts/check-changed-receipt.cjs";
+import { requirePass, type CheckedTests } from "../../.github/scripts/check-changed-receipt.cjs";
 import { markedFiles } from "../../.github/scripts/git-history.cjs";
 import { FRAGMENTS_DIR, foldReleaseNotes } from "../../.github/scripts/release-notes.cjs";
 // Loaded with this script, so a checkout that moves while `land` runs cannot swap the push it runs.
@@ -700,15 +696,15 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
     );
   }
   // The receipt the push gate will ask for when main is still at the base.
+  let tests: CheckedTests | undefined;
   try {
-    requirePass(worktree, covers.commit, covers.base);
+    tests = requirePass(worktree, covers.commit, covers.base);
   } catch (error) {
     throw new Error(
       `check:changed left no pass the push gate takes for this commit: ${errorText(error)}`,
       { cause: error },
     );
   }
-  const tests = checkedTests(worktree, covers.commit, covers.base);
   writeState(worktree, { ...readState(worktree), checked: { ...covers, tests } });
 }
 
