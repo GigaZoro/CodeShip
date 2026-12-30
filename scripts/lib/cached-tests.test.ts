@@ -610,7 +610,7 @@ describe("cachedTestTasks", () => {
       [0, 1, 2, 3, 4, 5, 6, 7, 8, 12].map(
         (slots) => shareTestSlots(slots, { server: 9, other: 0 }).serverChains,
       ),
-    ).toEqual([1, 1, 2, 2, 2, 2, 3, 3, 4, 4]);
+    ).toEqual([1, 1, 2, 3, 2, 2, 3, 3, 4, 4]);
   });
 
   // An agent's cgroup grants two or three slots, where one group at a time took over three hours.
@@ -637,7 +637,8 @@ describe("cachedTestTasks", () => {
       [4, 2],
     ]);
     // Only the server chains can run at once here, and one group alone keeps every worker.
-    expect(share(3, 9, 0)).toEqual([2, 1]);
+    expect(share(2, 9, 0)).toEqual([2, 1]);
+    expect(share(3, 9, 0)).toEqual([3, 1]);
     expect(share(3, 1, 0)).toEqual([1, 3]);
     expect(share(6, 0, 1)).toEqual([1, 6]);
   });
