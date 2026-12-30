@@ -536,8 +536,9 @@ describe("cachedTestTasks", () => {
           expect(withheld.filter((pattern) => NodePath.matchesGlob(name, pattern))).toEqual([]);
         }
         expect(trackedEnv).toContain("PSModulePath");
-        const vpWildcardIndex = trackedEnv.indexOf("VP_*");
-        expect(vpWildcardIndex).toBeGreaterThanOrEqual(0);
+        expect(trackedEnv.filter((name) => !name.startsWith("!") && name.includes("*"))).toEqual(
+          [],
+        );
         for (const excluded of [
           "!VP_RUN",
           "!VP_PATH_INJECTED_TOOLS",
@@ -553,7 +554,7 @@ describe("cachedTestTasks", () => {
           "!VP_EMIT_MILESTONES",
           "!VP_RESOLVING_CONFIG_METADATA",
         ]) {
-          expect(trackedEnv.indexOf(excluded)).toBeGreaterThan(vpWildcardIndex);
+          expect(trackedEnv).toContain(excluded);
         }
       }
       const ci = cachedTestTasks(JSON.stringify(raw), undefined, "linux");
@@ -1178,10 +1179,10 @@ describe("cachedTestTasks", () => {
             env: {
               ...env,
               ...requestEnv,
-              NODE_OPTIONS: "",
+              NODE_OPTIONS: requestEnv.NODE_OPTIONS ?? "",
               VP_REMOTE_CACHE: "off",
               VITE_CACHE_PATH: NodePath.join(directory, "cache"),
-              PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
+              PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${requestEnv.PATH ?? process.env.PATH}`,
             },
             stdio: "ignore",
           },
@@ -1196,8 +1197,17 @@ describe("cachedTestTasks", () => {
       await NodeFSP.writeFile(request, JSON.stringify({ files, groupSize: 1 }));
       const cache = NodePath.join(directory, "cache");
       return runTestCache({
-        ...changedTestRequestEnv(request, "runtime", 1, cache, "checkout-state", "head", "install"),
         ...changedEnv,
+        ...changedTestRequestEnv(
+          request,
+          "runtime",
+          1,
+          cache,
+          "checkout-state",
+          "head",
+          "install",
+          { ...env, ...changedEnv },
+        ),
       });
     };
     const readLastSummary = async () => {
@@ -1943,7 +1953,7 @@ describe("cachedTestTasks", () => {
           VP_PACKAGE_NAME: "@t3tools/monorepo",
           VP_RUN_IPC_NAME: undefined,
           VP_RUN_NODE_CLIENT_PATH: undefined,
-          VP_CUSTOM_TRACKED_FLAG: "alpha",
+          VP_HOME: "/first/vp",
         }),
       ).toBe(0);
       expect(await hits()).toBe(0);
@@ -1960,12 +1970,12 @@ describe("cachedTestTasks", () => {
           VP_PACKAGE_NAME: undefined,
           VP_RUN_IPC_NAME: "ipc-session-2",
           VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
-          VP_CUSTOM_TRACKED_FLAG: "alpha",
+          VP_HOME: "/first/vp",
         }),
       ).toBe(0);
       expect(await hits()).toBe(1);
 
-      // Non-excluded VP_* variables remain part of the cache key and must miss when changed.
+      // The maintenance resolver uses VP_HOME to locate shims.
       expect(
         await runChanged(["b.test.ts"], {
           VP_RUN: "1",
@@ -1976,7 +1986,7 @@ describe("cachedTestTasks", () => {
           VP_PACKAGE_NAME: undefined,
           VP_RUN_IPC_NAME: "ipc-session-2",
           VP_RUN_NODE_CLIENT_PATH: "/second/client.js",
-          VP_CUSTOM_TRACKED_FLAG: "beta",
+          VP_HOME: "/second/vp",
         }),
       ).toBe(0);
       expect(await hits()).toBe(0);
@@ -1989,6 +1999,23 @@ describe("cachedTestTasks", () => {
         "GITHUB_TOKEN",
         "AGENT_HEAVY_RUN_TOKEN",
         "VITEST_MAX_WORKERS",
+        "DOCKER_HOST",
+        "BUILDKIT_HOST",
+        "COMPOSE_PROJECT_NAME",
+        "COREPACK_HOME",
+        "VSCODE_IPC_HOOK_CLI",
+        "JB_IDE_SESSION",
+        "NEXT_SECRET",
+        "VERCEL_ID",
+        "GITHUB_RUN_ID",
+        "RUNNER_NAME",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "VITE_PRIVATE_KEY",
+        "PLAYWRIGHT_PASSWORD",
+        "T3_TEST_SECRET",
+        "VP_SECRET",
+        "VITEST_SECRET",
+        "LC_SECRET",
       ];
       // A test that could read a value outside the key would be replayed for a value it never saw.
       await write(
@@ -1996,10 +2023,33 @@ describe("cachedTestTasks", () => {
         `import { expect, it } from "vite-plus/test";
 it("receives none of them", () => {
   expect(${JSON.stringify(names)}.filter((name) => name in process.env)).toEqual([]);
+  expect(process.env.NODE_OPTIONS ?? "").not.toContain("stack-trace-limit");
+  expect(process.env.PATH).not.toContain("codex-arg0fixture");
+  expect(process.env.GITHUB_ACTIONS).toBe("false");
+  expect(process.env.VITE_RELEASE_CHANNEL).toBe("preview");
+  expect(process.env.VERCEL_ENV).toBe("preview");
+  expect(process.env.LC_ALL).toBe("C");
 });
 `,
       );
-      const env = (value: string) => Object.fromEntries(names.map((name) => [name, value]));
+      const path = process.env.PATH;
+      const env = (value: string) => {
+        const chat = NodePath.join(
+          NodeOS.tmpdir(),
+          "tmp",
+          "arg0-linux",
+          "codex-arg0fixture" + value,
+        );
+        return {
+          ...Object.fromEntries(names.map((name) => [name, value])),
+          PATH: chat + NodePath.delimiter + path,
+          NODE_OPTIONS: "--stack-trace-limit=" + value,
+          GITHUB_ACTIONS: "false",
+          VITE_RELEASE_CHANNEL: "preview",
+          VERCEL_ENV: "preview",
+          LC_ALL: "C",
+        };
+      };
       expect(await runChanged(["env.test.ts"], env("1"))).toBe(0);
       expect(await hits()).toBe(0);
       expect(await runChanged(["env.test.ts"], env("2"))).toBe(0);

@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Schema from "effect/Schema";
 
-// It matches the `T3_TEST_*` variables that `check:changed` tracks.
+// The check:changed test cache tracks this name.
 export const hostCapabilitiesVariable = "T3_TEST_HOST_CAPABILITIES";
 
 const HostCapabilitiesJson = Schema.fromJsonString(

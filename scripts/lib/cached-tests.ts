@@ -116,6 +116,9 @@ export function relativeTestPath(base: string, target: string): string {
  * replayed group reports it too. check:changed reads it, and no other text a test prints, as coverage.
  */
 export const TEST_FILES_MARKER = "__T3_TEST_FILES__=";
+export const GROUP_TIME_MARKER = "__T3_GROUP_TIME__=";
+export const testGroupTask = (files: readonly string[]) =>
+  "test-cache:" + NodeCrypto.createHash("sha256").update(files.join("\0")).digest("hex");
 
 /** `skipped`: ran with no passing test. `excluded`: the package's test config leaves the file out. */
 export type TestFileResult = "passed" | "skipped" | "excluded";
@@ -220,8 +223,8 @@ const testEnv = [
   "XAUTHORITY",
   "DBUS_SESSION_BUS_ADDRESS",
   "CI",
-  "NODE_OPTIONS",
-  "COREPACK_*",
+  "!NODE_OPTIONS",
+  "!COREPACK_*",
   "NPM_CONFIG_STORE_DIR",
   "PNPM_HOME",
   "LD_LIBRARY_PATH",
@@ -231,14 +234,18 @@ const testEnv = [
   "LIBPATH",
   "DISPLAY",
   "VERCEL",
-  "VERCEL_*",
-  "NEXT_*",
+  "VERCEL_ENV",
+  "VERCEL_URL",
+  "VERCEL_PROJECT_PRODUCTION_URL",
+  "!NEXT_*",
   "USE_OUTPUT_FOR_EDGE_FUNCTIONS",
   "NOW_BUILDER",
   "VC_MICROFRONTENDS_CONFIG_FILE_NAME",
-  "GITHUB_*",
-  "RUNNER_*",
-  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "GITHUB_ACTIONS",
+  "GITHUB_REF",
+  "GITHUB_REPOSITORY",
+  "!RUNNER_*",
+  "!ACTIONS_ID_TOKEN_REQUEST_URL",
   "APPDATA",
   "LOCALAPPDATA",
   "PROGRAMDATA",
@@ -257,13 +264,17 @@ const testEnv = [
   "ELECTRON_RUN_AS_NODE",
   "JB_INTERPRETER",
   "_JETBRAINS_TEST_RUNNER_RUN_SCOPE_TYPE",
-  "JB_IDE_*",
-  "VSCODE_*",
-  "DOCKER_*",
-  "BUILDKIT_*",
-  "COMPOSE_*",
-  "PLAYWRIGHT_*",
-  "VP_*",
+  "!JB_IDE_*",
+  "!VSCODE_*",
+  "!DOCKER_*",
+  "!BUILDKIT_*",
+  "!COMPOSE_*",
+  "PLAYWRIGHT_BROWSERS_PATH",
+  "PLAYWRIGHT_CACHE_FIXTURE",
+  "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+  "VP_HOME",
+  "VP_NODE_VERSION",
+  "VP_REMOTE_CACHE",
   // Transient per-invocation and shim-injected Vite+ runner metadata (for example,
   // VP_PATH_INJECTED_TOOLS differs between `vp run` and direct `node` invocations) that does not
   // affect test behavior. Actual PATH, Node runtime, and installed Vite+ version are already keyed
@@ -281,15 +292,35 @@ const testEnv = [
   "!VP_SHIM_TOOL",
   "!VP_EMIT_MILESTONES",
   "!VP_RESOLVING_CONFIG_METADATA",
-  "LC_*",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LC_TIME",
+  "LC_MESSAGES",
+  "LC_COLLATE",
+  "LC_NUMERIC",
+  "LC_MONETARY",
   "NODE_ENV",
-  "VITE_*",
+  "VITE_HTTP_URL",
+  "VITE_WS_URL",
+  "VITE_DEV_SERVER_URL",
+  "VITE_HOSTED_APP_CHANNEL",
+  "VITE_HOSTED_APP_URL",
+  "VITE_RELEASE_CHANNEL",
+  "VITE_T3CODE_RELAY_URL",
+  "VITE_CLERK_CLI_OAUTH_CLIENT_ID",
+  "VITE_CLERK_JWT_TEMPLATE",
+  "VITE_CLERK_PUBLISHABLE_KEY",
+  "VITE_RELAY_OTLP_TRACES_URL",
+  "VITE_RELAY_OTLP_TRACES_DATASET",
   "!VITE_CACHE_PATH",
-  "VITEST*",
+  "VITEST",
   // A slot wrapper sets it to the machine's width at that moment, and Vitest reads it over the worker
   // count check:changed gives each group.
   "!VITEST_MAX_WORKERS",
-  "T3_TEST_*",
+  "T3_TEST_HOST_CAPABILITIES",
+  "T3_TEST_LIVE_CLAUDE_REVIEW",
+  "T3_TEST_LIVE_CLAUDE_REVIEW_MODEL",
+  "T3_TEST_NU_PATH",
   // Sign-ins and run ids differ per chat and per run. Withheld, not untracked, so no test depends on
   // one that its key does not hold. Last, so that it also covers the patterns above.
   "!*_TOKEN",
@@ -448,8 +479,27 @@ export function changedTestRequestEnv(
   checkout: string,
   head: string,
   install = installFingerprint(),
+  source: NodeJS.ProcessEnv = process.env,
 ) {
+  // Vite+ passes whole families untracked by default, and Vite loads VITE_* even
+  // through task exclusions. Withhold unlisted names before the runner starts.
+  const omit: NodeJS.ProcessEnv = {};
+  for (const name of Object.keys(source)) {
+    if (
+      /^(?:VERCEL|GITHUB|VITE|PLAYWRIGHT|VP|LC)_/i.test(name) &&
+      !testEnv.includes(name.toUpperCase())
+    ) {
+      omit[name] = undefined;
+    }
+  }
+  // Codex adds a temporary wrapper directory to each chat. Remove it from both the
+  // child search path and its fingerprint so a replay cannot hide a different executable.
+  const searchPath = (source.PATH ?? "")
+    .split(NodePath.delimiter)
+    .filter((entry) => !/[\\/]tmp[\\/]arg0(?:-\w+)?[\\/]codex-arg0[\w-]+[\\/]?$/.test(entry))
+    .join(NodePath.delimiter);
   return {
+    ...omit,
     [requestFile]: file,
     [CHECKOUT_HEAD_ENV]: head,
     [changedTestEnv]: runtime,
@@ -457,7 +507,8 @@ export function changedTestRequestEnv(
     T3_CACHED_TESTS: "",
     [testWorkersEnv]: String(workers),
     [checkoutEnv]: checkout,
-    [searchPathEnv]: checkoutSearchPath(process.env.PATH ?? ""),
+    PATH: searchPath,
+    [searchPathEnv]: checkoutSearchPath(searchPath),
     VITE_CACHE_PATH: cache,
     ...testGitEnv,
   };
@@ -948,10 +999,9 @@ export function cachedTestTasks(
     const server = changed && directory === NodePath.join(normalizedRoot, "apps", "server");
     const activeGroups = groups
       .map((group) => {
-        const key = NodeCrypto.createHash("sha256").update(group.join("\0")).digest("hex");
         return {
           group,
-          task: `test-cache:${key}`,
+          task: testGroupTask(group),
           priority: group.some((file) => priorityFiles.has(file)),
         };
       })
@@ -1013,6 +1063,7 @@ export function cachedTestTasks(
                       // A linked worktree stores an absolute gitdir pointer here.
                       "!.git",
                       "!.git/**",
+                      "!**/*.tsbuildinfo",
                     ].map((pattern) => ({ pattern, base: "workspace" as const }))
                   : []),
               ],
