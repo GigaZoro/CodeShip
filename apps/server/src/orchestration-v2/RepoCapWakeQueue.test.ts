@@ -71,6 +71,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as EventStore from "./EventStore.ts";
 import { networkRecoveryPlan } from "./NetworkRecoveryPlan.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -82,6 +83,7 @@ import { queuedRouteDemand } from "./QueuedRunOrder.ts";
 import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import { restartRetryNoticeId, restartRetryNotices } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -2970,6 +2972,8 @@ const layerAutoRoutes = (
   accounts: {
     haveRoom: boolean;
     checks: number;
+    /** Whether the account a message would start on has no room, and there is no other to move to. */
+    full?: boolean;
     finds?: ModelSelection;
     /** The provider of the account found. */
     driver?: ProviderDriverKind;
@@ -2993,10 +2997,12 @@ const layerAutoRoutes = (
                 queueAccounts: Layer.mock(AccountRouting.AccountRouting)({
                   proveQueuedFunding: () => Effect.succeed(false),
                   failoverLaunch: ({ selection }) =>
-                    Effect.succeed(
-                      modelSelectionsEqual(selection, modelSelection)
-                        ? { selection: reroutedSelection, failover: { reason: "usageLimit" } }
-                        : { selection, failover: null },
+                    Effect.sync(() =>
+                      accounts.full
+                        ? { selection, failover: null, queueBlocked: true }
+                        : modelSelectionsEqual(selection, modelSelection)
+                          ? { selection: reroutedSelection, failover: { reason: "usageLimit" } }
+                          : { selection, failover: null },
                     ),
                 }),
               },
@@ -3458,6 +3464,67 @@ it.effect(
   },
 );
 
+// regression: AB#14894 a chat that turned down a paid-for notice waited as if no account had room
+it.effect(
+  "a chat that closes and opens as its notice comes on a new route is told within 30 seconds",
+  () => {
+    const parentThreadId = ThreadId.make("thread:parent-reopens-on-auto");
+    let parentHasRoom = false;
+    let parentChecks = 0;
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = {
+      checks: 0,
+      get haveRoom() {
+        if (this.asked!.requesterThreadId !== parentThreadId) return false;
+        parentChecks++;
+        return parentHasRoom;
+      },
+    };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* lapsedParent("parent-reopens-on-auto");
+      const change = (type: "thread.settle" | "thread.pin") =>
+        orchestrator.dispatch({
+          type,
+          commandId: CommandId.make(`command:${type}:${parentThreadId}`),
+          threadId: parentThreadId,
+        });
+      yield* orchestrator.dispatch({
+        type: "thread.model-selection.set",
+        commandId: CommandId.make(`command:auto:${parentThreadId}`),
+        threadId: parentThreadId,
+        modelSelection: { ...newPick, quotaAwareAuto: true },
+      });
+      let refusals = 0;
+      const routes = yield* makeRoutes.pipe(
+        Effect.provideService(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          dispatch: (command) =>
+            !parentHasRoom || refusals++ > 0
+              ? threads.dispatch(command)
+              : change("thread.settle").pipe(
+                  Effect.andThen(threads.dispatch(command)),
+                  Effect.tap(() => change("thread.pin")),
+                  Effect.orDie,
+                ),
+        }),
+      );
+      const parentChecksAfter = (seconds: number) =>
+        TestClock.adjust(`${seconds} seconds`).pipe(
+          Effect.andThen(routes.queueChanged),
+          Effect.andThen(Effect.sync(() => parentChecks)),
+        );
+      assert.deepEqual(yield* Effect.forEach([0, 0, 30, 59], parentChecksAfter), [0, 1, 2, 2]);
+      parentHasRoom = true;
+      assert.equal(yield* parentChecksAfter(1), 3);
+      assert.deepEqual(yield* blockedNoticesIn(parentThreadId), []);
+
+      assert.deepEqual(yield* Effect.forEach([29, 1], parentChecksAfter), [3, 4]);
+      assert.equal((yield* blockedNoticesIn(parentThreadId)).length, 1);
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
+
 it.effect(
   "a wait that ends just as its chat is told on a new route leaves no notice behind",
   () => {
@@ -3754,6 +3821,48 @@ it.effect.each([
   }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 }, whileChecking)));
 });
 
+// regression: AB#14894 a route found too late for its chat counted as one more account without room
+it.effect("a route its chat turns down is looked for again within 30 seconds", () => {
+  const accounts = { haveRoom: false, checks: 0 };
+  let whileChecking: Effect.Effect<void> = Effect.void;
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { childThreadId: threadId } = yield* delegateWithLapsedRoute("turned-down-route");
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    const setMode = (runtimeMode: "full-access" | "approval-required") =>
+      orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make(`command:${runtimeMode}:${threadId}`),
+        threadId,
+        runtimeMode,
+      });
+    const routes = yield* makeRoutes;
+    const checksAfter = (seconds: number) =>
+      TestClock.adjust(`${seconds} seconds`).pipe(
+        Effect.andThen(routes.queueChanged),
+        Effect.andThen(Effect.sync(() => accounts.checks)),
+      );
+    assert.deepEqual(yield* Effect.forEach([0, 30, 59], checksAfter), [1, 2, 2]);
+    accounts.haveRoom = true;
+    // The chat's mode changes during the check, and back after it, so it asks for the same again.
+    whileChecking = setMode("approval-required").pipe(Effect.asVoid, Effect.orDie);
+    assert.equal(yield* checksAfter(1), 3);
+    assert.isTrue((yield* runsOf(threadId))[0]?.queueNeedsAutoRoute);
+    whileChecking = Effect.void;
+    yield* setMode("full-access");
+    assert.deepEqual(yield* Effect.forEach([29, 1], checksAfter), [3, 4]);
+    assert.deepEqual((yield* runsOf(threadId))[0]?.autoRoute, autoDecisionFor(reroutedSelection));
+  }).pipe(
+    Effect.provide(
+      layerAutoRoutes(
+        accounts,
+        { free: 5 },
+        Effect.suspend(() => whileChecking),
+      ),
+    ),
+  );
+});
+
 // regression: AB#14894 a chat that could not be read was read again on every change of the queue
 it.effect("a chat that cannot be read waits its whole delay before the next try", () => {
   const accounts = { haveRoom: false, checks: 0 };
@@ -3817,44 +3926,53 @@ it.effect("an edited message is checked at once, whatever the delay of the one b
 const byAgent = { createdBy: "agent", creationSource: "mcp" } as const;
 const byPerson = { createdBy: "user", creationSource: "web" } as const;
 
+/** An Auto chat after its turn on this model, with a queued message that names none. */
+const followerOfTurn = Effect.fn("test.repoCapWakeQueue.followerOfTurn")(function* (
+  name: string,
+  selection: ModelSelection,
+  author: typeof byPerson | typeof byAgent,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const threadId = yield* createIdleThread(name);
+  const sent = { type: "message.dispatch", threadId, attachments: [] } as const;
+  yield* orchestrator.dispatch({
+    ...sent,
+    ...byPerson,
+    commandId: CommandId.make(`command:turn:${name}`),
+    messageId: MessageId.make(`message:turn:${name}`),
+    text: "Work",
+    dispatchMode: { type: "start_immediately" },
+    modelSelection: selection,
+    requestedModelSelection: { ...selection, quotaAwareAuto: true },
+    autoRoute: autoDecisionFor(selection),
+  });
+  yield* orchestrator.dispatch({
+    ...sent,
+    ...author,
+    commandId: CommandId.make(`command:follow:${name}`),
+    messageId: MessageId.make(`message:follow:${name}`),
+    text: "And then this",
+    dispatchMode: { type: "queue_after_active" },
+  });
+  yield* endTurn((yield* runsOf(threadId))[0]!);
+  yield* orchestrator.resumeQueuedRuns;
+  const pick = (picked: ModelSelection) =>
+    orchestrator.dispatch({
+      type: "thread.model-selection.set",
+      commandId: CommandId.make(`command:pick:${name}:${picked.model}`),
+      threadId,
+      modelSelection: picked,
+    });
+  return { threadId, follower: Effect.map(runsOf(threadId), (runs) => runs[1]!), pick };
+});
+
 /** An Auto chat whose account ran out behind a queued message that names no model. */
 const followerWithLapsedRoute = Effect.fn("test.repoCapWakeQueue.followerWithLapsedRoute")(
   function* (name: string) {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const threadId = yield* createIdleThread(name);
-    const sent = { type: "message.dispatch", threadId, attachments: [] } as const;
-    yield* orchestrator.dispatch({
-      ...sent,
-      ...byPerson,
-      commandId: CommandId.make(`command:turn:${name}`),
-      messageId: MessageId.make(`message:turn:${name}`),
-      text: "Work",
-      dispatchMode: { type: "start_immediately" },
-      modelSelection,
-      requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
-      autoRoute: autoDecisionFor(modelSelection),
-    });
-    yield* orchestrator.dispatch({
-      ...sent,
-      ...byPerson,
-      commandId: CommandId.make(`command:follow:${name}`),
-      messageId: MessageId.make(`message:follow:${name}`),
-      text: "And then this",
-      dispatchMode: { type: "queue_after_active" },
-    });
-    yield* endTurn((yield* runsOf(threadId))[0]!);
-    yield* orchestrator.resumeQueuedRuns;
-    const follower = Effect.map(runsOf(threadId), (runs) => runs[1]!);
-    const waiting = yield* follower;
+    const chat = yield* followerOfTurn(name, modelSelection, byPerson);
+    const waiting = yield* chat.follower;
     assert.deepEqual([waiting.status, waiting.queueNeedsAutoRoute], ["queued", true]);
-    const pick = (selection: ModelSelection) =>
-      orchestrator.dispatch({
-        type: "thread.model-selection.set",
-        commandId: CommandId.make(`command:pick:${name}:${selection.model}`),
-        threadId,
-        modelSelection: selection,
-      });
-    return { threadId, follower, pick };
+    return chat;
   },
 );
 
@@ -4214,7 +4332,21 @@ it.effect.each([
     then: byPerson,
     pick: reroutedAutoPick,
   },
-])("a saved route is not used for a rewrite of $rewritten", ({ rewritten, first, then, pick }) => {
+  // The model is the one shown, so this is no other choice than the one that asked for more effort.
+  {
+    rewritten: "a person's words by an agent, after the person saved the same pick again",
+    first: byPerson,
+    then: byAgent,
+    savedAgain: true,
+  },
+  {
+    rewritten: "an agent's words by a person, after the agent saved the same pick again",
+    first: byAgent,
+    then: byPerson,
+    savedAgain: true,
+  },
+])("a saved route is not used for a rewrite of $rewritten", (row) => {
+  const { rewritten, first, then, pick, savedAgain } = row;
   const accounts: Parameters<typeof layerAutoRoutes>[0] = { haveRoom: true, checks: 0 };
   let whileChecking: Effect.Effect<void> = Effect.void;
   return Effect.gen(function* () {
@@ -4240,6 +4372,10 @@ it.effect.each([
     const saved = yield* child;
     assert.equal(saved.status, "queued");
     assert.deepEqual(saved.autoRoute?.selection, reroutedSelection);
+    if (savedAgain) {
+      yield* rewrite("again", first, reroutedAutoPick);
+      assert.deepEqual((yield* child).autoRoute, saved.autoRoute);
+    }
 
     const { storedEvents } = yield* rewrite("second", then, pick);
     assert.isTrue(storedEvents.some(({ event }) => routes.affectedBy(event)));
@@ -4295,17 +4431,281 @@ it.effect.each([
   }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
 });
 
-// regression: AB#14886 a Stop after the former release parked a named task made it start on Auto
-it.effect(
-  "a named task the former release parked starts on its own model, also after a Stop",
-  () => {
+// regression: AB#14894 a rewrite kept the refusal its former words got on the route of its chat
+it.effect.each(
+  (["by itself", "by Resume"] as const).flatMap((how) => [
+    { how, rewritten: "a person's words by an agent", first: byPerson, then: byAgent },
+    { how, rewritten: "an agent's words by a person", first: byAgent, then: byPerson },
+  ]),
+)(
+  "a rewrite of $rewritten, refused on the route of its chat, starts $how on one of its own",
+  ({ how, rewritten, first, then }) => {
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = {
+      haveRoom: true,
+      checks: 0,
+      finds: newPick,
+      full: true,
+    };
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const name = `refused-on-shared-route ${rewritten}`;
+      const { threadId, follower } = yield* followerOfTurn(name, reroutedSelection, first);
+      const refused = yield* follower;
+      assert.isDefined(refused.queueAutoBlockedAt);
+      assert.deepEqual(
+        [refused.status, refused.autoRoute, refused.queueNeedsAutoRoute],
+        ["queued", undefined, undefined],
+      );
+
+      const routes = yield* makeRoutes;
+      const { storedEvents } = yield* rewriterOf(threadId, refused.id)("rewrite", then);
+      assert.isTrue(storedEvents.some(({ event }) => routes.affectedBy(event)));
+      const waiting = yield* follower;
+      assert.deepEqual(
+        [waiting.queueNeedsAutoRoute, waiting.queueAutoBlockedAt],
+        [true, undefined],
+      );
+
+      accounts.full = false;
+      if (how === "by itself") yield* routes.queueChanged;
+      else
+        yield* threads.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`command:resume:${threadId}`),
+          threadId,
+        });
+      const started = yield* follower;
+      assert.deepEqual(
+        [started.status, started.modelSelection, started.autoRoute, accounts.checks],
+        ["starting", newPick, autoDecisionFor(newPick), 1],
+      );
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
+
+// regression: AB#14894 a chat that came to use a message's own model through Auto took it along
+it.effect("a message that names a model stays on it when its chat picks that model on Auto", () => {
+  const accounts = { haveRoom: true, checks: 0 };
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("named-before-auto");
+    for (const [step, type] of [
+      ["turn", "start_immediately"],
+      ["next", "queue_after_active"],
+    ] as const)
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        threadId,
+        attachments: [],
+        ...byPerson,
+        commandId: CommandId.make(`command:${step}:${threadId}`),
+        messageId: MessageId.make(`message:${step}:${threadId}`),
+        text: step,
+        dispatchMode: { type },
+        modelSelection: reroutedSelection,
+      });
+    yield* orchestrator.dispatch({
+      type: "thread.model-selection.set",
+      commandId: CommandId.make(`command:pick:${threadId}`),
+      threadId,
+      modelSelection: reroutedAutoPick,
+    });
+    yield* endTurn((yield* runsOf(threadId))[0]!);
+    yield* orchestrator.resumeQueuedRuns;
+    yield* (yield* makeRoutes).queueChanged;
+    const next = (yield* runsOf(threadId))[1];
+    assert.deepEqual(
+      [next?.status, next?.modelSelection, next?.autoRoute, accounts.checks],
+      ["starting", reroutedSelection, undefined, 0],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+/** Sends this to the chat on the model, and gives back its run. */
+const sendOn = Effect.fn("test.repoCapWakeQueue.sendOn")(function* (
+  threadId: ThreadId,
+  step: string,
+  selection: ModelSelection,
+  options: Partial<Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>>,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const messageId = MessageId.make(`message:${step}:${threadId}`);
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    threadId,
+    messageId,
+    commandId: CommandId.make(`command:${step}:${threadId}`),
+    text: step,
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    ...byPerson,
+    modelSelection: selection,
+    ...options,
+  });
+  return (yield* runsOf(threadId)).find((run) => run.userMessageId === messageId)!;
+});
+
+/** What an Auto message sends that got a route of its own, or that stays on the one of its chat. */
+const onAuto = (selection: ModelSelection) => ({
+  requestedModelSelection: { ...selection, quotaAwareAuto: true as const },
+});
+const onOwnRoute = (selection: ModelSelection) => ({
+  ...onAuto(selection),
+  autoRoute: autoDecisionFor(selection),
+});
+
+// regression: AB#14894 a message whose route lost a race left Auto together with its chat
+it.effect("an Auto message whose route lost a race stays on Auto when its chat leaves it", () => {
+  const accounts = { haveRoom: true, checks: 0 };
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("lost-race");
+    const turn = yield* sendOn(threadId, "turn", modelSelection, onOwnRoute(modelSelection));
+    // Its route was found before the turn above came, which it does not name as the one before it.
+    const raced = yield* sendOn(threadId, "raced", newPick, {
+      ...onOwnRoute(newPick),
+      dispatchMode: { type: "queue_after_active" },
+    });
+    assert.deepEqual(
+      [raced.status, raced.modelSelection, raced.autoRoute],
+      ["queued", modelSelection, autoDecisionFor(modelSelection)],
+    );
+    yield* orchestrator.dispatch({
+      type: "thread.model-selection.set",
+      commandId: CommandId.make(`command:pick:${threadId}`),
+      threadId,
+      modelSelection: newPick,
+    });
+    yield* endTurn(turn);
+    yield* orchestrator.resumeQueuedRuns;
+    yield* (yield* makeRoutes).queueChanged;
+    const started = (yield* runsOf(threadId)).find((run) => run.id === raced.id);
+    assert.deepEqual(
+      [started?.status, started?.modelSelection, started?.autoRoute, accounts.checks],
+      ["starting", reroutedSelection, autoDecisionFor(reroutedSelection), 1],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+// regression: AB#14894 a queued message counted as Auto by its model alone, whoever had named it
+it.effect.each([
+  { field: "restartContinuationOfRunId", rewrite: "nobody rewrote", auto: true },
+  { field: "usageLimitContinuationOfRunId", rewrite: "nobody rewrote", auto: true },
+  { field: "automaticContinuationOfRunId", rewrite: "nobody rewrote", auto: true },
+  { field: "restartContinuationOfRunId", rewrite: "an agent reworded", auto: true },
+  { field: "restartContinuationOfRunId", rewrite: "a person reworded", auto: true },
+  { field: "restartContinuationOfRunId", rewrite: "an agent put on its model", auto: false },
+] as const)("a queued $field of an Auto chat that $rewrite is on Auto: $auto", (row) => {
+  const { field, rewrite, auto } = row;
+  const accounts = { haveRoom: true, checks: 0 };
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("goes-on");
+    const turn = yield* sendOn(threadId, "turn", modelSelection, onOwnRoute(modelSelection));
+    const next = yield* sendOn(threadId, "next", modelSelection, {
+      createdBy: "agent",
+      creationSource: "server",
+      dispatchMode: { type: "queue_after_active" },
+    });
+    yield* writeRun("goes-on", { ...next, [field]: turn.id });
+    if (rewrite !== "nobody rewrote") {
+      yield* rewriterOf(threadId, next.id)(
+        "rewrite",
+        rewrite === "a person reworded" ? byPerson : byAgent,
+        auto ? undefined : modelSelection,
+      );
+    }
+    yield* endTurn(turn);
+    // The turn's account ran out, so the next one moves either way. Only one on Auto looks for a route.
+    yield* orchestrator.resumeQueuedRuns;
+    yield* (yield* makeRoutes).queueChanged;
+    const started = (yield* runsOf(threadId)).find((run) => run.id === next.id);
+    assert.deepEqual(
+      [started?.status, started?.modelSelection, started?.autoRoute, accounts.checks],
+      [
+        "starting",
+        reroutedSelection,
+        auto ? autoDecisionFor(reroutedSelection) : undefined,
+        auto ? 1 : 0,
+      ],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+});
+
+// regression: AB#14894 a steer sent again after its turn named that turn's model, and ended Auto
+it.effect.each([
+  { names: "the model of its turn", selection: modelSelection, auto: true },
+  { names: "another model", selection: reroutedSelection, auto: false },
+])("a steer sent again after its turn on $names keeps its chat on Auto: $auto", (row) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread(`steer on ${row.selection.model}`);
+    const turn = yield* sendOn(threadId, "turn", modelSelection, onOwnRoute(modelSelection));
+    const { messages } = yield* orchestrator.getThreadProjection(threadId);
+    const steer = { ...messages[0]!, id: MessageId.make(`message:steer:${threadId}`) };
+    yield* (yield* EventSink.EventSinkV2).write({
+      events: [
+        {
+          id: EventId.make(`${steer.id}:sent`),
+          type: "message.updated",
+          threadId,
+          runId: turn.id,
+          occurredAt: yield* DateTime.now,
+          payload: { ...steer, runId: turn.id },
+        },
+      ],
+    });
+    yield* endTurn(turn);
+    yield* orchestrator.dispatch({
+      ...byPerson,
+      type: "message.dispatch",
+      commandId: CommandId.make(`command:steer-again:${threadId}`),
+      threadId,
+      messageId: steer.id,
+      text: steer.text,
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      steerFollowUpOfRunId: turn.id,
+      modelSelection: row.selection,
+    });
+    yield* orchestrator.resumeQueuedRuns;
+    const { thread, runs } = yield* orchestrator.getThreadProjection(threadId);
+    const again = runs.find((run) => run.userMessageId === steer.id);
+    assert.deepEqual(
+      [again?.status, again?.modelSelection, again?.autoRoute],
+      ["starting", row.selection, row.auto ? autoDecisionFor(modelSelection) : undefined],
+    );
+    assert.equal(thread.autoRouteOwnerRunId, row.auto ? again?.id : undefined);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+const parkedNamed = { ...modelSelection, model: "gpt-5.6", options: deepEffort };
+
+// regression: AB#14886 a Stop, or a later pick for its chat, put a named task on Auto
+it.effect.each(
+  (["when a slot is free", "by Resume after a Stop"] as const).flatMap((how) => [
+    { how, since: "with no pick for its chat since", pick: undefined },
+    {
+      how,
+      since: "with its chat put on Auto for the same model since",
+      pick: { ...parkedNamed, quotaAwareAuto: true },
+    },
+    {
+      how,
+      since: "with its chat put on Auto for another model since",
+      pick: reroutedAutoPick,
+    },
+  ]),
+)(
+  "a named task the former release parked starts on its own model $how, $since",
+  ({ how, since, pick }) => {
     const accounts = { haveRoom: true, checks: 0 };
     return Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const eventSink = yield* EventSink.EventSinkV2;
-      const name = "named-then-stopped";
-      const named = { ...modelSelection, model: "gpt-5.6", options: deepEffort };
+      const name = `parked-named ${how}${since}`;
+      const named = parkedNamed;
       const { childThreadId, held } = yield* delegateHeld(name, {
         memory: false,
         parentAutoRoute: autoDecisionFor(modelSelection),
@@ -4326,21 +4726,43 @@ it.effect(
       });
       const { queueHeldByRepoCap: _line, ...parked } = held;
       yield* writeRun("parked", { ...parked, queueNeedsAutoRoute: true });
-      yield* stopThread(childThreadId, name);
+      if (pick !== undefined)
+        yield* orchestrator.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make(`command:pick:${name}`),
+          threadId: childThreadId,
+          modelSelection: pick,
+        });
+      const stopped = how === "by Resume after a Stop";
+      if (stopped) yield* stopThread(childThreadId, name);
 
       yield* dropInheritedAutoRoute;
       yield* routeParkedAutoRuns;
-      const [stopped] = yield* runsOf(childThreadId);
-      assert.deepEqual([stopped?.status, stopped?.queueHeld], ["queued", true]);
-
-      yield* threads.dispatch({
-        type: "queue.resume",
-        commandId: CommandId.make(`command:resume:${name}`),
-        threadId: childThreadId,
-      });
-      const [resumed] = yield* runsOf(childThreadId);
+      const replay = yield* ProjectionReplay.ProjectionReplay.pipe(
+        Effect.provide(
+          ProjectionReplay.layer.pipe(
+            Layer.provide(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+          ),
+        ),
+      );
+      assert.isTrue((yield* replay.rebuild).valid);
+      const [waiting] = yield* runsOf(childThreadId);
       assert.deepEqual(
-        [resumed?.status, resumed?.modelSelection, resumed?.autoRoute, accounts.checks],
+        [waiting?.status, waiting?.queueHeld, waiting?.queueHeldByRepoCap],
+        ["queued", true, stopped ? undefined : true],
+      );
+
+      if (stopped)
+        yield* threads.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`command:resume:${name}`),
+          threadId: childThreadId,
+        });
+      else yield* (yield* RepoCapWakeQueue.make).queueChanged;
+      yield* (yield* makeRoutes).queueChanged;
+      const [started] = yield* runsOf(childThreadId);
+      assert.deepEqual(
+        [started?.status, started?.modelSelection, started?.autoRoute, accounts.checks],
         ["starting", named, undefined, 0],
       );
     }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
@@ -4435,17 +4857,12 @@ it.effect.each(["by itself", "by Resume"] as const)(
         },
       );
       assert.deepEqual((yield* child).modelSelection, reroutedSelection);
-      // Kept until it starts, as a rewrite of the message has to ask for the same again. A Resume
-      // starts it at once.
-      assert.deepEqual(
-        (yield* child).queueRouteRequest,
-        how === "by Resume"
-          ? undefined
-          : {
-              requiredOptions: deepEffort,
-              reviewOfInstanceId: ProviderInstanceId.make("author"),
-            },
-      );
+      // Kept, as a rewrite of the message has to ask for the same again, and so does the message
+      // itself if a restart puts it back in the queue.
+      assert.deepEqual((yield* child).queueRouteRequest, {
+        requiredOptions: deepEffort,
+        reviewOfInstanceId: ProviderInstanceId.make("author"),
+      });
       const moved = yield* record;
       assert.deepEqual(
         [moved.task.driver, moved.task.modelSelection, moved.task.model, moved.itemDriver],
@@ -4776,15 +5193,15 @@ it.effect.each([
       assert.deepEqual(accounts.asked?.requiredOptions, asksFor && lowEffort);
       assert.deepEqual(run?.modelSelection, found);
       assert.deepEqual(run?.autoRoute, autoDecisionFor(found));
-      // Its start ends what a rewrite would have had to ask for again.
-      assert.isUndefined(run?.queueRouteRequest);
+      // A person's route need not meet the options, but another author's rewrite asks for them.
+      assert.deepEqual(run?.queueRouteRequest, { requiredOptions: lowEffort });
     }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
   },
 );
 
 it.effect.each([
   { edit: "other options", options: [{ id: "reasoningEffort", value: "low" }] },
-  { edit: "no options", options: undefined },
+  { edit: "no options", options: [] },
 ])("a route found for the options asked for before an edit to $edit is not used", (row) => {
   const accounts: Parameters<typeof layerAutoRoutes>[0] = { haveRoom: true, checks: 0 };
   let whileChecking: Effect.Effect<void> = Effect.void;
@@ -4801,7 +5218,7 @@ it.effect.each([
       editedBy: { createdBy: "agent", creationSource: "mcp" },
       modelSelection: {
         ...reroutedSelection,
-        ...(row.options === undefined ? {} : { options: row.options }),
+        options: row.options,
         quotaAwareAuto: true,
       },
     });
@@ -4829,6 +5246,20 @@ it.effect.each([
       ),
     ),
   );
+});
+
+it.effect("an Auto pick saved again without options still asks for those of the review", () => {
+  const accounts: Parameters<typeof layerAutoRoutes>[0] = { haveRoom: true, checks: 0 };
+  return Effect.gen(function* () {
+    const { childThreadId, child } = yield* reviewWithLapsedRoute("saved-again-review");
+    const { id: runId, modelSelection: shown } = yield* child;
+    yield* rewriterOf(childThreadId, runId)("again", byAgent, { ...shown, quotaAwareAuto: true });
+    yield* (yield* makeRoutes).queueChanged;
+    assert.deepEqual(
+      [accounts.asked?.requiredOptions, accounts.asked?.reviewOfInstanceId],
+      [deepEffort, ProviderInstanceId.make("author")],
+    );
+  }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
 });
 
 it.effect("a refused chat is passed only by those that take nothing it waits for", () => {
@@ -7568,6 +7999,59 @@ it.effect(
     }).pipe(Effect.provide(layerWithRestart("repo-cap-restart-cut-empty-resume", slots, attempts)));
   },
 );
+
+// regression: AB#14894 back in the repository queue, a run on its chat's Auto route left Auto
+it.effect("a task that shares its chat's Auto route keeps it back in the repository queue", () => {
+  const slots = { free: 0 };
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const name = "requeued-shared-route";
+    const { childThreadId, held } = yield* delegateHeld(name, {
+      memory: false,
+      childAutoRoute: autoDecisionFor(modelSelection),
+    });
+    // Stopped before its provider ran, the task's first run leaves its route to the chat.
+    yield* orchestrator.dispatch({
+      type: "run.repo-cap-admit",
+      commandId: CommandId.make(`command:admit:${name}`),
+      threadId: childThreadId,
+      runId: held.id,
+    });
+    yield* orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make(`command:stop:${name}`),
+      threadId: childThreadId,
+      runId: held.id,
+    });
+    const cut = yield* sendOn(childThreadId, "cut", modelSelection, onAuto(modelSelection));
+    assert.deepEqual([cut.status, cut.autoRoute], ["starting", undefined]);
+    yield* recovery.reconcile("startup");
+    yield* worker.drain();
+    const run = Effect.map(runsOf(childThreadId), (runs) => runs.find(({ id }) => id === cut.id));
+    const waiting = yield* run;
+    assert.deepEqual(
+      [waiting?.status, waiting?.queueHeldByRepoCap, waiting?.autoRoute],
+      ["queued", true, autoDecisionFor(modelSelection)],
+    );
+
+    slots.free = 1;
+    yield* (yield* RepoCapWakeQueue.make).queueChanged;
+    assert.deepEqual(
+      [(yield* run)?.status, (yield* run)?.modelSelection],
+      ["starting", modelSelection],
+    );
+    const { thread } = yield* orchestrator.getThreadProjection(childThreadId);
+    assert.equal(thread.autoRouteOwnerRunId, cut.id);
+  }).pipe(
+    Effect.provide(
+      layerWithRestart("repo-cap-requeued-shared-route", slots, [], {
+        continueThreadsAfterServerUpdate: true,
+      }),
+    ),
+  );
+});
 
 it.effect(
   "during an automatic drain, a person edit keeps their Send now pick and clears the drain hold, an agent rewrite clears the pick and restores the drain hold, and restart keeps it in the repo-cap queue",

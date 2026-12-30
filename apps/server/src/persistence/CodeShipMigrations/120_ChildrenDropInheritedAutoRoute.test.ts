@@ -361,16 +361,16 @@ it.effect(
             chat: { ...named, ...auto },
             hold: [true, true, true],
           },
-          // What the chat was on cannot be read any more.
-          {
-            name: "unproven",
-            events: [
-              ...pickedBefore("unproven", named, rootRun),
-              chatEvent("unproven", "after", otherModel),
-            ],
-            chat: otherModel,
-            hold: [true, undefined, true],
-          },
+          // What the chat was on cannot be read any more, and a later pick does not tell it.
+          ...[otherModel, { ...otherModel, ...auto }].map((chat, index) => {
+            const name = `unproven-${index}`;
+            return {
+              name,
+              events: [...pickedBefore(name, named, rootRun), chatEvent(name, "after", chat)],
+              chat,
+              hold: [true, undefined, true],
+            };
+          }),
         ];
         yield* (yield* EventSink.EventSinkV2).write({
           events: [
@@ -380,7 +380,7 @@ it.effect(
           ],
         });
         yield* sql`UPDATE orchestration_events SET payload_json = '{'
-        WHERE event_id = 'event:unproven:before'`;
+        WHERE event_id GLOB 'event:unproven-*:before'`;
 
         yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
 
@@ -403,7 +403,8 @@ it.effect(
         }));
         assert.deepEqual(yield* read, expected);
 
-        yield* sql`DELETE FROM orchestration_events WHERE event_id = 'event:unproven:before'`;
+        yield* sql`DELETE FROM orchestration_events
+        WHERE event_id GLOB 'event:unproven-*:before'`;
         const replay = yield* ProjectionReplay.ProjectionReplay;
         assert.isTrue((yield* replay.rebuild).valid);
         assert.deepEqual(yield* read, expected);

@@ -241,7 +241,7 @@ import {
   typedByPersonInClient,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
-import { matchingAutoRoute } from "./autoRouteProof.ts";
+import { withChatRoute, inheritedAutoRoute, matchingAutoRoute } from "./autoRouteProof.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -1280,7 +1280,7 @@ function editorChangesRouteDemand(
   editor: Extract<OrchestrationV2ServerCommand, { readonly type: "queued-run.edit" }>["editedBy"],
 ): boolean {
   return (
-    (queued.autoRoute !== undefined || queued.queueNeedsAutoRoute === true) &&
+    queuedRunKeepsAuto(thread, queued, message) &&
     !Equal.equals(
       queuedRouteDemand(thread, queued, message),
       queuedRouteDemand(thread, queued, { ...message, ...editor }),
@@ -1288,12 +1288,13 @@ function editorChangesRouteDemand(
   );
 }
 
-/** A queued run that no longer waits for an Auto route, nor keeps what one was found for. */
+/** A run that no longer waits for an Auto route, nor keeps what one was found for. What it asked
+ * of its route stays: a person's route need not meet it, but another author's rewrite, or the wait
+ * after a restart put the run back in the queue, asks for it again. */
 function withoutRouteWait(run: OrchestrationV2Run): OrchestrationV2Run {
   const {
     queueNeedsAutoRoute: _needsRoute,
     queueRoutingConstraints: _requirements,
-    queueRouteRequest: _request,
     queueRoutedPick: _pick,
     queueWaitingForQuota: _quota,
     queueAutoBlockedAt: _blocked,
@@ -1343,7 +1344,6 @@ function withProvenAutoRoute(
     return undefined;
   return {
     ...withoutRouteWait(queued),
-    // A person's route does not have to meet the options asked for, but an agent's rewrite does.
     ...routeRequest(queuedRouteRequest(queued)),
     ...(followsCurrentConversation(message) ? { queueRoutedPick: demand.requested } : {}),
     autoRoute: proof.decision,
@@ -2333,6 +2333,21 @@ function resolvedThreadModelSelection(
   return resolveStartedAutoSelection(projection, projection.thread.modelSelection);
 }
 
+/** Whether the server or a provider goes on with a turn. Such a message names the turn's model, which
+ * nobody picked. An edit makes the message its editor's. */
+const goesOnWithTurn = (
+  run: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
+): boolean =>
+  message !== undefined &&
+  (isBufferedProviderNotification(message) ||
+    (message.creationSource === "server" &&
+      (run.automaticContinuationOfRunId ??
+        run.restartContinuationOfRunId ??
+        run.usageLimitContinuationOfRunId) !== undefined));
+
+/** Whether a queued run is on Auto. Any other message that names a model stays on it, even when its
+ * chat has since come to use that model through Auto. */
 function queuedRunKeepsAuto(
   thread: OrchestrationV2AppThread,
   run: OrchestrationV2Run,
@@ -2343,7 +2358,9 @@ function queuedRunKeepsAuto(
     run.autoRoute !== undefined ||
     run.queueNeedsAutoRoute === true ||
     run.modelSelection.quotaAwareAuto === true ||
-    (threadIsAuto(thread) && modelSelectionsEqual(thread.modelSelection, run.modelSelection))
+    (goesOnWithTurn(run, message) &&
+      threadIsAuto(thread) &&
+      modelSelectionsEqual(thread.modelSelection, run.modelSelection))
   );
 }
 
@@ -10354,7 +10371,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-    const { autoRoute: _priorRoute, ...priorRun } = targetRun;
+    // Another message takes the run over, with a route and a request of its own.
+    const { autoRoute: _priorRoute, queueRouteRequest: _priorRequest, ...priorRun } = targetRun;
     const restartedRun: OrchestrationV2Run = {
       ...priorRun,
       ...(input.autoRoute ? { autoRoute: input.autoRoute } : {}),
@@ -12166,7 +12184,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         previousRun?.id === command.autoRoutePreviousRunId)
         ? undefined
         : previousRun;
-    const autoRoute = boundRun === undefined ? command.autoRoute : undefined;
+    // A steer sent again after its turn ended names that turn's model, which nobody picked. If the
+    // turn was on its chat's route, so is the steer.
+    const steeredRun = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
+    const steeredRoute =
+      steeredRun === undefined ||
+      command.modelSelection === undefined ||
+      followsCurrentConversation(command)
+        ? undefined
+        : inheritedAutoRoute(
+            projection.thread.autoRouteOwnerRunId,
+            { ordinal: steeredRun.ordinal, modelSelection: command.modelSelection },
+            projection.runs,
+          );
+    const autoRoute = boundRun === undefined ? (command.autoRoute ?? steeredRoute) : undefined;
     if (
       boundRun !== undefined &&
       command.scheduledTaskId !== undefined &&
@@ -13244,13 +13275,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
           ) + 1;
       }
+      // The route found for this message lost a race, so it shares its chat's. The run records it, as
+      // the chat may use another one by the time the message starts.
+      const queuedRoute =
+        autoRoute ??
+        (boundRun === undefined || followsCurrentConversation(incomingMessage)
+          ? undefined
+          : inheritedAutoRoute(
+              projection.thread.autoRouteOwnerRunId,
+              { ordinal, modelSelection },
+              projection.runs,
+            ));
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
         ordinal,
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
-        ...(autoRoute === undefined ? {} : { autoRoute }),
+        ...(queuedRoute === undefined ? {} : { autoRoute: queuedRoute }),
         ...(autoRoute !== undefined && followsCurrentConversation(incomingMessage)
           ? { queueRoutedPick: command.requestedModelSelection ?? projection.thread.modelSelection }
           : {}),
@@ -18653,18 +18695,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const queuedSelection = queuedRunModelSelection(projection, queuedRun);
-    const editedSelection =
-      command.modelSelection === undefined
-        ? undefined
-        : resolveStartedAutoSelection(
-            projection,
-            queuedSelectionAfterEdit(
-              queuedSelection,
-              queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage),
-              command.modelSelection,
-              command.editedBy !== undefined && typedByPersonInClient(command.editedBy),
-            ),
-          );
+    const pick = command.modelSelection;
+    const picked =
+      pick &&
+      queuedSelectionAfterEdit(
+        queuedSelection,
+        queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage),
+        pick,
+        command.editedBy !== undefined && typedByPersonInClient(command.editedBy),
+      );
+    const editedSelection = picked && resolveStartedAutoSelection(projection, picked);
     const modelSelection = editedSelection ?? queuedSelection;
     yield* ensureGoalCommandSupported(
       command,
@@ -18701,41 +18741,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       editedSelection === undefined
         ? needsNewRoute
           ? awaitingNewRoute(queuedRun)
-          : queuedRun
+          : goesOnWithTurn(queuedRun, queuedMessage)
+            ? withChatRoute(projection.thread, queuedRun, queuedMessage, projection.runs)
+            : queuedRun
         : (() => {
             // Another choice gets its own account check.
-            const { autoRoute, ...baseRun } = withoutRouteWait(queuedRun);
-            const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
-            const { queueRouteRequest: asked, ...pending } = pendingAutoRoute(queuedRun);
+            const {
+              autoRoute,
+              queueRouteRequest: _request,
+              ...baseRun
+            } = withoutRouteWait(queuedRun);
+            const wantsAuto = pick?.quotaAwareAuto === true;
+            const ordinal = queuedRun.ordinal;
             const decision =
               wantsAuto && !needsNewRoute
-                ? matchingAutoRoute(
+                ? (matchingAutoRoute(
+                    undefined,
+                    { ordinal, modelSelection: editedSelection, autoRoute },
+                    [],
+                  ) ??
+                  inheritedAutoRoute(
                     projection.thread.autoRouteOwnerRunId,
-                    {
-                      ordinal: queuedRun.ordinal,
-                      modelSelection: editedSelection,
-                      autoRoute:
-                        autoRoute && modelSelectionsEqual(autoRoute.selection, editedSelection)
-                          ? autoRoute
-                          : undefined,
-                    },
+                    { ordinal, modelSelection: editedSelection },
                     projection.runs,
-                  )
-                : null;
+                  ))
+                : undefined;
+            const { queueRouteRequest: _asked, ...pending } = pendingAutoRoute(queuedRun);
+            const asked = queuedRouteRequest(queuedRun);
+            // The same choice again, with the options it shows, asks for nothing new. Another one
+            // replaces the options asked for, not whose work is reviewed.
+            const asksTheSame =
+              picked === queuedSelection &&
+              (pick?.options === undefined || modelSelectionsEqual(pick, queuedSelection));
             return {
               ...baseRun,
-              ...(decision && matchesQueuedConstraints(queuedRun, decision)
-                ? { autoRoute: decision }
-                : wantsAuto
-                  ? {
-                      ...pending,
-                      // Another pick replaces the options asked for, not whose work is reviewed.
-                      ...routeRequest({
-                        requiredOptions: command.modelSelection?.options,
-                        reviewOfInstanceId: asked?.reviewOfInstanceId,
-                      }),
-                    }
-                  : {}),
+              ...(wantsAuto
+                ? {
+                    ...(decision && matchesQueuedConstraints(queuedRun, decision)
+                      ? { autoRoute: decision }
+                      : pending),
+                    ...routeRequest(
+                      asksTheSame ? asked : { ...asked, requiredOptions: pick.options },
+                    ),
+                  }
+                : {}),
               modelSelection: editedSelection,
               providerInstanceId: editedSelection.instanceId,
             };
@@ -19827,7 +19876,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly now: DateTime.Utc;
       readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
     }) {
-      const { command, projection, run, attempt, rootNode, runItems, now, events } = input;
+      const { command, projection, attempt, rootNode, runItems, now, events } = input;
+      const run = withChatRoute(
+        projection.thread,
+        input.run,
+        projection.messages.find((message) => message.id === input.run.userMessageId),
+        projection.runs,
+      );
       const emitEvent = emit(events, command);
       const scope = {
         threadId: command.threadId,

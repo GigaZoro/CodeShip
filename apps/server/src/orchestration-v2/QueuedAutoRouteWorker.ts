@@ -139,7 +139,7 @@ export const make = Effect.gen(function* () {
 
   /**
    * Tells the chat that delegated the work, once per wait. Nothing while that chat is closed. Answers
-   * whether to try again soon, since the chat turned the notice down and yet awaits the task.
+   * `declined` when the chat turned the notice down and yet awaits the task, so it is due again soon.
    */
   const tellParent = Effect.fn("QueuedAutoRouteWorker.tellParent")(function* (
     run: OrchestrationV2Run,
@@ -155,7 +155,7 @@ export const make = Effect.gen(function* () {
     const taskId = delegatedTaskIdOf(child, run);
     if (parentThreadId === null || taskId === undefined) {
       told.set(key, null);
-      return false;
+      return "settled";
     }
     const messageId = autoBlockedNoticeId(key);
     // Watched before it is read, and until the notice is through or not awaited any more, so a chat
@@ -178,7 +178,7 @@ export const make = Effect.gen(function* () {
         }),
       );
     const task = yield* readTask;
-    if (task === undefined) return false;
+    if (task === undefined) return "settled";
     const label = reportLabel(task.title?.trim() || task.prompt);
     const { storedEvents } = yield* send({
       type: "message.dispatch",
@@ -207,11 +207,11 @@ export const make = Effect.gen(function* () {
     if (delivered) {
       told.set(key, parentThreadId);
       untold.delete(key);
-      return false;
+      return "settled";
     }
     // It closed, or stopped awaiting the task, meanwhile. If it opened again since, the event of
     // that may have passed before this worker watched it.
-    return (yield* readTask) !== undefined;
+    return (yield* readTask) === undefined ? "settled" : "declined";
   });
 
   /** A notice the parent has not read yet is wrong once the wait is over. */
@@ -248,36 +248,41 @@ export const make = Effect.gen(function* () {
     orLogged(
       "orchestration-v2.queued-auto-route.notice-failed",
       { threadId: run.threadId, runId: run.id },
-      true,
+      "failed" as const,
     );
 
   /**
    * Asks for a route for the chat's next message, unless the same question waits out its delay. A
    * failed check waits like a refused one, or every change in the queue would repeat it at once. A
-   * failure before the question is known waits too, whatever the chat asked the last time.
+   * failure before the question is known waits too, whatever the chat asked the last time. A route
+   * that was found but came too late for the chat says nothing against the next check.
    */
   const tryRoute = Effect.fn("QueuedAutoRouteWorker.tryRoute")(function* (threadId: ThreadId) {
     const last = attempts.get(threadId);
     const waits = last !== undefined && last.atMs > (yield* currentTimeMs);
     if (waits && last.request === undefined) return;
     const asked: { request?: ThreadManagementService.QueuedRouteRequest } = {};
-    const succeeded = yield* threads
+    const outcome = yield* threads
       .routeQueuedRun(threadId, (request) => {
         if (waits && Equal.equals(request, last.request)) return false;
         asked.request = request;
         return true;
       })
       .pipe(
-        Effect.as(true),
-        orLogged("orchestration-v2.queued-auto-route.route-failed", { threadId }, false),
+        orLogged(
+          "orchestration-v2.queued-auto-route.route-failed",
+          { threadId },
+          "failed" as const,
+        ),
       );
-    if (succeeded && asked.request === undefined) {
+    if (outcome !== "failed" && asked.request === undefined) {
       // Its next message is behind a turn or another message, whose end wakes this worker.
       if (!waits) attempts.delete(threadId);
       return;
     }
     const sameRequest =
       last !== undefined &&
+      outcome !== "declined" &&
       (asked.request === undefined ||
         last.request === undefined ||
         Equal.equals(asked.request, last.request));
@@ -292,14 +297,15 @@ export const make = Effect.gen(function* () {
   ) {
     const last = unrouted.get(key);
     if (last !== undefined && last.atMs > (yield* currentTimeMs)) return;
-    const again = yield* tellParent(run, key, "routed", threads.dispatch).pipe(triedAgain(run));
-    if (again) {
-      unrouted.set(key, yield* nextWait(last));
+    const outcome = yield* tellParent(run, key, "routed", threads.dispatch).pipe(triedAgain(run));
+    if (outcome === "settled") {
+      // The notice sweep takes it from here: the wait may have ended, or the chat opened, meanwhile.
+      unrouted.delete(key);
+      yield* noticesDue.invalidate;
       return;
     }
-    // The notice sweep takes it from here: the wait may have ended, or the chat opened, meanwhile.
-    unrouted.delete(key);
-    yield* noticesDue.invalidate;
+    // A chat that turned the notice down had its route, so the check itself did not fail.
+    unrouted.set(key, yield* nextWait(outcome === "failed" ? last : undefined));
   });
 
   const tellParents = Effect.fn("QueuedAutoRouteWorker.tellParents")(function* () {
@@ -318,16 +324,16 @@ export const make = Effect.gen(function* () {
     if (blocked.size === 0 || (yield* UpdateDrain.isDraining())) return Infinity;
     const tell = Effect.fnUntraced(function* ([key, run]: readonly [string, OrchestrationV2Run]) {
       if (told.has(key) || unrouted.has(key)) return Infinity;
-      const again = yield* tellParent(run, key, "direct", orchestrator.dispatch).pipe(
+      const outcome = yield* tellParent(run, key, "direct", orchestrator.dispatch).pipe(
         Effect.catchTags({
           OrchestratorAutoRouteUnavailableError: () => {
             unrouted.set(key, undefined);
-            return Effect.as(checksDue.invalidate, false);
+            return Effect.as(checksDue.invalidate, "settled" as const);
           },
         }),
         triedAgain(run),
       );
-      return again ? (yield* currentTimeMs) + RETRY_MIN_MS : Infinity;
+      return outcome === "settled" ? Infinity : (yield* currentTimeMs) + RETRY_MIN_MS;
     });
     return Math.min(
       Infinity,

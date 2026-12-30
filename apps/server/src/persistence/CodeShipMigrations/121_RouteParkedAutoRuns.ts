@@ -1,6 +1,10 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import { patchParkedRun, readParkedRunHistory } from "../serverParkedRuns.ts";
+import {
+  patchParkedRun,
+  readChatAutoAtParking,
+  readParkedRunHistory,
+} from "../serverParkedRuns.ts";
 
 // The server used to put a queued Auto message without a valid route on hold, as if a person had
 // paused it. It now finds the route itself, but only for messages nobody holds.
@@ -10,18 +14,20 @@ export default Effect.gen(function* () {
     readonly runId: string;
     readonly threadId: string;
     readonly parentThreadId: string | null;
-    readonly auto: number | null;
+    readonly runAuto: number;
+    /** Null when the chat cannot be read. */
+    readonly chatAuto: number | null;
   }>`
     SELECT run.run_id AS "runId", run.thread_id AS "threadId",
       CASE WHEN json_valid(thread.payload_json)
         THEN json_extract(thread.payload_json, '$.lineage.parentThreadId')
       END AS "parentThreadId",
+      json_type(run.payload_json, '$.autoRoute') IS 'object'
+        OR json_extract(run.payload_json, '$.modelSelection.quotaAwareAuto') IS 1 AS "runAuto",
       CASE WHEN json_valid(thread.payload_json) THEN
-        json_type(run.payload_json, '$.autoRoute') IS 'object'
-        OR json_extract(run.payload_json, '$.modelSelection.quotaAwareAuto') IS 1
-        OR json_extract(thread.payload_json, '$.modelSelection.quotaAwareAuto') IS 1
+        json_extract(thread.payload_json, '$.modelSelection.quotaAwareAuto') IS 1
         OR json_type(thread.payload_json, '$.autoRouteOwnerRunId') IS 'text'
-      END AS auto
+      END AS "chatAuto"
     FROM orchestration_v2_projection_runs run
     JOIN orchestration_v2_projection_threads thread ON thread.thread_id = run.thread_id
     WHERE run.status = 'queued'
@@ -34,11 +40,18 @@ export default Effect.gen(function* () {
       END
   `;
   const undecided: Array<string> = [];
-  for (const { runId, threadId, parentThreadId, auto } of parked) {
+  for (const { runId, threadId, parentThreadId, runAuto, chatAuto } of parked) {
     const history = yield* readParkedRunHistory({ runId, threadId, parentThreadId });
     const asked = history?.asked?.for === "auto" ? history.asked : null;
+    // A message that names a model was on Auto only if its chat was so when the server parked it.
+    const chatWasAuto =
+      history !== null &&
+      (history.followsChat
+        ? chatAuto === 1
+        : history.parkedAt !== null &&
+          (yield* readChatAutoAtParking(threadId, history.parkedAt)) === "own");
     // An account switch of the server's own left no sign of Auto on the run or on its chat.
-    const wantsAuto = auto === 1 || (auto === 0 && asked !== null);
+    const wantsAuto = chatAuto !== null && (runAuto === 1 || asked !== null || chatWasAuto);
     const released = wantsAuto && history?.typed === false ? history.parking : null;
     if (history !== null && wantsAuto) {
       const patch = {

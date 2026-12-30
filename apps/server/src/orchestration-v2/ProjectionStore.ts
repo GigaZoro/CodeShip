@@ -1516,7 +1516,7 @@ export interface ProjectionStoreV2Shape {
   /**
    * The automatic starts under memory admission, across threads: the ones still waiting, in the
    * order they began to wait (the earlier request first when several began at once), and whether
-   * an admitted one is still on its way to its provider.
+   * an admitted one is still on its way to its provider. A page is empty only when none wait.
    */
   readonly getMemoryAdmissionQueue: (
     offset?: number,
@@ -9276,6 +9276,36 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       return runs;
     });
 
+    /**
+     * One page of a scan across chats: as many runs as asked for while the rows last, however many
+     * of them cannot be read. `read` returns the next rows after those already read.
+     */
+    const readRunPage = Effect.fn("ProjectionStore.readRunPage")(function* <
+      Row extends RunRow,
+      E,
+      R,
+    >(
+      limit: number,
+      read: (
+        wanted: number,
+        rowsRead: number,
+        last: Row | undefined,
+      ) => Effect.Effect<ReadonlyArray<Row>, E, R>,
+    ) {
+      const runs: Array<OrchestrationV2Run> = [];
+      let rowsRead = 0;
+      let last: Row | undefined;
+      for (;;) {
+        const wanted = limit - runs.length;
+        const rows = yield* read(wanted, rowsRead, last);
+        rowsRead += rows.length;
+        last = rows.at(-1);
+        runs.push(...(yield* readableRuns(rows)));
+        const more = rows.length === wanted;
+        if (!more || runs.length === limit) return { runs, rowsRead, more };
+      }
+    });
+
     /** The queued runs of every open chat that match, oldest first. A page is full while more wait. */
     const readQueuedRuns = Effect.fn("ProjectionStore.readQueuedRuns")(
       function* (
@@ -9284,18 +9314,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         options: QueuedRunsPageOptions | undefined,
       ) {
         const limit = Math.max(1, Math.min(maximum, Math.trunc(options?.limit ?? maximum)));
-        const runs: Array<OrchestrationV2Run> = [];
-        let after = options?.after && {
+        const start = options?.after && {
           requestedAt: DateTime.formatIso(options.after.requestedAt),
           ordinal: options.after.ordinal,
           runId: options.after.runId,
         };
-        for (;;) {
-          const wanted = limit - runs.length;
+        type QueuedRow = RunRow & { readonly requestedAt: string; readonly ordinal: number };
+        const page = yield* readRunPage(limit, (wanted, _rowsRead, last: QueuedRow | undefined) => {
+          const after = last ?? start;
           // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
-          const rows = yield* sql<
-            RunRow & { readonly requestedAt: string; readonly ordinal: number }
-          >`
+          return sql<QueuedRow>`
           SELECT run.payload_json, run.requested_at AS "requestedAt", run.ordinal,
             run.run_id AS "runId", run.thread_id AS "threadId"
           FROM orchestration_v2_projection_runs AS run
@@ -9313,10 +9341,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ORDER BY run.requested_at, run.ordinal, run.run_id
           LIMIT ${wanted}
         `;
-          runs.push(...(yield* readableRuns(rows)));
-          if (rows.length < wanted || runs.length === limit) return runs;
-          after = rows.at(-1);
-        }
+        });
+        return page.runs;
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -9348,7 +9374,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       function* (instanceIds: ReadonlyArray<ProviderInstanceId>) {
         if (instanceIds.length === 0) return [];
         // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
-        const rows = yield* sql<RunRow>`
+        const page = yield* readRunPage(
+          RUNS_UNDERWAY_LIMIT,
+          (wanted, rowsRead) => sql<RunRow>`
           SELECT run.payload_json, run.run_id AS "runId", run.thread_id AS "threadId"
           FROM orchestration_v2_projection_runs AS run
           JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
@@ -9357,9 +9385,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND run.provider_instance_id IN ${sql.in(instanceIds)}
             AND thread.deleted_at IS NULL
           ORDER BY run.requested_at, run.run_id
-          LIMIT ${RUNS_UNDERWAY_LIMIT}
-        `;
-        return yield* readableRuns(rows);
+          LIMIT ${wanted} OFFSET ${rowsRead}
+        `,
+        );
+        return page.runs;
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -9369,7 +9398,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         // The first status term is the recovery index's own condition, which lets SQLite read
         // only unfinished runs through that index instead of scanning every run.
         // An unreadable start comes last, so it takes no place on the page of those that wait.
-        const waitingRows = yield* sql<RunRow>`
+        const waiting = yield* readRunPage(
+          limit,
+          (wanted, rowsRead) => sql<RunRow>`
           SELECT payload_json, run_id AS "runId", thread_id AS "threadId"
           FROM orchestration_v2_projection_runs
           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
@@ -9381,20 +9412,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ORDER BY CASE WHEN json_valid(payload_json) THEN
             json_extract(payload_json, '$.memoryAdmission.waitingSince') END NULLS LAST,
             requested_at, run_id
-          LIMIT ${limit} OFFSET ${offset}
-        `;
-        const admittedRows = yield* sql<{ readonly admitted: number }>`
-          SELECT 1 AS admitted FROM orchestration_v2_projection_runs
+          LIMIT ${wanted} OFFSET ${offset + rowsRead}
+        `,
+        );
+        const admitted = yield* readRunPage(
+          1,
+          (wanted, rowsRead) => sql<RunRow>`
+          SELECT payload_json, run_id AS "runId", thread_id AS "threadId"
+          FROM orchestration_v2_projection_runs
           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND status IN ('preparing', 'starting')
             AND CASE WHEN json_valid(payload_json) THEN
               json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NOT NULL END
-          LIMIT 1
-        `;
+          ORDER BY requested_at, run_id
+          LIMIT ${wanted} OFFSET ${rowsRead}
+        `,
+        );
         return {
-          waiting: yield* readableRuns(waitingRows),
-          admittedStarting: admittedRows.length > 0,
-          nextOffset: waitingRows.length === limit ? offset + limit : undefined,
+          waiting: waiting.runs,
+          admittedStarting: admitted.runs.length > 0,
+          nextOffset: waiting.more ? offset + waiting.rowsRead : undefined,
         };
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),

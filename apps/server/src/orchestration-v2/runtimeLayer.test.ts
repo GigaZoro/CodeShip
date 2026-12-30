@@ -2621,7 +2621,7 @@ for (const scenario of [
         if (scenario === "repo-cap-auto-move") {
           // The account changed after enqueue. Its predecessor's decision cannot fund it.
           assert.equal(initial.thread.autoRouteOwnerRunId, active.id);
-          assert.isUndefined(queued.autoRoute);
+          assert.deepEqual(queued.autoRoute, autoDecision, "it shares its chat's");
           assert.equal(started?.status, "queued");
           assert.isTrue(started?.queueNeedsAutoRoute);
           assert.isTrue(started?.queueHeldByRepoCap, "it keeps its place in line for a slot");

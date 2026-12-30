@@ -25,6 +25,8 @@ interface ParkedRunHistory {
   readonly sequence: number;
   /** Whether a person typed the message. They were told to resume it, so the hold is theirs. */
   readonly typed: boolean;
+  /** Whether the message names no model of its own, so the run starts on its chat's choice. */
+  readonly followsChat: boolean;
   /**
    * Set when only the server holds the run, by its own parking. Any other hold stays: a Stop, a
    * failure or a person's own Auto choice leaves the same two flags.
@@ -205,9 +207,14 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
   `;
   const last = events.at(-1);
   if (last === undefined || events.some((event) => event.payload === null)) return null;
-  const [message] = yield* sql<{ readonly typed: number }>`
+  const [message] = yield* sql<{ readonly typed: number; readonly followsChat: number }>`
     SELECT json_extract(payload_json, '$.createdBy') IS 'user'
-      AND json_type(payload_json, '$.scheduledTaskId') IS NOT 'text' AS typed
+      AND json_type(payload_json, '$.scheduledTaskId') IS NOT 'text' AS typed,
+      json_extract(payload_json, '$.followsThreadSelection') IS 1
+      OR json_type(payload_json, '$.delegatedCompletion') IS 'object'
+      OR (json_extract(payload_json, '$.notification.source.kind') IS 'monitor'
+        AND NOT (json_extract(payload_json, '$.createdBy') IS 'agent'
+          AND json_extract(payload_json, '$.creationSource') IS 'provider')) AS "followsChat"
     FROM orchestration_v2_projection_messages
     WHERE message_id = ${last.messageId} AND json_valid(payload_json)
   `;
@@ -229,6 +236,7 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
   return {
     sequence: last.sequence,
     typed: message.typed === 1,
+    followsChat: message.followsChat === 1,
     parking: parked && stops.length === 0 ? { fromRepoLine: before?.repoCap === 1 } : null,
     parkedAt:
       events.findLast((event, index) => parkedByServer(events[index - 1], event))?.sequence ?? null,
@@ -236,26 +244,30 @@ export const readParkedRunHistory = Effect.fn("persistence.readParkedRunHistory"
   } satisfies ParkedRunHistory;
 });
 
-/**
- * Whether a run parked at this event was in a chat that counted as Auto only for the run of another
- * chat, which it had copied. Read from the event before, since a later pick for the chat drops it.
- */
-export const parkedForInheritedRoute = Effect.fn("persistence.parkedForInheritedRoute")(function* (
+/** Why a chat counted as Auto: by its own choice, or only for the run of another chat that it had
+ * copied. Unknown when what is left of its history does not tell. */
+type ChatAuto = "own" | "inherited" | "none" | "unknown";
+
+/** How a chat stood to Auto when its run was parked at this event. Its later choices say nothing
+ * about a run that was already waiting. */
+export const readChatAutoAtParking = Effect.fn("persistence.readChatAutoAtParking")(function* (
   threadId: string,
   parkedAt: number,
 ) {
   const sql = yield* SqlClient.SqlClient;
   // Only an event with the whole thread tells. An unreadable one may be it, and so proves nothing.
-  const [chat] = yield* sql<{ readonly inherited: number | null }>`
-    SELECT CASE WHEN json_valid(event.payload_json) THEN
-      json_type(event.payload_json, '$.autoRouteOwnerRunId') IS 'text'
-      AND json_extract(event.payload_json, '$.modelSelection.quotaAwareAuto') IS NOT 1
-      AND NOT EXISTS (
+  const [chat] = yield* sql<{ readonly auto: ChatAuto }>`
+    SELECT CASE
+      WHEN NOT json_valid(event.payload_json) THEN 'unknown'
+      WHEN json_extract(event.payload_json, '$.modelSelection.quotaAwareAuto') IS 1 THEN 'own'
+      WHEN json_type(event.payload_json, '$.autoRouteOwnerRunId') IS NOT 'text' THEN 'none'
+      WHEN EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs owner
         WHERE owner.run_id = json_extract(event.payload_json, '$.autoRouteOwnerRunId')
           AND owner.thread_id = ${threadId}
-      )
-    END AS inherited
+      ) THEN 'own'
+      ELSE 'inherited'
+    END AS auto
     FROM orchestration_events event
     WHERE event.aggregate_kind = 'thread' AND event.stream_id = ${threadId}
       AND event.event_type LIKE 'thread.%' AND +event.application_event_version = 2
@@ -265,7 +277,7 @@ export const parkedForInheritedRoute = Effect.fn("persistence.parkedForInherited
     ORDER BY event.sequence DESC
     LIMIT 1
   `;
-  return chat?.inherited === 1;
+  return chat?.auto ?? "unknown";
 });
 
 /** Changes a parked run in its row and in its newest event. A null removes the field. */
