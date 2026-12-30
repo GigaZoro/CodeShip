@@ -247,6 +247,7 @@ import * as CloudHttp from "./cloud/http.ts";
 import * as MachineRestartHold from "./cloud/machineRestartHold.ts";
 import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
+import * as LandingReview from "./peer/LandingReview.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
 import { layerUpdateShutdownState, pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
@@ -1178,6 +1179,11 @@ const layerMakeRoutes = Layer.mergeAll(
     GuestHttp.layer,
     ThreadPageCheckAccessHttp.layer,
     LinkThreadHttp.layer,
+    LinkThreadHttp.landingReviewRoute.pipe(
+      Layer.provide(LandingReview.layer),
+      Layer.provide(RuntimeLayer.layerProjectService),
+      Layer.provide(ProcessRunner.layer),
+    ),
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,

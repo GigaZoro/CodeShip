@@ -4,12 +4,16 @@ import { OrchestratorMcpSharedTaskActivityResult } from "@t3tools/contracts/orch
 import {
   LINKED_ENVIRONMENTS_SETTINGS_PATH,
   PEER_LINK_AGENTS_ONLY_NOTE,
+  PEER_LANDING_REVIEW_ROUTE,
+  PeerLandingDecision,
+  PeerLandingReview,
   peerLinkAccessAllowsLinkBack,
   PeerLinkError,
   peerLinkFailureKind,
   type PeerLinkResult,
   type PeerLinkSummary,
 } from "@t3tools/contracts/peerLink";
+import * as ByteSize from "effect/ByteSize";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,6 +30,12 @@ import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import {
+  HttpClient,
+  HttpClientRequest,
+  HttpClientResponse,
+  HttpIncomingMessage,
+} from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -491,6 +501,52 @@ const environmentTaskStatusCommand = Command.make("task-status", {
   ),
 );
 
+const environmentLandingReviewCommand = Command.make("landing-review", {
+  ...authLocationFlags,
+  request: Argument.String("request").pipe(
+    Argument.withSchema(Schema.fromJsonString(PeerLandingReview)),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Check one proposed main update with the linked environment that ran its review.",
+  ),
+  Command.withHandler((flags) =>
+    runWithPeerLinks(
+      flags,
+      (links) =>
+        Effect.gen(function* () {
+          if (!(yield* links.enabled))
+            return yield* new EnvironmentLinkUsageError({
+              detail: PeerLinks.LINKED_ENVIRONMENTS_OFF,
+            });
+          const peer = yield* links.resolve(flags.request.origin);
+          const client = yield* HttpClient.HttpClient;
+          const answer = yield* client
+            .execute(
+              HttpClientRequest.post(peer.url + PEER_LANDING_REVIEW_ROUTE).pipe(
+                HttpClientRequest.bearerToken(peer.token),
+                HttpClientRequest.bodyJsonUnsafe(flags.request),
+              ),
+            )
+            .pipe(
+              Effect.flatMap(HttpClientResponse.filterStatusOk),
+              Effect.flatMap(HttpClientResponse.schemaBodyJson(PeerLandingDecision)),
+              Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(16384)),
+              Effect.timeout("20 seconds"),
+              Effect.mapError(
+                () =>
+                  new EnvironmentLinkUsageError({
+                    detail: "The linked review service did not answer.",
+                  }),
+              ),
+            );
+          yield* Console.log(JSON.stringify(answer));
+        }).pipe(Effect.provide(FetchHttpClient.layer)),
+      { quietLogs: true },
+    ),
+  ),
+);
+
 const environmentUnlinkCommand = Command.make("unlink", {
   ...authLocationFlags,
   environmentId: Argument.String("environment-id").pipe(
@@ -524,6 +580,7 @@ export const environmentCommand = Command.make("environment").pipe(
     environmentLinkCommand,
     environmentListCommand,
     environmentTaskStatusCommand,
+    environmentLandingReviewCommand,
     environmentUnlinkCommand,
   ]),
 );

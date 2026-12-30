@@ -293,7 +293,7 @@ One atomic push then moves main and deletes the lease (and any candidate ref), a
 
 ### Approval for the candidate
 
-Record the independent review with the landing machine's `~/.agents/tools/review-receipt.mjs record` before landing.
+Record the independent review with `~/.agents/tools/review-receipt.mjs record` on the machine that dispatched the reviewer.
 Use the reviewed commit and its full diff base. For a work item, include `AB#<id>` in the commit subject and pass the same ID with `--item`.
 Only first-parent subjects identify the stack’s items. The review still covers the full diff, including merged code.
 One review of the entire stack under one of its items covers the stack. For work without an item, omit `--item` for a commit-scoped receipt.
@@ -301,10 +301,12 @@ The managed repository requires approval even when the candidate omits the item 
 
 The lander checks approval before queuing unless a finalizer can supply it under the turn.
 It always checks the final candidate after validation and the pre-push hook checks Git's proposed update again.
-Both use the shared receipt verifier on the publishing host, including when a cached check passed or a custom finalizer ran.
+For offload, keep the reviewing environment online and linked from the publishing host.
+Both need a CodeShip version that supports linked review decisions and the shared receipt verifier.
+The host asks that environment for a fresh decision each time, including after a cached check or a custom finalizer.
 If main advanced, the verifier must prove the rebase identical before approval can carry over. The rebased tree still needs its own checks.
-On `review-failed`, check the receipt on that host. If the change differs, have the new candidate reviewed.
-For offload, the host needs the reviewed Git objects and receipt. Use `land --local` when only the submitting machine has them.
+On `review-failed`, check the reported cause, the link and the original review.
+If the change differs, have the new candidate reviewed.
 
 ### Checks before the wait
 
