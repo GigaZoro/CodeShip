@@ -217,7 +217,7 @@ export const PeerLandingReview = Schema.Struct({
   reviewer: reviewId,
   round: Schema.Int.check(Schema.isGreaterThan(0)),
   dispatchRound: Schema.Int.check(Schema.isGreaterThan(0)),
-  item: Schema.NullOr(Schema.String.check(Schema.isPattern(/^AB#[1-9]\d*$/))),
+  item: Schema.String.check(Schema.isPattern(/^(?:AB#[1-9]\d*|commit:[a-f0-9]{7,64})$/)),
   base: objectId,
   reviewBase: objectId,
   head: objectId,
