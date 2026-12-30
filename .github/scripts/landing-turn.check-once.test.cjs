@@ -59,6 +59,34 @@ const PASSED = { status: "passed", url: null };
 const UNANSWERED = { status: "none", url: null, reason: "skipped" };
 const REJECTED = { status: "failed", url: null, failures: [] };
 
+test("AB#8927: a pass that expires after it made a slot unnecessary is not reported as a failed check", async (t) => {
+  const { root, clone, git, commit } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = clone("lander");
+  const base = git(cwd, "rev-parse", "HEAD");
+  commit(cwd, "topic.txt");
+  const tree = git(cwd, "rev-parse", "HEAD^{tree}");
+  const file = path.join(cwd, ".git/t3-check-changed/passed", `${tree}.${base}`);
+  recordPass(cwd, tree, base);
+  const expired = JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), passedAt: 1 });
+  const readFile = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (name, ...rest) => {
+    if (name === file && reads++ === 0) {
+      const pass = readFile(name, ...rest);
+      fs.writeFileSync(file, expired);
+      return pass;
+    }
+    return readFile(name, ...rest);
+  });
+  const result = await land({
+    cwd,
+    remote: "origin",
+    check: () => assert.fail("repeated the review check"),
+  });
+  assert.equal(result.status, "landed");
+});
+
 /** A check that always passes and lists what it was asked to check, as `<tree> <base>`. */
 function listingCheck(git, onCheck = () => {}) {
   const checked = [];

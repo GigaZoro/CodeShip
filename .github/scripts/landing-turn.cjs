@@ -4990,7 +4990,8 @@ async function runLanding(
         let preWaitPassed;
         try {
           preWaitPassed = await checkOnce("preWait", tipTree, checked, () => {
-            if (!preSlot) return false;
+            // No slot was reserved because this tree's pass was read just before; it may have expired since.
+            if (!preSlot) return true;
             return record.time("preWaitCheck", () =>
               runInCheckoutSlot(
                 preSlot,
