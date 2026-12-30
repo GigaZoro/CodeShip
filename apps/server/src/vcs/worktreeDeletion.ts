@@ -21,8 +21,10 @@ import { allCompleted, verifySavedPair, type SavedCopy } from "../workspace/work
 import { foldedWorkspacePath, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
+  isRemadeByGit,
   isRemadeInWorktree,
-  REMADE_SETTING,
+  isSharedIndex,
+  SPARSE_SETTING,
   unfinishedOperationReason,
 } from "./gitAdministration.ts";
 
@@ -106,12 +108,15 @@ interface Entry {
   readonly directory: boolean;
   readonly link: boolean;
   readonly stamp: string;
+  readonly mtimeNs: bigint;
   readonly ctimeNs: bigint;
   readonly nlink: bigint;
   /** A folder that nothing can be deleted from until somebody changes that. */
   readonly readOnly: boolean;
   /** Only an install explains this file, and the next setup makes it again. */
   rebuildable: boolean;
+  /** Git sets the times of this file when it only reads it. */
+  touchedByReads: boolean;
 }
 /** Every entry by its path in the folder, `""` for the folder itself. Parents come first. */
 type Inventory = ReadonlyMap<string, Entry>;
@@ -135,16 +140,13 @@ const entryOf = (relative: string, stat: NodeFS.BigIntStats): Entry => ({
   directory: stat.isDirectory(),
   link: stat.isSymbolicLink(),
   // Deleting a child changes its folder's times and size, but not which folder it is.
-  stamp: [
-    stat.dev,
-    stat.ino,
-    stat.mode,
-    ...(stat.isDirectory() ? [] : [stat.size, stat.mtimeNs]),
-  ].join("/"),
+  stamp: [stat.dev, stat.ino, stat.mode, ...(stat.isDirectory() ? [] : [stat.size])].join("/"),
+  mtimeNs: stat.mtimeNs,
   ctimeNs: stat.ctimeNs,
   nlink: stat.nlink,
   readOnly: stat.isDirectory() && (stat.mode & 0o200n) === 0n,
   rebuildable: false,
+  touchedByReads: false,
 });
 const look = async (root: string, relative: string) => {
   const stat = await lstat(NodePath.join(root, relative)).catch(absent);
@@ -160,9 +162,16 @@ const unchanged = (before: Entry, now: Entry | undefined) =>
   now !== undefined &&
   now.stamp === before.stamp &&
   (before.directory ||
-    now.ctimeNs === before.ctimeNs ||
-    now.nlink !== before.nlink ||
-    (before.rebuildable && now.nlink > 1n));
+    before.touchedByReads ||
+    (now.mtimeNs === before.mtimeNs &&
+      (now.ctimeNs === before.ctimeNs ||
+        now.nlink !== before.nlink ||
+        (before.rebuildable && now.nlink > 1n))));
+
+/** For an entry of a folder that belongs to Git. */
+const markGitFile = (entry: Entry) => {
+  entry.touchedByReads = isSharedIndex(NodePath.posix.basename(entry.relative));
+};
 
 /** Settles only when no task is running any more, so nothing moves back under a running one. */
 const eachOf = async <T>(
@@ -363,28 +372,33 @@ const requireNoPrivateData = Effect.fnUntraced(function* (
   const refuse = (reason: string) => new Refusal({ reason });
   const only = (what: string, name: string) =>
     refuse(`has Git ${what} that only this checkout holds (${name})`);
-  const operation = unfinishedOperationReason(listed);
+  const git = gitAt(input, root);
+  const hasRefTable = listed.has("reftable");
+  // A table shows no names, and `*` stands for the refs that would be files beside `HEAD`.
+  const refs = hasRefTable
+    ? (yield* git([
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)",
+        "*",
+        "refs/worktree",
+        "refs/bisect",
+        "refs/rewritten",
+      ]))
+        .split("\n")
+        .filter(Boolean)
+    : [];
+  const operation = unfinishedOperationReason(new Set([...listed.keys(), ...refs]));
   if (operation !== null) return yield* refuse(operation);
   const settings = "config.worktree";
-  const hasRefTable = listed.has("reftable");
   for (const [name, { directory, link }] of listed) {
     if (directory || link || name === settings || isRemadeInWorktree(name)) continue;
     // Git puts this file where other tools look for refs.
     if (hasRefTable && name === "refs/heads") continue;
     return yield* only("data", name);
   }
-  const git = gitAt(input, root);
-  if (hasRefTable) {
-    const refs = yield* git([
-      "for-each-ref",
-      "--count=1",
-      "--format=%(refname)",
-      "refs/worktree",
-      "refs/bisect",
-      "refs/rewritten",
-    ]);
-    if (refs !== "") return yield* only("data", gitOutputLine(refs));
-  }
+  const ownRef = refs.find((name) => !isRemadeByGit(name));
+  if (ownRef !== undefined) return yield* only("data", ownRef);
   if (!listed.has(settings)) return;
   const settingsOf = (folder: string) =>
     git(["config", "--file", NodePath.join(folder, settings), "--list", "-z"]).pipe(
@@ -392,7 +406,7 @@ const requireNoPrivateData = Effect.fnUntraced(function* (
     );
   const nameOf = (setting: string) => setting.split("\n", 1)[0]!;
   const own = (yield* settingsOf(metadata)).filter(
-    (setting) => !REMADE_SETTING.test(nameOf(setting)),
+    (setting) => !SPARSE_SETTING.test(nameOf(setting)),
   );
   if (own.length === 0) return;
   // `git worktree add` copies the settings of the main checkout.
@@ -460,6 +474,7 @@ const explainEntries = (
   for (const entry of entries.values()) {
     const { relative } = entry;
     if (metadata.has(parentOf(relative))) metadata.add(relative);
+    if (metadata.has(relative)) markGitFile(entry);
     // A folder goes only once it is empty, and a link holds no data of its own.
     if (entry.directory || entry.link) continue;
     if (metadata.has(relative) || saved.has(relative) || setupResults.has(relative)) continue;
@@ -603,10 +618,12 @@ const moveBack = Effect.fnUntraced(function* (record: RemovalRecord) {
       const moved: Array<RemovalRecord["moves"][number]> = [];
       // The metadata alone at its place would look like a worktree whose checkout was deleted.
       for (const move of record.moves.toReversed()) {
-        if (!(await isThere(record, move.to))) continue;
-        if ((await identityOf(move.to)) !== move.identity)
-          throw checkError(`'${move.to}' is not the folder that was moved`);
-        moved.push(move);
+        if (await isThere(record, move.to)) {
+          if ((await identityOf(move.to)) !== move.identity)
+            throw checkError(`'${move.to}' is not the folder that was moved`);
+          moved.push(move);
+        } else if ((await identityOf(move.from).catch(absent)) !== move.identity)
+          throw checkError(`the folder from '${move.from}' is neither there nor at '${move.to}'`);
       }
       // Git gives the place of missing metadata to a new worktree. A checkout that moved back
       // without its own would be on the branch of that one.
@@ -781,7 +798,10 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
       ),
     );
     const metadataEntries = yield* settled((signal) =>
-      listEntries(metadata, signal, refuseReadOnly(inMetadata)),
+      listEntries(metadata, signal, (entry) => {
+        refuseReadOnly(inMetadata)(entry);
+        markGitFile(entry);
+      }),
     );
     yield* requireRegistration(input, root, folders, metadataEntries);
     yield* requireNoPrivateData(input, root, folders, metadataEntries);

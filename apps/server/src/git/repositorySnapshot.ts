@@ -33,7 +33,8 @@ const REMOTE_KEY = /^remote\.(.+)\.(?:url|fetch|pushurl)$/u;
 
 const REMOTE_URL_KEY = /^remote\.(.+)\.url$/u;
 
-function parseConfigList(stdout: string): Array<readonly [string, string]> {
+/** Reads the output of `git config --list -z`. */
+export function parseConfigList(stdout: string): Array<readonly [string, string]> {
   const entries: Array<readonly [string, string]> = [];
   for (const entry of stdout.split("\u0000")) {
     if (entry.length === 0) continue;
