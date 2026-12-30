@@ -1,7 +1,29 @@
 import * as Effect from "effect/Effect";
-import { vi } from "vite-plus/test";
+import { afterEach, vi } from "vite-plus/test";
 
 import { type BeginStart, windowsStartTurns } from "../processStartTurns.ts";
+
+/**
+ * Waits until the starts that asked for a turn by now are over. A start is reported before it gives
+ * its turn back. Fails when one keeps it.
+ */
+export const startsOver = Effect.promise(
+  () =>
+    new Promise<void>((resolve) => {
+      windowsStartTurns.take(() => {
+        resolve();
+        return undefined;
+      });
+    }),
+).pipe(
+  Effect.timeoutOrElse({
+    duration: "30 seconds",
+    orElse: () => Effect.die(new Error("A process start still holds the turn of the next one.")),
+  }),
+);
+
+// The tests of a file share the turns, so the next test would wait for a start that this one left.
+afterEach(() => Effect.runPromise(startsOver));
 
 /** Holds the turn as a start on another thread does, until the scope ends or the answer is called. */
 export const startElsewhere = Effect.acquireRelease(

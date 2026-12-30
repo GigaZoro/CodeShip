@@ -18,6 +18,7 @@ import {
   afterMessages,
   pausedStartLimit,
   startElsewhere,
+  startsOver,
 } from "@t3tools/shared/testing/processStarts";
 import { WindowsJobHost } from "@t3tools/shared/windowsJob";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
@@ -1474,6 +1475,7 @@ describe("windowsStartTurns", () => {
       if (stop === "hangs") yield* begun;
       if (stop === "does not end") {
         yield* Effect.promise(() => started.promise);
+        yield* startsOver;
         const endLater = yield* startElsewhere;
         yield* pass(59);
         assert.equal(report.mock.calls.length, 0);
@@ -1494,24 +1496,20 @@ describe("windowsStartTurns", () => {
     Effect.gen(function* () {
       const pool = new SpawnWorker.__testing.SpawnWorkerPool("win32");
       yield* Effect.addFinalizer(() => Effect.sync(() => pool.close()));
-      // Its turn, and so its thread, can come after a start that an earlier test left under way.
-      yield* Effect.acquireUseRelease(
+      const refused = yield* Effect.acquireUseRelease(
         Effect.sync(() => {
           threads.refused = true;
         }),
-        () =>
-          Effect.promise(async () => {
-            const refused = pool.spawn(process.execPath, ["-e", ""], { stdio: "pipe" });
-            const closed = new Promise((resolve) => refused.once("close", resolve));
-            const [error] = await NodeEvents.EventEmitter.once(refused, "error");
-            assert.include(String(error), "No thread for a worker");
-            await closed;
-          }),
+        () => Effect.sync(() => pool.spawn(process.execPath, ["-e", ""], { stdio: "pipe" })),
         () =>
           Effect.sync(() => {
             threads.refused = false;
           }),
       );
+      const closed = new Promise((resolve) => refused.once("close", resolve));
+      const [error] = yield* Effect.promise(() => NodeEvents.EventEmitter.once(refused, "error"));
+      assert.include(String(error), "No thread for a worker");
+      yield* Effect.promise(() => closed);
 
       const next = pool.spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
       const [code] = yield* Effect.promise(() => NodeEvents.EventEmitter.once(next, "exit"));

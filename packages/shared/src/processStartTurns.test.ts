@@ -2,6 +2,7 @@ import * as NodeEvents from "node:events";
 import * as NodeWorkerThreads from "node:worker_threads";
 
 import { assert, describe, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -9,8 +10,18 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
-import { type BeginStart, sleepOutsideStarts, StartTurns } from "./processStartTurns.ts";
-import { afterMessages, pausedStartLimit, startElsewhere } from "./testing/processStarts.ts";
+import {
+  type BeginStart,
+  sleepOutsideStarts,
+  StartTurns,
+  windowsStartTurns,
+} from "./processStartTurns.ts";
+import {
+  afterMessages,
+  pausedStartLimit,
+  startElsewhere,
+  startsOver,
+} from "./testing/processStarts.ts";
 
 describe("StartTurns", () => {
   /** Has starts ask for a turn, and tells which began and which hung. */
@@ -164,6 +175,33 @@ describe("sleepOutsideStarts", () => {
       });
 
       assert.equal(yield* Fiber.join(outcome), "answered");
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("startsOver", () => {
+  // Each leaves a start that ends later, so in any order the second would find the first's.
+  it.live.each(["first", "second"])("the %s of two tests finds no start of the other", () =>
+    Effect.gen(function* () {
+      assert.isTrue(windowsStartTurns.idle);
+      const begin: BeginStart = () => () => {};
+      windowsStartTurns.take(begin);
+      const end = Effect.sync(() => windowsStartTurns.end(begin));
+      yield* Effect.forkDetach(Effect.andThen(afterMessages, end));
+    }),
+  );
+
+  it.effect("fails when a start keeps its turn", () =>
+    Effect.gen(function* () {
+      yield* startElsewhere;
+      const waiting = yield* Effect.forkScoped(Effect.sandbox(startsOver), {
+        startImmediately: true,
+      });
+
+      yield* TestClock.adjust("30 seconds");
+
+      const cause = yield* Effect.flip(Fiber.join(waiting));
+      assert.include(String(Cause.squash(cause)), "still holds the turn");
     }).pipe(Effect.scoped),
   );
 });

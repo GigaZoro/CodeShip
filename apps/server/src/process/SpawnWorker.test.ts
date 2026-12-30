@@ -22,6 +22,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { startsOver } from "@t3tools/shared/testing/processStarts";
 
 import * as SpawnWorker from "./SpawnWorker.ts";
 
@@ -57,17 +58,6 @@ const refuseThreads = () => {
   } as unknown as typeof Worker);
   return { [Symbol.dispose]: () => set(Worker) };
 };
-/** Ends once no start of `pool` is under way on Windows, so the next one gets its launcher at once. */
-const startsOver = (pool: InstanceType<typeof SpawnWorker.__testing.SpawnWorkerPool>) =>
-  Effect.promise(
-    () =>
-      new Promise<void>((resolve) =>
-        pool.turns.take(() => {
-          resolve();
-          return undefined;
-        }),
-      ),
-  );
 const node = (script: string, args: ReadonlyArray<string> = [], options = {}) =>
   ChildProcess.make(process.execPath, ["-e", script, ...args], options);
 
@@ -215,7 +205,7 @@ describe("SpawnWorker", () => {
           ],
           ["closes", process.execPath, ["-e", ""], ["close 0 null, output done", "write EPIPE"]],
         ] as const) {
-          yield* startsOver(pool);
+          yield* startsOver;
           const child = pool.spawn(command, args, { stdio: ["pipe", "pipe", "pipe", "pipe"] });
           const output = NodeStreamPromises.finished(child.stdout!.resume());
           const extra = child.stdio[3] as NodeStream.Duplex;
@@ -271,7 +261,7 @@ describe("SpawnWorker", () => {
           ["none, ending after the exit", outlived, [1, null]],
         ] as const) {
           const pool = new SpawnWorker.__testing.SpawnWorkerPool("win32");
-          yield* startsOver(pool);
+          yield* startsOver;
           const child = pool.spawn(process.execPath, ["-e", script], {
             stdio: ["pipe", "pipe", "pipe"],
           });
@@ -631,7 +621,7 @@ describe("SpawnWorker", () => {
         located.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
         yield* Effect.promise(() => new Promise((resolve) => located.once("close", resolve)));
         expect(output).toBe(cwd);
-        yield* startsOver(located.pool);
+        yield* startsOver;
         const quiet = SpawnWorker.spawnPiped(
           process.execPath,
           ["-e", "process.stdin.resume()"],
@@ -674,7 +664,7 @@ describe("SpawnWorker", () => {
         );
         expect([sent(), listeners()]).toEqual([1, 0]);
         const { pool } = failed;
-        yield* startsOver(pool);
+        yield* startsOver;
         const unreadable = yield* Effect.abortSignal;
         Object.defineProperty(unreadable, "aborted", {
           get: () => {
