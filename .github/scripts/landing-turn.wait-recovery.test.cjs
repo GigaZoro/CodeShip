@@ -28,6 +28,57 @@ function failReads(root, clone, git) {
   return { fail, restart, count: () => fs.readFileSync(file("log"), "utf8").length };
 }
 
+const { readPastFailures, RemoteFailure } = require("./landing-turn.cjs").testing;
+
+test("AB#18406: stalled reads share one awake deadline and late success fails", async () => {
+  let time = 0;
+  let calls = 0;
+  await assert.rejects(
+    readPastFailures(
+      (limit = FAILING_MS) => {
+        calls++;
+        time += limit;
+        if (time >= FAILING_MS) return "late";
+        throw new RemoteFailure("stall");
+      },
+      { awakeClock: () => time, pollMs: 0 },
+    ),
+    /stall|deadline/,
+  );
+  assert.ok(calls >= 3);
+  assert.equal(time, FAILING_MS);
+});
+
+test("AB#18406: abort during a pause starts no further read", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  await assert.rejects(
+    readPastFailures(
+      () => {
+        calls++;
+        setImmediate(() => controller.abort(new Error("lost turn")));
+        throw new RemoteFailure("stall");
+      },
+      { signal: controller.signal },
+    ),
+    /lost turn/,
+  );
+  assert.equal(calls, 1);
+});
+
+test("AB#18406: the first main fetch can fail once", async (t) => {
+  const { root, git, clone, commit } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = clone("first");
+  commit(cwd, "first.txt");
+  failReads(root, cwd, git).fail(1, 1);
+  assert.equal(
+    (await land({ cwd, remote: "origin", failingMs: FAILING_MS, pollMs: 1, check: () => true }))
+      .status,
+    "landed",
+  );
+});
+
 test("AB#18406: a landing survives any one failed read of origin under its turn", async () => {
   const { root, origin, git, clone, commit } = setup();
   try {
@@ -76,14 +127,14 @@ test("AB#18406: origin that keeps failing under the turn ends the landing, which
       land({
         cwd: lander,
         remote: "origin",
-        failingMs: 4,
+        failingMs: 4 * 60_000,
         pollMs: 1,
         // Origin answers again once the landing gave up on it, so that the release is what is seen last.
         awakeClock: () => {
           if (failingTicks === null) return 0;
           failingTicks += 1;
           if (failingTicks > 5) reads.fail(0, 0);
-          return failingTicks;
+          return failingTicks * 60_000;
         },
         every: () => {
           reads.restart();
@@ -117,7 +168,7 @@ test("AB#18406: a push whose answer was lost counts as landed although the read 
     const result = await land({
       cwd: lander,
       remote: "origin",
-      failingMs: 3,
+      failingMs: FAILING_MS,
       pollMs: 1,
       awakeClock: () => (lost?.cuts().length ? (ticks += 1) : 0),
       every: () => () => {},

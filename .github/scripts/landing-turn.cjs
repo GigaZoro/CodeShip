@@ -388,7 +388,14 @@ async function gitAsync(
 async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal }) {
   const started = awakeClock();
   for (;;) {
-    const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
+    const remaining = timeoutMs - (awakeClock() - started);
+    if (remaining <= 0) throw new RemoteFailure(`git ${args[0]} failed: deadline expired`);
+    const result = await gitAsync(cwd, args, {
+      timeoutMs: remaining,
+      after,
+      signal,
+      allowFailure: true,
+    });
     if (result.ok) return result;
     if (!result.timedOut || awakeClock() - started >= timeoutMs) {
       throw new RemoteFailure(`git ${args[0]} failed: ${result.stderr}`);
@@ -424,16 +431,26 @@ async function readPastFailures(
   read,
   { failingMs = FAILING_MS, pollMs = POLL_MS, awakeClock = awakeNow, signal },
 ) {
-  const started = awakeClock();
-  for (let first = true; ; first = false) {
+  const deadline = awakeClock() + failingMs;
+  let failure;
+  for (;;) {
+    signal?.throwIfAborted();
+    if (failingMs === 0) return read(Infinity);
+    const left = deadline - awakeClock();
+    if (left <= 0) throw failure ?? new RemoteFailure("Origin read deadline expired");
     try {
-      return await read();
+      const result = await read(Math.min(LEASE_CALL_MS, left));
+      signal?.throwIfAborted();
+      if (awakeClock() < deadline) return result;
+      throw new RemoteFailure("Origin read deadline expired");
     } catch (error) {
-      const spent = signal?.aborted || awakeClock() - started >= failingMs;
-      if (!(error instanceof RemoteFailure) || spent) throw error;
-      if (first) process.stderr.write(`landing: ${error.message}\nTrying again.\n`);
+      signal?.throwIfAborted();
+      const remaining = deadline - awakeClock();
+      if (!(error instanceof RemoteFailure) || remaining <= 0) throw error;
+      if (!failure) process.stderr.write(`landing: ${error.message}\nTrying again.\n`);
+      failure = error;
+      await sleepAbortable(Math.min(pollMs, remaining), signal);
     }
-    await sleepAbortable(pollMs, signal);
   }
 }
 
@@ -1358,12 +1375,25 @@ async function runWithTurn(
   const mainHolds = async (branch, candidate) => {
     const ref = `refs/heads/${branch}`;
     const patience = { failingMs: options.failingMs, pollMs: options.pollMs, awakeClock };
-    const refs = await readPastFailures(() => remoteRefsAsync(options, [ref]), patience);
+    const refs = await readPastFailures(
+      (limit) =>
+        remoteRefsAsync({ ...options, callMs: Math.min(options.callMs ?? LEASE_CALL_MS, limit) }, [
+          ref,
+        ]),
+      patience,
+    );
     const tip = refs.get(ref) ?? null;
     if (tip === null || tip === candidate) return tip === candidate;
     const fetchTip = [...FETCH_OBJECTS, options.remote, tip];
-    const call = { timeoutMs: mainCallMs, awakeClock, after };
-    await readPastFailures(() => fetchAwake(options.cwd, fetchTip, call), patience);
+    await readPastFailures(
+      (limit) =>
+        fetchAwake(options.cwd, fetchTip, {
+          timeoutMs: Math.min(mainCallMs, limit),
+          awakeClock,
+          after,
+        }),
+      patience,
+    );
     const ancestry = ["merge-base", "--is-ancestor", candidate, tip];
     const { status, stderr } = await gitAsync(options.cwd, ancestry, { allowFailure: true });
     if (status === 0 || status === 1) return status === 0;
@@ -1735,14 +1765,26 @@ async function syncLeaseRefusalAsync(lease, held, { base, head, now, signal, cac
  * the push's `{ localSha, remoteRef, remoteSha }`. The hook cannot see `--atomic`, and GitHub runs no hook of the
  * repository's own, so a push that names both refs without it passes; `land` pushes them atomically.
  */
-function verifyPush({ cwd, remote, env = process.env, updates, now = Date.now }) {
+function verifyPush(options) {
+  // At most three reads per verification (refs and both holders), even if every call stalls.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return verifyLease(options);
+    } catch (error) {
+      if (!(error instanceof RemoteFailure) || attempt >= 3) throw error;
+      sleepSync(1000);
+    }
+  }
+}
+
+function verifyLease({ cwd, remote, env = process.env, updates, now = Date.now }) {
   const main = updates.find(({ remoteRef }) => remoteRef === "refs/heads/main");
   if (main === undefined) return;
   const givesBack = updates.some(
     ({ localSha, remoteRef }) => remoteRef === LEASE_REF && /^0+$/.test(localSha),
   );
   const turn = OBJECT_ID.test(env[TURN_ENV] ?? "") ? env[TURN_ENV] : null;
-  const lease = { cwd, remote };
+  const lease = { cwd, remote, callMs: LEASE_CALL_MS / 3 };
   // One listing answers for the turn and the sync lease, so a push costs no call more while no sync holds one.
   const refs = givesBack && turn ? remoteRefs(lease, [LEASE_REF, SYNC_LEASE_REF]) : new Map();
   const held = refs.get(LEASE_REF) ?? null;
@@ -4413,7 +4455,7 @@ async function runLanding(
   // watchers survive brief origin blips; under-turn, at-push, and wait polls stay strict (`"throw"`).
   const readSyncLease = async (
     base,
-    { signal, includeBranch = false, onRemoteFailure = "throw" } = {},
+    { signal, includeBranch = false, onRemoteFailure = "throw", limit = Infinity } = {},
   ) => {
     if (signal?.aborted) return { refusal: null, branchSha: null, readOk: false };
     const wantSync = branch === "main";
@@ -4422,9 +4464,15 @@ async function runLanding(
       ...(wantSync ? [SYNC_LEASE_REF] : []),
     ];
     if (wantedRefs.length === 0) return { refusal: null, branchSha: null, readOk: true };
+    const deadline = awakeClock() + limit;
+    const boundedLease = () => {
+      const callMs = Math.min(lease.callMs ?? LEASE_CALL_MS, deadline - awakeClock());
+      if (callMs <= 0) throw new RemoteFailure("Sync lease read deadline expired");
+      return { ...lease, callMs };
+    };
     let refs;
     try {
-      refs = await remoteRefsAsync(lease, wantedRefs, { signal });
+      refs = await remoteRefsAsync(boundedLease(), wantedRefs, { signal });
     } catch (error) {
       if (onRemoteFailure === "ignore" && error instanceof RemoteFailure) {
         return { refusal: null, branchSha: null, readOk: false };
@@ -4436,7 +4484,7 @@ async function runLanding(
     const syncSha = wantSync ? (refs.get(SYNC_LEASE_REF) ?? null) : null;
     if (syncSha === null) return { refusal: null, branchSha, readOk: true };
     try {
-      const refusal = await syncLeaseRefusalAsync(lease, syncSha, {
+      const refusal = await syncLeaseRefusalAsync(boundedLease(), syncSha, {
         base,
         head: tip,
         now: clockNow,
@@ -4459,9 +4507,20 @@ async function runLanding(
   const patience = { failingMs, pollMs: rest.pollMs, awakeClock };
   // For the reads under the turn and at the push, which must be answered.
   const checkSyncLeaseUnderTurn = (base, signal) =>
-    readPastFailures(() => checkSyncLeaseAsync(base, { signal }), { ...patience, signal });
+    readPastFailures((limit) => checkSyncLeaseAsync(base, { signal, limit }), {
+      ...patience,
+      signal,
+    });
+  const readCall = (limit, signal) => ({
+    ...mainCall,
+    timeoutMs: Math.min(mainCallMs, limit),
+    signal,
+  });
   const fetchLatestMain = (name = randomUUID(), signal = undefined) =>
-    readPastFailures(() => fetchMain(cwd, remote, branch, name, mainCall), { ...patience, signal });
+    readPastFailures((limit) => fetchMain(cwd, remote, branch, name, readCall(limit, signal)), {
+      ...patience,
+      signal,
+    });
   // Watches origin's sync lease on `conflictWatchMs` while a check runs; transient remote errors are ignored
   // so a blip never aborts work that still has its authoritative check before the push.
   const watchSyncLease = ({ base, onRefusal }) => {
@@ -4678,8 +4737,7 @@ async function runLanding(
   const attemptLanding = async (attemptRebased) => {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
-    let checked =
-      attemptRebased?.base ?? (await fetchMain(cwd, remote, branch, randomUUID(), mainCall));
+    let checked = attemptRebased?.base ?? (await fetchLatestMain());
     record.note({ base: checked });
     // Before the rebase, so a conflict still shows it; the relaunch after a rebase listed it already.
     if (!attemptRebased && !overlapsReported) {
@@ -5450,7 +5508,7 @@ async function runLanding(
                 const moved = movedFrom(expectedTip);
                 if (moved) return moved;
                 const currentBase = await readPastFailures(
-                  () => remoteBranchSha(cwd, remote, branch, mainCall),
+                  (limit) => remoteBranchSha(cwd, remote, branch, readCall(limit, signal)),
                   { ...patience, signal },
                 );
                 if (signal.aborted) return lostTurn();
@@ -8301,6 +8359,8 @@ module.exports = {
   main,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
+    readPastFailures,
+    RemoteFailure,
     conflictsWith,
     dropTransientRef,
     watchStarter,
