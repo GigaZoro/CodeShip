@@ -7117,7 +7117,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       ),
   );
 
-  it.effect("an unchanged commit is not compared with a review in another project", () =>
+  it.effect("an unchanged commit is compared only within its project and work item", () =>
     Effect.gen(function* () {
       const head = "a".repeat(40);
       const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([
@@ -7156,6 +7156,22 @@ describe("OrchestratorMcpService provider resolution", () => {
         ]);
         yield* service.delegateTask(scope, { ...review, clientRequestId: "retry-unrecorded" });
         assert.equal((yield* Ref.get(dispatched)).length, 2);
+        // The same commit can also be the first review of another work item in this chat.
+        yield* Ref.set(tasks, [
+          {
+            id: NodeId.make("node:item-review"),
+            origin: "app_owned",
+            status: "completed",
+            childThreadId,
+            workKey: "AB#300",
+            review: { part: 1, round: 1, head },
+          },
+        ]);
+        const forItem = (workKey: string) =>
+          service.delegateTask(scope, { ...review, workKey, clientRequestId: "review-" + workKey });
+        assert.equal((yield* forItem("AB#300").pipe(Effect.flip)).code, "review_unchanged");
+        yield* forItem("AB#301");
+        assert.equal((yield* Ref.get(dispatched)).length, 3);
       }).pipe(
         Effect.provide(
           layerOrchestratorServiceWithGit({

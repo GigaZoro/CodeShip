@@ -1140,6 +1140,8 @@ const make = Effect.gen(function* () {
       const record = threads
         .dispatch({
           type: "delegated_task.remote.request",
+          ...(input.workKey === undefined ? {} : { workKey: input.workKey }),
+          ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
           ...(input.workflowParticipation
             ? {
                 workflowParticipation: input.workflowParticipation,
