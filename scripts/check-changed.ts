@@ -1912,6 +1912,8 @@ export const docReaderTests = (files: ReadonlyArray<string>) =>
     : [];
 
 export const uncachedTests = [
+  // The UI slot ratchet compares caps against the merge base or HEAD parent.
+  "apps/web/src/uiSlotLimits.test.ts",
   "apps/server/integration/transferBudgetV2.integration.test.ts",
   // No input covers the programs these run: one a variable names (CC, ComSpec,
   // T3CODE_TEST_HEADLESS_SHELL, T3_TEST_NU_PATH), or the shell tools of the
@@ -3584,15 +3586,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           const request = path.join(temp, "tests.json");
           const { serverChains, groupsAtOnce, workers } = shareTestSlots(slots, testGroups);
           const env = {
-            ...changedTestRequestEnv(
-              request,
-              testRuntime,
-              workers,
-              cache,
-              state.hash,
-              head,
-              install,
-            ),
+            ...changedTestRequestEnv(request, testRuntime, workers, cache, state.hash, install),
             ...hostCapabilitiesEnv(hostCapabilities),
             ...tempDirEnv(stepTmp),
           };

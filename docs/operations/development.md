@@ -120,13 +120,12 @@ worktrees and chats, each with its own install, reuse a group when the tree's fi
 targets and gitlinks, execute access, the group's inputs, install state, tracked environment, user,
 umask, and host capabilities match, at any commit. A group's inputs are the checkout files its tests
 read, hashed when the group ends. Vitest skips the server build's Git metadata lookups.
-A group in which a Git process opens, clones or fetches from this
-checkout, or names it or its Git directories in an argument or a `GIT_DIR`-style variable, as Git's
-trace2 events report, also keys on HEAD, so it reruns at every commit. Git run with `GIT_*`
+Cached groups fail if Git's trace2 events show a process opening this checkout or naming it or its Git directories.
+Use a temporary repository in tests. If the test must inspect this checkout, list it as uncached with the reason. Git run with `GIT_*`
 variables removed or replaced, Git given a relative path to the checkout from a folder outside it,
 or a test that reads `.git` itself escapes that and needs an uncached task. The machine's programs,
 network interfaces and cgroups, Git state beyond the commit (the index, refs, config and other
-branches, which a group that reads Git does not key on either), the read and write permissions of
+branches), the read and write permissions of
 checkout files, and files another process rewrites during the run are not
 inputs, so a pass still replays after a program its tests run
 changes or goes away. A test whose coverage they decide, such as one that skips cases without a
