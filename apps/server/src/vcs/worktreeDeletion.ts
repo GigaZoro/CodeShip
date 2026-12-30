@@ -20,6 +20,11 @@ import { folderHoldersOf, formatFolderHolders } from "../process/windowsFolderHo
 import { allCompleted, verifySavedPair, type SavedCopy } from "../workspace/worktreeBackup.ts";
 import { foldedWorkspacePath, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
+import {
+  isRemadeInWorktree,
+  REMADE_SETTING,
+  unfinishedOperationReason,
+} from "./gitAdministration.ts";
 
 // Removes a worktree nobody is watching. What decides that a file may go is read after the listing, so
 // comparing the moved folders with the list covers it too. A record written before the first move lets
@@ -348,6 +353,57 @@ const requireRegistration = Effect.fnUntraced(function* (
   });
 });
 
+/** Refuses Git data that only the private folder of this worktree holds, such as a paused rebase. */
+const requireNoPrivateData = Effect.fnUntraced(function* (
+  input: RemovalInput,
+  root: string,
+  { metadata, common }: GitFolders,
+  listed: Inventory,
+) {
+  const refuse = (reason: string) => new Refusal({ reason });
+  const only = (what: string, name: string) =>
+    refuse(`has Git ${what} that only this checkout holds (${name})`);
+  const operation = unfinishedOperationReason(listed);
+  if (operation !== null) return yield* refuse(operation);
+  const settings = "config.worktree";
+  const hasRefTable = listed.has("reftable");
+  for (const [name, { directory, link }] of listed) {
+    if (directory || link || name === settings || isRemadeInWorktree(name)) continue;
+    // Git puts this file where other tools look for refs.
+    if (hasRefTable && name === "refs/heads") continue;
+    return yield* only("data", name);
+  }
+  const git = gitAt(input, root);
+  if (hasRefTable) {
+    const refs = yield* git([
+      "for-each-ref",
+      "--count=1",
+      "--format=%(refname)",
+      "refs/worktree",
+      "refs/bisect",
+      "refs/rewritten",
+    ]);
+    if (refs !== "") return yield* only("data", gitOutputLine(refs));
+  }
+  if (!listed.has(settings)) return;
+  const settingsOf = (folder: string) =>
+    git(["config", "--file", NodePath.join(folder, settings), "--list", "-z"]).pipe(
+      Effect.map((output) => output.split("\0").filter(Boolean)),
+    );
+  const nameOf = (setting: string) => setting.split("\n", 1)[0]!;
+  const own = (yield* settingsOf(metadata)).filter(
+    (setting) => !REMADE_SETTING.test(nameOf(setting)),
+  );
+  if (own.length === 0) return;
+  // `git worktree add` copies the settings of the main checkout.
+  const isShared = yield* settled(
+    async () => (await lstat(NodePath.join(common, settings)).catch(absent)) !== undefined,
+  );
+  const shared = new Set(isShared ? yield* settingsOf(common) : []);
+  const missing = own.find((setting) => !shared.has(setting));
+  if (missing !== undefined) return yield* only("settings", nameOf(missing));
+});
+
 /** Tracked names by the path they have in the checkout, and the submodules that have files. */
 const readIndexes = Effect.fnUntraced(function* (
   input: RemovalInput,
@@ -471,7 +527,14 @@ const RemovalRecord = Schema.Struct({
    * In the order they move. Metadata first: Git deletes the metadata of a worktree whose checkout is
    * missing.
    */
-  moves: Schema.Array(Schema.Struct({ from: Schema.String, to: Schema.String })),
+  moves: Schema.Array(
+    Schema.Struct({
+      from: Schema.String,
+      to: Schema.String,
+      /** Which folder it is. Another one can take its name. */
+      identity: Schema.String,
+    }),
+  ),
   /** Holds the folder for installed packages. The next setup makes them again: they need no list. */
   installs: Schema.String,
   /** The inode of each folder that something moves into, by its path. */
@@ -539,11 +602,15 @@ const moveBack = Effect.fnUntraced(function* (record: RemovalRecord) {
     try: async () => {
       const moved: Array<RemovalRecord["moves"][number]> = [];
       // The metadata alone at its place would look like a worktree whose checkout was deleted.
-      for (const move of record.moves.toReversed())
-        if (await isThere(record, move.to)) moved.push(move);
+      for (const move of record.moves.toReversed()) {
+        if (!(await isThere(record, move.to))) continue;
+        if ((await identityOf(move.to)) !== move.identity)
+          throw checkError(`'${move.to}' is not the folder that was moved`);
+        moved.push(move);
+      }
       // Git gives the place of missing metadata to a new worktree. A checkout that moved back
       // without its own would be on the branch of that one.
-      for (const { from } of moved.slice(1))
+      for (const { from } of moved)
         if (await lstat(from).catch(absent)) throw checkError(`'${from}' is taken`);
       for (const { from, to } of moved) {
         // Git deletes its folder of worktrees along with the last one.
@@ -717,6 +784,7 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
       listEntries(metadata, signal, refuseReadOnly(inMetadata)),
     );
     yield* requireRegistration(input, root, folders, metadataEntries);
+    yield* requireNoPrivateData(input, root, folders, metadataEntries);
     const { tracked, submodules } = yield* readIndexes(input, root, entries);
     const copies = new Map(
       (backup?.copies ?? []).flatMap((copy) => copy.names.map((name) => [name, copy] as const)),
@@ -740,40 +808,39 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
       metadata: NodePath.join(common, `t3-removed-worktree-${id}`),
     };
     const above = NodePath.dirname(root);
-    const parents = yield* settled(async () => ({
-      [common]: await inodeOf(common),
-      [above]: await inodeOf(above),
-    }));
-    const record: RemovalRecord = {
+    const installsAside = `${root}.t3-removed-installs-${id}`;
+    /** Made right before the first move: a folder that took this path since then moves back too. */
+    const describeRemoval = settled(async (): Promise<RemovalRecord> => ({
       worktreePath: input.worktreePath,
       moves: [
-        { from: metadata, to: aside.metadata },
-        { from: root, to: aside.checkout },
+        { from: metadata, to: aside.metadata, identity: await identityOf(metadata) },
+        { from: root, to: aside.checkout, identity: await identityOf(root) },
       ],
-      installs: `${root}.t3-removed-installs-${id}`,
-      parents,
+      installs: installsAside,
+      parents: { [common]: await inodeOf(common), [above]: await inodeOf(above) },
       packages: null,
-    };
+    }));
     const save = (state: RemovalRecord) =>
       encodeRecord(state).pipe(
         Effect.flatMap((contents) => writeFileStringAtomically({ filePath: file, contents })),
         Effect.provide(files),
       );
-    const moveAside = settled(async (signal) => {
-      for (const { from, to } of record.moves) {
-        signal.throwIfAborted();
-        await rename(from, to);
-      }
-      await compare(aside.checkout, entries, (relative) => relative, signal);
-      await compare(aside.metadata, metadataEntries, inMetadata, signal);
-      await eachOf(backedUp.keys(), signal, (name) =>
-        verifySavedPair(
-          NodePath.join(aside.checkout, name),
-          NodePath.join(backup!.root, name),
-          copies.get(name),
-        ),
-      );
-    }).pipe(Effect.timeout(COMPARISON_TIMEOUT));
+    const moveAside = (moves: RemovalRecord["moves"]) =>
+      settled(async (signal) => {
+        for (const { from, to } of moves) {
+          signal.throwIfAborted();
+          await rename(from, to);
+        }
+        await compare(aside.checkout, entries, (relative) => relative, signal);
+        await compare(aside.metadata, metadataEntries, inMetadata, signal);
+        await eachOf(backedUp.keys(), signal, (name) =>
+          verifySavedPair(
+            NodePath.join(aside.checkout, name),
+            NodePath.join(backup!.root, name),
+            copies.get(name),
+          ),
+        );
+      }).pipe(Effect.timeout(COMPARISON_TIMEOUT));
     /** Every sweep checks a record that stays, so nothing is lost when this one cannot. */
     const close = (state: RemovalRecord) =>
       closeRemoval(file, state).pipe(
@@ -784,7 +851,7 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
           }).pipe(Effect.as(null)),
         ),
       );
-    const undo = Effect.fnUntraced(function* (cause: Cause.Cause<unknown>) {
+    const undo = Effect.fnUntraced(function* (record: RemovalRecord, cause: Cause.Cause<unknown>) {
       const stranded = yield* moveBack(record).pipe(
         Effect.as(null),
         Effect.catch((error) =>
@@ -808,7 +875,7 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
         if (!(await isSameFolder(install))) continue;
         await rename(
           NodePath.join(aside.checkout, install),
-          NodePath.join(record.installs, PACKAGES, String(taken.size)),
+          NodePath.join(installsAside, PACKAGES, String(taken.size)),
         ).then(
           () => taken.add(install),
           // Windows keeps a folder in place while a file in it is open. Delete its files one by one.
@@ -828,9 +895,12 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
 
     const remove = Effect.uninterruptibleMask((interruptible) =>
       Effect.gen(function* () {
+        const record = yield* describeRemoval.pipe(
+          Effect.catch((error) => stopped(input.worktreePath, error)),
+        );
         const deleting = yield* Effect.gen(function* () {
           yield* save(record);
-          yield* interruptible(moveAside);
+          yield* interruptible(moveAside(record.moves));
           const packages = yield* settled(async () => {
             const folder = NodePath.join(record.installs, PACKAGES);
             await NodeFSP.mkdir(record.installs);
@@ -840,7 +910,7 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
           const state: RemovalRecord = { ...record, packages };
           yield* save(state);
           return state;
-        }).pipe(Effect.catchCause(undo));
+        }).pipe(Effect.catchCause((cause) => undo(record, cause)));
         const failures = yield* deleteAside;
         if (failures.length > 0)
           yield* Effect.logWarning("Some files of a removed worktree could not be deleted", {
