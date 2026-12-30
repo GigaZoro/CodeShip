@@ -2003,15 +2003,25 @@ async function moveToLanded(cwd, commit) {
 }
 
 /** Main's copy of `tip` as `remote` has it now: null while main lacks it, undefined when main cannot be read. */
-async function mainCopyOf({ cwd, remote, branch, tip, mainCallMs, after }, purpose) {
+async function mainCopyOf(
+  { cwd, remote, branch, tip, mainCallMs, after },
+  purpose,
+  launched = false,
+) {
   try {
     const mainCall = { timeoutMs: mainCallMs, awakeClock: awakeNow, after };
     return landedOnMain(cwd, await fetchMain(cwd, remote, branch, randomUUID(), mainCall), tip);
   } catch (error) {
     if (!(error instanceof RemoteFailure)) {
-      throw new Error(`Checking ${remote}/${branch} ${purpose}: ${error.message ?? error}`, {
-        cause: error,
-      });
+      const warning = launched
+        ? ". That run may still push. Run land again after fixing this error to follow it"
+        : "";
+      throw new Error(
+        `Checking ${remote}/${branch} ${purpose}${warning}: ${error.message ?? error}`,
+        {
+          cause: error,
+        },
+      );
     }
     warnLanding(`read ${remote}/${branch} ${purpose}`, error);
     return undefined;
@@ -7481,6 +7491,7 @@ async function settleRemoteAttempt({
     mainCopyOf(
       { cwd, remote, branch, tip: head, mainCallMs, after },
       `for the earlier landing ${runName} on ${host}`,
+      true,
     );
   const forget = async () => {
     fs.rmSync(attemptFile, { force: true });
@@ -7873,6 +7884,7 @@ async function landRemote({
           onMain = await mainCopyOf(
             { cwd, remote, branch, tip, mainCallMs, after },
             `after losing the remote landing ${runName} on ${selected.host}`,
+            true,
           );
           if (onMain) parsed = { status: "landed", commit: onMain };
         }
