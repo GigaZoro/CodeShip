@@ -18,6 +18,8 @@ const {
   setupGatedRepo,
   simulatedRemoteHost,
   reviewHome,
+  seedReview,
+  simulateReviewLink,
 } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -455,7 +457,6 @@ test("AB#7668: dirty local worktree and marked files fail immediately before SSH
 });
 
 async function workstationReview(t, scenario = "") {
-  const { DatabaseSync } = require("node:sqlite");
   const verifier = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
   const service = await import(pathToFileURL(verifier).href);
   const machines = {
@@ -484,52 +485,21 @@ async function workstationReview(t, scenario = "") {
   commitChange(cwd, "last.txt", "Finish the stack");
   const head = git(cwd, "rev-parse", "HEAD");
   const tree = git(cwd, "rev-parse", "HEAD^{tree}");
-  const taskId = "task:whole";
-  const reviewer = "codex";
-  const now = "2026-12-30T09:00:00.000Z";
-  const dispatch = new DatabaseSync(source.ledger);
-  dispatch
-    .prepare("INSERT INTO rounds VALUES (?, ?, NULL, 'whole', 1, 2, ?)")
-    .run(23400, head, now);
-  dispatch
-    .prepare("INSERT INTO review_seats VALUES (?, ?, ?, ?, 0, NULL, ?)")
-    .run(23400, head, reviewer, "author", now);
-  dispatch.close();
-  const reviews = new DatabaseSync(source.database);
-  reviews
-    .prepare(
-      "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, 'completed', ?, ?, ?, ?)",
-    )
-    .run(
-      taskId,
-      "author",
-      "reviewer",
-      reviewer,
-      reviewer,
-      now,
-      JSON.stringify({
-        review: {
-          part: 1,
-          round: 2,
-          subject: { head, base, tree },
-          outcome: {
-            verdict: "approved",
-            reviewer: { driver: reviewer, providerInstanceId: reviewer },
-          },
-        },
-      }),
-    );
-  reviews.close();
+  const holder = scenario === "host only" ? host : source;
+  const { taskId, reviewer } = seedReview(holder, { base, head, tree, untagged });
   const item = untagged ? `commit:${head.slice(0, 12)}` : "AB#23400";
   const recorded = service.recordApprovalReceipt(
     { item, reviewed_commit: head, base, reviewer, round: 1, tier: 2, verdict: "approved" },
-    { worktree: cwd, taskId },
+    { worktree: cwd, taskId, env: holder.env },
   );
   assert.equal(recorded.ok, true, recorded.reason);
-  assert.equal(service.findCoveringApproval(cwd, { base, head, item }).covered, true);
+  assert.equal(
+    service.findCoveringApproval(cwd, { base, head, item, env: source.env }).covered,
+    holder === source,
+  );
   assert.equal(
     service.findCoveringApproval(cwd, { base, head, item, env: host.env }).covered,
-    false,
+    holder === host,
   );
   if (scenario === "prior veto") {
     service.recordApprovalReceipt(
@@ -538,48 +508,7 @@ async function workstationReview(t, scenario = "") {
     );
   }
 
-  // Only the link is simulated. The source runs the server's decision in its own home.
-  const { LANDING_REVIEW_PROGRAM } = require("../../apps/server/src/peer/landingReviewProgram.ts");
-  const bin = path.join(host.env.HOME, ".local", "bin");
-  fs.mkdirSync(bin, { recursive: true });
-  const requests = path.join(root, "requests");
-  fs.writeFileSync(requests, "");
-  const reads = () =>
-    fs
-      .readFileSync(requests, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
-  fs.writeFileSync(
-    path.join(bin, "t3"),
-    `#!/usr/bin/env node
-const fs = require("node:fs");
-const { DatabaseSync } = require("node:sqlite");
-const { execFileSync } = require("node:child_process");
-const [command, operation, input] = process.argv.slice(2);
-const request = JSON.parse(input);
-const scenario = ${JSON.stringify(scenario)};
-const source = ${JSON.stringify(source)};
-const requests = ${JSON.stringify(requests)};
-const previous = fs.readFileSync(requests, "utf8").split("\\n").filter(Boolean);
-fs.appendFileSync(requests, input + "\\n");
-if (command !== "environment" || operation !== "landing-review" || request.origin !== "workstation" ||
-    request.host !== "publisher" || scenario === "unreachable") process.exit(1);
-const verdict = execFileSync(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(LANDING_REVIEW_PROGRAM)}], {
-  env: { ...process.env, ...source.env }, encoding: "utf8", timeout: 15000,
-  input: JSON.stringify({ request, worktree: ${JSON.stringify(cwd)}, dbPath: source.database }),
-});
-if ((scenario === "late veto" && previous.length === 0) || (scenario === "hook veto" && previous.length === 1)) {
-  const db = new DatabaseSync(source.database);
-  db.prepare("INSERT INTO orchestration_v2_projection_subagents SELECT 'task:veto', thread_id, 'other', status, 'other', 'other', completed_at, json_set(payload_json, '$.review.outcome.verdict', ?, '$.review.outcome.reviewer.providerInstanceId', 'other') FROM orchestration_v2_projection_subagents WHERE subagent_id='task:whole'")
-    .run(scenario === "late veto" ? "changes_required" : "blocked");
-  db.close();
-}
-const answer = scenario === "replay" && previous.length ? JSON.parse(previous[0]) : request;
-process.stdout.write(JSON.stringify({ verdict, request: answer }));
-`,
-    { mode: 0o755 },
-  );
+  const reads = simulateReviewLink({ root, cwd, host, source, scenario });
 
   // The simulated check must issue the real tree/base receipt that the hook consumes.
   fs.writeFileSync(
@@ -645,6 +574,44 @@ test("AB#23400: an untagged stack carries a commit-scoped review", POSIX_ONLY, a
   assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
 });
 
+test(
+  "AB#23400: the host verifies its own review when it started the review",
+  POSIX_ONLY,
+  async (t) => {
+    const { submit, reads, head, base, readMainPushes } = await workstationReview(t, "host only");
+    assert.equal((await submit()).status, "landed");
+    assert.deepEqual(reads(), []);
+    assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
+  },
+);
+
+test(
+  "AB#23400: a reverted remote rebase cannot reuse the original approval",
+  POSIX_ONLY,
+  async (t) => {
+    const { cwd, git, origin, clone, commit, base, head, submit, readMainPushes } =
+      await workstationReview(t);
+    const mover = clone("mover");
+    commit(mover, "unrelated.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    const landed = await submit();
+    assert.equal(landed.status, "landed");
+    assert.notEqual(landed.commit, head);
+    git(mover, "pull", "--ff-only", "origin", "main");
+    git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    const reverted = git(origin, "rev-parse", "main");
+    git(cwd, "fetch", "-q", "origin");
+    git(cwd, "switch", "-qc", "cs/retry", "origin/main");
+    git(cwd, "cherry-pick", base + ".." + head);
+    const before = readMainPushes();
+    assert.equal((await submit()).status, "review-failed");
+    assert.deepEqual(readMainPushes(), before);
+    assert.equal(git(origin, "rev-parse", "main"), reverted);
+    assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX, "refs/heads/landing-lease"), "");
+  },
+);
+
 for (const preRebase of [false, true]) {
   test(
     `AB#23400: server proves the stack after main advances (pre-rebased: ${preRebase})`,
@@ -700,7 +667,9 @@ for (const [scenario, count, reason] of [
   ["late veto", 2, "review vetoed"],
   ["hook veto", 3, "review vetoed"],
   ["replay", 2, "replayed or mismatched review answer"],
-  ["unreachable", 1, "review origin unavailable or unlinked"],
+  ["unreachable", 1, "review origin unavailable"],
+  ["missing cli", 0, "landing review cli missing"],
+  ["unsupported", 1, "review origin needs an update"],
 ]) {
   test(`AB#23400: remote publication refuses ${scenario}`, POSIX_ONLY, async (t) => {
     const {
