@@ -44,6 +44,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
@@ -65,6 +69,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
         with:
           ref: ${{ inputs.ref || github.sha }}
           sparse-checkout: |
