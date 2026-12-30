@@ -75,7 +75,11 @@ import {
 import { REAL_HISTORY_ENV } from "../.github/scripts/git-history.cjs";
 import { GIT_CALL_TIMEOUT_MS } from "../.github/scripts/git-limits.cjs";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
-import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
+import {
+  FAILURE_MARKER,
+  formatTestFailureMarker,
+  parseTestFailures,
+} from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
 import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
@@ -2367,10 +2371,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       const tests = named.filter((test) => files.includes(test.file));
       if (!tests.length) yield* Console.log(`FAIL: ${task.task_name}`);
       for (const test of tests) {
-        const key = JSON.stringify(test);
+        const key = formatTestFailureMarker(test);
         if (reported.has(key)) continue;
         reported.add(key);
-        output += `\n${FAILURE_MARKER}${key}\n`;
+        output += `\n${key}`;
         yield* Console.log(`FAIL: ${test.file} > ${test.name}`);
       }
     }
