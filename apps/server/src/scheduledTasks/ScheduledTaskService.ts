@@ -119,6 +119,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { pinnedModelSelection } from "@t3tools/shared/model";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Exit from "effect/Exit";

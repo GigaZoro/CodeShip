@@ -161,7 +161,6 @@ const layerDispatchChokepointTest =
       readonly activeRunId?: RunId;
       readonly worktreePath?: string;
       readonly autoRouteOwnerRunId?: RunId;
-      readonly activeRunId?: RunId;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
       readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
       readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
@@ -2118,11 +2117,19 @@ describe("a person's message in an Auto chat", () => {
     const dispatched: OrchestrationV2ServerCommand[] = [];
     const turns: unknown[] = [];
     const checked: ModelSelection[] = [];
+    const ownerRun = {
+      id: ownerRunId,
+      ordinal: 1,
+      status: "completed" as const,
+      modelSelection: input.current,
+      autoRoute: { selection: input.current } as OrchestrationV2Run["autoRoute"],
+    };
     const layerTest = layerDispatchChokepointTest(settings, {
       started: true,
       autoRouteOwnerRunId: ownerRunId,
       modelSelection: { ...input.current, quotaAwareAuto: true },
       latestRunModelSelection: input.latest ?? input.current,
+      runs: () => (input.queuedRun ? [ownerRun, input.queuedRun] : [ownerRun]),
       ...(input.queuedRun && { queuedRuns: [input.queuedRun], tailRunId: input.queuedRun.id }),
       ...(input.queuedMessage && { queuedMessages: [input.queuedMessage] }),
       ...(input.activeRunId && { activeRunId: input.activeRunId }),

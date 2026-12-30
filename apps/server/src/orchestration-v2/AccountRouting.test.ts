@@ -2743,13 +2743,12 @@ describe("cross-provider launch routing", () => {
       },
     };
   };
-  const queue = {
-    auto: true,
-    runtimeMode: "full-access" as const,
-    sameDriverOnly: false,
+  const recheck = {
     threadLimited: true,
     staysOnAccount: false,
-    runId: RunId.make("run:queued"),
+    runtimeMode: "full-access" as const,
+    reach: { kind: "any_provider" } as const,
+    autoRunId: RunId.make("run:queued"),
   };
 
   it.each([
@@ -2762,7 +2761,7 @@ describe("cross-provider launch routing", () => {
     const account = astraAccount(codexMain);
     const route = failoverLimitedLaunch({
       ...input(),
-      queue,
+      recheck,
       routingConstraints: {
         capabilityTier: row.capabilityTier,
         ...("minTier" in row ? { minTier: row.minTier } : {}),
@@ -2794,7 +2793,7 @@ describe("cross-provider launch routing", () => {
     ({ limited, instanceId, model }) => {
       const route = failoverLimitedLaunch({
         ...input(),
-        queue,
+        recheck,
         providers: [
           provider(primary),
           astraAccount(codexMain, limited),
@@ -2815,7 +2814,7 @@ describe("cross-provider launch routing", () => {
         ...astraAccount(codexMain),
         auth: { status: "authenticated" as const, funding },
       };
-      const context = { ...input(), queue, providers: [provider(primary), rejected] };
+      const context = { ...input(), recheck, providers: [provider(primary), rejected] };
       assert.isTrue(failoverLimitedLaunch(context).queueBlocked);
       const route = failoverLimitedLaunch({
         ...context,
@@ -2838,7 +2837,8 @@ describe("cross-provider launch routing", () => {
         astraAccount(codexMain),
         { ...spare, models: spare.models.filter((model) => model.slug === "gpt-6.3-astra") },
       ],
-      queue: { ...queue, sameDriverOnly: true },
+      ownProviderOnly: true,
+      recheck: { ...recheck, reach: { kind: "own_provider" } },
     });
     assert.deepEqual(target, {
       instanceId: codexSpare,
@@ -2867,6 +2867,8 @@ describe("cross-provider launch routing", () => {
     const stand = (spare: ServerProvider) =>
       threadLimitStand({
         ...input([]),
+        runtimeMode: "full-access",
+        reach: { kind: "any_provider" },
         selection: { instanceId: codexMain, model: "gpt-6.2-astra", quotaAwareAuto: true },
         routingConstraints: { turnTier: "frontier" },
         providers: [olderSpent(astraAccount(codexMain, true)), olderSpent(spare)],
@@ -2911,9 +2913,12 @@ describe("cross-provider launch routing", () => {
       },
     };
     const target = { ...selection, instanceId: expected };
-    assert.deepEqual(failoverLimitedLaunch({ ...context, queue }).selection, target);
+    assert.deepEqual(failoverLimitedLaunch({ ...context, recheck }).selection, target);
     assert.deepEqual(startedAutoRoute(context), { kind: "same_provider", selection: target });
-    assert.deepEqual(autoLimitFailoverTarget(context), { ...target, quotaAwareAuto: true });
+    assert.deepEqual(autoLimitFailoverTarget({ ...context, ownProviderOnly: false }), {
+      ...target,
+      quotaAwareAuto: true,
+    });
   });
 
   it("keeps all limited accounts in the wait when they advertise different model IDs", () => {
