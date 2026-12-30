@@ -127,7 +127,8 @@ interface HeldWake {
   readonly reason?: WatchEndReason;
 }
 
-const watchKey = ({ thread, watch }: WatchTarget) => `${thread.id} ${watch.startedAt}`;
+const watchKey = ({ thread, watch }: WatchTarget) =>
+  `${thread.id} ${watch.registrationId ?? watch.startedAt}`;
 
 type WatchEndReason =
   | "merged"
@@ -150,7 +151,7 @@ interface WatchLife {
 }
 
 const lifeKeyOf = (threadId: string, link: ThreadPullRequestLink, watch: ThreadPullRequestWatch) =>
-  `${threadId} ${threadPullRequestKeyOf(link)} ${watch.startedAt}`;
+  `${threadId} ${threadPullRequestKeyOf(link)} ${watch.registrationId ?? watch.startedAt}`;
 const lifeKey = ({ thread, link, watch }: WatchTarget) => lifeKeyOf(thread.id, link, watch);
 
 const minutes = (ms: number) => Math.max(0, Math.round(ms / 60_000));
@@ -209,9 +210,12 @@ function planRead(
   };
 }
 
-// Lets the orchestrator tell that a push cleared the answer while this read was in flight.
-const checksPendingBeforeOf = ({ watch }: WatchTarget) =>
-  watch.checksPending === undefined ? {} : { checksPendingBefore: watch.checksPending };
+const watchReadFrom = ({ watch }: WatchTarget) => ({
+  startedAt: watch.startedAt,
+  registrationId: watch.registrationId,
+  // A push can clear the answer while the read is in flight.
+  ...(watch.checksPending === undefined ? {} : { checksPendingBefore: watch.checksPending }),
+});
 
 function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatch): boolean {
   return (
@@ -350,9 +354,8 @@ export const make = Effect.gen(function* () {
       commandId: CommandId.make(`server:pr-watch:${target.thread.id}:${uuid}`),
       threadId: target.thread.id,
       ...identityOf(target.link),
-      startedAt: target.watch.startedAt,
+      ...watchReadFrom(target),
       watch: next,
-      ...checksPendingBeforeOf(target),
       ...(endedWatch === undefined ? {} : { endedWatch }),
       ...(wake === undefined
         ? {}
@@ -502,15 +505,13 @@ export const make = Effect.gen(function* () {
       commandId: CommandId.make(`server:pr-watch:${first.target.thread.id}:${uuid}`),
       threadId: first.target.thread.id,
       ...identityOf(first.target.link),
-      startedAt: first.target.watch.startedAt,
+      ...watchReadFrom(first.target),
       watch: first.next,
-      ...checksPendingBeforeOf(first.target),
       ...(first.endedWatch === undefined ? {} : { endedWatch: first.endedWatch }),
       others: rest.map((item) => ({
         ...identityOf(item.target.link),
-        startedAt: item.target.watch.startedAt,
+        ...watchReadFrom(item.target),
         watch: item.next,
-        ...checksPendingBeforeOf(item.target),
         ...(item.endedWatch === undefined ? {} : { endedWatch: item.endedWatch }),
         ...(item.wake.includesRemarks === true ? { includesRemarks: true } : {}),
       })),

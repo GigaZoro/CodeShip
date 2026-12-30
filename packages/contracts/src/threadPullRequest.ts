@@ -2,6 +2,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
+  CommandId,
+  DemandId,
   GitRefName,
   IsoDateTime,
   NonNegativeInt,
@@ -97,6 +99,9 @@ export type ThreadPullRequestKey = typeof ThreadPullRequestKey.Type;
 
 export const ThreadPullRequestWatch = Schema.Struct({
   startedAt: IsoDateTime,
+  /** A replacement can start in the same millisecond. Older watches have only startedAt. */
+  registrationId: Schema.optional(CommandId),
+  demandId: Schema.optional(Schema.NullOr(DemandId)),
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   failedChecks: Schema.Array(TrimmedNonEmptyString),
   passed: Schema.Boolean,

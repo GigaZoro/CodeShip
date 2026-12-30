@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import {
   type PullRequestTestThread,
@@ -26,6 +27,7 @@ import type { PullRequestTarget } from "./pullRequestTarget.ts";
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
+const forwardedDemand = originalDemandId("linked-watch");
 const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(7));
 
 function makeProject(
@@ -156,7 +158,12 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   return {
     commands,
     setWatching: (watching: boolean, target: PullRequestTarget) =>
-      service.setWatching({ threadId: THREAD_ID, target, watching }),
+      service.setWatching({
+        threadId: THREAD_ID,
+        target,
+        watching,
+        caller: { demandId: forwardedDemand },
+      }),
   };
 });
 
@@ -189,6 +196,7 @@ describe("PullRequestWatchService", () => {
             type: "thread.pull-request.watch",
             number: 9,
             watching: true,
+            demandId: forwardedDemand,
             link: { url: "https://github.com/t3tools/t3code/pull/9", source: "agent" },
           },
         ]);

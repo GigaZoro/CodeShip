@@ -29,6 +29,7 @@ import {
   latestProviderTurnForAttempt,
   MAX_AUTO_ROUTE_REFUSALS,
   OrchestrationV2CheckpointFileSummary,
+  OrchestrationV2Command,
   OrchestrationV2DispatchCommandError,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
@@ -48,6 +49,21 @@ import {
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
+const decodeCommand = Schema.decodeUnknownSync(OrchestrationV2Command);
+
+it("keeps demand attribution off client pull request watch commands", () => {
+  const command = decodeCommand({
+    type: "thread.pull-request.watch",
+    commandId: "watch",
+    threadId: "target",
+    watching: true,
+    host: "github.com",
+    repository: "owner/repo",
+    number: 1,
+    demandId: `demand:${"f".repeat(64)}`,
+  });
+  expect(command).not.toHaveProperty("demandId");
+});
 
 it("uses a unique work reference only when a launch has neither an explicit nor an inherited identity", () => {
   const launch = { title: "Verify ab#17 (AB#17)", kind: "review", round: 2 } as const;

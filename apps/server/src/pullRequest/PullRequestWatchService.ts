@@ -1,5 +1,6 @@
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   PullRequestChecksState,
   PullRequestUnavailableError,
@@ -13,6 +14,10 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import {
+  ACTIVE_RUN_STATUSES,
+  latestActiveRun,
+} from "../orchestration-v2/ThreadManagementService.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
   resolveTarget,
@@ -52,15 +57,20 @@ export class PullRequestWatchThreadNotFoundError extends Schema.TaggedError<Pull
   }
 }
 
+interface WatchInput {
+  readonly threadId: ThreadId;
+  readonly target: PullRequestTarget;
+  readonly watching: boolean;
+  readonly until?: PullRequestWatchUntil | undefined;
+  readonly caller:
+    | { readonly threadId: ThreadId; readonly providerInstanceId: ProviderInstanceId }
+    | { readonly demandId: string | null };
+}
+
 export class PullRequestWatchService extends Context.Service<
   PullRequestWatchService,
   {
-    readonly setWatching: (input: {
-      readonly threadId: ThreadId;
-      readonly target: PullRequestTarget;
-      readonly watching: boolean;
-      readonly until?: PullRequestWatchUntil | undefined;
-    }) => Effect.Effect<
+    readonly setWatching: (input: WatchInput) => Effect.Effect<
       ResolvedTarget & {
         readonly watching: boolean;
         readonly wasWatching: boolean;
@@ -95,14 +105,30 @@ const make = Effect.gen(function* () {
     return thread;
   });
 
+  const registeringDemand = (caller: WatchInput["caller"]) => {
+    if ("demandId" in caller) return Effect.succeed(caller.demandId);
+    return engine
+      .getThreadRecords(caller.threadId, ["runs"], { runStatuses: ACTIVE_RUN_STATUSES })
+      .pipe(
+        Effect.map((records) => {
+          const run = latestActiveRun(records);
+          return run?.providerInstanceId === caller.providerInstanceId
+            ? (run.demandId ?? null)
+            : null;
+        }),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not read the registering demand for a pull request watch", {
+            threadId: caller.threadId,
+            cause,
+          }).pipe(Effect.as(null)),
+        ),
+      );
+  };
+
   // Keep the registration span stable across the service extraction.
-  const setWatching = Effect.fn("PullRequestsToolkit.setWatching")(function* (input: {
-    readonly threadId: ThreadId;
-    readonly target: PullRequestTarget;
-    readonly watching: boolean;
-    readonly until?: PullRequestWatchUntil | undefined;
-  }) {
+  const setWatching = Effect.fn("PullRequestsToolkit.setWatching")(function* (input: WatchInput) {
     const { watching } = input;
+    const demandId = watching ? yield* registeringDemand(input.caller) : null;
     const thread = yield* requireThread(input.threadId);
     const project = yield* pullRequests
       .addressedProject(thread.projectId)
@@ -162,7 +188,7 @@ const make = Effect.gen(function* () {
         repository: target.repository,
         number: target.number,
         watching,
-        ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
+        ...(watching ? { demandId, link: { url: target.url, source: "agent" as const } } : {}),
         ...(watching && input.until !== undefined && { until: input.until }),
         ...(watching && checksPendingAtStart !== undefined
           ? { checksPending: checksPendingAtStart }

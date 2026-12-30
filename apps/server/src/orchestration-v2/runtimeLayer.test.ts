@@ -153,6 +153,8 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
+import { DEMAND_TOTALS_SQL } from "./DemandBudget.ts";
+import { originalDemandId } from "./demandId.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import { LATER_RUN_ACTIVE_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -6853,18 +6855,36 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  // The runtime shares a database across cases. Each synthetic host serves only its own watches.
+  const watchesForThread = (threadId: ThreadId) =>
+    Layer.effect(
+      ProjectionStore.ProjectionStoreV2,
+      Effect.map(ProjectionStore.ProjectionStoreV2, (store) => ({
+        ...store,
+        getThreadsWithPullRequests: () => store.getThreadsWithPullRequests(threadId),
+      })),
+    );
+
   it.effect("starts, records, and stops a pull request watch", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const maintenance = yield* ProjectionReplay.ProjectionReplay;
       const threadId = ThreadId.make("runtime-pull-request-watch");
+      const projectId = ProjectId.make("pr-watch-project");
+      yield* seedProject({
+        projectId,
+        title: "PR watch",
+        workspaceRoot: "/workspace/pr-watch",
+        defaultModelSelection: null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+      });
       yield* orchestrator.dispatch({
         type: "thread.create",
         createdBy: "user",
         creationSource: "web",
         commandId: CommandId.make("pr-watch-create"),
         threadId,
-        projectId: ProjectId.make("pr-watch-project"),
+        projectId,
         title: "Watch",
         modelSelection,
         runtimeMode: "full-access",
@@ -6882,6 +6902,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* orchestrator.dispatch({
         type: "thread.pull-request.watch",
         commandId: CommandId.make("pr-watch-start"),
+        demandId: originalDemandId("pr-watch-start"),
         threadId,
         ...key,
         watching: true,
@@ -6899,7 +6920,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         type: "thread.metadata.update",
         commandId: CommandId.make("pr-watch-legacy-relink"),
         threadId,
-        linkedPullRequest: { projectId: ProjectId.make("pr-watch-project"), ...key, url },
+        linkedPullRequest: { projectId, ...key, url },
       });
       assert.deepEqual(yield* watchOf, started);
 
@@ -6910,6 +6931,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        registrationId: started.registrationId,
         watch: recorded,
       });
       assert.deepEqual(yield* watchOf, recorded);
@@ -6930,6 +6952,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: started.startedAt,
+          registrationId: started.registrationId,
           watch: { ...recorded, wakes: 2 },
           wake: {
             messageId: MessageId.make("pr-watch-late-wake"),
@@ -6969,6 +6992,42 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         watching: true,
       });
       assert.isTrue((yield* watchOf)?.checksPending);
+      assert.isNull((yield* watchOf)?.demandId);
+
+      // A watch saved before attribution cannot acquire the demand of a later caller.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.pullRequests[0].watch.registrationId',
+          '$.pullRequests[0].watch.demandId')
+        WHERE thread_id = ${threadId}
+      `;
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-legacy-repeat"),
+        threadId,
+        ...key,
+        watching: true,
+        until: "merged",
+        demandId: originalDemandId("later"),
+      });
+      const legacy = yield* watchOf;
+      assert.isDefined(legacy);
+      assert.isUndefined(legacy.demandId);
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request-watch.sync",
+        commandId: CommandId.make("pr-watch-legacy-final"),
+        threadId,
+        ...key,
+        startedAt: legacy.startedAt,
+        watch: null,
+        wake: {
+          messageId: MessageId.make("pr-watch-legacy-notice"),
+          text: "Closed",
+          notification: { source: { kind: "monitor" }, outcome: "updated", summary: "#7" },
+        },
+      });
+      assert.isNull((yield* orchestrator.getThreadProjection(threadId)).runs[0]?.demandId);
     }),
   );
 
@@ -7023,6 +7082,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        registrationId: started.registrationId,
         watch: { ...readBefore, headSha: "abc123", checksPending: false },
       });
       assert.equal((yield* watchOf)?.until, "merged");
@@ -7113,6 +7173,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             ...key,
             number: 7,
             startedAt: started.startedAt,
+            registrationId: started.registrationId,
             watch: { ...started, headSha: "late", wakes: 1 },
             ...(wake === undefined ? {} : { wake }),
           })
@@ -7197,6 +7258,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        registrationId: started.registrationId,
         watch: { ...started, headSha: "merged", wakes: 1 },
         wake: {
           messageId: wakeMessageId,
@@ -7379,6 +7441,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          registrationId: watch.registrationId,
           watch: trigger === "watch" ? null : { ...watch, headSha: "new-head", wakes: 2 },
           wake: {
             messageId: MessageId.make(`${threadId}:later-watch`),
@@ -8065,21 +8128,26 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         worktreePath: null,
       });
       const key = { host: "github.com", repository: "pingdotgg/t3code", number: 16 };
-      const watch = (id: string) =>
+      const ownerA = originalDemandId("closed");
+      const ownerB = originalDemandId("merged");
+      const watch = (id: string, demandId: string) =>
         orchestrator.dispatch({
           type: "thread.pull-request.watch",
           commandId: CommandId.make(`pr-watch-reopened-${id}`),
           threadId,
           ...key,
           watching: true,
+          demandId,
           link: { url: "https://github.com/pingdotgg/t3code/pull/16", source: "agent" },
         });
-      yield* watch("start");
+      yield* watch("start", ownerA);
+      yield* watch("repeat", ownerB);
 
       let state: PullRequestDetail["state"] = "closed";
       const host = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
+        watchesForThread(threadId),
         Layer.mock(PullRequestService.PullRequestService)({
           detail: () =>
             Effect.sync(() => ({
@@ -8116,7 +8184,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
       // Reopening does not restart the watch; the agent was told to watch again.
       state = "open";
-      yield* watch("again");
+      yield* watch("again", ownerB);
       yield* TestClock.adjust("10 minutes");
       yield* reactor.sweep;
       assert.isTrue(yield* watching);
@@ -8148,6 +8216,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         "#16: merged, stopped watching",
       ]);
       assert.isFalse(yield* watching);
+      const final = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        final.runs.map((run) => run.demandId),
+        [ownerA, ownerB],
+      );
+      assert.equal(final.thread.pullRequests?.[0]?.endedWatch?.demandId, ownerB);
     }),
   );
 
@@ -8698,15 +8772,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each([
-    ["an idle", false],
-    ["a busy", true],
+    "idle",
+    "surviving owner",
+    "terminal survivor",
+    "unknown survivor",
+    "cancelled",
   ] as const)(
-    "wakes %s thread once for a pass that changed several of its pull requests",
-    ([, busy]) =>
+    "attributes one combined PR watch turn after queue changes (AB#12298): %s",
+    (scenario) =>
       Effect.gen(function* () {
+        const busy = scenario !== "idle";
+        const ownerA = originalDemandId("watch", scenario, "A");
+        const ownerB = originalDemandId("watch", scenario, "B");
         const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const threadId = ThreadId.make(`runtime-pull-request-watch-pass-${busy}`);
-        const projectId = ProjectId.make(`pr-watch-pass-project-${busy}`);
+        const threadId = ThreadId.make(`runtime-pull-request-watch-pass-${scenario}`);
+        const projectId = ProjectId.make(`pr-watch-pass-project-${scenario}`);
         yield* seedProject({
           projectId,
           title: "Watch pass",
@@ -8718,7 +8798,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           type: "thread.create",
           createdBy: "user",
           creationSource: "web",
-          commandId: CommandId.make(`pr-watch-pass-create-${busy}`),
+          commandId: CommandId.make(`pr-watch-pass-create-${scenario}`),
           threadId,
           projectId,
           title: "Watch pass",
@@ -8732,12 +8812,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         for (const number of numbers) {
           yield* orchestrator.dispatch({
             type: "thread.pull-request.watch",
-            commandId: CommandId.make(`pr-watch-pass-start-${busy}-${number}`),
+            commandId: CommandId.make(`pr-watch-pass-start-${scenario}-${number}`),
             threadId,
             host: "github.com",
             repository: "pingdotgg/t3code",
             number,
             watching: true,
+            demandId:
+              busy && number === 12
+                ? ownerB
+                : scenario === "unknown survivor" && number === 14
+                  ? null
+                  : ownerA,
             link: { url: `https://github.com/pingdotgg/t3code/pull/${number}`, source: "agent" },
           });
         }
@@ -8746,9 +8832,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             type: "message.dispatch",
             createdBy: "user",
             creationSource: "web",
-            commandId: CommandId.make("pr-watch-pass-busy"),
+            commandId: CommandId.make(`${threadId}-busy`),
             threadId,
-            messageId: MessageId.make("pr-watch-pass-busy"),
+            messageId: MessageId.make(`${threadId}-busy`),
             text: "Keep this run active.",
             attachments: [],
             modelSelection,
@@ -8759,6 +8845,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const host = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
+          watchesForThread(threadId),
           Layer.mock(PullRequestService.PullRequestService)({
             detail: (input) =>
               Effect.sync(() => ({
@@ -8767,6 +8854,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                   number: input.number,
                   at: "2026-10-02T12:00:00.000Z",
                 }),
+                ...(scenario === "terminal survivor" && input.number === 14 && status === "failure"
+                  ? { state: "closed" as const }
+                  : {}),
                 headSha: `head${input.number}`,
                 checks: [{ name: "test", status, description: null, url: null, required: true }],
               })),
@@ -8785,7 +8875,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* reactor.sweep;
         status = "failure";
         yield* reactor.sweep;
-        const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+        const { messages, runs } = yield* orchestrator.getThreadRecords(threadId, [
+          "messages",
+          "runs",
+        ]);
         const wakes = messages.filter((message) => message.notification !== undefined);
         const stamps = wakes.map(({ notification }) =>
           notification?.source.kind === "monitor"
@@ -8796,33 +8889,127 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         );
         assert.deepEqual(stamps, [numbers]);
         for (const number of numbers) assert.include(wakes[0]!.text, `#${number}`);
-        if (!busy) return;
-
-        // A pull request unwatched while the wake waited leaves it; the others still start.
-        yield* orchestrator.dispatch({
-          type: "thread.pull-request.watch",
-          commandId: CommandId.make("pr-watch-pass-stop-12"),
-          threadId,
-          host: "github.com",
-          repository: "pingdotgg/t3code",
-          number: 12,
-          watching: false,
-        });
-        const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-        yield* orchestrator.dispatch({
-          type: "run.interrupt",
-          commandId: CommandId.make("pr-watch-pass-interrupt"),
-          threadId,
-          runId: active.id,
-        });
-        yield* orchestrator.resumeQueuedRuns;
+        const wake = runs.find((run) => run.userMessageId === wakes[0]!.id)!;
+        assert.equal(wake.status, busy ? "queued" : "starting");
+        const expected =
+          scenario === "unknown survivor" || scenario === "cancelled" ? null : ownerA;
+        const sink = yield* EventSink.EventSinkV2;
+        let heldDemand: string | null | undefined;
+        if (busy) {
+          assert.isNull(wake.demandId);
+          const active = runs[0]!;
+          assert.isString(active.demandId);
+          for (const number of scenario === "cancelled" ? numbers : [12]) {
+            yield* orchestrator.dispatch({
+              ...(scenario === "terminal survivor"
+                ? { type: "thread.pull-request.unlink" as const }
+                : { type: "thread.pull-request.watch" as const, watching: false }),
+              commandId: CommandId.make(`${threadId}-stop-${number}`),
+              threadId,
+              host: "github.com",
+              repository: "pingdotgg/t3code",
+              number,
+            });
+          }
+          // Admission is refused after the queued message loses its stale sections.
+          const drain = yield* UpdateDrain;
+          yield* Effect.gen(function* () {
+            yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
+            const now = yield* DateTime.now;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`${threadId}-completed`),
+                  type: "run.updated",
+                  threadId,
+                  runId: active.id,
+                  occurredAt: now,
+                  payload: { ...active, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* orchestrator.resumeQueuedRuns;
+            const replay = yield* ProjectionReplay.ProjectionReplay;
+            assert.isTrue((yield* replay.rebuild).valid);
+            const held = yield* orchestrator.getThreadProjection(threadId);
+            const queued = held.runs.find((run) => run.id === wake.id)!;
+            heldDemand = queued.demandId;
+            if (scenario === "cancelled") {
+              assert.equal(queued.status, "cancelled");
+            } else {
+              assert.equal(queued.status, "queued");
+              assert.isTrue(queued.queueHeldByUpdateDrain);
+              const woken = held.messages.find((message) => message.id === wake.userMessageId)!;
+              assert.notInclude(woken.text, "#12");
+              for (const number of [13, 14]) assert.include(woken.text, `#${number}`);
+              if (scenario === "terminal survivor") {
+                assert.equal(
+                  held.thread.pullRequests?.find((link) => link.number === 14)?.endedWatch
+                    ?.demandId,
+                  ownerA,
+                );
+              }
+            }
+          }).pipe(
+            Effect.ensuring(
+              SubscriptionRef.set(drain, { holders: 0, peopleHolders: 0, admitting: 0 }),
+            ),
+          );
+          yield* orchestrator.resumeQueuedRuns;
+        }
         const after = yield* orchestrator.getThreadProjection(threadId);
-        const woken = after.messages.find((message) => message.id === wakes[0]!.id)!;
-        assert.notInclude(woken.text, "#12");
-        for (const number of [13, 14]) assert.include(woken.text, `#${number}`);
-        assert.notEqual(
-          after.runs.find((run) => run.userMessageId === woken.id)?.status,
-          "cancelled",
+        const admitted = after.runs.find((run) => run.id === wake.id)!;
+        if (scenario === "cancelled") {
+          assert.equal(admitted.status, "cancelled");
+        } else {
+          assert.equal(admitted.status, "starting");
+          const { providerTurn, now } = yield* attachRunningTurn(threadId, admitted);
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}-turn-completed`),
+                type: "provider-turn.updated",
+                threadId,
+                runId: admitted.id,
+                occurredAt: now,
+                payload: {
+                  ...providerTurn,
+                  status: "completed",
+                  completedAt: now,
+                  tokenUsage: { usedTokens: 37, updatedAt: DateTime.formatIso(now) },
+                },
+              },
+              {
+                id: EventId.make(`${threadId}-wake-completed`),
+                type: "run.updated",
+                threadId,
+                runId: admitted.id,
+                occurredAt: now,
+                payload: { ...admitted, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+        }
+        const sql = yield* SqlClient.SqlClient;
+        const usage = (owner: string) =>
+          sql
+            .unsafe<{ turns: number; tokens: number }>(DEMAND_TOTALS_SQL, [owner])
+            .pipe(Effect.map((rows) => rows.map(({ turns, tokens }) => [turns, tokens])));
+        const { providerTurns } = yield* orchestrator.getThreadRecords(threadId, ["providerTurns"]);
+        assert.lengthOf(providerTurns, scenario === "cancelled" ? 0 : 1);
+        assert.deepEqual(
+          {
+            held: heldDemand,
+            owner: admitted.demandId,
+            a: yield* usage(ownerA),
+            b: yield* usage(ownerB),
+          },
+          {
+            held: busy ? expected : undefined,
+            owner: expected,
+            a: expected === ownerA ? [[1, 37]] : [],
+            b: [],
+          },
         );
       }),
   );
@@ -9158,6 +9345,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        registrationId: started.registrationId,
         watch: {
           ...started,
           headSha: "abc1234def",
@@ -9966,6 +10154,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        registrationId: started.registrationId,
         watch: { ...started, headSha: "abc1234def", passed: true, passedChecks: ["lint"] },
       });
       yield* orchestrator.dispatch({
@@ -10171,6 +10360,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           Layer.mergeAll(
             NodeServices.layer,
             NodeCrypto.layer,
+            watchesForThread(threadId),
             Layer.mock(PullRequestService.PullRequestService)({
               detail: () => Effect.succeed(detail),
               activity: () =>
@@ -10294,6 +10484,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       threadId,
       ...key,
       watching: true,
+      demandId: originalDemandId(threadId, "first"),
       link: { url: "https://github.com/pingdotgg/t3code/pull/7", source: "agent" },
     });
     let watch = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
@@ -10308,6 +10499,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: watch.startedAt,
+        registrationId: watch.registrationId,
         watch: null,
       });
       yield* TestClock.adjust("1 millis");
@@ -10373,6 +10565,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: watch.startedAt,
+        registrationId: watch.registrationId,
         watch: finalNotice ? null : recordedWatch,
         wake: {
           messageId: wakeMessageId,
@@ -10408,6 +10601,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.isDefined(wakeRun);
       assert.isDefined(userRun);
       assert.equal(wakeRun.status, "queued");
+      if (mode === "still watching")
+        assert.equal(wakeRun.demandId, originalDemandId(threadId, "first"));
       assert.equal(userRun.status, "queued");
 
       if (mode === "unwatch" || mode === "new watch") {
@@ -10419,24 +10614,38 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           watching: false,
         });
         if (mode === "new watch") {
-          yield* TestClock.adjust("1 millis");
           yield* orchestrator.dispatch({
             type: "thread.pull-request.watch",
             commandId: CommandId.make(`${threadId}-rewatch`),
             threadId,
             ...key,
             watching: true,
+            demandId: originalDemandId(threadId, "next"),
           });
           const restarted = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]
             ?.watch;
           assert.isDefined(restarted);
-          assert.notEqual(restarted.startedAt, watch.startedAt);
+          // A replacement may start in the very same millisecond.
+          const stale = yield* orchestrator
+            .dispatch({
+              type: "thread.pull-request-watch.sync",
+              commandId: CommandId.make(`${threadId}-late`),
+              threadId,
+              ...key,
+              startedAt: watch.startedAt,
+              registrationId: watch.registrationId,
+              watch: recordedWatch,
+            })
+            .pipe(Effect.result);
+          assert.equal(stale._tag, "Failure");
+          assert.equal(restarted.demandId, originalDemandId(threadId, "next"));
           yield* orchestrator.dispatch({
             type: "thread.pull-request-watch.sync",
             commandId: CommandId.make(`${threadId}-same-head`),
             threadId,
             ...key,
             startedAt: restarted.startedAt,
+            registrationId: restarted.registrationId,
             watch: { ...restarted, headSha: recordedWatch.headSha },
           });
         }
@@ -10487,6 +10696,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          registrationId: watch.registrationId,
           watch: null,
           endedWatch: recordedWatch,
           wake: {
@@ -10507,6 +10717,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          registrationId: watch.registrationId,
           watch: { ...recordedWatch, headSha: "def456" },
         });
       }
@@ -10596,6 +10807,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          registrationId: watch.registrationId,
           watch: mode === "closed notice" ? null : { ...watch, headSha: "abc123", wakes: 1 },
           wake: {
             messageId: wakeMessageId,

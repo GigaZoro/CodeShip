@@ -24,6 +24,7 @@ import {
   CommandId,
   ContextHandoffId,
   ContextTransferId,
+  DemandId,
   EventId,
   GuestMessageId,
   GuestShareId,
@@ -1160,8 +1161,7 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
-/** The original demand a piece of work serves, shared by everything done for it. */
-export const DemandId = Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/));
+export { DemandId };
 
 export const AutoRouteDecision = Schema.Struct({
   version: Schema.Literal(1),
@@ -2358,6 +2358,7 @@ const PullRequestWakeSection = Schema.Struct({
 const MonitorPullRequestStamp = Schema.Struct({
   ...ThreadPullRequestKey.fields,
   watchStartedAt: IsoDateTime,
+  registrationId: ThreadPullRequestWatch.fields.registrationId,
   /** Null when the wake is not about one head, so a newer push does not outdate it. */
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   watchEnded: Schema.optional(Schema.Boolean),
@@ -5153,6 +5154,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     ...ThreadPullRequestKey.fields,
     startedAt: IsoDateTime,
+    registrationId: ThreadPullRequestWatch.fields.registrationId,
     watch: Schema.NullOr(ThreadPullRequestWatch),
     /**
      * The watch's `checksPending` when this read started. A push that clears it during the read
@@ -5167,6 +5169,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
         Schema.Struct({
           ...ThreadPullRequestKey.fields,
           startedAt: IsoDateTime,
+          registrationId: ThreadPullRequestWatch.fields.registrationId,
           watch: Schema.NullOr(ThreadPullRequestWatch),
           checksPendingBefore: Schema.optional(Schema.Boolean),
           endedWatch: Schema.optional(ThreadPullRequestWatch),
@@ -5490,6 +5493,10 @@ type LaunchCommand =
       /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
       readonly holdForRepoCap?: true;
     });
+type PullRequestWatchCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "thread.pull-request.watch" }
+>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
 type MetadataUpdateCommand = Extract<
   OrchestrationV2Command,
@@ -5512,6 +5519,7 @@ export type OrchestrationV2ServerCommand =
   | Exclude<
       OrchestrationV2Command,
       | LaunchCommand
+      | PullRequestWatchCommand
       | ThreadCreateCommand
       | MetadataUpdateCommand
       | QueuedRunEditCommand
@@ -5519,6 +5527,10 @@ export type OrchestrationV2ServerCommand =
       | RuntimeRequestRespondCommand
       | StopCommand
     >
+  | (PullRequestWatchCommand & {
+      /** Server-only: the registering caller's demand, captured before the host read. */
+      readonly demandId?: string | null;
+    })
   | (MetadataUpdateCommand & {
       /** Only server admission can supply funding evidence for a worktree handoff. */
       readonly continuationAutoRoute?: AutoRouteDecision;

@@ -299,6 +299,9 @@ const makeEntityId = <Brand extends string>(brand: Parameters<typeof Schema.bran
   return TrimmedNonEmptyString.pipe(Schema.brand<Brand>(brand));
 };
 
+/** The original demand a piece of work serves, shared by everything done for it. */
+export const DemandId = Schema.String.check(Schema.isPattern(/^demand:[0-9a-f]{64}$/));
+
 export const ThreadId = makeEntityId("ThreadId");
 export type ThreadId = typeof ThreadId.Type;
 export const ProjectId = makeEntityId("ProjectId");
