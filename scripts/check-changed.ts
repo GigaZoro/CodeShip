@@ -1488,6 +1488,8 @@ export const isTestSupport = (file: string) => {
 /** Whether `file` is a testkit of this repository, by its name. */
 export const isTestkitName = (file: string) =>
   /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !/\.test\./.test(file) && !isReferenceRepoPath(file);
+/** Whether `file` is code of this repository. */
+export const isRepositoryCode = (file: string) => CODE.test(file) && !isReferenceRepoPath(file);
 // Tests that list the checkout's files, each with the filter it lists them by. A glob beside the test
 // would state that filter a second time, and passes over hidden names.
 const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: string) => boolean]> = [
@@ -1497,6 +1499,7 @@ const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: stri
   ],
   ["scripts/testkit-names.test.ts", isTestkitName],
   ["scripts/worktree-release-suites.test.ts", isTestFile],
+  ["scripts/machine-bash-suites.test.ts", isRepositoryCode],
 ];
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;

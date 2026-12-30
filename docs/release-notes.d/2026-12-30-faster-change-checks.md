@@ -4,3 +4,4 @@
 - Maintainers: a check with only two or three slots runs two or three test groups at once. It ran one at a time, and a change that selects every test did not finish within three hours.
 - Maintainers: the Windows check divides the tests of the repository's own scripts over its eight parts. One part ran them all, which took about half an hour while the others were done within minutes.
 - Maintainers: web scenarios run before the tests, so that a failing one stops the check early. When a time limit stops a step in which a test had already failed, the summary names that test, and a discarded run names the files whose execute permission changed.
+- Maintainers: the rule about tests that start bash with bash's own flags, and the one about Git's variables in script tests, run for every change that can break them. The first had failed on `main` since a landing that never ran it.
