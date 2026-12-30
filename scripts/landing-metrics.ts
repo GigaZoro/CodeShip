@@ -82,6 +82,12 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
       `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.timeLost.minutes} (${percent(day.timeLost.share)}) | ${day.queueing.minutes} (${percent(day.queueing.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${day.installs.skipped}/${day.installs.ran + day.installs.skipped} (${percent(day.installs.skipRate)}) | ${day.testCache.hits}/${day.testCache.hits + day.testCache.misses} (${percent(day.testCache.hitRate)}) | ${remoteCell(day.remote)} |`,
     );
   }
+  for (const { date, speculative } of metrics.days) {
+    const reasons = Object.entries(speculative.skipped).map(
+      ([reason, count]) => `${reason} ${count}`,
+    );
+    if (reasons.length) lines.push("", `${date} skipped early checks — ${reasons.join(", ")}`);
+  }
   lines.push(
     "",
     "Phases p50/p90 (attempts that ran them)",

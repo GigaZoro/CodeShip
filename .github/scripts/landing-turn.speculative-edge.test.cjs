@@ -83,8 +83,8 @@ test("AB#7666, AB#20868: speculative rebase conflict does not fail wait; .github
       assert.equal(git(origin, "rev-parse", "main"), waiterHead);
       assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
       const records = readLandings(waiter, git);
-      assert.equal(records.at(-1).speculativeReused, false);
-      assert.equal(records.at(-1).speculativeSkipped, "rebase-failed");
+      assert.equal(records.at(-1).speculativeReused, undefined);
+      assert.equal(records.at(-1).speculativeChecks["rebase-failed"], 1);
       assert.equal(typeof records.at(-1).phases.speculativeCheck, "number");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -149,7 +149,7 @@ test("AB#7666, AB#20868: speculative rebase conflict does not fail wait; .github
       assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
       const records = readLandings(waiter, git);
       assert.equal(records.at(-1).speculativeReused, true);
-      assert.equal(records.at(-1).speculativeSkipped, undefined);
+      assert.equal(records.at(-1).speculativeChecks.ran, 1);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -355,8 +355,8 @@ test("AB#7666: active turn holder aborts unstarted speculation queued on warm sl
     assert.equal(git(origin, "rev-parse", "main"), waiterResult.commit);
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
     const records = readLandings(waiter, git);
-    assert.equal(records.at(-1).speculativeReused, false);
-    assert.equal(records.at(-1).speculativeSkipped, "no-slot");
+    assert.equal(records.at(-1).speculativeReused, undefined);
+    assert.equal(records.at(-1).speculativeChecks["no-slot"], 1);
   } finally {
     occupiedSlot?.release();
     fs.rmSync(root, { recursive: true, force: true });

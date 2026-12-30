@@ -30,7 +30,7 @@ const REMOTE_FALLBACKS = Object.freeze([
   "invalid-output",
 ]);
 
-/** Why a queued landing checked nothing early against the holder's candidate, for the last candidate it saw. */
+/** Why a queued landing checked nothing early against the holder's candidate. */
 const SPECULATIVE_SKIPS = Object.freeze([
   "sync-lease",
   "head-moved",
@@ -243,7 +243,11 @@ const isTime = (value) => typeof value === "number" && Number.isFinite(value);
 
 // The counts a landing keeps, each by its fixed keys: installs a check ran or skipped as unchanged, and the test groups
 // check:changed replayed from its cache or ran.
-const TALLIES = Object.freeze({ installs: ["ran", "skipped"], testCache: ["hits", "misses"] });
+const TALLIES = Object.freeze({
+  speculativeChecks: ["ran", ...SPECULATIVE_SKIPS],
+  installs: ["ran", "skipped"],
+  testCache: ["hits", "misses"],
+});
 
 /** The fields of `carry()` that have their own type, so a mangled value cannot reach the line. */
 function parseCarried(carried) {
@@ -282,7 +286,6 @@ function startLandingRecord({ now, clock, carried }) {
     stage: "before-wait",
     releaseConfirmed: null,
     speculativeReused: null,
-    speculativeSkipped: null,
     reusedChecks: null,
     remote: null,
     remoteFallback: null,
@@ -350,7 +353,7 @@ function startLandingRecord({ now, clock, carried }) {
     },
     /**
      * Fields `write` records; unset ones are null. `stage` "already-on-main" pushed nothing, `reusedChecks` names stages
-     * an earlier pass covered, `remoteFallback` and `speculativeSkipped` take the reasons listed above, `conflictFiles`
+     * an earlier pass covered, `remoteFallback` takes the reasons listed above, `conflictFiles`
      * repository-relative paths, `failedStep` and `failedGroupHash` the latest failure. `remote` never holds a host or path.
      */
     note: (values) => Object.assign(fields, values),
@@ -401,9 +404,6 @@ function startLandingRecord({ now, clock, carried }) {
           stage,
           releaseConfirmed,
           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),
-          ...(SPECULATIVE_SKIPS.includes(fields.speculativeSkipped)
-            ? { speculativeSkipped: fields.speculativeSkipped }
-            : {}),
           ...(typeof remote === "boolean" ? { remote } : {}),
           ...(REMOTE_FALLBACKS.includes(fields.remoteFallback)
             ? { remoteFallback: fields.remoteFallback }

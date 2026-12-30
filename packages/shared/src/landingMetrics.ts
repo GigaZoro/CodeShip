@@ -144,7 +144,7 @@ export interface DayMetrics {
     readonly rate: number | null;
   };
   readonly speculative: {
-    /** Attempts that started a speculative pre-check. */
+    readonly skipped: Readonly<Record<string, number>>;
     readonly ran: number;
     readonly reused: number;
     /** reused / ran; null when none ran. */
@@ -204,7 +204,8 @@ interface LandingRecord {
   readonly failedStep: string | undefined;
   readonly status: string;
   readonly durationMs: number;
-  readonly speculativeReused: boolean | undefined;
+  readonly speculativeReused: boolean;
+  readonly speculativeChecks: Record<string, number>;
   readonly phases: Readonly<Record<string, number>>;
   readonly conflictFiles: ReadonlyArray<string>;
   readonly stage: string | undefined;
@@ -249,6 +250,18 @@ function turnScope(loads: unknown): boolean | undefined {
   return undefined;
 }
 
+function speculativeCounts(record: Record<string, unknown>): Record<string, number> {
+  const counts = record.speculativeChecks;
+  if (counts && typeof counts === "object") {
+    return Object.fromEntries(
+      Object.entries(counts).filter(([name, count]) => STATUS_RE.test(name) && isCount(count)),
+    );
+  }
+  const skip = record.speculativeSkipped;
+  if (typeof skip === "string" && STATUS_RE.test(skip) && skip !== "ran") return { [skip]: 1 };
+  return { ran: Number(typeof record.speculativeReused === "boolean") };
+}
+
 function parseRecord(line: string): LandingRecord | null {
   let value: unknown;
   try {
@@ -279,8 +292,8 @@ function parseRecord(line: string): LandingRecord | null {
         ? record.failedStep
         : undefined,
     durationMs: record.durationMs,
-    speculativeReused:
-      typeof record.speculativeReused === "boolean" ? record.speculativeReused : undefined,
+    speculativeReused: record.speculativeReused === true,
+    speculativeChecks: speculativeCounts(record),
     phases:
       record.schema === 1
         ? Object.fromEntries(Object.entries(phases).filter(([name]) => !GATE_WAITS.has(name)))
@@ -385,8 +398,17 @@ function summarizeDay(
   const measuringMs = measuring.reduce((sum, record) => sum + record.durationMs, 0);
   const underTurnRan = records.filter((record) => record.phases.underTurnCheck !== undefined);
   const underTurnFailed = underTurnRan.filter((record) => record.status === "check-failed").length;
-  const speculated = records.filter((record) => record.speculativeReused !== undefined);
-  const reused = speculated.filter((record) => record.speculativeReused).length;
+  const skipped = new Map<string, number>();
+  let ran = 0;
+  let reused = 0;
+  for (const { speculativeChecks, speculativeReused } of records) {
+    const { ran: starts = 0, ...reasons } = speculativeChecks;
+    ran += starts;
+    if (starts && speculativeReused) reused++;
+    for (const [reason, count] of Object.entries(reasons)) {
+      if (count) skipped.set(reason, (skipped.get(reason) ?? 0) + count);
+    }
+  }
   const remoteRan = records.filter((record) => record.remote === true).length;
   const sum = (count: (record: LandingRecord) => number) =>
     records.reduce((total, record) => total + count(record), 0);
@@ -435,7 +457,7 @@ function summarizeDay(
       failed: underTurnFailed,
       rate: ratio(underTurnFailed, underTurnRan.length),
     },
-    speculative: { ran: speculated.length, reused, rate: ratio(reused, speculated.length) },
+    speculative: { ran, reused, rate: ratio(reused, ran), skipped: Object.fromEntries(skipped) },
     installs: {
       ran: installsRan,
       skipped: installsSkipped,

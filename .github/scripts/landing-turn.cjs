@@ -5117,7 +5117,6 @@ async function runLanding(
             return;
           }
           reached = "no-slot";
-          record.note({ speculativeReused: false });
           await record.time("speculativeCheck", async () => {
             const specSlot = await acquireCheckoutSlot({
               cwd,
@@ -5153,6 +5152,7 @@ async function runLanding(
                     specSignal,
                   );
                   task.checkingStarted = true;
+                  record.note({ speculativeReused: false });
                   const specCheckoutContext = {
                     ...checkoutContext,
                     rebuild: (rebuildSignal) => checkoutContext.rebuild(rebuildSignal, specTip),
@@ -5185,7 +5185,7 @@ async function runLanding(
         } catch {
           // Speculative pre-check is best-effort; failures fall back to the normal under-turn check.
         } finally {
-          record.note({ speculativeSkipped: task.checkingStarted ? null : skippedBecause() });
+          record.tally("speculativeChecks", task.checkingStarted ? "ran" : skippedBecause());
           if (!task.passed && !specSignal.aborted) {
             controller.abort(new Error("speculative check did not pass"));
           }
