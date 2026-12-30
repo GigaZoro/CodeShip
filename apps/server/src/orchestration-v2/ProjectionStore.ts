@@ -103,6 +103,7 @@ import {
   undecidedWaitResultSql,
   waitResultReceiptsSql,
 } from "./taskResultReadEvidence.ts";
+import { ITEM_DELEGATE_LIMIT } from "./DelegatedWorkKey.ts";
 import { FREE_REVIEW_INTERRUPTIONS } from "./reviewRecord.ts";
 import {
   applyThreadPullRequestLinkUpdate,
@@ -931,9 +932,21 @@ export interface ProjectionStoreV2Shape {
     readonly head?: string | undefined;
     readonly limit: number;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2Subagent>, ProjectionStoreV2Error>;
-  /** The thread's latest review round, and whether a reviewer in it has answered. */
+  readonly itemDelegateLimitReached: (
+    workKey: string,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly getReviewHistory: (
+    threadId: ThreadId,
+    workKey: string | undefined,
+  ) => Effect.Effect<
+    ReadonlyArray<
+      Pick<OrchestrationV2Subagent, "review" | "status" | "childThreadId" | "threadId">
+    >,
+    ProjectionStoreV2Error
+  >;
   readonly getLatestReviewRound: (
     threadId: ThreadId,
+    workKey?: string,
   ) => Effect.Effect<ProjectionReviewRound | null, ProjectionStoreV2Error>;
   readonly getNextTurnItemOrdinal: (
     threadId: ThreadId,
@@ -9504,9 +9517,52 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Effect.mapError(controlReadError(childThreadId)),
         ),
       );
+    // Keep the guarded expression identical to the partial index in the work-item migration.
+    const itemKey = sql.literal(
+      "CASE WHEN json_valid(reviewer.payload_json) THEN json_extract(reviewer.payload_json, '$.workKey') END",
+    );
+    const itemDelegateLimitReached: ProjectionStoreV2Shape["itemDelegateLimitReached"] = (
+      workKey,
+    ) =>
+      sql`SELECT 1 FROM orchestration_v2_projection_subagents AS reviewer
+        WHERE ${itemKey} = ${workKey} LIMIT 1 OFFSET ${ITEM_DELEGATE_LIMIT - 1}`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+    const reviewScope = (threadId: ThreadId, workKey: string | undefined) =>
+      workKey === undefined
+        ? sql`reviewer.thread_id = ${threadId} AND ${itemKey} IS NULL`
+        : sql`${itemKey} = ${workKey}`;
+    // Read only review metadata, never the other coordinators' prompts and results.
+    const reviewFields = OrchestrationV2SubagentJsonSchema.fields;
+    const decodeReview = Schema.decodeUnknownEffect(
+      Schema.fromJsonString(
+        Schema.Struct({
+          review: reviewFields.review,
+          status: reviewFields.status,
+          childThreadId: reviewFields.childThreadId,
+          threadId: reviewFields.threadId,
+        }),
+      ),
+    );
+    const getReviewHistory: ProjectionStoreV2Shape["getReviewHistory"] = (threadId, workKey) =>
+      sql<PayloadRow>`SELECT json_object(
+          'review', json_extract(reviewer.payload_json, '$.review'),
+          'status', reviewer.status, 'threadId', reviewer.thread_id, 'childThreadId', reviewer.child_thread_id
+        ) AS payload_json
+        FROM orchestration_v2_projection_subagents AS reviewer
+        WHERE ${reviewScope(threadId, workKey)}
+          AND json_type(reviewer.payload_json, '$.review') = 'object'
+        ORDER BY reviewer.started_at DESC, reviewer.subagent_id`.pipe(
+        Effect.flatMap((rows) => Effect.forEach(rows, (row) => decodeReview(row.payload_json))),
+        Effect.mapError(controlReadError(threadId)),
+      );
     // A pinned review can only answer through its parent's verified record. For reviews without
     // a verdict schema, the child run and the parent's copy still cover either side of a rollback.
-    const getLatestReviewRound: ProjectionStoreV2Shape["getLatestReviewRound"] = (threadId) =>
+    const getLatestReviewRound: ProjectionStoreV2Shape["getLatestReviewRound"] = (
+      threadId,
+      workKey,
+    ) =>
       sql<{ part: number; round: number; newPartReason: string | null; answered: number }>`
         SELECT
           json_extract(reviewer.payload_json, '$.review.part') AS part,
@@ -9529,8 +9585,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             json_extract(reviewer.payload_json, '$.review.unrecorded.cause') = 'server'
           ) > ${FREE_REVIEW_INTERRUPTIONS} AS answered
         FROM orchestration_v2_projection_subagents AS reviewer
-        WHERE reviewer.thread_id = ${threadId}
-          AND json_type(reviewer.payload_json, '$.review') IS NOT NULL
+        WHERE ${reviewScope(threadId, workKey)}
+          AND json_type(reviewer.payload_json, '$.review') = 'object'
         GROUP BY part, round
         ORDER BY part DESC, round DESC
         LIMIT 1`.pipe(
@@ -12413,6 +12469,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               OR json_extract(subagent.payload_json, '$.workflowRole') = 'review'
             ) AS is_review,
             json_extract(subagent.payload_json, '$.review.outcome.verdict') AS verdict,
+            json_extract(subagent.payload_json, '$.workKey') AS item_key,
             json_extract(subagent.payload_json, '$.review.part') AS part,
             json_extract(subagent.payload_json, '$.review.round') AS round,
             json_extract(subagent.payload_json, '$.replacedByTaskId') AS replaced_by
@@ -12494,6 +12551,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND retry.subagent_id <> review.subagent_id
                   AND retry.status <> 'cancelled'
                   AND retry.is_review
+                  AND retry.item_key IS review.item_key
                   AND (
                     retry.subagent_id IN (
                       SELECT target_id FROM review_replacements WHERE origin_id = review.subagent_id
@@ -12515,6 +12573,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                           AND twin.status IN ('failed', 'interrupted')
                           AND twin.replaced_by IS NULL
                           AND twin.is_review
+                          AND twin.item_key IS review.item_key
                           AND twin.part IS review.part
                           AND twin.round IS review.round
                       )
@@ -14839,6 +14898,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRunCount: readOnReader(getRunCount),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
+      itemDelegateLimitReached: readOnReader(itemDelegateLimitReached),
+      getReviewHistory: readOnReader(getReviewHistory),
       getLatestReviewRound: readOnReader(getLatestReviewRound),
       listReviewRecords: readOnReader(listReviewRecords),
       firstProvenTaskResultRead: readOnReader(firstProvenTaskResultRead),

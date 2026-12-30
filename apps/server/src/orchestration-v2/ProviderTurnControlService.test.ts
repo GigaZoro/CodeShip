@@ -175,6 +175,8 @@ function layerProjectionStore(
     getTranscriptByteFloor: () => Effect.die("unused transcript byte floor"),
     hasPendingDelegatedCompletion: () => Effect.die("unused hasPendingDelegatedCompletion"),
     getSubagentCount: () => Effect.die("unused subagent count"),
+    itemDelegateLimitReached: () => Effect.die("unused item limit"),
+    getReviewHistory: () => Effect.die("unused review history"),
     getLatestReviewRound: () => Effect.die("unused review round read"),
     getRunCount: () => Effect.die("unused run count"),
     listAppOwnedChildThreadIds: () => Effect.die("unused listAppOwnedChildThreadIds"),

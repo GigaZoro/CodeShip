@@ -200,6 +200,15 @@ describe("reviewRoundText", () => {
     expect(text).toContain("restate the findings in its task");
   });
 
+  it("names the work item on admission and refusal", () => {
+    const workKey = "AB#23462";
+    expect(reviewRoundText({ part: 1, round: 1 }, workKey)).toContain("round 1 of 3 for AB#23462");
+    expect(
+      reviewRoundLimitFailure({ part: 1, rounds: 3, workKey, rebaseRefusal: "not_approved" })
+        .message,
+    ).toContain("AB#23462 already ran 3 review rounds");
+  });
+
   it("leaves no next round after the last one", () => {
     const text = reviewRoundText({ part: 2, round: 3 });
     expect(text).toMatch(/^Review round 3 of 3 in this chat \(part 2\)\. The last one:/);
