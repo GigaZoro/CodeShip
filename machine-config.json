@@ -8,8 +8,8 @@
   "git_config": { "core.hooksPath": ".vite-hooks", "gc.pruneExpire": "1.day.ago" },
   "$ignore_local": ".claude/settings.local.json is Claude Code's own per-checkout list of commands a person approved in a chat. It holds nothing to share, so it stays local.",
   "ignore_local": [".claude/settings.local.json"],
-  "$automation_order": "\"one\" runs each occurrence on the first machine that is up, in VPS-first order (Zoro-VPS -> Zoro-PC -> MacBook-Pro-Andrii), with Zoro-VPS as the always-on quorum witness (automation_witness). Each task's settings exclude the job machine (CPC-Andri-KOK38): the job machine is linked to the MacBook, so a shared task's copy reaches it, and personal projects never run there.",
-  "automation_order": ["Zoro-VPS", "Zoro-PC", "MacBook-Pro-Andrii"],
+  "$automation_order": "\"one\" runs each occurrence on the first machine that is up, in automation_order among the eligible machines, with Zoro-VPS as the always-on quorum witness (automation_witness). Each task's settings exclude the job machine (CPC-Andri-KOK38): the job machine is linked to the MacBook, so a shared task's copy reaches it, and personal projects never run there.",
+  "automation_order": ["Zoro-VPS", "Luffy-VPS", "Zoro-PC", "MacBook-Pro-Andrii"],
   "automation_witness": "Zoro-VPS",
   "automations": {
     "CodeShip: keep translations up to date": "one",
@@ -94,6 +94,10 @@
     "Zoro-VPS": {
       "checkout": "/home/zoro/Projects/CodeShip",
       "codeship_environment_id": "52d42658-8c86-4dcd-a55c-fa12e79ebb54"
+    },
+    "Luffy-VPS": {
+      "checkout": "/home/zoro/Projects/CodeShip",
+      "codeship_environment_id": "4dbe1c59-128c-4780-8113-a0b247eb03e9"
     },
     "MacBook-Pro-Andrii": {
       "checkout": "/Users/zoro/Projects/CodeShip",

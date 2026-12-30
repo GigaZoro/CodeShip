@@ -2,7 +2,7 @@ Measure how many defects each review route finds, and publish the result for rev
 
 ## Context
 
-- This is a CodeShip shared task that runs on one machine per run (Zoro-VPS first, then Zoro-PC, then the MacBook as backup). Every step below works on all three hosts.
+- Each run uses one machine in the order declared by `automation_order` in the project’s `machine-config.json`.
 - Local checkout: `~/Projects/CodeShip`, the CodeShip project's folder on this machine. Do not switch branches, commit, stash, or edit files in it. Work in a separate git worktree next to it. This task never commits or pushes.
 - The run spends subscription allowance only, including its Codex judge calls. The runner refuses a Codex account that reports no included usage or holds a paid credit balance. Never work around that refusal, add an API key, switch accounts or buy usage.
 - The state folder is `${XDG_STATE_HOME:-~/.local/state}/review-recall` on macOS and Linux, and `%LOCALAPPDATA%\review-recall` on Windows.
