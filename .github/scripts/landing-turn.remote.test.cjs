@@ -479,7 +479,8 @@ async function workstationReview(t, scenario = "") {
   const cwd = cloneGated("workstation");
   const base = git(origin, "rev-parse", "main");
   git(cwd, "switch", "-qc", "cs/workstation");
-  commitChange(cwd, "first.txt", "First change AB#23400");
+  const untagged = scenario === "untagged";
+  commitChange(cwd, "first.txt", untagged ? "First change" : "First change AB#23400");
   commitChange(cwd, "last.txt", "Finish the stack");
   const head = git(cwd, "rev-parse", "HEAD");
   const tree = git(cwd, "rev-parse", "HEAD^{tree}");
@@ -519,7 +520,7 @@ async function workstationReview(t, scenario = "") {
       }),
     );
   reviews.close();
-  const item = "AB#23400";
+  const item = untagged ? `commit:${head.slice(0, 12)}` : "AB#23400";
   const recorded = service.recordApprovalReceipt(
     { item, reviewed_commit: head, base, reviewer, round: 1, tier: 2, verdict: "approved" },
     { worktree: cwd, taskId },
@@ -632,6 +633,13 @@ test(
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX, "refs/heads/landing-lease"), "");
   },
 );
+
+test("AB#23400: an untagged stack carries a commit-scoped review", POSIX_ONLY, async (t) => {
+  const { submit, reads, head, base, readMainPushes } = await workstationReview(t, "untagged");
+  assert.equal((await submit()).status, "landed");
+  assert.equal(reads().at(-1).item, `commit:${head.slice(0, 12)}`);
+  assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
+});
 
 for (const preRebase of [false, true]) {
   test(
