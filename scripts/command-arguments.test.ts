@@ -70,7 +70,7 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
   ],
   "../.github/scripts/align-windows-check-refs.cjs": [
     [[UNREAD], 1, unknownOption(UNREAD)],
-    [["0".repeat(40), "extra"], 1, "Usage: align-windows-check-refs.cjs <base>"],
+    [["0".repeat(40), "extra"], 1, "Usage: align-windows-check-refs.cjs <base|push>"],
   ],
   "../.github/scripts/set-mobile-version.cjs": [
     [[UNREAD], 1, unknownOption(UNREAD)],
@@ -571,6 +571,7 @@ function readsArgv(text: string): boolean {
 // Give these commands only their argument helpers. Importing the evaluation or
 // provider runtime before refusing bad input must fail even on a fast machine.
 const isolatedCommands = new Map<string, readonly string[]>([
+  ["../.github/scripts/align-windows-check-refs.cjs", [".github/scripts/git-limits.cjs"]],
   ["../.github/scripts/release-notes.cjs", [".github/scripts/git-limits.cjs"]],
   ["../evals/mcp-tool-use/compare-arms.ts", []],
   ["../evals/mcp-tool-use/regrade.ts", ["scripts/lib/command-line.ts"]],

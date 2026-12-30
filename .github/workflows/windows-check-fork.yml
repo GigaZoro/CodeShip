@@ -81,10 +81,9 @@ jobs:
 
       # A test that reads the checkout's history then fails here and not first on main.
       - name: Match the refs of the run on the push
-        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
-          BEFORE: ${{ inputs.base }}
+          BEFORE: ${{ github.event_name == 'push' && 'push' || inputs.base }}
         run: node .github/scripts/align-windows-check-refs.cjs $env:BEFORE
 
       # setup-vp's own cache restores a Linux-shaped store on Windows, which is

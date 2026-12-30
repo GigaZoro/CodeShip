@@ -8,6 +8,7 @@ const { test } = require("node:test");
 
 for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
 
+const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 const SCRIPT = path.join(__dirname, "align-windows-check-refs.cjs");
 const CHECK_BRANCH = "landing-win-check/3f243164";
 
@@ -20,7 +21,14 @@ function fixture(t) {
     GIT_CONFIG_GLOBAL: path.join(root, "none"),
     GIT_CONFIG_NOSYSTEM: "1",
   };
-  const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+  const git = (cwd, ...args) =>
+    execFileSync("git", args, {
+      cwd,
+      env,
+      encoding: "utf8",
+      ...GIT_CALL_LIMITS,
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    }).trim();
   const origin = path.join(root, "origin");
   git(root, "init", "--quiet", "-b", "main", origin);
   const commit = (message) => {
@@ -32,6 +40,14 @@ function fixture(t) {
   git(origin, "checkout", "--quiet", "-b", CHECK_BRANCH);
   commit("first change");
   const candidate = commit("second change");
+  for (const ref of [
+    "landing-lease/main",
+    "landing-lease/candidate",
+    "landing-win-check/other",
+    "feature",
+  ]) {
+    git(origin, "branch", ref, candidate);
+  }
   /** The checkout of a run on `candidate`: every branch fetched, HEAD detached at the commit. */
   const runner = (name) => {
     const cwd = path.join(root, name);
@@ -48,13 +64,14 @@ function fixture(t) {
     changed: git(cwd, "rev-list", "--count", `${base}..HEAD`),
   });
   const align = (cwd, from) =>
-    spawnSync(process.execPath, [SCRIPT, from], { cwd, env, encoding: "utf8" });
+    spawnSync(process.execPath, [SCRIPT, from ?? "push"], { cwd, env, encoding: "utf8" });
   return { origin, base, candidate, git, runner, refs, align };
 }
 
 test("AB#14490: a check before the push finds the refs the run on the push finds", (t) => {
   const { origin, base, candidate, git, runner, refs, align } = fixture(t);
   const beforePush = runner("before-push");
+  git(beforePush, "checkout", "-q", CHECK_BRANCH);
   assert.equal(refs(beforePush).ahead, "2");
   const { status, stderr } = align(beforePush, base);
   assert.equal(status, 0, stderr);
@@ -63,7 +80,15 @@ test("AB#14490: a check before the push finds the refs the run on the push finds
   git(origin, "branch", "-f", "main", candidate);
   git(origin, "checkout", "--quiet", "main");
   git(origin, "branch", "-D", CHECK_BRANCH, "--quiet");
-  assert.deepEqual(refs(beforePush), refs(runner("on-the-push")));
+  git(origin, "branch", "-D", "landing-lease/main", "landing-lease/candidate", "--quiet");
+  const after = runner("on-the-push");
+  assert.equal(align(after).status, 0);
+  assert.deepEqual(refs(beforePush), refs(after));
+  assert.equal(refs(after).head, "HEAD");
+  assert.deepEqual(
+    refs(after).all,
+    ["feature", "main"].map((name) => `refs/remotes/origin/${name} ${candidate}`),
+  );
   assert.equal(refs(beforePush).changed, "2", "check:changed still compares with the base");
 });
 
@@ -77,7 +102,7 @@ test("a base the candidate does not hold stops the check", (t) => {
   assert.equal(git(cwd, "rev-parse", "refs/remotes/origin/main"), base);
 });
 
-test("the Windows check aligns the refs only for a run before the push, ahead of the check", () => {
+test("the Windows check aligns the refs on both triggers, ahead of the check", () => {
   const workflow = fs.readFileSync(
     path.join(__dirname, "../workflows/windows-check-fork.yml"),
     "utf8",
@@ -88,5 +113,5 @@ test("the Windows check aligns the refs only for a run before the push, ahead of
   assert.ok(step > workflow.indexOf("uses: actions/checkout@"));
   assert.ok(step < workflow.indexOf("vp run check:changed $env:BEFORE"));
   const start = workflow.lastIndexOf("- name:", step);
-  assert.match(workflow.slice(start, step), /if: github\.event_name == 'workflow_dispatch'\n/);
+  assert.doesNotMatch(workflow.slice(start, step), /if:/);
 });
