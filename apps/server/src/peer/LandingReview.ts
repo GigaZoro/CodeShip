@@ -17,6 +17,7 @@ import { LANDING_REVIEW_PROGRAM } from "./landingReviewProgram.ts";
 
 type Verdict = typeof PeerLandingVerdict.Type;
 const isVerdict = Schema.is(PeerLandingVerdict);
+const isProcessError = Schema.is(ProcessRunner.ProcessRunError);
 const encodeInput = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -64,7 +65,12 @@ const make = Effect.gen(function* () {
         timeout: "5 seconds",
         maxOutputBytes: 4096,
       });
-      if (remote.code !== 0 || !remote.stdout.trim()) return "wrong repository";
+      if (remote.code !== 0 || !remote.stdout.trim()) {
+        yield* Effect.logError("Could not read the review project's origin.", {
+          exit: remote.code,
+        });
+        return "wrong repository";
+      }
       const repository = normalizeGitRemoteUrl(remote.stdout.trim());
       const key = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(repository));
       if (key !== request.repository) return "wrong repository";
@@ -77,10 +83,27 @@ const make = Effect.gen(function* () {
         timeout: "15 seconds",
         maxOutputBytes: 4096,
       });
-      if (result.code !== 0 || !isVerdict(result.stdout)) return "review service unavailable";
+      if (result.code !== 0 || !isVerdict(result.stdout)) {
+        // The child's diagnostics can include paths, records and command arguments.
+        yield* Effect.logError("Landing review verifier failed.", {
+          exit: result.code,
+          reason: result.code === 0 ? "invalid verdict" : "verifier exited",
+        });
+        return "review verifier failed";
+      }
       return result.stdout;
     },
-    Effect.orElseSucceed(() => "review service unavailable" as const),
+    Effect.catch((error) => {
+      const processError = isProcessError(error);
+      const verdict: Verdict = processError
+        ? error._tag === "ProcessTimeoutError"
+          ? "review verifier timed out"
+          : "review verifier failed"
+        : "review service unavailable";
+      return Effect.logError("Could not verify the landing review.", {
+        reason: error instanceof Error ? error.name : verdict,
+      }).pipe(Effect.as(verdict));
+    }),
   );
   return LandingReview.of({ decide });
 });
