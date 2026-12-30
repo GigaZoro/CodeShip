@@ -201,7 +201,11 @@ test("AB#8737: only a transient probe failure is probed again before the landing
       cwd: local,
       hosts: "box",
       mainCallMs,
-      after: (ms, run) => (delays.push(ms), setImmediate(run), () => {}),
+      after: (ms, run) => {
+        delays.push(ms);
+        if (ms !== mainCallMs) setImmediate(run);
+        return () => {};
+      },
       probeHost: async ({ host }) => ({ host, ok: false, reason: "x", fallback: "timeout" }),
     });
     assert.deepEqual(

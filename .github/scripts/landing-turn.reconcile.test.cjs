@@ -599,11 +599,15 @@ test(
       });
 
       // While the host cannot be reached, the run may still push: nothing starts another landing.
+      // Only the waits between tries are skipped. Fired at once, git's time limit would kill each read of main, and a
+      // killed read can leave the ref's lock behind for the landings below.
+      const mainCallMs = 5 * 60 * 1000;
       const unreachable = await landRemote({
         cwd: local,
         hosts: ["sim-linux"],
-        after: (_ms, run) => {
-          setImmediate(run);
+        mainCallMs,
+        after: (ms, run) => {
+          if (ms !== mainCallMs) setImmediate(run);
           return () => {};
         },
         execSsh: async () => ({ code: 255, signal: null, stdout: "", stderr: "" }),
