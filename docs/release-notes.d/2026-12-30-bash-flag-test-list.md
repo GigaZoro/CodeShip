@@ -1,0 +1,3 @@
+## 2026-12-30 — The check for tests that start bash with its own flags passes again
+
+- Maintainers: a test that starts bash with its own flags, or reaches a module that does, runs outside macOS file tracking, and the check now finds such tests the way `vp run check:changed` finds the tests of a changed module. Only the process holder needs no listing, because it tries a bash with those flags before it uses it; a new launch in its file fails the check until someone reviews it. The check moved to `scripts/machine-bash-tests.test.ts` and runs for every changed code file, so a new flag shows up before it lands.
