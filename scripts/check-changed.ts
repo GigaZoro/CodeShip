@@ -1467,6 +1467,10 @@ export const isTestSupport = (file: string) => {
 /** Whether `file` is a testkit of this repository, by its name. */
 export const isTestkitName = (file: string) =>
   /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !/\.test\./.test(file) && !isReferenceRepoPath(file);
+const MANIFEST = /(?:^|\/)package\.json$/;
+/** Whether `file` can start a bash, or can say which file a workspace import of one opens. */
+export const isMachineBashInput = (file: string) =>
+  (CODE.test(file) || MANIFEST.test(file)) && !isReferenceRepoPath(file);
 // Tests that list the checkout's files, each with the filter it lists them by. A glob beside the test
 // would state that filter a second time, and passes over hidden names.
 const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: string) => boolean]> = [
@@ -1474,6 +1478,7 @@ const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: stri
     "scripts/command-arguments.test.ts",
     (file) => isRepositoryCommandSource(file) || isRepositoryCommandManifest(file),
   ],
+  ["scripts/machine-bash-tests.test.ts", isMachineBashInput],
   ["scripts/testkit-names.test.ts", isTestkitName],
   ["scripts/worktree-release-suites.test.ts", isTestFile],
 ];
@@ -1485,7 +1490,7 @@ const isPlanTest = (file: string, text: string) =>
   file.startsWith("apps/server/") && text.includes("EXPLAIN QUERY PLAN");
 // Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
 // omits `require.resolve(` so path-reading helpers stay classified as source readers.
-const MODULE_SPECIFIER_PREFIX =
+export const MODULE_SPECIFIER_PREFIX =
   /(?:\b(?:from|import)|(?:^|[^\w$])(?:import|require|vi\.(?:mock|unmock|doMock|importActual|importMock))\s*\()\s*$/;
 const RE_EXPORT =
   /export\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+["'][^"']+["'];?/g;

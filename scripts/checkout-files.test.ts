@@ -32,14 +32,16 @@ function checkout() {
   };
 }
 
-it("lists new and hidden files, and leaves out ignored, deleted and replaced ones", () => {
+it("lists new, hidden and all tracked files, and leaves out ignored, deleted and replaced ones", () => {
   using fixture = checkout();
   const { root, git, write } = fixture;
-  write(".gitignore", "ignored.test.ts\n");
+  write(".gitignore", "ignored.test.ts\ntracked-ignored.test.ts\n");
   write("tracked.test.ts", "tracked");
   write("deleted.test.ts", "deleted");
   write("replaced.test.ts", "a file, then a directory");
+  write("tracked-ignored.test.ts", "tracked, though ignored");
   git("add", ".");
+  git("add", "--force", "tracked-ignored.test.ts");
   NodeFS.rmSync(NodePath.join(root, "deleted.test.ts"));
   NodeFS.rmSync(NodePath.join(root, "replaced.test.ts"));
   write("replaced.test.ts/inner.test.ts", "inner");
@@ -53,6 +55,7 @@ it("lists new and hidden files, and leaves out ignored, deleted and replaced one
     { file: ".github/hidden.test.mjs", text: "hidden" },
     { file: "new.test.ts", text: "new" },
     { file: "replaced.test.ts/inner.test.ts", text: "inner" },
+    { file: "tracked-ignored.test.ts", text: "tracked, though ignored" },
     { file: "tracked.test.ts", text: "tracked" },
   ]);
 });
