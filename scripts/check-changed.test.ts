@@ -6430,13 +6430,34 @@ it("fails a Windows job whose named test file its package leaves out, and runs t
     `export default { test: { include: ["**/*.test.ts"], exclude: ["left-out.test.ts"] } };\n`,
   );
   project.write("packages/example/left-out.test.ts", failingTest);
+  const chaos = "apps/server/integration/upgradeChaos.integration.test.ts";
+  project.write(chaos, failingTest);
+  project.write("apps/server/package.json", '{"scripts":{"test":"vp test run"}}');
+  project.write(
+    "apps/server/vite.config.mjs",
+    'export default { test: { exclude: ["integration/**"] } };',
+  );
   project.write(
     "packages/example/kept.test.ts",
     `import { it } from "vite-plus/test";\nit("kept ran", () => { console.log("kept test ran"); });\n`,
   );
   project.commit("tests");
+  const edited = project.run("", "", project.source, [], {
+    ...windowsTests(
+      ":edited:packages/example/kept.test.ts",
+      ":edited:packages/example/left-out.test.ts",
+      ":edited:" + chaos,
+    ),
+    GITHUB_ACTIONS: "true",
+  });
+  expect(edited.status, edited.stdout + edited.stderr).toBe(0);
+  expect(edited.stdout).toContain("kept test ran");
+  expect(edited.stdout).toContain(chaos + " not run here (test_upgrade_chaos)");
+  expect(edited.stdout).toContain(
+    "::notice title=Windows edited test excluded::packages/example/left-out.test.ts not run here",
+  );
   const result = project.run("", "", project.source, [], {
-    ...windowsTests("packages/example/kept.test.ts", "packages/example/left-out.test.ts"),
+    ...windowsTests(":edited:packages/example/kept.test.ts", "packages/example/left-out.test.ts"),
     GITHUB_ACTIONS: "true",
   });
   expect(result.status, result.stdout + result.stderr).toBe(1);

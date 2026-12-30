@@ -92,6 +92,7 @@ import {
   changedTestRequestEnv,
   changedTestRuntime,
   countTestGroups,
+  EDITED_TEST,
   gitEnvironment,
   gitEnvironmentChanges,
   type GitEnvironment,
@@ -1157,7 +1158,7 @@ const TestRequest = Schema.Struct({
   completed: Schema.optional(Schema.Array(Schema.String)),
   serverChains: Schema.optional(Schema.Number),
   priority: Schema.optional(Schema.Array(Schema.String)),
-  requireAll: Schema.optional(Schema.Boolean),
+  edited: Schema.optional(Schema.Array(Schema.String)),
 });
 const encodeTestRequest = Schema.encodeEffect(Schema.fromJsonString(TestRequest));
 const decodeTestSummary = Schema.decodeEffect(
@@ -2807,7 +2808,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // and sets CHECK_CHANGED_FAIL_FAST=1 for every landing check (including pre-wait and speculative).
   const shard = Option.getOrUndefined(yield* Config.option(Config.String("T3_WINDOWS_CHECK_PART")));
   // No landing waits for the `tests` job (.github/scripts/windows-tests.cjs), whose caller wants every failure.
-  const namedTests =
+  const requestedTests =
     shard === "tests"
       ? [
           ...new Set(
@@ -2818,6 +2819,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           ),
         ]
       : undefined;
+  const explicit = new Set(requestedTests?.filter((file) => !file.startsWith(EDITED_TEST)));
+  const edited = requestedTests
+    ?.filter((file) => file.startsWith(EDITED_TEST))
+    .map((file) => file.slice(EDITED_TEST.length))
+    .filter((file) => !explicit.has(file));
+  const namedTests = edited && [...explicit, ...edited];
   const landingTurn = Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
   const failFastSet =
     Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
@@ -3581,7 +3588,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               groupSize: CHANGED_TEST_GROUP_SIZE,
               uncached: requestUncached,
               serverChains,
-              ...(namedTests !== undefined ? { requireAll: true } : {}),
+              ...(edited ? { edited } : {}),
               ...(priorityTests.length > 0 ? { priority: priorityTests } : {}),
             },
             groupsAtOnce,

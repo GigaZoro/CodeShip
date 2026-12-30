@@ -158,7 +158,7 @@ function serverErrorPauses(sleep, signal) {
 
 const OUT_OF_REQUESTS = "GitHub allows this address no more requests before the time limit.";
 
-async function failuresOf(get, { repository, run, observations, sleep, signal }) {
+async function failuresOf(get, { repository, run, observations, excluded, sleep, signal }) {
   const failures = [];
   const failedOutliers = [];
   // Every read of one report shares these pauses, so an outage cannot multiply them by the number of jobs.
@@ -194,7 +194,12 @@ async function failuresOf(get, { repository, run, observations, sleep, signal })
     const published = job.steps?.some(
       (step) => step.name === "Publish Windows observations" && step.conclusion === "success",
     );
-    if (!published && (job.conclusion === "success" || job.conclusion === "skipped")) continue;
+    if (
+      !published &&
+      !run.display_title?.startsWith("Windows edited tests ") &&
+      (job.conclusion === "success" || job.conclusion === "skipped")
+    )
+      continue;
     for (const step of job.steps ?? []) {
       if (step.conclusion === "failure") failures.push(`${job.name}: step "${step.name}" failed`);
     }
@@ -204,6 +209,12 @@ async function failuresOf(get, { repository, run, observations, sleep, signal })
     );
     const before = observations.length;
     for (const annotation of annotations ?? []) {
+      if (
+        annotation.title === "Windows edited test excluded" &&
+        annotation.annotation_level === "notice"
+      ) {
+        excluded.add(annotation.message);
+      }
       if (
         annotation.title === "Windows landing observations" &&
         annotation.annotation_level === "notice"
@@ -477,10 +488,16 @@ async function waitForWindowsCheck({
     if (run?.status === "completed") {
       const url = run.html_url;
       const observations = [];
+      const excluded = new Set();
+      const report = { repository, run, observations, excluded, sleep, signal };
+      const details = () => ({
+        ...(observations.length ? { observations } : {}),
+        ...(excluded.size ? { excluded: [...excluded] } : {}),
+      });
       if (run.conclusion === "success") {
-        if (run.display_title?.startsWith("Windows landing shards "))
-          await failuresOf(get, { repository, run, observations, sleep, signal });
-        return { status: "passed", url, ...(observations.length ? { observations } : {}) };
+        if (/^Windows (landing shards|edited tests) /.test(run.display_title))
+          await failuresOf(get, report);
+        return { status: "passed", url, ...details() };
       }
       if (run.conclusion === "skipped") {
         return {
@@ -489,13 +506,13 @@ async function waitForWindowsCheck({
           reason: "GitHub skips the Windows check in this repository.",
         };
       }
-      const failures = await failuresOf(get, { repository, run, observations, sleep, signal });
+      const failures = await failuresOf(get, report);
       return {
         status: "failed",
         url,
         conclusion: run.conclusion,
         failures,
-        ...(observations.length ? { observations } : {}),
+        ...details(),
       };
     }
     const elapsed = clock() - started;

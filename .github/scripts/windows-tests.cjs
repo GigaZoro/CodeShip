@@ -1,7 +1,7 @@
 // Runs the test files a commit edits on Windows, in one job, before the commit goes to review. The landing's own
 // Windows check (windows-check.cjs) runs everything the commit affects, but only once its review is over.
 const { parseArgs } = require("node:util");
-const { isTestFile } = require("../../scripts/lib/cached-tests.ts");
+const { EDITED_TEST, isTestFile } = require("../../scripts/lib/cached-tests.ts");
 const { STOP_SIGNALS, runManagedWindowsCheck } = require("./landing-turn.cjs");
 const { NOT_PASSED_EXIT, WORKFLOW_PATH, WindowsRunUnwanted, git } = require("./windows-check.cjs");
 
@@ -75,7 +75,7 @@ async function main(argv, { cwd = process.cwd(), log = console.log, signal, wind
         remote: "origin",
         commit,
         base,
-        tests,
+        tests: tests.map((file) => (args.named.includes(file) ? file : EDITED_TEST + file)),
         signal,
         windowsCheck,
         report: console.error,

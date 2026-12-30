@@ -16,6 +16,7 @@ import {
 } from "vite-plus/test/node";
 import {
   CHECKOUT_HEAD_ENV,
+  EDITED_TEST,
   GROUP_TIME_MARKER,
   relativeTestPath,
   TEST_FILES_MARKER,
@@ -512,13 +513,17 @@ export function unstartedWindowsFile(
 }
 
 async function runCachedTestGroup(args: string[]) {
-  // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
-  // Windows job names has to run (`--require-all`).
-  const allowExcluded = args[0] === "--allow-excluded";
-  const checkChanged = allowExcluded || args[0] === "--require-all";
+  const checkChanged = args[0] === "--allow-excluded" || args[0] === "--require-all";
   const argv = checkChanged ? args.slice(1) : args;
   const separator = argv.indexOf("--");
-  const files = separator < 0 ? argv : argv.slice(0, separator);
+  const edited = new Set<string>();
+  const files = (separator < 0 ? argv : argv.slice(0, separator)).map((file) => {
+    if (args[0] !== "--require-all" || !file.startsWith(EDITED_TEST)) return file;
+    const path = file.slice(EDITED_TEST.length);
+    edited.add(NodePath.resolve(path));
+    return path;
+  });
+  const allowExcluded = args[0] === "--allow-excluded" || edited.size === files.length;
   const packageArgs = separator < 0 ? [] : argv.slice(separator + 1);
   const cli = createCLI();
   if (files.includes("--help")) {
@@ -669,8 +674,20 @@ async function runCachedTestGroup(args: string[]) {
       scheduled = specs;
       const found = new Set(specs.map((spec) => NodePath.resolve(spec.moduleId)));
       // Reported once the others have run, so one such file does not hide their results.
-      if (!allowExcluded || isRetry)
-        undiscovered = [...requested].filter((file) => !found.has(file));
+      undiscovered = [...requested].filter((file) => {
+        if (found.has(file)) return false;
+        if (isRetry) return true;
+        if (!edited.has(file)) return !allowExcluded;
+        const path = relativeTestPath(checkout, file);
+        const job =
+          path === "apps/server/integration/upgradeChaos.integration.test.ts"
+            ? " (test_upgrade_chaos)"
+            : "";
+        process.stdout.write(
+          `\n::notice title=Windows edited test excluded::${path.replaceAll("%", "%25")} not run here${job}\n`,
+        );
+        return false;
+      });
       const extra = [...found].filter((file) => !requested.has(file));
       if (extra.length)
         throw new Error("Unexpected test files in cache group: " + extra.join(", "));
