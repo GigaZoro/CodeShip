@@ -531,6 +531,12 @@ async function workstationReview(t, scenario = "") {
     service.findCoveringApproval(cwd, { base, head, item, env: host.env }).covered,
     false,
   );
+  if (scenario === "prior veto") {
+    service.recordApprovalReceipt(
+      { item, reviewed_commit: head, base, reviewer, round: 1, tier: 2, verdict: "blocked" },
+      { worktree: cwd },
+    );
+  }
 
   // Only the link is simulated. The source runs the server's decision in its own home.
   const { LANDING_REVIEW_PROGRAM } = require("../../apps/server/src/peer/landingReviewProgram.ts");
@@ -544,8 +550,6 @@ async function workstationReview(t, scenario = "") {
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line));
-  const program = path.join(root, "decision.mjs");
-  fs.writeFileSync(program, LANDING_REVIEW_PROGRAM);
   fs.writeFileSync(
     path.join(bin, "t3"),
     `#!/usr/bin/env node
@@ -561,7 +565,7 @@ const previous = fs.readFileSync(requests, "utf8").split("\\n").filter(Boolean);
 fs.appendFileSync(requests, input + "\\n");
 if (command !== "environment" || operation !== "landing-review" || request.origin !== "workstation" ||
     request.host !== "publisher" || scenario === "unreachable") process.exit(1);
-const verdict = execFileSync(process.execPath, [${JSON.stringify(program)}], {
+const verdict = execFileSync(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(LANDING_REVIEW_PROGRAM)}], {
   env: { ...process.env, ...source.env }, encoding: "utf8", timeout: 15000,
   input: JSON.stringify({ request, worktree: ${JSON.stringify(cwd)}, dbPath: source.database }),
 });
@@ -692,6 +696,7 @@ for (const [scenario, count, reason] of [
   ["missing seat", 1, "missing review seat"],
   ["unknown peer", 0, "unknown review peer"],
   ["host veto", 0, "review vetoed on the landing host"],
+  ["prior veto", 0, "review vetoed on the review origin"],
   ["late veto", 2, "review vetoed"],
   ["hook veto", 3, "review vetoed"],
   ["replay", 2, "replayed or mismatched review answer"],
