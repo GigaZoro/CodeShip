@@ -3121,8 +3121,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.peerLinksList]: (_input) =>
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
-        [WS_METHODS.peerLinksNames]: (_input) =>
-          peerLinks.names.pipe(Effect.map((links) => ({ links }))),
+        [WS_METHODS.peerLinksNames]: () => peerLinks.namesForClient(currentSession.scopes),
         [WS_METHODS.listSettlementRequests]: () => settlements.list(currentSession),
         [WS_METHODS.decideSettlementRequest]: (input) => settlements.decide(currentSession, input),
         [WS_METHODS.peerLinksLink]: (input) =>

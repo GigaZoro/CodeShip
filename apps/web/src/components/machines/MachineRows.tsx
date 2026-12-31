@@ -358,6 +358,9 @@ export function MachineRows(props: {
         {rows.map(({ health: _health, tightest: _tightest, ...row }) => (
           <MachineRow key={row.machine.environmentId} {...row} onLeave={props.onLeave} />
         ))}
+      </ul>
+      {/* Grow away from the anchored edge so resolving links cannot move Reconnect. */}
+      <ul className="flex flex-col divide-y divide-border/60 empty:hidden [[data-side=top]_&]:order-first [[data-side=right][data-align=end]_&]:order-first [[data-side=left][data-align=end]_&]:order-first">
         <LinkedMachineSuggestions machines={props.machines} onLeave={props.onLeave} />
       </ul>
     </div>

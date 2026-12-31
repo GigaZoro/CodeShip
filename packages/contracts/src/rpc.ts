@@ -30,7 +30,7 @@ import {
   PeerLinkClientPairingResult,
   PeerLinkCreateInput,
   PeerLinkError,
-  PeerLinkName,
+  PeerLinkNames,
   PeerLinkRemoveInput,
   PeerLinkRemoveResult,
   PeerLinkRequestAnswerInput,
@@ -1059,7 +1059,7 @@ const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
 /** The unexpired links' names, readable with thread read access. */
 const WsPeerLinksNamesRpc = Rpc.make(WS_METHODS.peerLinksNames, {
   payload: Schema.Struct({}),
-  success: Schema.Struct({ links: Schema.Array(PeerLinkName) }),
+  success: PeerLinkNames,
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
 });
 

@@ -1,4 +1,6 @@
 import {
+  AuthAccessReadScope,
+  type AuthEnvironmentScope,
   AuthMcpClientAccess,
   AuthMcpRegistrationError,
   AuthMcpTokenError,
@@ -17,6 +19,7 @@ import {
   type PeerLinkCreateInput,
   PeerLinkError,
   type PeerLinkName,
+  type PeerLinkNames,
   type PeerLinkSummary,
 } from "@t3tools/contracts/peerLink";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -166,6 +169,9 @@ export class PeerLinks extends Context.Service<
     readonly listStored: Effect.Effect<ReadonlyArray<PeerLink>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
+    readonly namesForClient: (
+      scopes: ReadonlyArray<AuthEnvironmentScope>,
+    ) => Effect.Effect<PeerLinkNames, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
     readonly get: (
       environmentId: EnvironmentId,
@@ -844,15 +850,21 @@ const make = Effect.gen(function* () {
     Effect.flatMap((rows) => Effect.forEach(rows, toLink)),
   );
 
-  const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
-    const links = yield* Effect.forEach(yield* readRows, toLink);
+  const namesForClient: PeerLinks["Service"]["namesForClient"] = Effect.fn(
+    "PeerLinks.namesForClient",
+  )(function* (scopes: ReadonlyArray<AuthEnvironmentScope>) {
+    const links = yield* listStored;
     const now = yield* DateTime.now;
-    return links.flatMap((link) =>
+    const live = links.flatMap((link) =>
       DateTime.isGreaterThan(link.expiresAt, now)
         ? [{ environmentId: link.environmentId, label: link.label }]
         : [],
     );
+    return scopes.includes(AuthAccessReadScope)
+      ? { links: live, hasStoredLinks: links.length > 0 }
+      : { links: live };
   });
+  const names = namesForClient([]).pipe(Effect.map((result) => result.links));
 
   const get: PeerLinks["Service"]["get"] = (environmentId) =>
     readRow(environmentId).pipe(
@@ -1201,6 +1213,7 @@ const make = Effect.gen(function* () {
     list,
     listStored,
     names,
+    namesForClient,
     get,
     unlink,
     resolve,

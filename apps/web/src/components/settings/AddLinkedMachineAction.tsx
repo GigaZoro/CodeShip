@@ -52,7 +52,7 @@ const addedToast = (name: string) =>
   });
 
 // A probe can finish after the popover that started it has closed.
-const manualPairing = Atom.make<AddEnvironmentPrefill | null>(null).pipe(
+const manualPairing = Atom.make<readonly AddEnvironmentPrefill[]>([]).pipe(
   Atom.withLabel("linked-machine:manual-pairing"),
 );
 
@@ -93,9 +93,11 @@ export function AddLinkedMachineAction({
         if (outcome.type === "manual") address = outcome.host ?? address;
       }
       onLeave?.();
-      openManual(
-        (current) =>
-          current ?? { environmentId: link.environmentId, label: link.label, host: address },
+      const request = { environmentId: link.environmentId, label: link.label, host: address };
+      openManual((queue) =>
+        queue.some((item) => item.environmentId === request.environmentId)
+          ? queue
+          : [...queue, request],
       );
       return;
     }
@@ -135,9 +137,14 @@ export function AddLinkedMachineAction({
 }
 
 export function AddLinkedMachineDialogHost() {
-  const [request, setRequest] = useAtom(manualPairing);
-  return request === null ? null : (
-    <ManualPairingDialog link={request} onClose={() => setRequest(null)} />
+  const [queue, setQueue] = useAtom(manualPairing);
+  const request = queue[0];
+  return request === undefined ? null : (
+    <ManualPairingDialog
+      key={request.environmentId}
+      link={request}
+      onClose={() => setQueue((current) => current.filter((item) => item !== request))}
+    />
   );
 }
 

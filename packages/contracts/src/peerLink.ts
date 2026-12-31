@@ -105,6 +105,13 @@ export const PeerLinkName = Schema.Struct({
 });
 export type PeerLinkName = typeof PeerLinkName.Type;
 
+export const PeerLinkNames = Schema.Struct({
+  links: Schema.Array(PeerLinkName),
+  /** Only for access readers. An expired link can still be added manually but has no live name. */
+  hasStoredLinks: Schema.optionalKey(Schema.Boolean),
+});
+export type PeerLinkNames = typeof PeerLinkNames.Type;
+
 export const PeerLinkCreateInput = Schema.Struct({
   /** Where the peer answers: an https, Tailscale, LAN or loopback base URL. */
   url: TrimmedNonEmptyString,

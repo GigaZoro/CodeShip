@@ -19,7 +19,8 @@ const FLEET_DESTINATION: SidebarNavDestination = "fleet";
 
 /**
  * The names query probes no machines. Only the open popover loads live links and resources.
- * If names are unavailable, leave the list accessible to clients that can read access settings.
+ * Older hosts omit the presence hint and expired links have no live name. Leave the list
+ * accessible unless the host has told us it has no stored links.
  */
 export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
   const machines = useSidebarMachines();
@@ -39,7 +40,7 @@ export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
   });
   if (
     machines.length < 2 &&
-    (hostId === null || (mayReadNames && names.error === null && !names.data?.links.length))
+    (hostId === null || names.data?.hasStoredLinks === false || (names.isPending && !names.data))
   )
     return null;
   return <MachineStripPopover machines={machines} />;

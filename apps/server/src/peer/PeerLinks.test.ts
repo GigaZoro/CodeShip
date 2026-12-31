@@ -6,6 +6,7 @@ import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - A peer with a certificate this machine does not trust.
 import * as NodeHttps from "node:https";
 import { NodeHttpServer } from "@effect/platform-node";
+import { AuthAccessReadScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { expect, it } from "@effect/vitest";
@@ -969,6 +970,9 @@ it.effect("reads one stored link without asking the peer", () =>
     Effect.gen(function* () {
       const b = yield* serveB(box);
       const a = yield* makeA(laptop);
+      expect(
+        yield* a.links.namesForClient([AuthOrchestrationReadScope, AuthAccessReadScope]),
+      ).toEqual({ links: [], hasStoredLinks: false });
       const pairing = yield* b.auth.issuePairingCredential();
       yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
       yield* Ref.set(b.probes, 0);
@@ -1134,6 +1138,12 @@ it.effect("tells the agent to link again once the peer revokes the link or it ex
       expect(yield* a.links.get(box.environmentId)).toEqual(expiredLink);
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["expired"]);
       expect(yield* a.links.names).toEqual([]);
+      yield* Ref.set(b.probes, 0);
+      expect(yield* a.links.namesForClient([AuthOrchestrationReadScope])).toEqual({ links: [] });
+      expect(
+        yield* a.links.namesForClient([AuthOrchestrationReadScope, AuthAccessReadScope]),
+      ).toEqual({ links: [], hasStoredLinks: true });
+      expect(yield* Ref.get(b.probes)).toBe(0);
       yield* Ref.set(b.bearers, []);
       const expired = yield* probe(a).pipe(Effect.flip);
       expect(expired.code).toBe("capability_denied");

@@ -31,11 +31,19 @@ const vmLink: PeerLinkSummary = {
   lastError: null,
   status: "reachable",
 };
+const secondLink: PeerLinkSummary = {
+  ...vmLink,
+  environmentId: EnvironmentId.make("second"),
+  label: "Studio",
+  urls: ["http://127.0.0.1:3774"],
+};
 
 // What the host's `peerLinks.list` answers. The CLI and agents link machines without this client.
 const server = vi.hoisted(() => ({
   links: [] as Array<PeerLinkSummary>,
   otherLinks: [] as Array<PeerLinkSummary>,
+  offlineMachine: false,
+  legacyNames: false,
   started: 0,
   interrupted: 0,
   answer: Promise.resolve(),
@@ -44,6 +52,8 @@ const server = vi.hoisted(() => ({
 function setup() {
   server.links = [];
   server.otherLinks = [];
+  server.offlineMachine = false;
+  server.legacyNames = false;
   server.started = 0;
   server.interrupted = 0;
   server.answer = Promise.resolve();
@@ -54,18 +64,20 @@ const savedAtom = Atom.make(false).pipe(Atom.keepAlive);
 vi.mock(import("../sidebar/useSidebarMachines"), () => ({
   useSidebarMachines: () => {
     const saved = useAtomValue(savedAtom);
-    return [{ environmentId: pairingHostId, label: "Desk" }, ...(saved ? [vmLink] : [])].map(
-      ({ environmentId, label }) => ({
-        environmentId,
-        label,
-        name: label,
-        machineKind: "server" as const,
-        disconnected: false,
-        availability: "live" as const,
-        enabled: true,
-        lastSeenAt: null,
-      }),
-    );
+    return [
+      { environmentId: pairingHostId, label: "Desk" },
+      ...(saved ? [vmLink] : []),
+      ...(server.offlineMachine ? [{ environmentId: hostId, label: "Laptop" }] : []),
+    ].map(({ environmentId, label }) => ({
+      environmentId,
+      label,
+      name: label,
+      machineKind: "server" as const,
+      disconnected: environmentId === hostId,
+      availability: environmentId === hostId ? ("offline" as const) : ("live" as const),
+      enabled: true,
+      lastSeenAt: null,
+    }));
   },
 }));
 
@@ -88,7 +100,14 @@ vi.mock(import("~/state/peerLinks"), async (original) => {
     ),
   ).pipe(AtomModule.swr({ staleTime: 10_000, revalidateOnMount: true }));
   const denied = AtomModule.make(false);
-  const names = AtomModule.make(() => AsyncResult.success({ links: server.links }));
+  const names = AtomModule.make(() =>
+    AsyncResult.success({
+      links: server.links
+        .filter((link) => DateTime.isGreaterThan(link.expiresAt, DateTime.nowUnsafe()))
+        .map(({ environmentId, label }) => ({ environmentId, label })),
+      ...(server.legacyNames ? {} : { hasStoredLinks: server.links.length > 0 }),
+    }),
+  );
   const lists = AtomModule.make((get) => [
     ...(server.otherLinks.length ? [AsyncResult.success({ links: server.otherLinks })] : []),
     get(list),
@@ -339,6 +358,92 @@ describe("LinkedEnvironmentsSettings", () => {
     expect(screen.getByRole("button", { name: /^Machines:/ }).elements()).toHaveLength(0);
     expect(server.started).toBe(0);
   });
+
+  it.each([false, true])(
+    "offers an expired link in the single-machine footer with legacy names %s",
+    async (legacyNames) => {
+      using flow = pairing();
+      server.legacyNames = legacyNames;
+      server.links = [{ ...vmLink, expiresAt: DateTime.makeUnsafe(0), status: "expired" }];
+      await using screen = await render(flow.strip);
+      const trigger = screen.getByRole("button", { name: /^Machines:/ });
+      expect(trigger.elements()).toHaveLength(1);
+      expect(server.started).toBe(0);
+      await trigger.click();
+      await page.getByRole("button", { name: "Add to this app" }).click();
+      const form = page.getByRole("dialog", { name: "Add boat-task to this app" });
+      await expect
+        .element(form.getByRole("textbox", { name: "Address" }))
+        .toHaveValue(vmLink.urls[0]!);
+      expect(flow.request).not.toHaveBeenCalled();
+      expect(flow.saved).toBe(false);
+    },
+  );
+
+  it("keeps both addresses when two Add attempts need manual pairing", async () => {
+    using flow = pairing();
+    server.links = [vmLink, secondLink];
+    const first = Promise.withResolvers<boolean>();
+    const second = Promise.withResolvers<boolean>();
+    flow.request.mockImplementation((_, { input }) =>
+      Effect.succeed({
+        ...(input.environmentId === vmLink.environmentId ? vmLink : secondLink),
+        type: "credential",
+        credential: "",
+      }),
+    );
+    flow.probe.mockImplementation((_, { environmentId }) =>
+      Effect.promise(() =>
+        environmentId === vmLink.environmentId ? first.promise : second.promise,
+      ),
+    );
+    await using screen = await render(flow.strip);
+    await screen.getByRole("button", { name: /^Machines:/ }).click();
+    const add = page.getByRole("button", { name: "Add to this app" });
+    await add.first().click();
+    await add.first().click();
+    await expect.poll(() => flow.probe.mock.calls.length).toBe(2);
+    first.resolve(false);
+    const form = page.getByRole("dialog", { name: "Add boat-task to this app" });
+    await expect
+      .element(form.getByRole("textbox", { name: "Address" }))
+      .toHaveValue(vmLink.urls[0]!);
+    second.resolve(false);
+    await form.getByRole("button", { name: "Cancel" }).click();
+    const next = page.getByRole("dialog", { name: "Add Studio to this app" });
+    await expect
+      .element(next.getByRole("textbox", { name: "Address" }))
+      .toHaveValue(secondLink.urls[0]!);
+    await expect.element(next.getByRole("textbox", { name: "Pairing code" })).toHaveValue("");
+    expect(flow.saved).toBe(false);
+  });
+
+  it.each([0, 2])(
+    "keeps Reconnect still when loading resolves to %i suggestions",
+    async (count) => {
+      using flow = pairing();
+      server.offlineMachine = true;
+      server.links = [vmLink, secondLink].slice(0, count);
+      const answer = Promise.withResolvers<void>();
+      server.answer = answer.promise;
+      await using screen = await render(flow.strip);
+      await screen.getByRole("button", { name: /^Machines:/ }).click();
+      const list = page.getByRole("dialog", { name: "Machines" });
+      const loading = list.getByText("Loading linked environments…");
+      await expect.element(loading).toBeVisible();
+      const reconnect = list.getByRole("button", { name: "Reconnect" });
+      const fromAnchor = () =>
+        Math.round(
+          list.element().getBoundingClientRect().bottom -
+            reconnect.element().getBoundingClientRect().bottom,
+        );
+      const before = fromAnchor();
+      answer.resolve();
+      await expect.element(loading).not.toBeInTheDocument();
+      expect(list.getByRole("button", { name: "Add to this app" }).elements()).toHaveLength(count);
+      expect(fromAnchor()).toBe(before);
+    },
+  );
 
   it("remembers a dismissal after reopening the list but still allows adding in Settings", async () => {
     using flow = pairing();
