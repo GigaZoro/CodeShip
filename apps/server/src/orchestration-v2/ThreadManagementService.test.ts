@@ -12,7 +12,9 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
+  AutoRouteDecision,
   OrchestrationV2Command,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
   OrchestrationV2ServerCommand,
   OrchestrationV2StoredEvent,
@@ -21,7 +23,11 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { USER_STOP_REASON } from "./runInterruptResult.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  AutoRouteConstraints,
+  AutoRoutingConstraints,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
@@ -160,6 +166,9 @@ const layerDispatchChokepointTest =
       readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
       readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
       readonly runs?: (threadId: ThreadId) => ReadonlyArray<Partial<OrchestrationV2Run>>;
+      /** Messages still waiting in the thread's queue. */
+      readonly queuedRuns?: ReadonlyArray<Partial<OrchestrationV2Run>>;
+      readonly queuedMessages?: ReadonlyArray<Partial<OrchestrationV2ConversationMessage>>;
       readonly providerThreads?: ReadonlyArray<unknown>;
       /** The thread's own pick, when it is not `codex_work`'s "test" model. */
       readonly modelSelection?: ModelSelection;
@@ -192,6 +201,7 @@ const layerDispatchChokepointTest =
       },
       ...(options.autoRouteOwnerRunId ? { autoRouteOwnerRunId: options.autoRouteOwnerRunId } : {}),
       archivedAt: null,
+      ...(options.queuedRuns ? { hasQueuedRuns: true } : {}),
       deletedAt: null,
       modelSelection,
       runtimeMode: "full-access",
@@ -205,10 +215,10 @@ const layerDispatchChokepointTest =
               thread: options.restrictedReview
                 ? { ...thread, reviewAssignment: { handle: "restricted" } }
                 : thread,
-              runs: options.runs?.(threadId) ?? [],
+              runs: options.runs?.(threadId) ?? options.queuedRuns ?? [],
               providerThreads: options.providerThreads ?? [],
               providerTurns: [],
-              messages: [],
+              messages: options.queuedMessages ?? [],
               turnItems: [],
             } as unknown as OrchestrationV2ThreadProjection),
           getThreadShell: () => Effect.succeed(thread as unknown as OrchestrationV2ThreadShell),
@@ -523,6 +533,7 @@ function claudeAccounts() {
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
             getAutoRoutingConstraints: () => Effect.undefined,
+            getRun: () => Effect.undefined,
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
@@ -1964,6 +1975,511 @@ it.effect.each(["reroute", "same_provider", "stay"] as const)(
     }).pipe(Effect.provide(layerTest));
   },
 );
+
+describe("a person's message in an Auto chat", () => {
+  const threadId = ThreadId.make("thread:thread-management:chokepoint");
+  const claude = ProviderInstanceId.make("claude_main");
+  const spare = ProviderInstanceId.make("claude_spare");
+  const sonnet = { instanceId: claude, model: "claude-sonnet-5-5" };
+  const opus = { instanceId: claude, model: "claude-opus-5-5" };
+  const settings = ServerSettings.layerTest({
+    providerInstances: {
+      [claude]: { driver: "claudeAgent", enabled: true },
+      [spare]: { driver: "claudeAgent", enabled: true },
+    },
+  });
+  const message = (key: string, text: string) =>
+    ({
+      type: "message.dispatch",
+      commandId: CommandId.make(`command:${key}`),
+      threadId,
+      messageId: MessageId.make(`message:${key}`),
+      text,
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    }) as const satisfies OrchestrationV2ServerCommand;
+  const plain = "Rename the Save button";
+  const hard = "Find the root cause of the deadlock";
+  const picked = [{ id: "effort", value: "low" }];
+  /** Every client sends this for a model with a Fast toggle nobody touched. */
+  const fastOff = { id: "fastMode", value: false };
+  const highEffort = { id: "effort", value: "high" };
+  /** An Auto router that can run only `runnable`, and what it was asked for. */
+  const router = (runnable: ReadonlyArray<ModelSelection>) => {
+    const asked: AutoQuotaRouting.QuotaDestinationRequest[] = [];
+    const layer = Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+      withAdmission: (effect) => effect,
+      select: (request) => {
+        asked.push(request);
+        const driver = ProviderDriverKind.make("claudeAgent");
+        const selection = runnable.find((entry) =>
+          request.accepts({ instanceId: entry.instanceId, driver } as ServerProvider, entry),
+        );
+        return selection === undefined
+          ? Effect.fail(new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No route." }))
+          : Effect.succeed({
+              version: 1,
+              selection,
+              driver,
+              entitlement: "claude-plan",
+              decidedAt: "2026-12-22T12:00:00Z",
+              workClass: "interactive",
+              reason: "upcoming_reset",
+              alternative: null,
+              observedAt: "2026-12-22T12:00:00Z",
+              resetsAt: null,
+              inventory: "measured",
+            });
+      },
+    });
+    return { asked, layer };
+  };
+
+  it.effect.each<{
+    readonly name: string;
+    readonly text: string;
+    readonly expected: AutoRouteConstraints | undefined;
+    readonly options?: ModelSelection["options"];
+    readonly agent?: boolean;
+    readonly stated?: AutoRoutingConstraints;
+  }>([
+    { name: "hard work", text: hard, expected: { turnTier: "frontier" } },
+    { name: "any other message", text: plain, expected: undefined },
+    { name: "a picked effort", text: hard, options: picked, expected: undefined },
+    {
+      name: "hard work with an untouched Fast toggle",
+      text: hard,
+      options: [fastOff],
+      expected: { turnTier: "frontier" },
+    },
+    { name: "an agent's message", text: hard, agent: true, expected: undefined },
+    {
+      name: "a stated tier",
+      text: hard,
+      stated: { capabilityTier: "fast" },
+      expected: { capabilityTier: "fast" },
+    },
+  ])("starts the chat by what it needs: $name", ({ text, expected, options, agent, stated }) => {
+    const { asked, layer } = router([opus]);
+    const selection = { ...opus, ...(options && { options }), quotaAwareAuto: true };
+    const sender = agent
+      ? ({ createdBy: "agent", creationSource: "server" } as const)
+      : ({ createdBy: "user", creationSource: "web" } as const);
+    const constraints = stated && { routingConstraints: stated };
+    const layerTest = layerDispatchChokepointTest(settings, {
+      modelSelection: selection,
+      quotaRouting: layer,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({}),
+    })([]);
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({ ...message("first", text), ...sender, ...constraints });
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("command:created"),
+        threadId: ThreadId.make("thread:created"),
+        projectId: ProjectId.make("project:thread-management:chokepoint"),
+        title: "New chat",
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        ...sender,
+        initialMessage: {
+          messageId: MessageId.make("message:created"),
+          text,
+          attachments: [],
+          ...constraints,
+        },
+      });
+      expect(asked.map((request) => request.routingConstraints)).toEqual([expected, expected]);
+      expect(asked.map((request) => request.requiredOptions)).toEqual([options, options]);
+    }).pipe(Effect.provide(layerTest));
+  });
+
+  const ownerRunId = RunId.make("run:thread-management:owner");
+  const raisedConstraints = { turnTier: "frontier" } as const;
+  /** Sends `command` to a started chat on `current`. */
+  const followUp = (input: {
+    readonly current: ModelSelection;
+    /** What the decision behind `current` was made for; null when no route chose it. */
+    readonly decision?: Pick<AutoRouteDecision, "requiredOptions" | "routingConstraints"> | null;
+    /** The chat ran on a model picked by hand until this message. */
+    readonly manual?: boolean;
+    /** The other account of its provider that the chat moves to. */
+    readonly moved?: ModelSelection;
+    /** What the chat's latest run used, when that is not `current`. */
+    readonly latest?: ModelSelection;
+    readonly queuedRun?: Partial<OrchestrationV2Run> & Pick<OrchestrationV2Run, "id">;
+    readonly queuedMessage?: Partial<OrchestrationV2ConversationMessage>;
+    readonly runnable: ReadonlyArray<ModelSelection>;
+    readonly command: OrchestrationV2ServerCommand;
+    readonly activeRunId?: RunId;
+  }) => {
+    const { asked, layer } = router(input.runnable);
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const checked: ModelSelection[] = [];
+    const ownerRun = {
+      id: ownerRunId,
+      ordinal: 1,
+      status: "completed" as const,
+      modelSelection: input.current,
+      autoRoute: {
+        selection: input.current,
+        ...input.decision,
+      } as OrchestrationV2Run["autoRoute"],
+    };
+    const layerTest = layerDispatchChokepointTest(settings, {
+      started: true,
+      ...(input.decision !== null && { autoRouteOwnerRunId: ownerRunId }),
+      modelSelection: { ...input.current, ...(!input.manual && { quotaAwareAuto: true }) },
+      latestRunModelSelection: input.latest ?? input.current,
+      runs: () => (input.queuedRun ? [ownerRun, input.queuedRun] : [ownerRun]),
+      ...(input.queuedRun && { queuedRuns: [input.queuedRun], tailRunId: input.queuedRun.id }),
+      ...(input.queuedMessage && { queuedMessages: [input.queuedMessage] }),
+      ...(input.activeRunId && { activeRunId: input.activeRunId }),
+      quotaRouting: layer,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        getAutoRoutingConstraints: () => Effect.undefined,
+        routeStartedAuto: ({ selection }) => {
+          checked.push(selection);
+          return Effect.succeed(
+            input.moved
+              ? { kind: "same_provider", selection: input.moved }
+              : { kind: "stay", selection: input.current },
+          );
+        },
+      }),
+    })(dispatched);
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch(input.command);
+      return {
+        asked: asked.map((request) => request.routingConstraints),
+        required: asked.map((request) => request.requiredOptions),
+        checked,
+        dispatched,
+      };
+    }).pipe(Effect.provide(layerTest));
+  };
+
+  it.effect("raises a started chat on its own account when a message needs more", () =>
+    Effect.gen(function* () {
+      const result = yield* followUp({
+        current: sonnet,
+        runnable: [{ ...opus, instanceId: spare }, opus],
+        command: message("harder", hard),
+      });
+      expect(result.asked).toEqual([raisedConstraints]);
+      expect(result.dispatched).toMatchObject([
+        {
+          modelSelection: opus,
+          requestedModelSelection: { quotaAwareAuto: true },
+          autoRoute: { selection: opus },
+          autoRoutePreviousRunId: "run:thread-management:started",
+        },
+      ]);
+    }),
+  );
+
+  it.effect.each<{
+    readonly name: string;
+    readonly current: ModelSelection;
+    readonly sent: ModelSelection;
+  }>([
+    {
+      name: "with an untouched Fast toggle",
+      current: { ...opus, options: [highEffort] },
+      sent: { ...opus, options: [highEffort, fastOff] },
+    },
+    {
+      name: "with nothing but an untouched Fast toggle",
+      current: opus,
+      sent: { ...opus, options: [fastOff] },
+    },
+  ])("raises a chat when the app sends back the selection it shows, $name", (test) =>
+    Effect.gen(function* () {
+      const result = yield* followUp({
+        ...test,
+        runnable: [opus],
+        command: {
+          ...message("shown", hard),
+          modelSelection: { ...test.sent, quotaAwareAuto: true },
+        },
+      });
+      expect(result.asked).toEqual([raisedConstraints]);
+      expect(result.required).toEqual([undefined]);
+      expect(result.dispatched).toMatchObject([{ autoRoute: { selection: opus } }]);
+    }),
+  );
+
+  it.effect("never raises a chat past an option picked for this message", () =>
+    Effect.gen(function* () {
+      const result = yield* followUp({
+        current: { ...opus, options: [highEffort] },
+        runnable: [opus],
+        command: {
+          ...message("picked", hard),
+          modelSelection: { ...opus, options: [...picked, fastOff], quotaAwareAuto: true },
+        },
+      });
+      expect(result.asked).toEqual([]);
+    }),
+  );
+
+  const queuedRunId = RunId.make("run:thread-management:queued");
+  const byPerson = { createdBy: "user", creationSource: "web" } as const;
+  const wakeSender = {
+    createdBy: "agent",
+    creationSource: "provider",
+    notification: {
+      source: { kind: "background_task" },
+      outcome: "completed",
+      summary: "Build finished",
+    },
+  } as const;
+  it.effect.each<{
+    readonly name: string;
+    readonly queued?: Partial<OrchestrationV2Run>;
+    readonly sender: Partial<OrchestrationV2ConversationMessage>;
+    /** The chat's selection, which the app sends back with the message. */
+    readonly shown?: ModelSelection;
+    readonly raised: boolean;
+  }>([
+    {
+      name: "against the raise that waits before it",
+      queued: { autoRoute: { selection: opus } as OrchestrationV2Run["autoRoute"] },
+      sender: byPerson,
+      raised: true,
+    },
+    {
+      name: "against that raise when the app sends back what the chat still shows",
+      queued: { autoRoute: { selection: opus } as OrchestrationV2Run["autoRoute"] },
+      sender: byPerson,
+      shown: { ...sonnet, options: [highEffort] },
+      raised: true,
+    },
+    { name: "never past a model picked before it", sender: byPerson, raised: false },
+    {
+      name: "past a message that follows the chat",
+      sender: { createdBy: "agent", creationSource: "server", followsThreadSelection: true },
+      raised: true,
+    },
+    {
+      name: "past a background wake, which nobody routed",
+      sender: wakeSender,
+      raised: true,
+    },
+  ])("raises a message that waits in a queue: $name", ({ queued, sender, shown, raised }) =>
+    Effect.gen(function* () {
+      const waiting = MessageId.make("message:waiting");
+      const result = yield* followUp({
+        current: shown ?? opus,
+        queuedRun: {
+          id: queuedRunId,
+          userMessageId: waiting,
+          status: "queued",
+          ordinal: 2,
+          modelSelection: opus,
+          ...queued,
+        },
+        queuedMessage: { id: waiting, ...sender },
+        runnable: [opus],
+        command: {
+          ...message("behind-queue", hard),
+          dispatchMode: { type: "queue_after_active" },
+          ...(shown && { modelSelection: { ...shown, quotaAwareAuto: true } }),
+        },
+        activeRunId: RunId.make("run:thread-management:active"),
+      });
+      expect(result.asked).toEqual(raised ? [raisedConstraints] : []);
+      // The orchestrator drops a decision that names any other run than the chat's last one.
+      expect(
+        result.dispatched.map((sent) =>
+          sent.type === "message.dispatch" ? sent.autoRoutePreviousRunId : null,
+        ),
+      ).toEqual([raised ? queuedRunId : undefined]);
+    }),
+  );
+
+  const elsewhere = { ...sonnet, instanceId: spare };
+  const raise = { autoRoute: { selection: elsewhere } as OrchestrationV2Run["autoRoute"] };
+  it.effect.each<{
+    readonly name: string;
+    readonly queued?: Partial<OrchestrationV2Run>;
+    readonly sender?: Partial<OrchestrationV2ConversationMessage>;
+    readonly sent?: Partial<
+      Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>
+    >;
+    readonly idle?: true;
+    readonly expected: ModelSelection;
+  }>([
+    { name: "the chat's own after a wake ran on another account", expected: opus },
+    {
+      name: "the chat's own while a wake waits on another account",
+      queued: {},
+      sender: wakeSender,
+      expected: opus,
+    },
+    {
+      name: "a raise that waits before it",
+      queued: raise,
+      sender: byPerson,
+      expected: elsewhere,
+    },
+    {
+      name: "the chat's own for a steer, which no waiting raise reaches",
+      queued: raise,
+      sender: byPerson,
+      sent: {
+        dispatchMode: {
+          type: "steer_active",
+          targetRunId: RunId.make("run:thread-management:active"),
+        },
+      },
+      expected: opus,
+    },
+    {
+      name: "the chat's own for a child's result, which follows the chat",
+      queued: raise,
+      sender: byPerson,
+      sent: {
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: { parentRunId: ownerRunId, generation: 1, taskIds: [] },
+      },
+      expected: opus,
+    },
+    {
+      name: "the chat's own when no turn runs, as it can start before the raise",
+      queued: raise,
+      sender: byPerson,
+      idle: true,
+      expected: opus,
+    },
+    {
+      name: "the chat's own when the raise is held",
+      queued: { ...raise, queueHeld: true },
+      sender: byPerson,
+      expected: opus,
+    },
+  ])("checks a message against $name", ({ queued, sender, sent, idle, expected }) =>
+    Effect.gen(function* () {
+      const waiting = MessageId.make("message:waiting");
+      const result = yield* followUp({
+        current: opus,
+        latest: elsewhere,
+        ...(queued && {
+          queuedRun: {
+            id: queuedRunId,
+            userMessageId: waiting,
+            status: "queued",
+            ordinal: 2,
+            modelSelection: elsewhere,
+            ...queued,
+          },
+          queuedMessage: { id: waiting, ...sender },
+        }),
+        runnable: [],
+        command: {
+          ...message("follow", plain),
+          dispatchMode: { type: "queue_after_active" },
+          ...sent,
+        },
+        ...(!idle && { activeRunId: RunId.make("run:thread-management:active") }),
+      });
+      expect(result.checked).toEqual([expected]);
+    }),
+  );
+
+  it.effect("keeps a strong model where it is when its account cannot go higher", () =>
+    Effect.gen(function* () {
+      const result = yield* followUp({
+        current: opus,
+        runnable: [{ ...opus, instanceId: spare }],
+        command: message("harder-no-room", hard),
+      });
+      expect(result.asked).toEqual([raisedConstraints]);
+      expect(result.dispatched).toMatchObject([{ modelSelection: opus }]);
+      expect(result.dispatched[0]).not.toHaveProperty("autoRoute");
+    }),
+  );
+
+  const activeRunId = RunId.make("run:thread-management:active");
+  it.effect.each<{ readonly name: string; readonly command: OrchestrationV2ServerCommand }>([
+    {
+      name: "a steer",
+      command: {
+        ...message("steer", hard),
+        dispatchMode: { type: "steer_active", targetRunId: activeRunId },
+      },
+    },
+    {
+      name: "an agent's message",
+      command: {
+        ...message("agent", hard),
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      },
+    },
+  ])("never raises a chat for $name", ({ command }) =>
+    Effect.gen(function* () {
+      const result = yield* followUp({ current: sonnet, runnable: [opus], command, activeRunId });
+      expect(result.asked).toEqual([]);
+      expect(result.dispatched).toMatchObject([{ modelSelection: sonnet }]);
+    }),
+  );
+
+  const onSpare = { ...opus, instanceId: spare };
+  it.effect.each<{
+    readonly name: string;
+    readonly input: Pick<Parameters<typeof followUp>[0], "decision" | "manual" | "moved">;
+    readonly kept: boolean;
+  }>([
+    {
+      name: "keeps one picked for its route on another account of its provider",
+      input: { decision: { requiredOptions: picked }, moved: onSpare },
+      kept: true,
+    },
+    {
+      name: "keeps one an agent set, on its account",
+      input: { decision: null },
+      kept: true,
+    },
+    {
+      name: "keeps one an agent set, on another account of its provider",
+      input: { decision: null, moved: onSpare },
+      kept: true,
+    },
+    {
+      name: "chooses again on another account when Auto chose the last one",
+      input: { decision: {}, moved: onSpare },
+      kept: false,
+    },
+    {
+      name: "chooses for a chat that only now moves to Auto",
+      input: { decision: null, manual: true },
+      kept: false,
+    },
+  ])("the effort of an Auto chat: $name", ({ input, kept }) =>
+    Effect.gen(function* () {
+      const result = yield* followUp({
+        ...input,
+        current: { ...opus, options: picked },
+        runnable: [opus, onSpare],
+        command: {
+          ...message("effort", plain),
+          modelSelection: { ...opus, quotaAwareAuto: true },
+        },
+      });
+      expect(result.required).toEqual([kept ? picked : undefined]);
+    }),
+  );
+});
 
 it.effect("never falls back to the excluded owner of a scheduled Auto thread (AB#12057)", () => {
   const instanceId = ProviderInstanceId.make("claudeAgent");
