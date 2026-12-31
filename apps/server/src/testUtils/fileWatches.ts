@@ -5,6 +5,7 @@ import * as NodeModule from "node:module";
 
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
@@ -59,6 +60,15 @@ export const silenceFileWatches = () => {
   NodeModule.syncBuiltinESMExports();
 };
 
+/** Two devices can give the same inode, and a directory without one would match every other. */
+const directoryIdentity = (fs: FileSystem.FileSystem, directory: string) =>
+  Effect.flatMap(fs.stat(directory), ({ dev, ino }) =>
+    Option.match(ino, {
+      onNone: () => Effect.die(new Error(`The file system gives no inode for ${directory}.`)),
+      onSome: (inode) => Effect.succeed(`${dev}:${inode}`),
+    }),
+  );
+
 /**
  * A `FileSystem` whose watches report what `save` writes and `rename` moves, and only that: a watch
  * hears of changes in the directory it was opened on, so one left on a replaced directory stays
@@ -66,7 +76,7 @@ export const silenceFileWatches = () => {
  */
 export const makeReportedChanges = () => {
   const watches = new Set<{
-    readonly directory: bigint | undefined;
+    readonly directory: string;
     readonly events: Queue.Enqueue<FileSystem.WatchEvent>;
   }>();
   const watch =
@@ -74,8 +84,8 @@ export const makeReportedChanges = () => {
     (directory, options) =>
       Stream.callback<FileSystem.WatchEvent, PlatformError.PlatformError>((events) =>
         Effect.acquireRelease(
-          Effect.map(fs.stat(directory), ({ ino }) => {
-            const watching = { directory: ino.valueOrUndefined, events };
+          Effect.map(directoryIdentity(fs, directory), (identity) => {
+            const watching = { directory: identity, events };
             watches.add(watching);
             options?.onReady?.();
             return watching;
@@ -86,9 +96,9 @@ export const makeReportedChanges = () => {
   const report = Effect.fnUntraced(function* (event: FileSystem.WatchEvent) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const { ino } = yield* fs.stat(path.dirname(event.path));
+    const changed = yield* directoryIdentity(fs, path.dirname(event.path));
     for (const { directory, events } of watches) {
-      if (directory === ino.valueOrUndefined) Queue.offerUnsafe(events, event);
+      if (directory === changed) Queue.offerUnsafe(events, event);
     }
   });
   return {

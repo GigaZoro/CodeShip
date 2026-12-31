@@ -3,8 +3,11 @@ import * as NodeFS from "node:fs";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -61,6 +64,34 @@ it.layer(NodeServices.layer)("file watches in server tests", (it) => {
         [other, "Create", path.join(other, "c.json")],
       ]);
       assert.equal(yield* Queue.size(reports), 0);
+    }),
+  );
+
+  it.effect("refuse a directory whose inode the file system does not give", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      // Windows names a temp folder with a "/" that `path.join` turns into "\".
+      const directory = path.normalize(yield* fs.makeTempDirectoryScoped());
+      const withoutInodes = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (file) => Effect.map(fs.stat(file), (info) => ({ ...info, ino: Option.none() })),
+      });
+      const { save, watch } = makeReportedChanges();
+
+      const opened = yield* Deferred.make<string>();
+      const watched = yield* watch(withoutInodes)(directory, {
+        onReady: () => Deferred.doneUnsafe(opened, Exit.succeed("opened")),
+      }).pipe(
+        Stream.runDrain,
+        Effect.catchDefect(Effect.succeed),
+        Effect.raceFirst(Deferred.await(opened)),
+      );
+      const saved = yield* save(path.join(directory, "a.json"), "{}").pipe(
+        Effect.provideService(FileSystem.FileSystem, withoutInodes),
+        Effect.catchDefect(Effect.succeed),
+      );
+      for (const refusal of [watched, saved]) assert.include(String(refusal), directory);
     }),
   );
 });
