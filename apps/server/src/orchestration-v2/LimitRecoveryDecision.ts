@@ -208,6 +208,7 @@ export function limitRecoveryTarget({
     return null;
   const roomAtMs = recoveryRoomAt({
     ...input,
+    planOnly: thread.planOnly,
     selection,
     projectId: thread.projectId,
     stopped: { instanceId: thread.latestRunProviderInstanceId, model: thread.latestRunModel },

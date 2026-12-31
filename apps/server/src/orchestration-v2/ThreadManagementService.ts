@@ -1457,6 +1457,7 @@ const make = Effect.gen(function* () {
     }
     const routed = yield* routing.route({
       selection: command.modelSelection,
+      planOnly: undefined,
       projectId: command.projectId,
       currentInstanceId: null,
       scheduled,
@@ -1533,6 +1534,7 @@ const make = Effect.gen(function* () {
       ) =>
         evaluateRecoveryScarcity({
           ...context,
+          planOnly: projection.thread.reviewAssignment?.planOnly,
           targetInstanceId,
           targetModel,
           sourceDriver:
@@ -1690,9 +1692,7 @@ const make = Effect.gen(function* () {
           runtimeMode,
           command.type === "delegated_task.request"
             ? command.reviewAssignment
-            : selection.quotaAwareAuto === true
-              ? yield* readReviewAssignment(thread)
-              : undefined,
+            : yield* readReviewAssignment(thread),
         ),
       };
       if (selection.quotaAwareAuto === true) {
@@ -1847,6 +1847,7 @@ const make = Effect.gen(function* () {
       if (checkLaunch) {
         const launch = yield* routing.failoverLaunch({
           selection,
+          planOnly: destination.planOnly,
           projectId,
           scheduled: input.scheduled,
           ...(background && !input.scheduled ? { background: true } : {}),
@@ -1909,6 +1910,7 @@ const make = Effect.gen(function* () {
           : undefined;
       const routeInput = {
         ...(observe && { observe }),
+        planOnly: destination.planOnly,
         selection,
         projectId,
         // A thread that never ran starts on the highest account in the order.

@@ -11817,6 +11817,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               null;
             const scarcity = evaluateRecoveryScarcity({
               providers,
+              planOnly: projection.thread.reviewAssignment?.planOnly,
               targetInstanceId: plannedSelection.instanceId,
               targetModel: plannedSelection.model,
               sourceDriver,

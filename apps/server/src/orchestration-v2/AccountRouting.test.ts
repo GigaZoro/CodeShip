@@ -227,6 +227,7 @@ describe("pay-per-use account priority", () => {
   const recovery = (account: ServerProvider) =>
     evaluateRecoveryScarcity({
       ...input([account]),
+      planOnly: undefined,
       targetInstanceId: account.instanceId,
       targetModel: opus.model,
       sourceDriver: claude,
@@ -423,6 +424,12 @@ describe("pay-per-use account priority", () => {
         ),
       );
       const launch = { projectId, selection: { instanceId: second, model: opus.model } };
+      const recovery = { ...input([account]), ...launch, stopped: launch.selection };
+      assert.equal(AccountRouting.recoveryRoomAt({ ...recovery, planOnly: undefined }), nowMs);
+      assert.equal(
+        AccountRouting.recoveryRoomAt({ ...recovery, planOnly: true }),
+        Date.parse(full.windows[0]!.resetsAt),
+      );
       assert.isNull(yield* routing.launchLimit(launch));
       const limit = yield* routing.launchLimit({ ...launch, planOnly: true });
       assert.equal(limit?.limitedUntil, full.windows[0]!.resetsAt);
@@ -448,6 +455,86 @@ describe("pay-per-use account priority", () => {
       assert.deepEqual(yield* routing.accountsWithRoom({ ...byDriver, planOnly: true }), []);
       assert.isDefined(account.payPerUse);
     }),
+  );
+
+  it.effect.each([
+    { planOnly: true, fallback: false, expected: "sibling" },
+    { planOnly: false, fallback: false, expected: "owner" },
+    { planOnly: true, fallback: true, expected: "wait" },
+    { planOnly: false, fallback: true, expected: "sibling" },
+  ])(
+    "routes a pinned scheduled continuation on a spent owner (planOnly=$planOnly, cross-driver fallback=$fallback)",
+    ({ planOnly, fallback, expected }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const otherDriver = fallback ? ProviderDriverKind.make("codex") : claude;
+        const sibling = fallback ? ProviderInstanceId.make("codex_work") : third;
+        const alternate = fallback ? autoAstraModels[0]!.slug : opus.model;
+        const providers = [
+          provider(second, {
+            usageLimits: full,
+            ...(!fallback && { payPerUse: api("available").payPerUse! }),
+          }),
+          provider(sibling, {
+            driver: otherDriver,
+            ...(fallback && { models: autoAstraModels }),
+            usageLimits: { ...full, windows: [{ ...full.windows[0]!, usedPercent: 20 }] },
+          }),
+        ];
+        const routing = yield* AccountRouting.AccountRouting.pipe(
+          Effect.provide(
+            AccountRouting.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerSettings.layerTest({
+                    ...settings([second, sibling]),
+                    providerInstances: {
+                      [second]: { driver: claude },
+                      [sibling]: { driver: otherDriver },
+                    },
+                  }).pipe(Layer.orDie),
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.succeed(providers),
+                  }),
+                  Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+                  Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                    getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                    getRunsUnderwayOn: () => Effect.succeed([]),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        const request = {
+          selection: { instanceId: second, model: opus.model },
+          projectId,
+          planOnly: planOnly ? (true as const) : undefined,
+        };
+        const saved = fallback
+          ? { fallbackModelSelections: [{ instanceId: sibling, model: alternate }] }
+          : {};
+        const continuation = { currentInstanceId: second, ...saved };
+        const block = yield* routing.scheduledRunBlock({
+          ...request,
+          delegates: [],
+          continuation,
+          cachedOnly: true,
+        });
+        const routed = yield* routing.route({
+          ...request,
+          ...continuation,
+          scheduled: true,
+          scheduledContinuation: saved,
+        });
+        assert.deepEqual(
+          { blocked: block !== null, target: routed.instanceId },
+          {
+            blocked: expected === "wait",
+            target: expected === "sibling" ? sibling : second,
+          },
+        );
+      }),
   );
 
   it.effect.each([false, true])(
@@ -4063,6 +4150,7 @@ describe("a thread whose provider has no account with room", () => {
       assert.equal(
         AccountRouting.recoveryRoomAt({
           ...meterContext(account),
+          planOnly: undefined,
           selection: { instanceId: agMain, model: "gemini-4-neon" },
           stopped: { instanceId: agMain, model: "gemini-4-neon" },
         }),
@@ -4387,6 +4475,7 @@ it.effect.each([
       const block = yield* routing.scheduledRunBlock({ ...request, delegates: [], continuation });
       const selection = yield* routing.route({
         ...request,
+        planOnly: undefined,
         ...continuation,
         scheduled: true,
         scheduledContinuation: {},
@@ -6200,6 +6289,7 @@ describe("MCP sign-ins in the layer", () => {
         Effect.gen(function* () {
           const routing = yield* AccountRouting.AccountRouting;
           return yield* routing.route({
+            planOnly: undefined,
             selection: { ...opus, instanceId },
             projectId,
             currentInstanceId: third,
@@ -6540,7 +6630,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
           const selection = { ...opus, instanceId: primary };
           const request = { projectId, selection };
           assert.deepEqual(
-            yield* routing.route({ ...request, currentInstanceId: null }),
+            yield* routing.route({ ...request, planOnly: undefined, currentInstanceId: null }),
             selection,
           );
           assert.deepEqual(yield* routing.failoverLaunch(request), { selection, failover: null });

@@ -152,6 +152,7 @@ const layerDispatchChokepointTest =
       readonly started?: boolean;
       readonly tailRunId?: RunId | null;
       readonly restrictedReview?: boolean;
+      readonly planOnly?: true;
       /** The run the started thread is working on; it is idle without one. */
       readonly activeRunId?: RunId;
       readonly worktreePath?: string;
@@ -203,7 +204,13 @@ const layerDispatchChokepointTest =
           getThreadRecords: (threadId) =>
             Effect.succeed({
               thread: options.restrictedReview
-                ? { ...thread, reviewAssignment: { handle: "restricted" } }
+                ? {
+                    ...thread,
+                    reviewAssignment: {
+                      handle: "restricted",
+                      ...(options.planOnly && { planOnly: true }),
+                    },
+                  }
                 : thread,
               runs: options.runs?.(threadId) ?? [],
               providerThreads: options.providerThreads ?? [],
@@ -513,6 +520,7 @@ function claudeAccounts() {
   const routing = (
     providers: ReadonlyArray<ServerProvider>,
     fundingForWorkspace?: ProviderRegistry.ProviderRegistry["Service"]["fundingForWorkspace"],
+    recordedLimits: AccountRouting.AccountRoutingContext["recordedLimits"] = new Map(),
   ) =>
     AccountRouting.layer.pipe(
       Layer.provide(
@@ -521,7 +529,7 @@ function claudeAccounts() {
           // Routing keeps the selection when it fails, so every read it makes must answer.
           Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+            getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
             getAutoRoutingConstraints: () => Effect.undefined,
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -690,94 +698,116 @@ it.effect.each([
   { scenario: "low headroom", used: 85, configured: false, grantFirst: false },
   { scenario: "account changed after the failure", used: 20, configured: true, grantFirst: false },
   { scenario: "sibling would use credits", used: 100, configured: false, grantFirst: true },
-] as const)(
-  "resumes a failed Auto thread on a sibling plan ($scenario)",
-  ({ used, configured, grantFirst }) => {
-    const { accounts, first, named, paid, settingsLayer, modelSelection, routing } =
-      claudeAccounts();
-    const [api, plan, sibling] = accounts;
-    const owner = { instanceId: paid, model: modelSelection.model };
-    const runId = RunId.make("run:thread-management:started");
-    const providers: ServerProvider[] = [
-      {
-        ...plan!,
-        instanceId: paid,
-        payPerUse: { ...api!.payPerUse!, linkedPlanInstanceId: paid },
-        usageLimits: {
-          ...sibling!.usageLimits!,
-          windows: [{ ...sibling!.usageLimits!.windows[0]!, usedPercent: used }],
-        },
-      },
-      {
-        ...plan!,
-        ...(grantFirst
-          ? { payPerUse: { ...api!.payPerUse!, billingConfirmedUntil: "2026-11-08T23:00:00.000Z" } }
-          : {}),
-      },
-      sibling!,
-    ].map((provider) => ({ ...provider, auth: { status: "authenticated", funding: "included" } }));
-    const dispatched: OrchestrationV2ServerCommand[] = [];
-    const layer = layerDispatchChokepointTest(settingsLayer, {
-      started: true,
-      modelSelection: { ...owner, instanceId: configured ? named : paid, quotaAwareAuto: true },
-      latestRunModelSelection: owner,
-      ...(configured ? {} : { autoRouteOwnerRunId: runId }),
-      runs: () => [
-        { id: runId, status: "failed", modelSelection: owner, providerInstanceId: paid },
-      ],
-      accountRouting: routing(providers),
-      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
-        withAdmission: (effect) => effect,
-        select: (request) => {
-          const chosen = providers.find((p) =>
-            request.accepts(p, { ...owner, instanceId: p.instanceId }),
-          );
-          if (!chosen)
-            return Effect.fail(
-              new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No account" }),
-            );
-          return Effect.succeed({
-            version: 1,
-            selection: { ...owner, instanceId: chosen.instanceId },
-            driver: chosen.driver,
-            entitlement: "claude-plan",
-            workClass: "interactive",
-            decidedAt: chosen.checkedAt,
-            reason: "only_available",
-            alternative: null,
-            observedAt: null,
-            resetsAt: null,
-            inventory: "measured",
-          });
-        },
-      }),
-    })(dispatched);
-    return Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
-      const threads = yield* ThreadManagementService.ThreadManagementService;
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:resume-auto"),
-        threadId: ThreadId.make("thread:thread-management:chokepoint"),
-        messageId: MessageId.make("message:resume-auto"),
-        text: "Resume",
-        attachments: [],
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "agent",
-        creationSource: "mcp",
-      });
-      const selection = { ...owner, instanceId: configured || grantFirst ? named : first };
-      expect(dispatched).toMatchObject([
-        {
-          modelSelection: selection,
-          requestedModelSelection: { quotaAwareAuto: true },
-          autoRoute: { selection },
-          autoRoutePreviousRunId: runId,
-        },
-      ]);
-    }).pipe(Effect.provide(layer));
+  {
+    scenario: "only the sibling's API credits were refused",
+    used: 100,
+    configured: false,
+    grantFirst: true,
+    planOnly: true,
   },
-);
+] as const)("resumes a failed Auto thread on a sibling plan ($scenario)", (row) => {
+  const { used, configured, grantFirst } = row;
+  const planOnly = "planOnly" in row && row.planOnly;
+  const { accounts, first, named, paid, settingsLayer, modelSelection, routing } = claudeAccounts();
+  const [api, plan, sibling] = accounts;
+  const owner = { instanceId: paid, model: modelSelection.model };
+  const runId = RunId.make("run:thread-management:started");
+  const providers: ServerProvider[] = [
+    {
+      ...plan!,
+      instanceId: paid,
+      payPerUse: { ...api!.payPerUse!, linkedPlanInstanceId: paid },
+      usageLimits: {
+        ...sibling!.usageLimits!,
+        windows: [{ ...sibling!.usageLimits!.windows[0]!, usedPercent: used }],
+      },
+    },
+    {
+      ...plan!,
+      ...(grantFirst
+        ? { payPerUse: { ...api!.payPerUse!, billingConfirmedUntil: "2026-11-08T23:00:00.000Z" } }
+        : {}),
+    },
+    sibling!,
+  ].map((provider) => ({ ...provider, auth: { status: "authenticated", funding: "included" } }));
+  const dispatched: OrchestrationV2ServerCommand[] = [];
+  const layer = layerDispatchChokepointTest(settingsLayer, {
+    started: true,
+    ...(planOnly && { restrictedReview: true, planOnly }),
+    modelSelection: { ...owner, instanceId: configured ? named : paid, quotaAwareAuto: true },
+    latestRunModelSelection: owner,
+    ...(configured ? {} : { autoRouteOwnerRunId: runId }),
+    runs: () => [{ id: runId, status: "failed", modelSelection: owner, providerInstanceId: paid }],
+    accountRouting: routing(
+      providers,
+      undefined,
+      planOnly
+        ? new Map([
+            [
+              first,
+              [
+                {
+                  apiCredit: true as const,
+                  refusedAt: "2026-11-08T00:02:00.000Z",
+                  resetAt: "2026-11-08T23:00:00.000Z",
+                },
+              ],
+            ],
+          ])
+        : undefined,
+    ),
+    quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+      withAdmission: (effect) => effect,
+      select: (request) => {
+        const chosen = providers.find((p) =>
+          request.accepts(p, { ...owner, instanceId: p.instanceId }),
+        );
+        if (!chosen)
+          return Effect.fail(new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No account" }));
+        return Effect.succeed({
+          version: 1,
+          selection: { ...owner, instanceId: chosen.instanceId },
+          driver: chosen.driver,
+          entitlement: "claude-plan",
+          workClass: "interactive",
+          decidedAt: chosen.checkedAt,
+          reason: "only_available",
+          alternative: null,
+          observedAt: null,
+          resetsAt: null,
+          inventory: "measured",
+        });
+      },
+    }),
+  })(dispatched);
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:resume-auto"),
+      threadId: ThreadId.make("thread:thread-management:chokepoint"),
+      messageId: MessageId.make("message:resume-auto"),
+      text: "Resume",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const selection = {
+      ...owner,
+      instanceId: configured || (grantFirst && !planOnly) ? named : first,
+    };
+    expect(dispatched).toMatchObject([
+      {
+        modelSelection: selection,
+        requestedModelSelection: { quotaAwareAuto: true },
+        autoRoute: { selection },
+        autoRoutePreviousRunId: runId,
+      },
+    ]);
+  }).pipe(Effect.provide(layer));
+});
 
 it.effect(
   "stamps autoRoutePreviousRunId from shell.tailRunId when queued runs sit behind a usage-limit failure (AB#14880)",
@@ -1230,8 +1260,18 @@ it.effect("a review looks for another provider than the one its parent run used 
 it.effect.each([
   { name: "offers a task's saved fallbacks to routing for a chat that already ran", started: true },
   { name: "leaves a task's first run in a new chat to the launch check", started: false },
-])("$name", ({ started }) => {
-  const current = ProviderInstanceId.make("codex_work");
+  {
+    name: "keeps a pinned research launch on the subscription",
+    started: false,
+    planOnly: true as const,
+  },
+  {
+    name: "keeps a pinned research continuation on the subscription",
+    started: true,
+    planOnly: true as const,
+  },
+])("$name", ({ started, planOnly }) => {
+  const current = ProviderInstanceId.make(planOnly ? "claude_main" : "codex_work");
   const fallbackModelSelections = [
     { instanceId: ProviderInstanceId.make("claude_max"), model: "claude-sonnet-5-5" },
   ];
@@ -1239,15 +1279,26 @@ it.effect.each([
   const offered: Array<unknown> = [];
   const layerTest = layerDispatchChokepointTest(
     ServerSettings.layerTest({
-      providerInstances: { [current]: { driver: "codex", enabled: true } },
+      providerInstances: {
+        [current]: { driver: planOnly ? "claudeAgent" : "codex", enabled: true },
+      },
     }),
     {
       started,
+      ...(planOnly && {
+        restrictedReview: true,
+        planOnly,
+        modelSelection: { instanceId: current, model: "claude-sonnet-5-5" },
+      }),
       accountRouting: Layer.mock(AccountRouting.AccountRouting)({
-        failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
+        failoverLaunch: (input) =>
+          Effect.sync(() => {
+            offered.push(input.planOnly);
+            return { selection: input.selection, failover: null };
+          }),
         route: (input) =>
           Effect.sync(() => {
-            offered.push(input.scheduledContinuation);
+            offered.push([input.scheduledContinuation, input.planOnly]);
             return input.selection;
           }),
       }),
@@ -1274,7 +1325,8 @@ it.effect.each([
       .pipe(Effect.flip);
 
     expect(offered).toEqual([
-      started ? { fallbackModelSelections, runtimeMode: "full-access" } : undefined,
+      ...(!started ? [planOnly] : []),
+      [started ? { fallbackModelSelections, runtimeMode: "full-access" } : undefined, planOnly],
     ]);
   }).pipe(Effect.provide(layerTest));
 });

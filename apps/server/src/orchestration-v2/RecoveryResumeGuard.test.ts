@@ -979,9 +979,33 @@ describe("RecoveryResumeGuard pure policy", () => {
     return { ...provider, usageLimits: { ...provider.usageLimits!, streamOnly: true } };
   };
 
+  it("keeps plan refusals separate from API-only refusals during recovery", () => {
+    const refusal = {
+      refusedAt: DateTime.formatIso(T0),
+      resetAt: DateTime.formatIso(DateTime.add(T0, { hours: 1 })),
+    };
+    const decide = (apiCredit: boolean, planOnly: true | undefined) =>
+      evaluateRecoveryScarcity({
+        planOnly,
+        providers: [weeklyStream(98)],
+        targetInstanceId: CLAUDE_A,
+        targetModel: "claude-opus-4-6",
+        sourceDriver: CLAUDE_DRIVER,
+        startedByUser: false,
+        nowMs: T0_MS,
+        recordedLimits: new Map([
+          [CLAUDE_A, [{ ...refusal, ...(apiCredit && { apiCredit: true as const }) }]],
+        ]),
+      });
+    assert.equal(decide(false, true).reason, "target_usage_limited");
+    assert.equal(decide(true, undefined).reason, "target_usage_limited");
+    assert.equal(decide(true, true).kind, "allow");
+  });
+
   it("does not defer a recovery on projected weekly consumption", () => {
     const decide = (target: ServerProvider, nowMs: number) =>
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [target],
         targetInstanceId: CLAUDE_A,
         targetModel: "claude-opus-4-6",
@@ -1075,6 +1099,7 @@ describe("RecoveryResumeGuard pure policy", () => {
     });
     const decide = (peer: ServerProvider) =>
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [peer, target],
         targetInstanceId: CODEX_A,
         targetModel: "gpt-5.4",
@@ -1134,6 +1159,7 @@ describe("RecoveryResumeGuard pure policy", () => {
 
     assert.equal(
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [scarceTarget],
         targetInstanceId: ANTIGRAVITY_A,
         targetModel: "gemini-4-neon",
@@ -1146,6 +1172,7 @@ describe("RecoveryResumeGuard pure policy", () => {
     );
     assert.deepEqual(
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [scarceTarget],
         targetInstanceId: ANTIGRAVITY_A,
         targetModel: "gemini-4-neon",
@@ -1158,6 +1185,7 @@ describe("RecoveryResumeGuard pure policy", () => {
     );
     assert.deepEqual(
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [limitedClaude, spilloverTarget],
         targetInstanceId: ANTIGRAVITY_A,
         targetModel: "gemini-4-neon",
@@ -3336,6 +3364,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
     ]);
     assert.deepEqual(
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [agProvider],
         targetInstanceId: ANTIGRAVITY_A,
         targetModel: "gemini-4-neon",
@@ -3348,6 +3377,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
     );
     assert.deepEqual(
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [agProvider],
         targetInstanceId: ANTIGRAVITY_A,
         targetModel: "claude-opus-4-6",
@@ -3405,6 +3435,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
     ]);
     assert.deepEqual(
       evaluateRecoveryScarcity({
+        planOnly: undefined,
         providers: [agRefreshed, codexSpillover],
         targetInstanceId: CODEX_A,
         targetModel: "gpt-5.4",
@@ -4398,6 +4429,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
       childId: ThreadId,
       parentId: ThreadId,
       relationshipToParent: "subagent" | "fork" = "subagent",
+      reviewAssignment?: OrchestrationV2AppThread["reviewAssignment"],
     ) {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sink = yield* EventSink.EventSinkV2;
@@ -4412,6 +4444,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
             occurredAt: yield* DateTime.now,
             payload: {
               ...child,
+              ...(reviewAssignment && { reviewAssignment }),
               lineage: {
                 parentThreadId: parentId,
                 rootThreadId: parentId,
@@ -4459,6 +4492,73 @@ describe("Orchestrator recovery guards end-to-end", () => {
         yield* TestClock.setTime(T0_MS);
         return yield* guardHarness(name, options);
       });
+
+    it.effect.each([true, false])(
+      "checks expiring credits at a delegated plan reset with planOnly=%s",
+      (planOnly) =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("resume-gate-plan-reset");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const parentId = ThreadId.make("thread:plan-parent");
+            const threadId = ThreadId.make("thread:plan-child");
+            yield* createThread({ threadId: parentId, worktreePath: harness.cwd });
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: harness.cwd,
+              stoppedBy: "usage-limit",
+            });
+            yield* delegateOf(threadId, parentId, "subagent", {
+              handle: "review_scoped",
+              ...(planOnly && { planOnly: true as const }),
+            });
+            const now = DateTime.add(T0, { hours: 2 });
+            yield* TestClock.setTime(DateTime.toEpochMillis(now));
+            const cycleEnd = DateTime.formatIso(DateTime.add(now, { days: 5 }));
+            yield* Ref.set(harness.providersRef, [
+              {
+                ...makeProvider({
+                  instanceId: CLAUDE_A,
+                  driver: CLAUDE_DRIVER,
+                  model: run.modelSelection.model,
+                  now,
+                  remainingPercent: 98,
+                  resetAt: DateTime.formatIso(DateTime.add(now, { days: 7 })),
+                }),
+                auth: { status: "authenticated", funding: "included" },
+                payPerUse: {
+                  linkedPlanInstanceId: CLAUDE_A,
+                  grantUsd: 50,
+                  cycleStart: DateTime.formatIso(T0),
+                  cycleEnd,
+                  billingConfirmedUntil: cycleEnd,
+                  balanceState: "available",
+                  checkedAt: DateTime.formatIso(now),
+                  spendUsd: 0,
+                  estimatedRemainingUsd: 50,
+                  spendSource: "metered",
+                  meteringStartedAt: DateTime.formatIso(T0),
+                  unpricedUsage: false,
+                },
+              },
+            ]);
+            const resume = orchestrator.dispatch(
+              resumeCommand("network recovery", threadId, run.id, "plan-reset"),
+            );
+            if (planOnly) {
+              yield* resume;
+              const { runs } = yield* orchestrator.getThreadProjection(threadId);
+              assert.lengthOf(runs, 2);
+              assert.isTrue(runs[1]!.recoveryOrigin);
+            } else {
+              assert.deepEqual(refusalOf(yield* resume.pipe(Effect.flip)), {
+                tag: "OrchestratorRecoveryDeferredError",
+                reason: "target_would_spend_credits",
+              });
+            }
+          }).pipe(Effect.provide(harness.layer));
+        }),
+    );
 
     it.effect.each(resumers)(
       "refuses %s for a run its person stopped, without starting a CLI",

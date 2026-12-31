@@ -756,6 +756,13 @@ describe("limitRecoveryTarget", () => {
       ...overrides,
     });
 
+  it("ignores an API-only refusal when the stopped research plan has room again", () => {
+    const thread = { ...named, restrictedReview: true, planOnly: true } as const;
+    const recordedLimits = new Map([[claudeAgent, [{ ...fableHold, apiCredit: true as const }]]]);
+    assert.equal(recoveryTarget({ thread })?.roomAtMs, Infinity);
+    assert.equal(recoveryTarget({ thread, recordedLimits })?.roomAtMs, now);
+  });
+
   it.each([
     ["the Auto thread ran the held model", {}],
     ["the thread names the held model", { thread: named }],

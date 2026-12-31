@@ -19,7 +19,13 @@ import {
   usageWindowAppliesToModel,
   usageWindowLimitEnd,
 } from "@t3tools/shared/usageLimits";
-import { recordedUsageLimitEnd, refusalEnds, refusalHolds } from "./AccountRouting.ts";
+import {
+  providersForBilling,
+  recordedUsageLimitEnd,
+  recoveryRefusals,
+  refusalEnds,
+  refusalHolds,
+} from "./AccountRouting.ts";
 import { typedByPersonInClient } from "./CommandPolicy.ts";
 import type { RecordedUsageLimit } from "./ProjectionStore.ts";
 import { ABORT_RECOVERY_WINDOW_MS, abortRecoveryBudget } from "./RunAbort.ts";
@@ -388,13 +394,12 @@ export type RecoveryScarcityDecision =
 function providerHasActiveLimit(
   provider: ServerProvider,
   nowMs: number,
-  recordedLimits: ReadonlyMap<ProviderInstanceId, ReadonlyArray<RecordedUsageLimit>>,
+  refusals: ReadonlyArray<RecordedUsageLimit>,
 ): boolean {
   const limits = provider.usageLimits;
   if (limits?.usageAllowed === false) return true;
   if (limits?.unavailable?.reason !== "unsupported" && exhaustedUsageWindow(provider, nowMs))
     return true;
-  const refusals = recordedLimits.get(provider.instanceId) ?? [];
   return refusals.some(
     (refusal) =>
       refusalHolds(provider, refusal) && recordedUsageLimitEnd(provider, refusal).end > nowMs,
@@ -406,6 +411,7 @@ function providerHasActiveLimit(
  * Chats started by the user are always exempt from scarcity deferral.
  */
 export function evaluateRecoveryScarcity(input: {
+  readonly planOnly: true | undefined;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly targetInstanceId: ProviderInstanceId;
   readonly targetModel: string;
@@ -417,7 +423,8 @@ export function evaluateRecoveryScarcity(input: {
   if (input.startedByUser) {
     return { kind: "allow", reason: "user_started_exempt" };
   }
-  const target = input.providers.find((provider) => provider.instanceId === input.targetInstanceId);
+  const providers = providersForBilling(input.providers, input.planOnly);
+  const target = providers.find((provider) => provider.instanceId === input.targetInstanceId);
   if (target === undefined) {
     return { kind: "allow", reason: "provider_unknown" };
   }
@@ -427,7 +434,7 @@ export function evaluateRecoveryScarcity(input: {
   }
   const canonicalTargetModel =
     resolveSelectableModel(target.driver, input.targetModel, target.models) ?? input.targetModel;
-  const targetRefusals = input.recordedLimits.get(target.instanceId) ?? [];
+  const targetRefusals = recoveryRefusals(input, target.instanceId);
   if (refusalEnds(target, targetRefusals, input.nowMs, canonicalTargetModel).length > 0) {
     return { kind: "defer", reason: "target_usage_limited" };
   }
@@ -472,11 +479,11 @@ export function evaluateRecoveryScarcity(input: {
   if (
     isCrossProviderSpillover &&
     minRemaining <= LOCKOUT_SPILLOVER_REMAINING_PERCENT_THRESHOLD &&
-    input.providers.some(
+    providers.some(
       (provider) =>
         provider.instanceId !== target.instanceId &&
         provider.enabled &&
-        providerHasActiveLimit(provider, input.nowMs, input.recordedLimits),
+        providerHasActiveLimit(provider, input.nowMs, recoveryRefusals(input, provider.instanceId)),
     )
   ) {
     return {

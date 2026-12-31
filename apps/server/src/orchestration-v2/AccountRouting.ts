@@ -105,6 +105,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { RESTRICTED_REVIEW_DRIVERS } from "../mcp/ReviewAssignmentRegistry.ts";
 import { autoProbeFailureReason } from "../provider/autoProbe.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -115,16 +116,15 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { waitingRunId } from "./ResumeEligibility.ts";
 
-/** Keep plan refusals and usage windows binding even when the account also has API credits. */
+/** Only isolated research sets planOnly. A saved fallback must also support its assignment. */
 export function providersForBilling(
   providers: ReadonlyArray<ServerProvider>,
   planOnly: boolean | undefined,
 ) {
-  return planOnly
-    ? providers.map((provider) =>
-        provider.payPerUse ? { ...provider, payPerUse: undefined } : provider,
-      )
-    : providers;
+  if (!planOnly) return providers;
+  return providers
+    .filter((provider) => RESTRICTED_REVIEW_DRIVERS.has(provider.driver))
+    .map((provider) => (provider.payPerUse ? { ...provider, payPerUse: undefined } : provider));
 }
 
 export interface AccountRoutingContext {
@@ -821,6 +821,15 @@ export function modelWithRoom(
   return model === null || accountLimitEnd(provider, input, model) !== null ? null : model;
 }
 
+/** A refusal from a different funding source cannot hold a subscription-only resume. */
+export function recoveryRefusals(
+  input: Pick<AccountRoutingContext, "recordedLimits"> & { readonly planOnly: true | undefined },
+  instanceId: ProviderInstanceId,
+) {
+  const refusals = input.recordedLimits.get(instanceId) ?? [];
+  return input.planOnly ? refusals.filter((refusal) => !refusal.apiCredit) : refusals;
+}
+
 /**
  * When a stopped run's next turn on `selection` can start: now if that account has room for it,
  * else when the last limit holding it ends. Where the run stopped, Infinity while any refusal
@@ -829,12 +838,13 @@ export function modelWithRoom(
  */
 export function recoveryRoomAt(
   input: AccountRoutingContext & {
+    readonly planOnly: true | undefined;
     readonly selection: ModelSelection;
     readonly projectId: ProjectId;
     readonly stopped: { readonly instanceId: ProviderInstanceId; readonly model: string };
   },
 ): number | null {
-  const provider = input.providers.find(
+  const provider = providersForBilling(input.providers, input.planOnly).find(
     (candidate) => candidate.instanceId === input.selection.instanceId,
   );
   if (provider === undefined) return null;
@@ -843,7 +853,7 @@ export function recoveryRoomAt(
   if (
     provider.instanceId === input.stopped.instanceId &&
     model === canonicalModel(provider, input.stopped.model) &&
-    (input.recordedLimits.get(provider.instanceId) ?? []).some(
+    recoveryRefusals(input, provider.instanceId).some(
       (refusal) =>
         refusal.authRefreshFailure !== true &&
         (!hasUsableApiCredit(provider, input.nowMs) || refusal.apiCredit === true) &&
@@ -2801,6 +2811,7 @@ export class AccountRouting extends Context.Service<
     /** The account and model a pinned selection's next turn runs on (`routeAccount`). */
     readonly route: (
       input: {
+        readonly planOnly: true | undefined;
         readonly selection: ModelSelection;
         readonly projectId: ProjectId;
         readonly currentInstanceId: ProviderInstanceId | null;
@@ -4900,7 +4911,10 @@ export const layer = Layer.effect(
       route: Effect.fn("AccountRouting.route")(
         function* (input) {
           if (input.selection.quotaAwareAuto === true) return input.selection;
-          const providers = yield* providerRegistry.getProviders;
+          const providers = providersForBilling(
+            yield* providerRegistry.getProviders,
+            input.planOnly,
+          );
           const named = providers.find(
             (provider) => provider.instanceId === input.selection.instanceId,
           );
