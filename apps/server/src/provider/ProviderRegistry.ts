@@ -759,7 +759,7 @@ export const layer = Layer.effect(
                   cycleStart:
                     existingCredit?.cycleStart ?? expectedCycle?.cycleStart ?? fallbackIso,
                   cycleEnd: existingCredit?.cycleEnd ?? expectedCycle?.cycleEnd ?? fallbackIso,
-                  balanceState: "exhausted" as const,
+                  balanceState: paused ? ("exhausted" as const) : ("unknown" as const),
                   checkedAt: fallbackIso,
                   ...(reason !== undefined ? { reason } : {}),
                   spendUsd: existingCredit?.spendUsd ?? null,

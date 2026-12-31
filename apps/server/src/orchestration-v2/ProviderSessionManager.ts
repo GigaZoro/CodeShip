@@ -930,7 +930,7 @@ export const layerWithOptions = (
                       browserToolsAvailable: false,
                       capabilities: new Set(),
                       subagent: true,
-                      reviewAssignment: session,
+                      reviewAssignment: { ...session, ...input.assignment },
                     });
                     yield* mcpSessions.set(issued.config);
                     return issued;
@@ -952,16 +952,18 @@ export const layerWithOptions = (
        */
       const requireReviewSession = Effect.fn("ProviderSessionManagerV2.requireReviewSession")(
         function* (driver: ProviderDriverKind, input: ProviderAdapter.ProviderAdapterV2TurnInput) {
-          const issued = (yield* mcpSessions.read(input.threadId))?.reviewAssignment?.handle;
+          const issued = (yield* mcpSessions.read(input.threadId))?.reviewAssignment;
           const handles = new Set([
             input.runtimePolicy.reviewAssignment?.handle,
             input.appThread.reviewAssignment?.handle,
-            issued,
+            issued?.handle,
           ]);
           if (handles.size === 1 && handles.has(undefined)) return;
           const reason = !RESTRICTED_REVIEW_DRIVERS.has(driver)
             ? "this provider cannot verify its session before inference"
-            : handles.size !== 1
+            : handles.size !== 1 ||
+                issued?.planOnly !== input.runtimePolicy.reviewAssignment?.planOnly ||
+                issued?.planOnly !== input.appThread.reviewAssignment?.planOnly
               ? "the assignment's isolated session is not in place"
               : undefined;
           if (reason === undefined) return;

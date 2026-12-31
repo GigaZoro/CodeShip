@@ -172,7 +172,7 @@ function accountState(credit: ServerProviderApiCredit, now: number): ApiCreditAc
     if (!hasCurrentApiCreditConfirmation(credit, now)) return "unattested";
   }
   if (credit.enabled === false) return "disabled";
-  if (credit.configurationError !== undefined) return "error";
+  if (credit.configurationError !== undefined || credit.balanceState === "unknown") return "error";
   if (
     credit.grantStopped ||
     credit.balanceState === "exhausted" ||

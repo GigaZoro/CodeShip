@@ -61,7 +61,7 @@ export const ServerProviderApiCredit = Schema.Struct({
   grantUsd: Schema.Number,
   cycleStart: IsoDateTime,
   cycleEnd: IsoDateTime,
-  balanceState: Schema.Literals(["available", "exhausted"]),
+  balanceState: Schema.Literals(["available", "exhausted", "unknown"]),
   checkedAt: IsoDateTime,
   exhaustedAt: Schema.optional(IsoDateTime),
   reason: Schema.optional(TrimmedNonEmptyString),

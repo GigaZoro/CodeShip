@@ -503,8 +503,14 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
         Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
         Effect.provideService(McpSchema.McpServerClient, client),
       );
-  const delegate = (assignment: string, clientRequestId: string, task = delegatedPrompt) =>
+  const delegate = (
+    assignment: string,
+    clientRequestId: string,
+    task = delegatedPrompt,
+    research = false,
+  ) =>
     invoke("delegate_task", {
+      ...(research ? { role: "research" } : {}),
       task,
       target: { providerInstanceId: instanceId, model: options.model },
       isolation: { type: "assignment", handle: assignment },
@@ -521,9 +527,10 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
     assignment: string,
     clientRequestId: string,
     task?: string,
+    research = false,
   ) {
     const afterSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
-    const call = yield* delegate(assignment, clientRequestId, task);
+    const call = yield* delegate(assignment, clientRequestId, task, research);
     if (call.isError === true) {
       return yield* Effect.die(new Error(JSON.stringify(call.content)));
     }
@@ -1728,7 +1735,17 @@ describe("orchestrator MCP toolkit", () => {
         const secondStatus = yield* review.runReview(
           registered.handle,
           "delegate-restricted-review-2",
+          undefined,
+          true,
         );
+        // The same handle cannot turn plan-only research into a credit-enabled review on retry.
+        const downgrade = yield* review.delegate(registered.handle, "delegate-restricted-review-2");
+        expect(downgrade.isError).toBe(true);
+        expect(downgrade.content).toEqual([
+          expect.objectContaining({
+            text: expect.stringMatching(/invalid_request[\s\S]*accepted with different isolation/),
+          }),
+        ]);
         expect(secondStatus.summary).toBe("Reviewed const answer = 43;\n");
         expect(secondStatus.reviewEvidence?.receipts).toEqual([
           expect.objectContaining({ handle: registered.handle, ...registered.material?.[0] }),

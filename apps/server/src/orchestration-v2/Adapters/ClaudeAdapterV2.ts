@@ -3926,7 +3926,7 @@ export function restrictedClaudeReview(input: {
     return refuse("the provider session serves a review the thread does not declare");
   }
   if (session === undefined) return refuse("the thread has no review-only MCP session");
-  if (session.handle !== declared.handle) {
+  if (session.handle !== declared.handle || session.planOnly !== declared.planOnly) {
     return refuse("the MCP session serves another assignment");
   }
   if (isClaudeProviderContinuationTurn(input.turnInput)) {
@@ -7802,11 +7802,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   ).pipe(Effect.provideService(Path.Path, path));
   const hostPlatform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
-  const resolveTurnUseApiCredits = (model: string | null): Effect.Effect<boolean> =>
+  const resolveTurnUseApiCredits = (
+    model: string | null,
+    policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  ): Effect.Effect<boolean> =>
     ApiCreditBalance.resolveClaudeUseApiCredits({
       instanceId: adapterOptions.instanceId,
       settings: adapterOptions.settings,
       model,
+      planOnly: policy.reviewAssignment?.planOnly === true,
       apiCreditBalance,
       ...(adapterOptions.getProviderSnapshot === undefined
         ? {}
@@ -8095,7 +8099,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const onUsageLimits = adapterOptions.bindUsageLimits
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
-        yield* assertApiCredit(yield* resolveTurnUseApiCredits(input.modelSelection.model));
+        const refusedRestrictedReview = (
+          refusal: McpProviderSession.ReviewAssignmentRefusedError,
+        ) =>
+          new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver: CLAUDE_PROVIDER,
+            providerSessionId: input.providerSessionId,
+            cause: refusal,
+          });
+        const sessionPlanOnly = input.runtimePolicy.reviewAssignment?.planOnly === true;
+        const refuseBilling = () =>
+          refusedRestrictedReview(
+            new McpProviderSession.ReviewAssignmentRefusedError({
+              reason: "plan-only research requires a subscription for the entire session",
+            }),
+          );
+        if (sessionPlanOnly && paid) return yield* refuseBilling();
+        yield* assertApiCredit(
+          yield* resolveTurnUseApiCredits(input.modelSelection.model, input.runtimePolicy),
+        );
         yield* verifyClaudeModelSelection(input.modelSelection, yield* loadModelCatalog).pipe(
           Effect.mapError(
             (cause) =>
@@ -14060,7 +14082,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return;
             }
             if (
-              context.input.workspaceFundingAccount !== undefined &&
+              (context.input.workspaceFundingAccount !== undefined ||
+                context.input.runtimePolicy.reviewAssignment?.planOnly) &&
               isClaudeOverageMetered(update?.overage) &&
               !context.paidOverageStopRequested &&
               context.retryBudgetFailure === undefined &&
@@ -14070,8 +14093,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const failure = makeProviderFailure({
                 class: "permission_error",
                 code: "claude_paid_overage_detected",
-                message:
-                  "Stopped this Auto turn because Claude reported paid extra usage on this account.",
+                message: context.input.runtimePolicy.reviewAssignment?.planOnly
+                  ? "Stopped research because Claude reported paid extra usage on this account."
+                  : "Stopped this Auto turn because Claude reported paid extra usage on this account.",
                 retryable: false,
               });
               yield* failStalledTurn(
@@ -16984,14 +17008,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           live.selection = selection;
         });
 
-        const refusedRestrictedReview = (
-          refusal: McpProviderSession.ReviewAssignmentRefusedError,
-        ) =>
-          new ProviderAdapter.ProviderAdapterOpenSessionError({
-            driver: CLAUDE_PROVIDER,
-            providerSessionId: input.providerSessionId,
-            cause: refusal,
-          });
         const closeRefusedQuery = Effect.fn("ClaudeAdapterV2.closeRefusedQuery")(function* (
           live: ClaudeLiveQueryContext,
         ) {
@@ -17128,6 +17144,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             opened.nativeThreadId === nativeThreadId &&
             !opened.stopping &&
             opened.restrictedReview?.handle === restrictedReview?.handle &&
+            opened.restrictedReview?.planOnly === restrictedReview?.planOnly &&
             (restrictedReview === undefined || opened.cwd === restrictedReview.cwd)
               ? opened
               : null;
@@ -17284,7 +17301,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.startedWithApiModelId !== compiledSelection.apiModelId &&
             claudeProgramWasReplaced(existing.program, yield* readProgram) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
-          const useApiCredits = yield* resolveTurnUseApiCredits(turnInput.modelSelection.model);
+          const useApiCredits = yield* resolveTurnUseApiCredits(
+            turnInput.modelSelection.model,
+            turnInput.runtimePolicy,
+          );
           if (
             !startsUpdatedProgram &&
             !turnInput.resume &&
@@ -17399,7 +17419,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     adapterOptions.settings,
                     cascade.tiers.map((tier) => tier.settings),
                     turnEnvironment,
-                    { useApiCredits, unreadablePolicy: cascade.unreadablePolicy },
+                    {
+                      useApiCredits,
+                      planOnly: restrictedReview.planOnly === true,
+                      unreadablePolicy: cascade.unreadablePolicy,
+                    },
                   );
                   return { restricted: restrictedReview };
                 })
@@ -18241,7 +18265,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
             wakeQuery?: ClaudeLiveQueryContext,
           ) {
-            yield* assertApiCredit(yield* resolveTurnUseApiCredits(turnInput.modelSelection.model));
+            const planOnly = turnInput.runtimePolicy.reviewAssignment?.planOnly === true;
+            if ((planOnly && paid) || (sessionPlanOnly && !planOnly)) return yield* refuseBilling();
+            yield* assertApiCredit(
+              yield* resolveTurnUseApiCredits(
+                turnInput.modelSelection.model,
+                turnInput.runtimePolicy,
+              ),
+            );
             modelCatalog = yield* loadModelCatalog;
             yield* verifyClaudeModelSelection(turnInput.modelSelection, modelCatalog).pipe(
               Effect.mapError(
@@ -19464,7 +19495,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           return transcripts;
         });
 
-        const readThinkingOrganization = resolveTurnUseApiCredits(session.model).pipe(
+        const readThinkingOrganization = resolveTurnUseApiCredits(
+          session.model,
+          input.runtimePolicy,
+        ).pipe(
           Effect.flatMap((useApiCredits) =>
             readClaudeThinkingOrganization({
               environment: adapterOptions.environment,

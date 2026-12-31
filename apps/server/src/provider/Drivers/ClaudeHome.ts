@@ -92,6 +92,7 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
   baseEnvironment: NodeJS.ProcessEnv = {},
   options?: {
     readonly useApiCredits?: boolean;
+    readonly planOnly?: boolean;
     readonly unreadablePolicy?: string | undefined;
   },
 ) {
@@ -120,7 +121,7 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
     (usesApiKey && environment.CLAUDE_CODE_OAUTH_TOKEN)
   )
     return yield* new ClaudeBillingConfigurationError({});
-  if (usesApiKey && options?.unreadablePolicy !== undefined)
+  if ((usesApiKey || options?.planOnly) && options?.unreadablePolicy !== undefined)
     return yield* new ClaudeBillingConfigurationError({ detail: options.unreadablePolicy });
 });
 

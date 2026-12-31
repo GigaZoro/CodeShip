@@ -7047,9 +7047,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.provide(layers)),
     );
 
-    it.effect(
-      "uses sdk-ts entrypoint and API key on restricted review turns when API credits apply",
-      () => {
+    it.effect.each([
+      { name: "ordinary review", planOnly: false, paid: false },
+      { name: "plan-only research with fallback", planOnly: true, paid: false },
+      { name: "plan-only research on a metered account", planOnly: true, paid: true },
+    ])(
+      "enforces restricted assignment billing before launching Claude for $name",
+      ({ planOnly, paid }) => {
         const events: Array<unknown> = [];
         const fixtures = consolidatedCreditFixtures(events);
         return Effect.gen(function* () {
@@ -7061,7 +7065,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 prefix: "t3-claude-review-home-",
               });
               const harness = yield* makeWakeHarnessWithOptions({
-                settings: { ...fixtures.settings, homePath },
+                settings: {
+                  ...fixtures.settings,
+                  ...(paid ? { billingKind: "payPerUse" as const } : {}),
+                  homePath,
+                },
                 environment: fixtures.environment,
                 inspect: Effect.succeed(
                   ClaudeAdapterV2.claudeQueryInspection({
@@ -7092,11 +7100,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 browserToolsAvailable: false,
                 reviewAssignment: {
                   handle: "assignment-credits",
+                  ...(planOnly ? { planOnly: true as const } : {}),
                   cwd,
                   attest: () => Effect.void,
                 },
               });
-              yield* harness.runtime.startTurn(
+              const turn = harness.runtime.startTurn(
                 makeClaudeTestTurnInput({
                   threadId: harness.threadId,
                   providerThread: harness.providerThread,
@@ -7107,10 +7116,28 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   nativeThreadHasTurns: false,
                   runtimePolicy: {
                     ...CLAUDE_TEST_RUNTIME_POLICY,
-                    reviewAssignment: { handle: "assignment-credits" },
+                    reviewAssignment: {
+                      handle: "assignment-credits",
+                      ...(planOnly ? { planOnly: true as const } : {}),
+                    },
                   },
                 }),
               );
+              if (paid) {
+                const error = yield* turn.pipe(Effect.flip);
+                assert.equal(error._tag, "ProviderAdapterTurnStartError");
+                assert.include(reviewRefusalIn(error)?.reason ?? "", "requires a subscription");
+                assert.isUndefined(harness.getOpenedOptions());
+                return;
+              }
+              yield* turn;
+              if (planOnly) {
+                const env = harness.getOpenedOptions()?.env;
+                assert.equal(env?.CLAUDE_CODE_OAUTH_TOKEN, "plan-token");
+                assert.isNotOk(env?.ANTHROPIC_API_KEY);
+                assert.equal(env?.CLAUDE_CODE_ENTRYPOINT, "t3-code");
+                return;
+              }
               assert.equal(
                 harness.getOpenedOptions()?.env?.ANTHROPIC_API_KEY,
                 "consolidated-api-key",
@@ -7139,8 +7166,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         name: "an unreadable managed policy cache",
         corruptRemoteSettings: true,
       },
+      {
+        name: "an unreadable managed policy on a plan-only assignment",
+        corruptRemoteSettings: true,
+        planOnly: true,
+      },
     ] as const)(
-      "rejects a restricted review on API credits before opening when blocked by $name",
+      "rejects a restricted assignment before opening a Claude process when billing is blocked by $name",
       (row) => {
         const events: Array<unknown> = [];
         const fixtures = consolidatedCreditFixtures(events);
@@ -7188,6 +7220,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 browserToolsAvailable: false,
                 reviewAssignment: {
                   handle: "assignment-billing-blocked",
+                  ...("planOnly" in row ? { planOnly: true as const } : {}),
                   cwd,
                   attest: () => Effect.void,
                 },
@@ -7204,7 +7237,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                     nativeThreadHasTurns: false,
                     runtimePolicy: {
                       ...CLAUDE_TEST_RUNTIME_POLICY,
-                      reviewAssignment: { handle: "assignment-billing-blocked" },
+                      reviewAssignment: {
+                        handle: "assignment-billing-blocked",
+                        ...("planOnly" in row ? { planOnly: true as const } : {}),
+                      },
                     },
                   }),
                 )

@@ -1544,6 +1544,8 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
     maxBatchThreads: Schema.Number,
     /** Whether this server admits the one rebase review after an approved round 3. An older linked server sends nothing: read it as no. */
     postCapRebaseReview: Schema.optional(Schema.Boolean),
+    /** Assignment-isolated research cannot use API credits. Absent on older servers. */
+    planOnlyResearch: Schema.optional(Schema.Boolean),
   }),
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;

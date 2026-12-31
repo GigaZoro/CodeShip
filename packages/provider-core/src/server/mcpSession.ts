@@ -54,6 +54,7 @@ export interface ReviewAssignmentSessionEvidence {
  */
 export interface ReviewAssignmentSession {
   readonly handle: string;
+  readonly planOnly?: true;
   readonly cwd: string;
   readonly attest: (
     evidence: ReviewAssignmentSessionEvidence,

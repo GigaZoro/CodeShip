@@ -318,7 +318,11 @@ export const ReviewAssignmentHandle = Schema.String.check(
 );
 
 /** A delegated reviewer whose only tool reads this assignment through the server's read broker. */
-export const OrchestrationV2ReviewAssignment = Schema.Struct({ handle: ReviewAssignmentHandle });
+export const OrchestrationV2ReviewAssignment = Schema.Struct({
+  handle: ReviewAssignmentHandle,
+  /** Isolated research stays on the subscription even if the plan refuses a later turn. */
+  planOnly: Schema.optionalKey(Schema.Literal(true)),
+});
 export type OrchestrationV2ReviewAssignment = typeof OrchestrationV2ReviewAssignment.Type;
 
 export const OrchestrationV2NativeRefStrength = Schema.Literals(["strong", "weak", "none"]);

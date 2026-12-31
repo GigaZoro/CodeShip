@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -174,6 +175,58 @@ it.effect.each([
             stopped ? ApiCreditBalance.API_CREDIT_GRANT_USED_REASON : undefined,
           );
         }
+      }),
+    );
+  }),
+);
+
+it.effect("keeps a refused plan on OAuth when credits become available mid-session", () =>
+  Effect.gen(function* () {
+    const checkedAt = "2026-11-19T12:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(checkedAt));
+    const spend = yield* Ref.make<AccountSpend | "unreadable">({
+      spendUsd: 0,
+      unpricedUsage: false,
+    });
+    yield* withMeteredSpend(
+      spend,
+      Effect.gen(function* () {
+        const meter = yield* ApiCreditBalance.ApiCreditBalance;
+        const instanceId = grantConfig.linkedPlanInstanceId;
+        const choose = (planOnly: boolean) =>
+          ApiCreditBalance.resolveClaudeUseApiCredits({
+            instanceId,
+            settings: {
+              billingKind: "plan",
+              apiCreditsEnabled: true,
+              apiKey: "fixture",
+              apiCreditGrantUsd: grantConfig.grantUsd,
+              apiCreditCycleEnd: grantConfig.cycleEnd,
+            },
+            model: "claude-opus",
+            planRefused: true,
+            planOnly,
+            apiCreditBalance: Option.some(meter),
+            getProviderSnapshot: Effect.succeed({
+              instanceId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              installed: true,
+              status: "ready" as const,
+              version: "2.1.0",
+              checkedAt,
+              auth: { status: "authenticated" as const, funding: "included" as const },
+              models: [],
+              slashCommands: [],
+              skills: [],
+            }),
+          });
+        assert.isFalse(yield* choose(true));
+        yield* meter.configure(instanceId, grantConfig);
+        yield* meter.meter;
+        yield* confirmTestBilling(meter, instanceId, "fixture", grantConfig.cycleEnd);
+        assert.isTrue(yield* choose(false));
+        assert.isFalse(yield* choose(true));
       }),
     );
   }),

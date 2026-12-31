@@ -11979,7 +11979,10 @@ describe("OrchestratorMcpService provider resolution", () => {
         const claudeInstanceId = ProviderInstanceId.make("claude_work");
         const claudeDriver = ProviderDriverKind.make("claudeAgent");
         const codexDriver = ProviderDriverKind.make("codex");
-        const commands: Array<{ readonly modelSelection?: unknown }> = [];
+        const commands: Array<{
+          readonly modelSelection?: unknown;
+          readonly reviewAssignment?: unknown;
+        }> = [];
         const previewed: Array<{ readonly runtimeMode?: unknown; readonly codex: boolean }> = [];
         let ready = true;
         const task = {
@@ -12109,6 +12112,19 @@ describe("OrchestratorMcpService provider resolution", () => {
             commands.map((command) => command.modelSelection),
             [standIn, { ...standIn, options: effort }],
           );
+          assert.deepEqual(commands.at(-1)?.reviewAssignment, { handle: "assignment-1" });
+          yield* service.delegateTask(scope, {
+            task: "Compare the proposals.",
+            role: "research",
+            isolation: { type: "assignment", handle: "assignment-1" },
+            target: { providerInstanceId: claudeInstanceId, model: "claude-opus" },
+            mode: "async",
+            clientRequestId: "restricted-research",
+          });
+          assert.deepEqual(commands.at(-1)?.reviewAssignment, {
+            handle: "assignment-1",
+            planOnly: true,
+          });
           const badOption = yield* review("restricted-bad-option", [
             { id: "reasoningEffort", value: "xhigh" },
           ]).pipe(Effect.flip);
@@ -12118,7 +12134,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const refused = yield* review("restricted-unknown").pipe(Effect.flip);
           assert.equal(refused.code, "restricted_review_unsupported");
           assert.notInclude(refused.message, "requested options");
-          assert.equal(commands.length, 2);
+          assert.equal(commands.length, 3);
           assert.deepEqual(
             previewed.map((entry) => entry.runtimeMode),
             Array(previewed.length).fill("approval-required"),
@@ -15245,6 +15261,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const result = yield* service.capabilities(scope);
         assert.isTrue(result.features.postCapRebaseReview);
+        assert.isTrue(result.features.planOnlyResearch);
         assert.isDefined(result.capacity);
         assert.equal(result.capacity?.cpuCores, 12);
         assert.equal(result.capacity?.loadAverage1m, 3.0);

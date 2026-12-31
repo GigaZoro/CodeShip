@@ -2080,6 +2080,11 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const sameAssignment = (
+    a: OrchestrationV2ReviewAssignment | undefined,
+    b: OrchestrationV2ReviewAssignment | undefined,
+  ) => a?.handle === b?.handle && a?.planOnly === b?.planOnly;
+
   /**
    * A clientRequestId keeps the isolation it was accepted with, so a retry can neither return an
    * ordinary task as a restricted review nor turn one review into another assignment's.
@@ -2103,7 +2108,7 @@ const make = Effect.gen(function* () {
           : (yield* threadManagement
               .getThreadRecords(childThreadId, [])
               .pipe(Effect.mapError(threadManagementFailure))).thread.reviewAssignment;
-      if (accepted?.handle === input.requested?.handle) return;
+      if (sameAssignment(accepted, input.requested)) return;
       return yield* failure("invalid_request", ASSIGNMENT_ISOLATION_REUSED_MESSAGE);
     },
   );
@@ -4948,6 +4953,7 @@ const make = Effect.gen(function* () {
           scheduledTasks: true,
           maxBatchThreads: 20,
           postCapRebaseReview: true,
+          planOnlyResearch: true,
         },
       };
     }),
@@ -5014,7 +5020,12 @@ const make = Effect.gen(function* () {
         }
         // Refuse before receipt reuse or peer forwarding can turn a restricted request into ordinary work.
         const reviewAssignment =
-          typeof input.isolation === "object" ? { handle: input.isolation.handle } : undefined;
+          typeof input.isolation === "object"
+            ? {
+                handle: input.isolation.handle,
+                ...(input.role === "research" ? { planOnly: true as const } : {}),
+              }
+            : undefined;
         if (reviewAssignment !== undefined) {
           yield* requireRestrictableReview(scope.thread.threadId, input, reviewAssignment);
         }
@@ -5182,7 +5193,7 @@ const make = Effect.gen(function* () {
               (review !== undefined && running.workKey !== itemKey) ||
               !isSameReviewTarget(running.review?.subject, reviewTarget) ||
               !matchesWorktreeTarget(running) ||
-              runningAssignment?.handle !== reviewAssignment?.handle
+              !sameAssignment(runningAssignment, reviewAssignment)
             ) {
               return yield* failure(
                 "invalid_request",

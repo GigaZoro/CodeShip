@@ -103,6 +103,7 @@ it("distinguishes a provider snapshot without an estimate from an unsafe credit 
     { grantStopped: true },
     { enabled: false },
     { configurationError: "Unavailable" },
+    { balanceState: "unknown" },
     { unattested: true },
     { billingConfirmedUntil: NOW_ISO },
     { cycleEnd: NOW_ISO },

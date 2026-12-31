@@ -869,7 +869,7 @@ export const make = Effect.gen(function* () {
     const receipt = active.get(instanceId);
     yield* meterUnlocked();
     const balance = yield* snapshot(instanceId);
-    if (balance === undefined || balance.balanceState === "exhausted")
+    if (balance === undefined || balance.balanceState !== "available")
       return yield* new ApiCreditExhausted({
         instanceId,
         reason: balance?.grantStopped
@@ -1052,6 +1052,8 @@ export interface ResolveClaudeUseApiCreditsInput {
   readonly apiCreditBalance: Option.Option<ApiCreditBalance["Service"]>;
   readonly getProviderSnapshot?: Effect.Effect<ServerProvider>;
   readonly planRefused?: boolean;
+  /** Session policy overrides both the credit expiry preference and a refusal of the plan. */
+  readonly planOnly?: boolean;
   readonly readRefusals?: (
     now: DateTime.Utc,
   ) => Effect.Effect<ReadonlyArray<{ readonly apiCredit?: true; readonly modelScope?: string }>>;
@@ -1063,6 +1065,7 @@ export interface ResolveClaudeUseApiCreditsInput {
  */
 export const resolveClaudeUseApiCredits = Effect.fn("ApiCreditBalance.resolveUseApiCredits")(
   function* (input: ResolveClaudeUseApiCreditsInput): Effect.fn.Return<boolean> {
+    if (input.planOnly) return false;
     if (input.settings.billingKind === "payPerUse") return true;
     if (!input.settings.apiCreditsEnabled) return false;
     if (

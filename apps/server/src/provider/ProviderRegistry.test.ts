@@ -1786,7 +1786,7 @@ it.layer(
               livePlan?.payPerUse?.configurationError,
               "Could not read the API credits key from 1Password. Check the server's service account token. Then refresh.",
             );
-            assert.equal(livePlan?.payPerUse?.balanceState, "exhausted");
+            assert.equal(livePlan?.payPerUse?.balanceState, "unknown");
             assert.equal(livePlan?.payPerUse?.grantUsd, 200);
             assert.equal(livePlan?.payPerUse?.cycleEnd, "2026-12-26T00:00:00.000Z");
             assert.equal(livePlan?.payPerUse?.spendUsd, 12.5);
