@@ -571,6 +571,10 @@ it.effect.each([
   ),
 );
 
+// Git names a commit whenever a merge base lookup succeeds, and a new worktree starts from it.
+const makeQuietGitHandle = (command: ChildProcess.StandardCommand) =>
+  makeSuccessfulHandle(command.args[0] === "merge-base" ? `${"a".repeat(40)}\n` : "");
+
 it.effect("lets a worktree checkout that is still working run past five minutes", () =>
   Effect.gen(function* () {
     const checkoutStarted = yield* Deferred.make<void>();
@@ -580,7 +584,7 @@ it.effect("lets a worktree checkout that is still working run past five minutes"
         if (!ChildProcess.isStandardCommand(command))
           return yield* Effect.die("expected Git command");
         if (!command.args.includes("worktree") || command.args.includes("-h"))
-          return makeSuccessfulHandle("");
+          return makeQuietGitHandle(command);
         yield* Deferred.succeed(checkoutStarted, undefined);
         return ChildProcessSpawner.makeHandle({
           ...makeSuccessfulHandle(""),
@@ -610,7 +614,7 @@ it.effect("lets a worktree checkout that is still working run past five minutes"
     const creation = yield* driver
       .createWorktree({ cwd, refName: "main", newRefName: "t3/slow-checkout", path: worktreePath })
       .pipe(Effect.forkChild);
-    yield* Deferred.await(checkoutStarted);
+    yield* Effect.raceFirst(Deferred.await(checkoutStarted), Fiber.join(creation));
     yield* TestClock.adjust("6 minutes");
     yield* Deferred.succeed(checkoutFinished, undefined);
 
@@ -633,11 +637,8 @@ it.effect("cancels a slow submodule checkout without reporting best-effort succe
     const finished = yield* Ref.make<ReadonlyArray<{ ok: boolean; detail: string | null }>>([]);
     const claimed = yield* Ref.make<string | null>(null);
     const spawner = ChildProcessSpawner.make((command) => {
-      if (
-        ChildProcess.isStandardCommand(command) &&
-        command.args[0] === "submodule" &&
-        command.args[1] === "update"
-      ) {
+      if (!ChildProcess.isStandardCommand(command)) return Effect.die("expected Git command");
+      if (command.args[0] === "submodule" && command.args[1] === "update") {
         return Effect.acquireRelease(
           Effect.succeed(
             ChildProcessSpawner.makeHandle({
@@ -650,7 +651,7 @@ it.effect("cancels a slow submodule checkout without reporting best-effort succe
           () => Deferred.succeed(updateStopped, undefined),
         );
       }
-      return Effect.succeed(makeSuccessfulHandle(""));
+      return Effect.succeed(makeQuietGitHandle(command));
     });
     const driver = yield* makeGitVcsDriverCore().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -670,7 +671,7 @@ it.effect("cancels a slow submodule checkout without reporting best-effort succe
         },
       )
       .pipe(Effect.forkChild);
-    yield* Deferred.await(updateStarted);
+    yield* Effect.raceFirst(Deferred.await(updateStarted), Fiber.join(creation));
     yield* TestClock.adjust("6 minutes");
     yield* Fiber.interrupt(creation);
     const exit = yield* Fiber.await(creation);
