@@ -35,7 +35,38 @@ function failReads(root, clone, git) {
   return { fail, restart, count: () => fs.readFileSync(file("log"), "utf8").length };
 }
 
-const { readPastFailures, RemoteFailure } = require("./landing-turn.cjs").testing;
+const { readPastFailures, RemoteFailure, remoteRefsAsync, readHolderAsync } =
+  require("./landing-turn.cjs").testing;
+
+for (const [command, read] of [
+  ["ls-remote", (lease) => remoteRefsAsync(lease, [LEASE_REF])],
+  ["fetch", (lease) => readHolderAsync(lease, ZERO)],
+]) {
+  test(`AB#23332: a wrong address stops git ${command} after one attempt`, async (t) => {
+    const { root, clone } = setup();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const lease = { cwd: clone("lander"), remote: path.join(root, "missing.git") };
+    let attempts = 0;
+    await assert.rejects(
+      readPastFailures(
+        () => {
+          attempts++;
+          return read(lease);
+        },
+        { pollMs: 0, awakeClock: () => (attempts < 2 ? 0 : FAILING_MS) },
+      ),
+      (error) => {
+        assert.match(
+          error.message,
+          new RegExp(`git ${command} failed: .*does not appear to be a git repository`),
+        );
+        assert.ok(!(error instanceof RemoteFailure));
+        return true;
+      },
+    );
+    assert.equal(attempts, 1);
+  });
+}
 
 test("AB#18406: stalled reads share one awake deadline and late success fails", async () => {
   let time = 0;
