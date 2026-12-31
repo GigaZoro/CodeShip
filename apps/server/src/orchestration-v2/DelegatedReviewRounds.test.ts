@@ -858,15 +858,18 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
         { newPartReason: "Split it." },
         item,
       ).pipe(Effect.flip);
-      assert.equal(refused._tag, "OrchestratorDispatchError");
       assert.include(
         userFacingDispatchErrorMessage(refused) ?? "",
         "AB#102 already started 12 delegates. Re-plan",
       );
-      yield* requestReview(first, "ceiling-emergency", null, {
-        ...item,
-        capExemption: "broken_main",
-      });
+      const retry = () =>
+        requestReview(first, "ceiling-replan", { newPartReason: "Split it." }, {
+          ...item,
+          capExemption: "broken_main",
+        });
+      const exempt = yield* Effect.result(retry());
+      assert.equal(exempt._tag, "Success", "an exempt retry must reconsider the delegate limit");
+      assert.isTrue((yield* retry()).replayed);
       yield* requestReview(second, "ceiling-other", null, { workKey: "AB#103" });
     }),
   );
