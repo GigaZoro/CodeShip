@@ -253,6 +253,8 @@ export interface EnvironmentThreadShell extends Pick<
    * local visited state they keep.
    */
   readonly lastVisitedAt?: string | null;
+  /** When a result that needs the user arrived without a turn; unread until a later visit. */
+  readonly unreadResultAt?: string | null;
   /** Server-tracked open history for search ranking. */
   readonly opens?: import("@t3tools/contracts").OrchestrationV2ThreadOpens | null;
   readonly titleRegeneration?: { readonly requestId: string; readonly startedAt: string } | null;
@@ -432,6 +434,7 @@ export function presentThreadShell(
     ...(thread.lastVisitedAt === undefined
       ? {}
       : { lastVisitedAt: nullableIso(thread.lastVisitedAt) }),
+    unreadResultAt: nullableIso(thread.unreadResultAt ?? null),
     opens: thread.opens ?? null,
     titleRegeneration:
       thread.titleRegeneration == null

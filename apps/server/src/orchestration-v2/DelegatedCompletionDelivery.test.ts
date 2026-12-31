@@ -195,7 +195,9 @@ const layerTest = Layer.mergeAll(
 
 // ProviderContinuationService consumes the orchestrator's continuation queue, as in production.
 const layerContinuationWorkerTest = ProviderContinuationService.layer.pipe(
-  Layer.provide(Layer.merge(ProviderContinuationRequests.layer, IdAllocator.layer)),
+  Layer.provide(
+    Layer.mergeAll(ProviderContinuationRequests.layer, IdAllocator.layer, layerPlatformTest),
+  ),
   Layer.provideMerge(layerTest),
 );
 
@@ -221,7 +223,7 @@ const seedParentWithTerminalTask = (input: {
   readonly childThreadId?: ThreadId;
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
-    readonly deliveryState: "delivered" | "claimed";
+    readonly deliveryState: "delivered" | "claimed" | "pending";
     readonly status?: "completed" | "failed";
   }>;
   readonly now: DateTime.Utc;
@@ -2659,14 +2661,15 @@ it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer))(
         const old = DateTime.subtract(now, { days: 25 });
         const seed = (
           key: string,
-          kind: "reserved" | "mixed" | "undecided" | "failed" | "open" | "attached",
+          kind: "reserved" | "mixed" | "pending" | "undecided" | "failed" | "open" | "attached",
         ) =>
           Effect.gen(function* () {
             const threadId = ThreadId.make(`thread:late-${key}`);
             const runId = RunId.make(`run:late-${key}`);
             const taskId = NodeId.make(`task:late-${key}`);
             const failedSiblingId = NodeId.make(`task:late-${key}-failed`);
-            const taskIds = kind === "mixed" ? [taskId, failedSiblingId] : [taskId];
+            const hasSibling = kind === "mixed" || kind === "pending";
+            const taskIds = hasSibling ? [taskId, failedSiblingId] : [taskId];
             const worktreePath = path.join(root, key);
             yield* seedParentWithTerminalTask({
               threadId,
@@ -2677,13 +2680,21 @@ it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer))(
               parentRunStatus: "completed",
               taskStatus: kind === "failed" ? "failed" : "completed",
               taskResult: `result for ${key}`,
-              ...(kind === "reserved" || kind === "mixed"
-                ? { deliveryState: "claimed", deliveryTaskIds: taskIds, completionWake: "always" }
+              ...(kind === "reserved" || hasSibling
+                ? {
+                    deliveryState: "claimed",
+                    deliveryTaskIds: kind === "pending" ? [taskId] : taskIds,
+                    completionWake: "always",
+                  }
                 : { deliveryState: "undecided" }),
-              ...(kind === "mixed"
+              ...(hasSibling
                 ? {
                     siblingTasks: [
-                      { id: failedSiblingId, deliveryState: "claimed", status: "failed" },
+                      {
+                        id: failedSiblingId,
+                        deliveryState: kind === "pending" ? "pending" : "claimed",
+                        status: "failed",
+                      },
                     ],
                   }
                 : {}),
@@ -2736,20 +2747,22 @@ it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer))(
                 },
               ],
             });
-            return { threadId, runId, taskIds, worktreePath, key, kind };
+            // A sibling that finished after the wake was reserved gets a delivery of its own.
+            const deliveries = kind === "pending" ? 2 : 1;
+            return { threadId, runId, taskIds, worktreePath, key, kind, deliveries };
           });
         const replay = (parents: ReadonlyArray<Effect.Success<ReturnType<typeof seed>>>) =>
           Effect.gen(function* () {
             const afterSequence = yield* sink.latestSequence();
             yield* orchestrator.recoverDelegatedTasks;
-            for (const { threadId } of parents) {
+            for (const { threadId, deliveries } of parents) {
               yield* sink.stream({ afterSequence, threadId }).pipe(
                 Stream.filter(
                   ({ event }) =>
                     event.type === "run.created" ||
                     (event.type === "turn-item.updated" && event.payload.type === "system_notice"),
                 ),
-                Stream.take(1),
+                Stream.take(deliveries),
                 Stream.runDrain,
               );
             }
@@ -2760,6 +2773,7 @@ it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer))(
           yield* seed("second", "reserved"),
           yield* seed("third", "failed"),
           yield* seed("mixed", "mixed"),
+          yield* seed("pending", "pending"),
         ];
         yield* replay(burst);
         const isolated = yield* seed("isolated", "undecided");
@@ -2769,8 +2783,9 @@ it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer))(
         yield* replay([unread, attached]);
         yield* orchestrator.recoverDelegatedTasks;
 
-        for (const { threadId, runId, taskIds, worktreePath, key, kind } of [...burst, isolated]) {
-          const needsAttention = kind === "failed" || kind === "mixed";
+        for (const parentCase of [...burst, isolated]) {
+          const { threadId, runId, taskIds, worktreePath, key, kind, deliveries } = parentCase;
+          const needsAttention = kind === "failed" || kind === "mixed" || kind === "pending";
           const parent = yield* orchestrator.getThreadProjection(threadId);
           assert.equal(parent.thread.settledOverride, "settled");
           assert.deepEqual(parent.thread.settledAt, old);
@@ -2784,16 +2799,32 @@ it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer))(
             parent.subagents.map((task) => [task.id, task.completionDelivery]),
             taskIds.map((id) => [id, { state: "delivered" as const, observedByRunId: null }]),
           );
-          assert.deepEqual(
-            parent.thread.lastVisitedAt,
-            needsAttention ? DateTime.subtract(old, { milliseconds: 1 }) : old,
-          );
+          assert.deepEqual(parent.thread.lastVisitedAt, old);
           const notices = parent.turnItems.filter((item) => item.type === "system_notice");
-          assert.lengthOf(notices, 1);
-          for (const taskId of taskIds) assert.include(notices[0]!.message, taskId);
-          assert.include(notices[0]!.message, `result for ${key}`);
-          assert.equal(notices[0]!.needsAttention, needsAttention ? true : undefined);
+          assert.lengthOf(notices, deliveries);
+          const messages = notices.map((notice) => notice.message).join("\n");
+          for (const taskId of taskIds) assert.include(messages, taskId);
+          assert.include(messages, `result for ${key}`);
+          assert.equal(
+            notices.some((notice) => notice.needsAttention === true),
+            needsAttention,
+          );
           assert.isFalse(yield* fs.exists(worktreePath));
+
+          const shell = (yield* orchestrator.getThreadShell(threadId))!;
+          assert.equal(shell.unreadResultAt != null, needsAttention);
+          if (shell.unreadResultAt == null) continue;
+          // Clients visit at the shell's last update, which has to reach the result to clear it.
+          yield* orchestrator.dispatch({
+            type: "thread.visit",
+            commandId: CommandId.make(`command:visit-${key}`),
+            threadId,
+            visitedAt: DateTime.formatIso(shell.updatedAt),
+          });
+          const { thread: visited } = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(
+            DateTime.isGreaterThanOrEqualTo(visited.lastVisitedAt!, shell.unreadResultAt),
+          );
         }
         assert.isTrue(yield* fs.exists(owner));
         for (const { threadId, taskIds } of [unread, attached]) {
@@ -2804,6 +2835,150 @@ it.layer(Layer.merge(layerContinuationWorkerTest, NodeServices.layer))(
             taskIds,
           );
         }
+      }),
+    );
+  },
+);
+
+it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
+  "filing a completion for a released checkout",
+  (it) => {
+    const worktreePath = "/released/checkout";
+
+    /** A settled thread whose reserved wake was offered while it covered only its first task. */
+    const seedReleased = (key: string) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`thread:file-${key}`);
+        const runId = RunId.make(`run:file-${key}`);
+        const taskId = NodeId.make(`task:file-${key}`);
+        const siblingId = NodeId.make(`task:file-${key}-sibling`);
+        yield* seedParentWithTerminalTask({
+          threadId,
+          runId,
+          taskId,
+          projectId: ProjectId.make(`project:file-${key}`),
+          rootNodeId: NodeId.make(`node:file-${key}`),
+          parentRunStatus: "completed",
+          deliveryState: "claimed",
+          deliveryTaskIds: [taskId],
+          completionWake: "always",
+          siblingTasks: [{ id: siblingId, deliveryState: "delivered", status: "failed" }],
+          now,
+        });
+        const { thread, runs, subagents } = yield* orchestrator.getThreadProjection(threadId);
+        const settle = (patch: Partial<typeof thread> = {}) =>
+          sink.write({
+            events: [
+              {
+                id: EventId.make(`event:file-${key}-settled-${Object.keys(patch).length}`),
+                type: "thread.settled",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...thread,
+                  worktreePath,
+                  settledAt: now,
+                  settledOverride: "settled",
+                  ...patch,
+                },
+              },
+            ],
+          });
+        yield* settle();
+        const cohort = runs[0]!.delegatedCompletion!;
+        const delivery = cohort.delivery!;
+        return {
+          threadId,
+          taskId,
+          sibling: subagents.find((task) => task.id === siblingId)!,
+          settle,
+          updateDelivery: (patch: Partial<typeof delivery>) =>
+            sink.write({
+              events: [
+                delegatedCompletionUpdated({
+                  id: `event:file-${key}-delivery`,
+                  threadId,
+                  runId,
+                  occurredAt: now,
+                  delegatedCompletion: { ...cohort, delivery: { ...delivery, ...patch } },
+                }),
+              ],
+            }),
+          file: orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.file",
+            commandId: CommandId.make(`command:file-${key}`),
+            threadId,
+            parentRunId: runId,
+            generation: delivery.generation,
+            messageId: delivery.messageId,
+            missingWorktreePath: worktreePath,
+          }),
+        };
+      });
+
+    it.effect("reports a failed sibling that joined the delivery after its wake was offered", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const { threadId, taskId, sibling, updateDelivery, file } = yield* seedReleased("joined");
+        yield* updateDelivery({ taskIds: [taskId, sibling.id] });
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:file-joined-sibling"),
+              type: "subagent.updated",
+              threadId,
+              occurredAt: sibling.updatedAt,
+              payload: {
+                ...sibling,
+                completionDelivery: { state: "claimed", observedByRunId: null },
+              },
+            },
+          ],
+        });
+
+        yield* file;
+
+        const parent = yield* orchestrator.getThreadProjection(threadId);
+        const notice = parent.turnItems.find((item) => item.type === "system_notice");
+        assert.include(notice?.message ?? "", sibling.id, "the notice names the joined sibling");
+        assert.isTrue(notice?.needsAttention);
+        assert.isTrue(parent.thread.unreadResultAt != null);
+        assert.deepEqual(
+          parent.subagents.map((task) => task.completionDelivery?.state),
+          ["delivered", "delivered"],
+        );
+      }),
+    );
+
+    it.effect.each([
+      { change: "reopened", settled: { settledAt: null, settledOverride: null } },
+      { change: "moved", settled: { worktreePath: "/another/checkout" } },
+      { change: "superseded", delivery: { generation: 2 } },
+    ])("records nothing and offers no second wake for a $change chat", (input) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const { threadId, settle, updateDelivery, file } = yield* seedReleased(input.change);
+        if (input.settled) yield* settle(input.settled);
+        if (input.delivery) yield* updateDelivery(input.delivery);
+        const before = yield* orchestrator.getThreadProjection(threadId);
+
+        const filed = yield* file;
+
+        assert.isEmpty(filed.storedEvents);
+        assert.deepEqual(yield* orchestrator.getThreadProjection(threadId), before);
+        const sentinel = ThreadId.make(`thread:file-${input.change}-sentinel`);
+        yield* requests.offer({
+          threadId: sentinel,
+          providerThreadId: ProviderThreadId.make("provider-thread:file-sentinel"),
+          driver,
+          detail: null,
+        });
+        assert.equal((yield* requests.take).threadId, sentinel);
       }),
     );
   },

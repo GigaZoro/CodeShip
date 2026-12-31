@@ -1357,6 +1357,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "run.repo-cap-admit":
     case "delegated_task.completion-delivery.observe":
     case "delegated_task.completion-delivery.observe-disposed":
+    case "delegated_task.completion-delivery.file":
     case "message.dispatch":
     case "notification.delivery.accept":
     case "prepared-run.release":
@@ -3839,18 +3840,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     });
 
-  /** The visit time that leaves the thread's last finished run unread; null when none finished. */
-  const unreadVisitedAt = (threadId: ThreadId) =>
-    projectionStore.getThreadShell(threadId).pipe(
-      Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
-      Effect.map((shell) =>
-        shell?.latestRunCompletedAt == null
-          ? null
-          : DateTime.subtract(shell.latestRunCompletedAt, { milliseconds: 1 }),
-      ),
-    );
-
-  /** Marks a wake the provider received delivered and reserves the next one for pending siblings. */
+  /**
+   * Marks a wake the provider received delivered and reserves the next one for pending siblings.
+   * Returns the tasks it accepted, which a sibling can have joined after the wake was offered.
+   */
   const acceptDelegatedCompletionDelivery = Effect.fn(
     "Orchestrator.acceptDelegatedCompletionDelivery",
   )(function* (input: {
@@ -3947,7 +3940,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
       ),
     );
-    return parentRun.id;
+    return { runId: parentRun.id, taskIds: delivery.taskIds };
   });
 
   const emitQueuedRunCancellation = Effect.fn("Orchestrator.emitQueuedRunCancellation")(
@@ -8082,14 +8075,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     let markUnreadVisitedAt: DateTime.Utc | null = null;
     if (command.type === "thread.mark-unread") {
-      markUnreadVisitedAt = yield* unreadVisitedAt(command.threadId);
-      if (markUnreadVisitedAt === null) {
+      const shell = yield* projectionStore
+        .getThreadShell(command.threadId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        );
+      const latestRunCompletedAt = shell?.latestRunCompletedAt ?? null;
+      if (latestRunCompletedAt === null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
           cause: `Thread ${command.threadId} has no completed run to mark unread.`,
         });
       }
+      markUnreadVisitedAt = DateTime.subtract(latestRunCompletedAt, { milliseconds: 1 });
     }
     const updatedThread: OrchestrationV2AppThread = (() => {
       switch (command.type) {
@@ -11326,103 +11327,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorReviewRunningError({ commandId, threadId: thread.id });
   });
 
-  /**
-   * A result for a settled thread whose checkout was released is history, not work: a wake would
-   * rebuild the checkout for a turn with nothing to do. Only the missing folder decides, because the
-   * release record can be gone and the branch name can belong to another checkout by now.
-   */
-  const recordCompletionAfterRelease = Effect.fnUntraced(function* (
-    command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
-    projection: OrchestrationV2ThreadProjection,
-    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-  ) {
-    const { thread } = projection;
-    const { threadId, messageId, delegatedCompletion: claim } = command;
-    if (
-      claim === undefined ||
-      command.createdBy !== "agent" ||
-      command.creationSource !== "server" ||
-      thread.settledOverride !== "settled" ||
-      thread.worktreePath === null ||
-      (projection.messages.some((message) => message.id === messageId) &&
-        !isUndeliveredMailboxSteer(projection, messageId))
-    )
-      return false;
-    const checkoutExists = yield* fileSystem.exists(thread.worktreePath).pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("Could not look for a settled thread's checkout; its result wakes it", {
-          threadId,
-          cause,
-        }).pipe(Effect.as(true)),
-      ),
-    );
-    if (checkoutExists) return false;
-    const now = yield* DateTime.now;
-    const runId = yield* acceptDelegatedCompletionDelivery({
-      command,
-      events,
-      projection,
-      messageId,
-      claim,
-      now,
-    });
-    if (runId === undefined) return false;
-    const needsAttention = projection.subagents.some(
-      (task) => claim.taskIds.includes(task.id) && task.status !== "completed",
-    );
-    const emitEvent = emit(events, command);
-    yield* emitEvent({
-      type: "turn-item.updated",
-      threadId,
-      runId,
-      occurredAt: now,
-      payload: {
-        id: idAllocator.derive.runSignalTurnItem({
-          runId,
-          signal: `late-completion:${claim.generation}`,
-        }),
-        type: "system_notice",
-        threadId,
-        runId,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: yield* nextTurnItemOrdinal(projection),
-        status: "completed",
-        ...(needsAttention
-          ? { needsAttention: true as const, level: "error" as const }
-          : { level: "info" as const }),
-        title: needsAttention ? "Late result needs attention" : "Late result",
-        // Clients show the message alone, so it says why no turn followed.
-        message: `${
-          needsAttention
-            ? "Work this chat was waiting for ended without completing."
-            : "Work this chat was waiting for finished."
-        } The chat had settled and its worktree was removed, so no turn started. Send a message to continue here.\n\n${delegatedCompletionWakeDetail(claim.taskIds, projection.subagents)}`,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-      },
-    });
-    const lastVisitedAt = needsAttention ? yield* unreadVisitedAt(threadId) : null;
-    if (lastVisitedAt !== null)
-      yield* emitEvent({
-        type: "thread.marked-unread",
-        threadId,
-        occurredAt: now,
-        payload: { ...thread, lastVisitedAt },
-      });
-    yield* Effect.logInfo("orchestration-v2.completion-recorded-after-release", {
-      threadId,
-      runId,
-      tasks: claim.taskIds.length,
-      needsAttention,
-    });
-    return true;
-  });
-
   /* dispatchMessage owns the span; this creates the run in whichever branch fits the thread. */
   const dispatchMessageRun = Effect.fnUntraced(function* (
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
@@ -11506,7 +11410,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
     }
-    if (yield* recordCompletionAfterRelease(command, projection, events)) return;
     if (command.abortWake) {
       const { thread, runs, messages } = projection;
       const last = latestExecutedRun(runs);
@@ -23565,14 +23468,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const projection = yield* getProjectionWithPendingEvents(command.threadId, events);
     const now = yield* DateTime.now;
-    const parentRunId = yield* acceptDelegatedCompletionDelivery({
+    const accepted = yield* acceptDelegatedCompletionDelivery({
       command,
       events,
       projection,
       messageId: command.messageId,
       now,
     });
-    if (parentRunId === undefined) {
+    if (accepted === undefined) {
       yield* emit(
         events,
         command,
@@ -23583,6 +23486,102 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: projection.thread,
       });
     }
+  });
+
+  /**
+   * A result for a settled thread whose checkout was released is history, not work: a wake would
+   * rebuild the checkout for a turn with nothing to do. Records nothing when the thread or the
+   * delivery changed after the caller found the checkout gone, so the caller wakes the thread.
+   */
+  const dispatchCompletionFile = Effect.fn("orchestrationV2.completionFile")(function* (
+    command: Extract<
+      OrchestrationV2ServerCommand,
+      { type: "delegated_task.completion-delivery.file" }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const { threadId, messageId } = command;
+    const projection = yield* loadProjectionForCommand(
+      command,
+      ["runs", "messages", "subagents", "providerTurns"],
+      { messageIds: [messageId] },
+    );
+    const { thread } = projection;
+    const parentRun = projection.runs.find((run) => run.id === command.parentRunId);
+    if (
+      parentRun === undefined ||
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      thread.settledOverride !== "settled" ||
+      thread.worktreePath !== command.missingWorktreePath ||
+      (projection.messages.length > 0 && !isUndeliveredMailboxSteer(projection, messageId)) ||
+      (yield* isPinnedReviewRun(thread, parentRun))
+    )
+      return;
+    const now = yield* DateTime.now;
+    const accepted = yield* acceptDelegatedCompletionDelivery({
+      command,
+      events,
+      projection,
+      messageId,
+      claim: command,
+      now,
+    });
+    if (accepted === undefined) return;
+    const { runId, taskIds } = accepted;
+    const needsAttention = projection.subagents.some(
+      (task) => taskIds.includes(task.id) && task.status !== "completed",
+    );
+    const emitEvent = emit(events, command);
+    yield* emitEvent({
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      occurredAt: now,
+      payload: {
+        id: idAllocator.derive.runSignalTurnItem({
+          runId,
+          signal: `late-completion:${command.generation}`,
+        }),
+        type: "system_notice",
+        threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal(projection),
+        status: "completed",
+        ...(needsAttention
+          ? { needsAttention: true as const, level: "error" as const }
+          : { level: "info" as const }),
+        title: needsAttention ? "Late result needs attention" : "Late result",
+        // Clients show the message alone, so it says why no turn followed.
+        message: `${
+          needsAttention
+            ? "Work this chat was waiting for ended without completing."
+            : "Work this chat was waiting for finished."
+        } The chat had settled and its worktree was removed, so no turn started. Send a message to continue here.\n\n${delegatedCompletionWakeDetail(taskIds, projection.subagents)}`,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      },
+    });
+    if (needsAttention)
+      yield* emitEvent({
+        type: "thread.marked-unread",
+        threadId,
+        occurredAt: now,
+        // A visit records `updatedAt`, so it has to reach this time for the visit to clear it.
+        payload: { ...thread, unreadResultAt: now, updatedAt: now },
+      });
+    yield* Effect.logInfo("orchestration-v2.completion-recorded-after-release", {
+      threadId,
+      runId,
+      tasks: taskIds.length,
+      needsAttention,
+    });
   });
 
   const dispatchUnsupported = (command: OrchestrationV2ServerCommand) =>
@@ -24360,6 +24359,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "delegated_task.completion-delivery.observe-disposed":
         yield* dispatchTaskResultObservation(command, events);
         break;
+      case "delegated_task.completion-delivery.file":
+        yield* dispatchCompletionFile(command, events);
+        break;
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
@@ -24613,6 +24615,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // Another reader or a run settlement can overtake a result observation.
               command.type === "delegated_task.completion-delivery.observe" ||
               command.type === "delegated_task.completion-delivery.observe-disposed" ||
+              // The thread came back, so its caller wakes it.
+              command.type === "delegated_task.completion-delivery.file" ||
               // Closing a share again, or after it ended, is not an error.
               command.type === "thread.guest-share.close" ||
               command.type === "provider-session.detach-idle" ||
@@ -24925,8 +24929,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       command.type === "notification.delivery.accept" ||
-      // A steer restart that settled a wake can reserve the next one for its siblings.
+      // A steer restart that settled a wake, or a filed result, can reserve the next one for its
+      // siblings. A result that was not filed keeps its own wake, which must not be offered twice.
       ((command.type === "message.dispatch" ||
+        command.type === "delegated_task.completion-delivery.file" ||
         command.type === "queued-message.promote-to-steer") &&
         committed.storedEvents.some(
           ({ event }) =>

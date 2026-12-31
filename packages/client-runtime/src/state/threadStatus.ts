@@ -337,11 +337,21 @@ type ThreadCompletionInput = {
         Partial<Pick<NonNullable<EnvironmentThreadShell["latestRun"]>, "status">>)
     | null;
   readonly lastVisitedAt?: string | null | undefined;
+  readonly unreadResultAt?: string | null | undefined;
 };
 
 type ThreadListStatusInput = ThreadStatusInput & ThreadCompletionInput;
 
+/** A result that needs the user arrived without a turn, and they have not opened the thread since. */
+export function hasUnreadResult(
+  thread: Pick<ThreadCompletionInput, "lastVisitedAt" | "unreadResultAt">,
+): boolean {
+  if (!thread.unreadResultAt) return false;
+  return !(Date.parse(thread.lastVisitedAt ?? "") >= Date.parse(thread.unreadResultAt));
+}
+
 export function hasUnseenCompletion(thread: ThreadCompletionInput): boolean {
+  if (hasUnreadResult(thread)) return true;
   if (!thread.latestRun?.completedAt) return false;
   if (thread.latestRun.status === "interrupted" || thread.latestRun.status === "cancelled") {
     return false;

@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -82,6 +83,7 @@ export const layer = Layer.effectDiscard(
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const fileSystem = yield* FileSystem.FileSystem;
     const retryAttempts = yield* Ref.make(new Map<string, RefusedCompletion>());
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
@@ -207,6 +209,42 @@ export const layer = Layer.effectDiscard(
       },
     );
 
+    /**
+     * Files a result whose settled thread lost its checkout, and says whether it did. This runs
+     * before any provider or account check, because no turn follows. Only the missing folder
+     * decides: the release record can be gone, and another checkout can hold the branch by now.
+     */
+    const fileAfterRelease = Effect.fn("ProviderContinuationService.fileAfterRelease")(function* (
+      { worktreePath, settledOverride, id: threadId }: OrchestrationV2ThreadProjection["thread"],
+      completion: NonNullable<
+        ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+      >,
+    ) {
+      if (settledOverride !== "settled" || worktreePath === null) return false;
+      const checkoutExists = yield* fileSystem.exists(worktreePath).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not look for a settled thread's checkout; its result wakes it", {
+            threadId,
+            cause,
+          }).pipe(Effect.as(true)),
+        ),
+      );
+      if (checkoutExists) return false;
+      const filed = yield* threads.dispatch({
+        type: "delegated_task.completion-delivery.file",
+        commandId: yield* ids.allocate.command({
+          fixtureName: "delegated-completion",
+          commandName: "file",
+        }),
+        threadId,
+        parentRunId: completion.parentRunId,
+        generation: completion.generation,
+        messageId: completion.messageId,
+        missingWorktreePath: worktreePath,
+      });
+      return filed.storedEvents.length > 0;
+    });
+
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
         yield* awaitEmittedEventsStored(request);
@@ -243,7 +281,10 @@ export const layer = Layer.effectDiscard(
             projection,
             request.delegatedCompletion,
           );
-          if (delivery === undefined) {
+          if (
+            delivery === undefined ||
+            (yield* fileAfterRelease(projection.thread, request.delegatedCompletion))
+          ) {
             yield* clearRetryAttempt(retryKey);
             return;
           }

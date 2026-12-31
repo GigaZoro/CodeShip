@@ -760,6 +760,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** When a result that needs the user arrived without a turn; unread until a later visit. */
+  unreadResultAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   opens: Schema.optional(LenientThreadOpens),
   titleRegeneration: Schema.optional(
     Schema.NullOr(
@@ -3469,6 +3471,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** The sidebar folder; absent or null is none. Names match by `threadFolderKey`. */
   folder: Schema.optional(StoredThreadFolder),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+  /** When a result that needs the user arrived without a turn; unread until a later visit. */
+  unreadResultAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   opens: Schema.optional(LenientThreadOpens),
   titleRegeneration: Schema.optional(
     Schema.NullOr(
@@ -3681,6 +3685,7 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtcFromString).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  unreadResultAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   titleRegeneration: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -4172,6 +4177,7 @@ export const OrchestrationV2ThreadShellJson = OrchestrationV2ThreadShell.mapFiel
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   laterAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
+  unreadResultAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   titleRegeneration: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -5089,6 +5095,17 @@ const OrchestrationV2InternalCommand = Schema.Union([
     observedByRunId: RunId,
     providerInstanceId: ProviderInstanceId,
     resultFingerprint: Schema.String,
+  }),
+  // The server issues this after finding the settled thread's checkout gone; the orchestrator
+  // records nothing when the thread or the delivery changed since.
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.completion-delivery.file"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    parentRunId: RunId,
+    generation: PositiveInt,
+    messageId: MessageId,
+    missingWorktreePath: TrimmedNonEmptyString,
   }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({

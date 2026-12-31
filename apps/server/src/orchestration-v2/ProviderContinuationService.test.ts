@@ -17,9 +17,11 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
@@ -98,9 +100,12 @@ const makeGuard = Effect.fnUntraced(function* (completed?: Deferred.Deferred<voi
   };
 });
 
-const layerSessions = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-  awaitEventsStored: () => Effect.succeed(true),
-});
+const layerSessions = Layer.merge(
+  Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+    awaitEventsStored: () => Effect.succeed(true),
+  }),
+  FileSystem.layerNoop({}),
+);
 
 function layerTest(input: {
   readonly dispatched: Queue.Queue<unknown>;
@@ -143,6 +148,7 @@ const layerSlowStore = (
         ProviderContinuationRequests.layer,
         layerThreads,
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ awaitEventsStored }),
+        FileSystem.layerNoop({}),
       ),
     ),
   );
@@ -960,5 +966,130 @@ describe("ProviderContinuationService", () => {
         );
       });
     },
+  );
+});
+
+describe("a delegated wake of a settled thread", () => {
+  const worktreePath = "/released/checkout";
+
+  /** The commands one wake dispatched, up to an unrelated wake of the same thread queued after it. */
+  const commandsFor = (input: {
+    readonly exists: Effect.Effect<boolean, PlatformError.PlatformError>;
+    readonly settled?: boolean;
+    readonly records?: boolean;
+    readonly providerDisabled?: boolean;
+  }) =>
+    Effect.gen(function* () {
+      const dispatched = yield* Queue.unbounded<string>();
+      const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadRecords: () =>
+          Effect.succeed({
+            ...delegatedProjection(),
+            thread: {
+              id: threadId,
+              archivedAt: null,
+              deletedAt: null,
+              settledOverride: input.settled === false ? null : "settled",
+              worktreePath,
+            },
+          } as unknown as OrchestrationV2ThreadProjection),
+        dispatch: (command) => {
+          const isDelegatedWake =
+            command.type === "message.dispatch" && command.delegatedCompletion !== undefined;
+          const name =
+            command.type === "message.dispatch" && !isDelegatedWake ? "sentinel" : command.type;
+          return Queue.offer(dispatched, name).pipe(
+            Effect.andThen(
+              isDelegatedWake && input.providerDisabled === true
+                ? Effect.fail(
+                    new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
+                      projectId: ProjectId.make("project-provider-continuation-disabled"),
+                      instanceId: ProviderInstanceId.make(
+                        "instance-provider-continuation-disabled",
+                      ),
+                    }) as never,
+                  )
+                : Effect.succeed({ storedEvents: input.records === false ? [] : [{}] } as never),
+            ),
+          );
+        },
+      });
+      const layerWorker = ProviderContinuationService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            ProviderContinuationRequests.layer,
+            layerThreads,
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+            FileSystem.layerNoop({
+              exists: (path) =>
+                path === worktreePath ? input.exists : Effect.die(`unexpected path ${path}`),
+            }),
+          ),
+        ),
+      );
+      return yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        yield* requests.offer({
+          ...request(),
+          delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+        });
+        yield* requests.offer(request());
+        const commands: Array<string> = [];
+        for (
+          let command = yield* Queue.take(dispatched);
+          command !== "sentinel";
+          command = yield* Queue.take(dispatched)
+        )
+          commands.push(command);
+        return commands;
+      }).pipe(
+        Effect.provide(Layer.merge(ProviderContinuationRequests.layer, layerWorker)),
+        Effect.scoped,
+      );
+    });
+
+  const FILE = "delegated_task.completion-delivery.file";
+  const DISPOSE = "delegated_task.completion-delivery.dispose";
+  const gone = Effect.succeed(false);
+  const unreadable = Effect.fail(
+    PlatformError.systemError({
+      _tag: "PermissionDenied",
+      module: "FileSystem",
+      method: "exists",
+      pathOrDescriptor: worktreePath,
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "files the result when the checkout is gone, even with its provider turned off",
+      input: { exists: gone, providerDisabled: true },
+      expected: [FILE],
+    },
+    {
+      name: "wakes the thread when nothing was filed",
+      input: { exists: gone, records: false },
+      expected: [FILE, "message.dispatch"],
+    },
+    {
+      name: "wakes the thread when its checkout is still there",
+      input: { exists: Effect.succeed(true) },
+      expected: ["message.dispatch"],
+    },
+    {
+      name: "wakes the thread when its checkout cannot be read",
+      input: { exists: unreadable },
+      expected: ["message.dispatch"],
+    },
+    {
+      name: "keeps the provider check for a thread that is not settled",
+      input: { exists: gone, settled: false, providerDisabled: true },
+      expected: ["message.dispatch", DISPOSE, DISPOSE],
+    },
+  ])("$name", ({ input, expected }) =>
+    Effect.gen(function* () {
+      assert.deepEqual(yield* commandsFor(input), expected);
+    }),
   );
 });
