@@ -18,7 +18,7 @@ import { canonicalize, foldedWorkspacePath, withWorkspaceLease } from "./workspa
 import {
   formatWorkspaceRecoveryNotice,
   isWorkspaceDiskFull,
-  isWorkspaceGitTimeout,
+  isWorkspaceGitUnanswered,
   isWorktreeRecreateError,
   makeOwnershipReads,
   WorkspaceGuard,
@@ -208,7 +208,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       })
       .pipe(
         Effect.catchIf(
-          (cause) => !isWorkspaceGitTimeout(cause) && !isWorkspaceDiskFull(cause),
+          (cause) => !isWorkspaceGitUnanswered(cause) && !isWorkspaceDiskFull(cause),
           (cause) =>
             writeBreaker(worktreePath, epoch).pipe(
               Effect.flatMap((written) =>
@@ -290,7 +290,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
           options.entryPoint,
           error._tag === "WorkspaceMissingDiagnostic"
             ? error.reason
-            : isWorkspaceGitTimeout(error)
+            : isWorkspaceGitUnanswered(error)
               ? error.reason
               : "recreate_failed",
         ),
@@ -426,12 +426,15 @@ export const makePrepareTerminalLaunch = Effect.fn("WorkspaceGuard.makePrepareTe
         guard.ensure(thread, { entryPoint: "terminal" }).pipe(
           Effect.asVoid,
           Effect.catchIf(
-            isWorkspaceGitTimeout,
+            isWorkspaceGitUnanswered,
             (cause) =>
-              Effect.logWarning("Git timed out while recovering a missing terminal workspace", {
-                threadId: thread.id,
-                cause,
-              }).pipe(Effect.andThen(Effect.fail(cause))),
+              Effect.logWarning(
+                "Git gave no answer while recovering a missing terminal workspace",
+                {
+                  threadId: thread.id,
+                  cause,
+                },
+              ).pipe(Effect.andThen(Effect.fail(cause))),
             (cause) =>
               Effect.logWarning("failed to recreate missing worktree", {
                 threadId: thread.id,
@@ -448,12 +451,15 @@ export const makePrepareTerminalLaunch = Effect.fn("WorkspaceGuard.makePrepareTe
           guard.ensure(thread, { entryPoint: "terminal" }),
         ).pipe(
           Effect.catchIf(
-            isWorkspaceGitTimeout,
+            isWorkspaceGitUnanswered,
             (cause) =>
-              Effect.logWarning("Git timed out while recovering an existing terminal workspace", {
-                threadId: thread.id,
-                cause,
-              }),
+              Effect.logWarning(
+                "Git gave no answer while recovering an existing terminal workspace",
+                {
+                  threadId: thread.id,
+                  cause,
+                },
+              ),
             (cause) =>
               Effect.logWarning("failed to recover a worktree folder without its checkout", {
                 threadId: thread.id,

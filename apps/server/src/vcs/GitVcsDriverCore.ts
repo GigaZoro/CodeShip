@@ -56,7 +56,11 @@ import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { retryWhileOsBusy } from "@t3tools/shared/osWait";
 import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
-import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
+import {
+  isHostExhaustedError,
+  resolveSpawnCommand,
+  runsGitWithoutConsole,
+} from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -652,6 +656,12 @@ const GIT_DISK_FULL =
   /(?:^|: )(?:no space left on device|there is not enough space on the disk|ENOSPC)(?:\.?$|[:,] )/im;
 const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFailureReason]> = [
   [GIT_DISK_FULL, "disk_full"],
+  // Git ran but the system refused it a process, thread, file or memory. A bare "Resource
+  // temporarily unavailable" can also come from a network read, so only process starts count.
+  [
+    /^(?:error|fatal): (?:(?:cannot fork\(\)|cannot create async thread|unable to create thread)[^\n]*: Resource temporarily unavailable|[^\n]*: (?:Too many open files(?: in system)?|Cannot allocate memory))$/im,
+    "host_exhausted",
+  ],
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
   [/is already (?:used by worktree at|checked out at)/i, "branch_checked_out_in_worktree"],
   [
@@ -789,7 +799,7 @@ export function parseDefaultBranchFromRemoteHeadRef(
   return refName.length > 0 && refName !== "HEAD" ? refName : null;
 }
 
-export function isMissingGitCwdError(error: GitCommandError): boolean {
+export function isMissingGitCwdError(error: Pick<GitCommandError, "cwd" | "cause">): boolean {
   if (!(error.cause instanceof PlatformError.PlatformError)) {
     return false;
   }
@@ -807,6 +817,24 @@ export function isMissingGitCwdError(error: GitCommandError): boolean {
     "code" in reason.cause &&
     reason.cause.code === "ENOTDIR"
   );
+}
+
+/**
+ * Git could not be started or read, so it said nothing about the repository. A missing folder
+ * keeps no reason: that is an answer, and `isMissingGitCwdError` reads it from the cause.
+ */
+function gitGaveNoAnswer(
+  input: Pick<GitVcsDriver.ExecuteGitInput, "operation" | "cwd" | "args">,
+  detail: string,
+  cause: unknown,
+): GitCommandError {
+  const reason = isHostExhaustedError(cause) ? "host_exhausted" : "no_answer";
+  return new GitCommandError({
+    ...gitCommandContext(input),
+    ...(isMissingGitCwdError({ cwd: input.cwd, cause }) ? {} : { reason }),
+    detail,
+    cause,
+  });
 }
 
 export { isNonRepositoryGitStderr };
@@ -1662,11 +1690,7 @@ const collectOutput = Effect.fnUntraced(function* (
   yield* Stream.runForEach(stream, processChunk).pipe(
     Effect.catchTags({
       PlatformError: (cause) =>
-        new GitCommandError({
-          ...gitCommandContext(input),
-          detail: "Failed to read Git process output.",
-          cause,
-        }),
+        Effect.fail(gitGaveNoAnswer(input, "Failed to read Git process output.", cause)),
     }),
   );
 
@@ -2094,13 +2118,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const trace2Monitor = yield* createTrace2Monitor(commandInput, input.progress).pipe(
           Effect.provideService(Path.Path, path),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.mapError(
-            (cause) =>
-              new GitCommandError({
-                ...gitCommandContext(commandInput),
-                detail: "Failed to create Git trace monitor.",
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            gitGaveNoAnswer(commandInput, "Failed to create Git trace monitor.", cause),
           ),
         );
         const hostEnv = yield* HostProcess.Environment;
@@ -2133,11 +2152,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
         const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
         const spawnError = (cause: unknown) =>
-          new GitCommandError({
-            ...gitCommandContext(commandInput),
-            detail: "Failed to spawn Git process.",
-            cause,
-          });
+          gitGaveNoAnswer(commandInput, "Failed to spawn Git process.", cause);
         const child = yield* commandSpawner
           .spawn(
             ChildProcess.make(executable, spawnArgs, {
@@ -2188,25 +2203,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 input.keepLineCallbacksAfterTruncation,
               ),
               child.exitCode.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new GitCommandError({
-                      ...gitCommandContext(commandInput),
-                      detail: "Failed to read Git process exit code.",
-                      cause,
-                    }),
+                Effect.mapError((cause) =>
+                  gitGaveNoAnswer(commandInput, "Failed to read Git process exit code.", cause),
                 ),
               ),
               input.stdin === undefined
                 ? Effect.void
                 : Stream.run(Stream.encodeText(Stream.make(input.stdin)), child.stdin).pipe(
-                    Effect.mapError(
-                      (cause) =>
-                        new GitCommandError({
-                          ...gitCommandContext(commandInput),
-                          detail: "Failed to write Git process input.",
-                          cause,
-                        }),
+                    Effect.mapError((cause) =>
+                      gitGaveNoAnswer(commandInput, "Failed to write Git process input.", cause),
                     ),
                   ),
             ],

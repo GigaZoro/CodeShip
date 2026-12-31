@@ -1,7 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError, VcsCheckoutBusyError } from "@t3tools/contracts/git";
-import { VcsProcessTimeoutError } from "@t3tools/contracts/vcs";
+import { VcsProcessSpawnError, VcsProcessTimeoutError } from "@t3tools/contracts/vcs";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -366,6 +366,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       Layer.provideMerge(NodeServices.layer),
     );
 
+  const exhaustedDetection = new VcsProcessSpawnError({
+    operation: "GitVcsDriver.detectRepository",
+    command: "git",
+    cwd: "/repo",
+    cause: Object.assign(new Error("spawn git EAGAIN"), { code: "EAGAIN" }),
+  });
+
   it.effect("keeps why the VCS driver could not be resolved in the Git command error", () =>
     Effect.gen(function* () {
       const workflow = yield* GitWorkflowService.GitWorkflowService;
@@ -391,6 +398,32 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "keeps that the host was out of processes when it could not look for a repository",
+    () =>
+      Effect.gen(function* () {
+        const workflow = yield* GitWorkflowService.GitWorkflowService;
+        const errors = [
+          yield* Effect.flip(workflow.hasRefNamed({ cwd: "/repo", refName: "main" })),
+          yield* Effect.flip(workflow.listRefs({ cwd: "/repo" })),
+        ];
+        for (const error of errors) {
+          assert.instanceOf(error, GitCommandError);
+          assert.propertyVal(error, "reason", "host_exhausted");
+          assert.include(error.message, "out of processes");
+        }
+      }).pipe(
+        Effect.provide(
+          layerWithRegistry(
+            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+              resolve: () => Effect.fail(exhaustedDetection),
+              detect: () => Effect.fail(exhaustedDetection),
+            }),
+          ),
+        ),
+      ),
   );
 
   it.effect("says why Git could not read a folder the registry finds no repository in", () =>

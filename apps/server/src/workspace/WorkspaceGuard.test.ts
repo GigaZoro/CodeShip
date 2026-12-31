@@ -231,13 +231,15 @@ const releaseRecord = Effect.fn("test.releaseRecord")(function* (worktreePath: s
   yield* store.setReleaseStage({ worktreePath, state: "released", releaseStage: "released" });
 });
 
+const unansweredReasons = ["timed_out", "host_exhausted", "no_answer"] as const;
+
 it.effect.each([
-  "common directory",
-  "checkout",
-  "unborn checkout",
-  "dubious ownership",
-  "none",
-] as const)("workspace Git probe preserves the outcome for %s", (probe) =>
+  ...(["common directory", "checkout", "unborn checkout"] as const).flatMap((probe) =>
+    unansweredReasons.map((reason) => ({ probe, reason })),
+  ),
+  { probe: "dubious ownership", reason: undefined },
+  { probe: "none", reason: undefined },
+] as const)("workspace Git probe preserves the outcome for $probe ($reason)", ({ probe, reason }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -269,8 +271,8 @@ it.effect.each([
                     operation,
                     cwd,
                     command: "git",
-                    detail: "Git command timed out.",
-                    reason: "timed_out",
+                    detail: "Git gave no answer.",
+                    reason,
                   }),
                 );
               }
@@ -323,7 +325,7 @@ it.effect.each([
       const expected =
         probe === "dubious ownership"
           ? ({ tag: "WorkspaceMissingDiagnostic", reason: "foreign_checkout" } as const)
-          : ({ tag: "GitCommandError", reason: "timed_out" } as const);
+          : ({ tag: "GitCommandError", reason } as const);
       assert.deepEqual(failures, [expected, expected]);
     }).pipe(Effect.provide(layerProbe));
   }).pipe(
@@ -1379,6 +1381,58 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         assert.deepEqual(reasons, ["human_locked", "circuit_open", "human_locked"]);
         assert.strictEqual(yield* store.readRecoveryBreaker(worktreePath), "feat/breaker@unknown");
       }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect.each(["host_exhausted", "no_answer"] as const)(
+      "a Git that gave no answer (%s) during recovery leaves the breaker closed",
+      (reason) => {
+        let unanswered = 0;
+        const layerGitUnansweredOnce = Layer.effect(
+          GitVcsDriver.GitVcsDriver,
+          Effect.gen(function* () {
+            const real = yield* GitVcsDriver.GitVcsDriver;
+            return {
+              ...real,
+              execute: (input) =>
+                Effect.suspend(() => {
+                  if (unanswered > 0 || input.args[1] !== "list") return real.execute(input);
+                  unanswered += 1;
+                  return Effect.fail(
+                    new GitCommandError({
+                      operation: input.operation,
+                      cwd: input.cwd,
+                      command: "git",
+                      reason,
+                      detail: "Failed to spawn Git process.",
+                    }),
+                  );
+                }),
+            };
+          }),
+        ).pipe(Layer.provide(layerRealGit));
+        return Effect.gen(function* () {
+          const { worktreePath, thread } = yield* missingWorktree("feat/unanswered");
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          const store = yield* WorktreeOwnershipStore;
+          const automatic = { entryPoint: "turn-start", explicitRetry: false } as const;
+
+          const error = yield* guard.ensure(thread, automatic).pipe(Effect.flip);
+          assert.strictEqual(error._tag, "GitCommandError");
+          assert.propertyVal(error, "reason", reason);
+          assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
+
+          assert.strictEqual((yield* guard.ensure(thread, automatic))._tag, "recovered");
+          assert.isTrue(isLive(worktreePath));
+        }).pipe(
+          Effect.provide(
+            WorkspaceGuard.layer.pipe(
+              Layer.provide(guardDependencies),
+              Layer.provideMerge(layerStore),
+              Layer.provideMerge(Layer.mergeAll(layerRealGit, layerGitUnansweredOnce)),
+            ),
+          ),
+        );
+      },
     );
 
     it.effect("clears the breaker once recovery succeeds", () =>

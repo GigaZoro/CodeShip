@@ -34,6 +34,7 @@ import {
   type VcsUnmergedWorkResult,
 } from "@t3tools/contracts/git";
 import { gitOutputLine } from "@t3tools/shared/git";
+import { isHostExhaustedError } from "@t3tools/shared/shell";
 
 import * as GitManager from "./GitManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -268,6 +269,10 @@ const UNMERGED_WORK_FETCH_TIMEOUT = Duration.seconds(10);
 export const resolveFailureDetail = (base: string, cause: { readonly message: string }) =>
   `${base} ${cause.message}`;
 
+// Repository detection starts Git too; a wrapper that hid an exhausted host would read as an answer.
+const hostExhaustedReason = (cause: unknown) =>
+  isHostExhaustedError(cause) ? ({ reason: "host_exhausted" } as const) : {};
+
 export const make = Effect.gen(function* () {
   const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
   const git = yield* GitVcsDriver.GitVcsDriver;
@@ -415,6 +420,7 @@ export const make = Effect.gen(function* () {
             operation,
             command: "vcs-route",
             cwd,
+            ...hostExhaustedReason(cause),
             detail: resolveFailureDetail(
               "Failed to resolve the VCS driver for this Git command.",
               cause,
@@ -456,6 +462,7 @@ export const make = Effect.gen(function* () {
             operation,
             command: "vcs-route",
             cwd,
+            ...hostExhaustedReason(cause),
             detail: "Failed to detect a VCS repository for this Git command.",
             cause,
           }),
@@ -785,15 +792,16 @@ export const make = Effect.gen(function* () {
           return (yield* finishInterruptedRemoval(projectRoot, request)) === null;
         }).pipe(
           Effect.provide(worktreeContext),
-          Effect.mapError(
-            (cause) =>
-              new GitCommandError({
-                operation: "GitWorkflowService.finishStagedWindowsRemoval",
-                command: "git worktree remove",
-                cwd: request.worktreePath,
-                detail: "Could not finish the interrupted worktree removal.",
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            cause._tag === "GitCommandError"
+              ? cause
+              : new GitCommandError({
+                  operation: "GitWorkflowService.finishStagedWindowsRemoval",
+                  command: "git worktree remove",
+                  cwd: request.worktreePath,
+                  detail: "Could not finish the interrupted worktree removal.",
+                  cause,
+                }),
           ),
         ),
     ),

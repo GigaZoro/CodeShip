@@ -36,6 +36,7 @@ import * as WorkerProcessSpawner from "../process/WorkerProcessSpawner.ts";
 import { makeStartedProcessSpawner } from "../testUtils/startedProcess.ts";
 import {
   GIT_REMOTE_TIMED_OUT_DETAIL,
+  isMissingGitCwdError,
   isNonRepositoryGitStderr,
   makeGitVcsDriverCore,
   windowsLongPathConfigEnv,
@@ -340,6 +341,114 @@ it.effect("reports a typed timeout when a local Git command does not exit", () =
 
     assert.deepInclude(error, { _tag: "GitCommandError", reason: "timed_out" });
     assert.strictEqual(error.message, "Git timed out, so please try again.");
+  }).pipe(
+    Effect.provide(
+      layerServerConfig.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+const gitProcessError = (code: string, pathOrDescriptor = "git") =>
+  PlatformError.systemError({
+    _tag: code === "ENOENT" ? "NotFound" : "Unknown",
+    module: "ChildProcess",
+    method: "spawn",
+    pathOrDescriptor,
+    cause: Object.assign(new Error(`spawn git ${code}`), { code }),
+  });
+
+it.effect.each([
+  { stage: "start", code: "EAGAIN", reason: "host_exhausted" },
+  { stage: "start", code: "EMFILE", reason: "host_exhausted" },
+  { stage: "start", code: "ENFILE", reason: "host_exhausted" },
+  { stage: "start", code: "ENOMEM", reason: "host_exhausted" },
+  { stage: "start", code: "EACCES", reason: "no_answer" },
+  { stage: "thrown start", code: "EAGAIN", reason: "host_exhausted" },
+  { stage: "thrown start", code: "E2BIG", reason: "no_answer" },
+  { stage: "output", code: "EIO", reason: "no_answer" },
+  { stage: "exit code", code: "ECHILD", reason: "no_answer" },
+  // The one failed start that does say something about the folder.
+  { stage: "missing folder", code: "ENOENT", reason: undefined },
+] as const)("names a Git that gave no answer: $stage $code is $reason", ({ stage, code, reason }) =>
+  Effect.gen(function* () {
+    const cwd = yield* makeTmpDir();
+    const failure = gitProcessError(code, stage === "missing folder" ? cwd : "git");
+    const spawner = ChildProcessSpawner.make(() => {
+      if (stage === "thrown start") return Effect.die(failure.cause);
+      if (stage === "start" || stage === "missing folder") return Effect.fail(failure);
+      return Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          ...makeSuccessfulHandle(""),
+          ...(stage === "output"
+            ? { stdout: Stream.fail(failure) }
+            : { exitCode: Effect.fail(failure) }),
+        }),
+      );
+    });
+    const driver = yield* makeGitVcsDriverCore().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const error = yield* driver
+      .execute({
+        operation: "GitVcsDriver.test.noAnswer",
+        cwd,
+        args: ["rev-parse", "HEAD"],
+        allowNonZeroExit: true,
+      })
+      .pipe(Effect.flip);
+
+    assert.strictEqual(error.reason, reason);
+    assert.strictEqual(error.cause, stage === "thrown start" ? failure.cause : failure);
+    assert.strictEqual(isMissingGitCwdError(error), stage === "missing folder");
+  }).pipe(
+    Effect.provide(
+      layerServerConfig.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect.each([
+  {
+    stderr: "error: cannot fork() for git: Resource temporarily unavailable\nfatal: unable to fork",
+    reason: "host_exhausted",
+  },
+  {
+    stderr: "error: cannot create async thread: Resource temporarily unavailable",
+    reason: "host_exhausted",
+  },
+  {
+    stderr: "fatal: unable to create threaded lstat: Resource temporarily unavailable",
+    reason: "host_exhausted",
+  },
+  { stderr: "fatal: cannot open '.git/HEAD': Too many open files", reason: "host_exhausted" },
+  {
+    stderr: "fatal: cannot open '.git/HEAD': Too many open files in system",
+    reason: "host_exhausted",
+  },
+  { stderr: "fatal: mmap failed: Cannot allocate memory", reason: "host_exhausted" },
+  // The network, not the host: Git could run.
+  { stderr: "fatal: read error: Resource temporarily unavailable", reason: undefined },
+  { stderr: "fatal: cannot open 'Too many open files.txt': Permission denied", reason: undefined },
+])("reads Git's own failed fork as an exhausted host: $stderr", ({ stderr, reason }) =>
+  Effect.gen(function* () {
+    const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeFailedHandle(stderr)));
+    const driver = yield* makeGitVcsDriverCore().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const error = yield* driver
+      .execute({
+        operation: "GitVcsDriver.test.failedFork",
+        cwd: yield* makeTmpDir(),
+        args: ["worktree", "add", "x"],
+      })
+      .pipe(Effect.flip);
+
+    assert.strictEqual(error.exitCode, 1);
+    assert.strictEqual(error.reason, reason);
   }).pipe(
     Effect.provide(
       layerServerConfig.pipe(

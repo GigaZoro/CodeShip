@@ -64,6 +64,21 @@ describe("GitCommandError", () => {
       "Git command failed in GitVcsDriver.createWorktree (/repo): git worktree add failed Exit code 128. Error output: 875 characters.",
     );
   });
+
+  it("tells a person what to do when the computer had no room to run Git", () => {
+    const error = decodeGitCommandError({
+      _tag: "GitCommandError",
+      operation: "WorkspaceGuard.git",
+      command: "git",
+      cwd: "/repo",
+      detail: "Failed to spawn Git process.",
+      reason: "host_exhausted",
+    });
+
+    expect(error.message).toBe(
+      "This computer is out of processes, open files or memory, so Git could not run. Close some programs, then try again.",
+    );
+  });
 });
 
 describe("GitPreparePullRequestThreadResult", () => {

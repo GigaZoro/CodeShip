@@ -15,6 +15,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as ChildProcess from "effect/process/ChildProcess";
 
 import type { ShellEnvironmentPatch } from "@t3tools/contracts/resourceTelemetry";
+import { causedBy } from "./errorCause.ts";
 import * as HostProcess from "./HostProcess.ts";
 import * as Context from "effect/Context";
 import { routineSpan } from "./observability.ts";
@@ -1145,6 +1146,12 @@ export const resolveCommandPaths = Effect.fn("shell.resolveCommandPaths", {
 export function hasErrnoCode(cause: unknown, code: string): boolean {
   return typeof cause === "object" && cause !== null && "code" in cause && cause.code === code;
 }
+
+const HOST_EXHAUSTED_CODES = ["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"];
+
+/** Whether an error, or anything it was caused by, says the host ran out of processes, open files or memory. */
+export const isHostExhaustedError = (error: unknown): boolean =>
+  causedBy(error, (cause) => HOST_EXHAUSTED_CODES.some((code) => hasErrnoCode(cause, code)));
 
 /**
  * Node's `child_process.spawn` throws `ELOOP` (circular symlinks) and `ENOTDIR` (non-directory

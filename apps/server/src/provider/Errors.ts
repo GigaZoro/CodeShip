@@ -19,9 +19,12 @@ export class ProviderWorkspaceMissingError extends Schema.TaggedError<ProviderWo
   {
     threadId: Schema.String,
     cwd: Schema.String,
+    /** What is wrong with a folder that is there but is not the thread's checkout. */
+    detail: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
+    if (this.detail !== undefined) return this.detail;
     return `This thread's workspace folder no longer exists or is not a directory: ${this.cwd}. Restore the folder at this path before retrying.`;
   }
 }
