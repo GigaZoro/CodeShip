@@ -7708,6 +7708,8 @@ describe("judgeAutoContinuation (AB#21592)", () => {
   });
 
   const launch = { projectId, requesterThreadId: ThreadId.make("thread:dropped-model") };
+  /** A run whose work asked Auto for the standard tier. */
+  const tierRun = RunId.make("run:asked-for-a-tier");
   const layerOf = (
     providers: ReadonlyArray<ServerProvider>,
     workspaceModels?: ServerProvider["models"] | null,
@@ -7726,7 +7728,8 @@ describe("judgeAutoContinuation (AB#21592)", () => {
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
-            getAutoRoutingConstraints: () => Effect.undefined,
+            getAutoRoutingConstraints: (_, runId) =>
+              Effect.succeed(runId === tierRun ? { minTier: "standard" as const } : undefined),
             getRunsUnderwayOn: () => Effect.succeed([]),
           }),
           Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
@@ -7752,7 +7755,9 @@ describe("judgeAutoContinuation (AB#21592)", () => {
   it.effect.each<{
     readonly what: string;
     readonly saved: string;
+    readonly options?: ModelSelection["options"];
     readonly accounts: ReadonlyArray<ServerProvider>;
+    readonly asks?: { readonly ask?: AutoContinuationAsk; readonly autoRunId?: RunId };
     readonly route: AccountRouting.StartedAutoRoute;
   }>([
     {
@@ -7779,12 +7784,59 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       accounts: [{ ...listing([opus]), ...usage(100) }, peer([opus])],
       route: { kind: "reroute" },
     },
-  ])("a chat whose account dropped its model $what", ({ saved, accounts, route }) =>
+    {
+      what: "leaves an account that offers Auto nothing",
+      saved: older,
+      accounts: [listing([sonnet]), peer([opus])],
+      route: { kind: "reroute" },
+    },
+    {
+      what: "is not replaced by a model only its work's tier brings in",
+      saved: older,
+      accounts: [listing([sonnet]), peer([opus])],
+      asks: { autoRunId: tierRun },
+      route: { kind: "dropped" },
+    },
+    {
+      what: "is not replaced by a model only the options asked for bring in",
+      saved: "opus-next",
+      accounts: [listing([{ slug: opus, capabilities: effort("high") }]), peer([opus])],
+      asks: { ask: { requiredOptions: high } },
+      route: { kind: "dropped" },
+    },
+    {
+      what: "stays on a new version its work's tier brings in",
+      saved: "claude-sonnet-5-4",
+      accounts: [listing([opus, sonnet]), peer([opus])],
+      asks: { autoRunId: tierRun },
+      route: { kind: "stay", selection: on(sonnet) },
+    },
+    {
+      what: "stays on the version that keeps its options",
+      saved: "claude-opus-5-4",
+      options: high,
+      accounts: [
+        listing([
+          { slug: opus, capabilities: effort("high") },
+          { slug: older, capabilities: effort("xhigh") },
+        ]),
+      ],
+      asks: { ask: { keepsOptions: true } },
+      route: { kind: "stay", selection: on(opus, high) },
+    },
+    {
+      what: "moves to an account that lists it when its own lacks the options asked for",
+      saved: older,
+      accounts: [listing([{ slug: opus, capabilities: effort("xhigh") }]), peer([opus, older])],
+      asks: { ask: { requiredOptions: high } },
+      route: { kind: "same_provider", selection: { instanceId: second, model: older } },
+    },
+  ])("a chat whose account dropped its model $what", ({ saved, options, accounts, asks, route }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);
       const routing = yield* AccountRouting.AccountRouting;
       assert.deepEqual(
-        yield* routing.routeStartedAuto!({ ...launch, selection: on(saved) }),
+        yield* routing.routeStartedAuto!({ ...launch, ...asks, selection: on(saved, options) }),
         route,
       );
     }).pipe(Effect.provide(layerOf(accounts))),
@@ -8414,17 +8466,21 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
             recheck: { ...recheck, autoRunId: runId },
           });
           assert.equal(queued.selection.model, "claude-sonnet-5-5");
-          assert.deepEqual(yield* routing.routeStartedAuto!(launch), {
+          const next = { ...launch, autoRunId: runId };
+          assert.deepEqual(yield* routing.routeStartedAuto!(next), {
             kind: "reroute",
             routingConstraints: asked,
           });
-          assert.deepEqual(reads, [[threadId, runId], [threadId]]);
+          assert.deepEqual(reads, [
+            [threadId, runId],
+            [threadId, runId],
+          ]);
 
           // A pinned chat's queued turn asked Auto for nothing.
           yield* routing.failoverLaunch({ ...launch, recheck });
           assert.lengthOf(reads, 2);
           unreadable = true;
-          assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "unavailable");
+          assert.equal((yield* routing.routeStartedAuto!(next)).kind, "unavailable");
         }).pipe(Effect.provide(layer));
       }),
     );

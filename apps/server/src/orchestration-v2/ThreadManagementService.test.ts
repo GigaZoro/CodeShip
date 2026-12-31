@@ -571,6 +571,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
   const ownerRunId = RunId.make("run:thread-management:started");
   const older = "claude-opus-5-4";
   const newer = "claude-opus-5-5";
+  const newest = "claude-opus-5-6";
   const sonnet = "claude-sonnet-5-5";
   /** A name only its owner should see, as a custom model's can be. */
   const privateModel = "example@example.test";
@@ -846,6 +847,11 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       detail: `Auto offers ${newer} on claude_named, but not the chosen model or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
     },
     {
+      why: "the account has room only for another family its work's tier allows",
+      input: { saved: older, models: [sonnet], constraints: { minTier: "standard" as const } },
+      detail: `Auto offers ${sonnet} on claude_named, but not the chosen model or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+    },
+    {
       why: "the saved name is private",
       input: { saved: privateModel, models: [newer, privateModel] },
       detail: `Auto offers ${newer} on claude_named, but not the chosen model or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
@@ -910,6 +916,61 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         }),
       );
     });
+  });
+
+  it.effect("a proven route goes on with the version that has its effort, not a lesser one", () => {
+    const options = [{ id: "effort", value: "high" }];
+    const chat = setup({
+      saved: older,
+      options,
+      models: [
+        { slug: newest, efforts: ["high"] },
+        { slug: newer, efforts: ["xhigh"] },
+      ],
+      proven: true,
+    });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send();
+        expect(chat.dispatched).toMatchObject([
+          { modelSelection: { instanceId: chat.named, model: newest, options } },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("a proven route keeps its version and effort on the account it moves to", () => {
+    const options = [{ id: "effort", value: "high" }];
+    const chat = setup({
+      saved: newest,
+      options,
+      models: [sonnet],
+      peerModels: [
+        { slug: newest, efforts: ["high"] },
+        { slug: newer, efforts: ["xhigh"] },
+      ],
+      proven: true,
+    });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send();
+        expect(chat.dispatched).toMatchObject([
+          { modelSelection: { instanceId: chat.first, model: newest, options } },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("a chat leaves an account that has nothing for Auto any more", () => {
+    const chat = setup({ saved: older, models: [sonnet], peerModels: [newer] });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send();
+        expect(chat.dispatched).toMatchObject([
+          { modelSelection: { instanceId: chat.first, model: newer } },
+        ]);
+      }),
+    );
   });
 
   it.effect("a recovery keeps what the replaced model still accepts of its run's options", () => {
@@ -1004,6 +1065,34 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       Effect.gen(function* () {
         yield* pick(modelSelection);
         expect(chat.dispatched).toMatchObject([{ modelSelection }]);
+      }),
+    );
+  });
+
+  const kept = [{ id: "effort", value: "high" }];
+  it.effect.each([
+    { what: "keeps Auto picked again without options", options: undefined, saves: true },
+    { what: "keeps the options its route proved", options: kept, saves: true },
+    { what: "refuses to clear the only options Auto can run", options: [], saves: false },
+  ])("a chat proven on an effort Auto does not pick itself $what", ({ options, saves }) => {
+    const chat = setup({
+      saved: newer,
+      options: kept,
+      models: [{ slug: newer, efforts: ["high"] }],
+      proven: true,
+    });
+    return chat.run(
+      Effect.gen(function* () {
+        const saved = yield* Effect.result(
+          pick({
+            instanceId: chat.named,
+            model: newer,
+            quotaAwareAuto: true,
+            ...(options && { options }),
+          }),
+        );
+        expect(saved._tag).toBe(saves ? "Success" : "Failure");
+        expect(chat.dispatched).toHaveLength(saves ? 1 : 0);
       }),
     );
   });

@@ -9,6 +9,7 @@ import {
 import { AutoRouteDecision, type AutoRouteRefusal } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderWorkflowParticipant } from "@t3tools/contracts/providerWorkflow";
+import type { ServerProviderFunding } from "@t3tools/contracts/model";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { ClaudeSettings, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
@@ -177,6 +178,90 @@ it.effect("explains the model a request could have run, not the first one an acc
         { model: null, reason: "not_eligible" },
       ],
     });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each([
+  {
+    what: "no model when the workflow's own is below the tier asked for",
+    models: { "claude-sonnet-5-5": "metered" },
+    options: {
+      routingConstraints: { minTier: "frontier" },
+      linkedSeat: {
+        participant: { id: "seat", targets: [{ model: "claude-sonnet-5-5" }] },
+        assignments: [],
+        excludedDrivers: [],
+      },
+    },
+    excluded: { model: null, reason: "not_eligible" },
+  },
+  {
+    what: "the workflow's own model when only its funding stops it",
+    models: { "claude-opus-5-6": "included", "claude-sonnet-5-5": "metered" },
+    options: {
+      linkedSeat: {
+        participant: { id: "seat", targets: [{ model: "claude-sonnet-5-5" }] },
+        assignments: [],
+        excludedDrivers: [],
+      },
+    },
+    excluded: { model: "claude-sonnet-5-5", reason: "metered" },
+  },
+  {
+    what: "the accepted older version, not the newer one that displaces it",
+    models: { "claude-opus-5-6": "metered", "claude-opus-5-5": "unknown" },
+    options: { accepts: (_: ServerProvider, s: ModelSelection) => s.model === "claude-opus-5-5" },
+    excluded: { model: "claude-opus-5-5", reason: "funding_unverified" },
+  },
+  {
+    what: "the newest version of those whose funding is unknown",
+    models: {
+      "claude-opus-5-4": "unknown",
+      "claude-opus-5-6": "metered",
+      "claude-opus-5-5": "unknown",
+    },
+    options: {},
+    excluded: { model: "claude-opus-5-5", reason: "funding_unverified" },
+  },
+] satisfies ReadonlyArray<{
+  readonly what: string;
+  readonly models: Record<string, ServerProviderFunding>;
+  readonly options: NonNullable<Parameters<typeof chooseQuotaDestination>[2]>;
+  readonly excluded: Partial<AutoRouteExclusion>;
+}>)("an account left out explains $what", ({ models, options, excluded }) =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const account: ServerProvider = {
+      ...provider("claudeAgent"),
+      auth: { status: "authenticated", fundingScope: "workspace" },
+      models: Object.keys(models).map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select",
+              options: [{ id: "xhigh", label: "Extra high" }],
+            },
+          ],
+        },
+      })),
+    };
+    const result = yield* chooseQuotaDestination(
+      {
+        ...context,
+        providers: [account],
+        selections: [],
+        executableInstanceIds: new Set([account.instanceId]),
+        workspaceFundingByModel: new Map([[account.instanceId, new Map(Object.entries(models))]]),
+      },
+      "delegated",
+      options,
+    );
+    expect(result).toMatchObject({ kind: "unavailable", exclusions: [excluded] });
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
