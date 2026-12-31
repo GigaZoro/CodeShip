@@ -3661,9 +3661,14 @@ function checkoutHold(registration) {
  * deleted the files. A repository or another checkout can take over the path of a stale registration.
  */
 function requireOwnCheckout(cwd, target, { prunedWarmSlot = false } = {}) {
+  // A bare repository has no .git pointer. Its administration sits where an
+  // interrupted removal can also leave ordinary checkout files.
+  const present = (name) => fs.lstatSync(path.join(target, name), { throwIfNoEntry: false });
+  if (present("HEAD") && (present("objects") || present("refs") || present("commondir")))
+    throw new Error(`landing: ${target} contains Git data that is not this clone's checkout`);
   // Git writes a checkout's `.git` as a plain file, so a link there is not followed.
   const pointer = path.join(target, ".git");
-  const found = fs.lstatSync(pointer, { throwIfNoEntry: false });
+  const found = present(".git");
   if (!found) return;
   const named = found.isFile() && /^gitdir: (.+)$/.exec(fs.readFileSync(pointer, "utf8").trimEnd());
   if (named) {

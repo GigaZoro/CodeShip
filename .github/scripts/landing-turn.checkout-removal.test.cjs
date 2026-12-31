@@ -98,6 +98,29 @@ for (const slot of ["private", "extra"]) {
   }
 }
 
+for (const slot of ["private", "extra", "warm"]) {
+  for (const registered of [true, false]) {
+    test(`${slot} cleanup keeps a replacement bare repository (registered: ${registered})`, async (t) => {
+      const { root, dir, origin, git, first } = checkoutFixture();
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const target = path.join(root, slot === "warm" ? "0" : `${slot}-${randomUUID()}`);
+      if (registered) {
+        git(dir, "worktree", "add", "-q", "--detach", target, first);
+        fs.rmSync(target, { recursive: true });
+      }
+      git(root, "clone", "-q", "--bare", origin, target);
+      git(target, "tag", "-a", "only-copy", "-m", "only copy", "HEAD");
+      const before = git(dir, "worktree", "list", "--porcelain");
+      await assert.rejects(
+        removeCheckout(dir, target, { allowIncompletePrivate: slot === "private" }),
+        /not this clone's checkout/,
+      );
+      assert.equal(git(target, "tag", "--list"), "only-copy");
+      assert.equal(git(dir, "worktree", "list", "--porcelain"), before);
+    });
+  }
+}
+
 for (const protection of ["locked", "on a branch"]) {
   const locked = protection === "locked";
   const refusal = locked ? /locked offline/ : /registration changed/;
