@@ -248,6 +248,31 @@ result lists edited files the package leaves out under `excluded`. The `test_upg
 separately. Naming an excluded file with `--file` fails the run. An `unfinished` run may still be going. Check its URL
 before starting another.
 
+### Trust in cached passes
+
+A cached pass is only as good as the inputs Vite+ saw its check read, and a green commit cannot show that a pass should have failed.
+So each machine compares its cached passes with uncached runs every day: the scheduled task [cache-audit.md](../../automations/cache-audit.md) runs `vp run cache:audit` on latest main.
+The comparison runs every check uncached, and again as recorded where a cached pass that still matches did not hold.
+It also edits a file a cached test reads, itself and through a child process, and expects the test to rerun each time.
+
+- A check that fails twice against its cached pass is suspended for that clone, its passes are removed from every checkout, and later runs print an `ALERT:` line and run it uncached.
+  Once its fix is on main, `node scripts/cache-audit.ts resume <check>` lets runs cache it again.
+- Cached passes count for 48 hours after the last clean comparison started.
+  Past that, or in a clone that never had one, `check:changed` runs every check uncached and says why. It still publishes its passes for later runs.
+- After 36 hours without a clean comparison every run prints an `ALERT:` line, since the task is then off or failing.
+
+`node scripts/cache-audit.ts status` shows the last comparison and the suspended checks, which live in `t3-check-changed/cache-audit.json` in the clone's common Git folder.
+The comparison covers the test groups, typecheck, knip and license passes. Format, lint and `node --test` files are never cached.
+`vp run cache:audit` refuses any commit but main's, since a branch's own failures say nothing about the cache.
+To try it on a committed branch, name the commit to compare with: `node scripts/check-changed.ts --audit HEAD`.
+
+A failed `check:changed` keeps the tree it ran on for 14 days, at most 200 of them, so that a change to test selection or to the cache can be tried on real failures.
+Each is a local commit on the compared base, whose message holds the failed steps and tests as JSON:
+
+```sh
+git log --no-walk --glob='refs/t3/failed-checks/*'
+```
+
 ### Windows shadow sample
 
 With a current `origin/main` and GitHub CLI access to Actions logs, run

@@ -20,9 +20,15 @@
       "ready": "ui-feedback-export"
     },
     "CodeShip: weekly review recall": "one",
-    "CodeShip: refresh server test durations": "one"
+    "CodeShip: refresh server test durations": "one",
+    "CodeShip: daily uncached check comparison": [
+      "Zoro-VPS",
+      "Luffy-VPS",
+      "Zoro-PC",
+      "MacBook-Pro-Andrii"
+    ]
   },
-  "$scheduled_tasks": "The weekly sync is gated by scripts/upstream-drift-radar.mjs --needs-run so clean upstream merges without conflicts or security advisories skip with 0 LLM calls. Translations are gated by scripts/i18n-diff-gate.mjs --needs-run so zero-drift days skip with 0 LLM calls. Weekly UI feedback triage runs on Zoro-PC, with MacBook-Pro-Andrii as its backup, because only a machine that runs the Electron desktop app has ~/.t3/userdata/ui-feedback/ui-feedback.md (absent on headless Zoro-VPS). Each holds only its own captures, so a run reads the other one's export through Linked environments. Scheduled tasks use quota-aware Auto across eligible providers. Weekly upstream sync requests deep reasoning and the other tasks request the standard tier. The weekly review recall benchmark runs on Saturday and spends only included subscription usage: its runner refuses a Codex account without it. The former weekly dependency upgrade task was retired.",
+  "$scheduled_tasks": "The weekly sync is gated by scripts/upstream-drift-radar.mjs --needs-run so clean upstream merges without conflicts or security advisories skip with 0 LLM calls. Translations are gated by scripts/i18n-diff-gate.mjs --needs-run so zero-drift days skip with 0 LLM calls. Weekly UI feedback triage runs on Zoro-PC, with MacBook-Pro-Andrii as its backup, because only a machine that runs the Electron desktop app has ~/.t3/userdata/ui-feedback/ui-feedback.md (absent on headless Zoro-VPS). Each holds only its own captures, so a run reads the other one's export through Linked environments. Scheduled tasks use quota-aware Auto across eligible providers. Weekly upstream sync requests deep reasoning and the other tasks request the standard tier. The weekly review recall benchmark runs on Saturday and spends only included subscription usage: its runner refuses a Codex account without it. The daily uncached check comparison runs on each machine for that machine's own check cache, which stops answering from cached passes 48 hours after its last clean comparison. scripts/cache-audit.ts due starts it 20 hours after that comparison, and every 6 hours while none is clean. It is critical because shedding it turns the cache off when the fleet has the least capacity. The former weekly dependency upgrade task was retired.",
   "scheduled_tasks": {
     "CodeShip: keep translations up to date": {
       "group": "CodeShip maintenance",
@@ -55,6 +61,23 @@
       },
       "model": "auto",
       "routing": { "capabilityTier": "standard" }
+    },
+    "CodeShip: daily uncached check comparison": {
+      "group": "CodeShip maintenance",
+      "prompt": "automations/cache-audit.md",
+      "schedule": { "type": "interval", "everyMs": 21600000 },
+      "loss": "next-slot",
+      "criticality": 1,
+      "model": "auto",
+      "routing": { "capabilityTier": "standard" },
+      "runCondition": {
+        "command": "node scripts/cache-audit.ts due",
+        "timeoutSeconds": 60
+      },
+      "filing_cap": {
+        "daily": 3,
+        "exempt": ["Live-Money-Risk", "Security", "Priority 1"]
+      }
     },
     "CodeShip: refresh server test durations": {
       "group": "CodeShip maintenance",

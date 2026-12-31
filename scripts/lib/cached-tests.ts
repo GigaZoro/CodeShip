@@ -766,9 +766,14 @@ function groupPackageTestFiles(
   entries: ReadonlyArray<string>,
   groupSize: number,
   uncachedFiles: ReadonlySet<string>,
-): Array<Array<string>> {
+  recorded?: ReadonlyArray<ReadonlyArray<string>>,
+): Array<ReadonlyArray<string>> {
+  if (recorded !== undefined) {
+    const own = new Set(entries);
+    return recorded.filter((group) => own.has(group[0]!));
+  }
   const cacheable = entries.filter((file) => !uncachedFiles.has(file));
-  const groups: Array<Array<string>> = [];
+  const groups: Array<ReadonlyArray<string>> = [];
   let group: Array<string> = [];
   let length = 0;
   const close = () => {
@@ -790,6 +795,38 @@ function groupPackageTestFiles(
 }
 
 /**
+ * The recorded groups this checkout can run again exactly as they were: every file is still there,
+ * in one package, and still cached. No run can replay any other group here.
+ */
+export function replayableGroups(
+  recorded: ReadonlyArray<ReadonlyArray<string>>,
+  uncached: ReadonlyArray<string>,
+  root = workspaceRoot,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite loads this before dependency installation; tests supply the platform directly.
+  platform: NodeJS.Platform = process.platform,
+) {
+  const normalizedRoot = NodePath.resolve(root);
+  const files = [...new Set(recorded.flat())].filter(
+    (file) => isTestFile(file) && isFileAt(NodePath.join(normalizedRoot, file)),
+  );
+  const { packages, uncachedFiles } = resolveTestPackages(
+    normalizedRoot,
+    files,
+    uncached,
+    platform,
+  );
+  const owner = new Map(
+    [...packages].flatMap(([directory, entries]) =>
+      entries.filter((file) => !uncachedFiles.has(file)).map((file) => [file, directory] as const),
+    ),
+  );
+  return recorded.filter((group) => {
+    const directory = owner.get(group[0] ?? "");
+    return directory !== undefined && group.every((file) => owner.get(file) === directory);
+  });
+}
+
+/**
  * Count the test groups `cachedTestTasks` will produce for `request`, those of `apps/server` apart.
  * Shares the exact package resolution and grouping logic so slot budgets match runnable groups.
  */
@@ -798,6 +835,7 @@ export function countTestGroups(
     readonly files: ReadonlyArray<string>;
     readonly groupSize: number;
     readonly uncached?: ReadonlyArray<string>;
+    readonly groups?: ReadonlyArray<ReadonlyArray<string>> | undefined;
   },
   root = workspaceRoot,
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite loads this before dependency installation; tests supply the platform directly.
@@ -822,6 +860,7 @@ export function countTestGroups(
       entries,
       request.groupSize,
       uncachedFiles,
+      request.groups,
     ).length;
   }
   return count;
@@ -1001,6 +1040,21 @@ export function cachedTestTasks(
   }
   const named = changed && "edited" in request;
   const edited = named ? names("edited", "edited test files") : [];
+  // The cache audit runs recorded groups again as they were, whatever this checkout would group.
+  const recorded: unknown = changed && "groups" in request ? request.groups : undefined;
+  const requested = new Set<unknown>(request.files);
+  if (
+    recorded !== undefined &&
+    (!Array.isArray(recorded) ||
+      !recorded.every(
+        (group): group is Array<string> =>
+          Array.isArray(group) &&
+          group.length > 0 &&
+          group.every((file) => typeof file === "string" && requested.has(file)),
+      ))
+  ) {
+    throw new Error("Invalid recorded test groups");
+  }
   const skip = new Set(completed);
   const files: Array<string> = [];
   for (const file of request.files) {
@@ -1060,6 +1114,7 @@ export function cachedTestTasks(
       entries,
       request.groupSize,
       uncachedFiles,
+      recorded,
     );
     const server = changed && directory === NodePath.join(normalizedRoot, "apps", "server");
     // A file in `anyOrder` runs once more, alone and in random order, right after its group: never

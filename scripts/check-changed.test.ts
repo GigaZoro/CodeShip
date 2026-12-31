@@ -18,6 +18,7 @@ import { attachWindowsJob, type WindowsJob } from "@t3tools/shared/windowsJob";
 import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -101,8 +102,11 @@ import {
   TEST_FILES_MARKER,
   testGroupTask,
 } from "./lib/cached-tests.ts";
+import { FRESH_MS, readCacheAudit, updateCacheAudit } from "./lib/cache-audit.ts";
+import { CHECKOUT_CACHE, recordedGroups } from "./lib/cache-records.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
+import { createViteCacheDb, readViteCacheDb } from "./lib/vite-task-cache.testkit.ts";
 import { decide, hasManifestTestScript, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import {
   FAILURE_MARKER,
@@ -562,7 +566,16 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         );
         assert.deepStrictEqual(printed, reports.flat());
         assert.deepStrictEqual(attempts, []);
-        assert.deepStrictEqual(result, { ok: false, output: expected, cache: counts });
+        const { outcomes, ...reported } = result;
+        assert.deepStrictEqual(reported, { ok: false, output: expected, cache: counts });
+        const [first, ...rest] = request.files;
+        // A landing stops at its first failure, so it settles no file.
+        assert.deepStrictEqual(
+          outcomes,
+          landing
+            ? { passed: new Set(), failed: new Set() }
+            : { passed: new Set([first]), failed: new Set(rest) },
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -987,6 +1000,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         ok: true,
         output: "passed\n",
         cache: { hits: 0, misses: 0 },
+        outcomes: { passed: new Set(["packages/shared/a.test.ts"]), failed: new Set() },
       });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -1043,6 +1057,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           ok: false,
           output: `${middle} failed\n\ncheck:changed: a test group failed in fail-fast mode; the remaining groups were not run.\n`,
           cache: { hits: 1, misses: 2 },
+          outcomes: { passed: new Set(), failed: new Set() },
         });
 
         // A sleep-affected group still gets its one retry before failFast stops remaining groups.
@@ -6006,6 +6021,10 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/windows-stall.ts",
     "scripts/lib/staged-test-cache.ts",
+    "scripts/lib/cache-audit.ts",
+    "scripts/lib/cache-canary.test.ts",
+    "scripts/lib/cache-records.ts",
+    "scripts/lib/compare-cached-passes.ts",
     "scripts/lib/erased-type-edit.ts",
     "scripts/lib/import-targets.ts",
     "scripts/lib/changed-scenarios.ts",
@@ -6041,7 +6060,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   NodeFS.mkdirSync(NodePath.dirname(nodeBin), { recursive: true });
   NodeFS.symlinkSync(NodePath.dirname(process.execPath), nodeBin, "junction");
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-  write(".gitignore", "node_modules/\nrecords/\n.generated/\n.astro/\n.env*\n");
+  write(".gitignore", "node_modules/\nrecords/\n.generated/\n.astro/\n.env*\n.t3/\n");
   write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
   write(
     "package.json",
@@ -6106,6 +6125,12 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     if (args.slice(0, 3).join(' ') === 'exec node --test' && process.env.RUN_NODE_TESTS) {
       process.exit(spawnSync(process.execPath, args.slice(2), { stdio: 'inherit' }).status ?? 1);
     }
+    if (args.includes('--dry-run')) {
+      const plan = Object.fromEntries((process.env.CACHED_TASKS ?? '').split(' ').filter((task) => task && args.includes(task.split('#').at(-1)))
+        .map((task) => [task, { steps: [{ cache: { status: 'hit' } }] }]));
+      console.log(JSON.stringify({ plan }));
+      process.exit(0);
+    }
     console.log('fixture stdout: ' + args[0]);
     console.error('fixture stderr: ' + args[0]);
     if (process.env.HANG_STEP && args.join(' ').startsWith(process.env.HANG_STEP)) {
@@ -6137,6 +6162,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   // host's capabilities from a file outside the checkout that a test can change. Most changes select
   // a test that lists the checkout, whose empty stand-in here would join the run.
   const standIn = "export {};\n";
+  const standIns = new Set([...uncachedTests, ...hostUncachedTests]);
   const host = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-check-host-"));
   const capabilities = NodePath.join(host, "capabilities.json");
   NodeFS.writeFileSync(capabilities, JSON.stringify({ symlinks: true, ipv6Loopback: true }));
@@ -6148,6 +6174,11 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       .replace(
         "input.files.has(test) &&",
         `input.files.has(test) && input.read(test) !== ${JSON.stringify(standIn)} &&`,
+      )
+      // The uncached comparison runs every test, and these many stand-ins hold none.
+      .replace(
+        "input.audit ? allVitestTests :",
+        `input.audit ? allVitestTests.filter((file) => !${JSON.stringify([...standIns])}.includes(file)) :`,
       ),
   );
   write(
@@ -6174,9 +6205,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     );
   };
   for (const name of linkedPackages) linkPackage(NodePath.join(root, "node_modules"), name);
-  for (const file of new Set([...uncachedTests, ...hostUncachedTests])) {
-    write(file, standIn);
-  }
+  for (const file of standIns) write(file, standIn);
   const git = (...args: Array<string>) =>
     NodeChildProcess.execFileSync("git", args, { cwd: root, stdio: "pipe", env });
   git("init");
@@ -6194,6 +6223,15 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "-m",
     "fixture",
   );
+  // What the daily comparison leaves in the clone: without a recent clean one, no run replays a pass.
+  const auditDirectory = NodePath.join(root, ".git", "t3-check-changed");
+  const setCleanAge = (ms: number) =>
+    updateCacheAudit(auditDirectory, (audit) => ({
+      ...audit,
+      // The checkout's own file time: the checks started here read the host's clock.
+      cleanAt: DateTime.formatIso(DateTime.makeUnsafe(NodeFS.statSync(root).mtimeMs - ms)),
+    }));
+  setCleanAge(0);
   const records = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-check-records-"));
   const recorded = (): Array<{
     args: Array<string>;
@@ -6233,6 +6271,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   return {
     root,
     home: host,
+    auditDirectory,
+    setCleanAge,
     budgetDir,
     source,
     capabilities,
@@ -6417,9 +6457,10 @@ it("checks changed source paths through the Windows launcher with a fixed step b
   });
   expect(calls.some(({ args }) => args[0] === "fmt" && args.includes(project.source))).toBe(true);
   expect(calls.some(({ args }) => args[0] === "run" && args.includes("typecheck"))).toBe(true);
-  expect(calls.some(({ args }) => args.join(" ") === "run licenses:check")).toBe(true);
-  for (const task of ["knip:check:files", "knip:check:exports"]) {
-    expect(calls.some(({ args }) => args.join(" ") === `run ${task}`)).toBe(true);
+  for (const task of ["licenses:check", "knip:check:files", "knip:check:exports"]) {
+    expect(calls.some(({ args }) => args.join(" ") === `run --remote-cache off ${task}`)).toBe(
+      true,
+    );
   }
   expect(calls.filter(({ args }) => args[0] === "install")).toEqual([
     { args: ["install", "--frozen-lockfile", "--prefer-offline"], cwd: project.root },
@@ -6442,8 +6483,9 @@ it("lints an Astro component and runs knip when only it changed", () => {
     page,
   ]);
   const commands = calls.map(({ args }) => args);
-  expect(commands).toContainEqual(["run", "knip:check:files"]);
-  expect(commands).toContainEqual(["run", "knip:check:exports"]);
+  for (const task of ["knip:check:files", "knip:check:exports"]) {
+    expect(commands).toContainEqual(["run", "--remote-cache", "off", task]);
+  }
 });
 
 it("routes a manifest-only change to the repository command guard through the launcher", () => {
@@ -8441,7 +8483,7 @@ describe.skipIf(isWindowsHost)("web scenarios", () => {
 
 it.each([
   ["unused patches", "install --lockfile-only"],
-  ["third-party licenses", "run licenses:check"],
+  ["third-party licenses", "run --remote-cache off licenses:check"],
   ["lint", "lint"],
 ])("reports a failing %s step with its output", (step, failing) => {
   using project = launcherFixture();
@@ -8470,6 +8512,165 @@ it.each([
   expect(
     NodeFS.existsSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json")),
   ).toBe(false);
+});
+
+const auditFixture = () => {
+  const project = launcherFixture();
+  const partitions = NodePath.join(project.auditDirectory, "tests");
+  return Object.assign(project, {
+    audit: (extraEnv: Record<string, string> = {}, failStep = "") =>
+      project.run(failStep, "", project.source, ["--audit"], extraEnv),
+    sharedGroups: () =>
+      NodeFS.readdirSync(partitions).flatMap(
+        (partition) => recordedGroups(NodePath.join(partitions, partition)).groups,
+      ),
+    findings: () => readCacheAudit(project.auditDirectory),
+  });
+};
+const PASSING_TEST = `import { it } from "vite-plus/test";\nit("passes", () => {});\n`;
+
+it("runs every check uncached once the last clean comparison is over 48 hours old", () => {
+  using project = launcherFixture();
+  project.write("fixture.test.ts", PASSING_TEST);
+  const recorded = project.run();
+  expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
+
+  project.setCleanAge(FRESH_MS + 60_000);
+  const stale = project.run();
+  expect(stale.status, stale.stdout + stale.stderr).toBe(0);
+  expect(stale.stdout).toContain("the last clean uncached comparison is 48h old (limit 48h)");
+  expect(stale.stdout).toContain(
+    "ALERT: no uncached comparison of the check cache has succeeded for 48h",
+  );
+  expect(stale.stdout).toMatch(/pass  test \(\d+ files\)/);
+  expect(stale.stdout).toContain("✓ fixture.test.ts (1 test)");
+  expect(stale.stdout).not.toContain("cache hit, replaying");
+  const commands = project.calls().map(({ args }) => args.join(" "));
+  for (const task of ["licenses:check", "knip:check:files", "--filter example typecheck"]) {
+    expect(commands).toContain(`run --no-cache ${task}`);
+  }
+});
+
+it("reruns a cached test whose input a later commit edits, and renews trust in the other passes", () => {
+  using project = auditFixture();
+  project.write("input.txt", "first");
+  // Two names that never share a group, whose files have one pass between them.
+  project.write("sound.test.ts", PASSING_TEST);
+  project.write(
+    "blind.test.ts",
+    `import { readFileSync } from "node:fs";
+    import { it, expect } from "vite-plus/test";
+    it("reads a fixture", () => expect(readFileSync("input.txt", "utf8")).not.toBe(""));`,
+  );
+  const recorded = project.run();
+  expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
+  project.write("input.txt", "second");
+  project.commit("edit what a cached test reads");
+  project.setCleanAge(FRESH_MS + 60_000);
+  const stale = project.findings().cleanAt;
+
+  const audit = project.audit();
+  expect(audit.status, audit.stdout + audit.stderr).toBe(0);
+  // Only the test that does not read the edited file still has a pass for this commit.
+  expect(audit.stdout).toContain("cache audit: clean, 1 cached passes compared");
+  expect(audit.stdout).toContain("✓ blind.test.ts (1 test)");
+  expect(project.findings().cleanAt).not.toBe(stale);
+  // A folder it left behind would change the listing every cached pass was recorded with.
+  expect(NodeFS.existsSync(NodePath.join(project.root, ".t3"))).toBe(false);
+});
+
+it("wipes and suspends a cached pass that an uncached run contradicts", () => {
+  using project = auditFixture();
+  // Vite+ tracks no file outside the checkout, so the cache cannot see this input change.
+  const untracked = NodePath.join(project.home, "untracked.txt");
+  NodeFS.writeFileSync(untracked, "pass");
+  project.write("sound.test.ts", PASSING_TEST);
+  project.write(
+    "blind.test.ts",
+    `import { readFileSync } from "node:fs";
+    import { it, expect } from "vite-plus/test";
+    it("reads an untracked file", () =>
+      expect(readFileSync(${JSON.stringify(untracked)}, "utf8")).toBe("pass"));`,
+  );
+  const recorded = project.run();
+  expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
+  project.commit("the tests");
+  NodeFS.writeFileSync(untracked, "changed");
+
+  const audit = project.audit();
+  expect(audit.status, audit.stdout + audit.stderr).toBe(1);
+  expect(audit.stdout).toContain("cache audit: contradiction, 2 cached passes compared");
+  expect(audit.stdout).toContain(
+    "ALERT: blind.test.ts failed twice uncached, but its cached pass still matched",
+  );
+  expect(project.sharedGroups()).toEqual([["sound.test.ts"]]);
+  expect(Object.keys(project.findings().suspended)).toEqual(["blind.test.ts"]);
+
+  // The next check runs it without the cache, while the file it reads is still wrong.
+  const blind = NodePath.join(project.root, "blind.test.ts");
+  NodeFS.appendFileSync(blind, "\n");
+  const next = project.run();
+  expect(next.status, next.stdout + next.stderr).toBe(1);
+  expect(next.stdout).toContain(
+    "ALERT: an uncached run contradicted the cached pass of blind.test.ts",
+  );
+  expect(next.stdout).toMatch(/blind\.test\.ts'.* ⊘ cache disabled/);
+});
+
+it("wipes and suspends a type check whose cached pass an uncached run contradicts", () => {
+  using project = auditFixture();
+  const file = createViteCacheDb(NodePath.join(project.root, CHECKOUT_CACHE), "v23", [
+    { task: "typecheck\0packages/example", key: "false pass", value: "pass" },
+    { task: "typecheck\0packages/other", key: "another package", value: "pass" },
+  ]);
+  const audit = project.audit(
+    { CACHED_TASKS: "packages/example#typecheck licenses:check" },
+    "run --no-cache --filter example typecheck",
+  );
+  expect(audit.status, audit.stdout + audit.stderr).toBe(1);
+  expect(audit.stdout).toContain("cache audit: contradiction, 2 cached passes compared");
+  expect(Object.keys(project.findings().suspended)).toEqual(["packages/example#typecheck"]);
+  expect(readViteCacheDb(file).entries.map(({ key }) => key)).toEqual(["another package"]);
+
+  project.write(project.source, "export const value = 2;\n");
+  const next = project.run();
+  expect(next.status, next.stdout + next.stderr).toBe(0);
+  const commands = project.calls().map(({ args }) => args.join(" "));
+  expect(commands).toContain("run --remote-cache off licenses:check");
+  expect(commands).not.toContain("run --cache --remote-cache off --filter example typecheck");
+});
+
+it("compares only main's own commit, and no part of the checks", () => {
+  using project = auditFixture();
+  const part = project.run("", "", project.source, ["--audit"], { CHECK_CHANGED_FAIL_FAST: "1" });
+  expect(part.status, part.stdout + part.stderr).toBe(1);
+  expect(part.stdout + part.stderr).toContain("runs every check to its end");
+  project.write(project.source, "export const value = 2;\n");
+  const changed = project.audit();
+  expect(changed.status, changed.stdout + changed.stderr).toBe(1);
+  expect(changed.stdout + changed.stderr).toContain("this checkout differs from");
+  expect(project.findings().lastRun).toBeUndefined();
+});
+
+it("keeps the tree a check failed on, which no commit holds", () => {
+  using project = launcherFixture();
+  project.write(project.source, "export const value = 2;\n");
+  const failed = project.run("lint");
+  expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+  const ref = /kept the failed tree for 14 days: (\S+)/.exec(failed.stdout)?.[1];
+  assert.ok(ref !== undefined, failed.stdout + failed.stderr);
+  const read = (...args: Array<string>) => project.git(...args).toString();
+  expect(read("show", `${ref}:${project.source}`)).toBe("export const value = 2;\n");
+  const [, failure] = read("log", "-1", "--format=%B", ref).trim().split("\n\n");
+  expect(JSON.parse(failure!)).toMatchObject({
+    commit: read("rev-parse", "HEAD").trim(),
+    mode: "full",
+    steps: [{ name: "lint", outcome: "FAIL" }],
+  });
+
+  const passed = project.run();
+  expect(passed.status, passed.stdout + passed.stderr).toBe(0);
+  expect(read("for-each-ref", "--format=%(refname)", "refs/t3/").trim()).toBe(ref);
 });
 
 it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from cached summary, clears child env, and cleans up temp files on error", async () => {

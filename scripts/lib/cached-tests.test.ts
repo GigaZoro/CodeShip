@@ -27,6 +27,7 @@ import {
   MAX_SERVER_CHAINS,
   readRunSummary,
   relativeTestPath,
+  replayableGroups,
   RETRIED_TEST_MARKER,
   shareTestSlots,
   TEST_FILES_MARKER,
@@ -931,6 +932,82 @@ describe("cachedTestTasks", () => {
       );
     } finally {
       vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("runs recorded groups again exactly as they were, and only those", async () => {
+    const directory = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "cached-test-recorded-"),
+    );
+    try {
+      const request = NodePath.join(directory, "request.json");
+      const load = async (body: object) => {
+        await NodeFSP.writeFile(request, JSON.stringify({ groupSize: 5, ...body }));
+        const tasks = cachedTestTasks(undefined, undefined, "linux");
+        return tasks["test-cache"]!.dependsOn!.map((key) => tasks[key]!);
+      };
+      vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+      const files = [
+        "apps/web/a.test.ts",
+        "apps/web/b.test.ts",
+        "apps/web/c.test.ts",
+        "apps/server/d.test.ts",
+      ];
+      // No run of this checkout groups these files so: "c" before "a", and "b" apart from both.
+      const groups = [["apps/web/c.test.ts", "apps/web/a.test.ts"], ["apps/server/d.test.ts"]];
+      const tasks = await load({ files, groups });
+      expect(
+        tasks.map((task) => [task.cwd, task.command.match(/\.\/[^']+\.test\.ts/g)]).sort(),
+      ).toEqual([
+        ["apps/server", ["./d.test.ts"]],
+        ["apps/web", ["./c.test.ts", "./a.test.ts"]],
+      ]);
+      expect(countTestGroups({ files, groupSize: 5, groups }, undefined, "linux")).toEqual({
+        server: 1,
+        other: 1,
+      });
+
+      for (const invalid of ["a", [[]], [[1]], [["apps/web/unrequested.test.ts"]]]) {
+        await expect(load({ files, groups: invalid })).rejects.toThrow(
+          "Invalid recorded test groups",
+        );
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("finds the recorded groups this checkout can still replay", async () => {
+    const directory = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "cached-test-replayable-"),
+    );
+    try {
+      for (const name of ["web", "server"]) {
+        const source = NodePath.join(directory, "apps", name);
+        await NodeFSP.mkdir(source, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(source, "package.json"),
+          JSON.stringify({ name, scripts: { test: "vp test run" } }),
+        );
+        for (const file of ["a", "b", "live"]) {
+          await NodeFSP.writeFile(NodePath.join(source, `${file}.test.ts`), "");
+        }
+      }
+      const whole = ["apps/web/b.test.ts", "apps/web/a.test.ts"];
+      const groups = [
+        whole,
+        ["apps/web/a.test.ts", "apps/web/deleted.test.ts"],
+        ["apps/web/a.test.ts", "apps/server/a.test.ts"],
+        ["apps/server/live.test.ts"],
+        ["../outside.test.ts"],
+        [],
+      ];
+      expect(replayableGroups(groups, ["apps/server/live.test.ts"], directory, "linux")).toEqual([
+        whole,
+      ]);
+    } finally {
       await NodeFSP.rm(directory, { recursive: true, force: true });
     }
   });

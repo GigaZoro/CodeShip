@@ -53,6 +53,7 @@
         "i18n-diff-gate.mjs",
         // Run by hand to rewrite a ratchet rule's baseline; the lint messages name it.
         "lint-baseline.ts",
+        "cache-audit.ts",
         "upstream-drift-radar.mjs",
         "refresh-server-test-durations.ts",
         "upstream-sync.ts",

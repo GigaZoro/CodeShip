@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 
-const databaseName = "cache.db";
+export const databaseName = "cache.db";
 
 const SQLITE_BUSY = 5;
 const SQLITE_NOTADB = 26;
@@ -33,7 +33,7 @@ export function ensureSqliteHeader(db: NodeSqlite.DatabaseSync, file: string) {
   }
 }
 
-function cacheVersions(cache: string) {
+export function cacheVersions(cache: string) {
   if (!NodeFS.existsSync(cache)) return [];
   return NodeFS.readdirSync(cache, { withFileTypes: true })
     .filter(
@@ -120,7 +120,7 @@ function trackChanges(database: NodeSqlite.DatabaseSync, existing: "seeded" | "t
   database.exec("COMMIT");
 }
 
-function seedVersion(source: string, destination: string) {
+export function seedVersion(source: string, destination: string) {
   NodeFS.mkdirSync(destination, { recursive: true });
   const file = NodePath.join(destination, databaseName);
   try {
@@ -428,7 +428,7 @@ function tryLockPartitions(partitions: string) {
   }
 }
 
-const holdPartitionLock = Effect.fnUntraced(function* (partitions: string) {
+export const holdPartitionLock = Effect.fnUntraced(function* (partitions: string) {
   const deadline = (yield* Clock.currentTimeMillis) + partitionLockWaitMillis;
   for (;;) {
     const lock = yield* Effect.uninterruptible(
@@ -621,7 +621,7 @@ export interface TestCacheOutcome {
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Seeds `cache` from `shared`, then every `PUBLISH_INTERVAL` sends the rows Vite+ committed since
+ * Seeds `cache` from `shared` unless `replay` is false, then every `PUBLISH_INTERVAL` sends the rows Vite+ committed since
  * the last publish whenever `changes` finds none. A mid-run difference skips only that publish;
  * the final check after tests end alone sets `changed` and decides whether to discard the step.
  */
@@ -630,8 +630,9 @@ const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
   cache: string,
   changes: Effect.Effect<ReadonlyArray<string>, E, R>,
   compared: Effect.Effect<ReadonlyArray<string>, never, R>,
+  replay: boolean,
 ) {
-  yield* seedCache(shared, cache);
+  if (replay) yield* seedCache(shared, cache);
   // Per version, the last logged change already in the shared cache.
   const published = new Map<string, number>();
   let changed: ReadonlyArray<string> = [];
@@ -724,15 +725,15 @@ const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
 });
 
 /**
- * `changes` names what changed among the test step's inputs since it started. While the tests run,
- * the groups that passed go to the shared cache whenever `changes` finds none; a mid-run difference
- * holds back only that publish so later clean checks resume publishing. `finish` runs the final
- * check, which alone decides whether the test step is discarded, and publishes the rest.
+ * Groups that pass while the tests run go to the shared cache whenever `changes`, which names what changed among
+ * the inputs, finds nothing. `finish` checks last, decides alone whether the step is discarded, and publishes the
+ * rest. With `replay` false the step starts from an empty cache, so its passes replace the shared ones.
  */
 export const stageTestCache = Effect.fn("checkChanged.stageTestCache")(function* <E, R>(
   shared: string | undefined,
   cache: string,
   changes: Effect.Effect<ReadonlyArray<string>, E, R>,
+  replay = true,
 ) {
   const compared = changes.pipe(
     Effect.catch((error) =>
@@ -748,7 +749,7 @@ export const stageTestCache = Effect.fn("checkChanged.stageTestCache")(function*
             publishMillis: 0,
           })),
         )
-      : yield* publishWhileTestsRun(shared, cache, changes, compared);
+      : yield* publishWhileTestsRun(shared, cache, changes, compared, replay);
   const finished = yield* Effect.cached(Effect.uninterruptible(outcome));
   let answered = false;
   // A step that timed out or failed never reads the outcome, so its failed publishes go to stderr.

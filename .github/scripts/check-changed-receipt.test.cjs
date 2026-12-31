@@ -10,6 +10,7 @@ const {
   checkedTests,
   recordPass,
   requirePass,
+  retainFailedTree,
   sweepStaleTempDirs,
   workingTree,
 } = require("./check-changed-receipt.cjs");
@@ -452,6 +453,79 @@ test("a push that moves only the landing lease or a topic passes the hook from a
   }));
 
 // spawnSync's limit counts a Mac's sleep, so a call the Mac slept under times out when it wakes.
+const FAILURE = {
+  commit: "HEAD at the time",
+  platform: "linux",
+  mode: "full",
+  steps: [
+    {
+      name: "tests",
+      outcome: "exit code 1",
+      failedTests: [{ file: "a.test.ts", name: "adds – “twice”" }],
+    },
+  ],
+};
+
+test("a tree whose check failed stays readable on its base, with what failed, and leaves the checkout as it was", () =>
+  withRoot((root) => {
+    const { work, base, git, write, objects } = fixture(root);
+    write("app.txt", "uncommitted\n");
+    write("added.txt", "untracked\n");
+    const before = git("status", "--porcelain");
+    const tree = workingTree(work, objects);
+    // The scratch objects go with the run, before anyone reads the tree.
+    const ref = retainFailedTree(work, objects, tree, base, FAILURE);
+    fs.rmSync(objects, { recursive: true });
+
+    assert.equal(ref, `refs/t3/failed-checks/${tree}`);
+    assert.equal(git("rev-parse", `${ref}^{tree}`), tree);
+    assert.equal(git("rev-parse", `${ref}^`), base);
+    assert.equal(git("show", `${ref}:app.txt`), "uncommitted");
+    assert.equal(git("show", `${ref}:added.txt`), "untracked");
+    assert.equal(
+      git("log", "-1", "--format=%s|%an|%ae", ref),
+      "check:changed failed|check:changed|check-changed@localhost",
+    );
+    assert.deepEqual(JSON.parse(git("log", "-1", "--format=%b", ref)), { base, ...FAILURE });
+    assert.equal(git("status", "--porcelain"), before);
+    git("gc", "-q", "--prune=now");
+    assert.equal(git("show", `${ref}:added.txt`), "untracked");
+  }));
+
+test("a failed tree goes after 14 days, and the oldest go beyond 200", () =>
+  withRoot((root) => {
+    const { work, base, git, write, objects } = fixture(root);
+    const day = 24 * 60 * 60 * 1000;
+    const now = 1_800_000_000_000;
+    const refs = () =>
+      git("for-each-ref", "--format=%(refname)", "refs/t3/failed-checks/").split("\n");
+    const fail = (text, at) => {
+      write("app.txt", text);
+      return retainFailedTree(work, objects, workingTree(work, objects), base, FAILURE, at);
+    };
+    const old = fail("old\n", now - 14 * day - 1000);
+    const again = fail("again\n", now - 14 * day - 1000);
+    const recent = fail("recent\n", now - 14 * day);
+    assert.deepEqual(refs().sort(), [old, again, recent].sort());
+    // A tree that fails again counts from its latest failure.
+    fail("again\n", now);
+    assert.deepEqual(refs().sort(), [again, recent].sort());
+
+    const commit = git("rev-parse", again);
+    execFileSync("git", ["update-ref", "--stdin"], {
+      cwd: work,
+      input: Array.from(
+        { length: 199 },
+        (_, index) =>
+          `create refs/t3/failed-checks/${index.toString(16).padStart(40, "0")} ${commit}\n`,
+      ).join(""),
+    });
+    const newest = fail("newest\n", now + 1000);
+    assert.equal(refs().length, 200);
+    assert.ok(refs().includes(newest));
+    assert.ok(!refs().includes(recent));
+  }));
+
 test("a receipt read whose git call timed out once runs again past its lock, and twice fails", (t) =>
   withRoot((root) => {
     const { work, objects } = fixture(root);

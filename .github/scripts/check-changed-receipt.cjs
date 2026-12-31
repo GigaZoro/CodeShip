@@ -10,6 +10,11 @@ const { REAL_HISTORY_ENV, markedFiles, rerunAfterTimeout } = require("./git-hist
 const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 
 const RECEIPT_DAYS = 30;
+// Trees whose check failed stay long enough to try test selection and cached passes on, then go: each holds
+// the objects its change added.
+const FAILED_TREE_REFS = "refs/t3/failed-checks/";
+const FAILED_TREE_DAYS = 14;
+const FAILED_TREES_KEPT = 200;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const STALE_TEMP_PREFIXES = [
@@ -151,6 +156,60 @@ function recordPass(cwd, tree, base, run) {
   fs.renameSync(temp, path.join(directory, `${tree}.${base}`));
 }
 
+// Keeps the tree a failed check ran on, whose new objects are in `objects`, as a commit on `base` whose message is
+// what failed, and answers the ref. Git's default refspecs push none of refs/t3.
+function retainFailedTree(cwd, objects, tree, base, failure, now = Date.now()) {
+  if (!OBJECT_ID.test(tree) || !OBJECT_ID.test(base)) {
+    throw new Error(`check-changed-receipt: not object ids: ${tree} ${base}`);
+  }
+  const gitFed = (args, input, env = {}) =>
+    execFileSync("git", args, {
+      cwd,
+      env: { ...process.env, ...REAL_HISTORY_ENV, ...env },
+      input,
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
+      stdio: ["pipe", "pipe", "pipe"],
+      ...GIT_CALL_LIMITS,
+      windowsHide: true,
+    });
+  const pack = gitFed(["pack-objects", "--revs", "--stdout", "-q"], `${tree}\n^${base}\n`, {
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: alternateObjectDirectory(objects),
+  });
+  gitFed(["unpack-objects", "-q"], pack);
+  // Not the person's identity: no commit of theirs, and a runner may have none configured.
+  const who = {
+    NAME: "check:changed",
+    EMAIL: "check-changed@localhost",
+    DATE: `${Math.floor(now / 1000)} +0000`,
+  };
+  const identity = Object.fromEntries(
+    ["AUTHOR", "COMMITTER"].flatMap((role) =>
+      Object.entries(who).map(([field, value]) => [`GIT_${role}_${field}`, value]),
+    ),
+  );
+  const commit = gitFed(
+    ["commit-tree", "--no-gpg-sign", tree, "-p", base],
+    `check:changed failed\n\n${JSON.stringify({ base, ...failure })}\n`,
+    identity,
+  )
+    .toString()
+    .trim();
+  const ref = `${FAILED_TREE_REFS}${tree}`;
+  git(cwd, ["update-ref", ref, commit]);
+  const kept = git(cwd, [
+    "for-each-ref",
+    "--sort=-committerdate",
+    "--format=%(refname) %(committerdate:unix)",
+    FAILED_TREE_REFS,
+  ]).split("\n");
+  for (const [index, line] of kept.entries()) {
+    const [name, seconds] = line.split(" ");
+    const expired = now - Number(seconds) * 1000 > FAILED_TREE_DAYS * DAY_MS;
+    if (expired || index >= FAILED_TREES_KEPT) git(cwd, ["update-ref", "-d", name]);
+  }
+  return ref;
+}
+
 // The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that recorded them:
 // one with no test step or by an older check:changed did not, and a pass of another commit with the same tree
 // replaces this one's.
@@ -265,6 +324,7 @@ module.exports = {
   checkedTests,
   recordPass,
   requirePass,
+  retainFailedTree,
   reviewCoverage,
   sweepStaleTempDirs,
   workingTree,
