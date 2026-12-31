@@ -22,9 +22,13 @@ interface Finding {
 }
 
 export interface Suspension extends Finding {
-  /** The recorded group or task whose pass an uncached run contradicted. */
+  /** The recorded group or task whose pass an uncached run contradicted, or the canary inputs whose edit it missed. */
   readonly record: string;
 }
+
+/** The titles of the work items that a comparison calls for. */
+export const contradictedTitle = (check: string) => `Cached pass contradicted: ${check}`;
+export const MISSED_EDITS_TITLE = "Check cache replays passes after their inputs changed";
 
 const OUTCOMES = ["clean", "contradiction", "incomplete"] as const;
 
@@ -52,6 +56,11 @@ export interface CacheAudit {
   readonly distrusted?: Finding;
   /** Checks whose cached passes no run replays, by test file or `<package>#<task>`. */
   readonly suspended: Readonly<Record<string, Suspension>>;
+  /**
+   * The findings no work item is recorded for, by the item's title. Only `filed` takes one out, so that none is lost
+   * where the task stops before it files, or a later comparison is clean.
+   */
+  readonly unfiled: Readonly<Record<string, Suspension>>;
 }
 
 /** Nothing in a clone where no check has run yet. A file that cannot be read answers its reason instead. */
@@ -70,6 +79,7 @@ export const newAudit = (since: string): CacheAudit => ({
   epoch: NodeCrypto.randomUUID(),
   since,
   suspended: {},
+  unfiled: {},
 });
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -108,8 +118,9 @@ const isAudit = (value: unknown): value is CacheAudit =>
   (value.cleanAt === undefined || isTime(value.cleanAt)) &&
   (value.lastRun === undefined || isRun(value.lastRun)) &&
   (value.distrusted === undefined || isFinding(value.distrusted)) &&
-  isRecord(value.suspended) &&
-  Object.values(value.suspended).every(isSuspension);
+  [value.suspended, value.unfiled].every(
+    (found) => isRecord(found) && Object.values(found).every(isSuspension),
+  );
 
 export function readCacheAudit(directory: string): RecordedAudit {
   let text: string;
@@ -156,20 +167,21 @@ export function startCacheAudit(directory: string, now: string) {
   }
 }
 
-/** The checks an audit file names as suspended, whatever else in it is broken; undefined where that part is too. */
-function namedSuspensions(text: string, now: string): CacheAudit["suspended"] | undefined {
+/** What an audit file still names in one of its lists, whatever else in it is broken; undefined where that is too. */
+function stillNamed(text: string | undefined, list: "suspended" | "unfiled", now: string) {
   let value: unknown;
   try {
-    value = JSON.parse(text);
+    value = JSON.parse(text ?? "");
   } catch {
     // A file cut short, or no JSON at all, tells no more than JSON without that part.
     return undefined;
   }
-  if (!isRecord(value) || !isRecord(value.suspended)) return undefined;
+  const found = isRecord(value) ? value[list] : undefined;
+  if (!isRecord(found)) return undefined;
   return Object.fromEntries(
-    Object.entries(value.suspended).map(([check, suspension]) => [
-      check,
-      isSuspension(suspension) ? suspension : foundUnreadable(check, now),
+    Object.entries(found).map(([name, finding]) => [
+      name,
+      isSuspension(finding) ? finding : foundUnreadable(name, now),
     ]),
   );
 }
@@ -183,16 +195,25 @@ const foundUnreadable = (check: string, now: string): Suspension => ({
 /**
  * What takes the place of an audit file that cannot be read: it trusts no earlier pass and keeps suspended what the
  * file still names and what the caller does. Undefined when the file does not tell and `named` is undefined too.
+ * Each suspended check counts as unfiled, since only a search for its item can tell.
  */
 export function rebuildAudit(
   text: string | undefined,
   named: ReadonlyArray<string> | undefined,
   now: string,
 ): CacheAudit | undefined {
-  const kept = text === undefined ? undefined : namedSuspensions(text, now);
+  const kept = stillNamed(text, "suspended", now);
   if (kept === undefined && named === undefined) return undefined;
   const added = (named ?? []).map((check) => [check, foundUnreadable(check, now)] as const);
-  return { ...newAudit(now), suspended: { ...Object.fromEntries(added), ...kept } };
+  const suspended = { ...Object.fromEntries(added), ...kept };
+  const unfiled = Object.entries(suspended).map(
+    ([check, finding]) => [contradictedTitle(check), finding] as const,
+  );
+  return {
+    ...newAudit(now),
+    suspended,
+    unfiled: { ...stillNamed(text, "unfiled", now), ...Object.fromEntries(unfiled) },
+  };
 }
 
 /**
@@ -210,10 +231,15 @@ function ageOf(time: string | undefined, now: number) {
   return age >= 0 ? age : undefined;
 }
 
-/** Whether the scheduled comparison should run now. */
+/** Whether the scheduled comparison should run now. It also files what an earlier one found and nobody filed. */
 export function auditDue({ audit }: RecordedAudit, now: number) {
   const age = ageOf(audit?.cleanAt, now);
-  return age === undefined || age > DUE_MS || audit?.distrusted !== undefined;
+  return (
+    age === undefined ||
+    age > DUE_MS ||
+    audit?.distrusted !== undefined ||
+    Object.keys(audit?.unfiled ?? {}).length > 0
+  );
 }
 
 /** How the last comparison ended where it was not clean, to follow what that costs. */
@@ -313,7 +339,8 @@ export interface UncachedResult {
 export type UncachedRun = ReadonlyArray<UncachedResult>;
 
 export type Verdict =
-  | { readonly verdict: "confirmed" | "flaky" | "undecided" }
+  /** Suspected: failed once, and no other run told yet whether that was the pass or a flaky test. */
+  | { readonly verdict: "confirmed" | "flaky" | "suspected" | "undecided" }
   | { readonly verdict: "contradicted"; readonly checks: ReadonlyArray<string> };
 
 /**
@@ -347,19 +374,24 @@ export function judgeClaim(claim: CachedClaim, runs: ReadonlyArray<UncachedRun>)
   if (twice.length > 0) {
     return { verdict: "contradicted", checks: twice.includes(asRecorded) ? checks : twice };
   }
-  if (!passed) return { verdict: "undecided" };
-  return { verdict: failures.size > 0 ? "flaky" : "confirmed" };
+  if (failures.size > 0) return { verdict: passed ? "flaky" : "suspected" };
+  return { verdict: passed ? "confirmed" : "undecided" };
 }
 
-/** What no run of these brought to an end, by the groups and tasks of the first, which ran every check. */
+/**
+ * What these runs leave open, by the groups and tasks that did not run to their end. The first run had every check,
+ * and a later one settles what it left. No other run answers for one that was stopped after it named a failure.
+ */
 export function unsettledChecks([first = [], ...later]: ReadonlyArray<UncachedRun>) {
   const settled = new Set(
     later.flat().flatMap(({ outcome, checks }) => (outcome === "unsettled" ? [] : checks)),
   );
-  return first.filter(
-    ({ outcome, checks }) =>
-      outcome === "unsettled" && !checks.every((check) => settled.has(check)),
-  );
+  return [
+    ...first.filter(
+      ({ failing, checks }) => failing.length === 0 && !checks.every((check) => settled.has(check)),
+    ),
+    ...[first, ...later].flat().filter(({ failing }) => failing.length > 0),
+  ].filter(({ outcome }) => outcome === "unsettled");
 }
 
 export interface Contradiction {
@@ -371,7 +403,8 @@ export interface Contradiction {
 export interface Found {
   readonly epoch: string;
   readonly contradictions: ReadonlyArray<Contradiction>;
-  readonly trackerBroken: boolean;
+  /** The canary's inputs whose edit replayed the old pass. */
+  readonly missedEdits: ReadonlyArray<string>;
 }
 
 /**
@@ -389,14 +422,20 @@ export function recordComparison(audit: CacheAudit, run: AuditRun, found: Found)
     : run;
   const { distrusted, ...rest } = audit;
   const suspended = { ...audit.suspended };
+  const unfiled = { ...audit.unfiled };
+  const finding = { since: run.at, commit: run.commit };
   for (const { claim, checks } of found.contradictions) {
     for (const check of checks) {
-      suspended[check] ??= { since: run.at, commit: run.commit, record: claimName(claim) };
+      const contradicted = { ...finding, record: claimName(claim) };
+      suspended[check] ??= contradicted;
+      unfiled[contradictedTitle(check)] ??= contradicted;
     }
   }
+  const missed = found.missedEdits.length > 0;
+  if (missed) unfiled[MISSED_EDITS_TITLE] ??= { ...finding, record: found.missedEdits.join(", ") };
   const clean = lastRun.outcome === "clean";
-  const missing = found.trackerBroken ? { since: run.at, commit: run.commit } : distrusted;
-  const wrong = found.trackerBroken || found.contradictions.length > 0;
+  const missing = missed ? finding : distrusted;
+  const wrong = missed || found.contradictions.length > 0;
   return {
     ...rest,
     ...(wrong ? { epoch: NodeCrypto.randomUUID() } : {}),
@@ -404,5 +443,6 @@ export function recordComparison(audit: CacheAudit, run: AuditRun, found: Found)
     ...(clean || missing === undefined ? {} : { distrusted: missing }),
     lastRun,
     suspended,
+    unfiled,
   };
 }

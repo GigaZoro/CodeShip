@@ -6,10 +6,17 @@ import * as NodePath from "node:path";
 import * as DateTime from "effect/DateTime";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { auditFile, type CacheAudit, readCacheAudit, writeCacheAudit } from "./lib/cache-audit.ts";
+import {
+  auditFile,
+  type CacheAudit,
+  contradictedTitle,
+  readCacheAudit,
+  writeCacheAudit,
+} from "./lib/cache-audit.ts";
 
 const HOUR = 60 * 60 * 1000;
 const SUSPENDED = { since: "2026-12-30T00:00:00.000Z", commit: "0123456", record: "a.test.ts" };
+const TITLE = contradictedTitle("a.test.ts");
 
 let root: string;
 let directory: string;
@@ -29,9 +36,13 @@ const run = (args: ReadonlyArray<string>, scripts = import.meta.dirname) =>
   );
 
 /** Records a clean comparison that started this long before the repository was made. */
-const cleanAgo = (ms: number, suspended: CacheAudit["suspended"] = {}) => {
+const cleanAgo = (
+  ms: number,
+  suspended: CacheAudit["suspended"] = {},
+  unfiled: CacheAudit["unfiled"] = {},
+) => {
   const cleanAt = DateTime.formatIso(DateTime.makeUnsafe(NodeFS.statSync(root).mtimeMs - ms));
-  const audit: CacheAudit = { epoch: "one", since: cleanAt, cleanAt, suspended };
+  const audit: CacheAudit = { epoch: "one", since: cleanAt, cleanAt, suspended, unfiled };
   writeCacheAudit(directory, audit);
   return audit;
 };
@@ -99,6 +110,13 @@ describe("cache-audit status", () => {
     expect(stdout).toContain("ALERT: an uncached run contradicted the cached pass of a.test.ts");
   });
 
+  it("names each finding that has no work item yet", () => {
+    cleanAgo(HOUR, {}, { [TITLE]: SUSPENDED });
+    expect(run(["status"]).stdout).toContain(
+      `TO FILE: ${TITLE} (found at 0123456, 2026-12-30T00:00:00.000Z; recorded as: a.test.ts)`,
+    );
+  });
+
   it("says that no check has run in the clone, or why its audit cannot be read", () => {
     expect(run(["status"])).toMatchObject({
       status: 0,
@@ -106,6 +124,24 @@ describe("cache-audit status", () => {
     });
     writeAuditFile("{");
     expect(run(["status"]).stdout).toContain("the cache audit cannot be read");
+  });
+});
+
+describe("cache-audit filed", () => {
+  it("takes just that finding off the list, and no longer starts a run for it", () => {
+    const audit = cleanAgo(HOUR, { "a.test.ts": SUSPENDED }, { [TITLE]: SUSPENDED });
+    expect(run(["due"])).toMatchObject({ status: 0, stderr: "" });
+    expect(run(["filed", TITLE])).toMatchObject({ status: 0, stderr: "" });
+    expect(readCacheAudit(directory)).toEqual({ audit: { ...audit, unfiled: {} } });
+    expect(run(["due"])).toMatchObject({ status: 10, stderr: "" });
+  });
+
+  it("refuses a title it does not list, and takes none of the others off", () => {
+    const audit = cleanAgo(HOUR, {}, { [TITLE]: SUSPENDED });
+    const { status, stderr } = run(["filed", TITLE, "another"]);
+    expect(status).toBe(1);
+    expect(stderr).toContain(`Not unfiled: another. What is unfiled: ${TITLE}.`);
+    expect(readCacheAudit(directory)).toEqual({ audit });
   });
 });
 
@@ -130,7 +166,7 @@ describe("cache-audit resume", () => {
     cleanAgo(HOUR, { "a.test.ts": SUSPENDED });
     const { status, stderr } = run(["resume", "a.test.ts", "c.test.ts"]);
     expect(status).toBe(1);
-    expect(stderr).toContain("Not suspended: c.test.ts. Suspended: a.test.ts.");
+    expect(stderr).toContain("Not suspended: c.test.ts. What is suspended: a.test.ts.");
     expect(suspended()).toEqual({ "a.test.ts": SUSPENDED });
   });
 });

@@ -12,6 +12,7 @@ import {
   type AuditRun,
   type CacheAudit,
   type CachedClaim,
+  contradictedTitle,
   DUE_MS,
   disjointRuns,
   type Found,
@@ -35,7 +36,12 @@ const MINUTE = 60_000;
 const COMMIT = "0123456789abcdef";
 const ago = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(NOW - ms));
 /** A clone that has expected comparisons for a month. */
-const base: CacheAudit = { epoch: "one", since: ago(30 * 24 * 60 * MINUTE), suspended: {} };
+const base: CacheAudit = {
+  epoch: "one",
+  since: ago(30 * 24 * 60 * MINUTE),
+  suspended: {},
+  unfiled: {},
+};
 const cleanAgo = (ms: number): CacheAudit => ({ ...base, cleanAt: ago(ms) });
 const run = (outcome: AuditRun["outcome"], notes: ReadonlyArray<string> = []): AuditRun => ({
   at: ago(0),
@@ -46,6 +52,7 @@ const run = (outcome: AuditRun["outcome"], notes: ReadonlyArray<string> = []): A
 });
 const finding = { since: ago(MINUTE), commit: COMMIT };
 const suspension = { ...finding, record: "a.test.ts" };
+const unfiled = { [contradictedTitle("a.test.ts")]: suspension };
 
 const tempDirectory = () => {
   const path = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cache-audit-"));
@@ -146,6 +153,7 @@ describe("auditDue", () => {
     ["compared 20 hours ago", { audit: cleanAgo(DUE_MS) }, false],
     ["compared longer ago", { audit: cleanAgo(DUE_MS + 1) }, true],
     ["found to miss edits since", { audit: { ...cleanAgo(MINUTE), distrusted: finding } }, true],
+    ["whose finding nobody filed", { audit: { ...cleanAgo(MINUTE), unfiled } }, true],
     ["unreadable", { unreadable: "it holds no audit" }, true],
   ])("answers for a cache %s", (_, recorded, due) => {
     expect(auditDue(recorded, NOW)).toBe(due);
@@ -162,6 +170,7 @@ describe("the recorded audit", () => {
       lastRun: run("contradiction", ["note"]),
       distrusted: finding,
       suspended: { "a.test.ts": suspension },
+      unfiled,
     };
     writeCacheAudit(clone, audit);
     expect(readCacheAudit(clone)).toEqual({ audit });
@@ -169,6 +178,7 @@ describe("the recorded audit", () => {
   });
 
   const { suspended: _, ...unsuspended } = base;
+  const { unfiled: __, ...untold } = base;
   it.each<[string, unknown]>([
     ["that is no object", null],
     ["without an epoch", { ...base, epoch: undefined }],
@@ -180,6 +190,8 @@ describe("the recorded audit", () => {
     ["whose clean time is written otherwise", { ...base, cleanAt: "2026-12-31T11:00:00Z" }],
     ["whose epoch leads out of its folder", { ...base, epoch: "../one" }],
     ["without its suspensions", unsuspended],
+    ["that does not tell what is unfiled", untold],
+    ["with an empty unfiled finding", { ...base, unfiled: { title: null } }],
     ["whose suspensions are a list", { ...base, suspended: [] }],
     ["with an empty suspension", { ...base, suspended: { "a.test.ts": null } }],
     ["with a suspension that names no record", { ...base, suspended: { "a.test.ts": finding } }],
@@ -206,7 +218,12 @@ describe("the recorded audit", () => {
     const clone = NodePath.join(directory.path, "t3-check-changed");
     startCacheAudit(clone, ago(MINUTE));
     const { audit } = readCacheAudit(clone);
-    expect(audit).toEqual({ epoch: expect.any(String), since: ago(MINUTE), suspended: {} });
+    expect(audit).toEqual({
+      epoch: expect.any(String),
+      since: ago(MINUTE),
+      suspended: {},
+      unfiled: {},
+    });
     startCacheAudit(clone, ago(0));
     expect(readCacheAudit(clone)).toEqual({ audit });
     NodeFS.writeFileSync(auditFile(clone), "{");
@@ -238,8 +255,23 @@ describe("rebuildAudit", () => {
     ["that nothing was suspended", "{", [], {}],
   ])("keeps %s", (_, text, named, suspended) => {
     expect(rebuildAudit(text, named, ago(0))).toEqual(
-      suspended && { epoch: expect.not.stringMatching(/^one$/), since: ago(0), suspended },
+      suspended && {
+        epoch: expect.not.stringMatching(/^one$/),
+        since: ago(0),
+        suspended,
+        unfiled: Object.fromEntries(
+          Object.entries(suspended).map(([check, found]) => [contradictedTitle(check), found]),
+        ),
+      },
     );
+  });
+
+  it("keeps a finding whose check is no longer suspended", () => {
+    const text = JSON.stringify({ suspended: {}, unfiled: { ...unfiled, other: null } });
+    expect(rebuildAudit(text, undefined, ago(0))?.unfiled).toEqual({
+      ...unfiled,
+      other: unknown("other"),
+    });
   });
 });
 
@@ -299,10 +331,10 @@ describe("judgeClaim", () => {
     ],
     ["leaves a check undecided that no run named", pair, [[passed("c")]], { verdict: "undecided" }],
     [
-      "leaves a first failure undecided",
+      "suspects a pass after a first failure",
       pair,
       [[passed("a"), failed(["b"], "b")]],
-      { verdict: "undecided" },
+      { verdict: "suspected" },
     ],
     [
       "blames no file of a group for another one's failure",
@@ -317,10 +349,10 @@ describe("judgeClaim", () => {
       { verdict: "contradicted", checks: ["b"] },
     ],
     [
-      "leaves failures of different files undecided",
+      "still suspects one whose failures are of different files",
       pair,
       [[passed("a"), failed(["b"], "b")], [failed(["a", "b"], "a")]],
-      { verdict: "undecided" },
+      { verdict: "suspected" },
     ],
     [
       "contradicts a file whose second failure is in the third run",
@@ -338,7 +370,7 @@ describe("judgeClaim", () => {
       "takes no pass of another group for the recorded one's",
       pair,
       [[failed(["a", "b"], "b")], [passed("a"), passed("b")]],
-      { verdict: "undecided" },
+      { verdict: "suspected" },
     ],
     [
       "contradicts a whole group that twice failed without naming a file",
@@ -350,7 +382,7 @@ describe("judgeClaim", () => {
       "blames no recorded group for a nameless failure of a larger one",
       group("a"),
       [[failed(["a", "c"])], [failed(["a"])]],
-      { verdict: "undecided" },
+      { verdict: "suspected" },
     ],
     [
       "contradicts a task that failed twice",
@@ -362,7 +394,7 @@ describe("judgeClaim", () => {
       "counts no run that was stopped as a failure",
       typecheck,
       [[failed(["p#typecheck"])], [unsettled("p#typecheck")]],
-      { verdict: "undecided" },
+      { verdict: "suspected" },
     ],
   ])("%s", (_, claim, runs, verdict) => {
     expect(judgeClaim(claim, runs)).toEqual(verdict);
@@ -384,6 +416,12 @@ describe("unsettledChecks", () => {
     expect(unsettledChecks([first, [passed("d", "b")]])).toEqual([unsettled("b", "c")]);
     expect(unsettledChecks([first, [failed(["b", "c"], "c")], [passed("d")]])).toEqual([]);
   });
+
+  it("names what was stopped after a failure, whichever run it was in and whatever another says", () => {
+    const stopped = { ...unsettled("a"), failing: ["a"] };
+    expect(unsettledChecks([[stopped], [passed("a")]])).toEqual([stopped]);
+    expect(unsettledChecks([[failed(["a"], "a")], [stopped], [passed("a")]])).toEqual([stopped]);
+  });
 });
 
 describe("recordComparison", () => {
@@ -391,7 +429,7 @@ describe("recordComparison", () => {
   const found = (over: Partial<Found> = {}): Found => ({
     epoch: "one",
     contradictions: [],
-    trackerBroken: false,
+    missedEdits: [],
     ...over,
   });
 
@@ -408,7 +446,11 @@ describe("recordComparison", () => {
   });
 
   it("ends trust when the cache missed an edit, until a comparison is clean again", () => {
-    const broken = recordComparison(before, run("contradiction"), found({ trackerBroken: true }));
+    const broken = recordComparison(
+      before,
+      run("contradiction"),
+      found({ missedEdits: ["direct"] }),
+    );
     expect(whyUncached({ audit: broken }, NOW)).toContain("the cache misses edits");
     expect(broken.epoch).not.toBe("one");
     const { epoch } = broken;
@@ -423,14 +465,20 @@ describe("recordComparison", () => {
     const wrong = recordComparison(before, run("contradiction"), found({ contradictions }));
     expect(wrong.suspended).toEqual({ b: { since: ago(0), commit: COMMIT, record: "a, b" } });
     expect(wrong.cleanAt).toBe(before.cleanAt);
+    expect(wrong.unfiled).toEqual({ [contradictedTitle("b")]: wrong.suspended.b });
     expect(wrong.epoch).not.toBe("one");
     const clean = recordComparison(wrong, run("clean"), found({ epoch: wrong.epoch }));
     expect(clean.suspended).toEqual(wrong.suspended);
     expect(clean.epoch).toBe(wrong.epoch);
+    expect(clean.unfiled).toEqual(wrong.unfiled);
   });
 
   it("renews nothing when another comparison found wrong passes meanwhile", () => {
-    const other = recordComparison(before, run("contradiction"), found({ trackerBroken: true }));
+    const other = recordComparison(
+      before,
+      run("contradiction"),
+      found({ missedEdits: ["direct"] }),
+    );
     const after = recordComparison(other, run("clean", ["note"]), found());
     expect(after.cleanAt).toBe(before.cleanAt);
     expect(after.distrusted).toEqual(other.distrusted);

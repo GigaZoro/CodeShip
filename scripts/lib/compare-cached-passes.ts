@@ -14,8 +14,8 @@ import {
   type CacheAudit,
   type CachedClaim,
   claimName,
-  type Contradiction,
   disjointRuns,
+  type Found,
   judgeClaim,
   readCacheAudit,
   rebuildAudit,
@@ -23,6 +23,7 @@ import {
   startCacheAudit,
   type UncachedRun,
   unsettledChecks,
+  type Verdict,
   writeCacheAudit,
 } from "./cache-audit.ts";
 import { holdPartitionLock } from "./staged-test-cache.ts";
@@ -74,22 +75,30 @@ const updateCacheAudit = Effect.fn("cacheAudit.update")(function* (
   return updated;
 }, Effect.scoped);
 
+/** Takes these out of one of the audit's lists, or none of them when the list does not have them all. */
+const settle = (directory: string, list: "suspended" | "unfiled", names: ReadonlyArray<string>) =>
+  updateCacheAudit(directory, (audit) => {
+    const found = audit[list];
+    const unknown = names.filter((name) => !Object.hasOwn(found, name));
+    if (unknown.length > 0) {
+      return Effect.fail(
+        `Not ${list}: ${unknown.join(", ")}. What is ${list}: ${Object.keys(found).join(", ") || "none"}.`,
+      );
+    }
+    const left = Object.entries(found).filter(([name]) => !names.includes(name));
+    return Effect.succeed({ ...audit, [list]: Object.fromEntries(left) });
+  });
+
 /**
  * Lets runs cache these checks again. No pass recorded before the fix is left to replay: the comparison that
  * suspended a check retired those, and no run records one while it is suspended.
  */
 export const resumeCaching = (directory: string, checks: ReadonlyArray<string>) =>
-  updateCacheAudit(directory, (audit) => {
-    const { suspended } = audit;
-    const unknown = checks.filter((check) => !Object.hasOwn(suspended, check));
-    if (unknown.length > 0) {
-      return Effect.fail(
-        `Not suspended: ${unknown.join(", ")}. Suspended: ${Object.keys(suspended).join(", ") || "none"}.`,
-      );
-    }
-    const left = Object.entries(suspended).filter(([check]) => !checks.includes(check));
-    return Effect.succeed({ ...audit, suspended: Object.fromEntries(left) });
-  });
+  settle(directory, "suspended", checks);
+
+/** Notes that the findings of these titles have their work items. */
+export const markFiled = (directory: string, titles: ReadonlyArray<string>) =>
+  settle(directory, "unfiled", titles);
 
 /**
  * Replaces an audit file that cannot be read by one that trusts no earlier pass. It keeps suspended what the file
@@ -146,6 +155,38 @@ export interface CanaryResult {
   readonly inconclusive?: string;
 }
 
+/**
+ * Makes room for the canary test's inputs in a checkout, until the scope ends, and answers how to write one. A folder
+ * left behind would change the listing that the tests' cached passes were recorded with. `.t3` also holds a
+ * checkout's development data, so only the canary's own files go, and a folder only once nothing else is in it.
+ */
+export const canaryInputs = Effect.fn("cacheAudit.canaryInputs")(function* (root: string) {
+  const directory = NodePath.join(root, CANARY_DIRECTORY);
+  const parent = NodePath.dirname(directory);
+  const file = (input: string) => NodePath.join(directory, `${input}.txt`);
+  const folders = NodeFS.existsSync(parent) ? [directory] : [directory, parent];
+  yield* Effect.addFinalizer(() =>
+    Effect.try({
+      try: () => {
+        for (const input of [...CANARY_CHANNELS, CANARY_UNRELATED]) {
+          NodeFS.rmSync(file(input), { force: true });
+        }
+        for (const folder of folders) {
+          if (NodeFS.readdirSync(folder).length > 0) return;
+          // Never recursive: it refuses a folder that got an entry since.
+          NodeFS.rmdirSync(folder);
+        }
+      },
+      catch: String,
+    }).pipe(
+      Effect.catch((error) => Console.warn(`Could not remove the canary's inputs: ${error}`)),
+    ),
+  );
+  yield* Effect.try({ try: () => NodeFS.mkdirSync(directory, { recursive: true }), catch: String });
+  return (input: string, content: string) =>
+    Effect.try({ try: () => NodeFS.writeFileSync(file(input), content), catch: String });
+});
+
 /** Short enough that Vitest prints it whole in the failure of the test that read it. */
 const canaryToken = () => NodeCrypto.randomUUID().slice(0, 8);
 
@@ -160,8 +201,8 @@ const readEdit = ({ outcome, failed, output }: CanaryRun, channel: string, token
  * a run that could not start, or a test that could not read its input, fails too. An edit the test does not read
  * must be replayed first, since a cache that never hits would rerun everything and prove nothing.
  */
-export const runCacheCanary = Effect.fn("cacheAudit.canary")(function* <E, R>(
-  edit: (input: string, content: string) => Effect.Effect<void, E, R>,
+export const runCacheCanary = Effect.fn("cacheAudit.canary")(function* <EditError, EditR, E, R>(
+  edit: (input: string, content: string) => Effect.Effect<void, EditError, EditR>,
   run: Effect.Effect<CanaryRun, E, R>,
 ) {
   for (const channel of CANARY_CHANNELS) yield* edit(channel, "pass");
@@ -178,7 +219,7 @@ export const runCacheCanary = Effect.fn("cacheAudit.canary")(function* <E, R>(
   }
   const missedEdits: Array<string> = [];
   const unproven: Array<string> = [];
-  for (const channel of CANARY_CHANNELS) {
+  const proveRerun = Effect.fnUntraced(function* (channel: string) {
     const token = canaryToken();
     yield* edit(channel, `fail ${token}`);
     const edited = yield* run;
@@ -191,6 +232,16 @@ export const runCacheCanary = Effect.fn("cacheAudit.canary")(function* <E, R>(
       unproven.push(`after its ${channel} input was edited, the canary test ${ended}`);
     }
     yield* edit(channel, "pass");
+  });
+  for (const channel of CANARY_CHANNELS) {
+    // What one input proved stands, whatever stops the next.
+    yield* proveRerun(channel).pipe(
+      Effect.catch((error) =>
+        Effect.sync(() =>
+          unproven.push(`its ${channel} input could not be tried: ${reasonOf(error)}`),
+        ),
+      ),
+    );
   }
   const result: CanaryResult = {
     missedEdits,
@@ -198,6 +249,12 @@ export const runCacheCanary = Effect.fn("cacheAudit.canary")(function* <E, R>(
   };
   return result;
 });
+
+export interface UncachedAttempt {
+  readonly results: UncachedRun;
+  /** Why some checks have no result here, such as a time limit. */
+  readonly stopped?: string | undefined;
+}
 
 export interface ComparisonRuns<E, R> {
   readonly canary: Effect.Effect<CanaryResult, E, R>;
@@ -212,11 +269,11 @@ export interface ComparisonRuns<E, R> {
     E,
     R
   >;
-  readonly everything: Effect.Effect<UncachedRun, E, R>;
+  readonly everything: Effect.Effect<UncachedAttempt, E, R>;
   /** Runs exactly these recorded groups and tasks again, uncached. No check is in two of them. */
-  readonly again: (claims: ReadonlyArray<CachedClaim>) => Effect.Effect<UncachedRun, E, R>;
-  /** Whether the checkout still holds what the run started on. */
-  readonly unchanged: Effect.Effect<boolean, E, R>;
+  readonly again: (claims: ReadonlyArray<CachedClaim>) => Effect.Effect<UncachedAttempt, E, R>;
+  /** What of the checkout differs from what the run started on, or did while a check read it. */
+  readonly changed: Effect.Effect<ReadonlyArray<string>, E, R>;
 }
 
 const LISTED = 20;
@@ -224,6 +281,8 @@ const listed = (names: ReadonlyArray<string>) =>
   names.length > LISTED
     ? `${names.slice(0, LISTED).join("; ")}; and ${names.length - LISTED} more`
     : names.join("; ");
+
+const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 const judged = (claims: ReadonlyArray<CachedClaim>, runs: ReadonlyArray<UncachedRun>) =>
   claims.map((claim) => ({ claim, ...judgeClaim(claim, runs) }));
@@ -241,17 +300,14 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
     outcome: AuditRun["outcome"],
     compared: number,
     notes: ReadonlyArray<string>,
-    found: {
-      readonly contradictions?: ReadonlyArray<Contradiction>;
-      readonly trackerBroken?: boolean;
-    } = {},
+    found: Partial<Found> = {},
   ) {
     const { lastRun } = yield* updateCacheAudit(directory, (audit) =>
       Effect.succeed(
         recordComparison(
           audit,
           { at, commit, outcome, compared, notes },
-          { epoch, contradictions: [], trackerBroken: false, ...found },
+          { epoch, contradictions: [], missedEdits: [], ...found },
         ),
       ),
     ).pipe(Effect.mapError((error) => `cache audit: could not record the comparison: ${error}`));
@@ -264,82 +320,107 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
     );
     return recorded.outcome === "clean";
   });
-  const compare = Effect.gen(function* () {
-    // Read before the canary writes to the checkout: a file it adds would leave no pass to compare.
-    const { claims, unreadable } = yield* runs.claims(epoch);
-    yield* Console.log(`cache audit: ${claims.length} cached passes match this commit`);
-    const canary = yield* runs.canary;
-    if (canary.missedEdits.length > 0) {
-      const note =
-        `ALERT: editing an input the canary test reads (${canary.missedEdits.join(", ")}) replayed its old pass. ` +
-        "The cache misses edits, so every recorded pass is retired and none is replayed until a comparison is clean.";
-      return yield* record("contradiction", 0, [note], { trackerBroken: true });
-    }
-    if (canary.inconclusive !== undefined) {
-      return yield* record("incomplete", 0, [`the canary proves nothing: ${canary.inconclusive}`]);
-    }
-    const evidence: Array<UncachedRun> = [yield* runs.everything];
-    const undecided = () =>
-      judged(claims, evidence).flatMap(({ claim, verdict }) =>
-        verdict === "undecided" ? [claim] : [],
-      );
-    for (let rerun = 0; rerun < MAX_RERUNS && undecided().length > 0; rerun += 1) {
-      const results = yield* Effect.forEach(disjointRuns(undecided()), runs.again);
-      evidence.push(results.flat());
-    }
-    // An edit during the runs leaves nothing to compare: the passes were recorded for other content.
-    if (!(yield* runs.unchanged)) {
-      return yield* record("incomplete", 0, ["the checkout changed while its checks ran"]);
-    }
-    const verdicts = judged(claims, evidence);
-    const contradictions = verdicts.flatMap((found) =>
-      found.verdict === "contradicted" ? [{ claim: found.claim, checks: found.checks }] : [],
+
+  // A stage that stops leaves the comparison incomplete, and what the others found stands.
+  const stops = new Set<string>();
+  const attempt = <A>(stage: Effect.Effect<A, E, R>) =>
+    stage.pipe(
+      Effect.catch((error) =>
+        Effect.sync(() => {
+          stops.add(`the comparison stopped: ${reasonOf(error)}`);
+          return undefined;
+        }),
+      ),
     );
-    const named = (verdict: "flaky" | "undecided") =>
-      verdicts.flatMap((found) => (found.verdict === verdict ? [claimName(found.claim)] : []));
-    const flaky = named("flaky");
-    const unproven = named("undecided");
-    const unsettled = unsettledChecks(evidence).map(({ checks }) => checks.join(", "));
-    const wrong = [...new Set(contradictions.flatMap(({ checks }) => checks))].sort();
-    const red = [
-      ...new Set(
-        (evidence[0] ?? []).flatMap(({ outcome, checks, failing }) =>
-          outcome === "failed" ? (failing.length > 0 ? failing : checks) : [],
-        ),
-      ),
-    ].filter((check) => !wrong.includes(check));
-    const notes = [
-      ...(claims.length === 0
-        ? ["no cached pass matches this commit, so only the canary vouches for the cache"]
-        : []),
-      ...contradictions.map(
-        ({ claim, checks }) =>
-          `ALERT: ${checks.join(", ")} failed twice uncached, but its cached pass still matched ` +
-          `(recorded as: ${claimName(claim)}). Every pass recorded so far is retired, and reuse is suspended for it.`,
-      ),
-      ...(flaky.length > 0 ? [`failed once and passed again, so flaky: ${listed(flaky)}`] : []),
-      ...(unproven.length > 0
-        ? [`cached passes without an uncached result: ${listed(unproven)}`]
-        : []),
-      ...(unsettled.length > 0
-        ? [`checks that did not run to their end: ${listed(unsettled)}`]
-        : []),
-      ...(unreadable > 0 ? [`${unreadable} cached passes name no test group to compare`] : []),
-      ...(red.length > 0 ? [`red on this commit: ${listed(red.sort())}`] : []),
-    ];
-    const outcome =
-      contradictions.length > 0
-        ? "contradiction"
-        : unproven.length > 0 || unsettled.length > 0 || unreadable > 0
-          ? "incomplete"
-          : "clean";
-    return yield* record(outcome, claims.length, notes, { contradictions });
+  const attemptRun = Effect.fnUntraced(function* (run: Effect.Effect<UncachedAttempt, E, R>) {
+    const attempted = yield* attempt(run);
+    if (attempted?.stopped !== undefined) {
+      stops.add(`the comparison stopped: ${attempted.stopped}`);
+    }
+    return attempted?.results ?? [];
   });
-  return yield* compare.pipe(
-    Effect.catch((error) =>
-      record("incomplete", 0, [
-        `the comparison stopped: ${error instanceof Error ? error.message : String(error)}`,
-      ]),
-    ),
+
+  // Read before the canary writes to the checkout: a file it adds would leave no pass to compare.
+  const cached = yield* attempt(runs.claims(epoch));
+  if (cached === undefined) return yield* record("incomplete", 0, [...stops]);
+  const { claims, unreadable } = cached;
+  yield* Console.log(`cache audit: ${claims.length} cached passes match this commit`);
+
+  const canary = yield* attempt(runs.canary);
+  if (canary === undefined) return yield* record("incomplete", 0, [...stops]);
+  const { missedEdits, inconclusive } = canary;
+  if (missedEdits.length > 0) {
+    const note =
+      `ALERT: editing an input the canary test reads (${missedEdits.join(", ")}) replayed its old pass. ` +
+      "The cache misses edits, so every recorded pass is retired and none is replayed until a comparison is clean.";
+    const notes = inconclusive === undefined ? [note] : [note, inconclusive];
+    return yield* record("contradiction", 0, notes, { missedEdits });
+  }
+  if (inconclusive !== undefined) {
+    return yield* record("incomplete", 0, [`the canary proves nothing: ${inconclusive}`]);
+  }
+
+  const evidence: Array<UncachedRun> = [yield* attemptRun(runs.everything)];
+  // Once a run was stopped, a claim without any result would likely stop the next one too. One that failed once is
+  // worth another run even then.
+  const open = () =>
+    judged(claims, evidence).flatMap(({ claim, verdict }) =>
+      verdict === "suspected" || (verdict === "undecided" && stops.size === 0) ? [claim] : [],
+    );
+  for (let rerun = 0; rerun < MAX_RERUNS && open().length > 0; rerun += 1) {
+    const results = yield* Effect.forEach(disjointRuns(open()), (again) =>
+      attemptRun(runs.again(again)),
+    );
+    evidence.push(results.flat());
+  }
+
+  // An edit during the runs leaves nothing to compare: the passes were recorded for other content.
+  const changed = yield* attempt(runs.changed);
+  if (changed === undefined) return yield* record("incomplete", 0, [...stops]);
+  if (changed.length > 0) {
+    const note = `the checkout changed while its checks ran: ${listed(changed)}`;
+    return yield* record("incomplete", 0, [note, ...stops]);
+  }
+
+  const verdicts = judged(claims, evidence);
+  const contradictions = verdicts.flatMap((found) =>
+    found.verdict === "contradicted" ? [{ claim: found.claim, checks: found.checks }] : [],
   );
+  const named = (wanted: Verdict["verdict"]) =>
+    verdicts.flatMap(({ verdict, claim }) => (verdict === wanted ? [claimName(claim)] : []));
+  const wrong = new Set(contradictions.flatMap(({ checks }) => checks));
+  const red = (evidence[0] ?? [])
+    .flatMap(({ outcome, checks, failing }) =>
+      outcome === "failed" ? (failing.length > 0 ? failing : checks) : [],
+    )
+    .filter((check) => !wrong.has(check));
+  const about = (what: string, names: ReadonlyArray<string>) =>
+    names.length > 0 ? [`${what}: ${listed([...new Set(names)])}`] : [];
+  const incomplete = [
+    ...stops,
+    ...about("cached passes that failed once, without a run that decides", named("suspected")),
+    ...about("cached passes without an uncached result", named("undecided")),
+    ...about(
+      "checks that did not run to their end",
+      unsettledChecks(evidence).map(({ checks }) => checks.join(", ")),
+    ),
+    ...(unreadable > 0 ? [`${unreadable} cached passes name no test group to compare`] : []),
+  ];
+  const notes = [
+    ...(claims.length === 0
+      ? ["no cached pass matches this commit, so only the canary vouches for the cache"]
+      : []),
+    ...contradictions.map(
+      ({ claim, checks }) =>
+        `ALERT: ${checks.join(", ")} failed twice uncached, but its cached pass still matched ` +
+        `(recorded as: ${claimName(claim)}). Every pass recorded so far is retired, and reuse is suspended for it.`,
+    ),
+    ...about("failed once and passed again, so flaky", named("flaky")),
+    ...incomplete,
+    ...about("red on this commit", red.sort()),
+  ];
+  const outcome =
+    contradictions.length > 0 ? "contradiction" : incomplete.length > 0 ? "incomplete" : "clean";
+  const compared = claims.length - named("suspected").length - named("undecided").length;
+  return yield* record(outcome, compared, notes, { contradictions });
 });

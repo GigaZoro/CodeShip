@@ -105,6 +105,7 @@ import {
   testGroupTask,
 } from "./lib/cached-tests.ts";
 import {
+  type UncachedResult,
   auditFile,
   type CacheAudit,
   FRESH_MS,
@@ -1094,6 +1095,57 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         ]);
         assert.deepStrictEqual(result.failures, failures);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each<{
+    title: string;
+    platform?: NodeJS.Platform;
+    slept?: boolean;
+    stopped?: number;
+    ended?: boolean;
+    retried?: "passed" | "failed";
+    outcome: UncachedResult["outcome"];
+  }>([
+    { title: "one that was stopped after a failure and then passed", outcome: "unsettled" },
+    {
+      title: "one that Windows ended after a failure and that then passed",
+      platform: "win32",
+      stopped: 1,
+      outcome: "unsettled",
+    },
+    { title: "one that was stopped and then failed", retried: "failed", outcome: "failed" },
+    {
+      title: "one that failed as the machine slept and then passed",
+      slept: true,
+      stopped: 1,
+      ended: true,
+      outcome: "passed",
+    },
+  ])("tells what a group came to that ran again: $title", (group) =>
+    Effect.gen(function* () {
+      const { platform = "linux", slept = false, stopped = 137, ended = false } = group;
+      const files = ["packages/shared/a.test.ts", "packages/shared/b.test.ts"];
+      const [passes, again] = files.map((file) => testGroupTask([file])) as [string, string];
+      const file = files[1]!;
+      const failure = formatTestFailureMarker({ file, name: "breaks" });
+      const completed = { ok: false, output: failure + groupTime(file, 1_000) };
+      const { results } = yield* runAttempts(files, platform, [
+        {
+          ok: false,
+          slept,
+          tasks: [passed(passes), failed(again, stopped)],
+          output: failure + (ended ? groupTime(file, 1_000) : ""),
+        },
+        group.retried === "failed"
+          ? { ...completed, tasks: [failed(again, 1)] }
+          : { ok: true, tasks: [passed(again)], output: groupTime(file, 1_000) },
+      ]);
+      assert.deepStrictEqual(results[1], {
+        checks: [file],
+        outcome: group.outcome,
+        failing: group.outcome === "passed" ? [] : [file],
+      });
+    }),
   );
 
   it.effect.each([true, false])(
@@ -6359,6 +6411,12 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       console.log(JSON.stringify({ plan }));
       process.exit(0);
     }
+    const task_name = args.at(-1);
+    const cwd = task_name === 'typecheck' ? 'packages/' + args.at(-2) : '';
+    // As Vite+ says it of a task it does not run.
+    if (args.includes('--remote-cache') && (process.env.CACHED_TASKS ?? '').split(' ').includes(cwd ? cwd + '#' + task_name : task_name)) {
+      console.log('$ fixture ◉ cache hit, replaying');
+    }
     console.log('fixture stdout: ' + args[0]);
     console.error('fixture stderr: ' + args[0]);
     if (process.env.HANG_STEP && args.join(' ').startsWith(process.env.HANG_STEP)) {
@@ -6369,8 +6427,6 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     // As Vite+ leaves it for every task it got to: none where it found no such task or no program for one.
     if (args[0] === 'run' && process.env.VITE_CACHE_PATH && !(failing && process.env.FAIL_UNSTARTED)) {
       const outcome = failing ? { Failed: { exit_code: exitCode } } : { Success: { infra_error: null } };
-      const task_name = args.at(-1);
-      const cwd = task_name === 'typecheck' ? 'packages/' + args.at(-2) : '';
       const version = path.join(process.env.VITE_CACHE_PATH, 'v23');
       fs.mkdirSync(version, { recursive: true });
       fs.writeFileSync(path.join(version, 'last-summary.json'), JSON.stringify({ tasks: [{ task_name, cwd, result: { Spawned: { outcome } } }] }));
@@ -6468,7 +6524,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   const setAudit = (changes: Partial<CacheAudit>) => {
     // The checkout's own file time: the checks started here read the host's clock.
     const since = DateTime.formatIso(DateTime.makeUnsafe(NodeFS.statSync(root).mtimeMs));
-    const { audit = { epoch: "one", since, suspended: {} } } = readCacheAudit(auditDirectory);
+    const { audit = { epoch: "one", since, suspended: {}, unfiled: {} } } =
+      readCacheAudit(auditDirectory);
     writeCacheAudit(auditDirectory, { ...audit, ...changes });
   };
   const setCleanAge = (ms: number) =>
@@ -8806,6 +8863,10 @@ const auditFixture = () => {
     },
   });
 };
+const GENERATED = "packages/example/.generated/types.d.ts";
+const REUSED = "Checks passed with the previous run's summary.";
+/** A run in which Vite+ answers one check from the cache. */
+const REPLAYS = { CACHED_TASKS: "licenses:check" };
 const PASSING_TEST = `import { it } from "vite-plus/test";\nit("passes", () => {});\n`;
 const OVERTAKEN = "FAIL  an uncached comparison found wrong cached passes while this ran";
 
@@ -8874,11 +8935,14 @@ it("retires every recorded pass and suspends the one that an uncached run contra
       expect(readFileSync(${JSON.stringify(untracked)}, "utf8")).toBe("pass"));`,
   );
   const base = project.head();
-  const recorded = project.run();
-  expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
+  // The first run did every check itself, and the second answers with what the first recorded.
+  for (const _ of ["cold", "warm"]) {
+    const recorded = project.run();
+    expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
+  }
   project.commit("the tests");
   project.publish();
-  expect(project.gatePasses(base)).toEqual(["one"]);
+  expect(project.gatePasses(base).sort()).toEqual([null, "one"]);
   NodeFS.writeFileSync(untracked, "changed");
 
   const audit = project.audit();
@@ -8890,7 +8954,7 @@ it("retires every recorded pass and suspends the one that an uncached run contra
   const { epoch, suspended } = project.findings();
   expect(epoch).not.toBe("one");
   expect(Object.keys(suspended)).toEqual(["blind.test.ts"]);
-  expect(project.gatePasses(base)).toEqual([]);
+  expect(project.gatePasses(base)).toEqual([null]);
 
   // The next check runs it without the cache, while the file it reads is still wrong.
   NodeFS.appendFileSync(NodePath.join(project.root, "blind.test.ts"), "\n");
@@ -8933,7 +8997,6 @@ it.each([
     const input = NodePath.join(project.root, CANARY_DIRECTORY, "direct.txt");
     project.write(CANARY_TEST, canary + stoppedOnce(input, "fail"));
   }
-  const base = project.head();
   const recorded = project.run();
   expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
   project.commit("the tests");
@@ -8952,7 +9015,31 @@ it.each([
       notes: expect.arrayContaining([expect.stringContaining(run.note)]),
     },
   });
-  expect(project.gatePasses(base)).toEqual(["one"]);
+});
+
+it("holds nothing against a pass when a check changed what the checks read", () => {
+  using project = auditFixture();
+  project.cacheStaticPass();
+  project.write(GENERATED, "export {};\n");
+  const { epoch } = project.findings();
+  const audit = project.run(
+    "run --no-cache --filter example typecheck",
+    "licenses:check",
+    GENERATED,
+    ["--audit"],
+    { CACHED_TASKS: "packages/example#typecheck" },
+    project.root,
+    null,
+  );
+  expect(audit.status, audit.stdout + audit.stderr).toBe(1);
+  expect(project.findings()).toMatchObject({
+    epoch,
+    suspended: {},
+    lastRun: {
+      outcome: "incomplete",
+      notes: [`the checkout changed while its checks ran: ${GENERATED}`],
+    },
+  });
 });
 
 it("suspends a type check whose cached pass an uncached run contradicts, and retires the others", () => {
@@ -9052,7 +9139,6 @@ it("compares only origin's main as it is now, and no part of the checks", () => 
 it("answers no run with an earlier pass once a comparison found wrong ones", () => {
   using project = auditFixture();
   project.write("fixture.test.ts", PASSING_TEST);
-  const reused = "Checks passed with the previous run's summary.";
   for (const [epoch, answers] of [
     ["one", false],
     ["one", true],
@@ -9061,7 +9147,19 @@ it("answers no run with an earlier pass once a comparison found wrong ones", () 
     project.setAudit({ epoch });
     const result = project.run();
     expect(result.status, result.stdout + result.stderr).toBe(0);
-    expect(result.stdout.includes(reused), epoch).toBe(answers);
+    expect(result.stdout.includes(REUSED), epoch).toBe(answers);
+  }
+});
+
+it("records no summary that vouches for a check while it is suspended", () => {
+  using project = auditFixture();
+  project.write(project.source, "export const value = 2;\n");
+  const finding = { since: project.findings().since, commit: "0123456", record: "licenses:check" };
+  for (const suspended of [{ "licenses:check": finding }, {}]) {
+    project.setAudit({ suspended });
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).not.toContain(REUSED);
   }
 });
 
@@ -9070,7 +9168,7 @@ it("fails a run during which a comparison found wrong passes, and no later run r
   project.write("fixture.test.ts", PASSING_TEST);
   const file = NodePath.relative(project.root, auditFile(project.auditDirectory));
   const EDIT_TEXT = JSON.stringify({ ...project.findings(), epoch: "two" });
-  const overtaken = project.run("", "test-cache", file, [], { EDIT_TEXT });
+  const overtaken = project.run("", "test-cache", file, [], { ...REPLAYS, EDIT_TEXT });
   expect(overtaken.status, overtaken.stdout + overtaken.stderr).toBe(1);
   expect(overtaken.stdout).toContain(OVERTAKEN);
   expect(project.sharedGroups()).toEqual({ one: [["fixture.test.ts"]] });
@@ -9089,8 +9187,11 @@ it("fails a Windows job during which a comparison found wrong passes", () => {
   using project = auditFixture();
   project.write("fixture.test.ts", PASSING_TEST);
   const file = NodePath.relative(project.root, auditFile(project.auditDirectory));
+  const job = windowsTests("fixture.test.ts");
+  const recorded = project.run("", "", project.source, [], job);
+  expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
   const overtaken = project.run("", "test-cache", file, [], {
-    ...windowsTests("fixture.test.ts"),
+    ...job,
     EDIT_TEXT: JSON.stringify({ ...project.findings(), epoch: "two" }),
   });
   expect(overtaken.status, overtaken.stdout + overtaken.stderr).toBe(1);
@@ -9098,8 +9199,6 @@ it("fails a Windows job during which a comparison found wrong passes", () => {
   expect(overtaken.stdout).toContain(OVERTAKEN);
 });
 
-const GENERATED = "packages/example/.generated/types.d.ts";
-const REUSED = "Checks passed with the previous run's summary.";
 it.each([
   { how: "ran every check", editStep: "", passedBefore: false, says: "check:changed summary" },
   { how: "answered with an earlier summary", editStep: "", passedBefore: true, says: REUSED },
@@ -9114,7 +9213,7 @@ it.each([
   project.write("fixture.test.ts", PASSING_TEST);
   project.write(GENERATED, "export {};\n");
   if (run.passedBefore) {
-    const before = project.run();
+    const before = project.run("", "", project.source, [], REPLAYS);
     expect(before.status, before.stdout + before.stderr).toBe(0);
     expect(before.stdout).toContain("push gate: recorded this pass");
   }
@@ -9136,6 +9235,7 @@ it.each([
   );
   const base = project.head();
   const overtaken = project.run("", run.editStep, GENERATED, [], {
+    ...REPLAYS,
     NODE_OPTIONS: `--import=${NodeURL.pathToFileURL(compared).href}`,
   });
   expect(overtaken.status, overtaken.stdout + overtaken.stderr).toBe(1);
@@ -9147,15 +9247,16 @@ it.each([
   expect(project.gatePasses(base)).toEqual([]);
 });
 
-it("rests a push-gate pass on no epoch when the run replayed nothing", () => {
-  using project = launcherFixture();
-  project.setCleanAge(FRESH_MS + 60_000);
-  project.write(project.source, "export const value = 2;\n");
+it("passes a run that replayed nothing, whatever a comparison found meanwhile", () => {
+  using project = auditFixture();
+  project.write("fixture.test.ts", PASSING_TEST);
+  const file = NodePath.relative(project.root, auditFile(project.auditDirectory));
+  const EDIT_TEXT = JSON.stringify({ ...project.findings(), epoch: "two" });
   const base = project.head();
-  const uncached = project.run();
-  expect(uncached.status, uncached.stdout + uncached.stderr).toBe(0);
+  const cold = project.run("", "test-cache", file, [], { EDIT_TEXT });
+  expect(cold.status, cold.stdout + cold.stderr).toBe(0);
   project.commit("what it checked");
-  project.setAudit({ epoch: "two" });
+  expect(project.findings().epoch).toBe("two");
   expect(project.gatePasses(base)).toEqual([null]);
 });
 
@@ -9216,7 +9317,12 @@ it("starts to expect comparisons with a clone's first check, and leaves an unrea
   expect(first.stdout).toContain("this clone has no clean uncached comparison");
   expect(first.stdout).not.toContain("ALERT");
   const { audit } = readCacheAudit(project.auditDirectory);
-  expect(audit).toEqual({ epoch: audit?.epoch, since: audit?.since, suspended: {} });
+  expect(audit).toEqual({
+    epoch: audit?.epoch,
+    since: audit?.since,
+    suspended: {},
+    unfiled: {},
+  });
 
   NodeFS.writeFileSync(file, "{");
   const unreadable = project.run();
@@ -9546,32 +9652,30 @@ it("keeps in the pass receipt what became of each test file, whatever a test pri
       NodeFS.rmSync(file);
       return JSON.parse(text);
     });
-  const expected = [
-    {
-      epoch: "one",
-      checkout: project.root,
-      commit: project.git("rev-parse", "HEAD").toString().trim(),
-      passed: ["fixture.test.ts"],
-      skipped: ["host.test.ts"],
-    },
-  ];
+  const receipt = (epoch: string | null) => ({
+    epoch,
+    checkout: project.root,
+    commit: project.git("rev-parse", "HEAD").toString().trim(),
+    passed: ["fixture.test.ts"],
+    skipped: ["host.test.ts"],
+  });
 
   const first = project.run();
   expect(first.status, first.stdout + first.stderr).toBe(0);
   expect(first.stdout).toContain("pass  test (3 files)");
   expect(first.stdout).not.toContain(TEST_FILES_MARKER);
-  expect(takeReceipts()).toEqual(expected);
+  expect(takeReceipts()).toEqual([receipt(null)]);
 
   const reusedPass = project.run();
   expect(reusedPass.stdout).toContain("Checks passed with the previous run's summary.");
-  expect(takeReceipts()).toEqual(expected);
+  expect(takeReceipts()).toEqual([receipt("one")]);
 
   NodeFS.rmSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json"));
   const replayedGroups = project.run();
   const cacheHits = ({ stdout }: { stdout: string }) => stdout.split("cache hit, replaying").length;
   expect(cacheHits(replayedGroups)).toBeGreaterThan(cacheHits(first));
   expect(replayedGroups.stdout).not.toContain("Checks passed with the previous run's summary.");
-  expect(takeReceipts()).toEqual(expected);
+  expect(takeReceipts()).toEqual([receipt("one")]);
 });
 
 it("records the test files of a pass for the commit their tests ran at, not the one HEAD is back at when the run ends", () => {
@@ -9594,7 +9698,7 @@ it("records the test files of a pass for the commit their tests ran at, not the 
     ),
   ).toEqual([
     {
-      epoch: "one",
+      epoch: null,
       checkout: project.root,
       commit: ranAt,
       passed: ["fixture.test.ts"],

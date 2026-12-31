@@ -256,11 +256,11 @@ The comparison runs every check uncached, and again as recorded where a cached p
 It also edits a file a cached test reads, itself and through a child process, and expects the test to rerun each time.
 
 - A check that fails twice against its cached pass is suspended for that clone: every later run first prints an `ALERT:` line, then runs it uncached.
-  Only a check that ran to its end counts. One that was stopped leaves the comparison incomplete, whatever failures it had printed.
-  Once its fix is on main, `node scripts/cache-audit.ts resume <check>` lets runs cache it again.
+  Only a check that ran to its end counts, on the files the comparison started with. One that was stopped, or a checkout that changed meanwhile, leaves the comparison incomplete, whatever failures were printed.
+  Once its fix is on main, `node scripts/cache-audit.ts resume <check>` lets runs cache it again. Until then no run records a summary for later ones to reuse.
 - The same finding retires every pass the clone recorded, since what hid one failure may hide others.
   Each cached pass and each receipt names the audit's epoch, and a wrong pass starts a new one, so the next run in each checkout starts cold.
-  The push gate, reviews, landings and the upstream sync all read the receipts, each time they need one, so none of them counts a retired pass.
+  The push gate, reviews, landings and the upstream sync all read the receipts, each time they need one, so none of them counts a retired pass. A landing asks again right before it pushes.
   A receipt of a run that replayed no cached pass names no epoch and keeps counting.
 - An edit that the cache misses retires them too, and runs neither replay nor share passes until a comparison is clean again.
 - A run that was under way when a comparison found a wrong pass fails and asks to be repeated, since it may rest on that pass.
@@ -269,6 +269,7 @@ It also edits a file a cached test reads, itself and through a child process, an
 - After 36 hours without a clean comparison, counted from a clone's first check if it never had one, every run first prints an `ALERT:` line, since the task is then off or failing.
 
 `node scripts/cache-audit.ts status` shows the last comparison and the suspended checks, which live in `t3-check-changed/cache-audit.json` in the clone's common Git folder.
+Each finding also stays there as a `TO FILE:` line until `node scripts/cache-audit.ts filed '<title>'` says that its work item exists, so a later clean comparison cannot hide one that nobody filed.
 Do not move or delete that file: a file that cannot be read stops all replay, because it may name wrong passes.
 `node scripts/cache-audit.ts recover` replaces it and keeps suspended the checks it still names. When it no longer tells, the command asks for their names, or `none`.
 `check:changed` keeps its type check, knip and license passes in a cache of its own, so it shares none with a plain `vp run typecheck`.

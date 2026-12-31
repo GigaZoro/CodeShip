@@ -131,6 +131,10 @@ export function relativeTestPath(base: string, target: string): string {
  * replayed group reports it too. check:changed reads it, and no other text a test prints, as coverage.
  */
 export const TEST_FILES_MARKER = "__T3_TEST_FILES__=";
+/**
+ * What a group writes last. Without it, something stopped the group, or a worker left some of its files without a
+ * result, so its exit code tells nothing about the files that no failure names.
+ */
 export const GROUP_TIME_MARKER = "__T3_GROUP_TIME__=";
 /** The program each group runs with, in scripts/lib. */
 export const TEST_GROUP_RUNNER = "run-cached-test-group.ts";

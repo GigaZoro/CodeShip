@@ -16,7 +16,7 @@ import {
 import { parseCommandLine } from "./lib/command-line.ts";
 
 const USAGE =
-  "Usage: node scripts/cache-audit.ts due | status | resume <check>... | recover [none | <check>...]";
+  "Usage: node scripts/cache-audit.ts due | status | filed <title>... | resume <check>... | recover [none | <check>...]";
 /** What `recover` takes when no check was suspended. */
 const NONE = "none";
 /** Tells CodeShip's scheduler to skip this run. */
@@ -56,6 +56,11 @@ function status() {
   const uncached = whyUncached(recorded, now);
   if (uncached !== undefined) console.log(uncached);
   for (const alert of auditAlerts(recorded, now)) console.log(alert);
+  for (const [title, { since, commit, record }] of Object.entries(recorded.audit?.unfiled ?? {})) {
+    console.log(
+      `TO FILE: ${title} (found at ${commit.slice(0, 12)}, ${since}; recorded as: ${record})`,
+    );
+  }
 }
 
 // Loaded on demand, so that the other commands answer without an install.
@@ -66,6 +71,12 @@ async function resume(checks: ReadonlyArray<string>) {
   const [Effect, { resumeCaching }] = await loadUpdates();
   await Effect.runPromise(resumeCaching(directory(), checks));
   console.log(`Cached again: ${checks.join(", ")}.`);
+}
+
+async function filed(titles: ReadonlyArray<string>) {
+  const [Effect, { markFiled }] = await loadUpdates();
+  await Effect.runPromise(markFiled(directory(), titles));
+  console.log(`Filed: ${titles.join(", ")}.`);
 }
 
 async function recover(named: ReadonlyArray<string>) {
@@ -89,6 +100,7 @@ async function main() {
     options: {},
   });
   const [command, ...checks] = positionals;
+  if (command === "filed" && checks.length > 0) return filed(checks);
   if (command === "due" && checks.length === 0) return due();
   if (command === "status" && checks.length === 0) return status();
   if (command === "resume" && checks.length > 0) return resume(checks);

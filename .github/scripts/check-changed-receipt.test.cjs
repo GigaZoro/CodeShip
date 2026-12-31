@@ -17,7 +17,7 @@ const {
   workingTree,
 } = require("./check-changed-receipt.cjs");
 const { LEASE_REF, TURN_ENV } = require("./landing-turn.cjs");
-const { auditDirectory, writeCacheAudit } = require("../../scripts/lib/cache-audit.ts");
+const { auditDirectory, newAudit, writeCacheAudit } = require("../../scripts/lib/cache-audit.ts");
 const { tryAcquire } = require("./landing-turn.api.testkit.cjs");
 
 const repoRoot = path.resolve(__dirname, "../..");
@@ -555,8 +555,7 @@ const auditedFixture = (root) => {
     base,
     head,
     pushGivingBack,
-    enter: (epoch) =>
-      writeCacheAudit(audit, { epoch, since: "2026-12-31T00:00:00.000Z", suspended: {} }),
+    enter: (epoch) => writeCacheAudit(audit, { ...newAudit("2026-12-31T00:00:00.000Z"), epoch }),
     record: (epoch, passed = ["a.test.ts"]) =>
       recordPass(work, tree, base, { epoch, commit: head, passed, skipped: [] }),
     answers: () => ({

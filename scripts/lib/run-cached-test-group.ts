@@ -517,6 +517,10 @@ function startFailure(error: RunError): ((spec: ScheduledSpec) => boolean) | und
   return undefined;
 }
 
+/** Whether `error` left test files without a result: their worker or page never started, or ended before they did. */
+const lostFiles = (error: RunError) =>
+  startFailure(error) !== undefined || (error.message ?? "").startsWith("[vitest-pool]: ");
+
 /**
  * The files of a finished run that no worker or browser page started in time, or none when the run has
  * any other problem. `missing` holds the scheduled specs that did not finish.
@@ -683,13 +687,17 @@ async function runCachedTestGroup(args: string[]) {
   const slowTests = new Map<string, SlowPassingTest>();
   const outliersPath = checkChanged ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
   const jobStarted = Number(process.env.T3_CI_WINDOWS_JOB_START);
-  // Read once and dropped, so a runner that a retried test starts is not taken for a retry too.
-  const isRetry = Boolean(process.env.T3_TEST_WORKER_RETRY);
+  // The descriptor on which a retry tells the run that started it that it reached its end. Read once and dropped, so
+  // a runner that a retried test starts is not taken for a retry too.
+  const retryEnd = process.env.T3_TEST_WORKER_RETRY;
+  const isRetry = Boolean(retryEnd);
   delete process.env.T3_TEST_WORKER_RETRY;
   let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
   let undiscovered: Array<string> = [];
   let completed = false;
+  // Some file came to no result, so what the run reports is not all there is to its failure.
+  let cutShort = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));
   const checkoutPath = (file: string) => relativeTestPath(checkout, NodePath.resolve(file));
   // The second run names its files as it starts, so the summary has them only if it ran and however it ends.
@@ -836,6 +844,7 @@ async function runCachedTestGroup(args: string[]) {
       else finished.delete(key);
     },
     onTestRunEnd(_modules, errors, reason) {
+      cutShort = [...startErrors, ...errors].some(lostFiles);
       completed =
         reason === "passed" &&
         !errors.length &&
@@ -914,11 +923,13 @@ async function runCachedTestGroup(args: string[]) {
         process.execPath,
         [import.meta.filename, ...flags, ...retryFiles, "--", ...packageArgs],
         {
-          stdio: "inherit",
+          stdio: ["inherit", "inherit", "inherit", "pipe"],
           timeout: 15 * 60_000,
-          env: { ...process.env, T3_TEST_WORKER_RETRY: "1" },
+          env: { ...process.env, T3_TEST_WORKER_RETRY: "3" },
         },
       );
+      // Its exit code alone also comes from a retry that was stopped, or on Windows from one that was killed.
+      cutShort = !retry.output?.[3]?.length;
       if (retry.status === 0) {
         const receipt = process.env.T3_CI_WINDOWS_RECEIPT;
         if (receipt) {
@@ -962,7 +973,8 @@ async function runCachedTestGroup(args: string[]) {
         checkGitTrace?.();
       } finally {
         cleanupGroupTmp?.();
-        if (checkChanged && !isRetry) {
+        if (isRetry && !cutShort) NodeFS.writeSync(Number(retryEnd), "end");
+        if (checkChanged && !isRetry && !cutShort) {
           const files = [...requested].map((file) => relativeTestPath(checkout, file));
           if (anyOrder) files.unshift(ANY_ORDER_FLAG);
           process.stdout.write(

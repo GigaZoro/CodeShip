@@ -33,7 +33,7 @@ const landingUsage =
 const metadataPackageUsage = "Usage: node package.mjs <helpers|verify> <directory> <rust-target>";
 const metadataSigningUsage = "Usage: node scripts/sign-macos.ts --verify-codex-metadata";
 const cacheAuditUsage =
-  "Usage: node scripts/cache-audit.ts due | status | resume <check>... | recover [none | <check>...]";
+  "Usage: node scripts/cache-audit.ts due | status | filed <title>... | resume <check>... | recover [none | <check>...]";
 const wakeUsageUsage = "Usage: node scripts/wake-usage.mjs <statev2.sqlite> <YYYY-MM-DD UTC>";
 const receiptUsage =
   "Usage: node .github/scripts/check-changed-receipt.cjs verify <local-sha> [<remote-sha>] | covers <sha>";
@@ -336,6 +336,7 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [[UNREAD], 1, unknownOption(UNREAD)],
     [["due", "extra"], 1, cacheAuditUsage],
     [["status", "extra"], 1, cacheAuditUsage],
+    [["filed"], 1, cacheAuditUsage],
     [["resume"], 1, cacheAuditUsage],
     [["recover", "none", "a.test.ts"], 1, cacheAuditUsage],
   ],

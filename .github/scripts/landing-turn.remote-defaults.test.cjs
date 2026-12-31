@@ -18,7 +18,7 @@ const {
   },
 } = require("./landing-turn.cjs");
 const { landRemote, main } = require("./landing-turn.api.testkit.cjs");
-const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
+const { PASSING_VP, copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
@@ -330,9 +330,7 @@ test(
       // Fake `vp` on PATH so the remote checkout's check:changed passes instantly.
       const fakeBin = path.join(root, "fake-bin");
       fs.mkdirSync(fakeBin, { recursive: true });
-      const fakeVp = path.join(fakeBin, "vp");
-      fs.writeFileSync(fakeVp, "#!/bin/sh\nexit 0\n");
-      fs.chmodSync(fakeVp, 0o755);
+      fs.writeFileSync(path.join(fakeBin, "vp"), PASSING_VP, { mode: 0o755 });
 
       const local = clone("local-caller");
       git(local, "switch", "-q", "-c", "cs/remote-defaults-e2e");

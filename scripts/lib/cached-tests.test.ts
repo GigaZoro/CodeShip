@@ -28,6 +28,7 @@ import {
   readRunSummary,
   relativeTestPath,
   replayableGroups,
+  GROUP_TIME_MARKER,
   RETRIED_TEST_MARKER,
   shareTestSlots,
   TEST_FILES_MARKER,
@@ -1940,6 +1941,9 @@ describe("cachedTestTasks", () => {
       .toSorted();
   const groupRuns = async (directory: string) =>
     (await NodeFSP.readFile(NodePath.join(directory, "pkg/late-runs.txt"), "utf8")).length;
+  /** Whether the group told that each of its files came to a result. */
+  const reachedEnd = (result: { readonly stdout: string }) =>
+    result.stdout.includes(GROUP_TIME_MARKER);
 
   // check:changed passes a mode. test:cached and the render budget pass none.
   it.each([
@@ -1978,6 +1982,7 @@ describe("cachedTestTasks", () => {
                 { "pkg/Prompt.test.ts": "passed" },
               ],
         );
+        expect(reachedEnd(result)).toBe(mode.length > 0);
         expect(result.stdout.split(/\r?\n/)).not.toContain("undefined");
         const observed = await NodeFSP.readFile(receipt, "utf8").catch(() => "");
         expect(
@@ -2029,8 +2034,29 @@ describe("cachedTestTasks", () => {
       const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
       expect(result.status, result.stdout + result.stderr).toBe(1);
       expect(result.stdout).toContain(RETRIED_TEST_MARKER);
+      expect(reachedEnd(result)).toBe(false);
       expect(await groupRuns(directory)).toBe(2);
     }));
+
+  it.each([
+    { ending: "a second run that something kills", late: 1, ends: "process.ppid" },
+    { ending: "a run whose worker is killed", late: 0, ends: "process.pid" },
+  ])("tells of no end after $ending", ({ late, ends }) =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write("pkg/vite.config.ts", lateStart("{}", late));
+      await writeLateFiles(write);
+      await write(
+        "pkg/Late1.test.ts",
+        `import {test} from "vite-plus/test";
+        test("stops", async () => { process.kill(${ends}, "SIGKILL"); await new Promise(() => {}); });`,
+      );
+
+      const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(await groupRuns(directory)).toBe(1 + late);
+      expect(reachedEnd(result)).toBe(false);
+    }),
+  );
 
   it("names the files of a second run that fails", () =>
     withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
@@ -2045,6 +2071,7 @@ describe("cachedTestTasks", () => {
       expect(result.status, result.stdout + result.stderr).toBe(1);
       expect(result.stdout).toContain(`${RETRIED_TEST_MARKER}"pkg/Late1.test.ts"`);
       expect(result.stdout).toContain(`${RETRIED_TEST_MARKER}"pkg/Late2.test.ts"`);
+      expect(reachedEnd(result)).toBe(true);
       expect(await groupRuns(directory)).toBe(2);
     }));
 
@@ -2068,6 +2095,7 @@ describe("cachedTestTasks", () => {
       expect(await groupRuns(directory)).toBe(1);
       expect(result.stdout).not.toContain(RETRIED_TEST_MARKER);
       expect(result.stderr).toContain("spawn EAGAIN");
+      expect(reachedEnd(result)).toBe(false);
     }));
 
   it("runs no file again when the package config leaves out a file that has to run", () =>
@@ -2100,6 +2128,7 @@ describe("cachedTestTasks", () => {
       expect(result.stderr).toContain("not retried");
       // A Windows job's caller sees only what its annotations name.
       expect(result.stdout).toContain("::error::[vitest-pool]: Failed to start forks worker");
+      expect(reachedEnd(result)).toBe(false);
       expect(await groupRuns(directory)).toBe(1);
     }));
 

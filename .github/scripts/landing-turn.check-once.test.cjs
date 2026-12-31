@@ -5,25 +5,40 @@ const path = require("node:path");
 
 const { auditDirectory, newAudit, writeCacheAudit } = require("../../scripts/lib/cache-audit.ts");
 const { recordPass, requirePass } = require("./check-changed-receipt.cjs");
-const { land } = require("./landing-turn.api.testkit.cjs");
+const { land, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 
+const NOW = 1_800_000_000_000;
+const NO_RENEWAL = () => () => {};
 const PASSED = { status: "passed", url: null };
 const UNANSWERED = { status: "none", url: null, reason: "skipped" };
 const REJECTED = { status: "failed", url: null, failures: [] };
 
-/** A check that always passes, records that as check:changed does, and lists what it was asked to check, as `<tree> <base>`. */
-function listingCheck(git, onCheck = () => {}, epoch = null) {
+/**
+ * A check that always passes, records that as check:changed does, and lists what it was asked to check, as `<tree> <base>`.
+ * Its passes rest on `epochs` in order, the last one repeated.
+ */
+function listingCheck(git, onCheck = () => {}, epochs = [null]) {
   const checked = [];
-  const check = (turn, base, _budget, directory) => {
+  const check = async (turn, base, _budget, directory, _signal, context) => {
     const tree = git(directory, "rev-parse", "HEAD^{tree}");
     checked.push(`${tree} ${base}`);
-    recordPass(directory, tree, base, { epoch });
-    onCheck(turn, checked.length);
+    recordPass(directory, tree, base, {
+      epoch: epochs[Math.min(checked.length, epochs.length) - 1],
+    });
+    await onCheck(turn, checked.length, context);
     return true;
   };
   return { check, checked };
+}
+
+/** Gives `lander`'s clone an audit whose cached passes `retire` retires, as a comparison that found them wrong does. */
+function auditedCache(lander) {
+  const directory = auditDirectory(path.join(lander, ".git"));
+  const audit = newAudit("2026-12-31T12:00:00.000Z");
+  writeCacheAudit(directory, { ...audit, epoch: "one" });
+  return { retire: () => writeCacheAudit(directory, { ...audit, epoch: "two" }) };
 }
 
 /**
@@ -34,8 +49,8 @@ function landAfterLocalCheck(options, check, windows) {
   const settled = Promise.withResolvers();
   return land({
     ...options,
-    check: (...args) => {
-      const passed = check(...args);
+    check: async (...args) => {
+      const passed = await check(...args);
       setImmediate(settled.resolve);
       return passed;
     },
@@ -227,19 +242,17 @@ for (const [title, epochs, rerun] of [
     try {
       const lander = clone("lander");
       commit(lander, "lander.txt");
-      const directory = auditDirectory(path.join(lander, ".git"));
-      const audit = newAudit("2026-12-31T12:00:00.000Z");
-      writeCacheAudit(directory, { ...audit, epoch: "one" });
+      const { retire } = auditedCache(lander);
       const [landing, worktree] = epochs;
-      const first = listingCheck(git, undefined, landing);
+      const first = listingCheck(git, undefined, [landing]);
       const land = (check, windows) =>
         landAfterLocalCheck({ cwd: lander, remote: "origin" }, check, windows);
 
       assert.equal((await land(first.check, REJECTED)).status, "windows-check-failed");
       const [tree, base] = first.checked[0].split(" ");
       recordPass(lander, tree, base, { epoch: worktree });
-      writeCacheAudit(directory, { ...audit, epoch: "two" });
-      const again = listingCheck(git, undefined, "two");
+      retire();
+      const again = listingCheck(git, undefined, ["two"]);
       assert.equal((await land(again.check, REJECTED)).status, "windows-check-failed");
       assert.equal(again.checked.length, rerun ? 1 : 0);
       // The push gate asks for no check that the landing skipped, and the next landing has nothing left to check.
@@ -261,17 +274,15 @@ for (const [found, epoch, rerun] of [
     try {
       const lander = clone("lander");
       commit(lander, "lander.txt");
-      const directory = auditDirectory(path.join(lander, ".git"));
-      const audit = newAudit("2026-12-31T12:00:00.000Z");
-      writeCacheAudit(directory, { ...audit, epoch: "one" });
-      const { check, checked } = listingCheck(git, undefined, epoch);
+      const { retire } = auditedCache(lander);
+      const { check, checked } = listingCheck(git, undefined, [epoch]);
       const landing = (windows) =>
         landAfterLocalCheck({ cwd: lander, remote: "origin" }, check, windows);
 
       assert.equal((await landing(REJECTED)).status, "windows-check-failed");
       assert.equal((await landing(REJECTED)).status, "windows-check-failed");
       assert.equal(checked.length, 1);
-      writeCacheAudit(directory, { ...audit, epoch: "two" });
+      retire();
       assert.equal((await landing(REJECTED)).status, "windows-check-failed");
 
       assert.equal(checked.length, rerun ? 2 : 1);
@@ -280,3 +291,187 @@ for (const [found, epoch, rerun] of [
     }
   });
 }
+
+test("AB#22785: a pass retired while the landing waited in the queue is checked again under the turn, on a main that did not move", async () => {
+  const { root, origin, git, clone, commit, seedEntries, dropEntries } = setup();
+  try {
+    const lander = clone("lander");
+    commit(lander, "lander.txt");
+    const { retire } = auditedCache(lander);
+    const base = git(origin, "rev-parse", "main");
+    // The worktree's own check, which replayed nothing, satisfies the push gate but no landing.
+    recordPass(lander, git(lander, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
+    seedEntries([["ahead", NOW - 60_000]]);
+    const underTurn = [];
+    const { check, checked } = listingCheck(git, (turn) => underTurn.push(turn !== null), [
+      "one",
+      null,
+    ]);
+
+    const landed = await land({
+      cwd: lander,
+      remote: "origin",
+      now: () => NOW,
+      every: NO_RENEWAL,
+      sleep: async () => {
+        retire();
+        dropEntries(["ahead"]);
+      },
+      check,
+      report: () => {},
+    });
+
+    assert.equal(landed.status, "landed");
+    assert.deepEqual(underTurn, [false, true]);
+    assert.equal(new Set(checked).size, 1);
+    assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#22785: a pass retired while Windows runs under the turn is checked again before the push", async () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    const mover = clone("mover");
+    commit(lander, "lander.txt");
+    commit(mover, "mover.txt");
+    const { retire } = auditedCache(lander);
+    const checkedUnderTurn = Promise.withResolvers();
+    const underTurn = [];
+    const { check, checked } = listingCheck(
+      git,
+      (turn, count) => {
+        underTurn.push(turn !== null);
+        // Main moves during the check before the wait, so the turn has a new candidate for both checks.
+        if (count === 1) git(mover, "push", "-q", "origin", "HEAD:main");
+        if (count === 2) setImmediate(checkedUnderTurn.resolve);
+      },
+      ["one", "one", null],
+    );
+    let windowsRuns = 0;
+
+    const landed = await land({
+      cwd: lander,
+      remote: "origin",
+      check,
+      windowsCheck: async () => {
+        windowsRuns += 1;
+        if (windowsRuns === 2) {
+          await checkedUnderTurn.promise;
+          retire();
+        }
+        return PASSED;
+      },
+      report: () => {},
+    });
+
+    assert.equal(landed.status, "landed");
+    assert.deepEqual(underTurn, [false, true, true]);
+    assert.equal(checked[2], checked[1]);
+    assert.equal(windowsRuns, 2);
+    requirePass(lander, "HEAD", git(mover, "rev-parse", "HEAD"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const [when, promoted] of [
+  ["before the turn", false],
+  ["as the turn waited for it", true],
+]) {
+  test(`AB#22785: a speculative pass retired ${when} is checked again under the turn, and its Windows pass still counts`, async () => {
+    const { root, origin, git, clone, commit } = setup();
+    try {
+      const holder = clone("holder");
+      const lander = clone("lander");
+      commit(holder, "holder.txt");
+      commit(lander, "lander.txt");
+      const { retire } = auditedCache(lander);
+      const initialBase = git(origin, "rev-parse", "main");
+      const candidate = git(holder, "rev-parse", "HEAD");
+      const published = Promise.withResolvers();
+      const releaseHolder = Promise.withResolvers();
+      const holding = withTurn(
+        { cwd: holder, remote: "origin", every: NO_RENEWAL },
+        async (_turn, _signal, pushMain, publishCandidate) => {
+          assert.equal(publishCandidate(candidate), true);
+          published.resolve();
+          await releaseHolder.promise;
+          assert.equal(await pushMain("main", candidate), true);
+        },
+      );
+      await published.promise;
+      const speculated = Promise.withResolvers();
+      const underTurn = [];
+      const { check, checked } = listingCheck(
+        git,
+        async (turn, count, context) => {
+          underTurn.push(turn !== null);
+          if (count !== 2 || !promoted) return;
+          const turnTaken = Promise.withResolvers();
+          context.onPromotion(turnTaken.resolve);
+          speculated.resolve();
+          await turnTaken.promise;
+          retire();
+        },
+        ["one", "one", null],
+      );
+      const windowsBases = [];
+
+      const landed = await land({
+        cwd: lander,
+        remote: "origin",
+        every: NO_RENEWAL,
+        sleep: async () => {
+          await speculated.promise;
+          if (!promoted) retire();
+          releaseHolder.resolve();
+          await holding;
+        },
+        onSpeculativeSettled: () => speculated.resolve(),
+        check,
+        windowsCheck: async ({ base }) => {
+          windowsBases.push(base);
+          return PASSED;
+        },
+        report: () => {},
+      });
+
+      assert.equal(landed.status, "landed");
+      assert.deepEqual(underTurn, [false, false, true]);
+      assert.equal(checked[2], checked[1]);
+      assert.deepEqual(windowsBases, [initialBase, candidate]);
+      assert.equal(readLandings(lander, git).at(-1).speculativeReused, false);
+      requirePass(lander, "HEAD", candidate);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("AB#22785: a landing whose passes are all retired pushes nothing", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    commit(lander, "lander.txt");
+    auditedCache(lander).retire();
+    const base = git(origin, "rev-parse", "main");
+    const { check } = listingCheck(git, undefined, ["one"]);
+    const lines = [];
+
+    const refused = await land({
+      cwd: lander,
+      remote: "origin",
+      check,
+      report: (line) => lines.push(line),
+    });
+
+    assert.equal(refused.status, "check-failed");
+    assert.equal(git(origin, "rev-parse", "main"), base);
+    assert.match(lines.at(-1), /so nothing was pushed; land again/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

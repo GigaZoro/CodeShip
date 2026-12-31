@@ -8,7 +8,13 @@ import * as NodeURL from "node:url";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { checkoutCache, copyCache, recordedGroups, replayedChecks } from "./cache-records.ts";
+import {
+  checkoutCache,
+  copyCache,
+  recordedGroups,
+  replayedChecks,
+  saysReplayed,
+} from "./cache-records.ts";
 import { EDITED_TEST, TEST_GROUP_RUNNER } from "./cached-tests.ts";
 import {
   cachedOutputs,
@@ -143,7 +149,7 @@ describe("replayedChecks", () => {
 
 describe("checkoutCache", () => {
   it.effect(
-    "holds the passes of one epoch, which a copy still replays and another epoch does not",
+    "holds the passes of one epoch, which a run says it replays, a copy still has and another epoch does not",
     () =>
       Effect.gen(function* () {
         const checkout = NodeFS.realpathSync(yield* tempDirectoryIn(tracedTempDir()));
@@ -192,7 +198,7 @@ describe("checkoutCache", () => {
             replayedChecks(vp(cache, "--dry-run", "--json", ...args)),
           ).pipe(Effect.map((checks) => checks.flat()));
         const cache = checkoutCache(checkout, "one");
-        for (const args of plans) vp(cache, ...args);
+        for (const args of plans) assert.isFalse(saysReplayed(vp(cache, ...args)));
         const everything = [
           "packages/acp#typecheck",
           "packages/acp-registry#typecheck",
@@ -200,7 +206,14 @@ describe("checkoutCache", () => {
         ];
         assert.sameMembers(yield* replayed(cache), everything);
         assert.deepStrictEqual(yield* replayed(checkoutCache(checkout, "two")), []);
+        for (const args of plans) assert.isTrue(saysReplayed(vp(cache, ...args)));
+        // One task replayed beside one that ran.
+        write("packages/acp/check.mjs", "// edited");
+        assert.isTrue(saysReplayed(vp(cache, ...plans[0]!)));
+        write("check.mjs", "// edited");
+        assert.isFalse(saysReplayed(vp(cache, ...plans[1]!)));
 
+        for (const args of plans) vp(cache, ...args);
         const copy = NodePath.join(checkout, "copy");
         yield* copyCache(cache, copy);
         assert.sameMembers(yield* replayed(copy), everything);

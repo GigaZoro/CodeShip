@@ -5761,15 +5761,19 @@ async function runLanding(
               let speculativeReused = false;
               let speculativeWindows = null;
               let candidatePublished = false;
+              // Its Windows result holds even where a comparison retired the local pass during the wait.
+              const reuseSpeculative = ({ windowsResult }) => {
+                speculativeWindows = windowsResult;
+                speculativeReused = landingPassed(tipTree, base);
+                if (speculativeReused) record.note({ speculativeReused: true });
+              };
               if (rebasedUnderTurn && specTask && specTask.candidate === base) {
                 const activeSpec = specTask;
                 if (activeSpec.passed && activeSpec.settled && activeSpec.specTree === tipTree) {
                   specTask = null;
                   await activeSpec.promise;
                   if (signal.aborted) return lostTurn();
-                  speculativeReused = true;
-                  speculativeWindows = activeSpec.windowsResult;
-                  record.note({ speculativeReused: true });
+                  reuseSpeculative(activeSpec);
                 } else if (
                   !activeSpec.settled &&
                   activeSpec.checkingStarted &&
@@ -5807,13 +5811,12 @@ async function runLanding(
                     clearFailedCheckRecord();
                     return syncDuringTurn;
                   }
-                  speculativeReused =
+                  if (
                     activeSpec.passed &&
                     activeSpec.candidate === base &&
-                    activeSpec.specTree === tipTree;
-                  if (speculativeReused) {
-                    speculativeWindows = activeSpec.windowsResult;
-                    record.note({ speculativeReused: true });
+                    activeSpec.specTree === tipTree
+                  ) {
+                    reuseSpeculative(activeSpec);
                   }
                 } else {
                   await stopSpeculative(
@@ -5836,13 +5839,10 @@ async function runLanding(
               turnLocalController = new AbortController();
               if (syncDuringTurn) turnLocalController.abort();
               const turnLocalSignal = AbortSignal.any([signal, turnLocalController.signal]);
-              if (
-                turnWinPlan.run ||
-                Boolean(finalize) ||
-                (rebasedUnderTurn && !speculativeReused)
-              ) {
-                ensureTurnSyncWatch();
-              }
+              // A comparison can retire a pass at any time, one from before the wait on an unchanged base included.
+              const checkNeeded = () =>
+                (rebasedUnderTurn && !speculativeReused) || !landingPassed(tipTree, base);
+              if (turnWinPlan.run || Boolean(finalize) || checkNeeded()) ensureTurnSyncWatch();
               if (turnWinPlan.run) {
                 const controller = new AbortController();
                 turnWinController = controller;
@@ -5865,15 +5865,16 @@ async function runLanding(
                 turnWinResult = turnWinPlan.result;
                 if (!windowsCheckPassed(turnWinResult)) turnLocalController.abort();
               }
-              if (
-                !candidatePublished &&
-                ((rebasedUnderTurn && !speculativeReused) ||
-                  Boolean(finalize) ||
-                  Boolean(turnWinPromise)) &&
-                !turnLocalSignal.aborted
-              ) {
+              const publishTip = () => {
+                if (candidatePublished) return;
                 publishCandidate(tip);
                 candidatePublished = true;
+              };
+              if (
+                (checkNeeded() || Boolean(finalize) || Boolean(turnWinPromise)) &&
+                !turnLocalSignal.aborted
+              ) {
+                publishTip();
                 if (signal.aborted) return lostTurn();
               }
               const verifyUnchanged = async (expectedTip, expectedBase) => {
@@ -5889,6 +5890,30 @@ async function runLanding(
                   return { status: "base-moved", expected: expectedBase, actual: currentBase };
                 }
                 return null;
+              };
+              // Answers what ends the landing, or null when the tip passed or a stopped check has its reason elsewhere.
+              const checkTip = async () => {
+                ensureTurnSyncWatch();
+                publishTip();
+                if (signal.aborted) return lostTurn();
+                const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                progress("check", Infinity);
+                const passed = await checkOnce("underTurn", tipTree, base, () =>
+                  record.time("underTurnCheck", () =>
+                    checkUnderTurn(turn, base, budget, turnLocalSignal),
+                  ),
+                );
+                if (signal.aborted) return lostTurn();
+                if (syncDuringTurn) {
+                  clearFailedCheckRecord();
+                  return syncDuringTurn;
+                }
+                if (turnLocalSignal.aborted) return null;
+                if (!passed) {
+                  turnWinController?.abort(new WindowsRunUnwanted());
+                  return { status: "check-failed" };
+                }
+                return verifyUnchanged(tip, base);
               };
               if (finalize && !turnLocalSignal.aborted) {
                 const finalizedTip = tip;
@@ -5932,27 +5957,9 @@ async function runLanding(
                   if (drift) return drift;
                 }
               }
-              if (rebasedUnderTurn && !speculativeReused && !turnLocalSignal.aborted) {
-                const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
-                progress("check", Infinity);
-                const passed = await checkOnce("underTurn", tipTree, base, () =>
-                  record.time("underTurnCheck", () =>
-                    checkUnderTurn(turn, base, budget, turnLocalSignal),
-                  ),
-                );
-                if (signal.aborted) return lostTurn();
-                if (syncDuringTurn) {
-                  clearFailedCheckRecord();
-                  return syncDuringTurn;
-                }
-                if (!turnLocalSignal.aborted) {
-                  if (!passed) {
-                    turnWinController?.abort(new WindowsRunUnwanted());
-                    return { status: "check-failed" };
-                  }
-                  const drift = await verifyUnchanged(tip, base);
-                  if (drift) return drift;
-                }
+              if (checkNeeded() && !turnLocalSignal.aborted) {
+                const ended = await checkTip();
+                if (ended) return ended;
               } else if (rebasedUnderTurn && speculativeReused && !finalize) {
                 const drift = await verifyUnchanged(tip, base);
                 if (drift) return drift;
@@ -5979,12 +5986,22 @@ async function runLanding(
                   windowsCheck: turnWinResult,
                 };
               }
+              if (!landingPassed(tipTree, base)) {
+                const ended = await checkTip();
+                if (ended) return ended;
+              }
               await stopSyncWatchTurn();
               const heldAtPush = await checkSyncLeaseUnderTurn(base, signal);
               if (signal.aborted) return lostTurn();
               if (heldAtPush) return heldAtPush;
               const moved = movedFrom(tip);
               if (moved) return moved;
+              if (!landingPassed(tipTree, base)) {
+                report(
+                  "landing: the check of this code replayed cached passes that a comparison found wrong just before the push, so nothing was pushed; land again",
+                );
+                return { status: "check-failed" };
+              }
               try {
                 if (!(await record.time("push", () => pushMain(branch, tip, base))))
                   return lostTurn();

@@ -99,10 +99,11 @@ import {
   type UncachedResult,
 } from "./lib/cache-audit.ts";
 import {
-  CANARY_DIRECTORY,
   CANARY_TEST,
+  canaryInputs,
   compareCachedPasses,
   runCacheCanary,
+  type UncachedAttempt,
 } from "./lib/compare-cached-passes.ts";
 import {
   checkoutCache,
@@ -110,6 +111,7 @@ import {
   listedCheckouts,
   recordedGroups,
   replayedChecks,
+  saysReplayed,
 } from "./lib/cache-records.ts";
 import { changedWebScenarios, isComparedForScenarios } from "./lib/changed-scenarios.ts";
 import {
@@ -2452,8 +2454,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const remaining = new Set(groups.keys());
   const completed: Array<string> = [];
   const reported = new Map<string, { readonly file: string; readonly name: string }>();
-  // What each group came to, by Vite+'s summaries. One without an entry never ran to its end.
+  // What each group that ran to its end came to, by Vite+'s summaries.
   const outcomes = new Map<string, Pick<UncachedResult, "outcome" | "failing">>();
+  // The files each group had named as failing when something stopped it, which no later attempt answers for.
+  const interrupted = new Map<string, ReadonlySet<string>>();
   const passing = { outcome: "passed", failing: [] } as const;
   // Each group's latest result: replayed from the cache or run.
   const replayed = new Map<string, boolean>();
@@ -2561,12 +2565,20 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     } else {
       output += failures.cleanedOutput;
     }
-    for (const [task, exitCode] of failedExits) {
-      const files = groups.get(task)!;
+    const ended = new Set(
+      tasks.flatMap(({ task_name: task, result }) => {
+        const exitCode = result.Spawned?.outcome.Failed?.exit_code;
+        const completed = exitCode === undefined ? taskEnd(result) : isResultExit(exitCode);
+        return completed && reachedEnd.has(task) ? [task] : [];
+      }),
+    );
+    for (const [task, files] of groups) {
       const failing = files.filter((file) => named.some((test) => test.file === file));
-      // One that something stopped after its first failures says nothing of the checks it had left.
-      const completed = isResultExit(exitCode) && reachedEnd.has(task);
-      outcomes.set(task, { outcome: completed ? "failed" : "unsettled", failing });
+      if (ended.has(task)) {
+        if (failedExits.has(task)) outcomes.set(task, { outcome: "failed", failing });
+      } else if (failing.length > 0) {
+        interrupted.set(task, new Set([...(interrupted.get(task) ?? []), ...failing]));
+      }
       if (rejected.has(task) && failing.length === 0) {
         yield* Console.log(`FAIL: ${files.join(", ")}`);
       }
@@ -2614,10 +2626,13 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     ok,
     output,
     cache: { hits, misses: replayed.size - hits },
-    results: [...groups].map(([task, files]): UncachedResult => ({
-      checks: files,
-      ...(outcomes.get(task) ?? { outcome: "unsettled", failing: [] }),
-    })),
+    results: [...groups].map(([task, files]): UncachedResult => {
+      const ended = outcomes.get(task);
+      const failing = [...(interrupted.get(task) ?? [])];
+      return ended?.outcome === "failed" || (ended !== undefined && failing.length === 0)
+        ? { checks: files, ...ended }
+        : { checks: files, outcome: "unsettled", failing };
+    }),
     failures: [...reported.values()],
   };
 });
@@ -2903,6 +2918,17 @@ const checkoutStateChanges = (before: CheckoutState, after: CheckoutState) => {
   });
   return files.length > 0 ? files : ["the checked tree's modes, link targets or gitlinks"];
 };
+
+/** What else the checks read besides the checked files: what Git ignores, and the install. */
+interface GeneratedInputs {
+  readonly ignored: ReadonlyMap<string, string>;
+  readonly install: string;
+}
+
+const generatedChanges = (before: GeneratedInputs, after: GeneratedInputs) => [
+  ...differingFiles(before.ignored, after.ignored),
+  ...(before.install === after.install ? [] : ["node_modules install"]),
+];
 
 const testInputChanges = (before: TestInputs, after: TestInputs) => {
   const sources = differingFiles(before.sources, after.sources);
@@ -3234,12 +3260,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
     return false;
   });
-  // `replayed` names the audit's epoch whose passes the run could replay, which the pass rests on.
-  const recordCheckedPass = Effect.fnUntraced(function* (
-    replayed: string | undefined,
-    run?: CheckedRun,
-  ) {
-    const epoch = replayed ?? null;
+  // `epoch` names the audit's epoch whose passes the run replayed, which its own pass rests on; null without any.
+  const recordCheckedPass = Effect.fnUntraced(function* (epoch: string | null, run?: CheckedRun) {
     yield* Effect.try({
       try: () => recordPass(root, tree, base, { epoch, ...run }),
       catch: (cause) =>
@@ -3256,7 +3278,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   });
   const recordPassWithoutTests = Effect.gen(function* () {
     if (!(yield* treeUnchanged)) return false;
-    return yield* recordCheckedPass(undefined);
+    return yield* recordCheckedPass(null);
   });
 
   // The files the checked tree changes, as a commit of the checkout under Git's own settings would
@@ -3463,8 +3485,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // Every pass this run replays or records for later ones belongs to one epoch of the audit, so a comparison that
   // finds wrong passes retires all of them by changing it, whichever run still writes them.
   const epoch = recorded.audit?.epoch;
-  const replayed = trusted ? epoch : undefined;
-  const staticPasses = replayed === undefined ? undefined : checkoutCache(root, replayed);
+  const replayable = trusted ? epoch : undefined;
+  // A pass whose edits the cache can miss is wrong for whoever replays it, so then none is recorded either.
+  const publishable = recorded.audit?.distrusted === undefined ? epoch : undefined;
+  const staticPasses = replayable === undefined ? undefined : checkoutCache(root, replayable);
   if (staticPasses !== undefined && !input.audit) {
     yield* keepOnlyCache(staticPasses).pipe(
       Effect.catch((error) =>
@@ -3484,6 +3508,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     cached,
     (entry) => trusted && !input.audit && suspended.size === 0 && entry.key === key,
   );
+
+  // The epoch of the first pass that a step replays. A run that replays none did all its checks itself, so no later
+  // finding about recorded passes reaches it.
+  let restsOn: string | null = null;
+  const noteReplayed = () => {
+    restsOn = epoch ?? "none";
+  };
 
   // `fs.exists` fails where a file stands in for a directory on the path.
   const isFile = (file: string) =>
@@ -3820,7 +3851,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return {
       name,
       run: (_slots: number, collect: (chunk: string) => void) =>
-        spawnVp(spawner, platform, cached, root, { VITE_CACHE_PATH: staticPasses }, collect),
+        spawnVp(spawner, platform, cached, root, { VITE_CACHE_PATH: staticPasses }, collect).pipe(
+          Effect.tap(({ output }) =>
+            Effect.sync(() => {
+              if (saysReplayed(output)) noteReplayed();
+            }),
+          ),
+        ),
     };
   };
   const isolatedCommand = (name: string, args: ReadonlyArray<string>) => ({
@@ -3945,11 +3982,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       provideTests(
         Effect.gen(function* () {
           const { serverChains, groupsAtOnce, workers } = shareTestSlots(slots, testGroups);
-          // A pass whose edits the cache can miss is wrong for whoever replays it, so then none is recorded either.
           const shared =
-            epoch === undefined || recorded.audit?.distrusted !== undefined
-              ? undefined
-              : { epoch, replay: trusted };
+            publishable === undefined ? undefined : { epoch: publishable, replay: trusted };
           const tests = yield* openTests(workers, shared);
           const {
             results: _,
@@ -3973,6 +4007,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             { landing, failFast },
           );
           const { changed, publishFailures, publishMillis } = yield* tests.finish;
+          if (result.cache.hits > 0) noteReplayed();
           metrics.onTestCache({ ...result.cache, publishMs: Math.round(publishMillis) });
           const { tests: slowTests, cleanedOutput: withoutSlow } = extractSlowPassingTests(
             result.output,
@@ -4017,6 +4052,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   if (input.audit) {
     const cachedTasks = [licenses, ...knip, ...typechecks];
+    const changedForTests = new Set<string>();
     // Neither run reads or fills a cache another run uses: its passes answer the cached ones and replace none.
     const uncached = Effect.fn("checkChanged.uncachedRun")(function* (
       tasks: typeof cachedTasks,
@@ -4049,7 +4085,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         outcome: ends.get(check) ?? "unsettled",
         failing: [],
       }));
-      if (files.length === 0) return taskResults;
+      if (files.length === 0) return { results: taskResults } satisfies UncachedAttempt;
       const request = {
         files,
         groupSize: CHANGED_TEST_GROUP_SIZE,
@@ -4057,8 +4093,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         groups,
       };
       const share = countTestGroups(request, root, platform);
-      let groupResults: ReadonlyArray<UncachedResult> | undefined;
-      let problem = "its tests ran into their time limit";
+      let groupResults: ReadonlyArray<UncachedResult> = [];
+      let stopped: string | undefined = "its tests ran into their time limit";
       const step: Step<never> = {
         name: `test (${files.length} files, uncached)`,
         run: (slots, collect) =>
@@ -4072,14 +4108,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
                 ...result
               } = yield* runTests(tests, { ...request, serverChains }, groupsAtOnce, collect, {});
               const { changed } = yield* tests.finish;
-              if (changed.length === 0) groupResults = results;
-              else problem = `its test inputs changed: ${changed.join(", ")}`;
-              return { ...result, note: discardedTestsNote(changed) };
+              for (const change of changed) changedForTests.add(change);
+              groupResults = results;
+              stopped = undefined;
+              return { ...result, note: changed.length > 0 ? discardedTestsNote(changed) : [] };
             }),
           ).pipe(
             Effect.catch((error) => {
-              problem = String(error);
-              return Effect.succeed({ ok: false, output: problem });
+              stopped = String(error);
+              return Effect.succeed({ ok: false, output: stopped });
             }),
           ),
         workers: share.server + share.other,
@@ -4088,8 +4125,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         timeoutSeconds: explicitTimeout ? testStepMaxSeconds : AUDIT_TEST_SECONDS,
       };
       yield* runSteps([step], stepOptions);
-      if (groupResults === undefined) return yield* Effect.fail(problem);
-      return [...taskResults, ...groupResults];
+      return { results: [...taskResults, ...groupResults], stopped } satisfies UncachedAttempt;
     });
     const checkouts = yield* git(root, ["worktree", "list", "--porcelain", "-z"]).pipe(
       Effect.map((listed) => listedCheckouts(listed.toString())),
@@ -4165,20 +4201,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     const canary = provideTests(
       Effect.gen(function* () {
         const tests = yield* openTests(1);
-        const directory = inRoot(CANARY_DIRECTORY);
-        // A folder left behind changes the listing the tests' cached passes were recorded with.
-        const parent = path.dirname(directory);
-        const made = (yield* fs.exists(parent)) ? directory : parent;
-        yield* Effect.addFinalizer(() =>
-          fs
-            .remove(made, { recursive: true, force: true })
-            .pipe(
-              Effect.catch((error) => Console.warn(`Could not remove ${made}: ${error.message}`)),
-            ),
-        );
-        yield* fs.makeDirectory(directory, { recursive: true });
         return yield* runCacheCanary(
-          (input, content) => fs.writeFileString(path.join(directory, `${input}.txt`), content),
+          yield* canaryInputs(root),
           // An edited input fails the test on purpose, so its group ends there and reports nothing.
           runTests(tests, { files: [CANARY_TEST], groupSize: 1, uncached: [] }, 1, () => {}, {
             failFast: true,
@@ -4197,7 +4221,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         );
       }),
     );
-    return yield* compareCachedPasses(cacheDirectory, yield* gitCommit(root, "HEAD"), {
+    const commit = yield* gitCommit(root, "HEAD");
+    return yield* compareCachedPasses(cacheDirectory, commit, {
       canary,
       claims: (epoch) => provideTests(claimed(epoch)),
       everything: uncached(cachedTasks, vitestTests),
@@ -4214,9 +4239,17 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           groups,
         );
       },
-      unchanged: Effect.gen(function* () {
+      changed: Effect.gen(function* () {
+        const head = yield* gitCommit(root, "HEAD");
         const after = yield* fingerprints(base);
-        return after.source === before.source && (yield* treeUnchanged);
+        const edited = differingFiles(before.bytes, after.bytes);
+        const sameFiles = after.source === before.source && after.tree === tree;
+        return [
+          ...changedForTests,
+          ...(head === commit ? [] : [`HEAD, now ${head.slice(0, 12)}`]),
+          ...(edited.length === 0 && !sameFiles ? ["the checked tree"] : edited),
+          ...generatedChanges(before, after),
+        ];
       }),
     });
   }
@@ -4316,6 +4349,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       : shard === undefined && Option.isSome(previousPass)
         ? steps.filter((step) => step === testStep)
         : steps;
+  if (shard === undefined && Option.isSome(previousPass)) noteReplayed();
   const results = yield* runSteps(stepsToRun, stepOptions);
   const checkedRun = results.find((result) => result.checkedRun)?.checkedRun;
 
@@ -4383,7 +4417,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     // The tests ran again, and the previous run's summary cannot say what they reported now.
     if (reported.length > 0) yield* Console.log(["\nTests of this run", ...reported].join("\n"));
     if (slotWaitLine !== undefined) yield* Console.log(slotWaitLine);
-    return yield* recordCheckedPass(replayed, checkedRun);
+    return yield* recordCheckedPass(restsOn, checkedRun);
   }
   yield* Console.log(`\n${[...summary, ...(slotWaitLine ? [slotWaitLine] : [])].join("\n")}`);
   if (after.source !== before.source) {
@@ -4417,7 +4451,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   }
   // The cache key was read after the install, so it can hold a file the checks never selected.
   if (!(yield* treeUnchanged)) return false;
-  if (shard !== undefined) return yield* passStands(replayed ?? null);
+  if (shard !== undefined) return yield* passStands(restsOn);
   if (after.inputs !== before.inputs) {
     // A reused pass ran only the test step, so no other check saw the new files.
     if (Option.isSome(previousPass)) {
@@ -4426,16 +4460,17 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       );
       return false;
     }
-    const changedIgnored = [...new Set([...before.ignored.keys(), ...after.ignored.keys()])]
-      .filter((file) => before.ignored.get(file) !== after.ignored.get(file))
-      .sort();
-    if (before.install !== after.install) changedIgnored.push("node_modules install");
+    const changedIgnored = generatedChanges(before, after);
     const detail =
       changedIgnored.length > 0
         ? ` (${changedIgnored.slice(0, CHANGED_PATHS_SHOWN).join(", ")}${changedIgnored.length > CHANGED_PATHS_SHOWN ? `, and ${changedIgnored.length - CHANGED_PATHS_SHOWN} more` : ""})`
         : "";
     yield* Console.log(`  pass not cached: generated files changed during the run${detail}`);
-    return yield* recordCheckedPass(replayed, checkedRun);
+    return yield* recordCheckedPass(restsOn, checkedRun);
+  }
+  // Whoever reads the summary runs none of these checks, so it holds only what each check's own record may.
+  if (publishable === undefined || suspended.size > 0) {
+    return yield* recordCheckedPass(restsOn, checkedRun);
   }
   // Write then rename, so a concurrent run never reads half a file.
   const temp = `${cachePath}.${process.pid}`;
@@ -4444,7 +4479,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     yield* fs.writeFileString(temp, yield* encodeCacheEntry({ key, summary }));
     yield* fs.rename(temp, cachePath);
   }).pipe(Effect.catch((error) => Console.warn(`  pass not cached: ${error.message}`)));
-  return yield* recordCheckedPass(replayed, checkedRun);
+  return yield* recordCheckedPass(restsOn, checkedRun);
 }, Effect.scoped);
 
 const checkChanged = Effect.fn("checkChanged")(function* (input: {

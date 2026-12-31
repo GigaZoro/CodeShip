@@ -3,6 +3,7 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 
+const { recordPass } = require("./check-changed-receipt.cjs");
 const kit = require("./landing-turn.api.testkit.cjs");
 const {
   LEASE_REF,
@@ -188,7 +189,7 @@ test("landing tests take the landing API from the test kit, bound to its limits"
 
 test("production land waits for a sync lease by default while the test kit returns sync-lease immediately", async () => {
   assert.ok(SYNC_WAIT_MAX_MS > 0);
-  const { root, origin, clone, commit } = setup();
+  const { root, origin, git, clone, commit } = setup();
   try {
     const sync = clone("sync");
     const lander = clone("lander");
@@ -228,7 +229,10 @@ test("production land waits for a sync lease by default while the test kit retur
           releaseSyncLease({ cwd: sync, remote: origin, upstream, run: "sync run" });
         }
       },
-      check: () => true,
+      check: (_turn, base, _budget, directory) => {
+        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
+        return true;
+      },
       report: () => {},
     });
     assert.equal(prodResult.status, "landed");

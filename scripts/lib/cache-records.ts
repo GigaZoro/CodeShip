@@ -2,6 +2,7 @@
 // Reads which passes the check caches hold, for the comparison with uncached runs.
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeUtil from "node:util";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -63,6 +64,16 @@ export const replayedChecks = Effect.fn("cacheAudit.replayedChecks")(function* (
     )
     .map(([check]) => check);
 });
+
+/**
+ * Whether a `vp run` printed that it answered a task from the cache. The count of a run with several tasks says "cache
+ * hit" also when it had none; anything else that says so counts, since a replayed pass taken for a run is never
+ * retired.
+ */
+export const saysReplayed = (output: string) =>
+  NodeUtil.stripVTControlCharacters(output)
+    .replaceAll(/\b0\/\d+ cache hit/g, "")
+    .includes("cache hit");
 
 /** Reads the fields a key is made of: little-endian numbers, and texts behind their length. */
 function keyFields(key: Uint8Array) {

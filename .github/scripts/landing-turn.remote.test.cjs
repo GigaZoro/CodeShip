@@ -515,15 +515,6 @@ async function workstationReview(t, scenario = "") {
   const { root, remote, cwd, host, source } = repo;
   const reads = simulateReviewLink({ root, cwd, host, source, scenario });
 
-  // The simulated check must issue the real tree/base receipt that the hook consumes.
-  fs.writeFileSync(
-    path.join(root, "remote-bin", "vp"),
-    `#!/bin/sh
-if [ "$1 $2" = "run check:changed" ]; then
-  exec node -e 'require("./.github/scripts/check-changed-receipt.cjs").recordPass(process.cwd(), ...process.argv.slice(1), { epoch: null })' "$(git rev-parse HEAD^{tree})" "$3"
-fi
-`,
-  );
   const logs = [];
   t.mock.method(console, "log", (line) => logs.push(String(line)));
   const submit = async () => {
