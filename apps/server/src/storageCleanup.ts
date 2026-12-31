@@ -389,6 +389,30 @@ function familyMemberSettled(
   );
 }
 
+function latestRunEnded(thread: OrchestrationV2ThreadShell) {
+  return (
+    thread.latestRunId !== null &&
+    thread.latestRunCompletedAt != null &&
+    thread.activityRunStatus == null &&
+    (thread.status === "completed" ||
+      thread.status === "failed" ||
+      thread.status === "cancelled" ||
+      thread.status === "interrupted") &&
+    (thread.latestUserMessageAt === null ||
+      !DateTime.isGreaterThan(thread.latestUserMessageAt, thread.latestRunCompletedAt))
+  );
+}
+
+// A cut-off run may be retried while its chat is open. Settling the chat afterwards closes it.
+function latestRunFinished(
+  thread: OrchestrationV2ThreadShell,
+  owner: Parameters<typeof familyMemberSettled>[1] = thread,
+) {
+  return (
+    latestRunEnded(thread) && (thread.status === "completed" || familyMemberSettled(thread, owner))
+  );
+}
+
 function worktreeSettlementChain(
   thread: OrchestrationV2ThreadShell,
   byId: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>,
@@ -548,9 +572,11 @@ export const familyDelegateResultConsumed = Effect.fn(
       FROM orchestration_v2_projection_runs child_run
       JOIN orchestration_v2_projection_subagents t
         ON t.subagent_id = coalesce(json_extract(child_run.payload_json, '$.delegatedTaskId'), ${originalTaskId})
-      WHERE child_run.run_id = ${childRunId} AND child_run.thread_id = ${child.id} AND child_run.status = 'completed'
+      WHERE child_run.run_id = ${childRunId} AND child_run.thread_id = ${child.id}
+        AND child_run.status IN ('completed','failed','cancelled','interrupted')
         AND t.thread_id = ${parentId} AND t.child_thread_id = child_run.thread_id
-        AND t.origin = 'app_owned' AND t.status = 'completed' AND child_run.completed_at <= t.completed_at
+        AND t.origin = 'app_owned' AND t.status IN ('completed','failed','cancelled','interrupted')
+        AND child_run.completed_at <= t.completed_at
         AND EXISTS (
           SELECT 1 FROM orchestration_v2_projection_context_transfers result
           WHERE result.source_thread_id = child_run.thread_id AND result.target_thread_id = t.thread_id
@@ -1759,9 +1785,7 @@ const make = Effect.gen(function* () {
                   : state === "local" || state === "parked"
                     ? !live
                       ? "The checkout or its branch could not be verified."
-                      : !thread.latestRunId ||
-                          thread.status !== "completed" ||
-                          thread.latestRunCompletedAt == null
+                      : !latestRunFinished(thread)
                         ? "The most recent run has not completed."
                         : null
                     : (row?.holdReason ?? null);
@@ -1929,49 +1953,36 @@ const make = Effect.gen(function* () {
   const finishedSupersedingRun = (
     owner: OrchestrationV2ThreadShell,
     approved: ReleaseRequest["runId"],
-  ) =>
-    owner.latestRunId !== null &&
-    owner.latestRunId !== approved &&
-    owner.latestRunCompletedAt != null &&
-    owner.activityRunStatus == null &&
-    (owner.status === "completed" ||
-      owner.status === "failed" ||
-      owner.status === "cancelled" ||
-      owner.status === "interrupted") &&
-    (owner.latestUserMessageAt === null ||
-      !DateTime.isGreaterThan(owner.latestUserMessageAt, owner.latestRunCompletedAt))
-      ? owner.latestRunId
-      : null;
+  ) => (owner.latestRunId !== approved && latestRunEnded(owner) ? owner.latestRunId : null);
 
   const deliveryHold = Effect.fn("StorageCleanup.deliveryHold")(function* (
     shell: OrchestrationV2ThreadShell,
+    owner: Parameters<typeof familyMemberSettled>[1],
     request: ReleaseRequest,
   ) {
     if (
       shell.latestRunId !== request.runId ||
-      shell.status !== "completed" ||
-      shell.latestRunCompletedAt == null ||
-      shell.activityRunStatus != null ||
+      !latestRunEnded(shell) ||
       shell.queueHeld ||
       shell.blockedOnThreadWait ||
       shell.hasActionableProposedPlan ||
       shell.goal?.status === "active" ||
       shell.pinnedAt != null ||
       (shell.pendingGuestMessageCount ?? 0) > 0 ||
-      shell.pullRequests?.some((link) => link.watch !== undefined) ||
-      (shell.latestUserMessageAt !== null &&
-        DateTime.isGreaterThan(shell.latestUserMessageAt, shell.latestRunCompletedAt))
+      shell.pullRequests?.some((link) => link.watch !== undefined)
     )
       return "requested run has unfinished work or was superseded";
+    if (!latestRunFinished(shell, owner))
+      return `last run ended ${shell.status} and its thread is not settled`;
     if (request.family) {
       const changed = yield* sql`
         SELECT 1 WHERE NOT EXISTS (
           SELECT 1 FROM (SELECT run_id, status FROM orchestration_v2_projection_runs
             WHERE thread_id = ${shell.id} ORDER BY ordinal DESC LIMIT 1)
-          WHERE run_id = ${request.runId} AND status = 'completed'
+          WHERE run_id = ${request.runId} AND status IN ('completed','failed','cancelled','interrupted')
         )
       `.pipe(NodeSqliteClient.readOnly);
-      if (changed.length) return "latest family run changed or did not complete";
+      if (changed.length) return "latest family run changed or did not finish";
     }
     if (shell.delegatedFrom && !(yield* peerReceivedResult(sql, shell, request.runId)))
       return peerResultHold;
@@ -3110,7 +3121,7 @@ const make = Effect.gen(function* () {
                       ? (family?.find((member) => member.threadId === parent.id)?.runId ?? null)
                       : null,
                   )
-                : yield* deliveryHold(current, {
+                : yield* deliveryHold(current, thread, {
                     ...release.request,
                     runId: approved?.runId ?? release.request.runId,
                   });

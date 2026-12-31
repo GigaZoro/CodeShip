@@ -1172,7 +1172,7 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   ),
 }).pipe(
   Command.withDescription(
-    "Hand a disposable checkout to this server after its external owners and claims have released it. Queues removal after this run finishes.",
+    "Hand a disposable checkout to this server after its external owners and claims have released it. Queues removal after this run finishes. A run that failed, was cancelled or was interrupted counts once its thread is settled.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {

@@ -325,7 +325,7 @@ const releaseCliFixture = Effect.gen(function* () {
     CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
     CREATE TABLE orchestration_v2_projection_runs (
-      thread_id TEXT, run_id TEXT, ordinal INTEGER);
+      thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT);
   `);
   const bind = (id: string, spelling: string, parentId: string | null = null, archived = false) => {
     const lineage = {
@@ -342,7 +342,9 @@ const releaseCliFixture = Effect.gen(function* () {
         worktreePath: spelling,
       }),
     );
-    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?, ?, 1)").run(id, id + "-run");
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_runs VALUES(?, ?, 1, 'completed', '2026-01-01T00:00:00Z')",
+    ).run(id, id + "-run");
   };
   const release = (id: string, spelling: string, ...flags: string[]) =>
     Command.runWith(threadCommand, { version: "0.0.0" })([

@@ -3002,7 +3002,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
       cwd,
       detail,
     });
-  const { rows, nativeSubagents } = yield* Effect.acquireUseRelease(
+  const { rows, nativeSubagents, cutOff } = yield* Effect.acquireUseRelease(
     Effect.try({
       try: () => new NodeSqlite.DatabaseSync(database, { readOnly: true }),
       catch: releaseIoError("open database", database),
@@ -3041,6 +3041,21 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
         const matchingPaths = yield* encodeCheckoutPaths(
           matches.filter((spelling) => spelling !== null),
         );
+        // A run that was cut off can still be retried until its thread is settled, so the server
+        // would hold this request for as long as the thread stays open.
+        const cutOff = yield* Effect.try({
+          try: () =>
+            db
+              .prepare(`
+        SELECT r.status FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+        WHERE r.run_id = ? AND r.thread_id = ? AND r.status IN ('failed','cancelled','interrupted')
+          AND NOT coalesce(json_extract(t.payload_json, '$.settledOverride') = 'settled'
+            AND julianday(json_extract(t.payload_json, '$.settledAt')) >= julianday(r.completed_at), 0)
+      `)
+              .get(runId, threadId),
+          catch: releaseIoError("read requested run", database),
+        });
         const rows = yield* Effect.try({
           try: () =>
             db
@@ -3077,17 +3092,23 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
             nativeSubagents.set(childId, subagentRows);
           }
         }
-        return { rows, nativeSubagents };
+        return { rows, nativeSubagents, cutOff };
       }),
     (db) => Effect.sync(() => db.close()),
   );
   if (rows.length === 0)
     return yield* hold("No thread in this server owns the requested checkout.");
   const linkedOwner = rows.some((row) => row.linkedOwner === 1);
+  const unsettled = cutOff
+    ? hold(
+        `This run ended ${String(cutOff.status)} and its thread is not settled. Settle the thread, then release the checkout again.`,
+      )
+    : null;
   if (rows.length === 1) {
     const sole = rows[0]!;
     if (sole.threadId !== threadId || sole.runId !== runId || sole.branch !== branch)
       return yield* hold("Only the current owner can release its checkout and run.");
+    if (unsettled) return yield* unsettled;
     return { family: undefined, linkedOwner };
   }
   const membersById = new Map(rows.map((row) => [row.threadId, row]));
@@ -3148,6 +3169,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   ) {
     return yield* hold("Only the root of the exact checkout family can release its current run.");
   }
+  if (unsettled) return yield* unsettled;
   return { family, linkedOwner };
 });
 

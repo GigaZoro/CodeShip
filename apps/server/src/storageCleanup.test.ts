@@ -4624,6 +4624,18 @@ it.effect("requires the approved child's result and a completed parent run that 
     yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json =
       json_set(payload_json, '$.completionDelivery.resultFingerprint', ${resultFingerprint("Done")})`;
     expect(yield* consumed()).toBe(true);
+    for (const status of ["failed", "cancelled", "interrupted"]) {
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = ${status} WHERE run_id = ${run}`;
+      yield* sql`UPDATE orchestration_v2_projection_subagents SET status = ${status}`;
+      expect(yield* consumed(), status).toBe(true);
+      yield* sql`UPDATE orchestration_v2_projection_context_transfers SET status = 'pending'`;
+      expect(yield* consumed(), `${status}, not handed over`).toBe(false);
+      yield* sql`UPDATE orchestration_v2_projection_context_transfers SET status = 'consumed'`;
+    }
+    yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = ${run}`;
+    expect(yield* consumed()).toBe(false);
+    yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = ${run}`;
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'completed'`;
     yield* sql`UPDATE orchestration_v2_projection_subagents SET completed_at = ${later}`;
     expect(yield* consumed()).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_subagents SET completed_at = ${now}, updated_at = ${now}`;
@@ -5742,6 +5754,133 @@ it.effect.each(["helper", "own command", "command of another chat"] as const)(
     ),
 );
 
+it.effect.each(["failed", "cancelled", "interrupted"] as const)(
+  "a last run that ended %s releases its checkout only once its chat was settled after it",
+  (status) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const runId = RunId.make("cut-run");
+        const settled = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status,
+          latestRunId: runId,
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          settledOverride: "settled",
+          settledReason: "agent",
+          settledAt: at(-DAY_MS),
+        });
+        const endedAt = DateTime.formatIso(at(-2 * DAY_MS));
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${runId}, ${settled.id}, 1, 'test', ${status}, ${endedAt}, ${endedAt}, '{}')`;
+        fixture.setThreads([settled]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: settled.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const release = fixture.service.runNow.pipe(
+          Effect.map((report) => report.entries.find((row) => row.threadId === settled.id)),
+        );
+        const open = { settledOverride: null, settledReason: null, settledAt: null } as const;
+        const kept: ReadonlyArray<readonly [string, Partial<OrchestrationV2ThreadShell>]> = [
+          ["open", open],
+          ["reopened", { ...open, settledOverride: "active", unsettledAt: at(-DAY_MS) }],
+          ["settled before the run ended", { settledAt: at(-3 * DAY_MS) }],
+          ["parked, so it resumes", { settledReason: "parked" }],
+          ["pinned", { pinnedAt: at(-DAY_MS) }],
+          ["holding a queued message", { queueHeld: true }],
+          ["waiting for another chat", { blockedOnThreadWait: true }],
+          ["asked again after the run", { latestUserMessageAt: at(-DAY_MS) }],
+          [
+            "open with a usage-limit retry ahead",
+            {
+              ...open,
+              status: "failed",
+              lastErrorClass: "usage_limit",
+              usageLimitResetAt: DateTime.formatIso(at(DAY_MS)),
+            },
+          ],
+        ];
+        for (const [reason, change] of kept) {
+          fixture.setThreads([{ ...settled, ...change }]);
+          const entry = yield* release;
+          expect(entry?.outcome, `${reason}: ${entry?.reason}`).toBe("kept");
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        }
+        fixture.setThreads([{ ...settled, ...open }]);
+        expect((yield* release)?.reason).toBe(
+          `Last run ended ${status} and its thread is not settled`,
+        );
+
+        fixture.setThreads([settled]);
+        yield* sql`INSERT INTO orchestration_v2_effect_outbox ${sql.insert({
+          effect_id: "restart",
+          command_id: "restart",
+          thread_id: settled.id,
+          effect_type: "provider-runtime.continue",
+          payload_json: "{}",
+          status: "pending",
+          available_at: endedAt,
+          created_at: endedAt,
+          updated_at: endedAt,
+        })}`;
+        expect((yield* release)?.reason).toContain("durable effect is pending");
+        yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE effect_id = 'restart'`;
+
+        const entry = yield* release;
+        expect(entry?.outcome, entry?.reason).toBe("removed");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.effect("a cut-off helper of a linked machine waits for the launcher's own decision", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fixture = yield* cleanupFixture(undefined, true);
+      fixture.disable();
+      const runId = RunId.make("cut-run");
+      const helper = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "cancelled",
+        latestRunId: runId,
+        latestRunCompletedAt: at(-2 * DAY_MS),
+        settledOverride: "settled",
+        settledReason: "agent",
+        settledAt: at(-DAY_MS),
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("launcher"),
+          threadId: ThreadId.make("launcher-thread"),
+          title: "Launcher",
+        },
+      });
+      fixture.setThreads([helper]);
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: helper.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
+        outcome: "kept",
+        reason: expect.stringContaining("launching peer has not confirmed"),
+      });
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+    }),
+  ),
+);
+
 it.live("releases the bound family only after every member settles and delivers", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -5803,7 +5942,7 @@ it.live("releases the bound family only after every member settles and delivers"
       );
       yield* recordParentRead;
       for (const changed of [
-        { ...child, status: "failed" as const },
+        { ...child, status: "failed" as const, settledAt: at(-3 * DAY_MS) },
         { ...child, latestRunId: RunId.make("another-run"), latestUserMessageAt: at(0) },
         { ...child, settledAt: null },
       ]) {

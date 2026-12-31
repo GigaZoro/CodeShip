@@ -1538,7 +1538,8 @@ const checkoutFamilyDatabase = (fixture: { root: string; checkout: string }) =>
           run_id TEXT PRIMARY KEY,
           thread_id TEXT NOT NULL,
           ordinal INTEGER NOT NULL,
-          status TEXT NOT NULL
+          status TEXT NOT NULL,
+          completed_at TEXT
         );
         CREATE TABLE orchestration_v2_projection_subagents (
           subagent_id TEXT PRIMARY KEY,
@@ -1718,6 +1719,48 @@ it.live(
       family.setStatus("subagent:workflow", "completed", "2026-12-08T19:00:00.000Z");
       family.addRun("run:workflow:1", workflowId);
       expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each(["alone", "with a helper"] as const)(
+  "refuses to release a cut-off run while its thread is open, and queues it once settled (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const family = yield* checkoutFamilyDatabase(fixture);
+      if (kind === "with a helper") {
+        family.addThread("helper", familyOwnerId);
+        family.addRun("run:helper:1", "helper");
+      }
+      const settle = (payload: object) =>
+        family.db
+          .prepare(
+            `UPDATE orchestration_v2_projection_threads SET payload_json = json_patch(payload_json, ?) WHERE thread_id = ?`,
+          )
+          .run(JSON.stringify(payload), familyOwnerId);
+      const store = yield* WorktreeOwnershipStore;
+      for (const status of ["failed", "cancelled", "interrupted"]) {
+        family.db
+          .prepare(
+            `UPDATE orchestration_v2_projection_runs SET status = ?, completed_at = '2026-12-08T19:00:00.000Z' WHERE run_id = ?`,
+          )
+          .run(status, familyOwnerRunId);
+        for (const open of [
+          { settledOverride: null, settledAt: null },
+          { settledOverride: "active", settledAt: null },
+          { settledOverride: "settled", settledAt: "2026-12-08T18:00:00.000Z" },
+        ]) {
+          settle(open);
+          expect(failureText(yield* Effect.flip(family.queue()))).toContain(
+            `This run ended ${status} and its thread is not settled. Settle the thread, then release the checkout again.`,
+          );
+        }
+        expect((yield* store.getWorkspace(fixture.checkout))?.requestJson ?? null).toBeNull();
+        settle({ settledOverride: "settled", settledAt: "2026-12-08T20:00:00.000Z" });
+        yield* family.queue();
+        expect((yield* readQueuedRequest(fixture.checkout)).runId).toBe(familyOwnerRunId);
+        yield* store.withdrawRelease({ worktreePath: fixture.checkout });
+      }
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 

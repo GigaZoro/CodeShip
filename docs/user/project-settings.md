@@ -845,6 +845,10 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
+A run that failed, was cancelled or was interrupted may still be retried while its chat is
+open, so the command refuses to release its checkout. Settle the chat first. The run then
+counts as finished, and every other check still applies.
+
 Run `t3 thread release-queue` on the server machine to see pending requests and their last
 known hold reasons. Requests pending for at least 24 hours are marked stale. Use `--json`
 for scripting.
