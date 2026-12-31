@@ -382,34 +382,43 @@ it.effect("retries an undelivered run again a minute after it fails again", () =
 );
 
 it.effect(
-  "waits on a driver-specific reachability probe before retrying a catalog-unavailable run",
+  "waits on each account's own reachability probe before retrying its catalog-unavailable run",
   () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);
-      const antigravityId = ProviderInstanceId.make("antigravity_personal");
-      const driverOnline = yield* Ref.make(false);
-      const antigravityProbe = {
-        hosts: ["daily-cloudcode-pa.googleapis.com"],
-        environment: { HTTPS_PROXY: "http://proxy.example.com:3128" },
-      };
+      // Both accounts use the same host, each through its own proxy.
+      const account = (name: string, answers: boolean[]) => ({
+        instanceId: ProviderInstanceId.make(`antigravity_${name}`),
+        probe: {
+          hosts: ["daily-cloudcode-pa.googleapis.com"],
+          environment: { HTTPS_PROXY: `http://${name}.example.com:3128` },
+        },
+        answers,
+      });
+      const personal = account("personal", [false, true]);
+      const work = account("work", [true]);
+      const accounts = [personal, work];
       const probes = yield* Queue.unbounded<{
         readonly hosts: ReadonlyArray<string>;
         readonly environment: NodeJS.ProcessEnv;
       }>();
       const retried = yield* Queue.unbounded<string>();
-      const candidate = stopped(
-        {
-          ...failedRun({
-            id: "run:ag-cat",
-            userMessageId: "m:user",
-            ranMs: 0,
-            failedAgoMs: 5 * 60_000,
-          }),
-          providerInstanceId: antigravityId,
-          modelSelection: { instanceId: antigravityId, model: "gemini-4-neon" },
-        },
-        { undelivered: true, overloaded: true },
+      const candidates = accounts.map(({ instanceId }) =>
+        stopped(
+          {
+            ...failedRun({
+              id: `run:${instanceId}`,
+              userMessageId: "m:user",
+              ranMs: 0,
+              failedAgoMs: 5 * 60_000,
+            }),
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gemini-4-neon" },
+          },
+          { undelivered: true, overloaded: true },
+        ),
       );
+      const delivered = new Set<RunId>();
       const layer = NetworkRecoveryWorker.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
@@ -418,27 +427,27 @@ it.effect(
             Layer.succeed(NetworkProbe, Effect.succeed(true)),
             Layer.succeed(DriverNetworkProbe, (hosts, environment) =>
               Queue.offer(probes, { hosts, environment }).pipe(
-                Effect.andThen(Ref.get(driverOnline)),
+                Effect.as(
+                  accounts.find(({ probe }) => probe.environment === environment)!.answers.shift()!,
+                ),
               ),
             ),
             Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
               getInstance: (id) =>
-                Effect.succeed(
-                  id === antigravityId
-                    ? ({
-                        reachabilityProbe: antigravityProbe,
-                      } as never)
-                    : undefined,
-                ),
+                Effect.succeed({
+                  reachabilityProbe: accounts.find(({ instanceId }) => instanceId === id)!.probe,
+                } as never),
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getNetworkRecoveryCandidates: () =>
-                Queue.size(retried).pipe(Effect.map((count) => (count === 0 ? [candidate] : []))),
+                Effect.sync(() => candidates.filter(({ run }) => !delivered.has(run.id))),
             }),
             Layer.mock(ThreadManagement.ThreadManagementService)({}),
             Layer.mock(ThreadLaunch.ThreadLaunchService)({
-              retryPreparation: (input) =>
-                Queue.offer(retried, input.commandId).pipe(Effect.as({} as never)),
+              retryPreparation: (input) => {
+                delivered.add(input.runId);
+                return Queue.offer(retried, input.commandId).pipe(Effect.as({} as never));
+              },
             }),
             Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
             Layer.mock(ServerSettings.ServerSettingsService)({
@@ -449,12 +458,12 @@ it.effect(
         ),
       );
       yield* Effect.gen(function* () {
-        assert.deepEqual(yield* Queue.take(probes), antigravityProbe);
-        assert.equal(yield* Queue.size(retried), 0);
-        yield* Ref.set(driverOnline, true);
+        assert.deepEqual(yield* Queue.take(probes), personal.probe);
         yield* TestClock.adjust("30 seconds");
-        assert.deepEqual(yield* Queue.take(probes), antigravityProbe);
-        assert.equal(yield* Queue.take(retried), "overload-retry-run:1:run:ag-cat");
+        assert.deepEqual(yield* Queue.take(probes), work.probe);
+        assert.equal(yield* Queue.take(retried), "overload-retry-run:1:run:antigravity_work");
+        assert.deepEqual(yield* Queue.take(probes), personal.probe);
+        assert.equal(yield* Queue.take(retried), "overload-retry-run:1:run:antigravity_personal");
       }).pipe(Effect.provide(layer));
     }),
 );

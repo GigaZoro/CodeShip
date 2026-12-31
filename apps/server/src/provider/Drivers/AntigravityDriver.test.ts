@@ -30,11 +30,13 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -95,6 +97,8 @@ const blockedCredentialKeys = new Set([
   "GOOGLE_GENAI_USE_VERTEXAI",
 ]);
 
+/** The saved sign-in of the code login, and by default of the account in use. */
+const SAVED_SIGN_IN = encodeAntigravityCliToken("saved-login");
 const USAGE_JSON = JSON.stringify({
   status: "SUCCESS",
   command: {
@@ -184,8 +188,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       [
         "#!/bin/sh",
         `if [ "$1" = usage ]; then printf '%s\\n' ${shellQuote(USAGE_JSON)}; exit 0; fi`,
-        // The code sign-in prints its link, reads the code and stops.
-        `case "$*" in *--login) printf '%s\\n' ${shellQuote(CODE_LOGIN_URL)}; read -r _; exit 0;; esac`,
+        // The code sign-in prints its link, reads the code, saves the sign-in and stops.
+        `case "$*" in *--login) printf '%s\\n' ${shellQuote(CODE_LOGIN_URL)}; read -r _`,
+        `printf '%s' ${shellQuote(SAVED_SIGN_IN)} > "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"; exit 0;; esac`,
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
           : []),
@@ -225,15 +230,17 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     selected: AntigravityInstallation.AntigravityExecutable;
     failResolution: boolean;
     beforeAcquire: Effect.Effect<void>;
+    beforeRelease: (version: string | null) => Effect.Effect<void>;
     googleAnswers: boolean;
   } = {
     selected: first,
     failResolution: false,
     beforeAcquire: Effect.void,
+    beforeRelease: () => Effect.void,
     googleAnswers: false,
   };
   const saveSignIn = Effect.fn("AntigravityDriverTest.saveSignIn")(function* (
-    contents = encodeAntigravityCliToken("saved-login"),
+    contents = SAVED_SIGN_IN,
     file = "antigravity-oauth-token",
   ) {
     const directory = path.join(activeProfile, "antigravity-acp");
@@ -257,6 +264,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     handle: ChildProcessSpawner.ChildProcessHandle;
   }> = [];
 
+  const usageReads = yield* Semaphore.make(1);
   const layerInstallation = Layer.mock(AntigravityInstallation.AntigravityInstallation)({
     managedDirectory: root,
     compatibility: (version) =>
@@ -269,7 +277,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       ),
     latestVersion: Effect.succeed("1.5.3"),
     upgrade: (version) => Effect.sync(() => void installedUpdates.push(version)),
-    withQuotaProbePermit: (effect) => effect,
+    withQuotaProbePermit: usageReads.withPermit,
     resolve: () =>
       Effect.gen(function* () {
         if (controls.failResolution) {
@@ -295,9 +303,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         }
         const selected = controls.selected;
         yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            releases.push(selected.version);
-          }),
+          Effect.suspend(() => controls.beforeRelease(selected.version)).pipe(
+            Effect.andThen(Effect.sync(() => releases.push(selected.version))),
+          ),
         );
         return selected;
       }),
@@ -365,10 +373,29 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     if (!(yield* fs.exists(requestLog))) return [];
     return yield* Effect.forEach(readFinishedLines(requestLog), (line) => decodeRequest(line));
   });
+  /** Signs in anew with a code, and returns how that ended. */
+  const signIn = Effect.fn("AntigravityDriverTest.signIn")(function* () {
+    const auth = instance.auth!;
+    const owner = "antigravity-new-login";
+    const phase = (...phases: ReadonlyArray<ProviderAuthState["phase"]>) =>
+      auth.subscribe(owner).pipe(
+        Stream.map((state) => state.phase),
+        Stream.filter((current) => phases.includes(current)),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+    const { flowId } = yield* auth.start(owner);
+    yield* phase("waiting");
+    yield* auth.respond!(owner, {
+      instanceId,
+      flowId: flowId!,
+      interactionId: flowId!,
+      response: { type: "credentials", values: { code: "4/0Ab-code" } },
+    });
+    return yield* phase("succeeded", "failed");
+  });
+  // A usage read runs in the background and removes its temp folder after its process has ended.
   const assertClosed = Effect.gen(function* () {
-    // A usage read runs in the background and removes its temp folder after its process has ended.
-    if (launches.some((launch) => launch.args[0] === "usage"))
-      yield* instance.snapshot.refreshUsage!;
     for (const launch of launches) {
       yield* launch.handle.exitCode.pipe(Effect.ignore);
       expect(yield* launch.handle.isRunning).toBe(false);
@@ -379,7 +406,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       }
       if (launch.tempDirectory) expect(yield* fs.exists(launch.tempDirectory)).toBe(false);
     }
-  });
+  }).pipe(usageReads.withPermit);
   return {
     instance,
     refresh,
@@ -395,6 +422,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     second,
     signedOut,
     saveSignIn,
+    signIn,
+    usageReads,
     controls,
     acquisitions,
     releases,
@@ -973,6 +1002,8 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const h = yield* makeHarness();
         yield* h.saveSignIn();
         yield* h.refresh();
+        // A usage read that ends between the two refusals would clear the first one.
+        yield* h.instance.snapshot.refreshUsage!;
         const before = yield* h.instance.snapshot.getSnapshot;
         h.controls.googleAnswers = true;
         h.controls.selected = yield* h.makeExecutable("runtime refused", { asksForBrowser: true });
@@ -1010,27 +1041,67 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         h.controls.selected = yield* h.makeExecutable("runtime new login", {
           asksForBrowser: true,
         });
-        const auth = h.instance.auth!;
-        const owner = "antigravity-new-login";
-        const inPhase = (phase: ProviderAuthState["phase"]) =>
-          auth.subscribe(owner).pipe(
-            Stream.filter((state) => state.phase === phase),
-            Stream.runHead,
-          );
-        const { flowId } = yield* auth.start(owner);
-        yield* inPhase("waiting");
-        yield* auth.respond!(owner, {
-          instanceId: h.instance.instanceId,
-          flowId: flowId!,
-          interactionId: flowId!,
-          response: { type: "credentials", values: { code: "4/0Ab-code" } },
-        });
-        yield* inPhase("failed");
+        expect(yield* h.signIn()).toBe("failed");
         const after = yield* h.instance.snapshot.getSnapshot;
         expect(after.auth).toEqual(before.auth);
         expect(after.models).toEqual(before.models);
         yield* h.assertClosed;
       }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "keeps a new account when a model refresh of the account before it ends later",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const refused = yield* h.makeExecutable("runtime no login", { asksForBrowser: true });
+        const ending = yield* Deferred.make<void>();
+        const mayEnd = yield* Deferred.make<void>();
+        h.controls.selected = refused;
+        h.controls.beforeRelease = (version) =>
+          version === refused.version
+            ? Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(mayEnd)))
+            : Effect.void;
+        const refresh = yield* h.refresh().pipe(Effect.flip, Effect.forkScoped);
+        yield* Deferred.await(ending);
+        h.controls.selected = h.first;
+        expect(yield* h.signIn()).toBe("succeeded");
+        const signedIn = yield* h.instance.snapshot.getSnapshot;
+        expect(signedIn.auth.status).toBe("authenticated");
+        yield* Deferred.succeed(mayEnd, undefined);
+        expect((yield* Fiber.join(refresh)).detail).toContain("Sign in to Antigravity");
+        const after = yield* h.instance.snapshot.getSnapshot;
+        expect(after.auth).toEqual(signedIn.auth);
+        expect(after.models).toEqual(signedIn.models);
+        yield* h.assertClosed;
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)("counts no refusal from before a new sign-in", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      yield* h.saveSignIn();
+      yield* h.refresh();
+      h.controls.googleAnswers = true;
+      const refused = yield* h.makeExecutable("runtime refused", { asksForBrowser: true });
+      const refusedOnce = Effect.gen(function* () {
+        h.controls.selected = refused;
+        expect((yield* h.refresh().pipe(Effect.flip)).detail).toContain(
+          "could not check its Google sign-in",
+        );
+      });
+      // A usage read that works would clear the refusal too.
+      yield* h.usageReads.withPermit(
+        Effect.gen(function* () {
+          yield* refusedOnce;
+          h.controls.selected = h.first;
+          expect(yield* h.signIn()).toBe("succeeded");
+          yield* refusedOnce;
+        }),
+      );
+      expect((yield* h.instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
+      yield* h.assertClosed;
+    }),
   );
 
   describe.skipIf(windowsHost)("without a saved sign-in to renew", () => {

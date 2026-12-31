@@ -25,10 +25,10 @@ const makeCheck = Effect.gen(function* () {
   return {
     begin: provide(check.attempt({})).pipe(
       Effect.map((attempt) => ({
-        accepted: attempt.accepted,
         refused: (token: string | undefined) => provide(attempt.refused(token)),
       })),
     ),
+    accepted: check.accepted,
     pass: (ms: number) => {
       now += ms;
     },
@@ -56,7 +56,7 @@ it.effect("counts overlapping attempts once, and starts again after a sign-in th
     const overlapping = yield* check.begin;
     expect(yield* first.refused("login")).toBe(false);
     expect(yield* overlapping.refused("login")).toBe(false);
-    yield* (yield* check.begin).accepted;
+    yield* check.accepted;
     expect(yield* (yield* check.begin).refused("login")).toBe(false);
     expect(yield* (yield* check.begin).refused("another login")).toBe(false);
   }).pipe(Effect.scoped),

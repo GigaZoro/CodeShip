@@ -24,6 +24,11 @@ export const makeAntigravitySignInCheck = Effect.gen(function* () {
   const canReach = yield* DriverNetworkProbe;
   let counted: { readonly refreshToken: string } | undefined;
 
+  /** The saved sign-in works, or a new one has just replaced it. */
+  const accepted = Effect.sync(() => {
+    counted = undefined;
+  });
+
   /** Watches one use of the saved sign-in, by a process with `environment`, until the scope closes. */
   const attempt = Effect.fn("AntigravitySignInCheck.attempt")(function* (
     environment: NodeJS.ProcessEnv,
@@ -31,9 +36,6 @@ export const makeAntigravitySignInCheck = Effect.gen(function* () {
     const earlier = counted;
     const wait = yield* watchWait;
     return {
-      accepted: Effect.sync(() => {
-        counted = undefined;
-      }),
       /** Whether the runtime's request to sign in means that this sign-in no longer works. */
       refused: Effect.fn("AntigravitySignInCheck.refused")(function* (
         refreshToken: string | undefined,
@@ -55,7 +57,7 @@ export const makeAntigravitySignInCheck = Effect.gen(function* () {
       }),
     };
   });
-  return { attempt };
+  return { attempt, accepted };
 });
 
 export type AntigravitySignInCheck = Effect.Success<typeof makeAntigravitySignInCheck>;

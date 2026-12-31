@@ -513,7 +513,7 @@ export const AntigravityDriver: ProviderDriver<
               : Effect.void,
           ),
         );
-        yield* signIn.accepted;
+        yield* signInCheck.accepted;
         return result;
       }, Effect.scoped);
       return {
@@ -704,7 +704,8 @@ export const AntigravityDriver: ProviderDriver<
         : {}),
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>
-        Effect.suspend(() => provider.onSignedIn).pipe(
+        signInCheck.accepted.pipe(
+          Effect.andThen(Effect.suspend(() => provider.onSignedIn)),
           Effect.andThen(publishCatalog(started, runtime)),
           Effect.asVoid,
         ),
@@ -918,9 +919,6 @@ export const AntigravityDriver: ProviderDriver<
             }),
           ),
       }),
-      Effect.tapError((cause) =>
-        isAntigravitySignInRequiredError(cause) ? provider.onAuthRequired : Effect.void,
-      ),
       Effect.mapError((cause) =>
         cause._tag === "ProviderDriverError"
           ? cause

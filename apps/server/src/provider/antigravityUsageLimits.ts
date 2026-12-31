@@ -374,7 +374,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     );
     if (Number(exitCode) === 0) {
       const limits = antigravityUsageOutputToLimits(stdout.text, checkedAt);
-      if (!limits.unavailable) yield* signIn.accepted;
+      if (!limits.unavailable) yield* input.signInCheck.accepted;
       return limits;
     }
     if (/please sign in/i.test(stderr.text)) {
