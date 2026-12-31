@@ -59,6 +59,7 @@ import {
 } from "../../../../../.github/scripts/git-limits.cjs";
 import { makeFixtureDirectory } from "../../testUtils/fixtureDirectory.ts";
 import {
+  OrchestratorAutoRouteUnavailableError,
   OrchestratorCommandRejectedError,
   OrchestratorDispatchError,
   OrchestratorProjectionError,
@@ -3304,6 +3305,89 @@ it.effect(
     );
   },
 );
+
+it.effect("a model pick Auto refuses leaves the chat's intent unchanged too (AB#21592)", () => {
+  const commands: Array<unknown> = [];
+  const detail = "Auto offers claude-opus-5-6 on claude, but not claude-sonnet-5-5.";
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+
+    const pick = (quotaAwareAuto: boolean) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: {
+            threadId: "auto-thread",
+            intent: "research",
+            modelSelection: {
+              instanceId: "claude",
+              model: "claude-sonnet-5-5",
+              ...(quotaAwareAuto ? { quotaAwareAuto } : {}),
+            },
+          },
+        })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+    expect(declaredFailure(yield* pick(true))).toMatchObject({
+      code: "auto_mode_unavailable",
+      message: detail,
+    });
+    expect(commands).toEqual([]);
+
+    // Auto has no say over an exact pin.
+    expect((yield* pick(false)).isError).toBe(false);
+    expect(commands).toContainEqual(
+      expect.objectContaining({
+        type: "thread.model-selection.set",
+        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5" },
+      }),
+    );
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getProjectThreadRecords: ({ threadId }) =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId: "project",
+                  tags: ["Brainstorm"],
+                  providerInstanceId: "claude",
+                  modelSelection: {
+                    instanceId: "claude",
+                    model: "claude-opus-5-6",
+                    quotaAwareAuto: true,
+                  },
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  deletedAt: null,
+                },
+              } as never),
+            checkAutoPick: ({ commandId, modelSelection }) =>
+              modelSelection.quotaAwareAuto
+                ? Effect.fail(new OrchestratorAutoRouteUnavailableError({ commandId, detail }))
+                : Effect.void,
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: 7, storedEvents: [] };
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {

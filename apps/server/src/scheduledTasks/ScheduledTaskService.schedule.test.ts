@@ -4475,6 +4475,7 @@ it.effect.each([
   { name: "AB#12057 readmits a one-time task", scenario: "once" },
   { name: "AB#12057 checks the bound owner", scenario: "bound" },
   { name: "keeps the assignment of a bound research thread", scenario: "research" },
+  { name: "AB#21592 checks a waiting task without starting a provider", scenario: "recheck" },
   { name: "AB#12057 rejects excluded routes", scenario: "excluded" },
   { name: "AB#12057 refreshes stale inventory", scenario: "refresh" },
   { name: "keeps scheduled Auto routing quota-aware", scenario: "auto" },
@@ -4872,6 +4873,38 @@ it.effect.each([
             Stream.runHead,
             Effect.forkChild,
           );
+
+        if (scenario === "recheck") {
+          const until = "2026-11-10T18:00:00.000Z";
+          const accounts = yield* AccountRouting.AccountRouting;
+          using _limits = vi.spyOn(accounts, "scheduledRunBlock").mockReturnValue(
+            Effect.succeed({
+              driver: ProviderDriverKind.make("claudeAgent"),
+              until,
+              accounts: [claudeA],
+            }),
+          );
+          using owners = vi.spyOn(accounts, "routeStartedAuto");
+          const { task } = yield* service.upsert(
+            yield* historyTask("Wait for room", {
+              schedule: { type: "once", runAt: "2026-11-10T12:10:00.000Z" },
+              threadId: boundThreadId,
+              threadMode: "continue",
+              modelSelection: autoSelection,
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const skipped = yield* waitRuns(task.id, 1);
+          yield* TestClock.adjust("10 minutes");
+          yield* Fiber.join(skipped);
+          yield* PubSub.publish(snapshots, [
+            makeClaude(claudeB),
+            makeCodex(codex, "gpt-6.1-terra"),
+          ]);
+          yield* TestClock.adjust("1 minute");
+          expect(owners.mock.calls.map(([check]) => check.cachedModelsOnly)).toEqual([false, true]);
+          return;
+        }
 
         if (
           scenario === "excluded" ||

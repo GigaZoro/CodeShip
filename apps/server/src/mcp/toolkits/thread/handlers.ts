@@ -534,6 +534,15 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
                 ? thread.modelSelection.options
                 : undefined,
           });
+        // Dispatch checks the pick too, but only after the intent has changed.
+        if (modelSelection !== undefined && input.intent !== undefined)
+          yield* threads
+            .checkAutoPick({
+              commandId: yield* newCommandId(),
+              threadId: thread.id,
+              modelSelection,
+            })
+            .pipe(Effect.mapError(dispatchFailure));
         let sequence =
           input.intent === undefined
             ? undefined

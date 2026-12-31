@@ -113,6 +113,8 @@ export interface QuotaDestinationRequest {
   readonly workClass: AutoRouteDecision["workClass"];
   readonly background?: boolean;
   readonly requiredOptions?: ModelSelection["options"];
+  /** The ways to go on with a started chat, instead of `requiredOptions`. */
+  readonly continuation?: ReturnType<typeof AccountRouting.autoContinuationWays>;
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
   readonly role?: DelegatedTaskRole;
   readonly runtimeMode?: RuntimeMode;
@@ -239,9 +241,8 @@ export const layer = Layer.effect(
                 input.accepts(provider, selection)
             : input.accepts,
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
-          includeTierAlternatives:
-            input.routingConstraints?.capabilityTier !== undefined ||
-            input.routingConstraints?.minTier !== undefined,
+          ...(input.continuation === undefined ? {} : { continuation: input.continuation }),
+          includeTierAlternatives: AccountRouting.asksForTier(input.routingConstraints),
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
           ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
           cachedOnly,
@@ -336,7 +337,7 @@ export const layer = Layer.effect(
           return {
             ...chosen.decision,
             ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
-            ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
+            ...(chosen.requiredOptions?.length ? { requiredOptions: chosen.requiredOptions } : {}),
             ...(input.reviewOfInstanceId === undefined
               ? {}
               : { reviewOfInstanceId: input.reviewOfInstanceId }),
@@ -353,7 +354,13 @@ export const layer = Layer.effect(
             ? `Auto has no eligible route now. The earliest ${recovery.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs))}.`
             : chosen.limited !== undefined
               ? "Auto has no eligible route now. Every eligible provider is currently usage-limited and the next available time is unknown."
-              : "Auto has no eligible provider with verified funding for this workspace. The next available time is unknown.";
+              : `Auto has no eligible provider${
+                  chosen.exclusions.some(
+                    ({ reason }) => reason === "funding_unverified" || reason === "metered",
+                  )
+                    ? " with verified funding"
+                    : ""
+                } for this workspace. The next available time is unknown.`;
         return yield* new QuotaRouteUnavailable({
           message:
             message +
