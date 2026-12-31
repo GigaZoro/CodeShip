@@ -62,10 +62,13 @@ function setup() {
 }
 
 const savedAtom = Atom.make(false).pipe(Atom.keepAlive);
+const connectedAtom = Atom.make(true).pipe(Atom.keepAlive);
 
 vi.mock(import("../sidebar/useSidebarMachines"), () => ({
   useSidebarMachines: () => {
     const saved = useAtomValue(savedAtom);
+    const connected = useAtomValue(connectedAtom);
+    const isOffline = (id: EnvironmentId) => id === hostId || (id === pairingHostId && !connected);
     return [
       { environmentId: pairingHostId, label: "Desk" },
       ...(saved ? [vmLink] : []),
@@ -75,8 +78,8 @@ vi.mock(import("../sidebar/useSidebarMachines"), () => ({
       label,
       name: label,
       machineKind: "server" as const,
-      disconnected: environmentId === hostId,
-      availability: environmentId === hostId ? ("offline" as const) : ("live" as const),
+      disconnected: isOffline(environmentId),
+      availability: isOffline(environmentId) ? ("offline" as const) : ("live" as const),
       enabled: true,
       lastSeenAt: null,
     }));
@@ -126,8 +129,9 @@ vi.mock(import("~/state/peerLinks"), async (original) => {
     usePeerLinkHosts: () =>
       [
         ...(server.otherLinks.length ? [{ environmentId: hostId, label: "Other" }] : []),
-        { environmentId: pairingHostId, label: "Desk" },
+        ...(useAtomValue(connectedAtom) ? [{ environmentId: pairingHostId, label: "Desk" }] : []),
       ] as never,
+    useOffersLinkedEnvironments: () => true,
     peerLinkListsAtom: () => lists,
     peerLinkEnvironment: {
       ...actual.peerLinkEnvironment,
@@ -394,6 +398,27 @@ describe("LinkedEnvironmentsSettings", () => {
     }
     await expect.poll(() => flow.registry.get(names).waiting).toBe(false);
     expect(document.activeElement === button).toBe(true);
+  });
+
+  it("keeps the open list and its focus while the only saved machine reconnects", async () => {
+    using flow = pairing();
+    await using screen = await render(flow.strip);
+    const trigger = screen.getByRole("button", { name: /^Machines:/ });
+    await trigger.click();
+    const list = page.getByRole("dialog", { name: "Machines" });
+    const add = list.getByRole("button", { name: "Add to this app" });
+    await expect.element(add).toBeVisible();
+    (add.element() as HTMLElement).focus();
+
+    await act(() => flow.registry.set(connectedAtom, false));
+
+    await expect.element(add).not.toBeInTheDocument();
+    expect(list.elements()).toHaveLength(1);
+    expect(trigger.elements()).toHaveLength(1);
+    await expect.poll(() => list.element().contains(document.activeElement)).toBe(true);
+
+    await act(() => flow.registry.set(connectedAtom, true));
+    await expect.element(add).toBeVisible();
   });
 
   it.each([/^Machines:/, /^Fleet$/])(

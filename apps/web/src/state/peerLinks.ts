@@ -43,6 +43,11 @@ export const offersLinkedEnvironmentsAtom = Atom.family((environmentId: Environm
 
 const offersNoLinksAtom = Atom.make(false).pipe(Atom.withLabel("peer-links:offered:none"));
 
+export const useOffersLinkedEnvironments = (environmentId: EnvironmentId | null): boolean =>
+  useAtomValue(
+    environmentId === null ? offersNoLinksAtom : offersLinkedEnvironmentsAtom(environmentId),
+  );
+
 /**
  * The machines `environmentId` links to, by name, while it offers links, and none otherwise.
  * Its agents can read threads there, and so can a client allowed to read threads on it.
@@ -52,9 +57,7 @@ export function useLinkedEnvironments(
   environmentId: EnvironmentId | null,
   wanted?: EnvironmentId,
 ): ReadonlyMap<EnvironmentId, string> {
-  const offered = useAtomValue(
-    environmentId === null ? offersNoLinksAtom : offersLinkedEnvironmentsAtom(environmentId),
-  );
+  const offered = useOffersLinkedEnvironments(environmentId);
   const identities = useEnvironmentIdentities();
   const links = useEnvironmentQuery(
     offered && environmentId !== null

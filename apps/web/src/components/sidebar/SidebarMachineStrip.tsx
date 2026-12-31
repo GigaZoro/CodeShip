@@ -1,9 +1,9 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
-import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { AuthAccessReadScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
 import { useLiveRefresh } from "../../hooks/useLiveRefresh";
-import { peerLinkEnvironment, usePeerLinkHosts } from "../../state/peerLinks";
+import { peerLinkEnvironment, useOffersLinkedEnvironments } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 import { MachineBadge } from "../MachineBadge";
@@ -20,16 +20,15 @@ const FLEET_DESTINATION: SidebarNavDestination = "fleet";
 /**
  * The names query probes no machines. Only the open popover loads live links and resources.
  * Older hosts omit the presence hint and expired links have no live name. Leave the list
- * accessible unless the host has told us it has no stored links.
+ * accessible unless the host has told us it has no stored links. What the host last answered
+ * holds while it reconnects, so a dropped connection never closes a list someone is using.
  */
 export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
   const machines = useSidebarMachines();
-  const hosts = usePeerLinkHosts();
-  const hostId =
-    machines.length === 1
-      ? (hosts.find((host) => host.environmentId === machines[0]?.environmentId)?.environmentId ??
-        null)
-      : null;
+  const onlyMachineId = machines.length === 1 ? machines[0]!.environmentId : null;
+  const offersLinks = useOffersLinkedEnvironments(onlyMachineId);
+  const mayReadLinks = useEnvironmentScope(onlyMachineId, AuthAccessReadScope);
+  const hostId = offersLinks && mayReadLinks ? onlyMachineId : null;
   const mayReadNames = useEnvironmentScope(hostId, AuthOrchestrationReadScope);
   const names = useEnvironmentQuery(
     hostId && mayReadNames ? peerLinkEnvironment.names({ environmentId: hostId, input: {} }) : null,
