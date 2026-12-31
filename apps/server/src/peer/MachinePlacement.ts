@@ -53,6 +53,7 @@ import type * as HostResources from "../resourceTelemetry/HostResources.ts";
 import type * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type { ChangeRequestLink } from "@t3tools/source-control-core/shared/definition";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
@@ -1802,14 +1803,11 @@ const publishParentBranch = Effect.fn("MachinePlacement.publishParentBranch")(fu
   if (pushCurrentBranch === undefined) return false;
   const published = pushCurrentBranch(cwd, branch).pipe(
     Effect.andThen(isRevisionPushedAt(git, cwd, revision)),
-    Effect.timeoutOption(BRANCH_PUBLISH_TIMEOUT),
-    Effect.flatMap(
-      Option.match({
-        onNone: () =>
-          Effect.logWarning("machine-placement.branch-publish-timed-out").pipe(Effect.as(false)),
-        onSome: Effect.succeed,
-      }),
-    ),
+    timeoutProcessOrElse({
+      duration: BRANCH_PUBLISH_TIMEOUT,
+      orElse: () =>
+        Effect.logWarning("machine-placement.branch-publish-timed-out").pipe(Effect.as(false)),
+    }),
     Effect.tapCause((cause) =>
       Effect.logWarning("machine-placement.branch-publish-failed", { cause }),
     ),

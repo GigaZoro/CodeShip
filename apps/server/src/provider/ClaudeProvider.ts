@@ -884,7 +884,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     providerProbeEnvironment(resolvedEnvironment),
     cwd,
   ).pipe(
-    Effect.timeoutOption(
+    timeoutProcessOption(
       resolveProviderProbeTimeoutMs("claude", CLAUDE_VERSION_CHECK_TIMEOUT_MS, resolvedEnvironment),
     ),
     Effect.result,

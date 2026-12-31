@@ -378,6 +378,7 @@ import {
   makeSubagentConversationArtifacts,
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 export const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
 /** The query exited before the turn attached, so the prompt was never offered. */
@@ -2134,7 +2135,7 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
     input.method === "getSessionMessages"
       ? { maxStdoutBytes: Number.POSITIVE_INFINITY }
       : undefined,
-  ).pipe(Effect.timeout("30 seconds"));
+  ).pipe(timeoutProcess("30 seconds"));
   if (result.code !== 0) {
     return yield* new ClaudeAgentSdkQueryRunnerError({
       method: input.method,
@@ -2394,9 +2395,9 @@ export const layerQueryRunner: Layer.Layer<
           args: launch.args,
           environment: launch.env,
           cwd: launch.cwd,
+          timeout: "10 seconds",
         }).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.timeout("10 seconds"),
           Effect.mapError(accountRefused),
         );
         if (

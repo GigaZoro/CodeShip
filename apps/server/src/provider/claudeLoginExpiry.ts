@@ -14,6 +14,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { ClaudeSettings } from "@t3tools/contracts/settings";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import { claudeOAuthTokenExpiry } from "./claudeOAuthToken.ts";
 
 const KEYCHAIN_SERVICE = "Claude Code-credentials";
@@ -95,7 +96,7 @@ const readKeychainItem = Effect.fn("claudeLoginExpiry.readKeychainItem")(functio
     if (exitCode === 0) return Option.some(stdout);
     if (exitCode === KEYCHAIN_ITEM_NOT_FOUND) return Option.none<string>();
     return yield* new ClaudeKeychainRefusedError({ exitCode });
-  }).pipe(Effect.scoped, Effect.timeout(KEYCHAIN_READ_TIMEOUT_MS));
+  }).pipe(Effect.scoped, timeoutProcess(KEYCHAIN_READ_TIMEOUT_MS));
 });
 
 const readCredentialsFile = Effect.fn("claudeLoginExpiry.readCredentialsFile")(function* (

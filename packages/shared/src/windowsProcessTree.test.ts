@@ -199,7 +199,7 @@ describe("endingWindowsTrees stops a Windows tree", () => {
       );
       const scope = yield* Scope.make();
       yield* endingWindowsTrees(markWindowsJobSpawner(startsLate), "win32")
-        .spawn(ChildProcess.make("leader"))
+        .spawn(ChildProcess.make("leader", [], { forceKillAfter: "1 second" }))
         .pipe(Scope.provide(scope), timeoutProcessOption("1 hour"));
 
       const closing = yield* Effect.forkScoped(

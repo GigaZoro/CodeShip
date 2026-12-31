@@ -16,6 +16,7 @@ import { HttpClient } from "effect/http";
 import * as Schema from "effect/Schema";
 
 import { CLI_RELEASE_BASE_URL_ENV, matchesCliVersion } from "@t3tools/shared/cliRelease";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
@@ -1117,7 +1118,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         const run =
           "run" in entry
             ? entry.run.pipe(
-                Effect.timeoutOrElse({
+                timeoutProcessOrElse({
                   duration: entry.timeout ?? Duration.seconds(60),
                   orElse: () => Effect.fail(new BootServiceCommandError({ step: entry.step })),
                 }),

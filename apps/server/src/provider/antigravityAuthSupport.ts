@@ -23,6 +23,7 @@ import * as AcpErrors from "effect-acp/errors";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import { linkPath } from "./Drivers/ClaudeAccountHome.ts";
 import {
   antigravityUserSkillDirectories,
@@ -924,7 +925,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     }
   }).pipe(
     Effect.scoped,
-    Effect.timeoutOrElse({
+    timeoutProcessOrElse({
       duration: "30 seconds",
       orElse: () =>
         Effect.fail(authSupportError("Antigravity browser suppression verification timed out.")),

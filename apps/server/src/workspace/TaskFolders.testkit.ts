@@ -16,7 +16,6 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
@@ -188,7 +187,6 @@ export const layerTaskFoldersWithGit = (
         ).pipe(Layer.provide(VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)))),
       ),
     ),
-    Layer.provide(layerLiftedProcessDeadlines),
   );
 };
 

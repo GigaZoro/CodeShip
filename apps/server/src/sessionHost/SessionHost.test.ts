@@ -18,8 +18,8 @@ import * as Stream from "effect/Stream";
 import { compareIdentity, timeIdentity } from "../commandRunner/processIdentity.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
+import * as ProcessRunner from "../processRunner.ts";
 import { readProcessStartedAt } from "../serverRuntimeState.ts";
-import { layerLiftedProcessRunner } from "../testUtils/liftedProcessDeadlines.ts";
 import { readSelfProcessIdentity } from "./broker.ts";
 import { DetachedStdioHandle } from "./DetachedStdioHandle.ts";
 import {
@@ -768,9 +768,7 @@ describe("Detached session host broker identity", () => {
         const startedAt = yield* readProcessStartedAt(process.pid);
         assert.isDefined(startedAt);
         assert.equal(identity, timeIdentity(startedAt ?? 0));
-      }).pipe(
-        Effect.provide(layerLiftedProcessRunner.pipe(Layer.provideMerge(NodeServices.layer))),
-      ),
+      }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
   );
 });
 

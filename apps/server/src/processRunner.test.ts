@@ -30,6 +30,7 @@ import { isFifoHolderHeld, layerHeldProcessGroups } from "@t3tools/shared/proces
 import { hostHoldsProcessGroups } from "@t3tools/shared/testing/freedProcessGroups";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { createLineReader } from "@t3tools/shared/testing/lineReader";
+import { ProcessLimitsApply } from "@t3tools/shared/processDeadline";
 
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
@@ -314,7 +315,11 @@ describe("runProcess", () => {
       });
 
       expect(result.code).toBe(0);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(
+      Effect.provideService(ProcessLimitsApply, Effect.succeed(true)),
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+    ),
   );
 
   it.effect("writes stdin before waiting for exit", () =>

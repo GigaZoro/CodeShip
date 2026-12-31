@@ -399,11 +399,11 @@ export const makeClaudeMcpManagement = Effect.fn("makeClaudeMcpManagement")(func
         args,
         environment,
         cwd: options.cwd,
+        timeout: CLI_TIMEOUT,
       });
     },
     (effect, operation) =>
       effect.pipe(
-        Effect.timeout(CLI_TIMEOUT),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.mapError((cause) => failure(operation, undefined, cause)),
       ),

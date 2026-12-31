@@ -18,6 +18,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Hex from "effect/encoding/Hex";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 import * as ServerConfig from "../config.ts";
 
@@ -66,7 +67,7 @@ const commandOutput = Effect.fn("NativeAppIconResolver.commandOutput")(function*
         forceKillAfter: "1 second",
       }),
     )
-    .pipe(Effect.timeout(COMMAND_TIMEOUT));
+    .pipe(timeoutProcess(COMMAND_TIMEOUT));
 });
 
 const plistValue = Effect.fn("NativeAppIconResolver.plistValue")(function* (

@@ -1,5 +1,6 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -72,6 +73,8 @@ export const makeClaudeGuestSandbox = Effect.fn("ClaudeGuestSandbox.make")(funct
     args: ["--version"],
     environment: env,
     cwd: control,
+    // Without this answer there is no guest session, so a busy machine may take its time.
+    timeout: Duration.infinity,
   });
   // This release enforces the named permission profile and domain proxy together.
   if (version.code !== 0 || version.stdout.trim() !== "codex-cli 0.172.0")

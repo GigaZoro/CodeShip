@@ -93,6 +93,73 @@ describe("t3code/require-force-kill-under-deadline", () => {
   );
 
   rule.valid(
+    "ignores a timeout on a call that takes the output a command gave back",
+    `
+      export const page = Effect.gen(function* () {
+        return yield* http
+          .get(yield* spawner.string(ChildProcess.make("tool", [])))
+          .pipe(Effect.timeout(500));
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports a process still running that a call under a timeout takes",
+    `
+      export const output = Effect.gen(function* () {
+        return yield* collect(yield* spawner.spawn(ChildProcess.make("tool", []))).pipe(
+          Effect.timeout(500),
+        );
+      });
+    `,
+    (output) => assert.match(output, /forceKillAfter/),
+  );
+
+  rule.invalid(
+    "reports a process still running that yielding the command itself started",
+    `
+      export const output = Effect.gen(function* () {
+        return yield* collect(yield* ChildProcess.make("tool", [])).pipe(Effect.timeout(500));
+      });
+    `,
+    (output) => assert.match(output, /forceKillAfter/),
+  );
+
+  rule.invalid(
+    "reports a wait for a process whose start has a later step that keeps it",
+    `
+      export const output = Effect.gen(function* () {
+        const child = yield* spawner
+          .spawn(ChildProcess.make("tool", []))
+          .pipe(Effect.mapError(toSpawnError));
+        return yield* child.exitCode.pipe(Effect.timeout(500));
+      });
+    `,
+    (output) => assert.match(output, /forceKillAfter/),
+  );
+
+  rule.valid(
+    "ignores a timeout on a call that takes what a finished process gave back",
+    `
+      export const page = Effect.gen(function* () {
+        const code = yield* Effect.flatMap(
+          spawner.spawn(ChildProcess.make("tool", [])),
+          (child) => child.exitCode,
+        );
+        yield* send(code).pipe(Effect.timeout(500));
+        yield* send(
+          yield* spawner.spawn(ChildProcess.make("tool", [])).pipe(
+            Effect.flatMap((child) => child.exitCode),
+          ),
+        ).pipe(Effect.timeout(500));
+        yield* send(yield* collect(yield* spawner.spawn(ChildProcess.make("tool", [])))).pipe(
+          Effect.timeout(500),
+        );
+      });
+    `,
+  );
+
+  rule.valid(
     "allows options whose conditional spread sets forceKillAfter either way",
     `
       export const read = spawner
@@ -102,6 +169,24 @@ describe("t3code/require-force-kill-under-deadline", () => {
           }),
         )
         .pipe(Effect.timeout("5 seconds"));
+    `,
+  );
+
+  rule.invalid(
+    "reports a command under the server's own process deadline",
+    `
+      export const read = spawner
+        .string(ChildProcess.make("ps", ["-ax"], { stdin: "ignore" }))
+        .pipe(timeoutProcess("5 seconds"));
+    `,
+  );
+
+  rule.invalid(
+    "reports a command under that deadline from a namespace import",
+    `
+      export const read = spawner
+        .string(ChildProcess.make("ps", ["-ax"], { stdin: "ignore" }))
+        .pipe(ProcessDeadline.timeoutProcess("5 seconds"));
     `,
   );
 
@@ -261,6 +346,24 @@ describe("t3code/require-force-kill-under-deadline", () => {
         }),
         Effect.timeoutOption("5 seconds"),
       );
+    `,
+  );
+
+  rule.valid(
+    "allows a command with no deadline whose helper another call puts under a timeout",
+    `
+      const withSpan = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.withSpan("op"));
+      export const serve = withSpan(spawner.spawn(ChildProcess.make("t3", ["serve"])));
+      export const page = withSpan(http.get(url)).pipe(Effect.timeout("5 seconds"));
+    `,
+  );
+
+  rule.valid(
+    "allows a command given to a function whose deadline is around spawnAndCollect",
+    `
+      const run = (name: string, command: ChildProcess.Command) =>
+        spawnAndCollect(name, command).pipe(timeoutProcess("5 seconds"));
+      export const list = run("ps", ChildProcess.make("ps", ["-ax"]));
     `,
   );
 });
