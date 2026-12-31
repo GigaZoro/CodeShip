@@ -187,6 +187,15 @@ describe("pending launch", () => {
     });
   });
 
+  it("keeps repair eligibility on a pending memory wait", () => {
+    const runs = [
+      { ...launch, memoryAdmission: { ...waiting, repair: true as const } },
+      next,
+    ] as never;
+
+    expect(pendingMemoryWait(runs)).toEqual({ ...waiting, repair: true });
+  });
+
   it("does not repeat an admission for a start already cleared by the memory queue", () => {
     const runs = [
       { ...launch, memoryAdmission: { ...waiting, admittedAt: at("10:00:30") } },

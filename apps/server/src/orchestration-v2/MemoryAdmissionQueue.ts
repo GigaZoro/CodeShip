@@ -217,7 +217,10 @@ export const make = Effect.gen(function* () {
     const diskBlockedIds = new Set<RunId>();
     const waitingRepairs = waiting.filter((run) => run.memoryAdmission?.repair === true);
     const repairCandidates =
-      waitingRepairs.length > 0 ? waitingRepairs : repairRun !== null ? [repairRun] : [];
+      repairRun !== null && !waitingRepairs.some((run) => run.id === repairRun.id)
+        ? [...waitingRepairs, repairRun]
+        : waitingRepairs;
+    let recoveredToHealthy = false;
     if (repairCandidates.length > 0) {
       const blocked = new Map<ProjectId, string>();
       let eligibleRepair: OrchestrationV2Run | undefined;
@@ -235,11 +238,20 @@ export const make = Effect.gen(function* () {
         // so a drop below the hard floor immediately blocks admission.
         const liveShortage = yield* memory.shortage;
         if (liveShortage !== null) effectiveShortage = liveShortage;
+        else recoveredToHealthy = true;
         if (yield* admitQueuedRun(eligibleRepair, liveShortage, nowMs)) {
           if (liveShortage === null) return;
           admittedRepairRunId = eligibleRepair.id;
         }
       }
+    }
+    if (recoveredToHealthy) {
+      yield* due.record(
+        readVersion,
+        shortage.readAtMs + MemoryAdmission.SHORTAGE_RECHECK_MS,
+        nowMs,
+      );
+      return;
     }
     const toNotify =
       repairRun !== null && !waiting.some((run) => run.id === repairRun.id)

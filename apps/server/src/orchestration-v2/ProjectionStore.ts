@@ -9694,9 +9694,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const waiting = yield* Effect.forEach(waitingRows, (row) =>
           decodeRunPayload(row.payload_json),
         );
-        let nextRepair = waiting.find((run) => run.memoryAdmission?.repair === true) ?? null;
-        // Only query past the page cap when the first page filled without surfacing a queued repair.
-        if (offset === 0 && nextRepair === null && limit > 0 && waitingRows.length >= limit) {
+        let nextRepair =
+          waiting.find(
+            (run) => run.memoryAdmission?.repair === true && !run.memoryAdmission.diskFull,
+          ) ??
+          waiting.find((run) => run.memoryAdmission?.repair === true) ??
+          null;
+        // Only query past the page cap when the first page filled without surfacing an eligible queued repair.
+        if (
+          offset === 0 &&
+          (nextRepair === null || nextRepair.memoryAdmission?.diskFull === true) &&
+          limit > 0 &&
+          waitingRows.length >= limit
+        ) {
           const nextRepairRows = yield* sql<PayloadRow>`
             SELECT payload_json FROM orchestration_v2_projection_runs
             WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
@@ -9704,13 +9714,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND json_extract(payload_json, '$.memoryAdmission.waitingSince') IS NOT NULL
               AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NULL
               AND json_extract(payload_json, '$.memoryAdmission.repair') IN (1, 'true')
-            ORDER BY json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
+            ORDER BY CASE WHEN json_extract(payload_json, '$.memoryAdmission.diskFull') IN (1, 'true') THEN 1 ELSE 0 END,
+              json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
             LIMIT 1
           `;
-          nextRepair =
+          const candidate =
             nextRepairRows[0] === undefined
               ? null
               : yield* decodeRunPayload(nextRepairRows[0].payload_json);
+          if (candidate !== null && (nextRepair === null || !candidate.memoryAdmission?.diskFull)) {
+            nextRepair = candidate;
+          }
         }
         const admittedRows = yield* sql<{ readonly admitted: number }>`
           SELECT 1 AS admitted FROM orchestration_v2_projection_runs
