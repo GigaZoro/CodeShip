@@ -78,19 +78,31 @@ export const isRemadeInWorktree = (name: string) =>
 export const SPARSE_SETTING = /^(core\.sparsecheckout(cone)?|index\.sparse)$/;
 
 type Setting = readonly [name: string, value: string];
-type Submodule = { path: string; url: string; update: string | undefined };
+type Submodule = { path: string; url: string; update: string | undefined; shallow: boolean };
 
 /** What "git submodule init" makes of a relative URL using its immediate parent's remote. */
 const resolveSubmoduleUrl = (url: string, remote: string) => {
   if (!/^\.\.?\//.test(url)) return url;
   const parts = url.split("/");
   let from = remote.replace(/[\\/]$/, "");
-  for (; parts[0] === "." || parts[0] === ".."; parts.shift())
-    if (parts[0] === "..") from = from.replace(/[\\/][^\\/]*$/, "");
-  return [from, ...parts].join("/").replace(/\/$/, "");
+  let separator = "/";
+  for (; parts[0] === "." || parts[0] === ".."; parts.shift()) {
+    if (parts[0] === ".") continue;
+    // In an scp-style URL the path's first component follows a colon, not a slash.
+    const slash = Math.max(from.lastIndexOf("/"), from.lastIndexOf("\\"));
+    const boundary = slash < 0 ? from.lastIndexOf(":") : slash;
+    if (boundary < 0) return null;
+    if (slash < 0) separator = ":";
+    from = from.slice(0, boundary);
+  }
+  return (from + separator + parts.join("/")).replace(/\/$/, "");
 };
 
-export const declaredSubmodules = (settings: ReadonlyArray<Setting>, remote: string) => {
+export const declaredSubmodules = (
+  settings: ReadonlyArray<Setting>,
+  remote: string,
+  shared?: ReadonlyMap<string, string>,
+) => {
   const values = new Map<string, string>();
   for (const [key, value] of settings) {
     if (values.has(key)) return null;
@@ -100,12 +112,17 @@ export const declaredSubmodules = (settings: ReadonlyArray<Setting>, remote: str
   for (const [key, path] of values) {
     const name = /^submodule\.(.+)\.path$/s.exec(key)?.[1];
     if (!name) continue;
-    const url = values.get("submodule." + name + ".url");
-    if (!path || !url) return null;
+    const prefix = "submodule." + name;
+    const declared = values.get(prefix + ".url");
+    if (!path || !declared) return null;
+    // Only the outer repository's config survives. Git keeps its initialized URL as-is.
+    const url = shared?.get(prefix + ".url") ?? resolveSubmoduleUrl(declared, remote);
+    if (!url) return null;
     children.set(name, {
       path,
-      url: resolveSubmoduleUrl(url, remote),
-      update: values.get("submodule." + name + ".update"),
+      url,
+      update: values.get(prefix + ".update"),
+      shallow: /^(true|yes|on|1)$/i.test(values.get(prefix + ".shallow") ?? ""),
     });
   }
   return children;
@@ -127,6 +144,7 @@ export const privateSubmoduleSetting = (
     children: ReadonlyMap<string, Submodule>;
     local: ReadonlyMap<string, string>;
     matchesWorktree: (value: string) => boolean;
+    shallowBranch: string | undefined;
     sha256: boolean;
     table: boolean;
   },
@@ -149,6 +167,13 @@ export const privateSubmoduleSetting = (
     if (seen.has(key)) return key;
     seen.add(key);
     if (defaults.get(key) === value) continue;
+    if (
+      key === "remote.origin.fetch" &&
+      expected.shallowBranch &&
+      value ===
+        `+refs/heads/${expected.shallowBranch}:refs/remotes/origin/${expected.shallowBranch}`
+    )
+      continue;
     if (key === "core.worktree" && expected.matchesWorktree(value)) continue;
     const branch = /^branch\.(.+)\.(remote|merge)$/s.exec(key);
     if (branch && value === (branch[2] === "remote" ? "origin" : "refs/heads/" + branch[1]))
