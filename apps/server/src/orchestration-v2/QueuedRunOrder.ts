@@ -1,5 +1,6 @@
-import type { RunId } from "@t3tools/contracts/baseSchemas";
+import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import type {
+  OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
@@ -10,6 +11,16 @@ export function hasConfirmedProviderStart(
   runs: ReadonlyArray<Pick<OrchestrationV2Run, "startedAt" | "restartDeliveryUnconfirmed">>,
 ): boolean {
   return runs.some((run) => run.startedAt !== null && run.restartDeliveryUnconfirmed !== true);
+}
+
+export function automaticCompletionMessageIdsOf(
+  messages: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "delegatedCompletion">>,
+): ReadonlySet<MessageId> {
+  const ids = new Set<MessageId>();
+  for (const message of messages) {
+    if (message.delegatedCompletion !== undefined) ids.add(message.id);
+  }
+  return ids;
 }
 
 export function isAutomaticCompletionRun(
@@ -29,11 +40,80 @@ export function isResultDeliveryRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
   run: OrchestrationV2Run,
   classifyAutomaticCompletions = false,
+  completionMessageIds?: ReadonlySet<MessageId>,
 ): boolean {
+  if (run.deliversResult === true) return true;
+  if (!classifyAutomaticCompletions) return false;
+  if (completionMessageIds !== undefined) {
+    return completionMessageIds.has(run.userMessageId);
+  }
+  return isAutomaticCompletionRun(projection, run);
+}
+
+export interface ResultOrderKey {
+  readonly arrivalOrder: number;
+  readonly originRequestedAtMs: number;
+  readonly originOrdinal: number;
+  readonly originRunId: string;
+  readonly runOrdinal: number;
+  readonly runId: string;
+}
+
+/**
+ * Canonical arrival order matching ProjectionStore's SQL result queries: post-upgrade rows sort by
+ * their positive `claimedOrder`/`resultArrivalOrder`; pre-upgrade rows sort at `0` by their origin
+ * claim's `(requestedAt, ordinal, runId)` so wake creation never changes their place in line.
+ */
+export function compareResultOrderKey(left: ResultOrderKey, right: ResultOrderKey): number {
   return (
-    run.deliversResult === true ||
-    (classifyAutomaticCompletions && isAutomaticCompletionRun(projection, run))
+    left.arrivalOrder - right.arrivalOrder ||
+    left.originRequestedAtMs - right.originRequestedAtMs ||
+    left.originOrdinal - right.originOrdinal ||
+    (left.originRunId < right.originRunId ? -1 : left.originRunId > right.originRunId ? 1 : 0) ||
+    left.runOrdinal - right.runOrdinal ||
+    (left.runId < right.runId ? -1 : left.runId > right.runId ? 1 : 0)
   );
+}
+
+export function claimResultOrderKey(claim: OrchestrationV2Run): ResultOrderKey {
+  return {
+    arrivalOrder: claim.delegatedCompletion?.delivery?.claimedOrder ?? 0,
+    originRequestedAtMs: DateTime.toEpochMillis(claim.requestedAt),
+    originOrdinal: claim.ordinal,
+    originRunId: claim.id,
+    runOrdinal: -1,
+    runId: "",
+  };
+}
+
+export function wakeResultOrderKey(
+  run: OrchestrationV2Run,
+  context?: {
+    readonly runsById?: ReadonlyMap<RunId, OrchestrationV2Run>;
+    readonly messagesById?: ReadonlyMap<MessageId, OrchestrationV2ConversationMessage>;
+  },
+): ResultOrderKey {
+  const arrivalOrder = run.resultArrivalOrder ?? 0;
+  let origin = run;
+  if (
+    arrivalOrder === 0 &&
+    context?.messagesById !== undefined &&
+    context?.runsById !== undefined
+  ) {
+    const parentRunId = context.messagesById.get(run.userMessageId)?.delegatedCompletion
+      ?.parentRunId;
+    if (parentRunId !== undefined) {
+      origin = context.runsById.get(parentRunId) ?? run;
+    }
+  }
+  return {
+    arrivalOrder,
+    originRequestedAtMs: DateTime.toEpochMillis(origin.requestedAt),
+    originOrdinal: origin.ordinal,
+    originRunId: origin.id,
+    runOrdinal: run.ordinal,
+    runId: run.id,
+  };
 }
 
 /**
@@ -78,30 +158,33 @@ export function oldestQueuedResult(
   },
 ): OrchestrationV2Run | undefined {
   let oldest: OrchestrationV2Run | undefined;
-  const projection =
-    options?.messages === undefined ? undefined : { runs, messages: options.messages };
+  let oldestKey: ResultOrderKey | undefined;
+  let completionMessageIds: ReadonlySet<MessageId> | undefined;
+  let runsById: ReadonlyMap<RunId, OrchestrationV2Run> | undefined;
+  let messagesById: ReadonlyMap<MessageId, OrchestrationV2ConversationMessage> | undefined;
+  const classifyLegacy =
+    options?.classifyAutomaticCompletions === true && options.messages !== undefined;
   for (const run of runs) {
-    const isResult =
-      projection === undefined
-        ? run.deliversResult === true
-        : isResultDeliveryRun(projection, run, options?.classifyAutomaticCompletions === true);
-    if (run.status !== "queued" || !isResult || isSupersededResume(run, latest)) {
+    if (run.status !== "queued" || isSupersededResume(run, latest)) {
       continue;
     }
-    const runOrder = run.resultArrivalOrder ?? 0;
-    const oldestOrder = oldest?.resultArrivalOrder ?? 0;
-    if (
-      oldest === undefined ||
-      runOrder < oldestOrder ||
-      (runOrder === oldestOrder &&
-        (run.ordinal < oldest.ordinal ||
-          (run.ordinal === oldest.ordinal &&
-            (DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(oldest.requestedAt) ||
-              (DateTime.toEpochMillis(run.requestedAt) ===
-                DateTime.toEpochMillis(oldest.requestedAt) &&
-                run.id < oldest.id)))))
-    ) {
+    let isResult = run.deliversResult === true;
+    if (!isResult && classifyLegacy && options.messages !== undefined) {
+      completionMessageIds ??= automaticCompletionMessageIdsOf(options.messages);
+      isResult = completionMessageIds.has(run.userMessageId);
+    }
+    if (!isResult) continue;
+    if (run.resultArrivalOrder === undefined && options?.messages !== undefined) {
+      runsById ??= new Map(runs.map((candidate) => [candidate.id, candidate]));
+      messagesById ??= new Map(options.messages.map((message) => [message.id, message]));
+    }
+    const runKey = wakeResultOrderKey(
+      run,
+      runsById === undefined || messagesById === undefined ? undefined : { runsById, messagesById },
+    );
+    if (oldestKey === undefined || compareResultOrderKey(runKey, oldestKey) < 0) {
       oldest = run;
+      oldestKey = runKey;
     }
   }
   return oldest;
@@ -110,11 +193,7 @@ export function oldestQueuedResult(
 export function queuedRunsInDeliveryOrder(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
 ): ReadonlyArray<OrchestrationV2Run> {
-  const automaticCompletionMessageIds = new Set(
-    projection.messages
-      .filter((message) => message.delegatedCompletion !== undefined)
-      .map((message) => message.id),
-  );
+  const automaticCompletionMessageIds = automaticCompletionMessageIdsOf(projection.messages);
   const queued = projection.runs
     .filter((run) => run.status === "queued")
     .toSorted(

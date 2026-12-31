@@ -33,7 +33,6 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   hasEligiblePendingResultClaim,
   intendedQueuedRun,
-  isResultDeliveryRun,
   isSupersededResume,
   oldestQueuedResult,
   pendingWorkspacePreparation,
@@ -69,8 +68,13 @@ const isHeldByRepoCap = (run: OrchestrationV2Run) => run.queueHeldByRepoCap === 
 
 type HeldMessages = ReadonlyMap<MessageId, OrchestrationV2ConversationMessage>;
 
-// A change to the held line, or one that can free a slot or clear an off-cap hold while waiting.
-const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
+// A change to the held line, or one that can free a slot, clear an off-cap hold, or unblock a
+// skipped result thread while waiting.
+const affectsQueue = (
+  event: OrchestrationV2DomainEvent,
+  waiting: boolean,
+  isBlockedResultThread: (threadId: ThreadId) => boolean,
+) => {
   if (event.type === "run.created" || event.type === "run.updated") {
     return (
       isHeldByRepoCap(event.payload) ||
@@ -79,11 +83,20 @@ const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
           (event.payload.status === "queued" && event.payload.queueHeld !== true)))
     );
   }
+  if (!waiting) return false;
+  if (
+    event.type === "thread.runtime-mode-updated" ||
+    event.type === "thread.interaction-mode-updated" ||
+    event.type === "thread.metadata-updated" ||
+    event.type === "thread.model-selection-updated" ||
+    event.type === "thread.provider-switched"
+  ) {
+    return isBlockedResultThread(event.threadId);
+  }
   return (
-    waiting &&
-    (event.type === "thread.archived" ||
-      event.type === "thread.deleted" ||
-      event.type === "thread.settled")
+    event.type === "thread.archived" ||
+    event.type === "thread.deleted" ||
+    event.type === "thread.settled"
   );
 };
 
@@ -103,7 +116,13 @@ export const make = Effect.gen(function* () {
   // Whether the last sweep left sends waiting: only then does a slot freeing matter to wake for.
   let waiting = false;
   let attempts = 0;
-  const blockedUntilMs = new Map<RunId, number>();
+  const blockedBackoff = new Map<
+    RunId,
+    {
+      readonly untilMs: number;
+      readonly snapshot?: RepoConcurrencyAdmission.BlockedResultSnapshot;
+    }
+  >();
   // The chats whose held result a non-barrier runtime issue keeps from starting (usage limit,
   // mode ceiling, failed setup), leaving free seats to others while validated live under admission.
   let blockedResults = new Map<ThreadId, RepoConcurrencyAdmission.BlockedResultSnapshot>();
@@ -114,22 +133,14 @@ export const make = Effect.gen(function* () {
     if (left.size !== right.size) return false;
     for (const [threadId, snap] of left) {
       const other = right.get(threadId);
-      if (
-        other === undefined ||
-        other.runId !== snap.runId ||
-        DateTime.toEpochMillis(other.updatedAt) !== DateTime.toEpochMillis(snap.updatedAt) ||
-        other.runtimeMode !== snap.runtimeMode ||
-        other.worktreePath !== snap.worktreePath ||
-        other.limitRecoveryRunId !== snap.limitRecoveryRunId ||
-        other.queuedSignature !== snap.queuedSignature
-      ) {
+      if (other === undefined || !RepoConcurrencyAdmission.sameBlockedResultSnapshot(snap, other)) {
         return false;
       }
     }
     return true;
   };
   const setBlockedResults = Effect.fnUntraced(function* (
-    next: Map<ThreadId, RepoConcurrencyAdmission.BlockedResultSnapshot>,
+    next: ReadonlyMap<ThreadId, RepoConcurrencyAdmission.BlockedResultSnapshot>,
   ) {
     if (sameBlockedMap(blockedResults, next)) return;
     blockedResults = new Map(next);
@@ -150,6 +161,7 @@ export const make = Effect.gen(function* () {
   const admit = Effect.fn("RepoCapWakeQueue.admit")(function* (
     run: OrchestrationV2Run,
     nowMs: number,
+    isResult = false,
   ) {
     return yield* Effect.gen(function* () {
       const dispatched = yield* orchestrator.dispatch({
@@ -160,20 +172,28 @@ export const make = Effect.gen(function* () {
       });
       const runsAfter = yield* threadRuns(run.threadId);
       const latestAfter = latestExecutedRun(runsAfter);
-      const staleOrder =
-        run.deliversResult === true &&
-        runsAfter.some(
-          (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
-        ) &&
-        oldestQueuedResult(runsAfter, latestAfter)?.id !== run.id;
+      const stillHeld = runsAfter.some(
+        (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
+      );
+      let staleOrder = false;
+      if ((isResult || run.deliversResult === true) && stillHeld) {
+        const queuedMessageIds = runsAfter
+          .filter((candidate) => candidate.status === "queued")
+          .map((candidate) => candidate.userMessageId);
+        const messagesAfter = yield* projections
+          .getMessagesById(run.threadId, queuedMessageIds)
+          .pipe(NodeSqliteClient.inBackground);
+        staleOrder =
+          oldestQueuedResult(runsAfter, latestAfter, {
+            messages: [...messagesAfter.values()],
+            classifyAutomaticCompletions: true,
+          })?.id !== run.id;
+      }
       if (staleOrder) yield* due.invalidate;
       const lifted =
-        dispatched.repoCapAdmitted === true ||
-        runsAfter.some(isActiveRun) ||
-        !runsAfter.some(
-          (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
-        );
-      if (lifted) blockedUntilMs.delete(run.id);
+        dispatched.repoCapAdmitted === true || runsAfter.some(isActiveRun) || !stillHeld;
+      let refusalSnapshot: RepoConcurrencyAdmission.BlockedResultSnapshot | undefined;
+      if (lifted) blockedBackoff.delete(run.id);
       else if (
         dispatched.deferredByUpdateDrain !== true &&
         !runsAfter.some(
@@ -181,13 +201,27 @@ export const make = Effect.gen(function* () {
         ) &&
         !(yield* UpdateDrain.isDraining())
       ) {
-        blockedUntilMs.set(run.id, nowMs + REPO_CAP_BLOCKED_RETRY_MS);
+        if (isResult) {
+          const threadAfter = yield* threadOf(run.threadId);
+          if (threadAfter !== null) {
+            refusalSnapshot = RepoConcurrencyAdmission.blockedResultSnapshotOf(
+              threadAfter,
+              runsAfter,
+              run.id,
+            );
+          }
+        }
+        blockedBackoff.set(run.id, {
+          untilMs: nowMs + REPO_CAP_BLOCKED_RETRY_MS,
+          ...(refusalSnapshot === undefined ? {} : { snapshot: refusalSnapshot }),
+        });
       }
       return {
         lifted,
         // A lifted hold may leave the send queued behind other work, such as a worktree's setup.
         started: runsAfter.some(isActiveRun),
         threadStillHasHeld: runsAfter.some(isHeldByRepoCap),
+        snapshot: refusalSnapshot,
       };
     }).pipe(
       Effect.catchCauseIf(
@@ -197,7 +231,14 @@ export const make = Effect.gen(function* () {
             threadId: run.threadId,
             runId: run.id,
             cause,
-          }).pipe(Effect.as({ lifted: false, started: false, threadStillHasHeld: true })),
+          }).pipe(
+            Effect.as({
+              lifted: false,
+              started: false,
+              threadStillHasHeld: true,
+              snapshot: undefined as RepoConcurrencyAdmission.BlockedResultSnapshot | undefined,
+            }),
+          ),
       ),
     );
   });
@@ -304,7 +345,7 @@ export const make = Effect.gen(function* () {
       .pipe(NodeSqliteClient.inBackground);
     if (page.length === 0) {
       yield* setBlockedResults(new Map());
-      blockedUntilMs.clear();
+      blockedBackoff.clear();
       waiting = false;
       yield* due.record(readVersion, Infinity, nowMs);
       return;
@@ -332,7 +373,7 @@ export const make = Effect.gen(function* () {
     // first seen held, so a later chain asks the chat, not its runs.
     const landingChatStarted = new Map<ThreadId, boolean>();
     const isBackingOff = (candidate: OrchestrationV2Run) =>
-      (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
+      (blockedBackoff.get(candidate.id)?.untilMs ?? 0) > nowMs;
     /** The held run's chat, judged once a sweep: `busy`, or nothing when it can start nothing now. */
     const openThread = Effect.fn("RepoCapWakeQueue.openThread")(function* (
       run: OrchestrationV2Run,
@@ -408,28 +449,36 @@ export const make = Effect.gen(function* () {
         yield* due.invalidate;
         return null;
       }
-      const snapshot = RepoConcurrencyAdmission.blockedResultSnapshotOf(
+      const currentSnapshot = RepoConcurrencyAdmission.blockedResultSnapshotOf(
         opened.thread,
         opened.runs,
         result.id,
       );
       const { projectId } = opened.thread;
-      if (isBackingOff(result)) {
-        stillWaiting = true;
-        return snapshot;
+      const backoff = blockedBackoff.get(result.id);
+      if (backoff !== undefined && backoff.untilMs > nowMs) {
+        if (
+          backoff.snapshot !== undefined &&
+          RepoConcurrencyAdmission.sameBlockedResultSnapshot(backoff.snapshot, currentSnapshot)
+        ) {
+          stillWaiting = true;
+          return backoff.snapshot;
+        }
+        // Relevant state changed since refusal: invalidate backoff and re-evaluate immediately.
+        blockedBackoff.delete(result.id);
       }
       const outcome = Option.isNone(admission)
-        ? { admitted: true as const, value: yield* admit(result, nowMs) }
+        ? { admitted: true as const, value: yield* admit(result, nowMs, true) }
         : yield* admission.value.withReservation(
             { projectId, wakeThreadId: result.threadId, resumesResult: result.id },
-            () => admit(result, nowMs),
+            () => admit(result, nowMs, true),
           );
       if (!outcome.admitted) {
         stillWaiting = true;
-        return outcome.decision.gateFailure === "machine_full" ? null : snapshot;
+        return outcome.decision.gateFailure === "machine_full" ? null : currentSnapshot;
       }
       if (!outcome.value.lifted || outcome.value.threadStillHasHeld) stillWaiting = true;
-      return outcome.value.lifted ? null : snapshot;
+      return outcome.value.lifted ? null : (outcome.value.snapshot ?? currentSnapshot);
     });
     // Answers whether the chat started a send, so a landing chain can try the next one down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
@@ -439,14 +488,14 @@ export const make = Effect.gen(function* () {
       const opened = yield* openThread(run);
       if (opened === undefined || opened === "busy") return false;
       const { thread, runs, messages, held } = opened;
-      const messageList = [...messages.values()];
       // One that arrived after this sweep read the results, waits behind an off-cap hold, or was
       // claimed before its wake run exists. Keep the queue waiting until it clears or runs.
       if (
         runs.some(
           (candidate) =>
             candidate.status === "queued" &&
-            isResultDeliveryRun({ runs, messages: messageList }, candidate, true),
+            (candidate.deliversResult === true ||
+              messages.get(candidate.userMessageId)?.delegatedCompletion !== undefined),
         ) ||
         hasEligiblePendingResultClaim(runs)
       ) {
@@ -537,10 +586,10 @@ export const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => undefined),
         );
     // Results come before every send: stream page by page in persisted arrival order without
-    // accumulating every payload or copying the blocked map when unchanged.
-    const blocked = new Map<ThreadId, RepoConcurrencyAdmission.BlockedResultSnapshot>(
-      blockedResults,
-    );
+    // accumulating every payload or copying the blocked map unless an entry changes.
+    let blocked: Map<ThreadId, RepoConcurrencyAdmission.BlockedResultSnapshot> | undefined;
+    const ensureBlocked = () => (blocked ??= new Map(blockedResults));
+    const currentBlocked = () => blocked ?? blockedResults;
     const listedThreads = new Set<ThreadId>();
     let resultAfter: RunId | undefined;
     for (;;) {
@@ -560,21 +609,39 @@ export const make = Effect.gen(function* () {
         if (blockedSnapshot === undefined) {
           // Failed read: keep waiting and never exclude the unreadable chat from result order.
           stillWaiting = true;
-          if (blocked.delete(threadId)) yield* setBlockedResults(blocked);
+          if (currentBlocked().has(threadId)) {
+            ensureBlocked().delete(threadId);
+            yield* setBlockedResults(ensureBlocked());
+          }
         } else if (blockedSnapshot === null) {
-          if (blocked.delete(threadId)) yield* setBlockedResults(blocked);
+          if (currentBlocked().has(threadId)) {
+            ensureBlocked().delete(threadId);
+            yield* setBlockedResults(ensureBlocked());
+          }
         } else {
-          blocked.set(threadId, blockedSnapshot);
-          yield* setBlockedResults(blocked);
+          const existing = currentBlocked().get(threadId);
+          if (
+            existing === undefined ||
+            !RepoConcurrencyAdmission.sameBlockedResultSnapshot(existing, blockedSnapshot)
+          ) {
+            ensureBlocked().set(threadId, blockedSnapshot);
+            yield* setBlockedResults(ensureBlocked());
+          }
         }
       }
       if (drainedMidSweep || resultPage.length < ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT) break;
     }
     if (!drainedMidSweep) {
-      for (const threadId of blocked.keys()) {
-        if (!listedThreads.has(threadId)) blocked.delete(threadId);
+      let pruned = false;
+      for (const threadId of currentBlocked().keys()) {
+        if (!listedThreads.has(threadId)) {
+          ensureBlocked().delete(threadId);
+          pruned = true;
+        }
       }
-      yield* setBlockedResults(blocked);
+      if (pruned && blocked !== undefined) {
+        yield* setBlockedResults(blocked);
+      }
     }
     // Then a change ready to land, longest ready first: its send lands it, freeing its seat.
     const awaitingLanding = yield* projections.getThreadsAwaitingLanding.pipe(
@@ -630,8 +697,8 @@ export const make = Effect.gen(function* () {
         .pipe(NodeSqliteClient.inBackground);
     }
     if (!drainedMidSweep) {
-      for (const runId of blockedUntilMs.keys()) {
-        if (!seenHeldIds.has(runId)) blockedUntilMs.delete(runId);
+      for (const runId of blockedBackoff.keys()) {
+        if (!seenHeldIds.has(runId)) blockedBackoff.delete(runId);
       }
     }
     waiting = stillWaiting;
@@ -650,6 +717,8 @@ export const make = Effect.gen(function* () {
     queueChanged: due.invalidate.pipe(Effect.andThen(sweep)),
     /** Whether the line has sends waiting, as the last sweep saw it. */
     isWaiting: Effect.sync(() => waiting),
+    /** Whether this thread's held result is currently skipped for a runtime refusal. */
+    isBlockedResultThread: (threadId: ThreadId) => blockedResults.has(threadId),
   };
 });
 
@@ -684,7 +753,11 @@ export const layer = Layer.effectDiscard(
         Stream.runForEachArray((events) =>
           Effect.gen(function* () {
             const lineWaiting = yield* queue.isWaiting;
-            if (events.some(({ event }) => affectsQueue(event, lineWaiting))) {
+            if (
+              events.some(({ event }) =>
+                affectsQueue(event, lineWaiting, queue.isBlockedResultThread),
+              )
+            ) {
               yield* Queue.offer(wakes, undefined);
             }
           }),

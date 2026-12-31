@@ -300,6 +300,9 @@ export function layerWithRegistry<Error>(
     readonly wrapProjectionStore?: (
       store: ProjectionStore.ProjectionStoreV2Shape,
     ) => ProjectionStore.ProjectionStoreV2Shape;
+    readonly wrapEventStore?: (
+      store: EventStore.EventStoreV2["Service"],
+    ) => EventStore.EventStoreV2["Service"];
     readonly wrapEffectOutbox?: (
       outbox: EffectOutbox.EffectOutboxV2Shape,
     ) => EffectOutbox.EffectOutboxV2Shape;
@@ -414,8 +417,16 @@ export function layerWithRegistry<Error>(
             return wrapProjectionStore(yield* ProjectionStore.ProjectionStoreV2);
           }),
         ).pipe(Layer.provide(ProjectionStore.layer));
+  const wrapEventStore = options.wrapEventStore;
+  const layerEventStore =
+    wrapEventStore === undefined
+      ? EventStore.layer
+      : Layer.effect(
+          EventStore.EventStoreV2,
+          Effect.map(EventStore.EventStoreV2, wrapEventStore),
+        ).pipe(Layer.provide(EventStore.layer));
   const layerStores = Layer.mergeAll(
-    EventStore.layer,
+    layerEventStore,
     layerProjectionStore,
     ProjectStore.layer,
     CommandReceiptStore.layer,

@@ -640,6 +640,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
         getRepoCapacityWorktrees: () => Effect.sync(() => [...worktrees]),
         getThreadsAwaitingLanding: Effect.succeed([]),
         countThreadsWithHeldResults: () => Effect.succeed(0),
+        getBlockedResultValidationStates: () => Effect.succeed(new Map()),
         getThread: (threadId) => {
           const found = threads.get(threadId);
           return found === undefined

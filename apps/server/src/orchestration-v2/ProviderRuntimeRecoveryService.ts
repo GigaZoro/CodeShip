@@ -64,6 +64,7 @@ import {
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import {
+  automaticCompletionMessageIdsOf,
   hasConfirmedProviderStart,
   isResultDeliveryRun,
   queuedRunsInDeliveryOrder,
@@ -1094,11 +1095,15 @@ export const make = Effect.gen(function* () {
         runs.every((run) => run.status === "queued") &&
         heldRuns.some((run) => run.queueWaitingForQuota && !run.queueHeld);
       const turnCut = runs.some((run) => run.status !== "queued");
+      const completionMessageIds = enforcesSeatAdmission
+        ? automaticCompletionMessageIdsOf(queuedMessages)
+        : undefined;
       const isResultRun = (run: (typeof heldRuns)[number]) =>
         isResultDeliveryRun(
           { runs: projection.runs, messages: queuedMessages },
           run,
           enforcesSeatAdmission,
+          completionMessageIds,
         );
       const resultBehindCutTurn =
         (turnCut || requeued) && heldRuns.some((run) => isResultRun(run) && run.queueHeld === true);

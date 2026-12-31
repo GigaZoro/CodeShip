@@ -205,6 +205,7 @@ function layerProjectionStore(
     getRepoCapHeldRuns: () => Effect.die("not used"),
     getHeldResultRuns: () => Effect.die("not used"),
     countThreadsWithHeldResults: () => Effect.die("not used"),
+    getBlockedResultValidationStates: () => Effect.die("not used"),
     getRunsUnderwayOn: () => Effect.die("not used"),
     getRecoveryThreadIds: () => Effect.die("unused getRecoveryThreadIds"),
     getUnreadableThreadIds: () => Effect.die("unused getUnreadableThreadIds"),

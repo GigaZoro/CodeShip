@@ -3832,6 +3832,7 @@ it.effect.each([
                   : [ThreadId.make("finished-change-1"), ThreadId.make("finished-change-2")],
               ),
               countThreadsWithHeldResults: () => Effect.succeed(0),
+              getBlockedResultValidationStates: () => Effect.succeed(new Map()),
               getThread: () => Effect.succeed({ projectId } as OrchestrationV2AppThread),
             }),
           ),
@@ -4047,6 +4048,7 @@ it.effect.each(["shadow", "enforce"] as const)(
                 ]),
               getThreadsAwaitingLanding: Effect.succeed([]),
               countThreadsWithHeldResults: () => Effect.succeed(0),
+              getBlockedResultValidationStates: () => Effect.succeed(new Map()),
               getThread: () =>
                 Effect.succeed({
                   id: threadId,
@@ -4195,6 +4197,7 @@ it.effect.each([
             ),
           getOpenCommandTasks: Effect.succeed([]),
           countThreadsWithHeldResults: () => Effect.succeed(0),
+          getBlockedResultValidationStates: () => Effect.succeed(new Map()),
           getThread: (threadId) => {
             const found = existingThreads.get(threadId);
             return found === undefined

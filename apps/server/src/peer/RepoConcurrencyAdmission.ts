@@ -672,39 +672,27 @@ export function blockedResultSnapshotOf(
   runs: ReadonlyArray<OrchestrationV2Run>,
   runId: RunId,
 ): BlockedResultSnapshot {
-  const queuedSignature = runs
-    .filter((run) => run.status === "queued")
-    .map(
-      (run) =>
-        `${run.id}:${run.queueHeld === true ? 1 : 0}:${run.queueHeldByRepoCap === true ? 1 : 0}:${run.repoCapStartedByPerson === true ? 1 : 0}`,
-    )
-    .join(",");
   return {
     runId,
     updatedAt: thread.updatedAt,
     runtimeMode: thread.runtimeMode,
     worktreePath: thread.worktreePath,
     limitRecoveryRunId: thread.limitRecovery?.runId ?? null,
-    queuedSignature,
+    queuedSignature: ProjectionStore.formatBlockedResultQueuedSignature(runs),
   };
 }
 
-function blockedResultSnapshotMatches(
-  snapshot: BlockedResultSnapshot,
-  thread: Pick<
-    OrchestrationV2AppThread,
-    "updatedAt" | "runtimeMode" | "worktreePath" | "limitRecovery"
-  >,
-  runs: ReadonlyArray<OrchestrationV2Run>,
+export function sameBlockedResultSnapshot(
+  left: BlockedResultSnapshot,
+  right: BlockedResultSnapshot,
 ): boolean {
-  if (runs.some(isActiveRun)) return false;
-  const current = blockedResultSnapshotOf(thread, runs, snapshot.runId);
   return (
-    DateTime.toEpochMillis(current.updatedAt) === DateTime.toEpochMillis(snapshot.updatedAt) &&
-    current.runtimeMode === snapshot.runtimeMode &&
-    current.worktreePath === snapshot.worktreePath &&
-    current.limitRecoveryRunId === snapshot.limitRecoveryRunId &&
-    current.queuedSignature === snapshot.queuedSignature
+    left.runId === right.runId &&
+    DateTime.toEpochMillis(left.updatedAt) === DateTime.toEpochMillis(right.updatedAt) &&
+    left.runtimeMode === right.runtimeMode &&
+    left.worktreePath === right.worktreePath &&
+    left.limitRecoveryRunId === right.limitRecoveryRunId &&
+    left.queuedSignature === right.queuedSignature
   );
 }
 
@@ -1763,16 +1751,28 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     if (Option.isNone(projections)) return 0;
     const store = projections.value;
     const validatedExclusions: Array<ThreadId> = [];
-    for (const [threadId, snapshot] of blockedResults) {
-      const stillBlocked = yield* fallbackOnNonInterrupt(
-        store
-          .getThreadRecords(threadId, ["runs"])
-          .pipe(
-            Effect.map(({ thread, runs }) => blockedResultSnapshotMatches(snapshot, thread, runs)),
-          ),
-        () => false,
+    if (blockedResults.size > 0) {
+      const states = yield* fallbackOnNonInterrupt(
+        store.getBlockedResultValidationStates([...blockedResults.keys()]),
+        () => new Map(),
       );
-      if (stillBlocked) validatedExclusions.push(threadId);
+      for (const [threadId, snapshot] of blockedResults) {
+        const state = states.get(threadId);
+        if (
+          state !== undefined &&
+          !state.hasActiveRun &&
+          sameBlockedResultSnapshot(snapshot, {
+            runId: snapshot.runId,
+            updatedAt: state.updatedAt,
+            runtimeMode: state.runtimeMode,
+            worktreePath: state.worktreePath,
+            limitRecoveryRunId: state.limitRecoveryRunId,
+            queuedSignature: state.queuedSignature,
+          })
+        ) {
+          validatedExclusions.push(threadId);
+        }
+      }
     }
     if (result !== undefined && wakeThreadId !== undefined) {
       validatedExclusions.push(wakeThreadId);

@@ -1522,6 +1522,13 @@ export interface ProjectionStoreV2Shape {
     readonly before?: RunId | undefined;
     readonly limit: number;
   }) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /**
+   * Batched snapshot validation fields for threads whose held result was temporarily skipped for a
+   * runtime issue (reads only active/queued runs and required thread columns, never completed history).
+   */
+  readonly getBlockedResultValidationStates: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyMap<ThreadId, BlockedResultValidationState>, ProjectionStoreV2Error>;
   /** The turns running or waiting on the user on these accounts, in chats not deleted. */
   readonly getRunsUnderwayOn: (
     instanceIds: ReadonlyArray<ProviderInstanceId>,
@@ -2559,6 +2566,34 @@ const RECOVERY_WORK_ITEM_TYPES = [
 
 /** Sends waiting on the repository cap, across threads; far beyond any real backlog. */
 export const REPO_CAP_HELD_RUNS_LIMIT = 500;
+const BLOCKED_RESULT_VALIDATION_BATCH_SIZE = 200;
+
+export interface BlockedResultValidationState {
+  readonly updatedAt: DateTime.Utc;
+  readonly runtimeMode: OrchestrationV2AppThread["runtimeMode"];
+  readonly worktreePath: string | null;
+  readonly limitRecoveryRunId: RunId | null;
+  readonly hasActiveRun: boolean;
+  readonly queuedSignature: string;
+}
+
+export function formatBlockedResultQueuedSignature(
+  runs: ReadonlyArray<
+    Pick<
+      OrchestrationV2Run,
+      "id" | "ordinal" | "status" | "queueHeld" | "queueHeldByRepoCap" | "repoCapStartedByPerson"
+    >
+  >,
+): string {
+  return runs
+    .filter((run) => run.status === "queued")
+    .toSorted((left, right) => left.ordinal - right.ordinal || (left.id < right.id ? -1 : 1))
+    .map(
+      (run) =>
+        `${run.id}:${run.queueHeld === true ? 1 : 0}:${run.queueHeldByRepoCap === true ? 1 : 0}:${run.repoCapStartedByPerson === true ? 1 : 0}`,
+    )
+    .join(",");
+}
 
 export interface RepoCapHeldRunsCursor {
   readonly requestedAt: DateTime.Utc;
@@ -9338,21 +9373,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND (
             json_extract(barrier.payload_json, '$.manualContinuationOfRunId') IS NULL
             OR json_extract(barrier.payload_json, '$.manualContinuationOfRunId') = (
-              SELECT latest.run_id FROM orchestration_v2_projection_runs AS latest
-              WHERE latest.thread_id = ${col}
-                AND latest.status IN (
-                  'preparing',
-                  'starting',
-                  'running',
-                  'waiting',
-                  'completed',
-                  'interrupted',
-                  'failed',
-                  'cancelled',
-                  'rolled_back'
-                )
-              ORDER BY latest.ordinal DESC
-              LIMIT 1
+              ${latestExecutedRunIdSql(threadCol)}
             )
           )
       )`;
@@ -9379,30 +9400,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       AND NOT ${activeOffRepoCapHoldSql(threadCol)}`;
     };
 
-    // Claimed results persist their arrival order when claimed; legacy rows without one sort first
-    // by their SQLite insertion rowid.
-    const resultArrivalOrderOf = (runId: RunId) =>
-      sql`(SELECT COALESCE(json_extract(target.payload_json, '$.resultArrivalOrder'), 0) FROM orchestration_v2_projection_runs AS target WHERE target.run_id = ${runId})`;
-    const arrivalRowidOf = (runId: RunId) =>
-      sql`(SELECT target.rowid FROM orchestration_v2_projection_runs AS target WHERE target.run_id = ${runId})`;
+    // Claimed results persist their positive arrival order when claimed; legacy rows without one
+    // sort at 0 by their origin claim's (requested_at, ordinal, run_id) so wake creation preserves
+    // their exact place in line across SQL and in-memory comparisons.
+    const wakeArrivalOrderSql = (alias: "run" | "target") =>
+      sql`COALESCE(json_extract(${sql.literal(alias)}.payload_json, '$.resultArrivalOrder'), 0)`;
+    const wakeOriginColSql = (
+      alias: "run" | "target",
+      col: "requested_at" | "ordinal" | "run_id",
+    ) => {
+      const a = sql.literal(alias);
+      const c = sql.literal(col);
+      return sql`CASE
+        WHEN json_extract(${a}.payload_json, '$.resultArrivalOrder') IS NOT NULL THEN ${a}.${c}
+        ELSE COALESCE(
+          (SELECT parent.${c}
+           FROM orchestration_v2_projection_messages AS origin_msg
+           JOIN orchestration_v2_projection_runs AS parent
+             ON parent.run_id = json_extract(origin_msg.payload_json, '$.delegatedCompletion.parentRunId')
+           WHERE origin_msg.message_id = json_extract(${a}.payload_json, '$.userMessageId')
+             AND origin_msg.thread_id = ${a}.thread_id),
+          ${a}.${c}
+        )
+      END`;
+    };
+    const wakeOrderTupleSql = (alias: "run" | "target") => {
+      const a = sql.literal(alias);
+      return sql`(${wakeArrivalOrderSql(alias)}, ${wakeOriginColSql(alias, "requested_at")}, ${wakeOriginColSql(alias, "ordinal")}, ${wakeOriginColSql(alias, "run_id")}, ${a}.ordinal, ${a}.run_id)`;
+    };
+    const targetOrderSelectSql = (runId: RunId) =>
+      sql`(SELECT ${wakeArrivalOrderSql("target")}, ${wakeOriginColSql("target", "requested_at")}, ${wakeOriginColSql("target", "ordinal")}, ${wakeOriginColSql("target", "run_id")}, target.ordinal, target.run_id FROM orchestration_v2_projection_runs AS target WHERE target.run_id = ${runId})`;
+    const claimOrderTupleSql = sql`(COALESCE(json_extract(claim.payload_json, '$.delegatedCompletion.delivery.claimedOrder'), 0), claim.requested_at, claim.ordinal, claim.run_id, -1, '')`;
 
     const getHeldResultRuns = Effect.fn("ProjectionStore.getHeldResultRuns")(
       function* (options?: { readonly after?: RunId | undefined; readonly limit?: number }) {
         const after = options?.after;
         const rows = yield* sql<PayloadRow>`
           SELECT run.payload_json ${heldResults}
-            ${
-              after === undefined
-                ? sql``
-                : sql`AND (
-                    COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) > ${resultArrivalOrderOf(after)}
-                    OR (
-                      COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) = ${resultArrivalOrderOf(after)}
-                      AND run.rowid > ${arrivalRowidOf(after)}
-                    )
-                  )`
-            }
-          ORDER BY COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0), run.rowid
+            ${after === undefined ? sql`` : sql`AND ${wakeOrderTupleSql("run")} > ${targetOrderSelectSql(after)}`}
+          ORDER BY ${wakeArrivalOrderSql("run")}, ${wakeOriginColSql("run", "requested_at")}, ${wakeOriginColSql("run", "ordinal")}, ${wakeOriginColSql("run", "run_id")}, run.ordinal, run.run_id
           LIMIT ${options?.limit ?? REPO_CAP_HELD_RUNS_LIMIT}
         `;
         return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
@@ -9423,17 +9459,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             SELECT thread_id FROM (
               SELECT run.thread_id ${heldResults}
                 AND run.thread_id NOT IN (SELECT value FROM json_each(${excludedJson}))
-                ${
-                  before === undefined
-                    ? sql``
-                    : sql`AND (
-                        COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) < ${resultArrivalOrderOf(before)}
-                        OR (
-                          COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) = ${resultArrivalOrderOf(before)}
-                          AND run.rowid < ${arrivalRowidOf(before)}
-                        )
-                      )`
-                }
+                ${before === undefined ? sql`` : sql`AND ${wakeOrderTupleSql("run")} < ${targetOrderSelectSql(before)}`}
                 AND ${implementationSeatEligibleSql("run.thread_id")}
               UNION
               SELECT claim.thread_id
@@ -9457,23 +9483,105 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   WHERE active.thread_id = claim.thread_id
                     AND active.status IN ('preparing', 'starting', 'running', 'waiting')
                 )
-                ${
-                  before === undefined
-                    ? sql``
-                    : sql`AND (
-                        COALESCE(json_extract(claim.payload_json, '$.delegatedCompletion.delivery.claimedOrder'), 0) < ${resultArrivalOrderOf(before)}
-                        OR (
-                          COALESCE(json_extract(claim.payload_json, '$.delegatedCompletion.delivery.claimedOrder'), 0) = ${resultArrivalOrderOf(before)}
-                          AND claim.rowid < ${arrivalRowidOf(before)}
-                        )
-                      )`
-                }
+                ${before === undefined ? sql`` : sql`AND ${claimOrderTupleSql} < ${targetOrderSelectSql(before)}`}
                 AND ${implementationSeatEligibleSql("claim.thread_id")}
             )
             LIMIT ${options.limit}
           )
         `;
         return rows[0]?.threads ?? 0;
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const getBlockedResultValidationStates = Effect.fn(
+      "ProjectionStore.getBlockedResultValidationStates",
+    )(
+      function* (threadIds: ReadonlyArray<ThreadId>) {
+        const uniqueIds = [...new Set(threadIds)];
+        const result = new Map<ThreadId, BlockedResultValidationState>();
+        if (uniqueIds.length === 0) return result;
+        for (
+          let offset = 0;
+          offset < uniqueIds.length;
+          offset += BLOCKED_RESULT_VALIDATION_BATCH_SIZE
+        ) {
+          const batch = uniqueIds.slice(offset, offset + BLOCKED_RESULT_VALIDATION_BATCH_SIZE);
+          const threadRows = yield* sql<{
+            readonly thread_id: ThreadId;
+            readonly updated_at: string;
+            readonly runtime_mode: OrchestrationV2AppThread["runtimeMode"];
+            readonly worktree_path: string | null;
+            readonly limit_recovery_run_id: RunId | null;
+          }>`
+            SELECT
+              thread_id,
+              updated_at,
+              runtime_mode,
+              json_extract(payload_json, '$.worktreePath') AS worktree_path,
+              json_extract(payload_json, '$.limitRecovery.runId') AS limit_recovery_run_id
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id IN ${sql.in(batch)}
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+          `;
+          if (threadRows.length === 0) continue;
+          const liveIds = threadRows.map((row) => row.thread_id);
+          const runRows = yield* sql<{
+            readonly thread_id: ThreadId;
+            readonly run_id: RunId;
+            readonly ordinal: number;
+            readonly status: OrchestrationV2Run["status"];
+            readonly queue_held: number | boolean | null;
+            readonly queue_held_by_repo_cap: number | boolean | null;
+            readonly repo_cap_started_by_person: number | boolean | null;
+          }>`
+            SELECT
+              thread_id,
+              run_id,
+              ordinal,
+              status,
+              json_extract(payload_json, '$.queueHeld') AS queue_held,
+              json_extract(payload_json, '$.queueHeldByRepoCap') AS queue_held_by_repo_cap,
+              json_extract(payload_json, '$.repoCapStartedByPerson') AS repo_cap_started_by_person
+            FROM orchestration_v2_projection_runs
+            WHERE thread_id IN ${sql.in(liveIds)}
+              AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            ORDER BY thread_id, ordinal ASC, run_id ASC
+          `;
+          const activeByThread = new Set<ThreadId>();
+          const queuedEntriesByThread = new Map<ThreadId, Array<string>>();
+          for (const row of runRows) {
+            if (row.status === "queued") {
+              let list = queuedEntriesByThread.get(row.thread_id);
+              if (list === undefined) {
+                list = [];
+                queuedEntriesByThread.set(row.thread_id, list);
+              }
+              const held = row.queue_held === 1 || row.queue_held === true ? 1 : 0;
+              const repoCap =
+                row.queue_held_by_repo_cap === 1 || row.queue_held_by_repo_cap === true ? 1 : 0;
+              const person =
+                row.repo_cap_started_by_person === 1 || row.repo_cap_started_by_person === true
+                  ? 1
+                  : 0;
+              list.push(`${row.run_id}:${held}:${repoCap}:${person}`);
+            } else {
+              activeByThread.add(row.thread_id);
+            }
+          }
+          for (const row of threadRows) {
+            result.set(row.thread_id, {
+              updatedAt: DateTime.makeUnsafe(row.updated_at),
+              runtimeMode: row.runtime_mode,
+              worktreePath: row.worktree_path,
+              limitRecoveryRunId: row.limit_recovery_run_id,
+              hasActiveRun: activeByThread.has(row.thread_id),
+              queuedSignature: (queuedEntriesByThread.get(row.thread_id) ?? []).join(","),
+            });
+          }
+        }
+        return result;
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -14973,6 +15081,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRepoCapHeldRuns: readOnReader(getRepoCapHeldRuns),
       getHeldResultRuns: readOnReader(getHeldResultRuns),
       countThreadsWithHeldResults: readOnReader(countThreadsWithHeldResults),
+      getBlockedResultValidationStates: readOnReader(getBlockedResultValidationStates),
       getMemoryAdmissionQueue: readOnReader(getMemoryAdmissionQueue),
       getRunsUnderwayOn: readOnReader(getRunsUnderwayOn),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),

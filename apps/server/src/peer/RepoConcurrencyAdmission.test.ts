@@ -46,6 +46,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   type ActiveTurnWorkspace,
+  type BlockedResultValidationState,
   type ProjectionOpenCommandTask,
   ProjectionStoreThreadNotFoundError,
   type ProjectionTurnCommandCheckout,
@@ -191,6 +192,8 @@ function makeAdmissionDependencies(input: {
   /** Chats whose command or delegate result waits for a seat, in the order the results arrived. */
   readonly heldResults?: ReadonlyArray<ThreadId>;
   readonly onHeldResultsRead?: () => void;
+  readonly onBlockedValidationRead?: () => void;
+  readonly onThreadRecordsRead?: () => void;
   readonly memoryShortage?: MemoryShortage;
   /** Chats that work for a schedule the cap exempts. */
   readonly capExemptions?: ReadonlyMap<ThreadId, ScheduledTaskCapExemption>;
@@ -287,6 +290,24 @@ function makeAdmissionDependencies(input: {
           });
           return Math.min(limit, new Set(waiting).size);
         }),
+      getBlockedResultValidationStates: (threadIds) =>
+        Effect.sync(() => {
+          input.onBlockedValidationRead?.();
+          const states = new Map<ThreadId, BlockedResultValidationState>();
+          for (const id of threadIds) {
+            const found = threads.get(id);
+            if (found === undefined) continue;
+            states.set(id, {
+              updatedAt: found.updatedAt,
+              runtimeMode: found.runtimeMode,
+              worktreePath: found.worktreePath,
+              limitRecoveryRunId: found.limitRecovery?.runId ?? null,
+              hasActiveRun: false,
+              queuedSignature: "",
+            });
+          }
+          return states;
+        }),
       hasChangeInFlight: (threadId) =>
         Effect.succeed(
           [...(input.awaitingLanding ?? []), ...(input.inFlight ?? [])].includes(threadId),
@@ -302,6 +323,7 @@ function makeAdmissionDependencies(input: {
           : Effect.succeed(found);
       },
       getThreadRecords: ((threadId: ThreadId) => {
+        input.onThreadRecordsRead?.();
         const found = threads.get(threadId);
         return found === undefined
           ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
@@ -1242,6 +1264,45 @@ describe("RepoConcurrencyAdmission.check", () => {
         ]);
       }).pipe(Effect.provide(layer));
     });
+
+    it.effect(
+      "validates 100 blocked chats in one batched query without calling getThreadRecords",
+      () => {
+        const names = Array.from({ length: 100 }, (_, index) => `stuck-${index}`);
+        let batchedCalls = 0;
+        let fullRecordCalls = 0;
+        const layer = makeAdmissionLayer({
+          threads: chats(...names),
+          heldResults: names.map(named),
+          onBlockedValidationRead: () => {
+            batchedCalls += 1;
+          },
+          onThreadRecordsRead: () => {
+            fullRecordCalls += 1;
+          },
+        }).pipe(Layer.provide(gateSettings("enforce", 1)));
+        return Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          yield* admission.setBlockedResults!(
+            new Map(
+              names.map((name) => [
+                named(name),
+                RepoConcurrencyAdmission.blockedResultSnapshotOf(
+                  gateThread,
+                  [],
+                  runOf(named(name)),
+                ),
+              ]),
+            ),
+          );
+          const decision = yield* admission.check({ projectId: OTHER_PROJECT_ID });
+          assert.isTrue(decision.allowed);
+          assert.equal(decision.resultsAhead ?? 0, 0);
+          assert.equal(batchedCalls, 1);
+          assert.equal(fullRecordCalls, 0);
+        }).pipe(Effect.provide(layer));
+      },
+    );
 
     it.effect(
       "a drain schedule chat's result waits behind older results and does not reserve a drain seat",
