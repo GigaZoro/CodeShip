@@ -688,9 +688,10 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       );
       const input = { cwd, preferredName: "fork", url: "https://github.com/fork/t3code.git" };
 
+      // A retry after a race between these processes waits on the real clock.
       const names = yield* Effect.all([driver.ensureRemote(input), driver.ensureRemote(input)], {
         concurrency: "unbounded",
-      });
+      }).pipe(TestClock.withLive);
 
       assert.deepEqual(names, ["fork", "fork"]);
     }),

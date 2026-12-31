@@ -66,6 +66,7 @@ import {
   initRepoWithCommit,
   withGitFileProtocol,
   makeFailedHandle,
+  makeUnreadableConfigHandle,
   unreadableConfigMessage,
 } from "./GitVcsDriverCore.testkit.ts";
 
@@ -812,6 +813,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       // overlaps another fails, and a branch can then be left without its worktree.
       let configWriters = 0;
       let peakConfigWriters = 0;
+      let configReadRaces = 0;
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
       const countingSpawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
@@ -821,6 +823,11 @@ it.layer(layerTest)("Git worktree creation", (it) => {
             (args[0] === "branch" &&
               (args[1] === "-m" || args[1]?.startsWith("--set-upstream-to"))) ||
             (args[0] === "config" && !args[1]?.startsWith("-"));
+          // On Windows a Git process can fail to read the config while another replaces it.
+          if (args[0] === "branch" && args[1] === "--no-track" && configReadRaces === 0) {
+            configReadRaces += 1;
+            return makeUnreadableConfigHandle();
+          }
           if (!writesConfig) return yield* delegate.spawn(command);
           configWriters += 1;
           peakConfigWriters = Math.max(peakConfigWriters, configWriters);
@@ -840,6 +847,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       // Three overlapping writers prove the lock; each is serialized, so more only slow Windows CI.
       const branches = Array.from({ length: 3 }, (_, index) => `feature/parallel-${index}`);
 
+      // A retry after a race between these processes waits on the real clock.
       yield* Effect.forEach(
         branches,
         (branch) =>
@@ -851,7 +859,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
             baseRefName: `origin/${initialBranch}`,
           }),
         { concurrency: "unbounded" },
-      );
+      ).pipe(TestClock.withLive);
       // Launches rename their temporary branch from inside the new worktree.
       yield* Effect.forEach(
         branches,
@@ -863,8 +871,9 @@ it.layer(layerTest)("Git worktree creation", (it) => {
             exactName: true,
           }),
         { concurrency: "unbounded" },
-      );
+      ).pipe(TestClock.withLive);
 
+      assert.equal(configReadRaces, 1);
       assert.equal(peakConfigWriters, 1);
       for (const branch of branches) {
         const renamed = `${branch}-renamed`;
@@ -896,6 +905,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         }),
       );
 
+      // A retry after a race between these processes waits on the real clock.
       const renamed = yield* Effect.forEach(
         temporaryBranches,
         (branch) =>
@@ -905,7 +915,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
             newBranch: "feat/add-search",
           }),
         { concurrency: "unbounded" },
-      );
+      ).pipe(TestClock.withLive);
 
       assert.deepStrictEqual(renamed.map((result) => result.branch).toSorted(), [
         "feat/add-search",
