@@ -13,6 +13,7 @@ import type {
   ExecutionEnvironmentPlatform,
 } from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   LINKED_ENVIRONMENTS_SETTINGS_PATH,
   type PeerLink,
@@ -65,6 +66,22 @@ const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
   .add(EnvironmentHttpApi.groups.mcpOAuth)
   .annotateMerge(EnvironmentHttpApi.annotations);
+
+const LinkApi = HttpApi.make(EnvironmentHttpApi.identifier)
+  .add(EnvironmentHttpApi.groups.peerLink)
+  .annotateMerge(EnvironmentHttpApi.annotations);
+
+// A redirect could forward a pairing code or bearer to an unchecked origin.
+const withoutRedirects = (http: HttpClient.HttpClient) =>
+  HttpClient.transform(http, (response) =>
+    Effect.provideService(response, FetchHttpClient.RequestInit, { redirect: "manual" }),
+  );
+
+export const clientForLink = (http: HttpClient.HttpClient, origin: string) =>
+  HttpApiClient.make(LinkApi, { baseUrl: origin }).pipe(
+    Effect.provideService(HttpClient.HttpClient, withoutRedirects(http)),
+    Effect.map((api) => api.peerLink),
+  );
 
 /** The redirect registered for a link. Nothing ever listens there: the code comes back in the response. */
 const LINK_REDIRECT_URI = "http://127.0.0.1/t3code-peer-link";
@@ -122,7 +139,24 @@ export interface ResolvedPeerLink {
 /** What a link's session is called in the peer's Connections, before this environment's label. */
 export const LINK_CLIENT_NAME_PREFIX = "T3.CodeShip · ";
 
+export const linkingMachineName = (label: string) => {
+  const prefix = [LINK_CLIENT_NAME_PREFIX, "T3 Code · "].find((value) => label.startsWith(value));
+  return prefix === undefined ? label : label.slice(prefix.length);
+};
+
+/** Lower links cannot create more clients, even if they request a narrow grant. */
+export const mayPair = (
+  caller: { readonly peerLink: boolean; readonly access: AuthMcpClientAccess },
+  ceiling: RuntimeMode | undefined,
+) =>
+  caller.peerLink &&
+  caller.access === "full-access" &&
+  (ceiling === undefined || ceiling === "full-access");
+
 export const LINKED_ENVIRONMENTS_OFF = `Linked environments is off on this machine. Turn it on in ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`;
+
+export const isCurrentLink = (link: PeerLink, now: DateTime.Utc) =>
+  link.rejectedAt === undefined && DateTime.isGreaterThan(link.expiresAt, now);
 
 /**
  * Links from this environment to others. Linking signs this environment in to
@@ -143,6 +177,16 @@ export class PeerLinks extends Context.Service<
       input: PeerLinkCreateInput,
       options?: { readonly onlyNew?: boolean },
     ) => Effect.Effect<PeerLink, PeerLinkError>;
+    readonly introductionTarget: (
+      url: string,
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<{ readonly origin: string; readonly label: string }, PeerLinkError>;
+    readonly storeIntroduction: (
+      link: PeerLink,
+      token: Redacted.Redacted<string>,
+      beforeCreate: (name: string) => Effect.Effect<void, PeerLinkError>,
+    ) => Effect.Effect<void, PeerLinkError>;
+    readonly undoIntroduction: (name: string) => Effect.Effect<void, PeerLinkError>;
     readonly renew: (environmentId: EnvironmentId) => Effect.Effect<void, PeerLinkError>;
     /**
      * Renews the link in the background because the peer just answered or called in, so a
@@ -285,7 +329,11 @@ const probeFailure = (
   const unreachable = (message: string) => new PeerLinkError({ reason: "unreachable", message });
   const certificate = certificateErrorCode(error);
   if (certificate !== undefined) {
-    return unreachable(`${origin} presented a certificate this machine rejected (${certificate}).`);
+    return new PeerLinkError({
+      reason: "unreachable",
+      message: `${origin} presented a certificate this machine rejected (${certificate}).`,
+      certificateRejected: true,
+    });
   }
   if (HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError") {
     const code = connectionCode(error.reason.cause);
@@ -329,11 +377,7 @@ const make = Effect.gen(function* () {
     Effect.orDie,
   );
 
-  // Only the origin `peerOrigin` checked may receive a pairing code or token:
-  // a redirect could forward them anywhere, including plain http.
-  const peerHttpClient = HttpClient.transform(httpClient, (response) =>
-    Effect.provideService(response, FetchHttpClient.RequestInit, { redirect: "manual" }),
-  );
+  const peerHttpClient = withoutRedirects(httpClient);
 
   const clientFor = (origin: string) =>
     HttpApiClient.make(PeerHttpApi, { baseUrl: origin }).pipe(
@@ -595,6 +639,9 @@ const make = Effect.gen(function* () {
         reason: "unreachable",
         message: `This environment could not reach ${name}: ${failures.map((failure) => failure.message).join(" ")}`,
         ...(answeredAs === undefined ? {} : { answeredAs }),
+        ...(failures.some((failure) => failure.certificateRejected)
+          ? { certificateRejected: true }
+          : {}),
         cause: failures,
       });
     }
@@ -638,11 +685,7 @@ const make = Effect.gen(function* () {
     const row = yield* readRow(peer.environmentId);
     const stored = Option.isSome(row) ? yield* toLink(row.value) : undefined;
     const current =
-      stored !== undefined &&
-      stored.rejectedAt === undefined &&
-      DateTime.isGreaterThan(stored.expiresAt, yield* DateTime.now)
-        ? stored
-        : undefined;
+      stored !== undefined && isCurrentLink(stored, yield* DateTime.now) ? stored : undefined;
     if (keepLinked && current !== undefined) return { link: current, alreadyLinked: true };
     // Anything can answer as a linked machine, so an address alone renews its
     // link only where the link already reaches it, and never moves it.
@@ -685,15 +728,24 @@ const make = Effect.gen(function* () {
       lastReachedAt: now,
       lastError: null,
     };
+    yield* saveLink(linked, issued.access_token, onlyNew);
+    return { link: linked, alreadyLinked: false };
+  });
+
+  const saveLink = Effect.fn("PeerLinks.saveLink")(function* (
+    linked: PeerLink,
+    token: string,
+    onlyNew: boolean,
+    beforeCreate?: (name: string) => Effect.Effect<void, PeerLinkError>,
+  ) {
     // The token goes under a name of its own before the row points at it,
     // so the row and its token are replaced together.
     const secretName = yield* newSecretName;
-    yield* secrets
-      .set(secretName, new TextEncoder().encode(issued.access_token))
-      .pipe(Effect.catch(failStorage));
+    if (beforeCreate) yield* beforeCreate(secretName);
+    yield* secrets.set(secretName, new TextEncoder().encode(token)).pipe(Effect.catch(failStorage));
     // A token no row names could never be removed.
     const previous = yield* Effect.gen(function* () {
-      const urlsJson = yield* encodeUrls(origins).pipe(Effect.catch(failStorage));
+      const urlsJson = yield* encodeUrls(linked.urls).pipe(Effect.catch(failStorage));
       if (onlyNew) {
         const inserted = yield* sql<{ readonly environment_id: string }>`
           INSERT INTO peer_environment_links (
@@ -702,15 +754,15 @@ const make = Effect.gen(function* () {
           ) VALUES (
             ${linked.environmentId}, ${secretName}, ${linked.label}, ${urlsJson}, ${linked.access},
             ${DateTime.formatIso(linked.linkedAt)}, ${DateTime.formatIso(linked.expiresAt)},
-            ${DateTime.formatIso(now)}, NULL, 1
+            ${DateTime.formatIso(linked.linkedAt)}, NULL, 1
           )
           ON CONFLICT (environment_id) DO NOTHING
           RETURNING environment_id
         `.pipe(Effect.catch(failStorage));
-        if (inserted.length === 0) return yield* alreadyLinked(peer.label);
+        if (inserted.length === 0) return yield* alreadyLinked(linked.label);
         return Option.none<PeerLinkRow>();
       }
-      const previous = yield* readRow(peer.environmentId);
+      const previous = yield* readRow(linked.environmentId);
       yield* sql`
         INSERT INTO peer_environment_links (
           environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
@@ -718,7 +770,7 @@ const make = Effect.gen(function* () {
         ) VALUES (
           ${linked.environmentId}, ${secretName}, ${linked.label}, ${urlsJson}, ${linked.access},
           ${DateTime.formatIso(linked.linkedAt)}, ${DateTime.formatIso(linked.expiresAt)},
-          ${DateTime.formatIso(now)}, NULL, 1
+          ${DateTime.formatIso(linked.linkedAt)}, NULL, 1
         )
         ON CONFLICT (environment_id) DO UPDATE SET
           secret_name = excluded.secret_name,
@@ -739,8 +791,35 @@ const make = Effect.gen(function* () {
     if (Option.isSome(previous) && previous.value.secret_name !== secretName) {
       yield* secrets.remove(previous.value.secret_name).pipe(Effect.ignore);
     }
-    return { link: linked, alreadyLinked: false };
   });
+
+  const introductionTarget = Effect.fn("PeerLinks.introductionTarget")(function* (
+    url: string,
+    environmentId: EnvironmentId,
+  ) {
+    const { primary, peer } = yield* answeringAs([url], environmentId, environmentId);
+    if (!linkLimitsHold(peer) || !peer.capabilities.peerIntroduction) {
+      return yield* new PeerLinkError({
+        reason: "incompatible",
+        message: "Update the linked environment.",
+      });
+    }
+    return { origin: primary, label: peer.label };
+  });
+
+  const storeIntroduction: PeerLinks["Service"]["storeIntroduction"] = Effect.fn(
+    "PeerLinks.storeIntroduction",
+  )(function* (link, token, beforeCreate) {
+    yield* saveLink(link, Redacted.value(token), true, beforeCreate);
+  });
+
+  // Only this insertion uses the generated name. A concurrent replacement has its own.
+  const undoIntroduction: PeerLinks["Service"]["undoIntroduction"] = (name) =>
+    sql`DELETE FROM peer_environment_links WHERE secret_name = ${name}`.pipe(
+      Effect.andThen(secrets.remove(name)),
+      Effect.asVoid,
+      Effect.catch(failStorage),
+    );
 
   const describeUrl: PeerLinks["Service"]["describe"] = (url) =>
     peerOrigin(url).pipe(
@@ -1205,6 +1284,9 @@ const make = Effect.gen(function* () {
   return PeerLinks.of({
     enabled,
     link,
+    introductionTarget,
+    storeIntroduction,
+    undoIntroduction,
     renew,
     renewOnContact,
     start,

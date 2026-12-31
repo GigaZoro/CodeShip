@@ -42,6 +42,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { introduce } from "../peer/IntroducePeers.ts";
 import * as PeerLinkBack from "../peer/PeerLinkBack.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
@@ -55,9 +56,9 @@ import { authLocationFlags, type CliAuthLocationFlags, resolveCliAuthConfig } fr
  * Links live in this environment's database and secret store, so these
  * commands work whether or not its server is running.
  */
-const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A, E>(
+const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A, E, R>(
   flags: CliAuthLocationFlags,
-  run: (links: PeerLinks.PeerLinks["Service"]) => Effect.Effect<A, E>,
+  run: (links: PeerLinks.PeerLinks["Service"]) => Effect.Effect<A, E, R>,
   options?: { readonly quietLogs?: boolean },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
@@ -593,6 +594,37 @@ const environmentLandingReviewCommand = Command.make("landing-review", {
   ),
 );
 
+const environmentIntroduceCommand = Command.make("introduce", {
+  ...authLocationFlags,
+  first: Argument.String("first"),
+  second: Argument.String("second"),
+  access: Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
+    Flag.withDescription("Access for each new direction. Existing links keep their access."),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Link two machines to each other by id or unique name. Requires full access to both.",
+  ),
+  Command.withHandler((flags) =>
+    runWithPeerLinks(flags, (links) =>
+      introduce(flags.first, flags.second, flags.access).pipe(
+        Effect.provideService(PeerLinks.PeerLinks, links),
+        Effect.provide(FetchHttpClient.layer),
+        Effect.flatMap((directions) =>
+          Console.log(
+            directions
+              .map(
+                ({ from, to, existing }) =>
+                  `${from} → ${to}: ${existing ? "already linked, unchanged" : `linked with ${flags.access} access`}`,
+              )
+              .join("\n"),
+          ),
+        ),
+      ),
+    ),
+  ),
+);
+
 const environmentUnlinkCommand = Command.make("unlink", {
   ...authLocationFlags,
   environmentId: Argument.String("environment-id").pipe(
@@ -624,6 +656,7 @@ export const environmentCommand = Command.make("environment").pipe(
   Command.withDescription("Link other T3.CodeShip environments, so agents here can work there."),
   Command.withSubcommands([
     environmentLinkCommand,
+    environmentIntroduceCommand,
     environmentListCommand,
     environmentTaskStatusCommand,
     environmentLandingReviewCommand,

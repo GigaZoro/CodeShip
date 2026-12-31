@@ -72,7 +72,14 @@ import {
   EnvironmentSpeechStatus,
   EnvironmentSpeechTranscriptionResult,
 } from "./speech.ts";
-import { PeerLinkClientPairingCredential, PeerLinkClientPairingRequest } from "./peerLink.ts";
+import {
+  PeerIntroductionExchange,
+  PeerIntroductionExchangeResult,
+  PeerIntroductionRequest,
+  PeerIntroductionResult,
+  PeerLinkClientPairingCredential,
+  PeerLinkClientPairingRequest,
+} from "./peerLink.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
   OrchestrationV2ShellHttpSnapshot,
@@ -1073,10 +1080,25 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
   ) {}
 
 /**
- * What a linking environment asks of this one over its link, outside `/mcp`. The handler accepts
- * only a peer link's own session, so no agent's tool list ever carries it.
+ * Peer-only exchanges outside agent tools. An introduction uses both authenticated links
+ * and a one-time grant redeemed directly between the recipients.
  */
 class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink").add(
+  HttpApiEndpoint.post("introduce", "/api/peer-link/introduce", {
+    headers: OptionalBearerHeaders,
+    payload: PeerIntroductionRequest,
+    success: PeerIntroductionResult,
+    error: [
+      EnvironmentHttpUnauthorizedError,
+      EnvironmentHttpForbiddenError,
+      EnvironmentHttpInternalServerError,
+    ],
+  }),
+  HttpApiEndpoint.post("exchangeIntroduction", "/api/peer-link/introduction-exchange", {
+    payload: PeerIntroductionExchange,
+    success: PeerIntroductionExchangeResult,
+    error: [EnvironmentHttpForbiddenError],
+  }),
   HttpApiEndpoint.post("clientPairing", "/api/peer-link/client-pairing", {
     headers: OptionalBearerHeaders,
     payload: PeerLinkClientPairingRequest,

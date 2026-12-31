@@ -116,6 +116,7 @@ import * as PeerLinkBack from "./peer/PeerLinkBack.ts";
 
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerClientPairingHttp from "./peer/http.ts";
+import * as PeerIntroduction from "./peer/PeerIntroduction.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as SettlementRequests from "./peer/SettlementRequests.ts";
 import * as WorktreeOwnershipStore from "./workspace/WorktreeOwnershipStore.ts";
@@ -1158,7 +1159,11 @@ const layerMakeRoutes = Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
       Layer.provide(AuthHttp.layer),
       Layer.provide(McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer))),
-      Layer.provide(PeerClientPairingHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
+      Layer.provide(
+        PeerClientPairingHttp.layer.pipe(
+          Layer.provide(Layer.merge(PeerClientPairing.layerIssuer, PeerIntroduction.layer)),
+        ),
+      ),
       Layer.provide(CloudHttp.layer),
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(PullRequestHttp.layer),

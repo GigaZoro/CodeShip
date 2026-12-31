@@ -1,6 +1,5 @@
 import { type AuthEnvironmentScope, AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import type { AuthSessionId } from "@t3tools/contracts/baseSchemas";
-import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import {
   type PeerLinkClientPairingCredential,
   type PeerLinkClientPairingInput,
@@ -17,8 +16,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
-import * as HttpApi from "effect/http-api/HttpApi";
-import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -27,10 +24,6 @@ import * as PeerLinks from "./PeerLinks.ts";
 /** Long enough for the client to reach the linked environment and redeem it, and no longer. */
 const CLIENT_PAIRING_TTL = Duration.minutes(3);
 const CLIENT_LABEL_MAX_LENGTH = 80;
-
-const ClientPairingApi = HttpApi.make(EnvironmentHttpApi.identifier)
-  .add(EnvironmentHttpApi.groups.peerLink)
-  .annotateMerge(EnvironmentHttpApi.annotations);
 
 /** Why the linked environment will not mint a client pairing for this caller. */
 export class PeerClientPairingRefused extends Schema.TaggedError<PeerClientPairingRefused>()(
@@ -104,20 +97,13 @@ const makeIssuer = Effect.gen(function* () {
     // A full-access link's agents already run as this machine's user and could run
     // `t3 auth pairing create` themselves, so minting here adds no power. Any lower link would
     // gain more than it holds, and so would one an administrator's ceiling holds below full access.
-    if (
-      !caller.peerLink ||
-      caller.access !== "full-access" ||
-      (maxRuntimeMode !== undefined && maxRuntimeMode !== "full-access")
-    ) {
+    if (!PeerLinks.mayPair(caller, maxRuntimeMode)) {
       return yield* new PeerClientPairingRefused({
         reason: "not_a_full_access_link",
         message: "Only a full-access link may pair a client here.",
       });
     }
-    const prefix = [PeerLinks.LINK_CLIENT_NAME_PREFIX, "T3 Code · "].find((value) =>
-      caller.label.startsWith(value),
-    );
-    const via = prefix === undefined ? caller.label : caller.label.slice(prefix.length);
+    const via = PeerLinks.linkingMachineName(caller.label);
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
     if (request.link !== undefined) {
@@ -221,10 +207,8 @@ const make = Effect.gen(function* () {
     ) {
       return unsupported("version", peer.link.label);
     }
-    const api = yield* HttpApiClient.make(ClientPairingApi, { baseUrl: peer.url }).pipe(
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-    );
-    return yield* api.peerLink
+    const api = yield* PeerLinks.clientForLink(httpClient, peer.url);
+    return yield* api
       .clientPairing({
         headers: { authorization: `Bearer ${peer.token}` },
         payload: request,

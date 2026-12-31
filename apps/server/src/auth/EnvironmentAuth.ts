@@ -669,6 +669,7 @@ export class EnvironmentAuth extends Context.Service<
       readonly peerLink: boolean;
       readonly peerEnvironmentId?: EnvironmentId;
       readonly client: AuthClientMetadata;
+      readonly beforeCreate?: (id: AuthSessionId) => Effect.Effect<void, Error>;
       /**
        * `otherSessionRevocationCount` read before the sign-in was approved. The session is
        * refused when "revoke all others" has run since.
@@ -690,6 +691,7 @@ export class EnvironmentAuth extends Context.Service<
       code: string,
       access: AuthMcpClientAccess,
       peerLink?: boolean,
+      introductionProof?: string,
     ) => Effect.Effect<
       AuthMcpClientAccess,
       ServerAuthMcpApprovalCodeError | ServerAuthInternalError
@@ -1787,6 +1789,7 @@ export const make = Effect.gen(function* () {
         ttl: MCP_CLIENT_SESSION_TTL,
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
         peerLink: input.peerLink,
+        ...(input.beforeCreate ? { beforeCreate: input.beforeCreate } : {}),
         ...(input.peerEnvironmentId === undefined
           ? {}
           : { peerEnvironmentId: input.peerEnvironmentId }),
@@ -1811,9 +1814,11 @@ export const make = Effect.gen(function* () {
     code,
     access,
     peerLink = false,
+    introductionProof,
   ) =>
     resolveBootstrapGrant(code.trim(), {
       requiredScopes: mcpClientScopes(access),
+      ...(introductionProof === undefined ? {} : { proofKeyThumbprint: introductionProof }),
       allowedSubject: `${peerLink ? PEER_LINK_PAIRING_SUBJECT_PREFIX : MCP_APPROVAL_SUBJECT_PREFIX}${access}`,
     }).pipe(
       Effect.catchTags({
@@ -1825,7 +1830,9 @@ export const make = Effect.gen(function* () {
           Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "insufficient_scope" })),
       }),
       Effect.flatMap((grant) =>
-        grant.method !== "one-time-token" && grant.method !== "reusable-dev-token"
+        (grant.method !== "one-time-token" && grant.method !== "reusable-dev-token") ||
+        (introductionProof !== undefined &&
+          grant.subject !== `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${access}`)
           ? Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "not_a_pairing_code" }))
           : Effect.succeed(mcpApprovalLevel(grant.subject) ?? access),
       ),

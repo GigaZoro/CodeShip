@@ -471,6 +471,20 @@ needs a pasted code. From a terminal, use
 `--access full-access` and add `--both-ways --own-url <this machine's https or Tailscale address>`;
 `--reverse-access <mode>` sets what the other machine's agents may do here.
 
+If this machine already has **full access** to two others, you can link them to
+each other without typing a pairing code. Run `t3 environment list` here to find
+their IDs or unique names, then run `t3 environment introduce Box Desk --access read-only`
+with your own names and the access you want in both directions. Choose
+`read-only`, `approval-required`, `auto-accept-edits`, `auto`, or `full-access`.
+
+All three machines need **Linked environments** turned on. Box and Desk must
+be able to reach each other's addresses. Each checks its new link and shows who
+introduced it under **Authorized clients**, where you can revoke it separately.
+Existing links keep their original access. If a link has expired or was rejected,
+unlink it on the machine the command names before trying again. If either direction fails, the
+command undoes the new links. Check the address it names from the machine that
+couldn't reach it, then run the same command again.
+
 To link many machines at once, choose **Link several…** (it appears once this
 app has two other machines saved). Tick the machines, pick one access level for
 all of them, and confirm once. A machine can be ticked when this app is

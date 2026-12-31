@@ -112,6 +112,79 @@ export const PeerLinkNames = Schema.Struct({
 });
 export type PeerLinkNames = typeof PeerLinkNames.Type;
 
+const IntroductionRun = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const IntroductionSecret = Schema.RedactedFromValue(
+  TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+);
+
+/** Carried only over the introducer's two authenticated links. */
+export const PeerIntroductionRequest = Schema.Union([
+  Schema.Struct({
+    action: Schema.Literal("prepare"),
+    run: IntroductionRun,
+    other: EnvironmentId,
+    url: TrimmedNonEmptyString.check(Schema.isMaxLength(2048)),
+    access: AuthMcpClientAccess,
+  }),
+  Schema.Struct({
+    action: Schema.Literals(["issue", "finish", "cancel", "probe"]),
+    run: IntroductionRun,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("accept"),
+    run: IntroductionRun,
+    credential: IntroductionSecret,
+  }),
+]);
+export type PeerIntroductionRequest = typeof PeerIntroductionRequest.Type;
+
+export const PeerIntroductionResult = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("ready"), existing: Schema.Boolean }),
+  Schema.Struct({ status: Schema.Literal("issued"), credential: IntroductionSecret }),
+  Schema.Struct({ status: Schema.Literal("ok") }),
+  Schema.Struct({ status: Schema.Literals(["disabled", "denied", "relink", "stale"]) }),
+  Schema.Struct({
+    status: Schema.Literal("failed"),
+    reason: Schema.Literals([
+      "unreachable",
+      "certificate",
+      "wrong_environment",
+      "storage",
+      "incompatible",
+      "refused",
+    ]),
+  }),
+]);
+export type PeerIntroductionResult = typeof PeerIntroductionResult.Type;
+
+/** The two recipients compare preparations directly. A verifier never passes through the introducer. */
+const IntroductionParties = {
+  run: IntroductionRun,
+  from: EnvironmentId,
+  to: EnvironmentId,
+  via: EnvironmentId,
+  access: AuthMcpClientAccess,
+};
+export const PeerIntroductionExchange = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("confirm"), ...IntroductionParties }),
+  Schema.Struct({
+    action: Schema.Literal("redeem"),
+    ...IntroductionParties,
+    credential: IntroductionSecret,
+    verifier: IntroductionSecret,
+  }),
+]);
+export type PeerIntroductionExchange = typeof PeerIntroductionExchange.Type;
+export const PeerIntroductionExchangeResult = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("confirmed"), challenge: IntroductionRun }),
+  Schema.Struct({
+    status: Schema.Literal("linked"),
+    token: Schema.RedactedFromValue(TrimmedNonEmptyString),
+    expiresAt: Schema.DateTimeUtc,
+  }),
+]);
+export type PeerIntroductionExchangeResult = typeof PeerIntroductionExchangeResult.Type;
+
 export const PeerLinkCreateInput = Schema.Struct({
   /** Where the peer answers: an https, Tailscale, LAN or loopback base URL. */
   url: TrimmedNonEmptyString,
@@ -192,6 +265,7 @@ export class PeerLinkError extends Schema.TaggedError<PeerLinkError>()("PeerLink
   message: Schema.String,
   /** The environment that answered at the addresses of the one the user picked, when one did. */
   answeredAs: Schema.optionalKey(Schema.String),
+  certificateRejected: Schema.optionalKey(Schema.Boolean),
   cause: Schema.optionalKey(Schema.Defect()),
 }) {}
 

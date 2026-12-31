@@ -12,10 +12,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Stdio from "effect/Stdio";
+import * as Stream from "effect/Stream";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -27,7 +30,8 @@ import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Project from "../project/ProjectService.ts";
-import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import { descriptorOf, layerLinkingEnvironment, servePeer } from "../peer/PeerLinks.testkit.ts";
 import * as LandingReview from "../peer/LandingReview.ts";
 import { landingReviewRoute } from "../peer/linkThreadHttp.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -58,6 +62,59 @@ const serveMachine = (descriptor: ExecutionEnvironmentDescriptor) =>
       servePeer(descriptor, Layer.empty).pipe(Effect.provideContext(server)),
     ),
   );
+
+it.effect("introduce requires an explicit level and two links held here", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-introduce-cli-" });
+      const { settingsPath } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+      yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+      yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
+      const args = ["environment", "introduce", "box", "desk", "--base-dir", baseDir];
+      const unknown = yield* runCli([...args, "--access", "auto"]).pipe(Effect.flip);
+      expect(unknown).toMatchObject({ userMessage: "This machine has no link to box." });
+      const missing = yield* runCli(args).pipe(Effect.flip);
+      expect(missing).not.toMatchObject({ _tag: "UserError" });
+
+      const peers = yield* Effect.forEach(["box", "desk"], (name) =>
+        Effect.gen(function* () {
+          const descriptor = descriptorOf(name, name, { peerIntroduction: true });
+          const linking = yield* Layer.build(layerLinkingEnvironment(descriptor));
+          const links = Context.get(linking, PeerLinks.PeerLinks);
+          const socket = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+          const peer = yield* servePeer(descriptor, Layer.empty, Layer.empty, { links }).pipe(
+            Effect.provideContext(socket),
+          );
+          const pairing = yield* peer.auth.issuePairingCredential({
+            access: "full-access",
+            purpose: "peer-link",
+          });
+          return { url: peer.url, credential: pairing.credential };
+        }),
+      );
+      const input = peers.map(({ url, credential }) => `${url} ${credential}`).join("\n");
+      const stdin = Stream.make(new TextEncoder().encode(input));
+      yield* runCli([
+        "environment",
+        "link",
+        "--from",
+        "-",
+        "--access",
+        "full-access",
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.provideService(Stdio.Stdio, Stdio.make({ ...(yield* Stdio.Stdio), stdin })));
+      const command = [...args, "--access", "read-only"];
+      yield* runCli(command);
+      yield* runCli(command);
+      const transcript = (yield* TestConsole.logLines).join("\n");
+      expect(peers.some(({ credential }) => transcript.includes(credential))).toBe(false);
+      expect(transcript.includes("desk → box: linked with read-only access")).toBe(true);
+      expect(transcript.includes("box → desk: already linked, unchanged")).toBe(true);
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
 
 it.effect("links a file of environments, reports each line, and fails when one did not link", () =>
   Effect.scoped(

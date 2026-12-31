@@ -6,6 +6,7 @@
  */
 import {
   type AuthEnvironmentScope,
+  type AuthMcpClientAccess,
   type EnvironmentAuthorizationError,
   mcpClientScopes,
 } from "@t3tools/contracts/auth";
@@ -36,13 +37,37 @@ import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { PEER_LINK_PAIRING_SUBJECT_PREFIX } from "../persistence/AuthPairingLinks.ts";
 import { classifyPeerFailure } from "./PeerFailure.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
 /** Long enough for one call over the new link; a code nobody redeems is revoked at once. */
-const LINK_BACK_CODE_TTL = Duration.minutes(2);
+export const LINK_CODE_TTL = Duration.minutes(2);
 const LINK_BACK_CODE_LABEL = "T3.CodeShip link";
+
+export const issueLinkCode = (
+  auth: EnvironmentAuth.EnvironmentAuth["Service"],
+  access: AuthMcpClientAccess,
+  introduction?: { readonly label: string; readonly proofKeyThumbprint: string },
+) =>
+  auth.createPairingLink({
+    scopes: mcpClientScopes(access),
+    subject: introduction ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${access}` : "one-time-token",
+    label: LINK_BACK_CODE_LABEL,
+    ttl: LINK_CODE_TTL,
+    ...introduction,
+  });
+
+/** After a lost answer only successful revocation proves the grant was never spent. */
+export const revokeLinkCode = (auth: EnvironmentAuth.EnvironmentAuth["Service"], id: string) =>
+  auth
+    .revokePairingLink(id)
+    .pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not revoke a peer pairing code.", { reason: cause._tag }),
+      ),
+    );
 
 export class PeerLinkBack extends Context.Service<
   PeerLinkBack,
@@ -136,10 +161,7 @@ const make = Effect.fn("PeerLinkBack.make")(function* (
     codeId: string,
     failure: OrchestratorMcpFailure,
   ) {
-    const unspent = yield* environmentAuth.revokePairingLink(codeId).pipe(
-      Effect.tapError((cause) =>
-        Effect.logWarning("Could not revoke the pairing code to link back", cause),
-      ),
+    const unspent = yield* revokeLinkCode(environmentAuth, codeId).pipe(
       Effect.orElseSucceed(() => false),
     );
     if (!classifyPeerFailure(failure).postDispatchOutcomeUnknown || unspent) {
@@ -165,19 +187,12 @@ const make = Effect.fn("PeerLinkBack.make")(function* (
       );
     }
     const self = yield* environment.getDescriptor;
-    const code = yield* environmentAuth
-      .createPairingLink({
-        scopes: mcpClientScopes(reverse.access),
-        subject: "one-time-token",
-        label: LINK_BACK_CODE_LABEL,
-        ttl: LINK_BACK_CODE_TTL,
-      })
-      .pipe(
-        Effect.tapError((cause) =>
-          Effect.logWarning("Could not make a pairing code to link back", cause),
-        ),
-        Effect.option,
-      );
+    const code = yield* issueLinkCode(environmentAuth, reverse.access).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not make a pairing code to link back", cause),
+      ),
+      Effect.option,
+    );
     if (code._tag === "None") {
       return notLinked("This machine could not make a pairing code for it.");
     }
@@ -203,7 +218,7 @@ const make = Effect.fn("PeerLinkBack.make")(function* (
         Effect.onExit((exit) =>
           Exit.isSuccess(exit)
             ? Effect.void
-            : environmentAuth.revokePairingLink(code.value.id).pipe(Effect.ignore),
+            : revokeLinkCode(environmentAuth, code.value.id).pipe(Effect.ignore),
         ),
       );
   });

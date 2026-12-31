@@ -27,7 +27,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AuthHttp from "../auth/http.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as McpOAuthHttp from "../auth/mcpOAuthHttp.ts";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CloudLink from "../cloud/CloudLink.ts";
 import * as ServerConfig from "../config.ts";
@@ -40,6 +40,7 @@ import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as PeerHttp from "./http.ts";
 import * as PeerClientPairing from "./PeerClientPairing.ts";
+import * as PeerIntroduction from "./PeerIntroduction.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -75,7 +76,7 @@ export const layerEnvironmentAuth = (
   EnvironmentAuth.layer.pipe(
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true, ...settings })),
-    Layer.provide(Sqlite.layerMemory),
+    Layer.provideMerge(Sqlite.layerMemory),
     Layer.provideMerge(ServerSecretStore.layer),
     Layer.provideMerge(ServerEnvironment.layerIdentity),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix })),
@@ -102,6 +103,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
   routes: Layer.Layer<never, E2, R2> = Layer.empty,
   options: {
     readonly threads?: typeof McpToolAccessTestkit.liveThreadsLayer;
+    readonly links?: PeerLinks.PeerLinks["Service"];
     readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   } = {},
 ) =>
@@ -125,8 +127,19 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       getEnvironmentId: Ref.get(descriptor).pipe(Effect.map((current) => current.environmentId)),
       getDescriptor: Ref.get(descriptor),
     });
-    const authContext = yield* Layer.build(
+    const authWithDatabase = yield* Layer.build(
       layerEnvironmentAuth("t3-peer-link-peer-", options.settings),
+    );
+    // A test toolkit can supply a different database for delegation receipts.
+    const authContext = Context.omit(SqlClient.SqlClient)(authWithDatabase);
+    const introductions = PeerIntroduction.layer.pipe(
+      Layer.provide(
+        Layer.succeed(SqlClient.SqlClient, Context.get(authWithDatabase, SqlClient.SqlClient)),
+      ),
+      Layer.provide(
+        options.links ? Layer.succeed(PeerLinks.PeerLinks, options.links) : layerRecordContacts,
+      ),
+      Layer.provide(FetchHttpClient.layer),
     );
     const layerRecordBearers = HttpRouter.middleware(
       (httpEffect) =>
@@ -206,7 +219,12 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
             ),
           ),
         ),
-        Layer.provide(PeerHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
+        Layer.provide(
+          PeerHttp.layer.pipe(
+            Layer.provide(PeerClientPairing.layerIssuer),
+            Layer.provide(introductions),
+          ),
+        ),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
@@ -246,6 +264,13 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     return {
       url,
       auth,
+      restartIntroductions: Layer.build(
+        introductions.pipe(
+          Layer.provide(Layer.succeedContext(authContext)),
+          Layer.provide(layerEnvironment),
+          Layer.fresh,
+        ),
+      ),
       /** Its settings, as for turning its Linked environments beta off. */
       settings: Context.get(authContext, ServerSettings.ServerSettingsService),
       descriptor,

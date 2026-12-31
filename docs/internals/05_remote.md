@@ -42,6 +42,14 @@ side lists and revokes it in Machines & access like any other session, and owns 
   [`TaskFolders`](../../apps/server/src/workspace/TaskFolders.ts) at every run.
 - **Namespace idempotency keys.** All callers on the linking side share one session on the receiving
   side, so idempotency keys must be hashed with the caller's namespace before forwarding.
+- **Introductions require two full-access links.** The introducer forwards each one-use grant
+  through the [peer HTTP routes](../../apps/server/src/peer/http.ts), outside agent tool history.
+  A self-declared environment ID cannot prove who is redeeming it. Each peer checks the other's
+  matching preparation at its verified origin and binds the grant to a verifier only that recipient
+  holds. The issuer owns the session and the recipient owns the link. Each records identifiers
+  before publication so a restart can undo unfinished work without touching a replacement.
+  Keep the finished side cancellable while the other side can still fail. Ordinary link-back
+  still accepts only the caller itself.
 - **Long calls send progress so the relay keeps them.** T3 Connect's edge drops a request that sends
   nothing for about 100 seconds. The linking side asks for progress on every forwarded call, and the
   receiving `/mcp` streams progress notifications well inside that limit while the tool runs
