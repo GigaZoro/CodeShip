@@ -378,7 +378,7 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
-import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { hasRepoConcurrencyAdmission } from "../peer/RepoCapTuning.ts";
 import {
   awaitsRepoCapLaunch,
   hasEligiblePendingResultClaim,
@@ -3124,9 +3124,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const accountRouting = yield* Effect.serviceOption(AccountRouting);
-  const enforcesSeatAdmission = Option.isSome(
-    yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
-  );
+  const enforcesSeatAdmission = yield* hasRepoConcurrencyAdmission;
   let lastResultArrivalOrder = 0;
   // Global monotonic arrival order across chats and restarts, anchored to the persisted event
   // sequence (every committed claim writes at least one event, so restarts always advance past it).

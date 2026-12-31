@@ -68,7 +68,7 @@ import {
   isResultDeliveryRun,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
-import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import { hasRepoConcurrencyAdmission } from "../peer/RepoCapTuning.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -513,9 +513,7 @@ export const make = Effect.gen(function* () {
     ProviderTurnStartService.ProviderTurnStartServiceV2,
   );
   const mcpRegistryOption = yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry);
-  const enforcesSeatAdmission = Option.isSome(
-    yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
-  );
+  const enforcesSeatAdmission = yield* hasRepoConcurrencyAdmission;
   /**
    * Hands a host reattached after a planned update to every run its process is still working on.
    * `preserved` are the threads whose runs were taken over. Any failure ends the process the way a

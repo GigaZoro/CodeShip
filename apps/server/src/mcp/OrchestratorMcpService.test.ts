@@ -16429,6 +16429,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                 })),
               ),
             getOpenCommandTasks: Effect.succeed([]),
+            countThreadsWithHeldResults: () => Effect.succeed(0),
             getThread: (threadId) => {
               const found = existingThreads.get(threadId);
               return found === undefined

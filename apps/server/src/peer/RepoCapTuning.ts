@@ -1,4 +1,19 @@
 import type { WaitForTurnCounts } from "@t3tools/shared/landingMetrics";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+
+export const REPO_CONCURRENCY_ADMISSION_SERVICE_ID = "t3/peer/RepoConcurrencyAdmission" as const;
+
+class RepoConcurrencyAdmissionMarker extends Context.Service<
+  RepoConcurrencyAdmissionMarker,
+  object
+>()(REPO_CONCURRENCY_ADMISSION_SERVICE_ID) {}
+
+/** Whether `RepoConcurrencyAdmission` is provided in the current Effect context (leaf-safe, avoids ESM cycles). */
+export const hasRepoConcurrencyAdmission: Effect.Effect<boolean> = Effect.serviceOption(
+  RepoConcurrencyAdmissionMarker,
+).pipe(Effect.map(Option.isSome));
 
 /**
  * Derives the per-repository implementation cap from the fleet's landing metrics (AB#8051).

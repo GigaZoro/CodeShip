@@ -41,7 +41,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { isActiveRun } from "../orchestration-v2/ThreadManagementService.ts";
+import { isActiveRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
@@ -763,7 +763,7 @@ export class RepoConcurrencyAdmission extends Context.Service<
       shouldYield?: (decision: RepoConcurrencyDecision) => Effect.Effect<boolean, E, R>,
     ) => Effect.Effect<RepoConcurrencyReservationResult<A>, E, R>;
   }
->()("t3/peer/RepoConcurrencyAdmission") {}
+>()(RepoCapTuning.REPO_CONCURRENCY_ADMISSION_SERVICE_ID) {}
 
 /**
  * Whether an agent's or a linked environment's send can wake an implementation thread (ignoring
