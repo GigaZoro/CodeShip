@@ -3312,28 +3312,42 @@ it.effect("a model pick Auto refuses leaves the chat's intent unchanged too (AB#
   return Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
 
-    const refused = yield* server
-      .callTool({
-        name: "t3_thread_configure",
-        arguments: {
-          threadId: "auto-thread",
-          intent: "research",
-          modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5" },
-        },
-      })
-      .pipe(
-        Effect.provideService(
-          McpInvocationContext.McpInvocationContext,
-          clientScope("full-access"),
-        ),
-        Effect.provideService(McpSchema.McpServerClient, client),
-      );
+    const pick = (quotaAwareAuto: boolean) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: {
+            threadId: "auto-thread",
+            intent: "research",
+            modelSelection: {
+              instanceId: "claude",
+              model: "claude-sonnet-5-5",
+              ...(quotaAwareAuto ? { quotaAwareAuto } : {}),
+            },
+          },
+        })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
 
-    expect(declaredFailure(refused)).toMatchObject({
+    expect(declaredFailure(yield* pick(true))).toMatchObject({
       code: "auto_mode_unavailable",
       message: detail,
     });
     expect(commands).toEqual([]);
+
+    // Auto has no say over an exact pin.
+    expect((yield* pick(false)).isError).toBe(false);
+    expect(commands).toContainEqual(
+      expect.objectContaining({
+        type: "thread.model-selection.set",
+        modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5" },
+      }),
+    );
   }).pipe(
     Effect.provide(
       layerThreadToolkit.pipe(
@@ -3359,8 +3373,10 @@ it.effect("a model pick Auto refuses leaves the chat's intent unchanged too (AB#
                   deletedAt: null,
                 },
               } as never),
-            checkAutoPick: ({ commandId }) =>
-              Effect.fail(new OrchestratorAutoRouteUnavailableError({ commandId, detail })),
+            checkAutoPick: ({ commandId, modelSelection }) =>
+              modelSelection.quotaAwareAuto
+                ? Effect.fail(new OrchestratorAutoRouteUnavailableError({ commandId, detail }))
+                : Effect.void,
             dispatch: (command) =>
               Effect.sync(() => {
                 commands.push(command);

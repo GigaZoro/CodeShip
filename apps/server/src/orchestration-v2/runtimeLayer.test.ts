@@ -21,7 +21,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { IssueTrackerKind } from "@t3tools/contracts/issue";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTHENTICATION_FAILED_FAILURE_CODE,
   MAX_THREAD_STARRED_MESSAGES,
@@ -66,7 +66,12 @@ import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
 import type { DispatchCommand } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
+import {
+  asksForTier,
+  AccountRouting,
+  layer as accountRoutingLayer,
+  runLiftsScope,
+} from "./AccountRouting.ts";
 import {
   limitFailoverCommand,
   limitFailoverDecision,
@@ -107,6 +112,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -23315,6 +23321,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   let hasAcpRegistryAccount: boolean;
   /** What both Claude accounts list now. */
   let claudeCatalog: ReadonlyArray<ServerProviderModel>;
+  /** What the chat's work asked Auto for. */
+  let askedOfAuto: AutoRoutingConstraints | undefined;
   const readProviders = Effect.map(DateTime.now, (now) => {
     const checkedAt = DateTime.formatIso(now);
     const account = (
@@ -23431,7 +23439,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
-          getAutoRoutingConstraints: () => Effect.undefined,
+          getAutoRoutingConstraints: () => Effect.succeed(askedOfAuto),
           getRunsUnderwayOn: () => Effect.succeed([]),
           getLimitRecoveryCandidates: () => Effect.succeed([]),
           getThreadShell: (id) =>
@@ -23465,6 +23473,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         codexPaysPerUse = false;
         hasAcpRegistryAccount = false;
         claudeCatalog = claudeModels;
+        askedOfAuto = undefined;
         fundingRead = true;
       });
       const setupLimitedThread = Effect.fnUntraced(function* (
@@ -23722,7 +23731,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               routingLayer,
               Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
                 withAdmission: (effect) => effect,
-                select: ({ accepts, requiredOptions }) =>
+                select: ({ accepts, requiredOptions, routingConstraints }) =>
                   Effect.gen(function* () {
                     for (const provider of yield* readProviders) {
                       // An ACP Registry account reports no usage.
@@ -23731,6 +23740,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                         provider,
                         undefined,
                         requiredOptions,
+                        asksForTier(routingConstraints),
                       ).find((profile) => accepts(provider, profile));
                       if (selection) return yield* autoRouteTo(provider, selection);
                     }
@@ -24315,6 +24325,55 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             yield* assertStartedOn(woken.threadId, woken.messageId, expected);
             const { thread } = yield* orchestrator.getThreadProjection(woken.threadId);
             assert.isTrue(thread.modelSelection.quotaAwareAuto);
+          }),
+      );
+
+      it.effect.each([
+        { minTier: "standard", refusal: undefined },
+        {
+          minTier: "frontier",
+          refusal:
+            "because its work asked for at least the frontier tier. Choose a model of that tier, or use this chat without Auto.",
+        },
+      ] as const)(
+        "a chat whose work asked for the $minTier tier goes on with the new version of its model only within it (AB#21592)",
+        ({ minTier, refusal }) =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const saved = claudeModels.find(({ slug }) => slug.includes("sonnet"))!;
+            const newer = { ...saved, slug: "claude-sonnet-9-9", name: "Newer Sonnet" };
+            claudeAlternateHasRoom = true;
+            askedOfAuto = { minTier: "standard" };
+            const threadId = ThreadId.make(`auto-newer-version:${minTier}`);
+            const messageId = MessageId.make(`${threadId}:next`);
+            const chat = yield* startIdleAutoChat(threadId, claudeSelection);
+            yield* orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`${threadId}:move`),
+              threadId,
+              modelSelection: autoModeTarget({
+                selection: { instanceId: claudeAlternateInstanceId, model: saved.slug },
+              }),
+            });
+            claudeCatalog = [newer, ...claudeModels.filter(({ slug }) => slug !== saved.slug)];
+            askedOfAuto = { minTier };
+            const sent = yield* Effect.result(
+              sendToChat(threadId, {
+                messageId,
+                dispatchMode: { type: "start_immediately" },
+                ...byPerson,
+              }),
+            );
+            if (refusal === undefined) {
+              assert.isTrue(Result.isSuccess(sent), String(Result.isFailure(sent) && sent.failure));
+              const run = (yield* chat.runs).find((next) => next.userMessageId === messageId)!;
+              assert.equal(run.modelSelection.instanceId, claudeAlternateInstanceId);
+              assert.equal(run.modelSelection.model, newer.slug);
+            } else {
+              assert.isTrue(Result.isFailure(sent));
+              assert.include(String(Result.isFailure(sent) && sent.failure), refusal);
+              assert.lengthOf(yield* chat.runs, 1);
+            }
           }),
       );
 

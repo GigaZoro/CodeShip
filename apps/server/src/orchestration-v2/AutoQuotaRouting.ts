@@ -239,9 +239,7 @@ export const layer = Layer.effect(
                 input.accepts(provider, selection)
             : input.accepts,
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
-          includeTierAlternatives:
-            input.routingConstraints?.capabilityTier !== undefined ||
-            input.routingConstraints?.minTier !== undefined,
+          includeTierAlternatives: AccountRouting.asksForTier(input.routingConstraints),
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
           ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
           cachedOnly,

@@ -145,6 +145,41 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("explains the model a request could have run, not the first one an account lists", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const [account, other] = providers as [ServerProvider, ServerProvider];
+    const result = yield* chooseQuotaDestination(
+      {
+        ...context,
+        providers: providers.map((p) => ({
+          ...p,
+          auth: { ...p.auth, fundingScope: "workspace" as const },
+        })),
+        workspaceFundingByModel: new Map([
+          [
+            account.instanceId,
+            new Map([
+              ["main", "included" as const],
+              ["alternative", "metered" as const],
+            ]),
+          ],
+        ]),
+      },
+      "interactive",
+      { accepts: (p, s) => p.driver === account.driver && s.model === "alternative" },
+    );
+    expect(result).toMatchObject({
+      kind: "unavailable",
+      exclusions: [
+        { instanceId: account.instanceId, model: "alternative", reason: "metered" },
+        { instanceId: other.instanceId, model: null, reason: "not_eligible" },
+        { model: null, reason: "not_eligible" },
+      ],
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect("explains unverified managed Codex and Claude token logins even with quota left", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(now);
