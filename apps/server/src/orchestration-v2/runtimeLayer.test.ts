@@ -21,7 +21,11 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { IssueTrackerKind } from "@t3tools/contracts/issue";
-import { statesAutoTier, type AutoRoutingConstraints, type ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  statesAutoTier,
+  type AutoRoutingConstraints,
+  type ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import {
   AUTHENTICATION_FAILED_FAILURE_CODE,
   MAX_THREAD_STARRED_MESSAGES,
@@ -66,11 +70,7 @@ import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
 import type { DispatchCommand } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import {
-  AccountRouting,
-  layer as accountRoutingLayer,
-  runLiftsScope,
-} from "./AccountRouting.ts";
+import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
 import {
   limitFailoverCommand,
   limitFailoverDecision,
@@ -4225,6 +4225,119 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive", (it) => {
         );
         assert.deepEqual(after.thread.modelSelection, thread.modelSelection);
         assert.equal(after.thread.autoRouteOwnerRunId, first.id);
+      }),
+  );
+
+  it.effect.each(["completes", "stops"] as const)(
+    "re-routes an Auto message that assumed steering when the active turn %s before admission",
+    (transition) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`auto-delivery-assumed-steer-${transition}`);
+        const { message } = wakeThread(threadId);
+        const asksAuto = { requestedModelSelection: { ...modelSelection, quotaAwareAuto: true } };
+        const raised = { ...modelSelection, options: highEffort };
+        yield* createWakeThread(threadId);
+        yield* orchestrator.dispatch({
+          ...message("original"),
+          ...asksAuto,
+          modelSelection,
+          autoRoute: autoDecision,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const { now } = yield* attachRunningTurn(threadId, first);
+
+        let raced = false;
+        const racingOrchestrator = Layer.succeed(Orchestrator.OrchestratorV2, {
+          ...orchestrator,
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (!raced && command.type === "message.dispatch" && command.threadId === threadId) {
+                raced = true;
+                if (transition === "completes") {
+                  yield* eventSink
+                    .write({
+                      events: [
+                        {
+                          id: EventId.make(`${threadId}:first-done`),
+                          type: "run.updated",
+                          threadId,
+                          runId: first.id,
+                          providerInstanceId: first.providerInstanceId,
+                          occurredAt: now,
+                          payload: {
+                            ...first,
+                            status: "completed",
+                            startedAt: now,
+                            completedAt: now,
+                          },
+                        },
+                      ],
+                    })
+                    .pipe(Effect.orDie);
+                } else {
+                  yield* orchestrator.dispatch({
+                    type: "thread.stop",
+                    commandId: CommandId.make(`${threadId}:stop-race`),
+                    threadId,
+                    reason: "Stopped by user",
+                  });
+                }
+              }
+              return yield* orchestrator.dispatch(command);
+            }),
+        });
+        const threadsLayer = ThreadManagementService.layer.pipe(
+          Layer.provide(CommandReceiptStore.layer),
+          Layer.provide(racingOrchestrator),
+          Layer.provide(
+            Layer.mock(AccountRouting)({
+              route: (input) => Effect.succeed(input.selection),
+              getAutoRoutingConstraints: () => Effect.undefined,
+              routeStartedAuto: ({ selection }) => Effect.succeed({ kind: "stay", selection }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+              withAdmission: (effect) => effect,
+              select: (request) =>
+                Effect.succeed({
+                  ...autoDecision,
+                  selection:
+                    request.routingConstraints?.turnTier === "frontier" ? raised : modelSelection,
+                  ...(request.routingConstraints
+                    ? { routingConstraints: request.routingConstraints }
+                    : {}),
+                }),
+            }),
+          ),
+        );
+        const sent = {
+          ...message("hard"),
+          text: "Find the root cause of the deadlock",
+          dispatchMode: { type: "start_immediately" as const },
+          deliveryIntent: "auto" as const,
+        };
+        const receipt = yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          yield* threads.dispatch(sent);
+          return yield* receipts.getByCommandId(sent.commandId);
+        }).pipe(Effect.provide(Layer.merge(threadsLayer, CommandReceiptStore.layer)));
+
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const own = after.runs.find((run) => run.userMessageId === sent.messageId);
+        const effects = (yield* outbox.listByCommandId(sent.commandId)).map(
+          ({ request }) => request.type,
+        );
+        assert.isDefined(own);
+        assert.deepEqual(own?.modelSelection, raised);
+        assert.deepEqual(own?.autoRoute?.routingConstraints, { turnTier: "frontier" });
+        assert.notInclude(effects, "provider-turn.steer");
+        assert.equal(Option.getOrUndefined(receipt)?.status, "accepted");
       }),
   );
 

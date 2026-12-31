@@ -558,6 +558,15 @@ export class OrchestratorAutoRouteUnavailableError extends Schema.TaggedError<Or
   }
 }
 
+export class OrchestratorAutoRouteDeliveryChangedError extends Schema.TaggedError<OrchestratorAutoRouteDeliveryChangedError>()(
+  "OrchestratorAutoRouteDeliveryChangedError",
+  { commandId: CommandId, threadId: ThreadId },
+) {
+  override get message(): string {
+    return `Delivery for Auto command ${this.commandId} changed before admission on thread ${this.threadId}.`;
+  }
+}
+
 export class OrchestratorSendTargetUnavailableError extends Schema.TaggedError<OrchestratorSendTargetUnavailableError>()(
   "OrchestratorSendTargetUnavailableError",
   { threadId: ThreadId, reason: Schema.Literals(["not_found", "archived"]) },
@@ -860,6 +869,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorSubagentThreadReadOnlyError,
   OrchestratorReviewRunningError,
   OrchestratorAutoRouteUnavailableError,
+  OrchestratorAutoRouteDeliveryChangedError,
   OrchestratorSendTargetUnavailableError,
   OrchestratorThreadAboveModeLimitError,
   OrchestratorProviderSelectionBusyError,
@@ -13094,6 +13104,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (boundRun !== undefined && liveTargetRunId !== undefined && !noticeJoinsTurn) {
       return yield* routeUnavailable(command.commandId);
     }
+    // Auto skipped its own-turn checks because routing expected to join that active run.
+    // When admission instead starts/queues a turn or targets another run, route it again.
+    const joinsExpectedRun =
+      ((dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") &&
+        dispatchMode.targetRunId === command.autoRouteAssumedSteerRunId) ||
+      steerWhenReadyRunId === command.autoRouteAssumedSteerRunId;
+    if (command.autoRouteAssumedSteerRunId !== undefined && !joinsExpectedRun) {
+      return yield* new OrchestratorAutoRouteDeliveryChangedError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+      });
+    }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const { targetRunId } = dispatchMode;
       const target = projection.runs.find((run) => run.id === targetRunId);
@@ -25291,6 +25313,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorItemDelegateLimitError" ||
             cause._tag === "OrchestratorReviewRoundLimitError" ||
             cause._tag === "OrchestratorReviewRunningError" ||
+            cause._tag === "OrchestratorAutoRouteDeliveryChangedError" ||
             cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
             cause._tag === "OrchestratorRepoCapQueueHeldError" ||
             (command.type === "message.dispatch" &&
