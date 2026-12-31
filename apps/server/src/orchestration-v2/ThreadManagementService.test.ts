@@ -535,6 +535,9 @@ function claudeAccounts() {
     providers: ReadonlyArray<ServerProvider>,
     fundingForWorkspace?: ProviderRegistry.ProviderRegistry["Service"]["fundingForWorkspace"],
     constraints?: AutoRoutingConstraints,
+    autoWorkspaceModels: NonNullable<
+      ProviderRegistry.ProviderRegistry["Service"]["autoWorkspaceModels"]
+    > = () => Effect.undefined,
   ) =>
     AccountRouting.layer.pipe(
       Layer.provide(
@@ -548,7 +551,7 @@ function claudeAccounts() {
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
-            autoWorkspaceModels: () => Effect.undefined,
+            autoWorkspaceModels,
             ...(fundingForWorkspace === undefined ? {} : { fundingForWorkspace }),
           }),
         ),
@@ -602,6 +605,8 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     readonly constraints?: AutoRoutingConstraints;
     /** What the router excluded when it finds no route. */
     readonly exclusions?: ReadonlyArray<AutoRouteExclusion>;
+    /** Whether the chat's folder has a catalog of its own, which only the router reads. */
+    readonly unreadFolder?: boolean;
   }) => {
     const { accounts, first, named, settingsLayer, routing } = claudeAccounts();
     const plan = accounts.find((account) => account.instanceId === named)!;
@@ -626,6 +631,8 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       ...(input.options ? { options: input.options } : {}),
     };
     const asked: Array<AutoQuotaRouting.QuotaDestinationRequest["requestId"]> = [];
+    const folderModels = () =>
+      Effect.sync(() => (asked.length === 0 ? null : input.models.map(listed)));
     const offer = (
       request: Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "requiredOptions">,
     ) =>
@@ -657,7 +664,12 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
           ...(input.proven ? { autoRoute: { selection: saved } as never } : {}),
         },
       ],
-      accountRouting: routing(providers, undefined, input.constraints),
+      accountRouting: routing(
+        providers,
+        undefined,
+        input.constraints,
+        input.unreadFolder ? folderModels : undefined,
+      ),
       quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
         withAdmission: (effect) => effect,
         select: (request) =>
@@ -702,6 +714,13 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
   };
 
   const byPerson = { createdBy: "user", creationSource: "web" } as const;
+  const wake = {
+    createdBy: "agent",
+    creationSource: "server",
+    delegatedCompletion: { parentRunId: ownerRunId, generation: 1, taskIds: [] },
+  } as const;
+  const high = [{ id: "effort", value: "high" }];
+
   const send = (
     from: Pick<
       Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>,
@@ -740,15 +759,8 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
 
   it.effect.each([
     { sender: "a person's message", from: byPerson },
-    {
-      sender: "a completion wake",
-      from: {
-        createdBy: "agent",
-        creationSource: "server",
-        delegatedCompletion: { parentRunId: ownerRunId, generation: 1, taskIds: [] },
-      },
-    },
-  ] as const)("$sender continues on the newer version, on the same account", ({ from }) => {
+    { sender: "a completion wake", from: wake },
+  ])("$sender continues on the newer version, on the same account", ({ from }) => {
     const chat = setup({ saved: older, models: [newer, older] });
     return chat.run(
       Effect.gen(function* () {
@@ -949,6 +961,212 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         expect(chat.dispatched).toMatchObject([
           { modelSelection: { instanceId: chat.first, model: newest, options } },
         ]);
+      }),
+    );
+  });
+
+  it.effect(
+    "a message asking for an effort only another account's newer version runs moves there",
+    () => {
+      const chat = setup({
+        saved: older,
+        models: [{ slug: newer, efforts: ["xhigh"] }],
+        peerModels: [{ slug: newest, efforts: ["high"] }],
+      });
+      return chat.run(
+        Effect.gen(function* () {
+          yield* send({
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection: {
+              instanceId: chat.named,
+              model: older,
+              options: high,
+              quotaAwareAuto: true,
+            },
+          });
+          expect(chat.dispatched).toMatchObject([
+            { modelSelection: { instanceId: chat.first, model: newest, options: high } },
+          ]);
+        }),
+      );
+    },
+  );
+
+  it.effect.each([
+    { sender: "a person's message", from: () => byPerson },
+    { sender: "a completion wake", from: () => wake },
+    {
+      sender: "a recovery on that account",
+      from: (instanceId: ProviderInstanceId) =>
+        ({
+          createdBy: "agent",
+          creationSource: "server",
+          automaticContinuationOfRunId: ownerRunId,
+          modelSelection: { instanceId, model: older, options: high, quotaAwareAuto: true },
+        }) as const,
+    },
+  ])("$sender keeps the effort when only the other account's newer version has it", ({ from }) => {
+    const chat = setup({
+      saved: older,
+      options: high,
+      models: [sonnet],
+      peerModels: [
+        { slug: older, efforts: ["low"] },
+        { slug: newest, efforts: ["high"] },
+      ],
+      proven: true,
+    });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send(from(chat.first));
+        expect(chat.dispatched).toMatchObject([
+          { modelSelection: { instanceId: chat.first, model: newest, options: high } },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("a chat whose folder was not read yet sends on the first attempt", () => {
+    const chat = setup({
+      saved: older,
+      options: [...high, { id: "fastMode", value: false }],
+      models: [{ slug: newer, efforts: ["high"] }],
+      proven: true,
+      unreadFolder: true,
+    });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send();
+        expect(chat.dispatched).toMatchObject([
+          { modelSelection: { instanceId: chat.named, model: newer, options: high } },
+        ]);
+      }),
+    );
+  });
+
+  describe("every small catalog, against the one rule Auto follows", () => {
+    type Catalog = Readonly<Record<string, ReadonlyArray<string>>>;
+    const catalogs: Readonly<Record<string, Catalog>> = {
+      "the saved version without the effort": { [older]: ["low"] },
+      "a new version on the effort": { [newest]: ["high"] },
+      "the saved version without the effort and a new one on it": {
+        [older]: ["low"],
+        [newest]: ["high"],
+      },
+      "a new version on Auto's own effort": { [newer]: ["xhigh"] },
+      "two new versions, each on one effort": { [newer]: ["xhigh"], [newest]: ["high"] },
+      "another family": { [sonnet]: ["high", "xhigh"] },
+    };
+    interface Chat {
+      readonly proven: boolean;
+      readonly keeps: boolean;
+      readonly asks: boolean;
+      readonly sender: "person" | "wake" | "agent" | "recovery";
+    }
+    const chats: ReadonlyArray<Chat> = [true, false].flatMap((proven) =>
+      [true, false].flatMap((keeps) =>
+        (["person", "wake", "recovery"] as const)
+          .map((sender): Chat => ({ proven, keeps, asks: false, sender }))
+          // Repeating the options the chat has asks for nothing new.
+          .concat(keeps ? [] : [{ proven, keeps, asks: true, sender: "agent" }]),
+      ),
+    );
+
+    /** The newest version there that runs one of the efforts the chat can go on with. */
+    const goesOn = (catalog: Catalog, chat: Chat) => {
+      const kept = chat.keeps ? ["high"] : [];
+      const efforts = chat.asks
+        ? ["high"]
+        : chat.proven || chat.sender === "recovery"
+          ? [...kept, "xhigh"]
+          : ["xhigh", ...kept];
+      for (const effort of efforts)
+        for (const model of [newest, newer, older])
+          if (catalog[model]?.includes(effort)) return `${model} ${effort}`;
+      return null;
+    };
+    /** The account and model the message runs on, or that Auto refuses it. */
+    const expected = (own: Catalog, peer: Catalog, chat: Chat) => {
+      const onPeer = goesOn(peer, chat);
+      if (chat.sender === "recovery") return onPeer ? `claude_first ${onPeer}` : "refused";
+      if (chat.proven && own[older]) return `claude_named ${older}${chat.keeps ? " high" : ""}`;
+      const onOwn = goesOn(own, chat);
+      if (onOwn) return `claude_named ${onOwn}`;
+      if (onPeer) return `claude_first ${onPeer}`;
+      // Only the other family is left: its own account refuses it, another one takes it on.
+      if (own[sonnet]) return "refused";
+      return peer[sonnet] ? `claude_first ${sonnet}${chat.asks ? " high" : ""}` : "refused";
+    };
+
+    const pairs = Object.keys(catalogs).flatMap((own) =>
+      Object.keys(catalogs).map((peer) => ({ own, peer })),
+    );
+    it.effect.each(pairs)("its account lists $own; the other lists $peer", ({ own, peer }) =>
+      Effect.gen(function* () {
+        const models = (name: string) =>
+          Object.entries(catalogs[name]!).map(([slug, efforts]) => ({
+            slug,
+            efforts: [...efforts],
+          }));
+        const outcome = (chat: Chat) => {
+          const test = setup({
+            saved: older,
+            ...(chat.keeps && { options: high }),
+            models: models(own),
+            peerModels: models(peer),
+            proven: chat.proven,
+            constraints: { minTier: "standard" },
+          });
+          const asks = (instanceId: ProviderInstanceId, options: ModelSelection["options"]) => ({
+            createdBy: "agent" as const,
+            creationSource: "server" as const,
+            modelSelection: {
+              instanceId,
+              model: older,
+              ...(options && { options }),
+              quotaAwareAuto: true as const,
+            },
+          });
+          const from = {
+            person: byPerson,
+            wake,
+            agent: asks(test.named, high),
+            recovery: {
+              ...asks(test.first, chat.keeps ? high : undefined),
+              automaticContinuationOfRunId: ownerRunId,
+            },
+          }[chat.sender];
+          return test.run(
+            send(from).pipe(
+              Effect.map(() => {
+                const [command] = test.dispatched;
+                const ran = command?.type === "message.dispatch" ? command.modelSelection : null;
+                return ran
+                  ? [
+                      ran.instanceId,
+                      ran.model,
+                      ...(ran.options ?? []).map(({ value }) => value),
+                    ].join(" ")
+                  : "not sent";
+              }),
+              Effect.catch((error) =>
+                Effect.succeed(
+                  /funding/.test(JSON.stringify(error)) ? "refused for funding" : "refused",
+                ),
+              ),
+            ),
+          );
+        };
+        const named = (chat: Chat) => JSON.stringify(chat);
+        const outcomes = yield* Effect.forEach(chats, (chat) =>
+          Effect.map(outcome(chat), (ran) => [named(chat), ran] as const),
+        );
+        expect(Object.fromEntries(outcomes)).toEqual(
+          Object.fromEntries(
+            chats.map((chat) => [named(chat), expected(catalogs[own]!, catalogs[peer]!, chat)]),
+          ),
+        );
       }),
     );
   });
