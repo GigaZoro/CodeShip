@@ -647,6 +647,36 @@ export function toCustomModelSetting(entry: CustomModelDefinition): CustomModelS
   };
 }
 
+const slugIndexes = new WeakMap<object, ReadonlyMap<string, { readonly slug: string }>>();
+
+/** A catalog by slug, indexed once: judging an account looks each of its models up. */
+export function modelsBySlug<Model extends { readonly slug: string }>(
+  models: ReadonlyArray<Model>,
+): ReadonlyMap<string, Model> {
+  let index = slugIndexes.get(models) as ReadonlyMap<string, Model> | undefined;
+  if (index === undefined) {
+    index = new Map([...models].reverse().map((model) => [model.slug, model]));
+    slugIndexes.set(models, index);
+  }
+  return index;
+}
+
+const nameIndexes = new WeakMap<object, ReadonlyMap<string, string>>();
+
+/** What a catalog's models go by besides their slug: any name before any alias, the first listed wins. */
+function slugsByName(models: ReadonlyArray<SelectableModelOption>): ReadonlyMap<string, string> {
+  let index = nameIndexes.get(models);
+  if (index === undefined) {
+    const names = models.map(({ name, slug }) => [name.toLowerCase(), slug] as const);
+    const aliases = models.flatMap(({ aliases = [], slug }) =>
+      aliases.map((alias) => [alias.toLowerCase(), slug] as const),
+    );
+    index = new Map([...names, ...aliases].reverse());
+    nameIndexes.set(models, index);
+  }
+  return index;
+}
+
 export function resolveSelectableModel(
   provider: ProviderDriverKind,
   value: string | null | undefined,
@@ -661,30 +691,18 @@ export function resolveSelectableModel(
     return null;
   }
 
-  const direct = options.find((option) => option.slug === trimmed);
-  if (direct) {
-    return direct.slug;
+  const bySlug = modelsBySlug(options);
+  if (bySlug.has(trimmed)) {
+    return trimmed;
   }
 
-  const byName = options.find((option) => option.name.toLowerCase() === trimmed.toLowerCase());
-  if (byName) {
-    return byName.slug;
-  }
-
-  const byAlias = options.find((option) =>
-    option.aliases?.some((alias) => alias.toLowerCase() === trimmed.toLowerCase()),
-  );
-  if (byAlias) {
-    return byAlias.slug;
+  const named = slugsByName(options).get(trimmed.toLowerCase());
+  if (named !== undefined) {
+    return named;
   }
 
   const normalized = normalizeModelSlug(trimmed, provider);
-  if (!normalized) {
-    return null;
-  }
-
-  const resolved = options.find((option) => option.slug === normalized);
-  return resolved ? resolved.slug : null;
+  return normalized && bySlug.has(normalized) ? normalized : null;
 }
 
 function trimOrNull<T extends string>(value: T | null | undefined): T | null {

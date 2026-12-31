@@ -145,14 +145,9 @@ export const layer = McpToolAccess.toLayer(
                           code: "orchestration_error",
                           message: error.message,
                         })
-                      : error._tag === "OrchestratorAutoRouteUnavailableError"
-                        ? new OrchestratorMcpFailure({
-                            code: "auto_mode_unavailable",
-                            message: error.detail,
-                          })
-                        : isThreadManagementError(error)
-                          ? threadManagementFailure(error)
-                          : dispatchFailure(error),
+                      : isThreadManagementError(error)
+                        ? threadManagementFailure(error)
+                        : dispatchFailure(error),
                   ),
                 ),
             );
