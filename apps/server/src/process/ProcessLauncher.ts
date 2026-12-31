@@ -64,6 +64,7 @@ class HostedChild
   pid: number | undefined;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
+  leftGroup = false;
   stdin: NodeStream.Writable | null = null;
   stdout: NodeStream.Readable | null = null;
   stderr: NodeStream.Readable | null = null;
@@ -92,8 +93,9 @@ class HostedChild
     try {
       process.kill(this.pid, signal);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // ESRCH: it has ended, which its launcher is about to tell.
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
     }
   }
 
@@ -101,14 +103,17 @@ class HostedChild
   ref(): void {}
   unref(): void {}
 
-  /** Ends the child when its launcher cannot, as the launcher would have. */
-  end(): void {
+  /**
+   * Ends the child when its launcher cannot, as the launcher would have. Of one whose `exit` the
+   * launcher told, that is whom it left behind: without them, its pid may be another's.
+   */
+  end(exit?: { readonly leftGroup: boolean }): void {
     // Once, as its pid may be another's after that.
     if (this.pid === undefined || this.isEnded) return;
     this.isEnded = true;
     // Before its group, which it may be about to make.
-    if (!this.leadsGroup) this.kill("SIGKILL");
-    signalGroup(this.pid, "SIGKILL");
+    if (exit === undefined && !this.leadsGroup) this.kill("SIGKILL");
+    if (exit?.leftGroup !== false) signalGroup(this.pid, "SIGKILL");
   }
 
   fail(error: Error): void {
@@ -117,8 +122,10 @@ class HostedChild
     this.emit("error", error);
   }
 
-  exit(code: number | null, signal: NodeJS.Signals | null): void {
+  /** Without a word from its launcher, nothing is known of a group: `end` has dealt with it. */
+  exit(code: number | null, signal: NodeJS.Signals | null, leftGroup = false): void {
     this.settled = true;
+    this.leftGroup = leftGroup;
     this.exitCode = code;
     this.signalCode = signal;
     // Node destroys stdin at exit and drains output nobody reads, so pipes never hold a child.
@@ -278,15 +285,15 @@ const make = Effect.fn("ProcessLauncher.make")(function* () {
       case "alive":
         return;
       case "exits":
-        for (const { id, code, signal } of event.exits) {
+        for (const { id, code, signal, leftGroup } of event.exits) {
           const child = launcher.children.get(id);
           launcher.children.delete(id);
           if (child === undefined || child.settled) continue;
           if (child.started) {
-            child.exit(code, signal);
+            child.exit(code, signal, leftGroup);
             continue;
           }
-          child.end();
+          child.end({ leftGroup });
           child.fail(new Error(NOT_HANDED_OVER));
         }
         // Only now: from here on, the launcher no longer ends what these commands left behind.

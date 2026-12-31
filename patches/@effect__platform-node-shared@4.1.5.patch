@@ -1,5 +1,5 @@
 diff --git a/dist/NodeChildProcessSpawner.d.ts b/dist/NodeChildProcessSpawner.d.ts
-index 213be4fa2647d800b320fa483c9ede801366fd73..935e4692304022844ab48dfbcf3ccc1a7289bcfd 100644
+index 213be4fa2647d800b320fa483c9ede801366fd73..4a78412e24ab94532aa8cbc08f70910a094f9451 100644
 --- a/dist/NodeChildProcessSpawner.d.ts
 +++ b/dist/NodeChildProcessSpawner.d.ts
 @@ -21,9 +21,8 @@
@@ -23,7 +23,7 @@ index 213be4fa2647d800b320fa483c9ede801366fd73..935e4692304022844ab48dfbcf3ccc1a
  import type * as Arr from "effect/Array";
  import * as FileSystem from "effect/FileSystem";
  import * as Layer from "effect/Layer";
-@@ -45,6 +46,19 @@ import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
+@@ -45,6 +46,24 @@ import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
   * @since 4.0.0
   */
  export declare const layer: Layer.Layer<ChildProcessSpawner, never, FileSystem.FileSystem | Path.Path>;
@@ -31,6 +31,11 @@ index 213be4fa2647d800b320fa483c9ede801366fd73..935e4692304022844ab48dfbcf3ccc1a
 +    readonly pid?: number | undefined;
 +    readonly exitCode: number | null;
 +    readonly signalCode: NodeJS.Signals | null;
++    /**
++     * For a process whose exit becomes known here later than it happened: whether
++     * others were left in its process group then.
++     */
++    readonly leftGroup?: boolean | undefined;
 +    readonly stdin: Writable | null;
 +    readonly stdout: Readable | null;
 +    readonly stderr: Readable | null;
@@ -44,7 +49,7 @@ index 213be4fa2647d800b320fa483c9ede801366fd73..935e4692304022844ab48dfbcf3ccc1a
   * Result of flattening a pipeline of commands.
   *
 diff --git a/dist/NodeChildProcessSpawner.js b/dist/NodeChildProcessSpawner.js
-index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1f95b0717 100644
+index 1e1123a7e7f4df662d656d2128cb9f70349a467f..406bb6971a73633d884ca561813dfb7664cf39be 100644
 --- a/dist/NodeChildProcessSpawner.js
 +++ b/dist/NodeChildProcessSpawner.js
 @@ -15,6 +15,7 @@ import * as Scope from "effect/Scope";
@@ -55,32 +60,131 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
  import { PassThrough } from "node:stream";
  import { buildSpawnOptions } from "./internal/nodeChildProcessSpawner.js";
  import { handleErrnoException } from "./internal/utils.js";
-@@ -82,16 +83,19 @@ const isProcessAlive = (command, childProcess) => {
-     return isUnsignallableProcessGroup(error);
+@@ -47,6 +48,7 @@ const findNulCharacter = command => {
+ };
+ const processGroupGraceMillis = 1_000;
+ const processGroupPollIntervalMillis = 10;
++const processGroupWatchIntervalMillis = 1_000;
+ // Buffered writes can fail after the sink has been interrupted and removed its
+ // error listener. Keep a fallback until close, without replacing the sink
+ // listener that propagates errors while it is active.
+@@ -57,41 +59,89 @@ const handleInputErrors = writable => {
+ };
+ /** Node has recorded the leader's exit, after which its PID may be reused by an unrelated process. */
+ const hasExited = childProcess => childProcess.exitCode !== null || childProcess.signalCode !== null;
++const hasFailed = childProcess => childProcess.exitCode !== null && childProcess.exitCode !== 0;
++/** From now on the number of the exited leader's group may be another group's. */
++const forgetGroup = spawned => {
++  clearInterval(spawned.groupWatch);
++  spawned.groupWatch = undefined;
++};
++const releaseHold = spawned => {
++  spawned.holds--;
++  if (spawned.holds === 0) {
++    forgetGroup(spawned);
++  }
++};
++/** The numbers of these groups stay known until `use` is done, though a scope closes before that. */
++const holding = (commands, use) => Effect.acquireUseRelease(Effect.sync(() => {
++  for (const spawned of commands) spawned.holds++;
++}), () => use, () => Effect.sync(() => commands.forEach(releaseHold)));
++/** Sends a signal, or only looks for the target with `0`. */
++const sendSignal = (target, signal) => {
++  try {
++    globalThis.process.kill(target, signal);
++    return "sent";
++  } catch (error) {
++    const {
++      code
++    } = error;
++    // EPERM: there is somebody, but nobody who can be signalled, such as only zombies on macOS.
++    if (code === "EPERM" || code === "ESRCH") {
++      return code;
++    }
++    throw error;
++  }
++};
++/** Whether a leader that exits just now leaves others behind in its process group. */
++const leavesGroup = childProcess => childProcess.leftGroup ?? (globalThis.process.platform !== "win32" && sendSignal(-childProcess.pid, 0) !== "ESRCH");
+ /**
+- * A non-detached leader shares its parent's process group, so once it has
+- * exited there is no group of its own left to signal or poll.
+- */
+-const ownsProcessGroup = (command, childProcess) => command.options.detached !== false || !hasExited(childProcess);
+-/**
+- * The process group exists but has no member that can be signalled, such as
+- * on macOS when its remaining members are zombies.
++ * The first signal or look that finds nobody is the last once the leader has exited. That can
++ * become known while the leader itself is signalled, so each one asks for it anew.
+  */
+-const isUnsignallableProcessGroup = error => error?.code === "EPERM";
+-/** The leader has not exited, or a member of its process group still exists. */
+-const isProcessAlive = (command, childProcess) => {
+-  if (!hasExited(childProcess)) {
+-    return true;
++const signalGroup = (spawned, signal) => {
++  const isForgotten = hasExited(spawned.childProcess) && spawned.groupWatch === undefined;
++  if (isForgotten || globalThis.process.platform === "win32") {
++    return "ESRCH";
+   }
+-  if (globalThis.process.platform === "win32" || !ownsProcessGroup(command, childProcess)) {
+-    return false;
++  const answer = sendSignal(-spawned.childProcess.pid, signal);
++  if (answer === "ESRCH") {
++    forgetGroup(spawned);
+   }
+-  try {
+-    globalThis.process.kill(-childProcess.pid, 0);
+-    return true;
+-  } catch (error) {
+-    return isUnsignallableProcessGroup(error);
++  return answer;
++};
++const signalLeader = (childProcess, signal) => {
++  // One that is gone has ended, though Node has yet to tell of it.
++  if (!childProcess.kill(signal) && !hasExited(childProcess) && sendSignal(childProcess.pid, 0) !== "ESRCH") {
++    throw new globalThis.Error("Failed to kill child process");
    }
  };
 -const taskkill = (childProcess, onExit = () => {}) => {
-+const terminateLeader = (childProcess, onExit = () => {}) => {
-   if (hasExited(childProcess)) {
-     onExit(null);
+-  if (hasExited(childProcess)) {
+-    onExit(null);
++/** The leader has not exited, or others are left in its process group. */
++const isProcessAlive = spawned => !hasExited(spawned.childProcess) || signalGroup(spawned, 0) !== "ESRCH";
++// These two are no effects: a fiber can give way between two steps, and the number
++// that the first one has checked may be another's by the second.
++const signalProcess = (spawned, signal) => {
++  if (!isProcessAlive(spawned) || signalGroup(spawned, signal) === "sent" || hasExited(spawned.childProcess)) {
      return;
    }
 -  NodeChildProcess.execFile("taskkill", ["/pid", String(childProcess.pid), "/T", "/F"], {
 -    windowsHide: true
 -  }, onExit);
 +  // Windows tree teardown belongs to the caller; its identity checks guard against PID reuse.
-+  try {
-+    onExit(childProcess.kill() ? null : new Error("Failed to kill child process"));
-+  } catch (error) {
-+    onExit(toError(error));
-+  }
++  signalLeader(spawned.childProcess, globalThis.process.platform === "win32" ? "SIGTERM" : signal);
  };
 -const make = /*#__PURE__*/Effect.gen(function* () {
++/**
++ * Ends the leader and its process group. Both, as the leader can be outside
++ * that group, and can make it at any moment until it has ended.
++ */
++const forceKillProcess = spawned => {
++  if (!isProcessAlive(spawned)) {
++    return;
++  }
++  try {
++    if (!hasExited(spawned.childProcess)) {
++      signalLeader(spawned.childProcess, "SIGKILL");
++    }
++  } finally {
++    signalGroup(spawned, "SIGKILL");
++  }
++};
 +const makeWithSpawn = spawnProcess => Effect.gen(function* () {
    const fs = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
    const resolveWorkingDirectory = Effect.fnUntraced(function* (options) {
-@@ -201,6 +205,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+@@ -201,6 +251,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
    // Runs a user-provided input stream into its sink, recording a failure of
    // the source stream so that it can be surfaced by the process exit code
    const runInputStream = (stream, sink, inputFailure) => Effect.forkScoped(Stream.run(Stream.tapError(stream, error => Deferred.fail(inputFailure, error)), sink));
@@ -88,7 +192,7 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
    const setupAdditionalFds = Effect.fnUntraced(function* (command, childProcess, additionalFds, inputFailure) {
      if (additionalFds.length === 0) {
        return {
-@@ -239,6 +244,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+@@ -239,6 +290,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
          });
          nodeStream.on("error", cause => passThrough.destroy(cause));
          nodeStream.pipe(passThrough);
@@ -96,7 +200,7 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
          const onError = cause => toPlatformError(`fromReadable(fd${fd})`, toError(cause), command);
          stream = Stream.suspend(() => error === undefined ? NodeStream.fromReadable({
            evaluate: () => passThrough,
-@@ -307,6 +313,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+@@ -307,6 +359,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
        const passThrough = new PassThrough();
        childProcess.stdout.on("error", error => passThrough.destroy(error));
        childProcess.stdout.pipe(passThrough);
@@ -104,7 +208,7 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
        return NodeStream.fromReadable({
          evaluate: () => passThrough,
          onError: error => toPlatformError("fromReadable(stdout)", toError(error), command)
-@@ -316,6 +323,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+@@ -316,6 +369,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
        const passThrough = new PassThrough();
        childProcess.stderr.on("error", error => passThrough.destroy(error));
        childProcess.stderr.pipe(passThrough);
@@ -112,39 +216,60 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
        return NodeStream.fromReadable({
          evaluate: () => passThrough,
          onError: error => toPlatformError("fromReadable(stderr)", toError(error), command)
-@@ -336,7 +344,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+@@ -336,7 +390,13 @@ const make = /*#__PURE__*/Effect.gen(function* () {
    };
    const spawn = (command, spawnOptions) => Effect.callback(resume => {
      const deferred = Deferred.makeUnsafe();
 -    const handle = NodeChildProcess.spawn(command.command, command.args.map(unwrap), spawnOptions);
 +    const handle = spawnProcess(command.command, command.args.map(unwrap), spawnOptions);
++    const spawned = {
++      childProcess: handle,
++      exitSignal: deferred,
++      holds: 1,
++      groupWatch: undefined
++    };
      handle.on("error", error => {
        // Node copies the arguments into `spawnargs`.
        if (command.args.some(Redacted.isRedacted)) {
-@@ -346,8 +354,8 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+@@ -346,93 +406,106 @@ const make = /*#__PURE__*/Effect.gen(function* () {
        }
        resume(Effect.fail(toPlatformError("spawn", error, command)));
      });
 -    handle.on("exit", (...args) => {
 -      Deferred.doneUnsafe(deferred, Exit.succeed(args));
 +    handle.on("exit", (code, signal) => {
++      // All of it before anyone else hears of the exit: if nobody is left, the number is free from now on.
++      if (leavesGroup(handle)) {
++        spawned.groupWatch = setInterval(() => signalGroup(spawned, 0), processGroupWatchIntervalMillis);
++        spawned.groupWatch.unref();
++        if (hasFailed(handle)) {
++          // Takes its hold and sends its first signal before it gives way.
++          Effect.runFork(endAsAsked(command, spawned));
++        }
++        if (spawned.holds === 0) {
++          forgetGroup(spawned);
++        }
++      }
 +      Deferred.doneUnsafe(deferred, Exit.succeed([code, signal]));
      });
      handle.on("spawn", () => {
-       resume(Effect.succeed([handle, deferred]));
-@@ -359,7 +367,7 @@ const make = /*#__PURE__*/Effect.gen(function* () {
-   const killProcessGroup = (command, childProcess, signal) => {
-     if (globalThis.process.platform === "win32") {
-       return Effect.callback(resume => {
--        taskkill(childProcess, error => {
-+        terminateLeader(childProcess, error => {
-           if (error) {
-             resume(Effect.fail(toPlatformError("kill", toError(error), command)));
-           } else {
-@@ -375,10 +383,37 @@ const make = /*#__PURE__*/Effect.gen(function* () {
-       catch: error => toPlatformError("kill", toError(error), command)
+-      resume(Effect.succeed([handle, deferred]));
++      resume(Effect.succeed(spawned));
      });
-   };
+     return Effect.sync(() => {
+       handle.kill("SIGTERM");
+     });
+   });
+-  const killProcessGroup = (command, childProcess, signal) => {
+-    if (globalThis.process.platform === "win32") {
+-      return Effect.callback(resume => {
+-        taskkill(childProcess, error => {
+-          if (error) {
+-            resume(Effect.fail(toPlatformError("kill", toError(error), command)));
+-          } else {
+-            resume(Effect.void);
+-          }
+-        });
 +  // A process that outlives the one spawned holds the pipes it inherited until it ends, so they reach
 +  // EOF only then. Once the spawned process's scope closes, a pipe keeps this process's event loop
 +  // running only while a reader reads what it feeds: a reader that outlives the scope still gets all
@@ -165,38 +290,205 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
 +      // A reader reads through a "readable" listener, which it removes when it stops.
 +      reader.on("newListener", event => {
 +        if (event === "readable") hold(true);
-+      });
+       });
+-    }
+-    return Effect.try({
+-      try: () => {
+-        globalThis.process.kill(-childProcess.pid, signal);
+-      },
+-      catch: error => toPlatformError("kill", toError(error), command)
+-    });
+-  };
+-  const killProcessGroupOnExit = (childProcess, signal) => {
+-    if (globalThis.process.platform === "win32") {
+-      // ignore errors during best-effort cleanup
+-      taskkill(childProcess);
+-      return;
+-    }
+-    try {
+-      globalThis.process.kill(-childProcess.pid, signal);
+-    } catch {
+-      // ignore errors during best-effort cleanup
 +      reader.on("removeListener", event => {
 +        if (event === "readable") hold(reader.listenerCount("readable") > 0);
 +      });
 +      hold(reader.listenerCount("readable") > 0);
-+    }
-+  };
-   const killProcessGroupOnExit = (childProcess, signal) => {
-     if (globalThis.process.platform === "win32") {
-       // ignore errors during best-effort cleanup
--      taskkill(childProcess);
-+      terminateLeader(childProcess);
-       return;
      }
-     try {
-@@ -494,12 +529,15 @@ const make = /*#__PURE__*/Effect.gen(function* () {
-               } else if (isReferenced && process.platform !== "win32" && cmd.options.detached !== false) {
-                 yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options));
-               }
-+              releaseStdio(childProcess);
-               return;
+   };
+-  const killProcess = (command, childProcess, signal) => Effect.suspend(() => {
+-    const killed = childProcess.kill(signal);
+-    if (!killed) {
+-      const error = new globalThis.Error("Failed to kill child process");
+-      return Effect.fail(toPlatformError("kill", error, command));
+-    }
+-    return Effect.void;
+-  });
+   /** Waits for the leader and its process group, bounded by native time. */
+-  const awaitProcessExit = (command, childProcess, timeoutMillis) => Effect.callback(resume => {
+-    const deadline = Date.now() + timeoutMillis;
++  const awaitProcessExit = (spawned, timeoutMillis) => Effect.callback(resume => {
++    const deadline = performance.now() + timeoutMillis;
+     let timer;
+     const stop = () => {
+       clearTimeout(timer);
+-      childProcess.removeListener("exit", poll);
++      spawned.childProcess.removeListener("exit", poll);
+     };
+     const poll = () => {
+       clearTimeout(timer);
+-      if (Date.now() >= deadline || !isProcessAlive(command, childProcess)) {
++      if (performance.now() >= deadline || !isProcessAlive(spawned)) {
+         stop();
+         resume(Effect.void);
+         return;
+       }
+       timer = setTimeout(poll, processGroupPollIntervalMillis);
+     };
+-    childProcess.on("exit", poll);
++    spawned.childProcess.on("exit", poll);
+     poll();
+     return Effect.sync(stop);
+   });
+-  const terminateProcessGroup = Effect.fnUntraced(function* (command, childProcess, exitSignal, options) {
+-    const signalGroup = signal => ownsProcessGroup(command, childProcess) ? killProcessGroup(command, childProcess, signal).pipe(Effect.catch(error =>
+-    // Only zombies remain in the exited leader's group, so nothing is left to signal.
+-    hasExited(childProcess) && isUnsignallableProcessGroup(error.cause) ? Effect.void : killProcess(command, childProcess, signal))) : killProcess(command, childProcess, signal);
+-    yield* signalGroup(options?.killSignal ?? "SIGTERM");
+-    if (Predicate.isUndefined(options?.forceKillAfter)) {
+-      yield* Deferred.await(exitSignal);
+-      yield* awaitProcessExit(command, childProcess, processGroupGraceMillis);
+-    } else {
+-      yield* awaitProcessExit(command, childProcess, Duration.toMillis(options.forceKillAfter));
+-      if (isProcessAlive(command, childProcess)) {
+-        yield* signalGroup("SIGKILL");
+-        yield* awaitProcessExit(command, childProcess, processGroupGraceMillis);
++  const terminateProcessGroup = (command, spawned, options) => {
++    const killSignal = options?.killSignal ?? "SIGTERM";
++    const forceKillAfter = killSignal === "SIGKILL" ? 0 : options?.forceKillAfter;
++    const attempt = send => Effect.try({
++      try: send,
++      catch: error => toPlatformError("kill", toError(error), command)
++    });
++    const forceKill = attempt(() => forceKillProcess(spawned));
++    return holding([spawned], Effect.gen(function* () {
++      if (killSignal !== "SIGKILL") {
++        yield* attempt(() => signalProcess(spawned, killSignal));
+       }
+-    }
+-    yield* Deferred.await(exitSignal);
+-  });
++      if (Predicate.isNotUndefined(forceKillAfter)) {
++        yield* awaitProcessExit(spawned, Duration.toMillis(forceKillAfter));
++        yield* forceKill;
++        yield* Deferred.await(spawned.exitSignal);
++        // Whoever came into the group after that signal and before the leader's end.
++        yield* forceKill;
++      }
++      yield* Deferred.await(spawned.exitSignal);
++      yield* awaitProcessExit(spawned, processGroupGraceMillis);
++    }));
++  };
++  /** Ends the command and whom it left behind as its options say, and by force if they cannot be followed. */
++  const endAsAsked = (command, spawned) => holding([spawned], terminateProcessGroup(command, spawned, command.options).pipe(
++  // Nobody hears of a signal that cannot be sent, such as one that this system does not have.
++  Effect.catch(() => terminateProcessGroup(command, spawned, {
++    killSignal: "SIGKILL"
++  })))).pipe(Effect.ignore);
++  const spawnedCommands = new WeakMap();
+   /**
+    * Get the appropriate source stream from a process handle based on the
+    * `from` pipe option.
+@@ -485,21 +558,12 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+           const cwd = yield* resolveWorkingDirectory(cmd.options);
+           const env = resolveEnvironment(cmd.options);
+           const stdio = buildStdioArray(stdinConfig, stdoutConfig, stderrConfig, resolvedAdditionalFds);
+-          const releaseProcess = Effect.fnUntraced(function* (childProcess, exitSignal) {
+-            const exited = yield* Deferred.isDone(exitSignal);
+-            if (exited) {
+-              const [code] = yield* Deferred.await(exitSignal);
+-              if (code !== 0 && Predicate.isNotNull(code)) {
+-                yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options));
+-              } else if (isReferenced && process.platform !== "win32" && cmd.options.detached !== false) {
+-                yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options));
+-              }
+-              return;
++          const releaseProcess = Effect.fnUntraced(function* (spawned) {
++            if (isReferenced || hasFailed(spawned.childProcess)) {
++              yield* endAsAsked(cmd, spawned);
              }
-             if (!isReferenced) {
-+              releaseStdio(childProcess);
-               return;
-             }
-             yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options));
-+            releaseStdio(childProcess);
+-            if (!isReferenced) {
+-              return;
+-            }
+-            yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options));
++            releaseHold(spawned);
++            releaseStdio(spawned.childProcess);
            });
            // The input feeders run in a standalone scope, so a failed spawn leaves
            // nothing behind in the caller's scope. It is closed concurrently with
-@@ -676,7 +714,8 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+@@ -507,23 +571,19 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+           // settle a destroyed, backpressured stdin while the child is alive, and
+           // a child may wait for stdin EOF before exiting.
+           const inputScope = Scope.makeUnsafe();
+-          const [childProcess, exitSignal] = yield* Effect.acquireRelease(spawn(cmd, buildSpawnOptions(cmd.options, {
++          const spawned = yield* Effect.acquireRelease(spawn(cmd, buildSpawnOptions(cmd.options, {
+             cwd,
+             env,
+             stdio
+-          }, process.platform)), ([childProcess, exitSignal], exit) => Effect.all([Scope.close(inputScope, exit), releaseProcess(childProcess, exitSignal)], {
++          }, process.platform)), (spawned, exit) => Effect.all([Scope.close(inputScope, exit), releaseProcess(spawned)], {
+             concurrency: "unbounded",
+             discard: true
+           }));
++          const {
++            childProcess,
++            exitSignal
++          } = spawned;
+           const pid = ProcessId(childProcess.pid);
+-          // A non-detached child leaves no process group of its own to clean up.
+-          if (cmd.options.detached !== false) {
+-            childProcess.on("exit", code => {
+-              if (code !== 0 && Predicate.isNotNull(code)) {
+-                killProcessGroupOnExit(childProcess, cmd.options.killSignal ?? "SIGTERM");
+-              }
+-            });
+-          }
+           const reref = Effect.sync(() => {
+             if (!isReferenced) {
+               childProcess.ref();
+@@ -565,8 +625,8 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+             const error = new globalThis.Error(`Process interrupted due to receipt of signal: '${signal}'`);
+             return Effect.fail(toPlatformError("exitCode", error, cmd));
+           });
+-          const kill = options => terminateProcessGroup(cmd, childProcess, exitSignal, options);
+-          return makeHandle({
++          const kill = options => terminateProcessGroup(cmd, spawned, options);
++          const handle = makeHandle({
+             pid,
+             exitCode,
+             isRunning,
+@@ -579,6 +639,8 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+             getOutputFd,
+             unref
+           });
++          spawnedCommands.set(handle, spawned);
++          return handle;
+         }
+       case "PipedCommand":
+         {
+@@ -639,9 +701,9 @@ const make = /*#__PURE__*/Effect.gen(function* () {
+             }
+           }
+           const handle = handles[handles.length - 1];
+-          const kill = options => Effect.forEach([...handles].reverse(), handle => Effect.ignore(handle.kill(options)), {
+-            discard: true
+-          });
++          const kill = options =>
++          // One by one, so the last of them waits while its number must stay known.
++          holding(handles.map(handle => spawnedCommands.get(handle)), Effect.flatMap(Effect.forEach([...handles].reverse(), handle => Effect.exit(handle.kill(options))), Exit.asVoidAll));
+           const unref = Effect.gen(function* () {
+             const rerefs = [];
+             for (const handle of handles) {
+@@ -676,7 +738,8 @@ const make = /*#__PURE__*/Effect.gen(function* () {
   * @category layers
   * @since 4.0.0
   */
@@ -276,7 +568,7 @@ index 7682ee5849d2bb1f8e6917325d51c9fd99958e57..a43a65a0a9a2166da57efb479a1e853d
  // == readDirectory
  const readDirectory = (path, options) => Effect.tryPromise({
 diff --git a/src/NodeChildProcessSpawner.ts b/src/NodeChildProcessSpawner.ts
-index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e278234759b52fb08 100644
+index 12b2f8146785f3e613289dd9edf94d65f3a59950..90a66f94a9472185252967828b14702fd3a1d676 100644
 --- a/src/NodeChildProcessSpawner.ts
 +++ b/src/NodeChildProcessSpawner.ts
 @@ -21,9 +21,8 @@
@@ -291,7 +583,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
   *
   * POSIX cleanup targets a numeric process-group ID. If the group disappears
   * and its ID is reused before cleanup, an unrelated group may be signalled.
-@@ -56,12 +55,32 @@ import * as Scope from "effect/Scope"
+@@ -56,12 +55,37 @@ import * as Scope from "effect/Scope"
  import * as Sink from "effect/Sink"
  import * as Stream from "effect/Stream"
  import * as NodeChildProcess from "node:child_process"
@@ -307,6 +599,11 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
 +  readonly pid?: number | undefined
 +  readonly exitCode: number | null
 +  readonly signalCode: NodeJS.Signals | null
++  /**
++   * For a process whose exit becomes known here later than it happened: whether
++   * others were left in its process group then.
++   */
++  readonly leftGroup?: boolean | undefined
 +  readonly stdin: Writable | null
 +  readonly stdout: Readable | null
 +  readonly stderr: Readable | null
@@ -325,7 +622,15 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
  const toError = (error: unknown): Error =>
    error instanceof globalThis.Error
      ? error
-@@ -111,7 +130,7 @@ const handleInputErrors = (writable: Writable): void => {
+@@ -100,6 +124,7 @@ type ExitSignal = Deferred.Deferred<ExitCodeWithSignal>
+ 
+ const processGroupGraceMillis = 1_000
+ const processGroupPollIntervalMillis = 10
++const processGroupWatchIntervalMillis = 1_000
+ 
+ // Buffered writes can fail after the sink has been interrupted and removed its
+ // error listener. Keep a fallback until close, without replacing the sink
+@@ -111,61 +136,123 @@ const handleInputErrors = (writable: Writable): void => {
  }
  
  /** Node has recorded the leader's exit, after which its PID may be reused by an unrelated process. */
@@ -333,38 +638,129 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
 +const hasExited = (childProcess: SpawnedChildProcess): boolean =>
    childProcess.exitCode !== null || childProcess.signalCode !== null
  
- /**
-@@ -120,7 +139,7 @@ const hasExited = (childProcess: NodeChildProcess.ChildProcess): boolean =>
-  */
- const ownsProcessGroup = (
-   command: ChildProcess.StandardCommand,
+-/**
+- * A non-detached leader shares its parent's process group, so once it has
+- * exited there is no group of its own left to signal or poll.
+- */
+-const ownsProcessGroup = (
+-  command: ChildProcess.StandardCommand,
 -  childProcess: NodeChildProcess.ChildProcess
-+  childProcess: SpawnedChildProcess
- ): boolean => command.options.detached !== false || !hasExited(childProcess)
+-): boolean => command.options.detached !== false || !hasExited(childProcess)
++const hasFailed = (childProcess: SpawnedChildProcess): boolean =>
++  childProcess.exitCode !== null && childProcess.exitCode !== 0
++
++/** The leader and whoever is in the process group with its number. */
++interface SpawnedCommand {
++  readonly childProcess: SpawnedChildProcess
++  readonly exitSignal: ExitSignal
++  /** The open scope and each kill under way. Without any, nobody asks for the group again. */
++  holds: number
++  /** Set while others are known to be left in the exited leader's group, who keep its number. */
++  groupWatch: NodeJS.Timeout | undefined
++}
++
++/** From now on the number of the exited leader's group may be another group's. */
++const forgetGroup = (spawned: SpawnedCommand): void => {
++  clearInterval(spawned.groupWatch)
++  spawned.groupWatch = undefined
++}
++
++const releaseHold = (spawned: SpawnedCommand): void => {
++  spawned.holds--
++  if (spawned.holds === 0) {
++    forgetGroup(spawned)
++  }
++}
++
++/** The numbers of these groups stay known until `use` is done, though a scope closes before that. */
++const holding = <A, E>(
++  commands: ReadonlyArray<SpawnedCommand>,
++  use: Effect.Effect<A, E>
++): Effect.Effect<A, E> =>
++  Effect.acquireUseRelease(
++    Effect.sync(() => {
++      for (const spawned of commands) spawned.holds++
++    }),
++    () => use,
++    () => Effect.sync(() => commands.forEach(releaseHold))
++  )
++
++/** Sends a signal, or only looks for the target with `0`. */
++const sendSignal = (target: number, signal: NodeJS.Signals | 0): "sent" | "EPERM" | "ESRCH" => {
++  try {
++    globalThis.process.kill(target, signal)
++    return "sent"
++  } catch (error) {
++    const { code } = error as NodeJS.ErrnoException
++    // EPERM: there is somebody, but nobody who can be signalled, such as only zombies on macOS.
++    if (code === "EPERM" || code === "ESRCH") {
++      return code
++    }
++    throw error
++  }
++}
++
++/** Whether a leader that exits just now leaves others behind in its process group. */
++const leavesGroup = (childProcess: SpawnedChildProcess): boolean =>
++  childProcess.leftGroup ??
++    (globalThis.process.platform !== "win32" && sendSignal(-childProcess.pid!, 0) !== "ESRCH")
  
  /**
-@@ -133,7 +152,7 @@ const isUnsignallableProcessGroup = (error: unknown): boolean =>
- /** The leader has not exited, or a member of its process group still exists. */
- const isProcessAlive = (
-   command: ChildProcess.StandardCommand,
+- * The process group exists but has no member that can be signalled, such as
+- * on macOS when its remaining members are zombies.
++ * The first signal or look that finds nobody is the last once the leader has exited. That can
++ * become known while the leader itself is signalled, so each one asks for it anew.
+  */
+-const isUnsignallableProcessGroup = (error: unknown): boolean =>
+-  (error as NodeJS.ErrnoException | undefined)?.code === "EPERM"
+-
+-/** The leader has not exited, or a member of its process group still exists. */
+-const isProcessAlive = (
+-  command: ChildProcess.StandardCommand,
 -  childProcess: NodeChildProcess.ChildProcess
-+  childProcess: SpawnedChildProcess
- ): boolean => {
-   if (!hasExited(childProcess)) {
-     return true
-@@ -149,23 +168,23 @@ const isProcessAlive = (
+-): boolean => {
+-  if (!hasExited(childProcess)) {
+-    return true
++const signalGroup = (spawned: SpawnedCommand, signal: NodeJS.Signals | 0): "sent" | "EPERM" | "ESRCH" => {
++  const isForgotten = hasExited(spawned.childProcess) && spawned.groupWatch === undefined
++  if (isForgotten || globalThis.process.platform === "win32") {
++    return "ESRCH"
+   }
+-  if (globalThis.process.platform === "win32" || !ownsProcessGroup(command, childProcess)) {
+-    return false
++  const answer = sendSignal(-spawned.childProcess.pid!, signal)
++  if (answer === "ESRCH") {
++    forgetGroup(spawned)
+   }
+-  try {
+-    globalThis.process.kill(-childProcess.pid!, 0)
+-    return true
+-  } catch (error) {
+-    return isUnsignallableProcessGroup(error)
++  return answer
++}
++
++const signalLeader = (childProcess: SpawnedChildProcess, signal: NodeJS.Signals): void => {
++  // One that is gone has ended, though Node has yet to tell of it.
++  if (!childProcess.kill(signal) && !hasExited(childProcess) && sendSignal(childProcess.pid!, 0) !== "ESRCH") {
++    throw new globalThis.Error("Failed to kill child process")
    }
  }
  
 -const taskkill = (
 -  childProcess: NodeChildProcess.ChildProcess,
 -  onExit: (error: NodeChildProcess.ExecException | null) => void = () => {}
-+const terminateLeader = (
-+  childProcess: SpawnedChildProcess,
-+  onExit: (error: Error | null) => void = () => {}
- ) => {
-   if (hasExited(childProcess)) {
-     onExit(null)
+-) => {
+-  if (hasExited(childProcess)) {
+-    onExit(null)
++/** The leader has not exited, or others are left in its process group. */
++const isProcessAlive = (spawned: SpawnedCommand): boolean =>
++  !hasExited(spawned.childProcess) || signalGroup(spawned, 0) !== "ESRCH"
++
++// These two are no effects: a fiber can give way between two steps, and the number
++// that the first one has checked may be another's by the second.
++const signalProcess = (spawned: SpawnedCommand, signal: NodeJS.Signals): void => {
++  if (!isProcessAlive(spawned) || signalGroup(spawned, signal) === "sent" || hasExited(spawned.childProcess)) {
      return
    }
 -  NodeChildProcess.execFile(
@@ -374,10 +770,23 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
 -    onExit
 -  )
 +  // Windows tree teardown belongs to the caller; its identity checks guard against PID reuse.
++  signalLeader(spawned.childProcess, globalThis.process.platform === "win32" ? "SIGTERM" : signal)
++}
++
++/**
++ * Ends the leader and its process group. Both, as the leader can be outside
++ * that group, and can make it at any moment until it has ended.
++ */
++const forceKillProcess = (spawned: SpawnedCommand): void => {
++  if (!isProcessAlive(spawned)) {
++    return
++  }
 +  try {
-+    onExit(childProcess.kill() ? null : new Error("Failed to kill child process"))
-+  } catch (error) {
-+    onExit(toError(error))
++    if (!hasExited(spawned.childProcess)) {
++      signalLeader(spawned.childProcess, "SIGKILL")
++    }
++  } finally {
++    signalGroup(spawned, "SIGKILL")
 +  }
  }
  
@@ -386,7 +795,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
    const fs = yield* FileSystem.FileSystem
    const path = yield* Path.Path
  
-@@ -291,9 +310,10 @@ const make = Effect.gen(function*() {
+@@ -291,9 +378,10 @@ const make = Effect.gen(function*() {
      inputFailure: Deferred.Deferred<never, PlatformError.PlatformError>
    ) => Effect.forkScoped(Stream.run(Stream.tapError(stream, (error) => Deferred.fail(inputFailure, error)), sink))
  
@@ -398,7 +807,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
      additionalFds: ReadonlyArray<ResolvedAdditionalFd>,
      inputFailure: Deferred.Deferred<never, PlatformError.PlatformError>
    ) {
-@@ -309,7 +329,7 @@ const make = Effect.gen(function*() {
+@@ -309,7 +397,7 @@ const make = Effect.gen(function*() {
  
      const setupInput = (
        fd: number,
@@ -407,7 +816,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
        stream: Stream.Stream<Uint8Array, PlatformError.PlatformError> | undefined
      ) =>
        Effect.suspend(() => {
-@@ -334,7 +354,7 @@ const make = Effect.gen(function*() {
+@@ -334,7 +422,7 @@ const make = Effect.gen(function*() {
  
      const setupOutput = (
        fd: number,
@@ -416,7 +825,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
        sink: Sink.Sink<Uint8Array, Uint8Array, never, PlatformError.PlatformError> | undefined
      ) => {
        let stream: Stream.Stream<Uint8Array, PlatformError.PlatformError> = Stream.empty
-@@ -348,6 +368,7 @@ const make = Effect.gen(function*() {
+@@ -348,6 +436,7 @@ const make = Effect.gen(function*() {
          })
          nodeStream.on("error", (cause) => passThrough.destroy(cause))
          nodeStream.pipe(passThrough)
@@ -424,7 +833,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
          const onError = (cause: unknown) => toPlatformError(`fromReadable(fd${fd})`, toError(cause), command)
          stream = Stream.suspend(() =>
            error === undefined
-@@ -395,7 +416,7 @@ const make = Effect.gen(function*() {
+@@ -395,7 +484,7 @@ const make = Effect.gen(function*() {
  
    const setupChildStdin = (
      command: ChildProcess.StandardCommand,
@@ -433,7 +842,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
      config: ChildProcess.StdinConfig,
      inputFailure: Deferred.Deferred<never, PlatformError.PlatformError>
    ) =>
-@@ -423,7 +444,7 @@ const make = Effect.gen(function*() {
+@@ -423,7 +512,7 @@ const make = Effect.gen(function*() {
  
    const setupChildOutputStreams = (
      command: ChildProcess.StandardCommand,
@@ -442,7 +851,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
      stdoutConfig: ChildProcess.StdoutConfig,
      stderrConfig: ChildProcess.StderrConfig
    ): {
-@@ -436,6 +457,7 @@ const make = Effect.gen(function*() {
+@@ -436,6 +525,7 @@ const make = Effect.gen(function*() {
          const passThrough = new PassThrough()
          childProcess.stdout!.on("error", (error) => passThrough.destroy(error))
          childProcess.stdout!.pipe(passThrough)
@@ -450,7 +859,7 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
          return NodeStream.fromReadable({
            evaluate: () => passThrough,
            onError: (error) => toPlatformError("fromReadable(stdout)", toError(error), command)
-@@ -447,6 +469,7 @@ const make = Effect.gen(function*() {
+@@ -447,6 +537,7 @@ const make = Effect.gen(function*() {
          const passThrough = new PassThrough()
          childProcess.stderr!.on("error", (error) => passThrough.destroy(error))
          childProcess.stderr!.pipe(passThrough)
@@ -458,12 +867,12 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
          return NodeStream.fromReadable({
            evaluate: () => passThrough,
            onError: (error) => toPlatformError("fromReadable(stderr)", toError(error), command)
-@@ -471,11 +494,11 @@ const make = Effect.gen(function*() {
+@@ -471,15 +562,16 @@ const make = Effect.gen(function*() {
      spawnOptions: NodeChildProcess.SpawnOptions
    ) =>
      Effect.callback<
 -      readonly [NodeChildProcess.ChildProcess, ExitSignal],
-+      readonly [SpawnedChildProcess, ExitSignal],
++      SpawnedCommand,
        PlatformError.PlatformError
      >((resume) => {
        const deferred = Deferred.makeUnsafe<ExitCodeWithSignal>()
@@ -472,36 +881,55 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
          command.command,
          command.args.map(unwrap),
          spawnOptions
-@@ -489,8 +512,8 @@ const make = Effect.gen(function*() {
+       )
++      const spawned: SpawnedCommand = { childProcess: handle, exitSignal: deferred, holds: 1, groupWatch: undefined }
+       handle.on("error", (error) => {
+         // Node copies the arguments into `spawnargs`.
+         if (command.args.some(Redacted.isRedacted)) {
+@@ -489,128 +581,123 @@ const make = Effect.gen(function*() {
          }
          resume(Effect.fail(toPlatformError("spawn", error, command)))
        })
 -      handle.on("exit", (...args) => {
 -        Deferred.doneUnsafe(deferred, Exit.succeed(args))
 +      handle.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
++        // All of it before anyone else hears of the exit: if nobody is left, the number is free from now on.
++        if (leavesGroup(handle)) {
++          spawned.groupWatch = setInterval(() => signalGroup(spawned, 0), processGroupWatchIntervalMillis)
++          spawned.groupWatch.unref()
++          if (hasFailed(handle)) {
++            // Takes its hold and sends its first signal before it gives way.
++            Effect.runFork(endAsAsked(command, spawned))
++          }
++          if (spawned.holds === 0) {
++            forgetGroup(spawned)
++          }
++        }
 +        Deferred.doneUnsafe(deferred, Exit.succeed([code, signal]))
        })
        handle.on("spawn", () => {
-         resume(Effect.succeed([handle, deferred]))
-@@ -502,12 +525,12 @@ const make = Effect.gen(function*() {
- 
-   const killProcessGroup = (
-     command: ChildProcess.StandardCommand,
--    childProcess: NodeChildProcess.ChildProcess,
-+    childProcess: SpawnedChildProcess,
-     signal: NodeJS.Signals
-   ) => {
-     if (globalThis.process.platform === "win32") {
-       return Effect.callback<void, PlatformError.PlatformError>((resume) => {
--        taskkill(childProcess, (error) => {
-+        terminateLeader(childProcess, (error) => {
-           if (error) {
-             resume(Effect.fail(toPlatformError("kill", toError(error), command)))
-           } else {
-@@ -524,13 +547,41 @@ const make = Effect.gen(function*() {
+-        resume(Effect.succeed([handle, deferred]))
++        resume(Effect.succeed(spawned))
+       })
+       return Effect.sync(() => {
+         handle.kill("SIGTERM")
+       })
      })
-   }
  
+-  const killProcessGroup = (
+-    command: ChildProcess.StandardCommand,
+-    childProcess: NodeChildProcess.ChildProcess,
+-    signal: NodeJS.Signals
+-  ) => {
+-    if (globalThis.process.platform === "win32") {
+-      return Effect.callback<void, PlatformError.PlatformError>((resume) => {
+-        taskkill(childProcess, (error) => {
+-          if (error) {
+-            resume(Effect.fail(toPlatformError("kill", toError(error), command)))
+-          } else {
+-            resume(Effect.void)
+-          }
+-        })
 +  // A process that outlives the one spawned holds the pipes it inherited until it ends, so they reach
 +  // EOF only then. Once the spawned process's scope closes, a pipe keeps this process's event loop
 +  // running only while a reader reads what it feeds: a reader that outlives the scope still gets all
@@ -522,79 +950,251 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
 +      // A reader reads through a "readable" listener, which it removes when it stops.
 +      reader.on("newListener", (event) => {
 +        if (event === "readable") hold(true)
-+      })
+       })
+-    }
+-    return Effect.try({
+-      try: () => {
+-        globalThis.process.kill(-childProcess.pid!, signal)
+-      },
+-      catch: (error) => toPlatformError("kill", toError(error), command)
+-    })
+-  }
+-
+-  const killProcessGroupOnExit = (
+-    childProcess: NodeChildProcess.ChildProcess,
+-    signal: NodeJS.Signals
+-  ): void => {
+-    if (globalThis.process.platform === "win32") {
+-      // ignore errors during best-effort cleanup
+-      taskkill(childProcess)
+-      return
+-    }
+-    try {
+-      globalThis.process.kill(-childProcess.pid!, signal)
+-    } catch {
+-      // ignore errors during best-effort cleanup
 +      reader.on("removeListener", (event) => {
 +        if (event === "readable") hold(reader.listenerCount("readable") > 0)
 +      })
 +      hold(reader.listenerCount("readable") > 0)
-+    }
-+  }
-+
-   const killProcessGroupOnExit = (
--    childProcess: NodeChildProcess.ChildProcess,
-+    childProcess: SpawnedChildProcess,
-     signal: NodeJS.Signals
-   ): void => {
-     if (globalThis.process.platform === "win32") {
-       // ignore errors during best-effort cleanup
--      taskkill(childProcess)
-+      terminateLeader(childProcess)
-       return
      }
-     try {
-@@ -542,7 +593,7 @@ const make = Effect.gen(function*() {
+   }
  
-   const killProcess = (
-     command: ChildProcess.StandardCommand,
+-  const killProcess = (
+-    command: ChildProcess.StandardCommand,
 -    childProcess: NodeChildProcess.ChildProcess,
-+    childProcess: SpawnedChildProcess,
-     signal: NodeJS.Signals
-   ) =>
-     Effect.suspend(() => {
-@@ -557,7 +608,7 @@ const make = Effect.gen(function*() {
+-    signal: NodeJS.Signals
+-  ) =>
+-    Effect.suspend(() => {
+-      const killed = childProcess.kill(signal)
+-      if (!killed) {
+-        const error = new globalThis.Error("Failed to kill child process")
+-        return Effect.fail(toPlatformError("kill", error, command))
+-      }
+-      return Effect.void
+-    })
+-
    /** Waits for the leader and its process group, bounded by native time. */
    const awaitProcessExit = (
-     command: ChildProcess.StandardCommand,
+-    command: ChildProcess.StandardCommand,
 -    childProcess: NodeChildProcess.ChildProcess,
-+    childProcess: SpawnedChildProcess,
++    spawned: SpawnedCommand,
      timeoutMillis: number
    ): Effect.Effect<void> =>
      Effect.callback<void>((resume) => {
-@@ -583,7 +634,7 @@ const make = Effect.gen(function*() {
+-      const deadline = Date.now() + timeoutMillis
++      const deadline = performance.now() + timeoutMillis
+       let timer: NodeJS.Timeout | undefined
+       const stop = () => {
+         clearTimeout(timer)
+-        childProcess.removeListener("exit", poll)
++        spawned.childProcess.removeListener("exit", poll)
+       }
+       const poll = () => {
+         clearTimeout(timer)
+-        if (Date.now() >= deadline || !isProcessAlive(command, childProcess)) {
++        if (performance.now() >= deadline || !isProcessAlive(spawned)) {
+           stop()
+           resume(Effect.void)
+           return
+         }
+         timer = setTimeout(poll, processGroupPollIntervalMillis)
+       }
+-      childProcess.on("exit", poll)
++      spawned.childProcess.on("exit", poll)
+       poll()
+       return Effect.sync(stop)
+     })
  
-   const terminateProcessGroup = Effect.fnUntraced(function*(
+-  const terminateProcessGroup = Effect.fnUntraced(function*(
++  const terminateProcessGroup = (
      command: ChildProcess.StandardCommand,
 -    childProcess: NodeChildProcess.ChildProcess,
-+    childProcess: SpawnedChildProcess,
-     exitSignal: ExitSignal,
+-    exitSignal: ExitSignal,
++    spawned: SpawnedCommand,
      options: ChildProcess.KillOptions | undefined
-   ) {
-@@ -675,7 +726,7 @@ const make = Effect.gen(function*() {
+-  ) {
+-    const signalGroup = (signal: NodeJS.Signals) =>
+-      ownsProcessGroup(command, childProcess) ?
+-        killProcessGroup(command, childProcess, signal).pipe(
+-          Effect.catch((error) =>
+-            // Only zombies remain in the exited leader's group, so nothing is left to signal.
+-            hasExited(childProcess) && isUnsignallableProcessGroup(error.cause) ?
+-              Effect.void :
+-              killProcess(command, childProcess, signal)
+-          )
+-        ) :
+-        killProcess(command, childProcess, signal)
+-    yield* signalGroup(options?.killSignal ?? "SIGTERM")
+-    if (Predicate.isUndefined(options?.forceKillAfter)) {
+-      yield* Deferred.await(exitSignal)
+-      yield* awaitProcessExit(command, childProcess, processGroupGraceMillis)
+-    } else {
+-      yield* awaitProcessExit(command, childProcess, Duration.toMillis(options.forceKillAfter))
+-      if (isProcessAlive(command, childProcess)) {
+-        yield* signalGroup("SIGKILL")
+-        yield* awaitProcessExit(command, childProcess, processGroupGraceMillis)
+-      }
+-    }
+-    yield* Deferred.await(exitSignal)
+-  })
++  ) => {
++    const killSignal = options?.killSignal ?? "SIGTERM"
++    const forceKillAfter = killSignal === "SIGKILL" ? 0 : options?.forceKillAfter
++    const attempt = (send: () => void) =>
++      Effect.try({ try: send, catch: (error) => toPlatformError("kill", toError(error), command) })
++    const forceKill = attempt(() => forceKillProcess(spawned))
++    return holding(
++      [spawned],
++      Effect.gen(function*() {
++        if (killSignal !== "SIGKILL") {
++          yield* attempt(() => signalProcess(spawned, killSignal))
++        }
++        if (Predicate.isNotUndefined(forceKillAfter)) {
++          yield* awaitProcessExit(spawned, Duration.toMillis(forceKillAfter))
++          yield* forceKill
++          yield* Deferred.await(spawned.exitSignal)
++          // Whoever came into the group after that signal and before the leader's end.
++          yield* forceKill
++        }
++        yield* Deferred.await(spawned.exitSignal)
++        yield* awaitProcessExit(spawned, processGroupGraceMillis)
++      })
++    )
++  }
++
++  /** Ends the command and whom it left behind as its options say, and by force if they cannot be followed. */
++  const endAsAsked = (command: ChildProcess.StandardCommand, spawned: SpawnedCommand): Effect.Effect<void> =>
++    holding(
++      [spawned],
++      terminateProcessGroup(command, spawned, command.options).pipe(
++        // Nobody hears of a signal that cannot be sent, such as one that this system does not have.
++        Effect.catch(() => terminateProcessGroup(command, spawned, { killSignal: "SIGKILL" }))
++      )
++    ).pipe(Effect.ignore)
++
++  const spawnedCommands = new WeakMap<ChildProcessHandle, SpawnedCommand>()
+ 
+   /**
+    * Get the appropriate source stream from a process handle based on the
+@@ -674,24 +761,12 @@ const make = Effect.gen(function*() {
+         const env = resolveEnvironment(cmd.options)
          const stdio = buildStdioArray(stdinConfig, stdoutConfig, stderrConfig, resolvedAdditionalFds)
  
-         const releaseProcess = Effect.fnUntraced(function*(
+-        const releaseProcess = Effect.fnUntraced(function*(
 -          childProcess: NodeChildProcess.ChildProcess,
-+          childProcess: SpawnedChildProcess,
-           exitSignal: Deferred.Deferred<readonly [code: number | null, signal: NodeJS.Signals | null]>
-         ) {
-           const exited = yield* Deferred.isDone(exitSignal)
-@@ -686,12 +737,15 @@ const make = Effect.gen(function*() {
-             } else if (isReferenced && process.platform !== "win32" && cmd.options.detached !== false) {
-               yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options))
-             }
-+            releaseStdio(childProcess)
-             return
+-          exitSignal: Deferred.Deferred<readonly [code: number | null, signal: NodeJS.Signals | null]>
+-        ) {
+-          const exited = yield* Deferred.isDone(exitSignal)
+-          if (exited) {
+-            const [code] = yield* Deferred.await(exitSignal)
+-            if (code !== 0 && Predicate.isNotNull(code)) {
+-              yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options))
+-            } else if (isReferenced && process.platform !== "win32" && cmd.options.detached !== false) {
+-              yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options))
+-            }
+-            return
++        const releaseProcess = Effect.fnUntraced(function*(spawned: SpawnedCommand) {
++          if (isReferenced || hasFailed(spawned.childProcess)) {
++            yield* endAsAsked(cmd, spawned)
            }
-           if (!isReferenced) {
-+            releaseStdio(childProcess)
-             return
-           }
-           yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options))
-+          releaseStdio(childProcess)
+-          if (!isReferenced) {
+-            return
+-          }
+-          yield* Effect.ignore(terminateProcessGroup(cmd, childProcess, exitSignal, cmd.options))
++          releaseHold(spawned)
++          releaseStdio(spawned.childProcess)
          })
          // The input feeders run in a standalone scope, so a failed spawn leaves
          // nothing behind in the caller's scope. It is closed concurrently with
-@@ -873,7 +927,13 @@ export const layer: Layer.Layer<
+@@ -699,24 +774,18 @@ const make = Effect.gen(function*() {
+         // settle a destroyed, backpressured stdin while the child is alive, and
+         // a child may wait for stdin EOF before exiting.
+         const inputScope = Scope.makeUnsafe()
+-        const [childProcess, exitSignal] = yield* Effect.acquireRelease(
++        const spawned = yield* Effect.acquireRelease(
+           spawn(cmd, buildSpawnOptions(cmd.options, { cwd, env, stdio }, process.platform)),
+-          ([childProcess, exitSignal], exit) =>
+-            Effect.all([Scope.close(inputScope, exit), releaseProcess(childProcess, exitSignal)], {
++          (spawned, exit) =>
++            Effect.all([Scope.close(inputScope, exit), releaseProcess(spawned)], {
+               concurrency: "unbounded",
+               discard: true
+             })
+         )
+ 
++        const { childProcess, exitSignal } = spawned
++
+         const pid = ProcessId(childProcess.pid!)
+-        // A non-detached child leaves no process group of its own to clean up.
+-        if (cmd.options.detached !== false) {
+-          childProcess.on("exit", (code) => {
+-            if (code !== 0 && Predicate.isNotNull(code)) {
+-              killProcessGroupOnExit(childProcess, cmd.options.killSignal ?? "SIGTERM")
+-            }
+-          })
+-        }
+         const reref = Effect.sync(() => {
+           if (!isReferenced) {
+             childProcess.ref()
+@@ -757,9 +826,9 @@ const make = Effect.gen(function*() {
+           }
+         )
+         const kill = (options?: ChildProcess.KillOptions | undefined) =>
+-          terminateProcessGroup(cmd, childProcess, exitSignal, options)
++          terminateProcessGroup(cmd, spawned, options)
+ 
+-        return makeHandle({
++        const handle = makeHandle({
+           pid,
+           exitCode,
+           isRunning,
+@@ -772,6 +841,8 @@ const make = Effect.gen(function*() {
+           getOutputFd,
+           unref
+         })
++        spawnedCommands.set(handle, spawned)
++        return handle
+       }
+       case "PipedCommand": {
+         const { commands, pipeOptions } = flattenCommand(cmd)
+@@ -833,7 +904,14 @@ const make = Effect.gen(function*() {
+ 
+         const handle = handles[handles.length - 1]
+         const kill = (options?: ChildProcess.KillOptions | undefined) =>
+-          Effect.forEach([...handles].reverse(), (handle) => Effect.ignore(handle.kill(options)), { discard: true })
++          // One by one, so the last of them waits while its number must stay known.
++          holding(
++            handles.map((handle) => spawnedCommands.get(handle)!),
++            Effect.flatMap(
++              Effect.forEach([...handles].reverse(), (handle) => Effect.exit(handle.kill(options))),
++              Exit.asVoidAll
++            )
++          )
+         const unref = Effect.gen(function*() {
+           const rerefs: Array<Effect.Effect<void, PlatformError.PlatformError>> = []
+           for (const handle of handles) {
+@@ -873,7 +951,13 @@ export const layer: Layer.Layer<
    ChildProcessSpawner,
    never,
    FileSystem.FileSystem | Path.Path

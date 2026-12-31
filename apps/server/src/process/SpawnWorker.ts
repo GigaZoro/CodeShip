@@ -97,6 +97,8 @@ type FromWorker =
       readonly code: number | null;
       readonly signal: NodeJS.Signals | null;
       readonly endedAt: number;
+      /** Others were left in its process group, looked up before its number could be another's. */
+      readonly leftGroup: boolean;
     }
   | { readonly type: "close"; readonly id: number };
 
@@ -112,6 +114,14 @@ const serialize = (error) => {
     if (error && error[key] !== undefined) out[key] = error[key];
   }
   return out;
+};
+const hasGroup = ({ pid }) => {
+  if (process.platform === "win32") return false;
+  try {
+    return process.kill(-pid, 0);
+  } catch (error) {
+    return error.code === "EPERM";
+  }
 };
 // The poll between two immediates relays what a start held back of the other children.
 const afterPoll = (done) => setImmediate(() => setImmediate(done));
@@ -131,7 +141,7 @@ const start = (request) => {
   children.set(id, child);
   child.on("spawn", () => post({ type: "spawn", id, pid: child.pid, createdFrom, createdTo }));
   child.on("error", (error) => post({ type: "error", id, error: serialize(error) }));
-  child.on("exit", (code, signal) => post({ type: "exit", id, code, signal, endedAt: Date.now() }));
+  child.on("exit", (code, signal) => post({ type: "exit", id, code, signal, endedAt: Date.now(), leftGroup: hasGroup(child) }));
   // Output can still arrive after exit; close follows the last of it.
   child.on("close", () => {
     children.delete(id);
@@ -229,6 +239,8 @@ class WorkerChild
   treeRoot: WindowsProcessTreeRoot | undefined;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
+  /** Unknown for a child whose worker is lost. Nobody reaps that one, so its number stays its own. */
+  leftGroup: boolean | undefined;
   stdin: NodeStream.Writable | null = null;
   stdout: NodeStream.Readable | null = null;
   stderr: NodeStream.Readable | null = null;
@@ -464,9 +476,15 @@ class WorkerChild
     this.worker?.syncRef();
   }
 
-  exit(code: number | null, signal: NodeJS.Signals | null, endedAt?: number): void {
+  exit(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    endedAt?: number,
+    leftGroup?: boolean,
+  ): void {
     if (this.exited) return;
     this.exited = true;
+    this.leftGroup = leftGroup;
     this.exitCode = code;
     this.signalCode = signal;
     this.#detachSignal();
@@ -661,7 +679,7 @@ class SpawnWorker {
         child.onStreamError(message.fd, message.error);
         break;
       case "exit":
-        child.exit(message.code, message.signal, message.endedAt);
+        child.exit(message.code, message.signal, message.endedAt, message.leftGroup);
         break;
       case "close":
         child.closed();

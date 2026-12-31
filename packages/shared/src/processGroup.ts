@@ -801,19 +801,13 @@ const spawnHeld = Effect.fnUntraced(function* (
     commandText(command.command, command.args),
   );
   // Added ahead of the spawner's own finalizer, so it runs after every finalizer that may signal.
-  // Yield once before releasing so synchronous "exit" listeners on the child (such as Effect's
-  // killProcessGroupOnExit, which runs after Deferred.doneUnsafe) finish while the holder is alive.
   const hold = { held: false };
   let release: Effect.Effect<void> = Effect.void;
   yield* Effect.addFinalizer(() =>
-    Effect.yieldNow.pipe(
-      Effect.andThen(
-        Effect.suspend(() => {
-          hold.held = false;
-          return release;
-        }),
-      ),
-    ),
+    Effect.suspend(() => {
+      hold.held = false;
+      return release;
+    }),
   );
   // The pipe holds the group where no FIFO can be made. A spawn whose child started always installs
   // its release, which an interrupt before the spawner returned would skip.
@@ -856,14 +850,7 @@ const spawnHeld = Effect.fnUntraced(function* (
     pid: handle.pid,
     exitCode: Effect.mapError(handle.exitCode, restore),
     isRunning: Effect.mapError(handle.isRunning, restore),
-    kill: (killOptions) =>
-      Effect.suspend(() =>
-        hold.held
-          ? handle.kill(killOptions)
-          : Effect.flatMap(handle.isRunning, (running) =>
-              running ? handle.kill(killOptions) : Effect.void,
-            ),
-      ).pipe(Effect.mapError(restore)),
+    kill: (killOptions) => Effect.mapError(handle.kill(killOptions), restore),
     stdin: Sink.mapError(handle.stdin, restore),
     stdout: Stream.mapError(handle.stdout, restore),
     stderr: Stream.mapError(handle.stderr, restore),

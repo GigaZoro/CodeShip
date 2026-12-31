@@ -1,5 +1,5 @@
 import { besideRealPrograms, FAKE_PI_PATH, makePiProtocolSpawner } from "./rpc.testkit.ts";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CheckpointId,
@@ -22,7 +22,6 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
-import * as PlatformError from "effect/PlatformError";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -52,6 +51,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { GitTraceProbeTimeoutFloor } from "@t3tools/provider-core/server/threadGitTrace";
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { watchFreedGroupSignals } from "@t3tools/shared/testing/freedProcessGroups";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { owningWindowsJobs, WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
@@ -8174,48 +8174,33 @@ process.stdout.write('{"type":"ready"}\\n');
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "returns once the pi process group exits instead of waiting out the grace",
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "returns once the pi process group has ended, whose number gets nothing after that",
     () =>
       Effect.gen(function* () {
-        const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const childExit = yield* Deferred.make<
-          ChildProcessSpawner.ExitCode,
-          PlatformError.PlatformError
-        >();
-        const spawner = ChildProcessSpawner.make((command) =>
-          realSpawner
-            .spawn(command)
-            .pipe(
-              Effect.tap((handle) =>
-                handle.exitCode.pipe(Deferred.into(childExit), Effect.forkDetach),
-              ),
-            ),
-        );
-        const scope = yield* Scope.make();
-        const connection = yield* makePiRpcConnection({
-          command: process.execPath,
-          args: [
-            "-e",
-            'process.on("SIGTERM",()=>process.exit(0));process.stdin.resume();' +
-              'process.stdout.write(\'{"type":"ready"}\\n\');',
-          ],
-          cwd: undefined,
-          env: {},
-        }).pipe(
-          Scope.provide(scope),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        );
-        assert.equal((yield* Queue.take(connection.events))["type"], "ready");
+        const freed = yield* watchFreedGroupSignals;
+        yield* Effect.gen(function* () {
+          const connection = yield* makePiRpcConnection({
+            command: process.execPath,
+            args: [
+              "-e",
+              'process.on("SIGTERM",()=>process.exit(0));process.stdin.resume();' +
+                'process.stdout.write(\'{"type":"ready"}\\n\');',
+            ],
+            cwd: undefined,
+            env: {},
+          });
+          assert.equal((yield* Queue.take(connection.events))["type"], "ready");
+          // Waiting out the grace would never end.
+          yield* Effect.acquireRelease(
+            Effect.sync(() => vi.spyOn(performance, "now").mockReturnValue(0)),
+            (clock) => Effect.sync(() => clock.mockRestore()),
+          );
 
-        const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild);
-        yield* Deferred.await(childExit);
-        yield* TestClock.adjust(Duration.millis(999));
-        const closedBeforeGrace = closing.pollUnsafe() !== undefined;
+          yield* connection.terminate;
+        }).pipe(Effect.scoped);
 
-        yield* TestClock.adjust(Duration.seconds(1));
-        yield* Fiber.join(closing);
-        assert.isTrue(closedBeforeGrace);
-      }).pipe(Effect.provide(NodeServices.layer)),
+        assert.deepEqual(freed.signals(), []);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

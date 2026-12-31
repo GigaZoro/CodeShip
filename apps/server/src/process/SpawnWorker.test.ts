@@ -15,13 +15,17 @@ import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { leaderLeavingChild } from "@t3tools/shared/testing/leftoverChild";
 import { startsOver } from "@t3tools/shared/testing/processStarts";
 
 import * as SpawnWorker from "./SpawnWorker.ts";
@@ -345,6 +349,51 @@ describe("SpawnWorker", () => {
       expect(yield* scoped.isRunning).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
+
+  describe.skipIf(isWindowsHost)("the process group of a command that has ended", () => {
+    it.live.each([{ how: "by itself" }, { how: "with its launcher" }])(
+      "is ended when the scope of a command that ended $how closes",
+      ({ how }) =>
+        Effect.gen(function* () {
+          const leaving = yield* leaderLeavingChild({ untilInputEnds: true });
+          using posted = vi.spyOn(NodeWorkerThreads.Worker.prototype, "postMessage");
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const caller = yield* Scope.fork(yield* Effect.scope);
+          const { exitCode, stdin } = yield* Scope.provide(spawner.spawn(leaving.command), caller);
+          yield* leaving.started;
+          if (how === "by itself") yield* Stream.run(Stream.empty, stdin);
+          else {
+            const start = posted.mock.calls.findIndex(([message]) => message.type === "spawn");
+            void (posted.mock.contexts[start] as NodeWorkerThreads.Worker).terminate();
+          }
+          yield* Effect.exit(exitCode);
+
+          yield* Scope.close(caller, Exit.void);
+
+          yield* leaving.ended;
+        }).pipe(Effect.scoped, Effect.provide(layer)),
+    );
+
+    it.live("is not signalled if nobody was left in it, as its number may be another's", () =>
+      Effect.gen(function* () {
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const caller = yield* Scope.fork(yield* Effect.scope);
+        const { exitCode, kill, pid, stdin } = yield* Scope.provide(
+          spawner.spawn(node("process.stdin.resume()")),
+          caller,
+        );
+        // The launcher has its own, so only it can tell that nobody was left.
+        using signals = vi.spyOn(process, "kill").mockImplementation(() => true);
+        yield* Stream.run(Stream.empty, stdin);
+        yield* exitCode;
+
+        yield* kill();
+        yield* Scope.close(caller, Exit.void);
+
+        expect(signals.mock.calls.filter(([target]) => target === -pid)).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+    );
+  });
 
   it.live(
     "never ends a crashed launcher's child by its bare pid on Windows, reports a failed tree stop, and kills nothing on abort meanwhile",

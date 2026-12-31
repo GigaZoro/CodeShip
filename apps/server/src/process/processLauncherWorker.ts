@@ -32,6 +32,8 @@ interface LauncherExit {
   readonly id: number;
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
+  /** Others were left in its process group, looked up before its number could be another's. */
+  readonly leftGroup: boolean;
 }
 
 /**
@@ -74,8 +76,9 @@ export const signalGroup = (pid: number, signal: NodeJS.Signals | 0) => {
   try {
     // oxlint-disable-next-line t3code/no-raw-process-group-signal -- only for a command that is not known to have ended, or that left others behind, who hold the number of its group
     return process.kill(-pid, signal);
-  } catch {
-    return false;
+  } catch (error) {
+    // EPERM: there is somebody, whom this process may not signal.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 };
 
@@ -158,8 +161,9 @@ export function runProcessLauncher(): void {
     }, SERVER_CHECK_MS);
     send({ type: "spawn", id }, () => clearInterval(serverCheck));
     child.once("exit", (code, signal) => {
-      if (!signalGroup(pid, 0)) children.delete(id);
-      exits.push({ id, code, signal });
+      const leftGroup = signalGroup(pid, 0);
+      if (!leftGroup) children.delete(id);
+      exits.push({ id, code, signal, leftGroup });
       if (unread.length === 0) reportExits();
     });
   };

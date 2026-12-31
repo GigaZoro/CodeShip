@@ -492,6 +492,7 @@ const replaceHelper = Effect.fnUntraced(function* (
 
 interface HelperMessage {
   readonly type: string;
+  readonly pid?: number;
   readonly fd?: number;
 }
 
@@ -591,18 +592,23 @@ const openLease = (fifo: string) => {
 
 /**
  * A FIFO for a command to read, which ends with the test at the latest. That ends a command too of
- * which neither the server nor a helper knows any more.
+ * which neither the server nor a helper knows any more, or for whose end the teardown would wait.
  */
 const makeLease = Effect.fnUntraced(function* () {
-  const fifo = yield* makeFifo();
-  return yield* Effect.acquireRelease(
-    Effect.sync(() => openLease(fifo)),
-    (lease) => Effect.sync(() => lease.end()),
-  );
+  const lease = openLease(yield* makeFifo());
+  yield* releaseWithTest(() => lease.end());
+  return lease;
 });
 
-/** A command that runs until it is killed, watched from outside its launcher. */
-const makeWatchedCommand = Effect.fnUntraced(function* (options: ChildProcess.CommandOptions) {
+/**
+ * A command that runs until it is killed, watched from outside its launcher. A `script` of its own
+ * tells fd 3 that it runs, and ends once fd 4 does.
+ */
+const makeWatchedCommand = Effect.fnUntraced(function* (
+  options: ChildProcess.CommandOptions,
+  script = "echo running >&3; exec cat <&4",
+  ...args: ReadonlyArray<string>
+) {
   const lease = yield* makeLease();
   const fifo = yield* makeFifo();
   const reader = yield* readFifo(fifo);
@@ -613,7 +619,7 @@ const makeWatchedCommand = Effect.fnUntraced(function* (options: ChildProcess.Co
     command: ChildProcess.make(
       "sh",
       // Opens the lease first: once it says that it runs, the test may end the lease.
-      ["-c", `exec 3>"$0" 4<"$1"; echo running >&3; exec cat <&4`, fifo, lease.fifo],
+      ["-c", `exec 3>"$0" 4<"$1"; ${script}`, fifo, lease.fifo, ...args],
       options,
     ),
     /** Ends one of these commands, which first prints `lastWords`. */
@@ -630,17 +636,23 @@ const makeWatchedCommand = Effect.fnUntraced(function* (options: ChildProcess.Co
 });
 
 /**
- * A command that starts a watched one in its own process group. It ends once `leave` says so, and
- * leaves that one behind.
+ * A command that starts a watched one in its own process group. It ends with `code` once `leave` says
+ * so, and leaves that one behind.
  */
-const makeLeavingCommand = Effect.fnUntraced(function* () {
+const makeLeavingCommand = Effect.fnUntraced(function* (code = 0) {
   const { command, ...leftBehind } = yield* makeWatchedCommand({});
   const lease = yield* makeLease();
   return {
     ...leftBehind,
     command: ChildProcess.make(
       "sh",
-      ["-c", `exec 3<"$0"; "$@" & read -r _ <&3`, lease.fifo, command.command, ...command.args],
+      [
+        "-c",
+        `exec 3<"$0"; "$@" & read -r _ <&3; exit ${code}`,
+        lease.fifo,
+        command.command,
+        ...command.args,
+      ],
       { detached: true },
     ),
     leave: Effect.sync(() => lease.end("\n")),
@@ -951,7 +963,10 @@ const startUnread = Effect.fnUntraced(function* ({
 /** Starts a command in the server's process group, which then runs in one that it makes itself. */
 const inGroupOfItsMaking = (command: ChildProcess.StandardCommand) =>
   // Without a limit, it only makes that group and waits. Killed alone, it leaves the command behind.
-  ChildProcess.make("timeout", ["0", command.command, ...command.args], { detached: false });
+  ChildProcess.make("timeout", ["0", command.command, ...command.args], {
+    ...command.options,
+    detached: false,
+  });
 
 // A child without a group of its own is in the server's, which must not be signalled.
 const everyGroup = [
@@ -966,22 +981,91 @@ const everyGroup = [
   },
 ];
 
+/** The same command with other options. */
+const withOptions = (command: ChildProcess.StandardCommand, options: ChildProcess.CommandOptions) =>
+  ChildProcess.make(command.command, command.args, { ...command.options, ...options });
+
+/** The groups that a command can leave others behind in. `put` has it run in that one. */
+const ownGroups = [
+  { group: "its process group", put: (command: ChildProcess.StandardCommand) => command },
+  { group: "a process group that it made itself", put: inGroupOfItsMaking },
+];
+
 const whatIsStarted: ReadonlyArray<{
   readonly what: string;
   readonly make: Effect.Effect<
     WatchedCommand,
     PlatformError.PlatformError,
-    FileSystem.FileSystem | Scope.Scope
+    FileSystem.FileSystem | Scope.Scope | TestStopped
   >;
 }> = [
   ...everyGroup.map(({ where, make }) => ({ what: `a command ${where}`, make })),
-  { what: "what a command left behind", make: makeLeavingCommand() },
-  {
-    what: "what a command left behind in a process group that it made itself",
+  ...ownGroups.map(({ group, put }) => ({
+    what: `what a command left behind in ${group}`,
     make: Effect.map(makeLeavingCommand(), (leaving) => ({
       ...leaving,
-      command: inGroupOfItsMaking(leaving.command),
+      command: put(leaving.command),
     })),
+  })),
+];
+
+/** A command that ends on SIGTERM and leaves a watched one behind, which ignores that signal. */
+const makeHalfDeafCommand = Effect.map(makeWatchedCommand({}), ({ command, ...watched }) => ({
+  ...watched,
+  command: ChildProcess.make(
+    "sh",
+    ["-c", `(trap "" TERM; exec "$0" "$@") & wait`, command.command, ...command.args],
+    { forceKillAfter: "100 millis" },
+  ),
+}));
+
+/**
+ * A deaf member ignores SIGTERM. One in the server's process group has no row: only the command itself
+ * can be told apart there.
+ */
+const deafMembers = [
+  { what: "a deaf member of a command's group", make: makeHalfDeafCommand },
+  {
+    what: "a deaf member of a self-made group",
+    make: Effect.map(makeHalfDeafCommand, (halfDeaf) => ({
+      ...halfDeaf,
+      command: inGroupOfItsMaking(halfDeaf.command),
+    })),
+  },
+  {
+    what: "a deaf member of a group that a command makes only on SIGTERM, as it ends",
+    make: makeWatchedCommand(
+      { detached: false, forceKillAfter: "100 millis" },
+      `trap 'exec timeout 0 sh -c "$2"' TERM; echo running >&3; read -r _ <&4`,
+      `(trap "" TERM; exec cat <&4) &`,
+    ),
+  },
+];
+
+/** Makes a group, starts a command in it and goes back, so that a signal to the group misses it. */
+const outsideItsGroup = `
+import os
+servers = os.getpgrp()
+os.setpgid(0, 0)
+if os.fork() == 0:
+    os.dup2(4, 0)
+    os.execvp("cat", ["cat"])
+os.setpgid(0, servers)
+os.write(3, b"running\\n")
+os.execvp("sh", ["sh", "-c", "read -r _ <&4"])
+`;
+
+/** What a caller ends with a command. */
+const whatIsEnded = [
+  ...everyGroup.map(({ where, make }) => ({ what: `a command ${where}`, make })),
+  ...deafMembers,
+  {
+    what: "a command outside the process group that it made itself",
+    make: makeWatchedCommand(
+      { detached: false, forceKillAfter: "100 millis" },
+      `exec python3 -c "$2"`,
+      outsideItsGroup,
+    ),
   },
 ];
 
@@ -1102,6 +1186,390 @@ describe.runIf(HostProcess.Platform.defaultValue() === "linux")("a FIFO of a tes
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
+
+/**
+ * The signals to processes and process groups, and the looks for them, that this process sends. Who adopts
+ * the members of a group that has ended may take its time to reap them, so a look finds nobody there
+ * once the test says so with `end`, or with `reaped` after SIGKILL.
+ */
+const watchGroupSignals = Effect.fnUntraced(function* ({ reaped = false } = {}) {
+  const kill = process.kill.bind(process);
+  const sent: Array<{ readonly target: number; readonly signal: string | number | undefined }> = [];
+  const emptied = Deferred.makeUnsafe<void>();
+  let ended: number | undefined;
+  let reused: number | undefined;
+  yield* replaceBuiltin(process, "kill", (pid, signal) => {
+    const isGone =
+      signal === 0 &&
+      (-pid === ended ||
+        (reaped && sent.some((earlier) => earlier.target === pid && earlier.signal === "SIGKILL")));
+    sent.push({ target: pid, signal });
+    if (Math.abs(pid) === reused) return true;
+    if (pid >= 0) return kill(pid, signal);
+    try {
+      if (isGone) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      return kill(pid, signal);
+    } catch (error) {
+      // Later, so that whoever looked knows it before the test goes on.
+      if (signal === 0) setImmediate(() => Deferred.doneUnsafe(emptied, Exit.void));
+      throw error;
+    }
+  });
+  return {
+    /** What `pid` and its group got. */
+    sentTo: (pid: number) => sent.filter(({ target }) => Math.abs(target) === pid),
+    /** Has the group `pid` end, whose members have. Waits until a look has found nobody. */
+    end: (pid: number) =>
+      Effect.andThen(
+        Effect.sync(() => void (ended = pid)),
+        Deferred.await(emptied),
+      ),
+    /** From now on `pid` is an unrelated process and its group, to which nothing is really sent. */
+    reuse: (pid: number) => {
+      sent.length = 0;
+      reused = pid;
+    },
+  };
+});
+
+describe.runIf(HostProcess.Platform.defaultValue() === "linux").each([
+  { starter: "Effect's own spawner", build: ChildProcessSpawner.ChildProcessSpawner },
+  { starter: "the helper", build: buildLauncher },
+])("the end of a command that $starter started", ({ build }) => {
+  it.live.each(whatIsEnded)("kills $what when its caller kills the command", ({ make }) =>
+    Effect.gen(function* () {
+      const { command, gone, waitForRunning } = yield* make;
+      const { spawn } = yield* build;
+      const { kill } = yield* spawn(command);
+      yield* waitForRunning(1);
+
+      yield* kill({ forceKillAfter: "100 millis" });
+
+      yield* gone;
+    }).pipe(testLauncher),
+  );
+
+  it.live.each(whatIsEnded)("kills $what when its caller's scope closes", ({ make }) =>
+    Effect.gen(function* () {
+      const { command, gone, waitForRunning } = yield* make;
+      const { spawn } = yield* build;
+      const caller = yield* Scope.fork(yield* Effect.scope);
+      yield* Scope.provide(spawn(command), caller);
+      yield* waitForRunning(1);
+
+      yield* Scope.close(caller, Exit.void);
+
+      yield* gone;
+    }).pipe(testLauncher),
+  );
+
+  it.live.each(deafMembers)("kills $what that outlived a kill when that scope closes", ({ make }) =>
+    Effect.gen(function* () {
+      const { command, gone, waitForRunning } = yield* make;
+      const { spawn } = yield* build;
+      const caller = yield* Scope.fork(yield* Effect.scope);
+      const { kill } = yield* Scope.provide(spawn(command), caller);
+      yield* waitForRunning(1);
+      // Without a limit, a kill waits for the group for a second and leaves it.
+      yield* kill();
+
+      yield* Scope.close(caller, Exit.void);
+
+      yield* gone;
+    }).pipe(testLauncher),
+  );
+
+  it.live("kills a deaf member after its limit though the clock of the machine is set back", () =>
+    Effect.gen(function* () {
+      const { command, gone, waitForRunning } = yield* makeHalfDeafCommand;
+      const { spawn } = yield* build;
+      const { kill } = yield* spawn(command);
+      yield* waitForRunning(1);
+      let hour = 1e6;
+      yield* replaceBuiltin(Date, "now", () => (hour -= 1) * 3_600_000);
+
+      yield* kill({ forceKillAfter: "100 millis" });
+
+      yield* gone;
+    }).pipe(testLauncher),
+  );
+
+  it.live.each([
+    { missed: "SIGTERM", from: "a kill", options: {} },
+    { missed: "SIGKILL", from: "a kill", options: { killSignal: "SIGKILL" } },
+    { missed: "SIGKILL", from: "a kill after its limit", options: { forceKillAfter: 0 } },
+    { missed: "SIGTERM", from: "the end of a failed command", options: {}, code: 1 },
+  ] as const)(
+    "leaves a group alone in which $missed of $from finds nobody any more",
+    ({ code = 0, missed, options }) =>
+      Effect.gen(function* () {
+        const { command, leave, waitForRunning } = yield* makeLeavingCommand(code);
+        const { spawn } = yield* build;
+        const caller = yield* Scope.fork(yield* Effect.scope);
+        const { exitCode, kill, pid } = yield* Scope.provide(spawn(command), caller);
+        yield* waitForRunning(1);
+        const signalProcess = process.kill.bind(process);
+        // What was sent there, or asked, since that signal: the number may be another group's.
+        let sent: Array<string | number | undefined> | undefined;
+        yield* replaceBuiltin(process, "kill", (target, signal) => {
+          if (target !== -pid || (sent === undefined && signal === 0)) {
+            return signalProcess(target, signal);
+          }
+          if (sent !== undefined) {
+            sent.push(signal);
+            return true;
+          }
+          // An earlier signal is lost, so that they are still there for this one.
+          if (signal !== missed) return true;
+          sent = [];
+          throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+        });
+        yield* leave;
+        yield* exitCode;
+
+        yield* kill(options);
+        yield* Scope.close(caller, Exit.void);
+
+        expect(sent).toEqual([]);
+      }).pipe(testLauncher),
+  );
+
+  it.live.each([
+    ...whatIsStarted.map((started) => ({ ...started, isPiped: false })),
+    { what: "a pipeline", make: makeWatchedCommand({}), isPiped: true },
+  ])("tells who kills $what with a signal that the system does not have", ({ isPiped, make }) =>
+    Effect.gen(function* () {
+      const { command, gone, leave, waitForRunning }: WatchedCommand = yield* make;
+      const { spawn } = yield* build;
+      const { exitCode, kill } = yield* spawn(
+        isPiped ? ChildProcess.pipeTo(ChildProcess.make("cat"), command) : command,
+      );
+      yield* waitForRunning(1);
+      if (leave !== undefined) yield* Effect.andThen(leave, exitCode);
+
+      const failure = yield* Effect.flip(kill({ killSignal: "SIGBREAK" }));
+
+      expect(failure.cause).toMatchObject({ code: "ERR_UNKNOWN_SIGNAL" });
+      yield* kill({ forceKillAfter: "100 millis" });
+      yield* gone;
+    }).pipe(testLauncher),
+  );
+
+  it.live.each(whatIsStarted)(
+    "kills $what when its caller's scope closes and the system does not have its signal",
+    ({ make }) =>
+      Effect.gen(function* () {
+        const { command, gone, leave, waitForRunning } = yield* make;
+        const { spawn } = yield* build;
+        const caller = yield* Scope.fork(yield* Effect.scope);
+        const { exitCode } = yield* Scope.provide(
+          spawn(withOptions(command, { killSignal: "SIGBREAK" })),
+          caller,
+        );
+        yield* waitForRunning(1);
+        if (leave !== undefined) yield* Effect.andThen(leave, exitCode);
+
+        yield* Scope.close(caller, Exit.void);
+
+        yield* gone;
+      }).pipe(testLauncher),
+  );
+
+  it.live.each([
+    ...deafMembers.map((member) => ({ ...member, isPiped: false })),
+    {
+      what: "a deaf member of each command of a pipeline",
+      make: makeHalfDeafCommand,
+      isPiped: true,
+    },
+  ])("kills $what at the limit of a kill that outlasts its caller's scope", ({ isPiped, make }) =>
+    Effect.gen(function* () {
+      const { command, gone, waitForRunning } = yield* make;
+      const { spawn } = yield* build;
+      const caller = yield* Scope.fork(yield* Effect.scope);
+      // Without a limit of its own, the close of the scope leaves a deaf member running.
+      const patient = withOptions(command, { forceKillAfter: undefined });
+      const { kill } = yield* Scope.provide(
+        spawn(isPiped ? ChildProcess.pipeTo(patient, patient) : patient),
+        caller,
+      );
+      yield* waitForRunning(isPiped ? 2 : 1);
+      let now = 1e9;
+      let step = 100;
+      yield* replaceBuiltin(performance, "now", () => (now += step));
+      const killing = yield* Effect.forkScoped(kill({ forceKillAfter: "1 hour" }), {
+        startImmediately: true,
+      });
+      yield* Scope.close(caller, Exit.void);
+
+      step = Duration.toMillis("1 hour");
+
+      yield* Fiber.join(killing);
+      yield* gone;
+    }).pipe(testLauncher),
+  );
+
+  it.live.each(ownGroups)(
+    "kills what a command left behind in $group when its caller's scope closes",
+    ({ put }) =>
+      Effect.gen(function* () {
+        const { command, gone, leave, waitForRunning } = yield* makeLeavingCommand();
+        const { spawn } = yield* build;
+        const caller = yield* Scope.fork(yield* Effect.scope);
+        const { exitCode } = yield* Scope.provide(spawn(put(command)), caller);
+        yield* waitForRunning(1);
+        yield* leave;
+        yield* exitCode;
+
+        yield* Scope.close(caller, Exit.void);
+
+        yield* gone;
+      }).pipe(testLauncher),
+  );
+
+  it.live.each(
+    ownGroups.flatMap(({ group, put }) => [
+      { group, put, whatever: "", options: {} },
+      {
+        group,
+        put,
+        whatever: " though the system does not have its signal",
+        options: { killSignal: "SIGBREAK" } as const,
+      },
+    ]),
+  )("kills what a failed command left behind in $group at once$whatever", ({ options, put }) =>
+    Effect.gen(function* () {
+      const { command, gone, leave, waitForRunning } = yield* makeLeavingCommand(1);
+      const { spawn } = yield* build;
+      const { exitCode } = yield* spawn(put(withOptions(command, options)));
+      yield* waitForRunning(1);
+      yield* leave;
+
+      expect(yield* exitCode).toBe(1);
+
+      yield* gone;
+    }).pipe(testLauncher),
+  );
+
+  it.live.each([{ detached: true }, { detached: false }])(
+    "signals nobody once a command has ended that left nobody behind (%o)",
+    (options) =>
+      Effect.gen(function* () {
+        const { command, end, waitForRunning } = yield* makeWatchedCommand(options);
+        const { spawn } = yield* build;
+        const caller = yield* Scope.fork(yield* Effect.scope);
+        const { exitCode, kill, pid } = yield* Scope.provide(spawn(command), caller);
+        yield* waitForRunning(1);
+        const { reuse, sentTo } = yield* watchGroupSignals();
+        yield* end("");
+        yield* exitCode;
+        reuse(pid);
+
+        yield* kill();
+        yield* Scope.close(caller, Exit.void);
+
+        expect(sentTo(pid)).toEqual([]);
+      }).pipe(testLauncher),
+  );
+
+  it.live.each(ownGroups)(
+    "signals nobody once those have ended whom a command left behind in $group",
+    ({ put }) =>
+      Effect.gen(function* () {
+        const { command, end, gone, leave, waitForRunning } = yield* makeLeavingCommand();
+        const { spawn } = yield* build;
+        const caller = yield* Scope.fork(yield* Effect.scope);
+        const { exitCode, kill, pid } = yield* Scope.provide(spawn(put(command)), caller);
+        yield* waitForRunning(1);
+        const group = yield* watchGroupSignals();
+        yield* leave;
+        yield* exitCode;
+        yield* end("");
+        yield* gone;
+        yield* group.end(pid);
+        group.reuse(pid);
+
+        yield* kill();
+        yield* Scope.close(caller, Exit.void);
+
+        expect(group.sentTo(pid)).toEqual([]);
+      }).pipe(testLauncher),
+  );
+
+  it.live("signals a group that a command made itself no longer once it is gone", () =>
+    Effect.gen(function* () {
+      const { command, gone, waitForRunning } = yield* makeHalfDeafCommand;
+      const { spawn } = yield* build;
+      const caller = yield* Scope.fork(yield* Effect.scope);
+      const { kill, pid } = yield* Scope.provide(spawn(inGroupOfItsMaking(command)), caller);
+      yield* waitForRunning(1);
+      const { sentTo } = yield* watchGroupSignals({ reaped: true });
+      yield* kill({ forceKillAfter: "100 millis" });
+      yield* gone;
+      const sent = sentTo(pid);
+
+      yield* Scope.close(caller, Exit.void);
+
+      expect(sentTo(pid)).toEqual(sent);
+    }).pipe(testLauncher),
+  );
+});
+
+describe.runIf(HostProcess.Platform.defaultValue() === "linux")(
+  "a command whose end only the helper has heard of",
+  () => {
+    it.live.each([{ detached: true }, { detached: false }])(
+      "signals nobody who has its number by the time the server hears of it (%o)",
+      (options) =>
+        Effect.gen(function* () {
+          const { command, end, waitForRunning } = yield* makeWatchedCommand(options);
+          const { reuse, sentTo } = yield* watchGroupSignals();
+          let onExits = () => {};
+          yield* replaceHelper((start) => {
+            const helper = start();
+            interceptMessages(helper, (message, socket, deliver) => {
+              if (message.type === "exits") onExits();
+              deliver(message, socket);
+            });
+            return helper;
+          });
+          const { spawn } = yield* buildLauncher;
+          const caller = yield* Scope.fork(yield* Effect.scope);
+          const { exitCode, kill, pid } = yield* Scope.provide(spawn(command), caller);
+          yield* waitForRunning(1);
+          onExits = () => reuse(pid);
+          yield* end("");
+          yield* exitCode;
+
+          yield* kill();
+          yield* Scope.close(caller, Exit.void);
+
+          expect(sentTo(pid)).toEqual([]);
+        }).pipe(testLauncher),
+    );
+
+    it.live("takes it for ended when its caller kills it", () =>
+      Effect.gen(function* () {
+        const { command, end, waitForRunning } = yield* makeWatchedCommand({});
+        const ends = yield* makeEndWatch();
+        let helper!: NodeChildProcess.ChildProcess;
+        yield* replaceHelper((start) => (helper = start(ends.argument)));
+        const { spawn } = yield* buildLauncher;
+        const channel = yield* makeChannelPause;
+        const { kill } = yield* spawn(command);
+        yield* waitForRunning(1);
+        channel.pause(helper);
+        yield* end("");
+        yield* ends.heard;
+
+        const killing = yield* Effect.forkScoped(kill(), { startImmediately: true });
+        channel.resume();
+
+        yield* Fiber.join(killing);
+      }).pipe(testLauncher),
+    );
+  },
+);
 
 describe("ProcessRunner.layer", () => {
   // Forking the server for every git call stalls its event loop in proportion to its RSS.
@@ -1723,31 +2191,71 @@ describe("ProcessRunner.layer", () => {
     );
 
     // Out of the order in which a helper writes, so nothing else would tell that it never started.
-    it.live("fails a command whose end is reported before its start, and ends what it left", () =>
-      Effect.gen(function* () {
-        const { command, gone, leave, waitForRunning } = yield* makeLeavingCommand();
-        const crashServer = yield* makeServerCrash;
-        yield* replaceHelper((start) => {
-          const helper = start();
-          interceptMessages(helper, (message, socket, deliver) => {
-            if (message.type !== "spawn") deliver(message, socket);
+    it.live.each(ownGroups)(
+      "fails a command whose end is reported before its start, and ends what it left in $group",
+      ({ put }) =>
+        Effect.gen(function* () {
+          const { command, gone, leave, waitForRunning } = yield* makeLeavingCommand();
+          const crashServer = yield* makeServerCrash;
+          const { sentTo } = yield* watchGroupSignals();
+          let pid = 0;
+          yield* replaceHelper((start) => {
+            const helper = start();
+            interceptMessages(helper, (message, socket, deliver) => {
+              if (message.type === "spawn") return;
+              if (message.type === "pid") pid = message.pid!;
+              deliver(message, socket);
+            });
+            interceptRequests(helper, (request, send) => {
+              // From then on the helper leaves that to the server.
+              if (request.type === "exits-read") crashServer();
+              return send();
+            });
+            return helper;
           });
-          interceptRequests(helper, (request, send) => {
-            // From then on the helper leaves that to the server.
-            if (request.type === "exits-read") crashServer();
-            return send();
+          const { spawn } = yield* buildLauncher;
+
+          const spawning = yield* Effect.forkScoped(spawn(put(command)), {
+            startImmediately: true,
           });
-          return helper;
-        });
-        const { spawn } = yield* buildLauncher;
+          yield* waitForRunning(1);
+          yield* leave;
 
-        const spawning = yield* Effect.forkScoped(spawn(command), { startImmediately: true });
-        yield* waitForRunning(1);
-        yield* leave;
+          expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
+          yield* gone;
 
-        expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
-        yield* gone;
-      }).pipe(testLauncher),
+          expect(pid).toBeGreaterThan(0);
+          expect(sentTo(pid)).toEqual([{ target: -pid, signal: "SIGKILL" }]);
+        }).pipe(testLauncher),
+    );
+
+    it.live.each([{ detached: true }, { detached: false }])(
+      "signals nobody when the end of such a command is reported that left nobody behind (%o)",
+      (options) =>
+        Effect.gen(function* () {
+          const { command, end, waitForRunning } = yield* makeWatchedCommand(options);
+          const { reuse, sentTo } = yield* watchGroupSignals();
+          let pid = 0;
+          yield* replaceHelper((start) => {
+            const helper = start();
+            interceptMessages(helper, (message, socket, deliver) => {
+              if (message.type === "spawn") return;
+              if (message.type === "pid") pid = message.pid!;
+              if (message.type === "exits") reuse(pid);
+              deliver(message, socket);
+            });
+            return helper;
+          });
+          const { spawn } = yield* buildLauncher;
+          const spawning = yield* Effect.forkScoped(spawn(command), { startImmediately: true });
+          yield* waitForRunning(1);
+          yield* end("");
+
+          expect((yield* Effect.flip(Fiber.join(spawning)))._tag).toBe("PlatformError");
+
+          expect(pid).toBeGreaterThan(0);
+          expect(sentTo(pid)).toEqual([]);
+        }).pipe(testLauncher),
     );
 
     // The number of its process group is anybody's once nothing is left in it.
@@ -1911,9 +2419,9 @@ describe("ProcessRunner.layer", () => {
       );
 
       // The caller is stopped after that, and the launcher last.
-      it.live("ends a command that gets its turn before its caller is stopped", () =>
+      it.live.each(whatIsEnded)("ends $what that gets its turn before that", ({ make }) =>
         Effect.gen(function* () {
-          const { command, gone, waitForRunning } = yield* makeWatchedCommand({});
+          const { command, gone, waitForRunning } = yield* make;
           const { heldBack } = yield* makeSlowHelper("spawn");
           const server = yield* Scope.fork(yield* Effect.scope);
           const { spawn } = yield* Scope.provide(buildLauncher, server);
@@ -1934,6 +2442,27 @@ describe("ProcessRunner.layer", () => {
           endWait();
           yield* waitForRunning(1);
           yield* Deferred.succeed(hasRun, undefined);
+          yield* Fiber.join(stopping);
+
+          yield* gone;
+        }).pipe(testLauncher),
+      );
+
+      it.live.each(whatIsEnded)("ends $what that is still being handed over", ({ make }) =>
+        Effect.gen(function* () {
+          const { command, gone, waitForRunning } = yield* make;
+          const { heldBack } = yield* makeSlowHelper("spawn");
+          const server = yield* Scope.fork(yield* Effect.scope);
+          const { spawn } = yield* Scope.provide(buildLauncher, server);
+          const caller = yield* Scope.fork(server);
+          yield* Effect.forkIn(Scope.provide(spawn(command), caller), caller);
+          const handOver = yield* heldBack;
+          yield* waitForRunning(1);
+
+          const stopping = yield* Effect.forkScoped(Scope.close(server, Exit.void), {
+            startImmediately: true,
+          });
+          handOver();
           yield* Fiber.join(stopping);
 
           yield* gone;

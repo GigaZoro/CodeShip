@@ -8,13 +8,14 @@ import { holdProcessGroup } from "../processGroup.ts";
 type Kill = (pid: number, signal?: string | number) => boolean;
 
 /**
- * `kill`, except that a signal to a process group whose number no process, group or session has
- * any longer is recorded instead of sent. A simulated reused group has members and no leader.
+ * `kill`, except that signals to a group whose number nothing has any longer are recorded instead.
+ * A simulated reused group has members and no leader. One look may find a freed group empty: the first
+ * while its leader's exit is told, or the first after one since then found others. Any other is late.
  * A worker runs its source too, so it is given what it calls.
  */
 function recordSignalsToFreedGroups(
   kill: Kill,
-  execFileSync: typeof NodeChildProcess.execFileSync,
+  { ChildProcess, execFileSync }: Pick<typeof NodeChildProcess, "ChildProcess" | "execFileSync">,
   reusedGroup: () => number,
   record: (signal: string) => void,
 ): Kill {
@@ -51,6 +52,20 @@ function recordSignalsToFreedGroups(
       throw error;
     }
   };
+  // The groups that a look may still find empty.
+  const mayBeEmpty = new Map<number, "its leader's exit is told" | "others were left">();
+  const { prototype } = ChildProcess;
+  const { emit } = prototype;
+  prototype.emit = function (this: NodeChildProcess.ChildProcess, ...event: Array<unknown>) {
+    if (event[0] !== "exit") return Reflect.apply(emit, this, event);
+    const group = -this.pid!;
+    mayBeEmpty.set(group, "its leader's exit is told");
+    try {
+      return Reflect.apply(emit, this, event);
+    } finally {
+      if (mayBeEmpty.get(group) !== "others were left") mayBeEmpty.delete(group);
+    }
+  };
   return (pid, signal) => {
     if (Math.abs(pid) === reusedGroup()) {
       if (signal !== 0) record(`${pid} ${signal ?? "SIGTERM"}`);
@@ -58,10 +73,24 @@ function recordSignalsToFreedGroups(
       return true;
     }
     if (pid < -1 && !inUse(-pid)) {
+      if (signal === 0 && mayBeEmpty.delete(pid)) {
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      }
       record(`${pid} ${signal ?? "SIGTERM"}`);
       return true;
     }
-    return kill(pid, signal);
+    if (pid >= -1) return kill(pid, signal);
+    let isEmpty = false;
+    try {
+      return kill(pid, signal);
+    } catch (error) {
+      isEmpty = (error as { code?: string }).code === "ESRCH";
+      throw error;
+    } finally {
+      // Nobody is the last answer too while others in the leader's session keep the number.
+      if (isEmpty) mayBeEmpty.delete(pid);
+      else if (signal === 0) mayBeEmpty.set(pid, "others were left");
+    }
   };
 }
 
@@ -116,7 +145,7 @@ export const freedGroupsWorkerPreamble = `{
   const kill = process.kill.bind(process);
   const watched = watch(
     kill,
-    require("node:child_process").execFileSync,
+    require("node:child_process"),
     () => Number(process.env.${REUSED_GROUP}),
     (signal) => { process.env.${WORKER_RECORD} += signal + "\\n"; },
   );
@@ -131,27 +160,35 @@ export const freedGroupsWorkerPreamble = `{
  * unrelated, leaderless group and records any attempted delivery to it too.
  */
 const installFreedGroupWatch = () => {
-  const kill = process.kill;
+  const { kill } = process;
+  const emit = Object.getOwnPropertyDescriptor(NodeChildProcess.ChildProcess.prototype, "emit");
   const signals: Array<string> = [];
   process.kill = recordSignalsToFreedGroups(
     kill.bind(process),
-    NodeChildProcess.execFileSync,
+    NodeChildProcess,
     () => Number(process.env[REUSED_GROUP]),
     (signal) => signals.push(signal),
   ) as typeof process.kill;
   process.env[WORKER_RECORD] = "";
-  return { kill, signals };
+  return { kill, emit, signals };
 };
 
-const uninstallFreedGroupWatch = (kill: typeof process.kill) => {
+const uninstallFreedGroupWatch = ({
+  kill,
+  emit,
+}: Pick<ReturnType<typeof installFreedGroupWatch>, "kill" | "emit">) => {
   process.kill = kill;
+  const { prototype } = NodeChildProcess.ChildProcess;
+  // Node's own is inherited, unless somebody else has put one here.
+  if (emit === undefined) Reflect.deleteProperty(prototype, "emit");
+  else Object.defineProperty(prototype, "emit", emit);
   delete process.env[WORKER_RECORD];
   delete process.env[REUSED_GROUP];
 };
 
 export const watchFreedGroupSignals = Effect.acquireRelease(
   Effect.sync(installFreedGroupWatch),
-  ({ kill }) => Effect.sync(() => uninstallFreedGroupWatch(kill)),
+  (installed) => Effect.sync(() => uninstallFreedGroupWatch(installed)),
 ).pipe(
   Effect.map(({ signals }) => ({
     reuseWithoutLeader: (pid: number) => {
