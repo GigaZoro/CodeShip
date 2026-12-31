@@ -86,6 +86,7 @@ import {
   type WorktreeEntryError,
 } from "./worktreeBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
+import { isSharedIndex } from "../vcs/gitAdministration.ts";
 import { checkError, type CheckFix } from "../../../../scripts/lib/check-error.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import {
@@ -4625,6 +4626,15 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     }
   }
   for (const name of yield* fs.readDirectory(admin)) {
+    if (!windowsSetupHost && isSharedIndex(name)) {
+      const file = path.join(admin, name);
+      const verified = yield* Effect.tryPromise({
+        try: () => metadata.observeSharedIndex(file),
+        catch: releaseIoError("verify shared index", file),
+      });
+      if (!verified) return `worktree metadata ${name} requires its owner`;
+      continue;
+    }
     if (
       ["HEAD", "index", "commondir", "gitdir"].includes(name) ||
       (staged && (name === "locked" || name === windowsRemovalPlanName))
