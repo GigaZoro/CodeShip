@@ -1186,6 +1186,46 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     }),
   );
 
+  it.effect.each(["sparse-checkout", "read-tree"])(
+    "says why git %s failed in a new worktree on a server that runs in German",
+    (step) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        if (step === "sparse-checkout") {
+          yield* writeTextFile(cwd, "patterns.txt", "/*\n");
+          yield* writeTextFile(cwd, "t3.json", `{ "worktreeSparsePatternsPath": "patterns.txt" }`);
+          yield* git(cwd, ["add", "."]);
+          yield* git(cwd, ["commit", "-m", "sparse patterns"]);
+        }
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) =>
+          ChildProcess.isStandardCommand(command) && command.args.includes(step)
+            ? Effect.succeed(
+                makeFailedGitHandle(
+                  command.options.env?.LANGUAGE === "C"
+                    ? failedReset
+                    : "Schwerwiegend: Konnte Index-Datei nicht zu Commit 'HEAD' setzen.",
+                ),
+              )
+            : delegate.spawn(command),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+
+        const error = yield* driver
+          .createWorktree(
+            { cwd, path: null, refName: initialBranch, newRefName: "feature/german" },
+            { releasedFamily: step === "read-tree" },
+          )
+          .pipe(Effect.flip);
+
+        assert.include(error.message, "fatal: Could not reset index file to revision '…'.");
+      }),
+  );
+
   it.effect.each([
     { existed: false, reason: "an unknown reason", printed: failedReset },
     { existed: false, reason: "a replaced config", printed: unreadableConfigMessage },
