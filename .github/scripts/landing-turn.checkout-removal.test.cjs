@@ -121,6 +121,42 @@ for (const slot of ["private", "extra", "warm"]) {
   }
 }
 
+test("a sweep finishes a private add interrupted before checkout", async (t) => {
+  const { root, dir, git, first, listed } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, `private-${randomUUID()}`);
+  git(dir, "worktree", "add", "-q", "--detach", "--no-checkout", target, first);
+  git(dir, "worktree", "lock", "--reason", "initializing", target);
+  assert.deepEqual(fs.readdirSync(target), [".git"]);
+  await assert.rejects(removeCheckout(dir, target), /locked initializing/);
+  const note = path.join(target, "note");
+  fs.writeFileSync(note, "private");
+  await assert.rejects(
+    removeCheckout(dir, target, { allowIncompletePrivate: true }),
+    /locked initializing/,
+  );
+  assert.equal(fs.readFileSync(note, "utf8"), "private");
+  fs.unlinkSync(note);
+  await removeCheckout(dir, target, { allowIncompletePrivate: true });
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(listed().includes(target), false);
+});
+
+test("a sweep keeps a populated private checkout even when its lock says initializing", async (t) => {
+  const { root, dir, git, first } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, `private-${randomUUID()}`);
+  git(dir, "worktree", "add", "-q", "--detach", target, first);
+  git(dir, "worktree", "lock", "--reason", "initializing", target);
+  const before = git(dir, "worktree", "list", "--porcelain");
+  await assert.rejects(
+    removeCheckout(dir, target, { allowIncompletePrivate: true }),
+    /locked initializing/,
+  );
+  assert.equal(fs.existsSync(path.join(target, "package.json")), true);
+  assert.equal(git(dir, "worktree", "list", "--porcelain"), before);
+});
+
 for (const protection of ["locked", "on a branch"]) {
   const locked = protection === "locked";
   const refusal = locked ? /locked offline/ : /registration changed/;

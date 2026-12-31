@@ -3712,10 +3712,10 @@ async function removeCheckout(
   if (stopped()) return;
   const registered = registrations.find((entry) => path.relative(target, entry.directory) === "");
   const hold = checkoutHold(registered);
-  // Git locks a detached overflow checkout until its initial checkout (including smudge filters) finishes.
-  const interruptedAdd = extra && hold === "locked initializing";
-  if (hold && !interruptedAdd) throw new Error(`landing: ${target}: ${hold}`);
   const privateSlot = PRIVATE_SLOT_NAME.test(basename);
+  // Overflow adds run filters under Git's lock. Private adds use --no-checkout, so a populated
+  // checkout or an index means the initializing lock is not from an interrupted private add.
+  let interruptedAdd = extra && hold === "locked initializing";
   if (privateSlot) {
     const dirStat = fs.lstatSync(directory, { throwIfNoEntry: false });
     if (
@@ -3727,7 +3727,15 @@ async function removeCheckout(
           !fs.lstatSync(path.join(directory, ".git"), { throwIfNoEntry: false })?.isFile()))
     )
       throw new Error("Private checkout registration changed");
+    if (allowIncompletePrivate && hold === "locked initializing") {
+      const index = path.join(commonGitDir(cwd), "worktrees", basename, "index");
+      interruptedAdd =
+        !fs.lstatSync(index, { throwIfNoEntry: false }) &&
+        (!dirStat ||
+          (dirStat.isDirectory() && fs.readdirSync(directory).every((file) => file === ".git")));
+    }
   }
+  if (hold && !interruptedAdd) throw new Error(`landing: ${target}: ${hold}`);
   requireOwnCheckout(cwd, target, { prunedWarmSlot: !registered && /^\d+$/.test(basename) });
   // Git only drops the registration. Git for Windows deletes through folder links: it empties what they point at, and
   // stops with "Directory not empty" on a link whose target it deleted first, which every pnpm install holds.
