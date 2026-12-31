@@ -64,6 +64,7 @@ import {
   accountsWithRoom,
   autoLimitFailoverTarget,
   automaticAccountEligibility,
+  continuesAutoSelection,
   failoverLimitedLaunch,
   limitReach,
   type LimitReach,
@@ -7208,6 +7209,71 @@ describe("Operator Quota Firewall (allowBackground: false)", () => {
         }).pipe(Effect.provide(layerHealthy));
       }),
   );
+});
+
+describe("continuesAutoSelection (AB#21592)", () => {
+  const [opus] = autoOpusModels;
+  const listing = (driver: string, ...slugs: ReadonlyArray<string>) =>
+    provider(primary, {
+      driver: ProviderDriverKind.make(driver),
+      auth: { status: "authenticated", funding: "included" },
+      models: slugs.map((slug) => ({ ...opus!, slug, name: slug })),
+    });
+  const on = (model: string, instanceId = primary) => ({ instanceId, model });
+
+  it.each([
+    {
+      what: "the saved model itself",
+      account: listing("claudeAgent", "claude-opus-5-5"),
+      saved: on("claude-opus-5-5"),
+      offered: on("claude-opus-5-5"),
+      continues: true,
+    },
+    {
+      what: "a newer version that Auto offers instead",
+      account: listing("claudeAgent", "claude-opus-5-6", "claude-opus-5-5"),
+      saved: on("claude-opus-5-5"),
+      offered: on("claude-opus-5-6"),
+      continues: true,
+    },
+    {
+      what: "the version left once the account dropped the saved one",
+      account: listing("claudeAgent", "claude-opus-5-5"),
+      saved: on("claude-opus-5-6"),
+      offered: on("claude-opus-5-5"),
+      continues: true,
+    },
+    {
+      what: "a newer version on another account",
+      account: listing("claudeAgent", "claude-opus-5-6"),
+      saved: on("claude-opus-5-5", second),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+    {
+      what: "another family",
+      account: listing("claudeAgent", "claude-opus-5-6", "claude-sonnet-5-5"),
+      saved: on("claude-sonnet-5-5"),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+    {
+      what: "a saved name of no known family",
+      account: listing("claudeAgent", "claude-opus-5-6", "opus-next"),
+      saved: on("opus-next"),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+    {
+      what: "another version while Auto still offers the saved one",
+      account: listing("cursor", "claude-opus-5-6", "claude-opus-5-5"),
+      saved: on("claude-opus-5-5"),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+  ])("$what: $continues", ({ account, saved, offered, continues }) => {
+    assert.equal(continuesAutoSelection(account, saved, offered), continues);
+  });
 });
 
 describe("startedAutoRoute and autoLimitFailoverTarget", () => {

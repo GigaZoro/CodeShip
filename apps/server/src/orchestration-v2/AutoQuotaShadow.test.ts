@@ -609,6 +609,74 @@ it.effect("a refused workflow participant is named instead of a funding shortfal
   }).pipe(Effect.provide(fixtureLayer)),
 );
 
+it.effect.each([
+  { funding: "included" as const, reason: "Auto has no eligible provider for this workspace." },
+  {
+    funding: "unknown" as const,
+    reason: "Auto has no eligible provider with verified funding for this workspace.",
+  },
+])("a refused route blames funding only when funding refused it: $funding", ({ funding, reason }) =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const projectId = ProjectId.make(sample.projectId);
+    const provider = {
+      instanceId: ProviderInstanceId.make("saved-on-older-model"),
+      driver: proposed.driver,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready" as const,
+      checkedAt: proposed.decidedAt,
+      auth: { status: "authenticated" as const, fundingScope: "workspace" as const },
+      models: [{ slug: "main", name: "main", isCustom: false, capabilities: null }],
+      skills: [],
+      slashCommands: [],
+    };
+    const routing = AutoQuotaRouting.layer.pipe(
+      Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+      Layer.provide(Layer.mock(ProviderInstanceRegistry)({ listInstances: Effect.succeed([]) })),
+      Layer.provide(
+        Layer.mock(AccountRouting.AccountRouting)({
+          quotaCandidateContext: () =>
+            Effect.succeed({
+              projectId,
+              nowMs: atMs,
+              providers: [provider],
+              selections: [{ instanceId: provider.instanceId, model: "main" }],
+              executableInstanceIds: new Set([provider.instanceId]),
+              workspaceFundingByModel: new Map<
+                ProviderInstanceId,
+                ReadonlyMap<string, ServerProviderFunding>
+              >([[provider.instanceId, new Map([["main", funding]])]]),
+              catalogEvidence: "unknown" as const,
+              mcpSignInsNeeded: new Map(),
+              recordedLimits: new Map(),
+              settings: {
+                ...DEFAULT_SERVER_SETTINGS,
+                providerInstances: {
+                  [provider.instanceId]: { driver: provider.driver, enabled: true },
+                },
+              },
+            }),
+        }),
+      ),
+    );
+
+    const refused = yield* Effect.gen(function* () {
+      const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
+      return yield* routes.select({
+        requestId: CommandId.make(`refused-${funding}`),
+        projectId,
+        cwd: "/workspace",
+        workClass: "interactive",
+        accepts: () => funding === "unknown",
+      });
+    }).pipe(Effect.provide(routing), Effect.flip);
+
+    expect(refused.message).toContain(reason);
+  }).pipe(Effect.provide(fixtureLayer)),
+);
+
 it.effect("dates a request from before its delayed workspace lookup", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(atMs);

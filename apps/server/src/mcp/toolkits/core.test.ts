@@ -59,6 +59,7 @@ import {
 } from "../../../../../.github/scripts/git-limits.cjs";
 import { makeFixtureDirectory } from "../../testUtils/fixtureDirectory.ts";
 import {
+  OrchestratorAutoRouteUnavailableError,
   OrchestratorCommandRejectedError,
   OrchestratorDispatchError,
   OrchestratorProjectionError,
@@ -3304,6 +3305,73 @@ it.effect(
     );
   },
 );
+
+it.effect("a model pick Auto refuses leaves the chat's intent unchanged too (AB#21592)", () => {
+  const commands: Array<unknown> = [];
+  const detail = "Auto offers claude-opus-5-6 on claude, but not claude-sonnet-5-5.";
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+
+    const refused = yield* server
+      .callTool({
+        name: "t3_thread_configure",
+        arguments: {
+          threadId: "auto-thread",
+          intent: "research",
+          modelSelection: { instanceId: "claude", model: "claude-sonnet-5-5" },
+        },
+      })
+      .pipe(
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          clientScope("full-access"),
+        ),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+
+    expect(declaredFailure(refused)).toMatchObject({
+      code: "auto_mode_unavailable",
+      message: detail,
+    });
+    expect(commands).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getProjectThreadRecords: ({ threadId }) =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId: "project",
+                  tags: ["Brainstorm"],
+                  providerInstanceId: "claude",
+                  modelSelection: {
+                    instanceId: "claude",
+                    model: "claude-opus-5-6",
+                    quotaAwareAuto: true,
+                  },
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  deletedAt: null,
+                },
+              } as never),
+            checkAutoPick: ({ commandId }) =>
+              Effect.fail(new OrchestratorAutoRouteUnavailableError({ commandId, detail })),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: 7, storedEvents: [] };
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {

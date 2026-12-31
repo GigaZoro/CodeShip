@@ -58,6 +58,7 @@ import {
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
@@ -160,6 +161,47 @@ function autoProfileRequirements(
       (!provider.supportedRuntimeModes?.length ||
         provider.supportedRuntimeModes.includes(runtimeMode)),
   };
+}
+
+const NAMED_MODELS_IN_REFUSAL = 3;
+
+/**
+ * Keeps Auto on the account and model a started chat is on, or on another version of that model
+ * there. `refusal` names what Auto offered on that account instead, when nothing it offered fits.
+ */
+function autoContinuation(
+  saved: ModelSelection,
+  accepts: AutoQuotaRouting.QuotaDestinationRequest["accepts"],
+  required?: ModelSelection["options"],
+) {
+  const otherModels = new Set<string>();
+  let continued = false;
+  return {
+    accepts: (provider: ServerProvider, profile: ModelSelection) => {
+      if (provider.instanceId !== saved.instanceId || !accepts(provider, profile)) return false;
+      const continues = AccountRouting.continuesAutoSelection(provider, saved, profile, required);
+      if (continues) continued = true;
+      else otherModels.add(profile.model);
+      return continues;
+    },
+    refusal: () => {
+      if (continued || otherModels.size === 0) return null;
+      const named = [...otherModels].slice(0, NAMED_MODELS_IN_REFUSAL).join(", ");
+      const more = otherModels.size > NAMED_MODELS_IN_REFUSAL ? " and others" : "";
+      return `Auto offers ${named}${more} on ${saved.instanceId}, but not ${saved.model} or another version of it. Choose a model Auto offers there, or use this chat without Auto.`;
+    },
+  };
+}
+
+/** Why Auto could not continue a chat on its own account; the other accounts were never asked. */
+function ownAccountRefusal(
+  instanceId: ModelSelection["instanceId"],
+  cause: AutoQuotaRouting.QuotaRouteUnavailable,
+): string {
+  const own = cause.exclusions?.find((entry) => entry.instanceId === instanceId);
+  return own === undefined || own.reason === "usage_limited"
+    ? cause.message
+    : `Auto cannot continue this chat on ${instanceId} now.${AutoQuotaRouting.describeAutoRouteExclusions([own])}`;
 }
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
@@ -628,6 +670,16 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2DispatchResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  /**
+   * Refuses an Auto pick for a started chat when Auto offers the picked account no version of the
+   * picked model, since every later message would then be refused. `dispatch` checks its own picks.
+   */
+  readonly checkAutoPick: (
+    input: Pick<
+      Extract<OrchestrationV2Command, { readonly type: "thread.model-selection.set" }>,
+      "commandId" | "threadId" | "modelSelection"
+    >,
+  ) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
   readonly getThreadHistoryPage: Orchestrator.OrchestratorV2["Service"]["getThreadHistoryPage"];
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
@@ -1331,18 +1383,16 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const selectAutoRoute = Effect.fn("ThreadManagementService.selectAutoRoute")(function* (
+  const selectQuotaRoute = Effect.fn("ThreadManagementService.selectQuotaRoute")(function* (
     destination: AutoQuotaRouting.QuotaDestinationRequest,
-    threadId: ThreadId,
-    selection: ModelSelection,
+    describe: (cause: AutoQuotaRouting.QuotaRouteUnavailable) => string = (cause) => cause.message,
   ) {
-    const binding = selection.quotaBinding;
     if (!quotaRouting)
       return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
         commandId: destination.requestId,
         detail: "Auto cannot verify funding without the quota router.",
       });
-    const autoRoute = yield* quotaRouting.select(destination).pipe(
+    return yield* quotaRouting.select(destination).pipe(
       Effect.tapError((cause) =>
         isQuotaRouteUnavailable(cause)
           ? Effect.void
@@ -1353,11 +1403,84 @@ const make = Effect.gen(function* () {
           new Orchestrator.OrchestratorAutoRouteUnavailableError({
             commandId: destination.requestId,
             detail: isQuotaRouteUnavailable(cause)
-              ? cause.message
+              ? describe(cause)
               : "Auto could not verify the destination state. Try again.",
           }),
       ),
     );
+  });
+
+  const checkAutoPick: ThreadManagementServiceShape["checkAutoPick"] = Effect.fn(
+    "ThreadManagementService.checkAutoPick",
+  )(function* ({ commandId, threadId, modelSelection: pick }) {
+    if (
+      pick.quotaAwareAuto !== true ||
+      pick.quotaBinding !== undefined ||
+      !quotaRouting ||
+      Option.isNone(accountRouting)
+    )
+      return;
+    const routing = accountRouting.value;
+    if (!Object.hasOwn(routing, "routeStartedAuto") || routing.routeStartedAuto === undefined)
+      return;
+    const thread = yield* orchestrator.getThreadShell(threadId);
+    if (thread === null || (thread.activeProviderThreadId === null && thread.latestRunId === null))
+      return;
+    const current = thread.modelSelection;
+    // Picking Auto again leaves the chat where its last route put it.
+    if (
+      current.quotaAwareAuto === true &&
+      current.instanceId === pick.instanceId &&
+      current.model === pick.model
+    )
+      return;
+    const request = {
+      projectId: thread.projectId,
+      requesterThreadId: threadId,
+      background:
+        thread.delegatedFrom !== undefined || thread.lineage?.relationshipToParent === "subagent",
+      ...(thread.worktreePath ? { cwd: thread.worktreePath } : {}),
+      cachedOnly: true as const,
+    };
+    const checked = yield* routing.routeStartedAuto({
+      ...request,
+      selection: pinnedModelSelection(pick),
+    });
+    if (checked.kind !== "stay" && checked.kind !== "same_provider") return;
+    const continuation = autoContinuation(
+      checked.selection,
+      autoProfileRequirements(pick, thread.runtimeMode, yield* isRestrictedReview(thread)).accepts,
+    );
+    yield* readRoutingConstraints(commandId, threadId, thread.latestRunId ?? undefined).pipe(
+      Effect.flatMap((routingConstraints) =>
+        quotaRouting.availability({
+          ...request,
+          runtimeMode: thread.runtimeMode,
+          workClass: thread.delegatedFrom ? "delegated" : "interactive",
+          routingConstraints,
+          accepts: continuation.accepts,
+        }),
+      ),
+      // What cannot be read now refuses nothing: the next message reads it again and says why.
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not check whether Auto can route a picked model", {
+          threadId,
+          cause,
+        }),
+      ),
+    );
+    const detail = continuation.refusal();
+    if (detail !== null)
+      return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({ commandId, detail });
+  });
+
+  const selectAutoRoute = Effect.fn("ThreadManagementService.selectAutoRoute")(function* (
+    destination: AutoQuotaRouting.QuotaDestinationRequest,
+    threadId: ThreadId,
+    selection: ModelSelection,
+  ) {
+    const binding = selection.quotaBinding;
+    const autoRoute = yield* selectQuotaRoute(destination);
     if (
       binding &&
       (autoRoute.entitlement === null ||
@@ -1732,88 +1855,78 @@ const make = Effect.gen(function* () {
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
-          if (checked.kind === "stay" && proven) return stayOn(checked.selection);
-          if (quotaRouting) {
-            // Re-routing a started Auto thread must not carry the previous provider's option IDs
-            // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
-            // for a different selection explicitly.
-            const { requiredOptions: _priorOptions, ...baseDestination } = destination;
-            // A later turn of the same work names no constraints of its own.
-            const routingConstraints =
-              input.routingConstraints ??
-              (checked.kind === "reroute" && !recoveryTarget
-                ? checked.routingConstraints
-                : yield* readRoutingConstraints(
-                    command.commandId,
-                    input.threadId,
-                    (command.type === "message.dispatch"
-                      ? command.automaticContinuationOfRunId
-                      : undefined) ??
-                      thread.latestRunId ??
-                      undefined,
-                  ));
-            const requestedOptions =
-              command.requestedModelSelection !== undefined
-                ? command.requestedModelSelection.options
-                : input.selection === undefined ||
-                    // Auto offers a person no options: a composer sends those of the run it shows.
-                    (command.type === "message.dispatch" && typedByPersonInClient(command)) ||
-                    modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
-                  ? undefined
-                  : input.selection.options;
-            // A new route for the account and model the thread stays on keeps its saved options.
-            const rerouteOptions =
-              requestedOptions ??
-              (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined
-                ? checked.selection.options
-                : undefined);
-            const proposed =
-              recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
-            const rerouted = yield* quotaRouting
-              .select({
-                ...baseDestination,
-                ...(routingConstraints === undefined ? {} : { routingConstraints }),
-                ...(proposed
-                  ? {
-                      accepts: (provider, profile) =>
-                        baseDestination.accepts(provider, profile) &&
-                        profile.instanceId === proposed.instanceId &&
-                        profile.model === proposed.model,
-                    }
-                  : {}),
-                ...(rerouteOptions === undefined ? {} : { requiredOptions: rerouteOptions }),
-              })
-              .pipe(
-                Effect.tapError((cause) =>
-                  isQuotaRouteUnavailable(cause)
-                    ? Effect.void
-                    : Effect.logWarning("Auto routing could not read the destination state", cause),
-                ),
-                Effect.option,
-              );
-            if (Option.isSome(rerouted)) {
-              const autoRoute = rerouted.value;
-              return {
-                ...command,
-                modelSelection: autoRoute.selection,
-                requestedModelSelection: autoRequest,
-                ...(excludesQuotaVendor(
-                  routingConstraints,
-                  autoRoute.driver,
-                  autoRoute.selection.model,
-                )
-                  ? { degradedReason: "no-dissimilar-provider-available" as const }
-                  : {}),
-                autoRoute,
-                ...(previousRunId === null ? {} : { autoRoutePreviousRunId: previousRunId }),
-              };
-            }
-          }
-          return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
-            commandId: command.commandId,
-            detail:
-              "Auto could not verify funding for this conversation. Retry to select a funded account.",
-          });
+          // A route proves one model, so the next version of a dropped one needs its own.
+          if (checked.kind === "stay" && proven && checked.selection.model === owner.model)
+            return stayOn(checked.selection);
+          // Re-routing a started Auto thread must not carry the previous provider's option IDs
+          // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
+          // for a different selection explicitly.
+          const { requiredOptions: _priorOptions, ...baseDestination } = destination;
+          // A later turn of the same work names no constraints of its own.
+          const routingConstraints =
+            input.routingConstraints ??
+            (checked.kind === "reroute" && !recoveryTarget
+              ? checked.routingConstraints
+              : yield* readRoutingConstraints(
+                  command.commandId,
+                  input.threadId,
+                  (command.type === "message.dispatch"
+                    ? command.automaticContinuationOfRunId
+                    : undefined) ??
+                    thread.latestRunId ??
+                    undefined,
+                ));
+          const requestedOptions =
+            command.requestedModelSelection !== undefined
+              ? command.requestedModelSelection.options
+              : input.selection === undefined ||
+                  // Auto offers a person no options: a composer sends those of the run it shows.
+                  (command.type === "message.dispatch" && typedByPersonInClient(command)) ||
+                  modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
+                ? undefined
+                : input.selection.options;
+          // A new route for the account and model the thread stays on keeps its saved options.
+          const rerouteOptions =
+            requestedOptions ??
+            (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined
+              ? checked.selection.options
+              : undefined);
+          const proposed =
+            recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
+          const continuation =
+            proposed && autoContinuation(proposed, baseDestination.accepts, rerouteOptions);
+          const autoRoute = yield* selectQuotaRoute(
+            {
+              ...baseDestination,
+              ...(routingConstraints === undefined ? {} : { routingConstraints }),
+              ...(continuation && { accepts: continuation.accepts }),
+              ...(rerouteOptions === undefined ? {} : { requiredOptions: rerouteOptions }),
+            },
+            (cause) =>
+              proposed && continuation
+                ? (continuation.refusal() ?? ownAccountRefusal(proposed.instanceId, cause))
+                : cause.message,
+          ).pipe(
+            Effect.tapError((error) =>
+              Effect.logWarning("Auto could not continue a started conversation", {
+                threadId: input.threadId,
+                commandId: command.commandId,
+                instanceId: owner.instanceId,
+                model: owner.model,
+                reason: error.detail,
+              }),
+            ),
+          );
+          return {
+            ...command,
+            modelSelection: autoRoute.selection,
+            requestedModelSelection: autoRequest,
+            ...(excludesQuotaVendor(routingConstraints, autoRoute.driver, autoRoute.selection.model)
+              ? { degradedReason: "no-dissimilar-provider-available" as const }
+              : {}),
+            autoRoute,
+            ...(previousRunId === null ? {} : { autoRoutePreviousRunId: previousRunId }),
+          };
         }
         const autoRoute = yield* selectAutoRoute(destination, input.threadId, selection);
         return {
@@ -2002,6 +2115,11 @@ const make = Effect.gen(function* () {
     recorder: Parameters<ThreadManagementServiceShape["dispatch"]>[1],
     requestedAtMs: number,
   ) {
+    if (
+      (sent.type === "thread.model-selection.set" || sent.type === "provider.switch") &&
+      !(yield* hasReceipt(sent.commandId))
+    )
+      yield* checkAutoPick(sent);
     const observations: Parameters<typeof boundedCandidates>[0] = [];
     const observe: AccountRouting.ObserveAccount = (instance, reason) => {
       observations.push({ id: evidenceKey(instance), reason });
@@ -3616,6 +3734,7 @@ const make = Effect.gen(function* () {
       );
     }),
     dispatch,
+    checkAutoPick,
     getThreadHistoryPage: Effect.fn("ThreadManagementService.getThreadHistoryPage")(
       function (threadId, cursor, throughEntryId, conversationOnly, workMode) {
         return ensureProjectionTranscript(threadId).pipe(

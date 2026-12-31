@@ -23250,6 +23250,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   let claudeAlternateHasRoom: boolean;
   let codexPaysPerUse: boolean;
   let hasAcpRegistryAccount: boolean;
+  /** What both Claude accounts list now. */
+  let claudeCatalog: ReadonlyArray<ServerProviderModel>;
   const readProviders = Effect.map(DateTime.now, (now) => {
     const checkedAt = DateTime.formatIso(now);
     const account = (
@@ -23295,8 +23297,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
     return [
       account(modelSelection.instanceId, driver, codexModels, codexHasRoom, codexPaysPerUse),
       account(alternateInstanceId, driver, codexModels, codexAlternateHasRoom),
-      account(claudeInstanceId, claudeDriver, claudeModels, claudeHasRoom),
-      account(claudeAlternateInstanceId, claudeDriver, claudeModels, claudeAlternateHasRoom),
+      account(claudeInstanceId, claudeDriver, claudeCatalog, claudeHasRoom),
+      account(claudeAlternateInstanceId, claudeDriver, claudeCatalog, claudeAlternateHasRoom),
       ...(hasAcpRegistryAccount
         ? [
             {
@@ -23399,6 +23401,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         claudeAlternateHasRoom = false;
         codexPaysPerUse = false;
         hasAcpRegistryAccount = false;
+        claudeCatalog = claudeModels;
         fundingRead = true;
       });
       const setupLimitedThread = Effect.fnUntraced(function* (
@@ -24176,6 +24179,80 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           // A new decision for the same account and model, in the mode the agent chose.
           yield* assertStartedOn(threadId, messageId, acpRegistryInMode("default"));
         }),
+      );
+
+      it.effect.each([
+        { catalog: "both versions", keepsOld: true },
+        { catalog: "only the new version", keepsOld: false },
+      ])(
+        "a chat moved to an Auto account takes a message and a completion wake at once after its model got a newer version, with $catalog listed (AB#21592)",
+        ({ keepsOld }) =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const saved = claudeModels.find(({ slug }) => slug === claudeAlternateSelection.model)!;
+            const newer = { ...saved, slug: "claude-opus-9-9", name: "Newer Opus" };
+            const expected = { ...claudeAlternateSelection, model: newer.slug };
+            claudeAlternateHasRoom = true;
+            /** A started, idle Auto chat that a person moved to this account, so no route owns it. */
+            const startMovedChat = Effect.fnUntraced(function* (name: string) {
+              const threadId = ThreadId.make(`auto-newer-version:${name}:${keepsOld}`);
+              claudeCatalog = claudeModels;
+              const chat = yield* startIdleAutoChat(threadId, claudeSelection);
+              yield* orchestrator.dispatch({
+                type: "thread.model-selection.set",
+                commandId: CommandId.make(`${threadId}:move`),
+                threadId,
+                modelSelection: autoModeTarget({ selection: claudeAlternateSelection }),
+              });
+              const { thread } = yield* orchestrator.getThreadProjection(threadId);
+              assert.isUndefined(thread.autoRouteOwnerRunId);
+              assert.equal(thread.modelSelection.model, saved.slug);
+              claudeCatalog = [
+                newer,
+                ...claudeModels.filter((model) => keepsOld || model.slug !== saved.slug),
+              ];
+              return { ...chat, threadId, messageId: MessageId.make(`${threadId}:next`) };
+            });
+
+            const asked = yield* startMovedChat("message");
+            const ask = sendToChat(asked.threadId, {
+              messageId: asked.messageId,
+              dispatchMode: { type: "start_immediately" },
+              ...byPerson,
+            });
+            yield* ask;
+            yield* assertStartedOn(asked.threadId, asked.messageId, expected);
+            yield* ask;
+            assert.lengthOf(yield* asked.runs, 2);
+
+            const woken = yield* startMovedChat("wake");
+            const taskIds = [NodeId.make(`${woken.threadId}:task`)];
+            yield* eventSink.write({
+              events: [
+                delegatedCompletionUpdated({
+                  id: `${woken.threadId}:cohort`,
+                  threadId: woken.threadId,
+                  runId: woken.firstRun.id,
+                  occurredAt: yield* DateTime.now,
+                  delegatedCompletion: {
+                    disposition: "open",
+                    nextGeneration: 2,
+                    delivery: { messageId: woken.messageId, generation: 1, taskIds },
+                  },
+                }),
+              ],
+            });
+            yield* sendToChat(woken.threadId, {
+              messageId: woken.messageId,
+              createdBy: "agent",
+              creationSource: "server",
+              delegatedCompletion: { parentRunId: woken.firstRun.id, generation: 1, taskIds },
+            });
+            yield* assertStartedOn(woken.threadId, woken.messageId, expected);
+            const { thread } = yield* orchestrator.getThreadProjection(woken.threadId);
+            assert.isTrue(thread.modelSelection.quotaAwareAuto);
+          }),
       );
 
       it.effect(
