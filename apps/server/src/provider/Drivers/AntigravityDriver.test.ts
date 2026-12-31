@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderAuthState } from "@t3tools/contracts/providerSetup";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { AntigravitySettings } from "@t3tools/contracts/settings";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -112,6 +113,10 @@ const USAGE_JSON = JSON.stringify({
   },
 });
 
+const INSTANCE_PROXY = "http://127.0.0.1:9";
+const CODE_LOGIN_URL =
+  "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=login-state";
+
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
@@ -179,6 +184,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       [
         "#!/bin/sh",
         `if [ "$1" = usage ]; then printf '%s\\n' ${shellQuote(USAGE_JSON)}; exit 0; fi`,
+        // The code sign-in prints its link, reads the code and stops.
+        `case "$*" in *--login) printf '%s\\n' ${shellQuote(CODE_LOGIN_URL)}; read -r _; exit 0;; esac`,
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
           : []),
@@ -332,6 +339,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       { name: "HOME", value: userHome },
       { name: "USERPROFILE", value: userHome },
       { name: "PATH", value: instancePath },
+      { name: "HTTPS_PROXY", value: INSTANCE_PROXY },
       { name: "T3_ACP_ANTIGRAVITY", value: "1" },
       { name: "T3_ACP_REQUEST_LOG_PATH", value: requestLog },
       { name: "GEMINI_API_KEY", value: "must-not-be-used" },
@@ -345,8 +353,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   }).pipe(
     Effect.provide(layerInstallation),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
-    Effect.provideService(DriverNetworkProbe, (hosts) => {
+    Effect.provideService(DriverNetworkProbe, (hosts, environment) => {
       expect(hosts).toEqual(["oauth2.googleapis.com"]);
+      expect(environment.HTTPS_PROXY).toBe(INSTANCE_PROXY);
       return Effect.sync(() => controls.googleAnswers);
     }),
   );
@@ -985,6 +994,40 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           before.models.map((model) => model.slug),
         );
       }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "keeps the account in use when another account's new sign-in fails its first check",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.saveSignIn();
+        yield* h.refresh();
+        const before = yield* h.instance.snapshot.getSnapshot;
+        h.controls.selected = yield* h.makeExecutable("runtime new login", {
+          asksForBrowser: true,
+        });
+        const auth = h.instance.auth!;
+        const owner = "antigravity-new-login";
+        const inPhase = (phase: ProviderAuthState["phase"]) =>
+          auth.subscribe(owner).pipe(
+            Stream.filter((state) => state.phase === phase),
+            Stream.runHead,
+          );
+        const { flowId } = yield* auth.start(owner);
+        yield* inPhase("waiting");
+        yield* auth.respond!(owner, {
+          instanceId: h.instance.instanceId,
+          flowId: flowId!,
+          interactionId: flowId!,
+          response: { type: "credentials", values: { code: "4/0Ab-code" } },
+        });
+        yield* inPhase("failed");
+        const after = yield* h.instance.snapshot.getSnapshot;
+        expect(after.auth).toEqual(before.auth);
+        expect(after.models).toEqual(before.models);
+        yield* h.assertClosed;
+      }),
   );
 
   describe.skipIf(windowsHost)("without a saved sign-in to renew", () => {
@@ -1913,7 +1956,10 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
-        expect(h.instance.reachabilityProbeHosts).toEqual(["daily-cloudcode-pa.googleapis.com"]);
+        expect(h.instance.reachabilityProbe).toMatchObject({
+          hosts: ["daily-cloudcode-pa.googleapis.com"],
+          environment: { HTTPS_PROXY: INSTANCE_PROXY },
+        });
 
         // First populate models via a healthy refresh.
         yield* h.refresh();

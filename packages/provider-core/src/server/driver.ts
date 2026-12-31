@@ -139,11 +139,14 @@ export interface ProviderInstance {
   readonly autoCatalogForCwd?: ProviderInstance["snapshotForCwd"];
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
   /**
-   * Hostnames (TCP port 443) this instance's control plane depends on. Network recovery probes
-   * these instead of generic hosts before retrying a failed run on this instance, unless an
-   * HTTPS proxy overrides targets.
+   * Hostnames (TCP port 443) this instance's control plane depends on, and the environment of its
+   * processes. Network recovery probes the hosts instead of generic ones before retrying a failed
+   * run on this instance, or the HTTPS proxy that the environment names.
    */
-  readonly reachabilityProbeHosts?: ReadonlyArray<string>;
+  readonly reachabilityProbe?: {
+    readonly hosts: ReadonlyArray<string>;
+    readonly environment: NodeJS.ProcessEnv;
+  };
   readonly invalidateCaches?: Effect.Effect<void>;
   /** A manual refresh may retry a failed quota read without discarding a successful one. */
   readonly retryFailedUsage?: Effect.Effect<void>;

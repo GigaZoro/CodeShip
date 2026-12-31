@@ -388,7 +388,14 @@ it.effect(
       yield* TestClock.setTime(nowMs);
       const antigravityId = ProviderInstanceId.make("antigravity_personal");
       const driverOnline = yield* Ref.make(false);
-      const probedHosts = yield* Queue.unbounded<ReadonlyArray<string>>();
+      const antigravityProbe = {
+        hosts: ["daily-cloudcode-pa.googleapis.com"],
+        environment: { HTTPS_PROXY: "http://proxy.example.com:3128" },
+      };
+      const probes = yield* Queue.unbounded<{
+        readonly hosts: ReadonlyArray<string>;
+        readonly environment: NodeJS.ProcessEnv;
+      }>();
       const retried = yield* Queue.unbounded<string>();
       const candidate = stopped(
         {
@@ -409,15 +416,17 @@ it.effect(
             Scheduler.layer,
             // Global internet (Anthropic/OpenAI) is up, while Antigravity's control plane is down.
             Layer.succeed(NetworkProbe, Effect.succeed(true)),
-            Layer.succeed(DriverNetworkProbe, (hosts) =>
-              Queue.offer(probedHosts, hosts).pipe(Effect.andThen(Ref.get(driverOnline))),
+            Layer.succeed(DriverNetworkProbe, (hosts, environment) =>
+              Queue.offer(probes, { hosts, environment }).pipe(
+                Effect.andThen(Ref.get(driverOnline)),
+              ),
             ),
             Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
               getInstance: (id) =>
                 Effect.succeed(
                   id === antigravityId
                     ? ({
-                        reachabilityProbeHosts: ["daily-cloudcode-pa.googleapis.com"],
+                        reachabilityProbe: antigravityProbe,
                       } as never)
                     : undefined,
                 ),
@@ -440,11 +449,11 @@ it.effect(
         ),
       );
       yield* Effect.gen(function* () {
-        assert.deepEqual(yield* Queue.take(probedHosts), ["daily-cloudcode-pa.googleapis.com"]);
+        assert.deepEqual(yield* Queue.take(probes), antigravityProbe);
         assert.equal(yield* Queue.size(retried), 0);
         yield* Ref.set(driverOnline, true);
         yield* TestClock.adjust("30 seconds");
-        assert.deepEqual(yield* Queue.take(probedHosts), ["daily-cloudcode-pa.googleapis.com"]);
+        assert.deepEqual(yield* Queue.take(probes), antigravityProbe);
         assert.equal(yield* Queue.take(retried), "overload-retry-run:1:run:ag-cat");
       }).pipe(Effect.provide(layer));
     }),

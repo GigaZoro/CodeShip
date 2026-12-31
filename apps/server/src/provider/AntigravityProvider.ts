@@ -407,6 +407,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     yield* FiberHandle.clear(usageRead);
     if (options.clearUsage) yield* options.clearUsage;
   });
+  // A reload for the previous account must neither bring it back nor delay the next account's.
+  const resetAccount = Effect.gen(function* () {
+    yield* resetUsage;
+    yield* FiberHandle.clear(signInRecovery);
+    signInRecoveryAt = undefined;
+  });
 
   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
     if (!settings.enabled) return yield* getSnapshot;
@@ -705,7 +711,6 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
 
   const clearAccountMetadata = Effect.fn("AntigravityProvider.clearAccountMetadata")(function* () {
-    yield* resetUsage;
     if (!settings.enabled) return;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const previousModes = yield* SubscriptionRef.modify(metadata, (state) => [
@@ -793,7 +798,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     onAvailableCommands,
     // The new sign-in may be another account. Clear and republish its limits so a failed read
     // cannot fall back to them; the session start then reads the new account's limits.
-    onSignedIn: resetUsage.pipe(
+    onSignedIn: resetAccount.pipe(
       Effect.andThen(
         SubscriptionRef.update(metadata, (state) => {
           const { usageLimits: _previousAccount, ...draft } = state.draft;
@@ -803,8 +808,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       Effect.andThen(Deferred.await(republish).pipe(Effect.flatten)),
       Effect.asVoid,
     ),
-    onSignedOut: clearAccountMetadata(),
-    onAuthRequired: clearAccountMetadata(),
+    onSignedOut: resetAccount.pipe(Effect.andThen(clearAccountMetadata())),
+    // The reload itself can report this, so it only stops the usage read.
+    onAuthRequired: resetUsage.pipe(Effect.andThen(clearAccountMetadata())),
     snapshotForCwd,
   };
 });

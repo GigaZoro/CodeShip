@@ -24,8 +24,10 @@ export const makeAntigravitySignInCheck = Effect.gen(function* () {
   const canReach = yield* DriverNetworkProbe;
   let counted: { readonly refreshToken: string } | undefined;
 
-  /** Watches one use of the saved sign-in until the scope closes. */
-  const attempt = Effect.gen(function* () {
+  /** Watches one use of the saved sign-in, by a process with `environment`, until the scope closes. */
+  const attempt = Effect.fn("AntigravitySignInCheck.attempt")(function* (
+    environment: NodeJS.ProcessEnv,
+  ) {
     const earlier = counted;
     const wait = yield* watchWait;
     return {
@@ -38,7 +40,7 @@ export const makeAntigravitySignInCheck = Effect.gen(function* () {
       ) {
         if (refreshToken === undefined) return true;
         const { slept, stalled } = yield* wait;
-        const reachable = !slept && !stalled && (yield* canReach([GOOGLE_TOKEN_HOST]));
+        const reachable = !slept && !stalled && (yield* canReach([GOOGLE_TOKEN_HOST], environment));
         if (reachable) {
           // Attempts that overlap can all fail for one reason, so they count once.
           if (counted?.refreshToken !== refreshToken) counted = { refreshToken };
@@ -57,7 +59,9 @@ export const makeAntigravitySignInCheck = Effect.gen(function* () {
 });
 
 export type AntigravitySignInCheck = Effect.Success<typeof makeAntigravitySignInCheck>;
-export type AntigravitySignInAttempt = Effect.Success<AntigravitySignInCheck["attempt"]>;
+export type AntigravitySignInAttempt = Effect.Success<
+  ReturnType<AntigravitySignInCheck["attempt"]>
+>;
 
 /** A runtime's failure, once it is known whether it means that the saved sign-in is gone. */
 export const resolveAntigravitySignInFailure = Effect.fn("resolveAntigravitySignInFailure")(

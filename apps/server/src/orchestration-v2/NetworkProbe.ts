@@ -23,8 +23,11 @@ export function probeTargets(
   return (hosts.length > 0 ? hosts : PROBE_HOSTS).map((host) => ({ host, port: 443 }));
 }
 
-const canReachTargets = (hosts?: ReadonlyArray<string>) =>
-  Effect.forEach(probeTargets(process.env, hosts), ({ host, port }) => canOpenTcp(host, port), {
+const canReachTargets = (
+  hosts?: ReadonlyArray<string>,
+  environment: NodeJS.ProcessEnv = process.env,
+) =>
+  Effect.forEach(probeTargets(environment, hosts), ({ host, port }) => canOpenTcp(host, port), {
     concurrency: "unbounded",
   }).pipe(Effect.map((reached) => reached.some(Boolean)));
 
@@ -34,9 +37,10 @@ export class NetworkProbe extends Context.Reference<Effect.Effect<boolean>>(
   { defaultValue: () => canReachTargets() },
 ) {}
 
-/** Whether a driver's declared control-plane hosts answer now. Tests replace it. */
+/**
+ * Whether a driver's declared control-plane hosts answer now. `environment` is that of the process
+ * that connects, whose proxy can differ from this server's. Tests replace it.
+ */
 export class DriverNetworkProbe extends Context.Reference<
-  (hosts: ReadonlyArray<string>) => Effect.Effect<boolean>
->("t3/orchestration-v2/DriverNetworkProbe", {
-  defaultValue: () => (hosts) => canReachTargets(hosts),
-}) {}
+  (hosts: ReadonlyArray<string>, environment: NodeJS.ProcessEnv) => Effect.Effect<boolean>
+>("t3/orchestration-v2/DriverNetworkProbe", { defaultValue: () => canReachTargets }) {}

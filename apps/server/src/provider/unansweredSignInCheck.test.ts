@@ -28,6 +28,7 @@ import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
 import {
   checkOpenCodeProviderStatus,
   OpenCodeServerOwner,
+  probeOpenCodeRuntime,
 } from "@t3tools/provider-opencode/testing";
 import { PiSettings } from "@t3tools/provider-pi/settings";
 import { checkPiProviderStatus } from "@t3tools/provider-pi/testing";
@@ -45,6 +46,7 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -168,21 +170,28 @@ const checks: ReadonlyArray<UnansweredCheck> = [
   },
   {
     driver: "opencode",
-    authStatus: checkOpenCodeProviderStatus(
-      decodeOpenCodeSettings({ enabled: true, serverUrl: "http://127.0.0.1:4096" }),
-      process.cwd(),
-      Effect.timeoutOrElse(unanswered, {
-        duration: "5 seconds",
-        orElse: () =>
-          Effect.fail(
-            new OpenCodeRuntime.OpenCodeRuntimeError({
-              operation: "probeOpenCodeServer",
-              detail: "Timed out while checking the OpenCode server version.",
-            }),
-          ),
-      }),
-      Effect.succeed([]),
-    ).pipe(
+    authStatus: Effect.gen(function* () {
+      const settings = decodeOpenCodeSettings({
+        enabled: true,
+        serverUrl: "http://127.0.0.1:4096",
+      });
+      const version = probeOpenCodeRuntime({ ...settings, serverPassword: "" }).pipe(
+        Effect.provideService(
+          OpenCodeRuntime.OpenCodeRuntime,
+          yield* OpenCodeRuntime.OpenCodeRuntime,
+        ),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => unanswered),
+        ),
+      );
+      return yield* checkOpenCodeProviderStatus(
+        settings,
+        process.cwd(),
+        version,
+        Effect.succeed([]),
+      );
+    }).pipe(
       Effect.provide(
         Layer.mergeAll(
           Layer.mock(OpenCodeRuntime.OpenCodeRuntime)({
@@ -207,7 +216,7 @@ const checks: ReadonlyArray<UnansweredCheck> = [
         encodeAntigravityCliToken("saved-login"),
       );
       const { attempt } = yield* makeAntigravitySignInCheck;
-      const signIn = yield* attempt;
+      const signIn = yield* attempt({});
       yield* Effect.timeoutOption(unanswered, "15 seconds");
       const failure = yield* resolveAntigravitySignInFailure({
         cause: new AcpErrors.AcpRequestError({

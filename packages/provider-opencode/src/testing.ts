@@ -6,3 +6,4 @@ export {
 export { OPENCODE_2_STILL_STOPPING, t3McpServerName } from "./server/v2/adapter.ts";
 export * as OpenCodeServerOwner from "./server/OpenCodeServerOwner.ts";
 export { checkOpenCodeProviderStatus } from "./server/status.ts";
+export { probeOpenCodeRuntime } from "./server/versionProbe.ts";

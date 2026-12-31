@@ -137,13 +137,12 @@ const makeSweep = Effect.gen(function* () {
         const instance = Option.isSome(instances)
           ? yield* instances.value.getInstance(providerInstanceId)
           : undefined;
-        const hosts = instance?.reachabilityProbeHosts;
-        if (hosts !== undefined && hosts.length > 0) {
-          const key = hosts.join("\0");
-          const cached = driverOnline.get(key);
+        const probe = instance?.reachabilityProbe;
+        if (probe !== undefined && probe.hosts.length > 0) {
+          const cached = driverOnline.get(providerInstanceId);
           if (cached !== undefined) return cached;
-          const reached = yield* probeDriver(hosts);
-          driverOnline.set(key, reached);
+          const reached = yield* probeDriver(probe.hosts, probe.environment);
+          driverOnline.set(providerInstanceId, reached);
           return reached;
         }
         if (defaultOnline === undefined) {

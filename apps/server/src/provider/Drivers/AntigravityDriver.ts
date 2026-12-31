@@ -492,27 +492,30 @@ export const AntigravityDriver: ProviderDriver<
         }
         return yield* runtime.start();
       });
-      /** Reports a refused sign-in. A sign-in in progress waits for its own answer. */
-      const usingSavedSignIn = <A, E extends AcpErrors.AcpError>(
-        use: Effect.Effect<A, E>,
-      ): Effect.Effect<A, AcpErrors.AcpError> =>
-        runtimeInput.onAuthorizationUrl !== undefined
-          ? use
-          : Effect.gen(function* () {
-              const signIn = yield* signInCheck.attempt;
-              const result = yield* use.pipe(
-                Effect.catch((cause) =>
-                  resolveSignInFailure(cause, signIn, profileDirectory).pipe(
-                    Effect.flatMap(Effect.fail),
-                  ),
-                ),
-                Effect.tapError((cause) =>
-                  isAntigravitySignInRequiredError(cause) ? provider.onAuthRequired : Effect.void,
-                ),
-              );
-              yield* signIn.accepted;
-              return result;
-            }).pipe(Effect.scoped);
+      // A new sign-in is not the account in use until its first check has passed, and an account that
+      // was replaced no longer is.
+      const usesActiveSignIn = () =>
+        runtimeInput.onAuthorizationUrl === undefined && profileDirectory === profiles.active;
+      /** Reports a refused sign-in of the account in use. */
+      const usingSavedSignIn = Effect.fn("AntigravityDriver.usingSavedSignIn")(function* <
+        A,
+        E extends AcpErrors.AcpError,
+      >(use: Effect.Effect<A, E>): Effect.fn.Return<A, AcpErrors.AcpError, Scope.Scope> {
+        if (!usesActiveSignIn()) return yield* use;
+        const signIn = yield* signInCheck.attempt(spawn.env ?? mergedEnvironment);
+        const result = yield* use.pipe(
+          Effect.catch((cause) =>
+            resolveSignInFailure(cause, signIn, profileDirectory).pipe(Effect.flatMap(Effect.fail)),
+          ),
+          Effect.tapError((cause) =>
+            isAntigravitySignInRequiredError(cause) && usesActiveSignIn()
+              ? provider.onAuthRequired
+              : Effect.void,
+          ),
+        );
+        yield* signIn.accepted;
+        return result;
+      }, Effect.scoped);
       return {
         ...runtime,
         toolFiles,
@@ -977,7 +980,10 @@ export const AntigravityDriver: ProviderDriver<
       textGeneration,
       auth: authFlow.controller,
       refreshModels,
-      reachabilityProbeHosts: antigravityProbeHosts(auth),
+      reachabilityProbe: {
+        hosts: antigravityProbeHosts(auth),
+        environment: processEnvironment,
+      },
     } satisfies ProviderInstance;
   }),
 };

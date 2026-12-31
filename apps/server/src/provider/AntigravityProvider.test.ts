@@ -1351,6 +1351,43 @@ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
       ),
   );
 
+  it.effect.each(["onSignedIn", "onSignedOut"] as const)(
+    "%s stops the previous account's reload, and the next account can reload at once",
+    (change) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const reloads: string[] = [];
+          const started = yield* Queue.unbounded<void>();
+          const harness = yield* makeHarness({
+            probeUsage: Effect.succeed({
+              checkedAt: "2026-10-09T12:00:00.000Z",
+              windows: [
+                { id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 10 },
+              ],
+            }),
+            reloadModels: Effect.suspend(() => {
+              reloads.push("started");
+              return Queue.offer(started, undefined);
+            }).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Effect.sync(() => void reloads.push("stopped"))),
+            ),
+          });
+          const signedOutButWorking = harness.provider.onAuthRequired.pipe(
+            Effect.andThen(harness.provider.snapshot.refreshUsage!),
+          );
+          yield* harness.initialize;
+          yield* signedOutButWorking;
+          yield* Queue.take(started);
+          yield* harness.provider[change];
+          expect(reloads).toEqual(["started", "stopped"]);
+          yield* signedOutButWorking;
+          yield* Queue.take(started);
+          expect(reloads).toEqual(["started", "stopped", "started"]);
+        }),
+      ),
+  );
+
   it.effect("a quota read finishing after sign-out cannot restore account limits", () =>
     Effect.scoped(
       Effect.gen(function* () {

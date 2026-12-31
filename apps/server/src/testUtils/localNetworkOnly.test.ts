@@ -30,8 +30,13 @@ it.effect("the default network probes are refused at once, online or not", () =>
     expect(takeRefusedConnections()).toEqual(["api.anthropic.com:443", "chatgpt.com:443"]);
 
     const reach = yield* DriverNetworkProbe;
-    expect(yield* reach(["example.com"])).toBe(false);
+    expect(yield* reach(["example.com"], {})).toBe(false);
     expect(takeRefusedConnections()).toEqual(["example.com:443"]);
+
+    // A provider instance can have a proxy that this server does not use.
+    const environment = { HTTPS_PROXY: "http://proxy.example.com:3128" };
+    expect(yield* reach(["example.com"], environment)).toBe(false);
+    expect(takeRefusedConnections()).toEqual(["proxy.example.com:3128"]);
   }),
 );
 

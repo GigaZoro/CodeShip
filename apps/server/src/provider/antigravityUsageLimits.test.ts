@@ -232,9 +232,10 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
         permits++;
       }).pipe(Effect.andThen(read)),
     signInCheck: yield* makeAntigravitySignInCheck.pipe(
-      Effect.provideService(DriverNetworkProbe, () =>
-        Effect.succeed(options.googleAnswers ?? true),
-      ),
+      Effect.provideService(DriverNetworkProbe, (_hosts, environment) => {
+        expect(environment.HOME).toBe(usageHome);
+        return Effect.succeed(options.googleAnswers ?? true);
+      }),
     ),
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
   return {
@@ -692,6 +693,21 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
         });
         expect(yield* usage.spawns).toBe(2);
       }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("does not take an unexpected payload for a sign-in that worked", () =>
+    Effect.gen(function* () {
+      const refused = { stderr: "Error: Please sign in to view account usage.", exitCode: 1 };
+      const usage = yield* fixture({ respond: refused });
+      expect((yield* usage.probe).unavailable?.reason).toBe("probeFailed");
+      yield* usage.respond({ stdout: "{}", exitCode: 0 });
+      yield* TestClock.adjust("1 hour");
+      expect((yield* usage.probe).unavailable?.reason).toBe("probeFailed");
+      yield* usage.respond(refused);
+      yield* TestClock.adjust("1 hour");
+      expect((yield* usage.probe).unavailable?.reason).toBe("unsupported");
+      expect(yield* usage.spawns).toBe(3);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 
   it.effect("reports an unexpected payload as a failed read", () =>

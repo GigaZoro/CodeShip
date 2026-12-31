@@ -23,7 +23,7 @@ const makeCheck = Effect.gen(function* () {
     Effect.provideService(DriverNetworkProbe, () => Effect.succeed(true)),
   );
   return {
-    begin: provide(check.attempt).pipe(
+    begin: provide(check.attempt({})).pipe(
       Effect.map((attempt) => ({
         accepted: attempt.accepted,
         refused: (token: string | undefined) => provide(attempt.refused(token)),

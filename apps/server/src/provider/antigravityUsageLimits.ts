@@ -346,18 +346,19 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     yield* prepareToken(credential);
     yield* fs.makeDirectory(input.runtimeTemp, { recursive: true, mode: 0o700 });
     const tempDirectory = yield* acquireAntigravityRuntimeTemp(input.runtimeTemp);
-    const signIn = yield* input.signInCheck.attempt;
+    const environment = antigravityUsageEnvironment(
+      input.environment,
+      input.usageHome,
+      caBundlePath,
+      platform,
+      tempDirectory,
+    );
+    const signIn = yield* input.signInCheck.attempt(environment);
     const child = yield* spawner.spawn(
       ChildProcess.make(executable.executablePath, ["usage", "--json"], {
         forceKillAfter: "1 second",
         cwd: input.usageHome,
-        env: antigravityUsageEnvironment(
-          input.environment,
-          input.usageHome,
-          caBundlePath,
-          platform,
-          tempDirectory,
-        ),
+        env: environment,
         extendEnv: false,
         shell: false,
         stdin: "ignore",
@@ -372,8 +373,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       { concurrency: "unbounded" },
     );
     if (Number(exitCode) === 0) {
-      yield* signIn.accepted;
-      return antigravityUsageOutputToLimits(stdout.text, checkedAt);
+      const limits = antigravityUsageOutputToLimits(stdout.text, checkedAt);
+      if (!limits.unavailable) yield* signIn.accepted;
+      return limits;
     }
     if (/please sign in/i.test(stderr.text)) {
       return (yield* signIn.refused(credential.refreshToken))
