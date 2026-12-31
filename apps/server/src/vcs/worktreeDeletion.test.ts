@@ -1106,6 +1106,48 @@ it.layer(layerTest)("removing a checkout nobody is watching", (it) => {
     }).pipe(withGitFileProtocol),
   );
 
+  it.effect("keeps a checkout when a shared index changes without changing size", () =>
+    Effect.gen(function* () {
+      const checkout = yield* makeCheckout({ submodule: "embedded" });
+      const [shared] = yield* splitIndexes(checkout);
+      const removal = yield* prepare(checkout);
+      yield* Effect.promise(async () => {
+        const content = await NodeFSP.readFile(shared!);
+        content[12] = content[12]! ^ 1;
+        await NodeFSP.writeFile(shared!, content);
+      });
+      const failure = failureOf(yield* Effect.exit(removal.remove));
+      assert.isTrue(failure.restored);
+      assert.include(failure.reason, NodePath.basename(shared!));
+      assert.isTrue(yield* exists(shared!));
+    }).pipe(withGitFileProtocol),
+  );
+
+  const [one, two] = ["https://one.example.test/r.git", "https://two.example.test/r.git"] as const;
+  it.effect.each([
+    ["control: the same order", [one, two], null],
+    ["the opposite order", [two, one], "remote.private.url"],
+    ["fewer values", [one], "remote.private.url"],
+    ["an extra repeat", [one, two, two], "remote.private.url"],
+  ] as const)(
+    "compares repeated worktree settings with the main checkout (%s)",
+    ([, own, refused]) =>
+      Effect.gen(function* () {
+        const checkout = yield* makeCheckout();
+        const { repo, root } = checkout;
+        yield* git(repo, ["config", "extensions.worktreeConfig", "true"]);
+        for (const [cwd, urls] of [
+          [repo, [one, two]],
+          [root, own],
+        ] as const)
+          for (const url of urls)
+            yield* git(cwd, ["config", "--worktree", "--add", "remote.private.url", url]);
+        const exit = yield* Effect.exit(prepare(checkout));
+        if (refused === null) assert.isTrue(Exit.isSuccess(exit));
+        else assert.include(failureOf(exit).reason, `only this checkout holds (${refused})`);
+      }),
+  );
+
   const cutRemoval = Effect.fn("test.cutRemoval")(function* (
     checkout: Checkout,
     dies: { readonly afterRename?: string; readonly beforeUnlink?: string },
