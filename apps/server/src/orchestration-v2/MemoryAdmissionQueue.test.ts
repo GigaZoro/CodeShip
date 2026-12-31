@@ -699,3 +699,310 @@ it.effect("a cancelled task that waits for memory leaves the queue to the next o
     assert.deepEqual(yield* started([cancelled, next]), [next.name]);
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "admits a queued repair delegation once the active repair finishes even while memory stays in reserve, and holds below the hard floor",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const memory = yield* Ref.make<MemoryShortage | null>(short);
+      const repairGate = yield* MemoryAdmission.makeRepairStartGate;
+      const queue = yield* MemoryAdmissionQueue.make.pipe(
+        Effect.provideService(
+          MemoryAdmission.MemoryAdmission,
+          MemoryAdmission.MemoryAdmission.of({
+            shortage: Ref.get(memory),
+            shortageOn: () => Ref.get(memory),
+            largestHolder: Effect.succeed(null),
+            ...repairGate,
+          }),
+        ),
+      );
+      const parent = yield* startThread("repair-parent");
+      const ordinary = yield* delegateWhileShort(parent, "Ordinary waiting task.");
+      yield* TestClock.adjust("1 second");
+      const parentRun = (yield* orchestrator.getThreadProjection(parent.threadId)).runs.find(
+        (run) => run.id === parent.runId,
+      )!;
+      const delegateRepairWhileShort = (task: string) =>
+        Effect.gen(function* () {
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(`delegate-repair:${task}`),
+            parentThreadId: parent.threadId,
+            parentRunId: parent.runId,
+            parentNodeId: parentRun.rootNodeId!,
+            task,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            waitForMemory: true,
+            repairMemoryExemption: true,
+            ...fromAgent,
+          });
+          const projection = yield* orchestrator.getThreadProjection(parent.threadId);
+          const threadId = projection.subagents.find(
+            (candidate) => candidate.prompt === task,
+          )!.childThreadId!;
+          return {
+            name: task,
+            threadId,
+            runId: (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id,
+          };
+        });
+      const repair2 = yield* delegateRepairWhileShort("Queued repair 2.");
+      const repair3 = yield* delegateRepairWhileShort("Queued repair 3.");
+
+      // Repair 1 is active: neither ordinary nor queued repair 2 can start while memory is short.
+      const active1 = yield* Ref.make(true);
+      const claim1 = yield* repairGate.claimRepairStart({
+        isStillActive: () => Ref.get(active1),
+      });
+      assert.isTrue(claim1.admitted);
+      yield* claim1.bind("thread:repair-1");
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([ordinary, repair2, repair3]), []);
+
+      // Repair 1 finishes while memory remains between reserve and hard floor -> repair 2 starts,
+      // ordinary and repair 3 remain queued.
+      yield* Ref.set(active1, false);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([ordinary, repair2, repair3]), [repair2.name]);
+
+      // Repair 2 reaches provider and completes; drop memory below the 512 MiB hard floor ->
+      // repair 3 must NOT start below the hard floor.
+      yield* reachProvider(repair2.threadId, repair2.runId);
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const r2Run = (yield* orchestrator.getThreadProjection(repair2.threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:memory:repair2:done"),
+        type: "run.updated",
+        threadId: repair2.threadId,
+        runId: repair2.runId,
+        occurredAt: now,
+        payload: { ...r2Run, status: "completed", completedAt: now },
+      });
+      yield* Ref.set(memory, {
+        kind: "available",
+        totalBytes: 32 * GIB,
+        availableBytes: 256 * 1024 ** 2,
+        reserveBytes: 4 * GIB,
+      });
+      yield* TestClock.adjust(MemoryAdmission.SHORTAGE_RECHECK_MS);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([ordinary, repair2, repair3]), [repair2.name]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "samples memory fresh before repair admission, releases claims on empty admit receipts, and finds queued repairs past 200 ordinary waiters",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const memory = yield* Ref.make<MemoryShortage | null>(short);
+      const returnEmptyAdmitRef = yield* Ref.make(false);
+      const repairGate = yield* MemoryAdmission.makeRepairStartGate;
+
+      const queue = yield* MemoryAdmissionQueue.make.pipe(
+        Effect.provideService(
+          MemoryAdmission.MemoryAdmission,
+          MemoryAdmission.MemoryAdmission.of({
+            shortage: Ref.get(memory),
+            shortageOn: () => Ref.get(memory),
+            largestHolder: Effect.succeed(null),
+            ...repairGate,
+          }),
+        ),
+        Effect.provideService(Orchestrator.OrchestratorV2, {
+          ...orchestrator,
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type === "run.memory-admit" && (yield* Ref.get(returnEmptyAdmitRef))) {
+                return {
+                  commandId: command.commandId,
+                  threadId: command.threadId,
+                  replayed: false,
+                  storedEvents: [],
+                } as never;
+              }
+              return yield* orchestrator.dispatch(command);
+            }),
+        }),
+      );
+
+      // 1. Seed 205 ordinary waiting runs directly in projections (cloned from a real projected
+      //    waiting run so every schema field matches), then queue a repair delegation strictly
+      //    behind all 205 ordinary waiters.
+      const parent = yield* startThread("repair-flood-parent");
+      const templateOrdinary = yield* delegateWhileShort(parent, "Ordinary template waiter.");
+      const [templateRow] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ${templateOrdinary.runId}
+      `;
+      const templatePayload = JSON.parse(templateRow!.payload_json) as Record<string, unknown>;
+      const baseMs = DateTime.toEpochMillis(yield* DateTime.now);
+      for (let i = 0; i < 205; i++) {
+        const waitingSince = DateTime.formatIso(DateTime.makeUnsafe(baseMs + (i + 1) * 10));
+        const runId = `run:ordinary-flood-${i}`;
+        const threadId = `thread:ordinary-flood-${i}`;
+        const payload = JSON.stringify({
+          ...templatePayload,
+          id: runId,
+          threadId,
+          rootNodeId: `node:${runId}`,
+          userMessageId: `msg:${runId}`,
+          requestedAt: waitingSince,
+          updatedAt: waitingSince,
+          memoryAdmission: { waitingSince },
+        });
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES
+            (${runId}, ${threadId}, 1, 'codex', 'starting', ${waitingSince}, NULL, ${payload})
+        `;
+      }
+      yield* TestClock.adjust("5 seconds");
+      const parentRun = (yield* orchestrator.getThreadProjection(parent.threadId)).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-repair:past-200"),
+        parentThreadId: parent.threadId,
+        parentRunId: parent.runId,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Repair behind 205 ordinary runs.",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        waitForMemory: true,
+        repairMemoryExemption: true,
+        ...fromAgent,
+      });
+      const repairThreadId = (yield* orchestrator.getThreadProjection(
+        parent.threadId,
+      )).subagents.find(
+        (candidate) => candidate.prompt === "Repair behind 205 ordinary runs.",
+      )!.childThreadId!;
+      const repairRun = {
+        name: "Repair behind 205 ordinary runs.",
+        threadId: repairThreadId,
+        runId: (yield* orchestrator.getThreadProjection(repairThreadId)).runs[0]!.id,
+      };
+
+      const snapshot = yield* projections.getMemoryAdmissionQueue();
+      assert.equal(snapshot.waiting.length, 200);
+      assert.isFalse(snapshot.waiting.some((candidate) => candidate.id === repairRun.runId));
+      assert.equal(snapshot.nextRepair?.id, repairRun.runId);
+
+      // 2. Cache a reserve reading while an active repair blocks admission, then drop memory to
+      //    256 MiB only 1s later (< 15s recheck window) and free the active repair -> the fresh
+      //    read must block repair admission instead of trusting the stale 1.7 GiB reading.
+      const active1 = yield* Ref.make(true);
+      const claim1 = yield* repairGate.claimRepairStart({
+        isStillActive: () => Ref.get(active1),
+      });
+      yield* claim1.bind("thread:prior-repair-fresh-check");
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), []);
+
+      yield* TestClock.adjust("1 second");
+      yield* Ref.set(active1, false);
+      yield* Ref.set(memory, {
+        kind: "available",
+        totalBytes: 32 * GIB,
+        availableBytes: 256 * 1024 ** 2,
+        reserveBytes: 4 * GIB,
+      });
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), []);
+
+      // 3. Restore reserve memory and simulate an empty run.memory-admit receipt (as during update
+      //    drain): the claim must be released rather than bound so the next sweep admits it.
+      yield* Ref.set(memory, short);
+      yield* Ref.set(returnEmptyAdmitRef, true);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), []);
+      assert.isFalse(yield* repairGate.isRepairBusy);
+
+      // 4. Clear empty-receipt simulation -> repair behind 205 ordinary waiters starts cleanly.
+      yield* Ref.set(returnEmptyAdmitRef, false);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun]), [repairRun.name]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "preserves repair eligibility across disk-full requeue and tracks healthy-recovery repair starts",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const memory = yield* Ref.make<MemoryShortage | null>(short);
+      let diskFull = true;
+      const repairGate = yield* MemoryAdmission.makeRepairStartGate;
+      const queue = yield* MemoryAdmissionQueue.make.pipe(
+        Effect.provideService(
+          MemoryAdmission.MemoryAdmission,
+          MemoryAdmission.MemoryAdmission.of({
+            shortage: Ref.get(memory),
+            shortageOn: () => Ref.get(memory),
+            largestHolder: Effect.succeed(null),
+            ...repairGate,
+          }),
+        ),
+        Effect.provide(
+          RepoConcurrencyAdmission.layerTest({
+            checkDisk: (input) => (diskFull ? refuseNewWorktree(input) : Effect.undefined),
+          }),
+        ),
+      );
+
+      const parent = yield* startThread("repair-disk-parent");
+      const parentRun = (yield* orchestrator.getThreadProjection(parent.threadId)).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-repair:disk-wait"),
+        parentThreadId: parent.threadId,
+        parentRunId: parent.runId,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Repair needing worktree.",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        workspaceStrategy: { type: "worktree", baseRef: "main" },
+        waitForMemory: true,
+        repoCapBypass: "broken_main",
+        ...fromAgent,
+      });
+      const repairThreadId = (yield* orchestrator.getThreadProjection(
+        parent.threadId,
+      )).subagents.find(
+        (candidate) => candidate.prompt === "Repair needing worktree.",
+      )!.childThreadId!;
+      const repairRun = {
+        name: "Repair needing worktree.",
+        threadId: repairThreadId,
+        runId: (yield* orchestrator.getThreadProjection(repairThreadId)).runs[0]!.id,
+      };
+
+      // Disk is full while memory is short: run gets diskFull without losing repair: true.
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun], "workspace.prepare"), []);
+      const marked = (yield* orchestrator.getThreadProjection(repairThreadId)).runs[0]!;
+      assert.isTrue(marked.memoryAdmission?.diskFull);
+      assert.isTrue(marked.memoryAdmission?.repair);
+
+      // Disk clears and live memory recovers inside the cached shortage window -> consolidated
+      // admission starts the repair and binds its claim in the gate.
+      diskFull = false;
+      yield* TestClock.adjust("1 second");
+      yield* Ref.set(memory, null);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* started([repairRun], "workspace.prepare"), [repairRun.name]);
+      assert.isTrue(yield* repairGate.isRepairBusy);
+    }).pipe(Effect.provide(layerTest)),
+);

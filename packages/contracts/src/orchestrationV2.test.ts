@@ -108,7 +108,7 @@ it("preserves catalog evidence across a failure round trip and leaves older refu
   }
 });
 
-it("keeps disk waits and admission times through stored run JSON", () => {
+it("keeps disk waits, repair flags and admission times through stored run JSON", () => {
   const storage = Schema.fromJsonString(
     Schema.Struct({ memoryAdmission: OrchestrationV2RunJson.fields.memoryAdmission }),
   );
@@ -117,8 +117,11 @@ it("keeps disk waits and admission times through stored run JSON", () => {
   for (const memoryAdmission of [
     { waitingSince },
     { waitingSince, diskFull: true },
+    { waitingSince, repair: true },
+    { waitingSince, diskFull: true, repair: true },
     { waitingSince, admittedAt },
     { waitingSince, admittedAt, diskFull: true },
+    { waitingSince, admittedAt, repair: true },
   ] as const) {
     const json = Schema.encodeSync(storage)({ memoryAdmission });
     expect(Schema.decodeSync(storage)(json)).toEqual({ memoryAdmission });

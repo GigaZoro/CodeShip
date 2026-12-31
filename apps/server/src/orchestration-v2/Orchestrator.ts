@@ -1,4 +1,5 @@
 import * as NodeOS from "node:os";
+import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import { bootId } from "../environment/ServerEnvironment.ts";
 
 import { launchWork, threadWork } from "@t3tools/contracts/orchestrationV2";
@@ -1877,7 +1878,12 @@ const memoryAdmissionAfter = (
       };
 
 /** A delegation asked for while memory was short waits from when it was asked for. */
-const waitingForMemorySince = (now: DateTime.Utc) => ({ memoryAdmission: { waitingSince: now } });
+const waitingForMemorySince = (now: DateTime.Utc, repair?: boolean) => ({
+  memoryAdmission: {
+    waitingSince: now,
+    ...(repair ? { repair: true as const } : {}),
+  },
+});
 
 const pendingReviewSetup = (id: CommandId, head: string) => ({
   reviewSetup: { id, head, bootId, ready: false },
@@ -1888,6 +1894,8 @@ interface DispatchMessageOptions {
   readonly bypassUpdateDrain?: boolean;
   /** Its run waits in the memory admission queue instead of starting. */
   readonly waitsForMemory?: boolean;
+  /** Preserves bounded repair memory eligibility while waiting in the memory queue. */
+  readonly repairMemoryExemption?: boolean;
 }
 
 /** Only automatic retries keep their original place in the memory queue. */
@@ -1910,6 +1918,7 @@ function reopenedRun(
       ? {
           memoryAdmission: {
             waitingSince: memoryAdmission?.waitingSince ?? run.completedAt ?? at,
+            ...(memoryAdmission?.repair ? { repair: true as const } : {}),
           },
         }
       : {}),
@@ -13670,7 +13679,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
         ...(options?.waitsForMemory === true
-          ? waitingForMemorySince(now)
+          ? waitingForMemorySince(now, options.repairMemoryExemption)
           : launchMemoryWait !== undefined
             ? { memoryAdmission: launchMemoryWait }
             : dispatchMode.type === "defer_start"
@@ -14564,7 +14573,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...readOnlyGuestRun,
       ...wakeWorkStartedAt(projection, command),
       ...(options?.waitsForMemory === true
-        ? waitingForMemorySince(now)
+        ? waitingForMemorySince(now, options.repairMemoryExemption)
         : memoryAdmissionAfter(projection.runs, automaticSourceRunId, now)),
       ...output,
     };
@@ -15388,6 +15397,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         reviewHead: review?.subject?.head,
         bypassUpdateDrain: command.completionWake !== "always" || command.waitForMemory === true,
         waitsForMemory: command.waitForMemory === true,
+        repairMemoryExemption:
+          command.repairMemoryExemption === true ||
+          MemoryAdmission.isRepairCapExemption(command.repoCapBypass),
       });
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);
@@ -19136,7 +19148,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(run.status === "preparing" && run.reviewSetup
         ? pendingReviewSetup(command.commandId, run.reviewSetup.head)
         : {}),
-      memoryAdmission: { waitingSince: run.memoryAdmission?.waitingSince ?? now, admittedAt: now },
+      memoryAdmission: {
+        waitingSince: run.memoryAdmission?.waitingSince ?? now,
+        admittedAt: now,
+        ...(run.memoryAdmission?.repair ? { repair: true as const } : {}),
+      },
     };
     yield* emit(
       events,
@@ -19328,6 +19344,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           memoryAdmission: {
             waitingSince: run.memoryAdmission?.waitingSince ?? now,
             diskFull: true,
+            ...(run.memoryAdmission?.repair ? { repair: true as const } : {}),
           },
         },
       });
@@ -19672,6 +19689,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // without carrying over a prior admission timestamp from the failed or cut attempt.
           memoryAdmission: {
             waitingSince: previousMemoryAdmission?.waitingSince ?? run.completedAt ?? now,
+            ...(previousMemoryAdmission?.repair ? { repair: true as const } : {}),
           },
           startedAt: null,
           completedAt: null,
