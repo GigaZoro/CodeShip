@@ -58,6 +58,7 @@ import {
   formatSlowPassingTestsSummary,
   GIT_TIMEOUT,
   gitLines,
+  hasPackageTestScript,
   ignoredInputs,
   isMountExecutable,
   hostBudgetPath,
@@ -102,7 +103,7 @@ import {
 } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
-import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
+import { decide, hasManifestTestScript, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import {
   FAILURE_MARKER,
   formatTestFailureMarker,
@@ -6047,7 +6048,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     JSON.stringify({
       type: "module",
       engines: { node: process.versions.node },
-      scripts: { "knip:check": "vp run knip:check:files && vp run knip:check:exports" },
+      scripts: { "knip:check": "node scripts/knip-check.ts" },
     }),
   );
   write(
@@ -9019,4 +9020,157 @@ it("wires translations check with --check-scenario-labels for UI edits and delet
   const passed = project.run();
   expect(passed.status, passed.stdout + passed.stderr).toBe(0);
   expect(passed.stdout).toContain("pass  translations");
+});
+
+it("selects the landing-turn TypeScript require load guard whenever landing-turn or a required TypeScript module changes", () => {
+  const repoRoot = NodePath.resolve(import.meta.dirname, "..");
+  const guard = ".github/scripts/landing-turn.load.test.cjs";
+  const guardSource = NodeFS.readFileSync(NodePath.join(repoRoot, guard), "utf8");
+
+  for (const target of [
+    ".github/scripts/landing-turn.cjs",
+    ".github/scripts/landing-turn.ts",
+    ".github/scripts/process-tree.cjs",
+    ".github/scripts/windows-check.cjs",
+    ".github/scripts/windows-shadow.cjs",
+    ".github/scripts/windows-stall-report.cjs",
+    ".github/scripts/windows-tests.cjs",
+    "packages/shared/src/machineCheckPolicy.ts",
+    "packages/shared/src/windowsProcessTreeScript.ts",
+    "scripts/lib/windows-stall.ts",
+    "scripts/check-changed-command.ts",
+    "scripts/lib/cached-tests.ts",
+    "scripts/lib/server-test-durations.ts",
+  ]) {
+    const files = new Set([guard, target]);
+    const read = (file: string) => (file === guard ? guardSource : "");
+    const selected = new Set([
+      ...adjacentTests(files, [target]),
+      ...testsReaching({ changed: [target], files, packages: [], read }),
+    ]);
+    expect(selected.has(guard), `expected ${target} to select ${guard}`).toBe(true);
+    if (target.endsWith(".ts")) {
+      const erasedSelected = new Set([
+        ...adjacentTests(files, [target]),
+        ...testsReaching({
+          changed: [target],
+          files,
+          packages: [],
+          read,
+          erased: new Set([target]),
+        }),
+      ]);
+      expect(
+        erasedSelected.has(guard),
+        `expected erased edit of ${target} to select ${guard}`,
+      ).toBe(true);
+    }
+  }
+});
+
+it("parses package.json scripts.test for --suites instead of matching '\"test\":' substrings", () => {
+  const invalidManifests = [
+    JSON.stringify({
+      name: "no-test",
+      description: 'Mentions "test": "vp test run" outside scripts',
+      test: "metadata field outside scripts",
+    }),
+    JSON.stringify({
+      name: "no-test",
+      dependencies: { test: "1.0.0" },
+    }),
+    JSON.stringify({
+      name: "no-test",
+      scripts: { build: 'echo "test": ok' },
+      config: { test: "echo nope" },
+    }),
+    JSON.stringify({
+      name: "no-test",
+      scripts: { test: "" },
+    }),
+    JSON.stringify({
+      name: "no-test",
+      scripts: { test: "   \t\n " },
+    }),
+    JSON.stringify({
+      name: "no-test",
+      scripts: { test: 123 },
+    }),
+    JSON.stringify({
+      name: "no-test",
+      scripts: { test: ["vp test run"] },
+    }),
+    '{"name":"no-test","test":',
+  ];
+  for (const manifest of invalidManifests) {
+    expect(hasPackageTestScript(manifest), manifest).toBe(false);
+  }
+
+  const validManifest = JSON.stringify({ name: "real-test", scripts: { test: "vp test run" } });
+  expect(hasPackageTestScript(validManifest)).toBe(true);
+  expect(hasManifestTestScript({ scripts: { test: "vp test run" } })).toBe(true);
+  expect(hasManifestTestScript({ description: '"test": "vp test run"' })).toBe(false);
+
+  using project = launcherFixture();
+  project.write("packages/no-test/package.json", invalidManifests[0]!);
+  const workspacePackages = readWorkspace(project.root);
+  expect(workspacePackages.find((pkg) => pkg.dir === "packages/no-test")?.hasTest).toBe(false);
+  const rejected = project.run(
+    "",
+    "",
+    project.source,
+    ["--suites", "packages/no-test"],
+    undefined,
+    project.root,
+    null,
+  );
+  expect(rejected.status, `${rejected.stdout}${rejected.stderr}`).toBe(1);
+  expect(rejected.stdout + rejected.stderr).toContain(
+    "check:changed: packages/no-test has no package.json with a test script.",
+  );
+  expect(project.calls().some(({ args }) => args.includes("./packages/no-test"))).toBe(false);
+
+  project.write("packages/real-test/package.json", validManifest);
+  expect(readWorkspace(project.root).find((pkg) => pkg.dir === "packages/real-test")?.hasTest).toBe(
+    true,
+  );
+  const accepted = project.run(
+    "",
+    "",
+    project.source,
+    ["--suites", "packages/real-test"],
+    undefined,
+    project.root,
+    null,
+  );
+  expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
+  expect(project.calls().map(({ args }) => args)).toContainEqual([
+    "run",
+    "--filter",
+    "./packages/real-test",
+    "test",
+  ]);
+});
+
+it("drives check:changed knip steps from the shared structured knip passes without splitting package.json", () => {
+  using project = launcherFixture();
+  project.write(
+    "package.json",
+    JSON.stringify({
+      type: "module",
+      engines: { node: process.versions.node },
+      scripts: { "knip:check": "node scripts/knip-check.ts" },
+    }),
+  );
+  project.write(project.source, "export const value = 2;\n");
+  const result = project.run();
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  const commands = project.calls().map(({ args }) => args);
+  expect(commands).toContainEqual(["run", "knip:check:files"]);
+  expect(commands).toContainEqual(["run", "knip:check:exports"]);
+
+  const repoManifest = JSON.parse(
+    NodeFS.readFileSync(NodePath.resolve(import.meta.dirname, "../package.json"), "utf8"),
+  ) as { readonly scripts: Record<string, string> };
+  expect(repoManifest.scripts["knip:check"]).toBe("node scripts/knip-check.ts");
 });

@@ -895,12 +895,35 @@ export function knipReadsUntrackedIgnores(root: string): boolean {
   }
 }
 
+export interface KnipCheckPass {
+  readonly task: string;
+  readonly args: string;
+}
+
+export const KNIP_CHECK_PASSES: ReadonlyArray<KnipCheckPass> = [
+  {
+    task: "knip:check:files",
+    args: "--include files,dependencies --no-config-hints",
+  },
+  {
+    task: "knip:check:exports",
+    args: `${KNIP_EXPORT_WORKSPACES.map((workspace) => `--workspace ${workspace}`).join(" ")} --exports --preprocessor ./scripts/knip-schemas.ts --no-config-hints`,
+  },
+];
+
+export const knipCheckPassArgs = (
+  passes: ReadonlyArray<Pick<KnipCheckPass, "task">> = KNIP_CHECK_PASSES,
+): Array<Array<string>> => passes.map(({ task }) => ["run", task]);
+
 /**
  * The whole-repository checks that `knip:check` and check:changed run. Vite+ learns their inputs by
  * tracking the files they read, the directories they list and the files they probe for, so a
  * rebase over commits that touch none of those replays the result. They write nothing to restore.
  */
-export function repositoryCheckTasks(root = workspaceRoot): Record<string, CachedTestTask> {
+export function repositoryCheckTasks(
+  root = workspaceRoot,
+  passes: ReadonlyArray<KnipCheckPass> = KNIP_CHECK_PASSES,
+): Record<string, CachedTestTask> {
   const check = (
     command: string,
     cached: boolean,
@@ -922,13 +945,9 @@ export function repositoryCheckTasks(root = workspaceRoot): Record<string, Cache
   // their presence changes its result.
   const releaseNotes = ["!docs/release-notes.md", "!docs/release-notes.d/**"];
   const knip = (args: string) => check(`knip ${args}`, knipCached, releaseNotes);
-  const workspaces = KNIP_EXPORT_WORKSPACES.map((workspace) => `--workspace ${workspace}`);
   return {
     "licenses:check": check("node scripts/check-third-party-licenses.ts", true),
-    "knip:check:files": knip("--include files,dependencies --no-config-hints"),
-    "knip:check:exports": knip(
-      `${workspaces.join(" ")} --exports --preprocessor ./scripts/knip-schemas.ts --no-config-hints`,
-    ),
+    ...Object.fromEntries(passes.map(({ task, args }) => [task, knip(args)])),
   };
 }
 
