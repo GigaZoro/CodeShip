@@ -49,7 +49,7 @@ function topic(t, { before = {}, after = {} }) {
       refs: git(origin, "for-each-ref", "refs/heads/landing-win-check"),
     };
   };
-  return { base, commit, checks, run };
+  return { cwd, git, base, commit, checks, run };
 }
 
 test("runs the test files a commit edits, on that commit, and drops its temporary ref", async (t) => {
@@ -105,7 +105,16 @@ test("refuses a commit main already holds, whose own edits it cannot see", async
   const { base, checks, run } = topic(t, { before: { "src/landed.test.ts": "1" } });
   const { code, line } = await run([base]);
   assert.deepEqual([code, line.status, line.tests, checks], [3, "unreadable", [], []]);
-  assert.match(line.reason, /already on origin\/main.*windows-check\.cjs.*--file/s);
+  assert.match(line.reason, /already on origin\/main.*--file/s);
+  // GitHub starts one run for a push, on its last commit, so this command finds nothing for the others.
+  assert.match(line.reason, /last commit of the push.*node \.github\/scripts\/windows-check\.cjs/s);
+});
+
+test("reads main from the remote, also when a local branch has the name origin/main", async (t) => {
+  const { cwd, git, commit, checks, run } = topic(t, { after: { "src/a.test.ts": "1" } });
+  git(cwd, "branch", "origin/main", commit);
+  const { code } = await run([commit]);
+  assert.deepEqual([code, checks.map(({ tests }) => tests)], [0, [[":edited:src/a.test.ts"]]]);
 });
 
 test("a run that did not pass exits 3 with its failures", async (t) => {

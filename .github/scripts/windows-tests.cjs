@@ -59,11 +59,11 @@ async function main(argv, { cwd = process.cwd(), log = console.log, signal, wind
   // Callers read the result line, so a check that cannot run reports there too.
   try {
     commit = read("rev-parse", "--verify", `${commit}^{commit}`).trim();
-    const base = read("merge-base", "origin/main", commit).trim();
+    const base = read("merge-base", "refs/remotes/origin/main", commit).trim();
     // The base of a commit main already holds is the commit itself. That hides its edits, which is not having none.
     if (base === commit && args.named.length === 0) {
       throw new Error(
-        `${commit} is already on origin/main, so the test files it edits cannot be seen: read main's Windows run with windows-check.cjs ${commit}, or name test files with --file.`,
+        `${commit} is already on origin/main, so the test files it edits cannot be seen. Name test files with --file, or read main's Windows run, which GitHub starts on the last commit of the push that landed it: node .github/scripts/windows-check.cjs <that commit>.`,
       );
     }
     tests = testsToRun(read, { base, commit, named: args.named });

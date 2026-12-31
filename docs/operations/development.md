@@ -242,10 +242,11 @@ there it exits 3 as `unreadable`.
 Before a review, `node .github/scripts/windows-tests.cjs <commit>` runs only the test files the commit edits
 since it left `main`, in one job of the same workflow, and answers the same way, except that `none` exits 3 when the
 commit has test files to run. A commit already on `main` exits 3 as `unreadable`, because its own edits can no longer be
-seen: use `windows-check.cjs` for it, or `--file`. Add `--file <test file>` for each other test to run, such as the one
-that reads a helper the commit changes. The result lists edited files the package leaves out under `excluded`. The
-`test_upgrade_chaos` job runs the upgrade test separately. Naming an excluded file with `--file`
-fails the run. An `unfinished` run may still be going. Check its URL before starting another.
+seen: use `--file`, or `windows-check.cjs` with the last commit of the push that landed it, the only one GitHub runs.
+Add `--file <test file>` for each other test to run, such as the one that reads a helper the commit changes. The
+result lists edited files the package leaves out under `excluded`. The `test_upgrade_chaos` job runs the upgrade test
+separately. Naming an excluded file with `--file` fails the run. An `unfinished` run may still be going. Check its URL
+before starting another.
 
 ### Windows shadow sample
 
