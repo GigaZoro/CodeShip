@@ -40,6 +40,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeFSP from "node:fs/promises";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Fixture paths must match the host-normalized ones the service reports, outside any Effect layer.
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -1928,6 +1929,33 @@ const startSavedWork = Effect.fn("test.startSavedWork")(function* ({
       ),
     );
 });
+
+it.live.skipIf(isWindowsHost)(
+  "keeps the original unload refusal when archiving the idle install also fails",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* savedWorkFixture("install");
+        const { fs, worktree, command, ownershipStore, service, unload } = fixture;
+        const admin = (yield* command(worktree, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+        const proof = NodePath.join(admin, setupProofName);
+        const original = yield* fs.readFileString(proof);
+        yield* fs.writeFileString(proof, "invalid");
+        const refusal = yield* Effect.flip(unload);
+        expect(refusal.message).toContain("setup proof is malformed");
+        const states = yield* startSavedWork(fixture);
+        expect(yield* states).toMatchObject({ [fixture.owner.id]: "parked" });
+        const report = yield* service.latestReport;
+        const kept = report?.entries.find((entry) => entry.path === worktree);
+        expect(kept).toMatchObject({ outcome: "kept", reason: refusal.message });
+        expect((yield* ownershipStore.getWorkspace(worktree))?.holdReason).toBe(refusal.message);
+        expect(yield* fixture.list).toMatchObject({ hold: refusal.message, action: "unload" });
+        yield* fs.writeFileString(proof, original);
+        yield* unload;
+        expect(yield* fixture.list).toMatchObject({ state: "queued", hold: null });
+      }),
+    ),
+);
 
 it.live("saves an idle checkout and leaves private and shared ones where they are", () =>
   runCleanupTest(
@@ -8120,6 +8148,100 @@ describe("proving what a fresh submodule clone would restore", () => {
       ),
   );
 
+  it.live.each(["shallow", "deepened", "shared URL"] as const)(
+    "removes an ordinary clone made by submodule update (%s)",
+    (kind) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* submoduleCleanupFixture();
+          const { command, repo, worktree } = fixture;
+          const url = NodeURL.pathToFileURL(repo).href;
+          const link = (yield* command(repo, ["rev-parse", "main"])).stdout.trim();
+          const declare = (key: string, value: string) =>
+            command(worktree, ["config", "-f", ".gitmodules", "submodule.named." + key, value]);
+          yield* declare("path", "second");
+          yield* declare("url", kind === "shared URL" ? url + "-old" : url);
+          if (kind !== "shared URL") yield* declare("shallow", "true");
+          else {
+            yield* command(repo, ["config", "submodule.named.url", url]);
+            yield* command(repo, ["tag", "published", link]);
+          }
+          yield* command(worktree, ["add", ".gitmodules"]);
+          yield* command(worktree, [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${link},second`,
+          ]);
+          yield* command(worktree, ["commit", "-m", "declare a named submodule"]);
+          yield* command(worktree, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "second",
+          ]);
+          const second = NodePath.join(worktree, "second");
+          expect((yield* command(second, ["config", "remote.origin.url"])).stdout.trim()).toBe(url);
+          if (kind !== "shared URL") {
+            expect(
+              (yield* command(second, ["rev-parse", "--is-shallow-repository"])).stdout.trim(),
+            ).toBe("true");
+            const fetch = (yield* command(second, ["config", "remote.origin.fetch"])).stdout.trim();
+            expect(fetch).toBe("+refs/heads/main:refs/remotes/origin/main");
+            if (kind === "deepened") {
+              yield* command(second, ["-c", "protocol.file.allow=always", "fetch", "--unshallow"]);
+              expect(
+                (yield* command(second, ["rev-parse", "--is-shallow-repository"])).stdout.trim(),
+              ).toBe("false");
+            } else {
+              yield* command(second, [
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/other:refs/remotes/origin/other",
+              ]);
+              expect(yield* outcomeOf(fixture)).toContain(
+                "local configuration (remote.origin.fetch)",
+              );
+              yield* command(second, ["config", "remote.origin.fetch", fetch]);
+            }
+          } else {
+            expect((yield* command(second, ["tag", "--list"])).stdout.trim()).toBe("published");
+          }
+          expect(yield* outcomeOf(fixture)).toBe("removed");
+        }),
+      ),
+  );
+
+  it.live.each(["origin", "upstream"] as const)(
+    "matches Git's SSH-relative URL after deinit using the parent branch remote %s",
+    (remote) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* submoduleCleanupFixture();
+          const { command, worktree, submodule } = fixture;
+          yield* command(worktree, ["remote", "add", remote, "git@example.test:Org/project.git"]);
+          yield* command(worktree, ["config", "branch.feature.remote", remote]);
+          yield* command(worktree, [
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.module.url",
+            "../../Other/module.git",
+          ]);
+          yield* command(worktree, ["commit", "-am", "set relative URL"]);
+          yield* command(worktree, ["config", "--unset", "submodule.module.url"]);
+          yield* command(worktree, ["submodule", "init", "module"]);
+          const url = (yield* command(worktree, ["config", "submodule.module.url"])).stdout.trim();
+          expect(url).toBe("git@example.test:Other/module.git");
+          yield* command(submodule, ["remote", "set-url", "origin", url]);
+          yield* command(worktree, ["submodule", "deinit", "--force", "module"]);
+          expect(yield* outcomeOf(fixture)).toBe("removed");
+        }),
+      ),
+  );
+
   const onlyCopies: ReadonlyArray<
     readonly [
       string,
@@ -8143,6 +8265,15 @@ describe("proving what a fresh submodule clone would restore", () => {
       (fixture) => inSubmodule("config", "--add", "remote.origin.url", fixture.repo)(fixture),
     ],
     ["a local nested update strategy", inSubmodule("config", "submodule.child.update", "rebase")],
+    ["a nested URL override", inSubmodule("config", "submodule.child.url", "file:///private")],
+    [
+      "a custom fetch mapping",
+      inSubmodule("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/other"),
+    ],
+    [
+      "an origin superseded by the parent's shared URL",
+      ({ command, repo }) => command(repo, ["config", "submodule.module.url", "file:///another"]),
+    ],
     [
       "a remote URL that only a sibling submodule declares",
       Effect.fnUntraced(function* (fixture: Fixture) {

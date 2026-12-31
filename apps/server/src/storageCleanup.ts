@@ -1687,23 +1687,31 @@ const make = Effect.gen(function* () {
       if (shared === null) return { reason: "submodule inspection exceeded the limit" };
       const local = new Map(shared);
       const root = yield* fs.realPath(cwd);
+      const current = yield* inspect(["branch", "--show-current"]);
+      if (current.stdoutTruncated || current.stderrTruncated || current.stderr.trim())
+        return { reason: "submodule parent branch could not be verified" };
+      const branch = current.stdout.trim();
+      const remote = (branch && local.get(`branch.${branch}.remote`)) || "origin";
       const pendingRepos = new Map(repositories.map((dir) => [pathKey(dir), dir]));
       const checks = [
         {
           directory: adminDirectory,
           checkout: root,
-          url: local.get("remote.origin.url") ?? root,
+          url: local.get(`remote.${remote}.url`) ?? root,
+          shallow: false,
         },
       ];
       // Match each stored repository to its immediate parent's declaration, even after deinit.
       // A submodule's name selects the Git directory, its path selects the checkout.
-      for (const { directory, checkout, url } of checks) {
+      for (const { directory, checkout, url, shallow } of checks) {
         const args = ["--git-dir", directory, "--work-tree", cwd];
         const declarations = yield* readSettings(
           [...args, "config", "--blob", "HEAD:.gitmodules"],
           true,
         );
-        const children = declarations && declaredSubmodules(declarations, url);
+        const children =
+          declarations &&
+          declaredSubmodules(declarations, url, directory === adminDirectory ? local : undefined);
         if (children === null) return { reason: "submodule declarations could not be verified" };
         if (directory !== adminDirectory) {
           const settings = yield* readSettings([
@@ -1717,22 +1725,43 @@ const make = Effect.gen(function* () {
             ...args,
             "rev-parse",
             "--show-object-format",
+            "--is-shallow-repository",
             ...(table ? ["--show-ref-format"] : []),
           ]);
-          const [hash, backend] = format.stdout.trim().split(/\r?\n/);
+          const [hash, depthLimited, backend] = format.stdout.trim().split(/\r?\n/);
           if (
             format.stdoutTruncated ||
             format.stderrTruncated ||
             (hash !== "sha1" && hash !== "sha256") ||
+            (depthLimited !== "true" && depthLimited !== "false") ||
             (table && backend !== "reftable")
           )
             return { reason: "submodule storage format could not be verified" };
+          let shallowBranch: string | undefined;
+          if (shallow || depthLimited === "true") {
+            const target = yield* git.execute({
+              operation: "StorageCleanup.submoduleDefaultBranch",
+              cwd,
+              args: [...args, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+              allowNonZeroExit: true,
+            });
+            if (
+              target.exitCode > 1 ||
+              target.stdoutTruncated ||
+              target.stderrTruncated ||
+              target.stderr.trim()
+            )
+              return { reason: "submodule default branch could not be verified" };
+            if (target.exitCode === 0)
+              shallowBranch = /^refs\/remotes\/origin\/(.+)$/.exec(target.stdout.trim())?.[1];
+          }
           const reason =
             (yield* localAdministrationReason(directory, settings, {
               url,
               children,
               local,
               table,
+              shallowBranch,
               sha256: hash === "sha256",
               matchesWorktree: (value) =>
                 pathKey(path.resolve(directory, value)) === pathKey(checkout),
@@ -1750,7 +1779,12 @@ const make = Effect.gen(function* () {
             const found = pendingRepos.get(key);
             if (!found) continue;
             pendingRepos.delete(key);
-            checks.push({ directory: found, checkout: target, url: child.url });
+            checks.push({
+              directory: found,
+              checkout: target,
+              url: child.url,
+              shallow: child.shallow,
+            });
           }
         }
       }
@@ -2191,7 +2225,16 @@ const make = Effect.gen(function* () {
       generation,
       head,
       action,
-      hold: hold ?? manualHold,
+      // A previous sweep's refusal explains the last result, but never prevents another attempt.
+      hold:
+        hold ??
+        manualHold ??
+        (loaded &&
+        row?.projectId === thread.projectId &&
+        row.branch === branch &&
+        row.lastKnownHeadSha === head
+          ? row.holdReason
+          : null),
       hasBackup: !!owned?.savedFiles,
     };
     return { entry, hold, unloadable, live, owned, row };
@@ -4927,18 +4970,7 @@ const make = Effect.gen(function* () {
                   ),
               ),
             catch: (cause) => new IdleInstallReleaseError({ cause }),
-          }).pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("Could not verify an independent offline installation", {
-                threadId: thread.id,
-                worktreePath,
-                cause: error.cause,
-              }).pipe(
-                Effect.andThen(queueError("Could not verify an independent offline installation.")),
-              ),
-            ),
-            Effect.uninterruptible,
-          );
+          }).pipe(Effect.uninterruptible);
         }).pipe(Effect.scoped, HostResources.withWorkspaceDiskReservation),
       ),
     );
@@ -5024,22 +5056,25 @@ const make = Effect.gen(function* () {
           true,
         ).pipe(
           Effect.tapError((error) =>
+            persistHold(candidate, live?.head ?? entry.head, error.message),
+          ),
+          Effect.tapError(() =>
             releaseUnusedInstall(candidate, entry.generation).pipe(
-              Effect.tap((released) =>
-                released
-                  ? Effect.logInfo(
-                      "Preserved the checkout with an offline copy of its dependencies",
-                      { threadId: thread.id },
-                    )
-                  : Effect.void,
-              ),
-              Effect.andThen(
-                persistHold(
-                  candidate,
-                  live?.head ?? entry.head,
-                  isQueueError(error) ? error.message : "Could not verify worktree ownership.",
-                ),
-              ),
+              Effect.matchEffect({
+                onFailure: (cause) =>
+                  Effect.logWarning("Could not verify an independent offline installation", {
+                    threadId: thread.id,
+                    worktreePath,
+                    cause,
+                  }),
+                onSuccess: (released) =>
+                  released
+                    ? Effect.logInfo(
+                        "Preserved the checkout with an offline copy of its dependencies",
+                        { threadId: thread.id },
+                      )
+                    : Effect.void,
+              }),
             ),
           ),
         );
