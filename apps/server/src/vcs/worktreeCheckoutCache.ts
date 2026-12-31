@@ -505,7 +505,8 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
 
   /**
    * Creates the worktree from the cache. False means nothing was created and the caller should
-   * run `git worktree add`; any partial worktree has been removed again.
+   * run `git worktree add`; any partial worktree has been removed again. `register` is the
+   * caller's own `git worktree add --no-checkout`; its failure passes through to the caller.
    */
   const create = Effect.fn("WorktreeCheckoutCache.create")(function* (input: {
     readonly cwd: string;
@@ -513,6 +514,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     readonly refName: string;
     readonly checkoutWorkers: string;
     readonly lockReason?: string | undefined;
+    readonly register: Effect.Effect<unknown, GitCommandError>;
   }) {
     if (!(yield* gitSupported)) return false;
     const worktreePath = path.resolve(input.cwd, input.worktreePath);
@@ -632,16 +634,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     // Registration and the rollback that undoes it can't be separated by an interruption.
     const target = yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const registered = yield* git("register", input.cwd, [
-          "worktree",
-          "add",
-          "--no-checkout",
-          ...(input.lockReason ? ["--lock", "--reason", input.lockReason] : []),
-          "--",
-          worktreePath,
-          input.refName,
-        ]);
-        if (registered === null) return null;
+        yield* input.register;
         return yield* restore(populate).pipe(
           Effect.catch((cause) =>
             Effect.logWarning("worktree checkout cache failed; using git worktree add", {
