@@ -5744,6 +5744,23 @@ it.effect.each(["helper", "own command", "command of another chat"] as const)(
         })}`;
         yield* expectKept("settled with a pending effect");
         yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE effect_id = 'resume'`;
+        for (const [sibling, payload] of [
+          ["helper", {}],
+          ["command", { command: { ...command, cwd: "/elsewhere" } }],
+        ] as const)
+          for (const [status, delivery] of [
+            ["completed", "pending"],
+            ["failed", "claimed"],
+            ["running", null],
+          ] as const) {
+            yield* sql`INSERT INTO orchestration_v2_projection_subagents
+              (subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, completed_at, updated_at,
+               payload_json, completion_delivery_state)
+              VALUES ('sibling', ${holderId}, 'spawner', 'root', 'test', 'app_owned', ${status},
+                ${status === "running" ? null : cutAt}, ${cutAt}, ${JSON.stringify(payload)}, ${delivery})`;
+            yield* expectKept(`settled with another ${sibling} ${status}, delivery ${delivery}`);
+            yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'sibling'`;
+          }
 
         const entry = yield* release;
         expect(entry?.outcome, entry?.reason).toBe("removed");
@@ -5817,7 +5834,7 @@ it.effect.each(["failed", "cancelled", "interrupted"] as const)(
         }
         fixture.setThreads([{ ...settled, ...open }]);
         expect((yield* release)?.reason).toBe(
-          `Last run ended ${status} and its thread is not settled`,
+          `Last run ended ${status} and its thread was not settled as finished after it`,
         );
 
         fixture.setThreads([settled]);
@@ -5836,6 +5853,92 @@ it.effect.each(["failed", "cancelled", "interrupted"] as const)(
         yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE effect_id = 'restart'`;
 
         const entry = yield* release;
+        expect(entry?.outcome, entry?.reason).toBe("removed");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.effect.each(["fork", "subagent"] as const)(
+  "a settled chat does not finish the cut-off run of a chat that shares its checkout (%s)",
+  (relationshipToParent) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerRunId = RunId.make("root-run");
+        const childRunId = RunId.make("child-run");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: ownerRunId,
+          latestRunCompletedAt: at(-DAY_MS),
+          settledOverride: "settled",
+          settledReason: "agent",
+          settledAt: at(-DAY_MS),
+        });
+        const child = {
+          ...owner,
+          id: ThreadId.make("child"),
+          latestRunId: childRunId,
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          settledOverride: null,
+          settledReason: null,
+          settledAt: null,
+          lineage: {
+            ...owner.lineage,
+            parentThreadId: owner.id,
+            relationshipToParent,
+            sideChat: relationshipToParent === "fork",
+          },
+        };
+        const recordParentRead = yield* seedDelegateResult(sql, {
+          childId: child.id,
+          childRunId,
+          parentId: owner.id,
+          observerRunId: ownerRunId,
+        });
+        yield* recordParentRead;
+        fixture.setThreads([child, owner]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: ownerRunId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const queued = yield* decodeReleaseRequest(
+          (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+        );
+        yield* fixture.ownershipStore.queueRelease({
+          request: {
+            ...queued,
+            family: [child, owner].map((member) => ({
+              threadId: member.id,
+              runId: member.latestRunId!,
+              projectId: member.projectId,
+              lineage: member.lineage,
+            })),
+          },
+        });
+        for (const status of ["failed", "cancelled", "interrupted"] as const) {
+          yield* sql`UPDATE orchestration_v2_projection_runs SET status = ${status} WHERE run_id = ${childRunId}`;
+          yield* sql`UPDATE orchestration_v2_projection_subagents SET status = ${status}`;
+          // A usage limit with no reset time and no work done moves to another account by itself.
+          const limited = { lastErrorClass: "usage_limit", latestRunWorkDone: false } as const;
+          fixture.setThreads([{ ...child, status, ...(status === "failed" && limited) }, owner]);
+          expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: `Last run ended ${status} and its thread was not settled as finished after it`,
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        }
+        const settledAt = { settledOverride: "settled", settledAt: at(-DAY_MS) } as const;
+        fixture.setThreads([{ ...child, status: "interrupted", ...settledAt }, owner]);
+        const entry = (yield* fixture.service.runNow).entries[0];
         expect(entry?.outcome, entry?.reason).toBe("removed");
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
       }).pipe(Effect.provide(sqliteWithOwnershipLayer)),

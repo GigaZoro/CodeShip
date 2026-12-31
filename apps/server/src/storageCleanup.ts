@@ -403,13 +403,13 @@ function latestRunEnded(thread: OrchestrationV2ThreadShell) {
   );
 }
 
-// A cut-off run may be retried while its chat is open. Settling the chat afterwards closes it.
-function latestRunFinished(
-  thread: OrchestrationV2ThreadShell,
-  owner: Parameters<typeof familyMemberSettled>[1] = thread,
-) {
+// A cut-off run may be retried until its own chat is settled after it: recovery asks neither the
+// chat above it nor whether the checkout is shared. A parked chat runs again.
+function latestRunFinished(thread: OrchestrationV2ThreadShell) {
   return (
-    latestRunEnded(thread) && (thread.status === "completed" || familyMemberSettled(thread, owner))
+    latestRunEnded(thread) &&
+    (thread.status === "completed" ||
+      (thread.settledReason !== "parked" && familyMemberSettled(thread, thread)))
   );
 }
 
@@ -514,8 +514,8 @@ interface TaskResultCandidate {
 
 // A delivery decided by a cancel, Stop, archive or delete needs no reader, even when its wake was sent.
 // One whose spawning run is gone was dropped undecided, so a completed parent run must still read it.
-// Settling a chat closes the results it already had: it never runs again to finish a read that was
-// cut off, and a reopened chat still has the text. A parked chat does run again, so its results wait.
+// Settling a chat closes the results it already had: it never runs again to finish a cut-off read. A
+// parked chat does run again, and so does one with another result on its way, so their results wait.
 const taskRequiresResultCheck = (sql: SqlClient.SqlClient) => sql`
   NOT (
     t.status IN ('completed','failed','cancelled','interrupted')
@@ -540,6 +540,18 @@ const taskRequiresResultCheck = (sql: SqlClient.SqlClient) => sql`
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox effect
           WHERE effect.thread_id = holder.thread_id AND effect.status IN ('pending','running')
+        )
+        -- Two checks, because each can then use an index. One OR reads every task of the chat again for each result.
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_subagents unfinished
+          WHERE unfinished.thread_id = holder.thread_id AND unfinished.origin = 'app_owned'
+            AND unfinished.status IN ('pending','running','waiting','idle')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_subagents undelivered
+          WHERE undelivered.thread_id = holder.thread_id AND undelivered.origin = 'app_owned'
+            AND undelivered.status IN ('completed','failed','cancelled','interrupted')
+            AND undelivered.completion_delivery_state IN ('pending','claimed')
         )
     ))
   )
@@ -1957,7 +1969,6 @@ const make = Effect.gen(function* () {
 
   const deliveryHold = Effect.fn("StorageCleanup.deliveryHold")(function* (
     shell: OrchestrationV2ThreadShell,
-    owner: Parameters<typeof familyMemberSettled>[1],
     request: ReleaseRequest,
   ) {
     if (
@@ -1972,8 +1983,8 @@ const make = Effect.gen(function* () {
       shell.pullRequests?.some((link) => link.watch !== undefined)
     )
       return "requested run has unfinished work or was superseded";
-    if (!latestRunFinished(shell, owner))
-      return `last run ended ${shell.status} and its thread is not settled`;
+    if (!latestRunFinished(shell))
+      return `last run ended ${shell.status} and its thread was not settled as finished after it`;
     if (request.family) {
       const changed = yield* sql`
         SELECT 1 WHERE NOT EXISTS (
@@ -3121,7 +3132,7 @@ const make = Effect.gen(function* () {
                       ? (family?.find((member) => member.threadId === parent.id)?.runId ?? null)
                       : null,
                   )
-                : yield* deliveryHold(current, thread, {
+                : yield* deliveryHold(current, {
                     ...release.request,
                     runId: approved?.runId ?? release.request.runId,
                   });

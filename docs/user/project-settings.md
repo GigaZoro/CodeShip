@@ -845,9 +845,12 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
-A run that failed, was cancelled or was interrupted may still be retried while its chat is
-open, so the command refuses to release its checkout. Settle the chat first. The run then
-counts as finished, and every other check still applies.
+A run that failed, was cancelled or was interrupted may still be retried until its own chat
+is settled after it, so the command refuses to release its checkout and names the chat. Settle
+that chat first, also when it only shares the checkout. If it is parked or was settled before the
+run ended, un-settle it and settle it again. The run then counts as finished, and every other
+check still applies. A helper that another machine started needs a completed run, because that
+machine confirms nothing else.
 
 Run `t3 thread release-queue` on the server machine to see pending requests and their last
 known hold reasons. Requests pending for at least 24 hours are marked stale. Use `--json`

@@ -2988,6 +2988,24 @@ const decodeReleaseMemberLineage = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadLineage),
 );
 
+// Settling a settled thread again keeps its date and its reason.
+const settleAgain = "Un-settle it, settle it as finished";
+const cutOffAdvice: Readonly<Record<string, string>> = {
+  open: "is not settled. Settle it",
+  early: `was settled before that. ${settleAgain}`,
+  parked: `is parked, so it runs again. ${settleAgain}`,
+};
+
+/** Why the server would keep the checkout for a member's cut-off run until someone acts, or null. */
+const cutOffHold = (row: Record<string, unknown>) => {
+  const linked = row.linkedOwner === 1;
+  if (row.cutOff === null || (row.settlement === "after" && !linked)) return null;
+  const ended = `The last run of thread ${String(row.threadId)} ended ${String(row.cutOff)}, and the`;
+  return linked
+    ? `${ended} environment that started the thread confirms only a completed run. Continue the thread until a run completes, then release the checkout again.`
+    : `${ended} thread ${cutOffAdvice[String(row.settlement)]}, then release the checkout again.`;
+};
+
 const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   database: string,
   cwd: string,
@@ -3002,7 +3020,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
       cwd,
       detail,
     });
-  const { rows, nativeSubagents, cutOff } = yield* Effect.acquireUseRelease(
+  const { rows, nativeSubagents } = yield* Effect.acquireUseRelease(
     Effect.try({
       try: () => new NodeSqlite.DatabaseSync(database, { readOnly: true }),
       catch: releaseIoError("open database", database),
@@ -3041,21 +3059,6 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
         const matchingPaths = yield* encodeCheckoutPaths(
           matches.filter((spelling) => spelling !== null),
         );
-        // A run that was cut off can still be retried until its thread is settled, so the server
-        // would hold this request for as long as the thread stays open.
-        const cutOff = yield* Effect.try({
-          try: () =>
-            db
-              .prepare(`
-        SELECT r.status FROM orchestration_v2_projection_runs r
-        JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
-        WHERE r.run_id = ? AND r.thread_id = ? AND r.status IN ('failed','cancelled','interrupted')
-          AND NOT coalesce(json_extract(t.payload_json, '$.settledOverride') = 'settled'
-            AND julianday(json_extract(t.payload_json, '$.settledAt')) >= julianday(r.completed_at), 0)
-      `)
-              .get(runId, threadId),
-          catch: releaseIoError("read requested run", database),
-        });
         const rows = yield* Effect.try({
           try: () =>
             db
@@ -3063,10 +3066,17 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
         SELECT t.thread_id AS threadId, t.project_id AS projectId,
           json_extract(t.payload_json, '$.lineage') AS lineage,
           json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL AS linkedOwner,
-          json_extract(t.payload_json, '$.branch') AS branch,
-          (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
-           ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
-        FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL
+          json_extract(t.payload_json, '$.branch') AS branch, latest.run_id AS runId,
+          CASE WHEN latest.status IN ('failed','cancelled','interrupted') THEN latest.status END AS cutOff,
+          CASE WHEN json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled' THEN 'open'
+            WHEN json_extract(t.payload_json, '$.settledReason') IS 'parked' THEN 'parked'
+            WHEN julianday(json_extract(t.payload_json, '$.settledAt')) >= julianday(latest.completed_at)
+              THEN 'after' ELSE 'early' END AS settlement
+        FROM orchestration_v2_projection_threads t
+        LEFT JOIN orchestration_v2_projection_runs latest ON latest.run_id = (
+          SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
+          ORDER BY ordinal DESC, run_id DESC LIMIT 1)
+        WHERE t.deleted_at IS NULL
           AND json_extract(t.payload_json, '$.worktreePath') IN (SELECT value FROM json_each(?))
         ORDER BY t.thread_id
       `)
@@ -3092,23 +3102,19 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
             nativeSubagents.set(childId, subagentRows);
           }
         }
-        return { rows, nativeSubagents, cutOff };
+        return { rows, nativeSubagents };
       }),
     (db) => Effect.sync(() => db.close()),
   );
   if (rows.length === 0)
     return yield* hold("No thread in this server owns the requested checkout.");
   const linkedOwner = rows.some((row) => row.linkedOwner === 1);
-  const unsettled = cutOff
-    ? hold(
-        `This run ended ${String(cutOff.status)} and its thread is not settled. Settle the thread, then release the checkout again.`,
-      )
-    : null;
+  const cutOff = rows.map(cutOffHold).find((detail) => detail !== null);
   if (rows.length === 1) {
     const sole = rows[0]!;
     if (sole.threadId !== threadId || sole.runId !== runId || sole.branch !== branch)
       return yield* hold("Only the current owner can release its checkout and run.");
-    if (unsettled) return yield* unsettled;
+    if (cutOff) return yield* hold(cutOff);
     return { family: undefined, linkedOwner };
   }
   const membersById = new Map(rows.map((row) => [row.threadId, row]));
@@ -3169,7 +3175,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   ) {
     return yield* hold("Only the root of the exact checkout family can release its current run.");
   }
-  if (unsettled) return yield* unsettled;
+  if (cutOff) return yield* hold(cutOff);
   return { family, linkedOwner };
 });
 
