@@ -35,6 +35,7 @@ import { verifyCopies, verifySavedPair, type SavedCopy } from "../workspace/work
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
 import { gitObjectIdPattern, type ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
+import { isSharedIndex } from "./gitAdministration.ts";
 import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
 
 const INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
@@ -105,12 +106,19 @@ export const maxWorktreeMetadataBytes = 4 * 1024 * 1024;
 const sameEntry = (left: NodeFS.BigIntStats, right: NodeFS.BigIntStats) =>
   sameSetupFile(left, right) && left.mtimeNs === right.mtimeNs;
 
-const sameFolder = (left: NodeFS.BigIntStats, right: NodeFS.BigIntStats) =>
+const sameIdentity = (left: NodeFS.BigIntStats, right: NodeFS.BigIntStats) =>
   left.dev === right.dev && left.ino === right.ino && left.mode === right.mode;
 
 // An open file can stay unchanged while Git replaces its directory or the path to it.
 export class WorktreeMetadata {
   readonly #observed = new Map<string, NodeFS.BigIntStats>();
+  readonly #sharedIndexes = new Set<string>();
+
+  async observeSharedIndex(file: string) {
+    if (!(await this.observe(file, "file")) || !(await intactSharedIndex(file))) return false;
+    this.#sharedIndexes.add(file);
+    return true;
+  }
 
   async observe(path: string, kind: "file" | "directory") {
     const stat = await NodeFSP.lstat(path, { bigint: true });
@@ -151,7 +159,7 @@ export class WorktreeMetadata {
         offset !== expected ||
         !sameEntry(await handle.stat({ bigint: true }), before) ||
         !sameEntry(await NodeFSP.lstat(file, { bigint: true }), before) ||
-        !sameFolder(await NodeFSP.lstat(parent, { bigint: true }), this.#observed.get(parent)!)
+        !sameIdentity(await NodeFSP.lstat(parent, { bigint: true }), this.#observed.get(parent)!)
       )
         return { kind: "not-regular" } as const;
       return { kind: "ok", bytes: buffer.subarray(0, expected) } as const;
@@ -162,10 +170,39 @@ export class WorktreeMetadata {
 
   async unchanged() {
     for (const [file, before] of this.#observed) {
-      if (!sameEntry(await NodeFSP.lstat(file, { bigint: true }), before)) return false;
+      const now = await NodeFSP.lstat(file, { bigint: true });
+      if (sameEntry(now, before)) continue;
+      if (
+        !this.#sharedIndexes.has(file) ||
+        !sameIdentity(now, before) ||
+        now.size !== before.size ||
+        !(await intactSharedIndex(file))
+      )
+        return false;
     }
     return true;
   }
+}
+
+/** A shared index ends in the same checksum Git used to name it. Reading it can touch both timestamps. */
+export async function intactSharedIndex(file: string) {
+  const name = NodePath.basename(file);
+  if (!isSharedIndex(name)) return false;
+  const read = await new WorktreeMetadata().readRegularMetadataFile(file, INDEX_LIST_MAX_BYTES);
+  if (read.kind !== "ok") return false;
+  const expected = name.slice("sharedindex.".length);
+  const end = read.bytes.length - expected.length / 2;
+  if (
+    end < 12 ||
+    read.bytes.toString("latin1", 0, 4) !== "DIRC" ||
+    read.bytes.toString("hex", end) !== expected
+  )
+    return false;
+  return (
+    NodeCrypto.createHash(expected.length === 40 ? "sha1" : "sha256")
+      .update(read.bytes.subarray(0, end))
+      .digest("hex") === expected
+  );
 }
 
 export function readWorktreeTips(bytes: Buffer, name: string) {
@@ -280,7 +317,10 @@ export const missingWorktreeRegistration = (common: string, target: string) =>
             if ((await NodeFSP.readdir(path)).some((log) => log !== "HEAD")) return null;
             path = NodePath.join(path, "HEAD");
           } else if (!item.isFile()) return null;
-          else if (["HEAD", "gitdir", "commondir", "index", setupProofName].includes(name)) {
+          else if (!windowsSetupHost && isSharedIndex(name)) {
+            if (!(await metadata.observeSharedIndex(path))) return null;
+            continue;
+          } else if (["HEAD", "gitdir", "commondir", "index", setupProofName].includes(name)) {
             if (!(await metadata.observe(path, "file"))) return null;
             continue;
           } else if (

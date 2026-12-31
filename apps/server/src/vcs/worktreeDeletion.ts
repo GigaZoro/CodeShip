@@ -27,6 +27,7 @@ import {
   SPARSE_SETTING,
   unfinishedOperationReason,
 } from "./gitAdministration.ts";
+import { intactSharedIndex } from "./worktreeRemoval.ts";
 
 // Removes a worktree nobody is watching. What decides that a file may go is read after the listing, so
 // comparing the moved folders with the list covers it too. A record written before the first move lets
@@ -115,8 +116,7 @@ interface Entry {
   readonly readOnly: boolean;
   /** Only an install explains this file, and the next setup makes it again. */
   rebuildable: boolean;
-  /** Git sets the times of this file when it only reads it. */
-  touchedByReads: boolean;
+  sharedIndex: boolean;
 }
 /** Every entry by its path in the folder, `""` for the folder itself. Parents come first. */
 type Inventory = ReadonlyMap<string, Entry>;
@@ -146,7 +146,7 @@ const entryOf = (relative: string, stat: NodeFS.BigIntStats): Entry => ({
   nlink: stat.nlink,
   readOnly: stat.isDirectory() && (stat.mode & 0o200n) === 0n,
   rebuildable: false,
-  touchedByReads: false,
+  sharedIndex: false,
 });
 const look = async (root: string, relative: string) => {
   const stat = await lstat(NodePath.join(root, relative)).catch(absent);
@@ -162,15 +162,17 @@ const unchanged = (before: Entry, now: Entry | undefined) =>
   now !== undefined &&
   now.stamp === before.stamp &&
   (before.directory ||
-    before.touchedByReads ||
+    before.sharedIndex ||
     (now.mtimeNs === before.mtimeNs &&
       (now.ctimeNs === before.ctimeNs ||
         now.nlink !== before.nlink ||
         (before.rebuildable && now.nlink > 1n))));
 
-/** For an entry of a folder that belongs to Git. */
-const markGitFile = (entry: Entry) => {
-  entry.touchedByReads = isSharedIndex(NodePath.posix.basename(entry.relative));
+const verifySharedIndexes = async (root: string, listed: Inventory) => {
+  for (const entry of listed.values()) {
+    if (entry.sharedIndex && !(await intactSharedIndex(NodePath.join(root, entry.relative))))
+      throw entryChanged(entry.relative);
+  }
 };
 
 /** Settles only when no task is running any more, so nothing moves back under a running one. */
@@ -260,6 +262,7 @@ const compare = async (
     const before = expected.get(now.relative);
     if (!before || !unchanged(before, now)) throw entryChanged(shownAs(now.relative));
   });
+  await verifySharedIndexes(root, expected);
   if (found.size === expected.size) return;
   for (const relative of expected.keys())
     if (!found.has(relative)) throw entryChanged(shownAs(relative));
@@ -413,9 +416,12 @@ const requireNoPrivateData = Effect.fnUntraced(function* (
   const isShared = yield* settled(
     async () => (await lstat(NodePath.join(common, settings)).catch(absent)) !== undefined,
   );
-  const shared = new Set(isShared ? yield* settingsOf(common) : []);
-  const missing = own.find((setting) => !shared.has(setting));
-  if (missing !== undefined) return yield* only("settings", nameOf(missing));
+  const shared = Map.groupBy(isShared ? yield* settingsOf(common) : [], nameOf);
+  for (const [name, values] of Map.groupBy(own, nameOf)) {
+    const expected = shared.get(name);
+    if (expected?.length !== values.length || values.some((value, i) => value !== expected[i]))
+      return yield* only("settings", name);
+  }
 });
 
 /** Tracked names by the path they have in the checkout, and the submodules that have files. */
@@ -474,7 +480,12 @@ const explainEntries = (
   for (const entry of entries.values()) {
     const { relative } = entry;
     if (metadata.has(parentOf(relative))) metadata.add(relative);
-    if (metadata.has(relative)) markGitFile(entry);
+    if (
+      metadata.has(relative) &&
+      isSharedIndex(NodePath.posix.basename(relative)) &&
+      entries.has(within(parentOf(relative), "HEAD"))
+    )
+      entry.sharedIndex = true;
     // A folder goes only once it is empty, and a link holds no data of its own.
     if (entry.directory || entry.link) continue;
     if (metadata.has(relative) || saved.has(relative) || setupResults.has(relative)) continue;
@@ -528,7 +539,11 @@ const deleteListed = async (
       if (!(await isSameFolder(directory ? relative : parentOf(relative)))) return;
       if (!(await mayGo(relative))) return;
       if (directory) await NodeFSP.rmdir(target);
-      else if (unchanged(entry, await look(folder, relative))) await unlink(target);
+      else if (
+        unchanged(entry, await look(folder, relative)) &&
+        (!entry.sharedIndex || (await intactSharedIndex(target)))
+      )
+        await unlink(target);
     } catch (error) {
       if (errorCode(error) !== "ENOTEMPTY" && errorCode(error) !== "EEXIST") failures.push(error);
     }
@@ -800,7 +815,10 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
     const metadataEntries = yield* settled((signal) =>
       listEntries(metadata, signal, (entry) => {
         refuseReadOnly(inMetadata)(entry);
-        markGitFile(entry);
+        entry.sharedIndex =
+          isSharedIndex(entry.relative) ||
+          (entry.relative.startsWith("modules/") &&
+            isSharedIndex(NodePath.posix.basename(entry.relative)));
       }),
     );
     yield* requireRegistration(input, root, folders, metadataEntries);
@@ -818,7 +836,10 @@ export const prepareUnattendedRemoval = Effect.fn("WorktreeDeletion.prepareUnatt
         ),
       );
       const explained = new Set([...tracked, ...backedUp.keys()]);
-      return { backedUp, installs: explainEntries(entries, explained, submodules) };
+      const installs = explainEntries(entries, explained, submodules);
+      await verifySharedIndexes(root, entries);
+      await verifySharedIndexes(metadata, metadataEntries);
+      return { backedUp, installs };
     });
 
     const id = NodeCrypto.randomBytes(4).toString("hex");
