@@ -64,11 +64,13 @@ describe("cachedTestTasks", () => {
         "apps/server/src/cli/triage.test.ts",
         "apps/server/src/cli/update.test.ts",
         "apps/server/src/commandRunner/CommandRunner.test.ts",
+        "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
         "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
         "apps/server/src/preview/PortScanner.test.ts",
         "apps/server/src/process/WorkerProcessSpawner.test.ts",
         "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
         "apps/server/src/server.test.ts",
+        "packages/provider-core/src/server/threadGitTrace.test.ts",
         "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
         "packages/shared/src/processGroup.test.ts",
         "scripts/release-desktop-workflow.test.ts",
@@ -77,7 +79,7 @@ describe("cachedTestTasks", () => {
       const runs = tasks["test-cache"]!.dependsOn!.map((key) => tasks[key]!);
 
       expect(runs.filter(({ cache }) => cache === false)).toHaveLength(
-        platform === "darwin" ? 10 : platform === "linux" ? 1 : 0,
+        platform === "darwin" ? 12 : platform === "linux" ? 1 : 0,
       );
       for (const file of files) {
         const run = runs.find(({ command }) => command.includes(NodePath.basename(file)));
