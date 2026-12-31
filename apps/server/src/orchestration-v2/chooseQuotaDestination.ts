@@ -4,7 +4,8 @@ import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import {
   type AutoRouteExclusion,
   ModelSelection,
-  type AutoRoutingConstraints,
+  statesAutoTier,
+  type AutoRouteConstraints,
 } from "@t3tools/contracts/modelSelection";
 import { type AutoRouteDecision, AutoRouteRefusal } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -38,9 +39,9 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import {
   allowsProfile,
-  asksForTier,
   type AutoContinuationWay,
   autoDiagnosticModel,
+  autoEffortTier,
   autoFundingEvidence,
   automaticAccountEligibility,
   type AutoQuotaCandidateContext,
@@ -108,7 +109,7 @@ interface DestinationOptions {
   readonly requiredOptions?: ModelSelection["options"];
   /** The ways to go on with a started chat, best first, instead of `requiredOptions`. */
   readonly continuation?: (provider: ServerProvider) => ReadonlyArray<AutoContinuationWay>;
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly routingConstraints?: AutoRouteConstraints | undefined;
 }
 
 const workSeries = (workClass: string, role?: DelegatedTaskRole | null) =>
@@ -234,6 +235,7 @@ function selectionsForSeat(
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
   includeTierAlternatives = false,
+  effortTier = autoEffortTier(undefined, seat?.role),
   /** Models to find the choices of as if their funding were proven. */
   supposedlyFunded?: ReadonlySet<string>,
 ) {
@@ -282,6 +284,7 @@ function selectionsForSeat(
           funded,
           options,
           includeTierAlternatives,
+          effortTier,
         ))
           append(profile);
         continue;
@@ -300,7 +303,13 @@ function selectionsForSeat(
       if (!supportsNativeAutoOptions(model, options)) continue;
       const defaults =
         model.slug === base?.model
-          ? resolveQuotaAwareAutoProfiles(account, (slug) => slug === model.slug)[0]?.options
+          ? resolveQuotaAwareAutoProfiles(
+              account,
+              (slug) => slug === model.slug,
+              [],
+              false,
+              effortTier,
+            )[0]?.options
           : undefined;
       const merged = new Map((defaults ?? []).map((o) => [o.id, o]));
       for (const option of options) merged.set(option.id, option);
@@ -523,7 +532,7 @@ function vendorFamilyOfDriver(driver: string, modelSlug?: string | null | undefi
 }
 
 function excludedVendorFamilies(
-  constraints: AutoRoutingConstraints | undefined,
+  constraints: AutoRouteConstraints | undefined,
 ): ReadonlySet<string> {
   if (constraints?.excludeVendorFamily === undefined) return new Set();
   const values =
@@ -542,7 +551,7 @@ function excludedVendorFamilies(
 
 /** Whether `constraints` exclude the vendor family of `model` on `driver`. */
 export function excludesQuotaVendor(
-  constraints: AutoRoutingConstraints | undefined,
+  constraints: AutoRouteConstraints | undefined,
   driver: ServerProvider["driver"],
   model: string,
 ): boolean {
@@ -619,6 +628,7 @@ function requestSelections(
   context: AutoQuotaCandidateContext,
   seat: ProviderWorkflowParticipant | undefined,
   options: DestinationOptions,
+  role: DelegatedTaskRole | undefined,
   supposedlyFunded?: ReadonlySet<string>,
 ) {
   const providers = new Map(context.providers.map((p) => [p.instanceId, p]));
@@ -626,7 +636,8 @@ function requestSelections(
     context,
     seat,
     options.requiredOptions,
-    asksForTier(options.routingConstraints),
+    statesAutoTier(options.routingConstraints),
+    autoEffortTier(options.routingConstraints, role),
     supposedlyFunded,
   ).filter((selection) => allowsProfile(options, providers.get(selection.instanceId)!, selection));
 }
@@ -783,7 +794,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       version: quotaAwareAutoModelVersion(model),
     };
   };
-  const currentSelections = requestSelections(context, seat, options);
+  const currentSelections = requestSelections(context, seat, options, role);
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
     : [{ id: "prospective" }];
@@ -1080,6 +1091,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       { ...context, providers: [provider], executableInstanceIds: new Set([instanceId]) },
       seat,
       options,
+      role,
       supposedlyFunded,
     ).filter((selection) => seatRank(entitlement, selection) !== null);
   };

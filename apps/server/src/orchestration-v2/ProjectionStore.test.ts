@@ -22,7 +22,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
-import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRouteConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   isListedThreadLineage,
@@ -13456,10 +13456,12 @@ it.layer(layerTest, { buildPerTest: true })("ProjectionStoreV2", (it) => {
       const [first, later] = [runs[0]!, runs[1]!];
       const routeRun = (
         run: OrchestrationV2Run,
-        routingConstraints: AutoRoutingConstraints | undefined,
+        routingConstraints: AutoRouteConstraints | undefined,
       ) =>
         store.apply({
-          id: EventId.make(`event:${suffix}:${run.id}:${routingConstraints?.capabilityTier}`),
+          id: EventId.make(
+            `event:${suffix}:${run.id}:${run.status}:${run.startedAt}:${Object.values(routingConstraints ?? {})}`,
+          ),
           type: "run.updated",
           threadId,
           occurredAt: now,
@@ -13510,6 +13512,19 @@ it.layer(layerTest, { buildPerTest: true })("ProjectionStoreV2", (it) => {
       });
       assert.deepEqual((yield* limited)?.routingConstraints, asked);
 
+      // A person's harder message raised the chat, so every later turn keeps that tier.
+      const raised = { turnTier: "frontier" } as const;
+      yield* routeRun(later, raised);
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId), raised);
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId, first.id), asked);
+      // One that still waits, or was removed before it started, applies to its own message only.
+      for (const status of ["queued", "cancelled"] as const) {
+        yield* routeRun({ ...later, status, startedAt: null }, raised);
+        assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId), asked);
+        assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId, later.id), raised);
+      }
+      yield* routeRun({ ...later, status: "cancelled", startedAt: now }, raised);
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId), raised);
       yield* routeRun(later, { capabilityTier: "deep" });
       assert.deepEqual((yield* limited)?.routingConstraints, { capabilityTier: "deep" });
       assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId), asked);

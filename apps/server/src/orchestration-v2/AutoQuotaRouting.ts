@@ -5,7 +5,8 @@ import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import {
   AutoRouteExclusion,
   hasVendorExclusions,
-  type AutoRoutingConstraints,
+  statesAutoTier,
+  type AutoRouteConstraints,
   type ModelSelection,
   type QuotaProfileBinding,
 } from "@t3tools/contracts/modelSelection";
@@ -20,6 +21,7 @@ import type {
 } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettingsError } from "@t3tools/contracts/settings";
+import { pickedModelOptions } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -115,7 +117,7 @@ export interface QuotaDestinationRequest {
   readonly requiredOptions?: ModelSelection["options"];
   /** The ways to go on with a started chat, instead of `requiredOptions`. */
   readonly continuation?: ReturnType<typeof AccountRouting.autoContinuationWays>;
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly routingConstraints?: AutoRouteConstraints | undefined;
   readonly role?: DelegatedTaskRole;
   readonly runtimeMode?: RuntimeMode;
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
@@ -139,6 +141,16 @@ export function assignmentQuotaRequirements(
       (!accepts || accepts(provider, selection)),
   };
 }
+
+/** Drops options nobody picked. A linked seat must match its accepted profile exactly, so it keeps all. */
+const withPickedOptions = <
+  Request extends Pick<QuotaDestinationRequest, "linkedSeat" | "requiredOptions">,
+>(
+  request: Request,
+): Request =>
+  request.linkedSeat
+    ? request
+    : { ...request, requiredOptions: pickedModelOptions(request.requiredOptions) };
 
 export function describeAutoRouteExclusions(exclusions: readonly AutoRouteExclusion[] | undefined) {
   if (!exclusions?.length) return "";
@@ -242,7 +254,11 @@ export const layer = Layer.effect(
             : input.accepts,
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
           ...(input.continuation === undefined ? {} : { continuation: input.continuation }),
-          includeTierAlternatives: AccountRouting.asksForTier(input.routingConstraints),
+          effortTier: AccountRouting.autoEffortTier(
+            input.routingConstraints,
+            input.role ?? input.linkedSeat?.participant.role,
+          ),
+          includeTierAlternatives: statesAutoTier(input.routingConstraints),
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
           ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
           cachedOnly,
@@ -293,7 +309,8 @@ export const layer = Layer.effect(
     );
     return {
       withAdmission: gate.withPermit,
-      availability: Effect.fn("AutoQuotaRouting.availability")(function* (input) {
+      availability: Effect.fn("AutoQuotaRouting.availability")(function* (request) {
+        const input = withPickedOptions(request);
         const { context, chosen } = yield* candidates(input, input.cachedOnly === true);
         if (chosen.kind === "selected")
           return {
@@ -331,7 +348,8 @@ export const layer = Layer.effect(
             }
           : unavailable;
       }),
-      select: Effect.fn("AutoQuotaRouting.select")(function* (input) {
+      select: Effect.fn("AutoQuotaRouting.select")(function* (request) {
+        const input = withPickedOptions(request);
         const chosen = yield* decide(input);
         if (chosen.kind === "selected")
           return {
@@ -341,9 +359,9 @@ export const layer = Layer.effect(
             ...(input.reviewOfInstanceId === undefined
               ? {}
               : { reviewOfInstanceId: input.reviewOfInstanceId }),
-            ...(input.routingConstraints === undefined
-              ? {}
-              : { routingConstraints: input.routingConstraints }),
+            ...(chosen.decision.role === "review"
+              ? { routingConstraints: { ...input.routingConstraints, role: "review" } }
+              : input.routingConstraints && { routingConstraints: input.routingConstraints }),
           };
         const { recovery, workflowRefusal } = chosen;
         // A refused participant has no route on any account, so funding and exclusions would mislead.

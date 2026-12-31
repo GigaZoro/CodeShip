@@ -21,7 +21,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { IssueTrackerKind } from "@t3tools/contracts/issue";
-import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import { statesAutoTier, type AutoRoutingConstraints, type ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTHENTICATION_FAILED_FAILURE_CODE,
   MAX_THREAD_STARRED_MESSAGES,
@@ -67,7 +67,6 @@ import { matchingAutoRoute } from "./autoRouteProof.ts";
 import type { DispatchCommand } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import {
-  asksForTier,
   AccountRouting,
   layer as accountRoutingLayer,
   runLiftsScope,
@@ -1896,6 +1895,92 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provide(layerPlatformTest),
 );
 
+const highEffort = [{ id: "reasoningEffort", value: "xhigh" }];
+
+const createWakeThread = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`${threadId}:create`),
+      threadId,
+      projectId: ProjectId.make(`${threadId}:project`),
+      title: "Background wake",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: process.cwd(),
+    });
+  });
+
+/** Messages, a background wake and run endings for the tests that queue a wake. */
+const wakeThread = (threadId: ThreadId) => {
+  const message = (name: string) =>
+    ({
+      type: "message.dispatch",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`${threadId}:${name}`),
+      threadId,
+      messageId: MessageId.make(`${threadId}:${name}`),
+      text: name,
+      attachments: [],
+    }) as const;
+  return {
+    message,
+    wake: {
+      ...message("wake"),
+      createdBy: "agent",
+      creationSource: "provider",
+      notification: {
+        source: { kind: "background_task" },
+        outcome: "completed",
+        summary: "Build finished",
+      },
+      dispatchMode: { type: "queue_after_active" },
+    } as const,
+    leftQueue: (runId: OrchestrationV2Run["id"]) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === runId &&
+              event.payload.status !== "queued",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      }),
+    complete: (run: Pick<OrchestrationV2Run, "id">) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const current = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (candidate) => candidate.id === run.id,
+        )!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${run.id}:ended`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...current, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+      }),
+  };
+};
+
 const attachRunningTurn = (
   threadId: ThreadId,
   run: OrchestrationV2Run,
@@ -3712,10 +3797,19 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive", (it) => {
         );
       }
       const steer = mode.endsWith("-steer");
+      const picked = [{ id: "fastMode", value: true }];
       const destination = steer
-        ? { ...modelSelection, model: "gpt-5.5" }
+        ? {
+            ...modelSelection,
+            model: "gpt-5.5",
+            options: [...picked, { id: "reasoningEffort", value: "high" }],
+          }
         : { ...modelSelection, instanceId: alternateInstanceId };
-      const decision = { ...autoDecision, selection: destination };
+      const decision = {
+        ...autoDecision,
+        selection: destination,
+        ...(steer && { requiredOptions: picked }),
+      };
       const approved = { autoRoute: decision, autoRoutePreviousRunId: active.id };
       const requestedModelSelection = { ...destination, quotaAwareAuto: true };
       const commandId = CommandId.make(`${threadId}:change`);
@@ -3797,7 +3891,11 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive", (it) => {
         assert.equal(replacement.status, "running");
         assert.deepEqual(replacement.autoRoute, autoDecision);
         assert.deepEqual(replacement.modelSelection, modelSelection);
-        assert.deepEqual(after.thread.modelSelection, requestedModelSelection);
+        // No run proves the options the chat now saves, so it keeps only those someone picked.
+        assert.deepEqual(after.thread.modelSelection, {
+          ...requestedModelSelection,
+          options: picked,
+        });
         assert.isUndefined(after.thread.autoRouteOwnerRunId);
         return;
       }
@@ -3958,6 +4056,208 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive", (it) => {
         assert.equal(effects[0]?.type, "provider-turn.steer");
         assert.isFalse("modelSelection" in effects[0]!);
       }),
+  );
+
+  it.effect.each([
+    { name: "a raise", auto: true, destination: { options: highEffort } },
+    {
+      name: "a raise on another account",
+      auto: true,
+      destination: { instanceId: alternateInstanceId, options: highEffort },
+    },
+    { name: "a model picked by hand", auto: false, destination: { options: highEffort } },
+    {
+      name: "a model picked by hand on another account",
+      auto: false,
+      destination: { instanceId: alternateInstanceId },
+    },
+  ])("a wake queued behind $name leaves the chat's choice alone", ({ name, auto, destination }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make(`wake-behind-${name.replaceAll(" ", "-")}`);
+      const { complete, leftQueue, message, wake } = wakeThread(threadId);
+      const picked = { ...modelSelection, ...destination };
+      const chosen = auto ? { ...picked, quotaAwareAuto: true } : picked;
+      const asksAuto = auto && {
+        requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+      };
+      yield* createWakeThread(threadId);
+      yield* orchestrator.dispatch({
+        ...message("original"),
+        ...asksAuto,
+        modelSelection,
+        ...(auto && { autoRoute: autoDecision }),
+        dispatchMode: { type: "start_immediately" },
+      });
+      const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const { now, providerTurn } = yield* attachRunningTurn(threadId, first);
+      yield* orchestrator.dispatch({
+        ...message("hard"),
+        ...asksAuto,
+        modelSelection: picked,
+        ...(auto && {
+          autoRoute: { ...autoDecision, selection: picked },
+          autoRoutePreviousRunId: first.id,
+        }),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      yield* orchestrator.dispatch(wake);
+      // A message sent after the wake follows the pick before it, never the wake's older one.
+      yield* orchestrator.dispatch({
+        ...message("next"),
+        ...(auto && { ...asksAuto, modelSelection: picked }),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const [, hard, woken, next] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isDefined(hard);
+      assert.isDefined(woken);
+      assert.isDefined(next);
+      assert.deepEqual(next.modelSelection, picked);
+      const hardStarted = yield* leftQueue(hard.id);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:turn-ended`),
+            type: "provider-turn.updated",
+            threadId,
+            runId: first.id,
+            occurredAt: now,
+            payload: { ...providerTurn, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      yield* complete(first);
+      yield* Fiber.join(hardStarted);
+      const wakeStarted = yield* leftQueue(woken.id);
+      yield* complete(hard);
+      yield* Fiber.join(wakeStarted);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const started = after.runs.find((run) => run.id === woken.id)!;
+      assert.equal(started.status, "starting");
+      // The wake stays on the account that started its turn.
+      assert.deepEqual(
+        started.modelSelection,
+        picked.instanceId === modelSelection.instanceId ? picked : modelSelection,
+      );
+      const expectChosen = (thread: typeof after.thread) => {
+        assert.deepEqual(thread.modelSelection, chosen);
+        assert.equal(thread.providerInstanceId, picked.instanceId);
+        assert.equal(thread.autoRouteOwnerRunId, auto ? hard.id : undefined);
+      };
+      expectChosen(after.thread);
+      const nextStarted = yield* leftQueue(next.id);
+      yield* complete(started);
+      yield* Fiber.join(nextStarted);
+      const last = yield* orchestrator.getThreadProjection(threadId);
+      const followed = last.runs.find((run) => run.id === next.id)!;
+      assert.equal(followed.status, "starting");
+      assert.deepEqual(followed.modelSelection, picked);
+      expectChosen(last.thread);
+    }),
+  );
+
+  it.effect.each(["raises the chat", "follows the raise before it", "follows the chat"] as const)(
+    "a message sent as its turn starts to take input, which %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`auto-delivery-${mode.replaceAll(" ", "-")}`);
+        const { message } = wakeThread(threadId);
+        const asksAuto = { requestedModelSelection: { ...modelSelection, quotaAwareAuto: true } };
+        const raised = { ...modelSelection, options: highEffort };
+        yield* createWakeThread(threadId);
+        yield* orchestrator.dispatch({
+          ...message("original"),
+          ...asksAuto,
+          modelSelection,
+          autoRoute: autoDecision,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const { thread, runs } = yield* orchestrator.getThreadProjection(threadId);
+        const first = runs[0]!;
+        const raise = {
+          modelSelection: raised,
+          autoRoute: {
+            ...autoDecision,
+            selection: raised,
+            routingConstraints: { turnTier: "frontier" as const },
+          },
+          autoRoutePreviousRunId: first.id,
+        };
+        if (mode === "follows the raise before it") {
+          yield* orchestrator.dispatch({
+            ...message("raise"),
+            ...asksAuto,
+            ...raise,
+            dispatchMode: { type: "queue_after_active" },
+          });
+        }
+        yield* attachRunningTurn(threadId, first);
+        const sent = message("sent");
+        yield* orchestrator.dispatch({
+          ...sent,
+          ...asksAuto,
+          ...(mode === "raises the chat"
+            ? raise
+            : { modelSelection: mode === "follows the chat" ? modelSelection : raised }),
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "auto",
+        });
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const own = after.runs.find((run) => run.userMessageId === sent.messageId);
+        const effects = (yield* outbox.listByCommandId(sent.commandId)).map(
+          ({ request }) => request.type,
+        );
+        if (mode === "follows the chat") {
+          assert.isUndefined(own);
+          assert.deepEqual(effects, ["provider-turn.steer"]);
+        } else {
+          assert.equal(own?.status, "queued");
+          assert.deepEqual(own?.modelSelection, raised);
+          assert.notInclude(effects, "provider-turn.steer");
+        }
+        // The running turn and the chat keep the pick that was proven for them.
+        assert.deepEqual(
+          after.runs.find((run) => run.id === first.id)?.modelSelection,
+          modelSelection,
+        );
+        assert.deepEqual(after.thread.modelSelection, thread.modelSelection);
+        assert.equal(after.thread.autoRouteOwnerRunId, first.id);
+      }),
+  );
+
+  it.effect("takes a wake while Auto has not decided for the chat yet", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("wake-before-auto-decides");
+      const { complete, leftQueue, message, wake } = wakeThread(threadId);
+      const auto = { ...modelSelection, model: "gpt-5.5", quotaAwareAuto: true };
+      yield* createWakeThread(threadId);
+      yield* orchestrator.dispatch({
+        ...message("original"),
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* attachRunningTurn(threadId, first);
+      yield* orchestrator.dispatch({
+        type: "thread.model-selection.set",
+        commandId: CommandId.make(`${threadId}:auto`),
+        threadId,
+        modelSelection: auto,
+      });
+      yield* orchestrator.dispatch(wake);
+      const woken = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+      const started = yield* leftQueue(woken.id);
+      yield* complete(first);
+      yield* Fiber.join(started);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(after.runs[1]?.status, "starting");
+      assert.deepEqual(after.thread.modelSelection, auto);
+      assert.isUndefined(after.thread.autoRouteOwnerRunId);
+    }),
   );
 
   it.effect("resolves delivery intent against the active run and starts after it completes", () =>
@@ -14502,6 +14802,17 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           const retryWithLimits =
             mode === "resume-unverified-auto" || mode === "send-unverified-auto";
           const constrained = { ...autoDecision, routingConstraints: { minTier: "deep" as const } };
+          // A run queued before decisions named their role resumes on one that does.
+          const decision =
+            mode === "send-unverified-auto"
+              ? {
+                  ...autoDecision,
+                  routingConstraints: {
+                    ...constrained.routingConstraints,
+                    role: "review" as const,
+                  },
+                }
+              : constrained;
           yield* orchestrator.dispatch({
             type: "thread.create",
             commandId: CommandId.make(`${threadId}:create`),
@@ -14607,7 +14918,7 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 projectId: after.thread.projectId,
                 runtimeMode: after.thread.runtimeMode,
                 worktreePath: process.cwd(),
-                decision: constrained,
+                decision,
               },
             };
             for (const [index, change] of [
@@ -14646,7 +14957,7 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               (run) => run.id === queued.id,
             )!;
             assert.equal(resumed.status, "starting");
-            assert.deepEqual(resumed.autoRoute, constrained);
+            assert.deepEqual(resumed.autoRoute, decision);
             assert.isUndefined(resumed.queueRoutingConstraints);
             assert.deepEqual(resumed.modelSelection, modelSelection);
             assert.isUndefined(resumed.queueNeedsAutoRoute);
@@ -23765,7 +24076,7 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
                           provider,
                           undefined,
                           way.requiredOptions,
-                          asksForTier(routingConstraints),
+                          statesAutoTier(routingConstraints),
                         ).filter(
                           (profile) =>
                             accepts(provider, profile) && way.continues(provider, profile),
@@ -24261,6 +24572,30 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
         }),
       );
 
+      it.effect("starts the next turn of an Auto chat on the account and effort an agent set", () =>
+        Effect.gen(function* () {
+          claudeAlternateHasRoom = true;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("auto-agent-set-effort");
+          yield* startIdleAutoChat(threadId, claudeSelection);
+          const picked = autoProfileOf(claudeAlternateInstanceId, claudeDriver, claudeModels, [
+            { id: "effort", value: "medium" },
+          ]);
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make(`${threadId}:pick`),
+            threadId,
+            modelSelection: { ...picked, quotaAwareAuto: true },
+          });
+          const { thread } = yield* orchestrator.getThreadProjection(threadId);
+          assert.isUndefined(thread.autoRouteOwnerRunId);
+
+          yield* sendToChat(threadId, { createdBy: "agent", creationSource: "server" });
+          const run = yield* assertStartedOn(threadId, MessageId.make(`${threadId}:sent`), picked);
+          assert.deepEqual(run.autoRoute?.selection, picked);
+        }),
+      );
+
       it.effect("gives an Auto message a new route after its agent left the saved mode", () =>
         Effect.gen(function* () {
           const threadId = ThreadId.make("auto-agent-left-mode");
@@ -24746,6 +25081,35 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
             ],
           );
         }),
+      );
+
+      it.effect("a person's message goes ahead of what Auto chose for work that waits", () =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = false;
+          claudeHasRoom = true;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("ab15163:person-first-auto");
+          yield* setupLimitedThread(threadId, { auto: true });
+          yield* sendToChat(threadId, {
+            ...taskSend,
+            commandId: CommandId.make(`${threadId}:task`),
+            messageId: MessageId.make(`${threadId}:task`),
+            routingConstraints: { excludeVendorFamily: "openai" },
+          });
+
+          yield* sendToChat(threadId, { createdBy: "user", creationSource: "web" });
+
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => [run.status, run.providerInstanceId]),
+            [
+              ["failed", modelSelection.instanceId],
+              ["queued", claudeInstanceId],
+              ["starting", claudeInstanceId],
+            ],
+          );
+        }).pipe(Effect.scoped, Effect.provide(Layer.fresh(routedRuntime))),
       );
 
       const chatWithWaitingAgentMessage = Effect.fnUntraced(function* (

@@ -147,8 +147,14 @@ export function goalCommandStopsActiveRun(
   }
 }
 
+/** What decides whether a message joins the running turn. */
+type DeliveryRecords = Pick<
+  OrchestrationV2ThreadProjection,
+  "runs" | "messages" | "providerTurns" | "providerThreads" | "providerSessions"
+>;
+
 export function resolveMessageDispatch(
-  projection: OrchestrationV2ThreadProjection,
+  projection: DeliveryRecords,
   message: Pick<
     Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     "dispatchMode" | "deliveryIntent" | "text" | "attachments"
@@ -167,7 +173,7 @@ export function resolveMessageDispatch(
 
 /** How a message joins active work when it is free to steer. */
 export function resolveMessageDispatchIntent(
-  projection: OrchestrationV2ThreadProjection,
+  projection: DeliveryRecords,
   requestedMode: MessageDispatchMode,
   deliveryIntent?: "auto" | "steer" | "restart",
 ): MessageDispatchMode {
@@ -232,10 +238,7 @@ export function providerSwitchWaitsForTurn(
   );
 }
 
-export function providerTurnCapabilities(
-  projection: OrchestrationV2ThreadProjection,
-  run: OrchestrationV2Run,
-) {
+export function providerTurnCapabilities(projection: DeliveryRecords, run: OrchestrationV2Run) {
   const providerThread = projection.providerThreads.find(
     (candidate) => candidate.id === run.providerThreadId,
   );
@@ -249,7 +252,7 @@ export function providerTurnCapabilities(
 }
 
 function resolveDeliveryIntent(
-  projection: OrchestrationV2ThreadProjection,
+  projection: DeliveryRecords,
   requestedMode: MessageDispatchMode,
   deliveryIntent?: "auto" | "steer" | "restart",
 ): MessageDispatchMode {
