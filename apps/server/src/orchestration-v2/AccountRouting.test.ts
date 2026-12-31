@@ -7780,14 +7780,20 @@ describe("judgeAutoContinuation (AB#21592)", () => {
     );
   });
 
-  /** Models that count how often something looks at their name. */
+  /** Models that count how often something looks at what they are called. */
   const countedModels = (family: string, count: number) => {
     let reads = 0;
+    const read = (value: string) => {
+      reads += 1;
+      return value;
+    };
     const models = Array.from({ length: count }, (_, minor) => ({
       ...listing([opus]).models[0]!,
       get slug() {
-        reads += 1;
-        return `${family}-${minor}`;
+        return read(`${family}-${minor}`);
+      },
+      get name() {
+        return read(`${family}-${minor}`);
       },
     }));
     return { models, readsPerModel: () => reads / count };
@@ -8227,8 +8233,44 @@ describe("judgeAutoContinuation (AB#21592)", () => {
     );
   });
 
-  it.effect("a check of a folder nothing has read yet goes by what the accounts list", () =>
-    Effect.gen(function* () {
+  it.effect.each<{
+    readonly what: string;
+    readonly lists: string;
+    readonly route: AccountRouting.StartedAutoRoute;
+  }>([
+    {
+      what: "moves to the account that has the model",
+      lists: sonnet,
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "stays when its own account has it too",
+      lists: opus,
+      route: { kind: "stay", selection: { instanceId: primary, model: opus } },
+    },
+  ])(
+    "a check of a folder nothing has read yet goes by what the accounts list and $what",
+    ({ lists, route }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const routing = yield* AccountRouting.AccountRouting;
+        assert.deepEqual(
+          yield* routing.routeStartedAuto!({
+            ...launch,
+            cwd: "/repo/wt",
+            unproven: true,
+            cachedModelsOnly: true,
+            selection: on(older),
+          }),
+          route,
+        );
+      }).pipe(Effect.provide(layerOf([listing([lists]), peer([opus])], () => null))),
+  );
+
+  it.effect("reads no folder for a pay-per-use account the chat has to leave", () => {
+    const probed: ProviderInstanceId[] = [];
+    const paid: ServerProvider = { ...listing([opus]), billingKind: "payPerUse" };
+    return Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);
       const routing = yield* AccountRouting.AccountRouting;
       assert.deepEqual(
@@ -8236,19 +8278,31 @@ describe("judgeAutoContinuation (AB#21592)", () => {
           ...launch,
           cwd: "/repo/wt",
           unproven: true,
-          cachedModelsOnly: true,
           selection: on(older),
         }),
         { kind: "same_provider", selection: { instanceId: second, model: opus } },
       );
-    }).pipe(Effect.provide(layerOf([listing([sonnet]), peer([opus])], () => null))),
-  );
+      assert.deepEqual(probed, [second]);
+    }).pipe(
+      Effect.provide(
+        layerOf([paid, peer([opus])], (instanceId) => {
+          probed.push(instanceId);
+          return undefined;
+        }),
+      ),
+    );
+  });
 
-  it.effect("reads each model a fixed number of times to leave a full account", () =>
+  it.effect.each([
+    { others: "no other account", family: undefined },
+    { others: "another account that lists the same models", family: "claude-sonnet-5" },
+    { others: "another account that lists other models", family: "claude-haiku-5" },
+  ])("reads each model a fixed number of times to leave a full account for $others", ({ family }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);
       const readsPerModel = Effect.fnUntraced(function* (count: number) {
         const { models, readsPerModel: result } = countedModels("claude-sonnet-5", count);
+        const others = family === undefined ? [] : [countedModels(family, count)];
         yield* Effect.gen(function* () {
           const routing = yield* AccountRouting.AccountRouting;
           yield* routing.routeStartedAuto!({
@@ -8266,10 +8320,11 @@ describe("judgeAutoContinuation (AB#21592)", () => {
                 ...usage(100),
                 models,
               },
+              ...others.map((other) => ({ ...peer([]), models: other.models })),
             ]),
           ),
         );
-        return result();
+        return others.reduce((total, other) => total + other.readsPerModel(), result());
       });
       assert.isAtMost(yield* readsPerModel(80), (yield* readsPerModel(10)) + 1);
     }),

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { ModelCapabilities } from "@t3tools/contracts/model";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import {
   acceptedOptionSelections,
@@ -18,6 +18,7 @@ import {
   readCustomModelEntries,
   modelPicksEqual,
   modelsBySlug,
+  resolveSelectableModel,
   modelSelectionsEqual,
   pickModelSelection,
   withImplicitFastModeDefault,
@@ -518,5 +519,40 @@ describe("modelsBySlug", () => {
       { slug: "opus", name: "second" },
     ];
     expect(modelsBySlug(listed).get("opus")).toBe(listed.find(({ slug }) => slug === "opus"));
+  });
+});
+
+describe("resolveSelectableModel", () => {
+  const claude = ProviderDriverKind.make("claudeAgent");
+
+  it.each([
+    { what: "its own slug before another model's name", value: "opus", slug: "opus" },
+    { what: "a name before an earlier model's alias", value: "Newest", slug: "opus" },
+    { what: "the first model of a name listed twice", value: "TWIN", slug: "sonnet" },
+    { what: "an alias", value: " Fast ", slug: "haiku" },
+    { what: "nothing it does not list", value: "gone", slug: null },
+  ])("finds a model by $what", ({ value, slug }) => {
+    expect(
+      resolveSelectableModel(claude, value, [
+        { slug: "haiku", name: "opus", aliases: ["newest", "fast"] },
+        { slug: "opus", name: "Newest" },
+        { slug: "sonnet", name: "Twin" },
+        { slug: "sonnet-2", name: "Twin", aliases: ["fast"] },
+      ]),
+    ).toBe(slug);
+  });
+
+  it("does not read a list again for each model it does not have", () => {
+    let reads = 0;
+    const listed = Array.from({ length: 50 }, (_, index) => ({
+      slug: `sonnet-${index}`,
+      get name() {
+        reads += 1;
+        return this.slug;
+      },
+    }));
+    for (let index = 0; index < 50; index += 1)
+      expect(resolveSelectableModel(claude, `opus-${index}`, listed)).toBeNull();
+    expect(reads).toBe(listed.length);
   });
 });

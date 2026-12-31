@@ -182,9 +182,7 @@ const canonicalModel = (provider: ServerProvider, slug: string) =>
   selectableModel(provider, slug) ?? slug;
 
 const selectableModel = (provider: ServerProvider, model: string): string | null =>
-  modelsBySlug(provider.models).has(model)
-    ? model
-    : resolveSelectableModel(provider.driver, model, provider.models);
+  resolveSelectableModel(provider.driver, model, provider.models);
 
 /**
  * Whether later work, completed or answered, lifts a model-scoped refusal: its model, aliases
@@ -5060,13 +5058,17 @@ export const layer = Layer.effect(
           if (owner === undefined) return reroute;
           const ask = { ...asked, routingConstraints };
           const cwd = yield* resolveCwd(input);
+          // A check starts no provider: where nothing has read the folder yet, it goes by the account's list.
           const inFolder = (provider: ServerProvider) =>
-            folderAccount(provider, cwd, cachedModelsOnly);
-          // An account the message cannot run on is left whatever it lists here.
-          const canRun = canAccountRun(owner, settings, input.projectId, {
-            background: isBackgroundContext(input),
-          });
-          const read = canRun ? yield* inFolder(owner) : owner;
+            Effect.map(
+              folderAccount(provider, cwd, cachedModelsOnly),
+              (row) => row ?? (cachedModelsOnly ? provider : null),
+            );
+          // What no Auto chat can run on is not read: it is left whatever it lists here.
+          const canRun = (provider: ServerProvider, background: boolean) =>
+            !isPayPerUseAccount(provider) &&
+            canAccountRun(provider, settings, input.projectId, { background });
+          const read = canRun(owner, isBackgroundContext(input)) ? yield* inFolder(owner) : owner;
           const own = read ?? owner;
           const keepsSaved = proven && !droppedModel(own, saved);
           const ownModel = keepsSaved ? saved.model : continuationProfile(own, saved, ask)?.slug;
@@ -5083,12 +5085,10 @@ export const layer = Layer.effect(
               (provider) =>
                 provider !== owner &&
                 provider.driver === owner.driver &&
-                !isPayPerUseAccount(provider) &&
-                // The rules `startedAutoRoute` moves a chat by: what no chat can move to is not read.
-                canAccountRun(provider, settings, input.projectId, { background: true }),
+                // The rule `startedAutoRoute` moves a chat by.
+                canRun(provider, true),
             ),
-            (provider) =>
-              Effect.map(inFolder(provider), (row) => row ?? (cachedModelsOnly ? provider : null)),
+            inFolder,
             { concurrency: 4 },
           ).pipe(Effect.map((rows) => rows.filter((row) => row !== null)));
           const seen = new Map([own, ...siblings].map((row) => [row.instanceId, row]));

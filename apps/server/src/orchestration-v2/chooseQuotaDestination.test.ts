@@ -370,6 +370,15 @@ it.effect.each([
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+/** The same object, telling which of its fields is read. */
+const watched = <T extends object>(target: T, onRead: (key: PropertyKey) => void): T =>
+  new Proxy(target, {
+    get: (model, key, receiver) => {
+      onRead(key);
+      return Reflect.get(model, key, receiver);
+    },
+  });
+
 it.effect.each([
   { field: "slug", driver: "claudeAgent" },
   { field: "capabilities", driver: "claudeAgent" },
@@ -420,16 +429,52 @@ it.effect.each([
                   }
                 : null,
             };
-            return new Proxy(model, {
-              get: (target, key, receiver) => {
-                if (key === field) reads += 1;
-                return Reflect.get(target, key, receiver);
-              },
+            return watched(model, (key) => {
+              if (key === field) reads += 1;
             });
           }),
         };
         return chooseQuotaDestination(
           { ...configuredContext([account]), selections: [] },
+          "interactive",
+        ).pipe(Effect.map(() => reads / count));
+      };
+      expect(Math.abs((yield* readsPerModel(80)) - (yield* readsPerModel(10)))).toBeLessThan(1);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each(["unknown", "included"] as const)(
+  "explaining an account reads each model a fixed number of times when another one on its plan lists others (%s)",
+  (funding) =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const readsPerModel = (count: number) => {
+        let reads = 0;
+        const base = provider("claudeAgent");
+        const account = (id: string, family: string, usedPercent: number): ServerProvider => ({
+          ...base,
+          instanceId: ProviderInstanceId.make(id),
+          auth: { status: "authenticated", funding: id === "owner" ? funding : "included" },
+          usageLimits: {
+            ...base.usageLimits!,
+            accountKey: "one-plan",
+            windows: [{ ...base.usageLimits!.windows[0]!, usedPercent }],
+          },
+          models: Array.from({ length: count }, (_, minor) => {
+            const slug = `${family}-${minor}`;
+            return watched({ slug, name: slug, isCustom: false, capabilities: null }, () => {
+              reads += 1;
+            });
+          }),
+        });
+        return chooseQuotaDestination(
+          {
+            ...configuredContext([
+              account("owner", "claude-opus-5", 20),
+              account("peer", "claude-sonnet-5", 100),
+            ]),
+            selections: [],
+          },
           "interactive",
         ).pipe(Effect.map(() => reads / count));
       };
