@@ -1004,5 +1004,26 @@ it.effect(
       yield* queue.queueChanged;
       assert.deepEqual(yield* started([repairRun], "workspace.prepare"), [repairRun.name]);
       assert.isTrue(yield* repairGate.isRepairBusy);
+
+      // An automatic continuation of a cut repair run preserves memoryAdmission.repair.
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const startedRepair = (yield* orchestrator.getThreadProjection(repairThreadId)).runs[0]!;
+      const cutAt = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:memory:repair-disk:cut"),
+        type: "run.updated",
+        threadId: repairThreadId,
+        runId: repairRun.runId,
+        occurredAt: cutAt,
+        payload: { ...startedRepair, status: "cancelled", startedAt: cutAt, completedAt: cutAt },
+      });
+      const continuedRunId = yield* continueCutRun({
+        threadId: repairThreadId,
+        cutRunId: repairRun.runId,
+      });
+      const continuedRun = (yield* orchestrator.getThreadProjection(repairThreadId)).runs.find(
+        (run) => run.id === continuedRunId,
+      )!;
+      assert.isTrue(continuedRun.memoryAdmission?.repair);
     }).pipe(Effect.provide(layerTest)),
 );

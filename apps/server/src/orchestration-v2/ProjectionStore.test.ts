@@ -3431,6 +3431,35 @@ it.effect("reads the memory admission queue through the recovery index", () =>
         plan.map((row) => row.detail).join("; "),
       );
     }
+
+    // A disk-full repair past row 200 must not starve a later eligible repair on another disk.
+    const diskFullRepair = {
+      ...repairRun,
+      memoryAdmission: {
+        waitingSince: repairWaitingSince,
+        repair: true as const,
+        diskFull: true as const,
+      },
+    };
+    const healthyRepairWaitingSince = DateTime.makeUnsafe(baseMs + 20_000);
+    const healthyRepair = {
+      ...waiting,
+      id: RunId.make("run:memory-queue:repair-overflow-healthy"),
+      ordinal: 206,
+      requestedAt: healthyRepairWaitingSince,
+      memoryAdmission: { waitingSince: healthyRepairWaitingSince, repair: true as const },
+    };
+    for (const payload of [diskFullRepair, healthyRepair]) {
+      yield* store.apply({
+        id: EventId.make(`memory-queue:disk-order:${payload.id}`),
+        type: "run.updated",
+        threadId,
+        occurredAt: healthyRepairWaitingSince,
+        payload,
+      });
+    }
+    const diskOrderedQueue = yield* store.getMemoryAdmissionQueue();
+    assert.equal(diskOrderedQueue.nextRepair?.id, healthyRepair.id);
   }).pipe(Effect.provide(layerTest)),
 );
 

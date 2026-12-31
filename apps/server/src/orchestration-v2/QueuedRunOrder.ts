@@ -121,7 +121,10 @@ export function pendingMemoryWait(
   if (!launch || (launch.memoryAdmission?.admittedAt !== undefined && launch.status === "queued")) {
     return undefined;
   }
-  return { waitingSince: launch.requestedAt };
+  return {
+    waitingSince: launch.requestedAt,
+    ...(launch.memoryAdmission?.repair ? { repair: true as const } : {}),
+  };
 }
 
 /** Whether an agent's launch the cap held still needs a repository slot before anything starts. */

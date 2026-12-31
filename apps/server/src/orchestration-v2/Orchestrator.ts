@@ -1868,14 +1868,16 @@ const memoryAdmissionAfter = (
   runs: ReadonlyArray<OrchestrationV2Run>,
   sourceRunId: RunId | undefined,
   now: DateTime.Utc,
-) =>
-  sourceRunId === undefined
-    ? {}
-    : {
-        memoryAdmission: {
-          waitingSince: runs.find((run) => run.id === sourceRunId)?.completedAt ?? now,
-        },
-      };
+) => {
+  if (sourceRunId === undefined) return {};
+  const source = runs.find((run) => run.id === sourceRunId);
+  return {
+    memoryAdmission: {
+      waitingSince: source?.completedAt ?? now,
+      ...(source?.memoryAdmission?.repair ? { repair: true as const } : {}),
+    },
+  };
+};
 
 /** A delegation asked for while memory was short waits from when it was asked for. */
 const waitingForMemorySince = (now: DateTime.Utc, repair?: boolean) => ({
