@@ -330,20 +330,19 @@ const make = Effect.gen(function* () {
             : `${fileLabel} encodes to ${resultChars} characters, above the ${READ_MATERIAL_MAX_RESULT_CHARS}-character read_material result limit`,
         );
       if (Number(info.size) > MAX_READ_MATERIAL_UTF8_BYTES) return yield* fileTooLarge();
-      if (total + Number(info.size) > MAX_ASSIGNMENT_BYTES) return yield* tooLarge;
-      // One byte past the room left, so a file that grew since stat, or one whose size stat does
-      // not report, refuses without being read whole.
-      const maxReadBytes = Math.min(MAX_ASSIGNMENT_BYTES - total, MAX_READ_MATERIAL_UTF8_BYTES);
+      // Validate each file's own read_material result ceiling before the aggregate assignment cap
+      // so a file violating both limits always reports its filename and the 500,000-char limit.
+      // One byte past the per-file cap refuses a file that grew since stat or had unreported size.
       const bytes = yield* Stream.mkUint8Array(
-        fileSystem.stream(entry.file, { bytesToRead: maxReadBytes + 1 }),
+        fileSystem.stream(entry.file, { bytesToRead: MAX_READ_MATERIAL_UTF8_BYTES + 1 }),
       ).pipe(Effect.mapError(unreadable));
       if (bytes.byteLength > MAX_READ_MATERIAL_UTF8_BYTES) return yield* fileTooLarge();
-      total += bytes.byteLength;
-      if (total > MAX_ASSIGNMENT_BYTES) return yield* tooLarge;
       const text = decodeUtf8(bytes);
       if (text === undefined) return yield* refuse("unreadable_material", "file is not UTF-8 text");
       const resultChars = readMaterialResultChars(text);
       if (resultChars > READ_MATERIAL_MAX_RESULT_CHARS) return yield* fileTooLarge(resultChars);
+      total += bytes.byteLength;
+      if (total > MAX_ASSIGNMENT_BYTES) return yield* tooLarge;
       contents.set(pinKey(pin), bytes);
       pins.push(pin);
       snapshots.push({
