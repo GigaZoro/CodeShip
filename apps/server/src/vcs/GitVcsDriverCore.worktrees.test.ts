@@ -70,6 +70,8 @@ import {
   withGitFileProtocol,
   makeFailedHandle,
   unreadableConfigMessage,
+  writeHookDyingLikeGit,
+  writeTrace,
 } from "./GitVcsDriverCore.testkit.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
@@ -953,6 +955,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         return Ref.updateAndGet(spawned, (count) => count + 1).pipe(
           Effect.flatMap((count) => {
             if (count > failures) return delegate.spawn(command);
+            writeTrace(command);
             return beforeFailing.pipe(Effect.as(makeFailedGitHandle(stderr)));
           }),
         );
@@ -1183,9 +1186,14 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     }),
   );
 
-  it.effect.each([false, true])(
-    "a worktree add of a remote branch that failed for an unknown reason, local branch there before: %s",
-    (existed) =>
+  it.effect.each([
+    { existed: false, reason: "an unknown reason", printed: failedReset },
+    { existed: false, reason: "a replaced config", printed: unreadableConfigMessage },
+    { existed: true, reason: "an unknown reason", printed: failedReset },
+    { existed: true, reason: "a replaced config", printed: unreadableConfigMessage },
+  ])(
+    "a worktree add of a remote branch that failed for $reason, local branch there before: $existed",
+    ({ existed, printed }) =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         yield* initRepoWithCommit(cwd);
@@ -1201,7 +1209,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         );
         const { driver, worktreeAdds } = yield* raceOnce(
           isWorktreeAdd,
-          failedReset,
+          printed,
           existed ? Effect.void : gitMakesBranch,
         );
 
@@ -1246,6 +1254,26 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         .pipe(Effect.flip);
 
       assert.isFalse(NodeFS.existsSync(worktreePath));
+      assert.equal(filterRuns(), "run\n");
+    }),
+  );
+
+  it.effect("does not repeat a worktree add that failed after a file system monitor ran", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const filterRuns = yield* addFailingFilter(cwd);
+      const monitor = NodePath.join(yield* makeTmpDir("git-hooks-"), "monitor");
+      writeHookDyingLikeGit(monitor);
+      yield* git(cwd, ["config", "core.fsmonitorHookVersion", "2"]);
+      yield* git(cwd, ["config", "core.fsmonitor", monitor.replaceAll("\\", "/")]);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      const error = yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/monitor" })
+        .pipe(Effect.flip);
+
+      assert.equal(error.reason, "config_unreadable");
       assert.equal(filterRuns(), "run\n");
     }),
   );
@@ -1320,28 +1348,80 @@ it.layer(layerTest)("Git worktree creation", (it) => {
   );
 
   it.effect.each([
-    ["the config another git was replacing", unreadableConfigMessage],
+    ["repeats a worktree add whose child died reading a config another git was replacing", "\n"],
+    [
+      "does not repeat a worktree add whose hook printed that after a progress update",
+      "\nHook progress 25%\r",
+    ],
+  ] as const)("%s", ([, separator]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "config");
+      const leavesFolder = separator !== "\n";
+      const { driver, worktreeAdds } = yield* raceOnce(
+        isWorktreeAdd,
+        `Preparing worktree (checking out 'feature/config')${separator}${unreadableConfigMessage}`,
+        leavesFolder ? Effect.sync(() => NodeFS.mkdirSync(worktreePath)) : Effect.void,
+      );
+
+      const outcome = yield* driver
+        .createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/config",
+        })
+        .pipe(Effect.result);
+
+      assert.equal(worktreeAdds().length, leavesFolder ? 1 : 2);
+      assert.equal(
+        Result.isFailure(outcome) ? outcome.failure.reason : "created",
+        leavesFolder ? "config_unreadable" : "created",
+      );
+    }),
+  );
+
+  it.effect.each([
+    ["the config another git was replacing", "config_unreadable", unreadableConfigMessage],
     [
       "a sibling Git was still registering",
-      siblingRegistrationFailure(".git/worktrees/sibling/commondir").split("\n")[1],
+      "worktree_registration_incomplete",
+      siblingRegistrationFailure(".git/worktrees/sibling/commondir"),
     ],
   ] as const)(
-    "repeats a worktree add once, not ten times, when a hook died on %s after a progress update",
-    ([, message]) =>
+    "does not repeat a worktree add Git took back after its hook died on %s",
+    (testCase) =>
       Effect.gen(function* () {
+        const [, reason, message] = testCase;
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
-        const { driver, worktreeAdds } = yield* failFirst(
-          20,
-          isWorktreeAdd,
-          `Updating files:  50% (1/2)\r${message}\n`,
+        const ran = NodePath.join(cwd, "ran");
+        const hook = NodePath.join(cwd, ".git", "hooks", "reference-transaction");
+        NodeFS.mkdirSync(NodePath.dirname(hook), { recursive: true });
+        // Lets the new branch through and refuses the HEAD of the new worktree.
+        NodeFS.writeFileSync(
+          hook,
+          `#!/bin/sh\n[ "$1" = prepared ] && grep -q ' HEAD$' || exit 0\n` +
+            `echo ran >> '${ran}'\necho '${message}' >&2\nexit 128\n`,
+          { mode: 0o755 },
         );
+        const { driver, worktreeAdds } = yield* failFirst(0, isWorktreeAdd, "");
+        const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "refused");
 
-        yield* driver
-          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/clash" })
+        const error = yield* driver
+          .createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "feature/refused",
+          })
           .pipe(Effect.flip);
 
-        assert.equal(worktreeAdds().length, 2);
+        assert.equal(error.reason, reason);
+        assert.isFalse(NodeFS.existsSync(worktreePath));
+        assert.equal(worktreeAdds().length, 1);
+        assert.equal(NodeFS.readFileSync(ran, "utf8"), "ran\n");
       }),
   );
 

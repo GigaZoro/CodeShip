@@ -78,6 +78,12 @@ export interface ExecuteGitInput {
   readonly writesSharedConfig?: boolean;
   /** A push: the one command `RepositoryHooks` "approved-push" lets run the repository's hooks. */
   readonly pushes?: boolean;
+  /**
+   * Whether a failed run left nothing behind. When given, a command that failed on what another Git
+   * was writing starts again only if this is true, and then also after it died on a sibling worktree
+   * that was still being registered. It never does once a program of the user's ran.
+   */
+  readonly leftNothing?: Effect.Effect<boolean>;
 }
 
 export interface ExecuteRemoteGitInput {
@@ -105,6 +111,8 @@ export interface ExecuteGitResult {
   readonly lastGitLines?: ReadonlyArray<string>;
   /** Set on a failure: the shape of each message in Git's own trace, by the message it printed. */
   readonly errorShapes?: ReadonlyMap<string, string>;
+  /** Set on a failure whose trace tells: whether Git started a hook or a filter of the user's. */
+  readonly ranUserProgram?: boolean;
 }
 
 export class GitNothingToCommitError extends Schema.TaggedError<GitNothingToCommitError>()(

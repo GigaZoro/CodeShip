@@ -6,10 +6,12 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { VcsRef, VcsListRefsResult } from "@t3tools/contracts/git";
@@ -21,13 +23,18 @@ import {
   layerServerConfig,
   layerTest,
   makeDriverReleasingLock,
+  makeFailedGitHandle,
+  makeFailedHandle,
   makeUnreadableConfigHandle,
   makeTmpDir,
+  writeHookDyingLikeGit,
   writeTextFile,
+  writeTrace,
   git,
   initRepoWithCommit,
   gitWithStdin,
   makeSuccessfulHandle,
+  unreadableConfigMessage,
 } from "./GitVcsDriverCore.testkit.ts";
 
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -746,6 +753,419 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
 
       assert.equal(result.stdout.trim(), "present");
       assert.equal(yield* Ref.get(attempts), 2);
+    }),
+  );
+
+  // What Git's trace says about a program it starts, by a word for that program.
+  const tracedPrograms: Record<string, object> = {
+    git: { child_class: "?", use_shell: false, argv: ["git", "fetch"] },
+    submodule: { child_class: "dashed", use_shell: false, argv: ["git-submodule", "update"] },
+    ssh: {
+      child_class: "transport/ssh",
+      use_shell: false,
+      argv: ["ssh", "host", "git-upload-pack"],
+    },
+    helper: { child_class: "?", use_shell: true, argv: ["credential-helper get"] },
+    hook: { child_class: "hook", use_shell: false, argv: [".git/hooks/post-merge"] },
+    monitor: { child_class: "?", use_shell: true, argv: [".git/hooks/monitor", "2", "token"] },
+    filter: { child_class: "?", use_shell: true, argv: ["git show HEAD:large get"] },
+    process: { child_class: "subprocess", use_shell: true, argv: ["git-lfs filter-process"] },
+    "git-hook": { child_class: "hook", use_shell: false, argv: ["git", "gc"] },
+    "git-in-a-shell": { child_class: "?", use_shell: true, argv: ["git"] },
+  };
+  const emptyAtexit = '{"event":"atexit","sid":"own","child_class":""}\n';
+  it.effect.each([
+    [
+      "repeats a command that Windows warned before it died reading the config",
+      "commit",
+      makeFailedGitHandle(
+        `warning: unable to access '.git/config': Permission denied\n${unreadableConfigMessage}\n`,
+      ),
+      2,
+    ],
+    [
+      "does not repeat a command whose hook printed the same after a progress update",
+      "commit",
+      makeFailedGitHandle(`Hook progress 25%\r${unreadableConfigMessage}\n`),
+      1,
+    ],
+    [
+      "does not repeat a command that ended with its hook's own exit code",
+      "commit",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      1,
+    ],
+    [
+      "does not repeat a command that had already printed a result",
+      "commit",
+      ChildProcessSpawner.makeHandle({
+        ...makeUnreadableConfigHandle(),
+        stdout: Stream.encodeText(Stream.make("[main 1234567] more\n")),
+      }),
+      1,
+    ],
+    [
+      "does not repeat a restore that left no trace to tell its hook's death from Git's",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+    ],
+    [
+      "repeats a restore whose whole trace holds no hook",
+      "restore",
+      makeUnreadableConfigHandle(),
+      2,
+      ["start own", "start own/nested", "atexit own/nested", "atexit own"],
+    ],
+    [
+      "does not repeat a restore whose own last event is missing",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own/nested", "atexit own/nested"],
+    ],
+    [
+      "does not repeat a restore that started a Git whose last event is missing",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own", "start own/nested", "atexit own"],
+    ],
+    [
+      "does not repeat a restore with an event nobody can read",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own", "", "atexit own"],
+    ],
+    [
+      "does not repeat a restore whose trace is too long to read the hook at its start",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      ["child_start own hook", `atexit own ${"x".repeat(1024 * 1024 - emptyAtexit.length)}`],
+    ],
+    // A pull ends with an exit code of its own when the Git it started died.
+    [
+      "repeats a pull whose fetch died reading the config",
+      "pull",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      2,
+      ["start own", "child_start own git", "atexit own/nested", "atexit own"],
+    ],
+    [
+      "repeats a submodule update that had only connected to its remotes",
+      "submodule",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      2,
+      [
+        "child_start own submodule",
+        "child_start own/ssh ssh",
+        "cmd_name own/http remote-curl",
+        "child_start own/http helper",
+        "atexit own/ssh",
+        "atexit own/http",
+        "atexit own",
+      ],
+    ],
+    [
+      "does not repeat a submodule update whose HTTP helper ran a hook",
+      "submodule",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      1,
+      [
+        "cmd_name own/http remote-curl",
+        "child_start own/http git-hook",
+        "atexit own/http",
+        "atexit own",
+      ],
+    ],
+    ...["hook", "monitor", "filter", "process", "helper", "git-hook", "git-in-a-shell"].map(
+      (program) =>
+        [
+          `does not repeat a pull that also ran a program of the user's: ${program}`,
+          "pull",
+          makeFailedHandle(`${unreadableConfigMessage}\n`),
+          1,
+          ["start own", `child_start own ${program}`, "atexit own/nested", "atexit own"],
+        ] as const,
+    ),
+    [
+      "does not repeat a stash, which would save twice",
+      "stash",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own", "atexit own"],
+    ],
+  ] as ReadonlyArray<
+    readonly [
+      name: string,
+      subcommand: string,
+      failed: ChildProcessSpawner.ChildProcessHandle,
+      attempts: number,
+      trace?: ReadonlyArray<string>,
+    ]
+  >)("%s", ([, subcommand, failed, attempts, trace]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const spawned = yield* Ref.make(0);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) =>
+        ChildProcess.isStandardCommand(command) && command.args.includes("t3.test")
+          ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (trace === undefined) return;
+                  const events = trace.map((line) => {
+                    const [event, sid, detail = ""] = line.split(" ");
+                    if (sid === undefined) return "{";
+                    if (event === "cmd_name") return JSON.stringify({ event, sid, name: detail });
+                    const program = tracedPrograms[detail] ?? { child_class: detail };
+                    return JSON.stringify({ event, sid, ...program });
+                  });
+                  writeTrace(command, `${events.join("\n")}\n`);
+                }),
+              ),
+              Effect.map((count) => (count === 1 ? failed : makeSuccessfulHandle(""))),
+            )
+          : delegate.spawn(command),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+
+      yield* driver
+        .execute({ operation: "test.command", cwd, args: [subcommand, "t3.test"] })
+        .pipe(Effect.ignore);
+
+      assert.equal(yield* Ref.get(spawned), attempts);
+    }),
+  );
+
+  it.effect.each(["stash", "restore", "worktree"])(
+    "repeats a new branch named %s that died reading the config",
+    (name) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        let starts = 0;
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command) || command.args[0] !== "branch")
+            return delegate.spawn(command);
+          starts += 1;
+          return starts === 1
+            ? Effect.succeed(makeUnreadableConfigHandle())
+            : delegate.spawn(command);
+        });
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+
+        yield* driver.execute({
+          operation: "test.branch",
+          cwd,
+          args: ["branch", "--no-track", "--", name, "HEAD"],
+        });
+
+        assert.equal(starts, 2);
+        assert.equal(yield* git(cwd, ["branch", "--list", name]), name);
+      }),
+  );
+
+  /** A driver over real Git that counts the starts of one command, and what each start finds. */
+  const countStarts = (args: ReadonlyArray<string>, afterFailure: () => void = () => {}) =>
+    Effect.gen(function* () {
+      let starts = 0;
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command) || command.args.join(" ") !== args.join(" "))
+          return delegate.spawn(command);
+        starts += 1;
+        return Effect.map(delegate.spawn(command), (handle) =>
+          ChildProcessSpawner.makeHandle({
+            ...handle,
+            exitCode: Effect.tap(handle.exitCode, (exitCode) =>
+              exitCode === 0 ? Effect.void : Effect.sync(afterFailure),
+            ),
+          }),
+        );
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      return { driver, starts: () => starts };
+    });
+
+  // Git ends the first five with their hook's own exit code and prints nothing itself. After any
+  // other hook it adds words of its own, on the hook's last line if the hook left that open.
+  it.effect.each([
+    ["git hook run", "post-checkout", ["hook", "run", "post-checkout"]],
+    ["a checkout of one file", "post-checkout", ["checkout", "--", "README.md"]],
+    ["git restore", "post-checkout", ["restore", "README.md"]],
+    ["a quiet clone", "post-checkout", ["clone", "--quiet", ".", "copy"]],
+    ["a quiet worktree add", "post-checkout", ["worktree", "add", "--quiet", "--detach", "copy"]],
+    ["a commit", "reference-transaction", ["commit", "--allow-empty", "-m", "more"]],
+    ["a new branch with an open line", "reference-transaction", ["branch", "copy"], "%s"],
+    ["a tag with an open warning", "reference-transaction", ["tag", "copy"], "%s\\nwarning: "],
+  ] as ReadonlyArray<
+    readonly [name: string, hook: string, command: ReadonlyArray<string>, print?: string]
+  >)("does not repeat %s whose hook died reading the config", (testCase) =>
+    Effect.gen(function* () {
+      const [, hook, command, print = "%s\\n"] = testCase;
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const hooks = yield* makeTmpDir("git-hooks-");
+      const ran = NodePath.join(hooks, "ran");
+      NodeFS.writeFileSync(
+        NodePath.join(hooks, hook),
+        `#!/bin/sh\n: > '${ran}'\nprintf '${print}' '${unreadableConfigMessage}' >&2\nexit 128\n`,
+        { mode: 0o755 },
+      );
+      const args = ["-c", `core.hooksPath=${hooks}`, ...command];
+      const { driver, starts } = yield* countStarts(args);
+
+      const failed = yield* driver.execute({ operation: "test.hook", cwd, args }).pipe(Effect.flip);
+
+      assert.equal(failed.exitCode, 128);
+      assert.isTrue(NodeFS.existsSync(ran));
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  it.effect("does not repeat a restore that failed after a file system monitor printed that", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const scripts = yield* makeTmpDir("git-hooks-");
+      const monitor = NodePath.join(scripts, "monitor").replaceAll("\\", "/");
+      writeHookDyingLikeGit(monitor);
+      const args = ["-c", `core.fsmonitor=${monitor}`, "-c", "core.fsmonitorHookVersion=2"];
+      args.push("restore", "no-such-file");
+      const { driver, starts } = yield* countStarts(args);
+
+      const failed = yield* driver
+        .execute({ operation: "test.restore", cwd, args })
+        .pipe(Effect.flip);
+
+      assert.equal(failed.reason, "config_unreadable");
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  // Git cannot open a folder as its config, and dies as it does when the file is being replaced.
+  it.effect("does not repeat a pull whose merge died reading the config after a hook ran", () =>
+    Effect.gen(function* () {
+      const remote = yield* makeTmpDir("git-remote-");
+      yield* initRepoWithCommit(remote);
+      const cwd = NodePath.join(yield* makeTmpDir(), "clone");
+      yield* git(remote, ["clone", "--quiet", ".", cwd]);
+      yield* git(remote, ["commit", "--allow-empty", "-m", "more"]);
+      const config = NodePath.join(cwd, ".git", "config");
+      const ran = NodePath.join(cwd, "ran");
+      NodeFS.writeFileSync(
+        NodePath.join(cwd, ".git", "hooks", "reference-transaction"),
+        `#!/bin/sh\n[ "$1" = committed ] && [ ! -e '${ran}' ] || exit 0\n: > '${ran}'\n` +
+          `mv '${config}' '${config}.saved'\nmkdir '${config}'\n`,
+        { mode: 0o755 },
+      );
+      const args = ["pull", "--quiet", "--ff-only"];
+      const { driver, starts } = yield* countStarts(args);
+
+      const failed = yield* driver.execute({ operation: "test.pull", cwd, args }).pipe(Effect.flip);
+
+      assert.equal(failed.exitCode, 128);
+      assert.isTrue(NodeFS.existsSync(ran));
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  it.effect("does not repeat a restore whose trace arrives in short reads", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const hooks = yield* makeTmpDir("git-hooks-");
+      writeHookDyingLikeGit(NodePath.join(hooks, "post-checkout"));
+      yield* writeTextFile(cwd, ".gitattributes", "README.md filter=nested\n");
+      const args = ["-c", `core.hooksPath=${hooks}`, "-c", "filter.nested.smudge=git version"];
+      args.push("restore", "README.md");
+      NodeFS.rmSync(NodePath.join(cwd, "README.md"));
+      let shortReads = 0;
+      const fileSystem = yield* FileSystem.FileSystem;
+      // The first read ends right after the last event of the Git that the filter started.
+      const inShortReads = FileSystem.make({
+        ...fileSystem,
+        open: (file, options) =>
+          fileSystem.open(file, options).pipe(
+            Effect.map((opened): FileSystem.File => {
+              if (!file.includes("t3code-git-trace2-")) return opened;
+              let rest: Uint8Array | undefined;
+              return {
+                ...opened,
+                [FileSystem.FileTypeId]: FileSystem.FileTypeId,
+                stat: opened.stat,
+                seek: (offset, from) => opened.seek(offset, from),
+                readAlloc: (size) =>
+                  Effect.suspend(() => {
+                    if (rest !== undefined) {
+                      const bytes = rest;
+                      rest = undefined;
+                      return Effect.succeedSome(bytes);
+                    }
+                    return Effect.map(
+                      opened.readAlloc(size),
+                      Option.map((bytes) => {
+                        const text = Buffer.from(bytes);
+                        const end = text.indexOf("\n", text.indexOf('"event":"atexit"')) + 1;
+                        if (end === text.length) return bytes;
+                        shortReads += 1;
+                        rest = bytes.subarray(end);
+                        return bytes.subarray(0, end);
+                      }),
+                    );
+                  }),
+              };
+            }),
+          ),
+      });
+      const { driver, starts } = yield* countStarts(args).pipe(
+        Effect.provideService(FileSystem.FileSystem, inShortReads),
+      );
+
+      yield* driver.execute({ operation: "test.restore", cwd, args }).pipe(Effect.flip);
+
+      assert.equal(shortReads, 1);
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  it.effect("repeats a hook run that itself died reading the config, before it ran the hook", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const ran = NodePath.join(cwd, "ran");
+      const hook = NodePath.join(cwd, ".git", "hooks", "post-checkout");
+      NodeFS.mkdirSync(NodePath.dirname(hook), { recursive: true });
+      NodeFS.writeFileSync(hook, `#!/bin/sh\necho ran >> '${ran}'\n`, { mode: 0o755 });
+      const config = NodePath.join(cwd, ".git", "config");
+      NodeFS.renameSync(config, `${config}.saved`);
+      NodeFS.mkdirSync(config);
+      const args = ["hook", "run", "post-checkout"];
+      const { driver, starts } = yield* countStarts(args, () => {
+        NodeFS.rmdirSync(config);
+        NodeFS.renameSync(`${config}.saved`, config);
+      });
+
+      // As inherited when a Git that is traced itself, such as one with a hook, started the server.
+      const env = { GIT_TRACE2_PARENT_SID: "outer" };
+      yield* driver.execute({ operation: "test.hook", cwd, args, env });
+
+      assert.equal(starts(), 2);
+      assert.equal(NodeFS.readFileSync(ran, "utf8"), "ran\n");
     }),
   );
 

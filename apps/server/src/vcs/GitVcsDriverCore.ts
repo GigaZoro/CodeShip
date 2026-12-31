@@ -48,6 +48,8 @@ import {
   availableWorktreeBranch,
   dedupeRemoteBranchesWithLocalMatches,
   gitOutputLine,
+  gitSubcommand,
+  gitSubcommandWords,
   normalizeLegacyWorktreeList,
 } from "@t3tools/shared/git";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
@@ -365,6 +367,7 @@ interface ExecuteGitOptions {
   /** A failure then carries the shapes of Git's own lines, their values removed. */
   quoteGitLines?: boolean | undefined;
   pushes?: boolean | undefined;
+  leftNothing?: Effect.Effect<boolean> | undefined;
 }
 
 function parseBranchAb(value: string): { ahead: number; behind: number } {
@@ -664,7 +667,7 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   // The same prefix also reports permission errors, which retrying cannot fix.
   [/could not lock config file .+: File exists/i, "config_locked"],
   // On Windows a reader that opens .git/config while another git renames config.lock over it
-  // gets an access error instead of ENOENT. Git dies before it acts, so repeating is safe.
+  // gets an access error instead of ENOENT.
   [/unknown error occurred while reading the configuration files/i, "config_unreadable"],
   // Git (seen on 2.39) lists every worktree to refuse a branch checked out twice, and dies on
   // one a parallel `worktree add` is still registering. It dies before creating anything.
@@ -734,38 +737,61 @@ const GIT_DIAGNOSTIC_LINE_PATTERN = /^(?:fatal|error):|^!\s|^\s+!\s/;
 const SSH_TRANSPORT_REFUSAL_PATTERN =
   /Permission denied \((?:publickey|password|keyboard-interactive)|Permission denied, please try again|Host key verification failed/i;
 
-// What Git meets when another Git is at work, always before it prints any progress.
-const CLASH_REASONS: ReadonlySet<GitCommandFailureReason> = new Set([
-  "config_unreadable",
-  "worktree_registration_incomplete",
-]);
-
-const gitDiagnostics = (lines: ReadonlyArray<string>) =>
-  lines
+function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
+  const diagnostics = stderr
+    .split(OUTPUT_LINE_SEPARATOR)
     .filter(
       (line) =>
         GIT_DIAGNOSTIC_LINE_PATTERN.test(line) ||
         (!/^remote:/.test(line) && SSH_TRANSPORT_REFUSAL_PATTERN.test(line)),
     )
     .join("\n");
-
-function classifyGitFailure(
-  stderr: string,
-  lastGitLines: ReadonlyArray<string> = [],
-): GitCommandFailureReason | null {
-  const diagnostics = gitDiagnostics([...stderr.split(OUTPUT_LINE_SEPARATOR), ...lastGitLines]);
-  // Right behind a progress update they are the words of a hook or a filter, and a clash is
-  // repeated: that would run it again.
-  const clashDiagnostics = gitDiagnostics(stderr.split(/\r?\n/));
   if (diagnostics.length === 0) return null;
   if (isNonRepositoryGitStderr(diagnostics)) return "not_a_repository";
   for (const [pattern, reason] of GIT_FAILURE_REASON_PATTERNS) {
-    if (!pattern.test(CLASH_REASONS.has(reason) ? clashDiagnostics : diagnostics)) continue;
+    if (!pattern.test(diagnostics)) continue;
     if (reason === "ref_not_found" && GIT_NOT_A_COMMIT_PATTERN.test(diagnostics)) continue;
     return reason;
   }
   return null;
 }
+
+// All that Git prints when it dies reading its config, which it does before it acts. After a hook it
+// adds words of its own, on the hook's last line where that is still open, so only the whole output
+// tells the two apart. Windows warns about the file first.
+const GIT_DIED_READING_CONFIG =
+  /^(?:warning: [^\r\n]*\r?\n)*fatal: unknown error occurred while reading the configuration files\r?\n$/;
+
+const RELAYING_COMMANDS = new Set(["hook", "checkout", "restore", "clone", "pull", "submodule"]);
+
+/**
+ * Whether Git can end this command with the exit code and the words of a hook, or of another Git
+ * it started, and add nothing itself. Only the trace then tells whether a hook ran.
+ */
+const relaysWhatItStarts = (args: ReadonlyArray<string>) => {
+  const [command = "", action] = gitSubcommandWords(args);
+  return RELAYING_COMMANDS.has(command) || (command === "worktree" && action === "add");
+};
+
+/** The one rule for whether a run that failed on what another Git was writing starts again. */
+const canStartAgain = (
+  input: Pick<GitVcsDriver.ExecuteGitInput, "args" | "leftNothing">,
+  result: GitVcsDriver.ExecuteGitResult,
+): boolean | Effect.Effect<boolean> => {
+  const { reason } = gitFailureFacts(result);
+  if (reason !== "config_unreadable" && reason !== "worktree_registration_incomplete") return false;
+  // `git stash` saves before it cleans up, so a second start would save twice.
+  if (gitSubcommand(input.args) === "stash") return false;
+  // The work of a hook or a filter must not be done twice, so it takes proof that none ran.
+  const ranUserProgram =
+    result.ranUserProgram ??
+    (relaysWhatItStarts(input.args) ||
+      result.exitCode !== 128 ||
+      result.stdout !== "" ||
+      !GIT_DIED_READING_CONFIG.test(result.stderr));
+  if (ranUserProgram) return false;
+  return input.leftNothing ?? reason === "config_unreadable";
+};
 
 // `--short` and `--abbrev-ref` print `heads/<name>` when a tag shares the branch's name, so
 // branch reads take the full ref and strip the prefix themselves.
@@ -1090,12 +1116,15 @@ export function gitFailureFacts(
   options: { readonly quoteGitLines?: boolean | undefined; readonly diskFull?: boolean } = {},
 ) {
   // Git says last why it stopped, and stderr can be cut off before that.
+  const lastLines = result.lastGitLines?.join("\n");
   const reason = options.diskFull
     ? "disk_full"
-    : classifyGitFailure(result.stderr, result.lastGitLines);
+    : classifyGitFailure(
+        lastLines === undefined ? result.stderr : `${result.stderr}\n${lastLines}`,
+      );
   const lines =
     reason === null && options.quoteGitLines
-      ? gitErrorLines(result.lastGitLines?.join("\n") ?? result.stderr, result.errorShapes)
+      ? gitErrorLines(lastLines ?? result.stderr, result.errorShapes)
       : "";
   const diagnostics = [
     result.exitCode === null ? "" : `Exit code ${result.exitCode}.`,
@@ -1243,7 +1272,9 @@ interface Trace2Monitor {
   readonly env: NodeJS.ProcessEnv;
   readonly flush: Effect.Effect<void, never>;
   /** What the trace adds to a failed result, read once Git has exited. */
-  readonly failure: Effect.Effect<Pick<GitVcsDriver.ExecuteGitResult, "errorShapes">>;
+  readonly failure: Effect.Effect<
+    Pick<GitVcsDriver.ExecuteGitResult, "errorShapes" | "ranUserProgram">
+  >;
 }
 
 const nowUnixNano = DateTime.now.pipe(
@@ -1298,6 +1329,54 @@ const UNTRACED: Trace2Monitor = { env: {}, flush: Effect.void, failure: Effect.s
 // Git reports a failure last, so the end of a long trace holds it.
 const TRACE_TAIL_READ_BYTES = 1024 * 1024;
 
+/**
+ * Whether a `child_start` event is Git starting more of itself or a connection. Hooks, filters,
+ * merge drivers and file system monitors are the user's, and most carry no class of their own.
+ */
+function startsOnlyGit(
+  { child_class: childClass, argv, use_shell: usesShell }: Record<string, unknown>,
+  startedByHttpHelper: boolean,
+): boolean {
+  // Before any name: a configured hook, or a filter, can be a `git` command too.
+  if (typeof childClass !== "string" || childClass === "hook") return false;
+  // Git's HTTP helper starts credential helpers and nothing else.
+  if (startedByHttpHelper || childClass.startsWith("transport/")) return true;
+  const program: unknown = Array.isArray(argv) ? argv[0] : undefined;
+  if (typeof program !== "string" || usesShell !== false) return false;
+  return (
+    program === "git" || (childClass === "dashed" && /^git-(?:submodule$|remote-)/.test(program))
+  );
+}
+
+/**
+ * Whether Git started a program of the user's, or undefined when the trace may lack an event. Git
+ * stops tracing for good at a failed write, so it is complete only when every Git in it also wrote
+ * its last event.
+ */
+function traceRanUserProgram(trace: string, cutOff: boolean): boolean | undefined {
+  const httpSessions = new Set<string>();
+  const seen = new Set<string>();
+  const ended = new Set<string>();
+  let complete = !cutOff;
+  for (const line of trace.split("\n")) {
+    if (line === "") continue;
+    const decoded = decodeTrace2Record(line);
+    if (Result.isFailure(decoded) || typeof decoded.success.sid !== "string") {
+      complete = false;
+      continue;
+    }
+    const { event, sid, name } = decoded.success;
+    if (event === "cmd_name" && name === "remote-curl") httpSessions.add(sid);
+    if (event === "child_start" && !startsOnlyGit(decoded.success, httpSessions.has(sid)))
+      return true;
+    seen.add(sid);
+    // The id of a Git starts with that of the Git that started it.
+    if (sid.includes("/")) seen.add(sid.slice(0, sid.lastIndexOf("/")));
+    if (event === "atexit") ended.add(sid);
+  }
+  return complete && seen.size > 0 && seen.size === ended.size ? false : undefined;
+}
+
 const makeTrace2File = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   // A process that Git left running, such as its fsmonitor daemon, can hold the file, which Windows
@@ -1317,7 +1396,12 @@ const makeTrace2File = Effect.gen(function* () {
     const size = Number((yield* fs.stat(traceFilePath)).size);
     const offset = Math.max(0, size - TRACE_TAIL_READ_BYTES);
     const chunks = yield* Stream.runCollect(fs.stream(traceFilePath, { offset }));
-    return { errorShapes: gitErrorShapes(decodeGitText(Buffer.concat(chunks))) };
+    const trace = decodeGitText(Buffer.concat(chunks));
+    const ranUserProgram = traceRanUserProgram(trace, offset > 0);
+    return {
+      errorShapes: gitErrorShapes(trace),
+      ...(ranUserProgram === undefined ? {} : { ranUserProgram }),
+    };
   });
   return {
     traceFilePath,
@@ -1325,6 +1409,8 @@ const makeTrace2File = Effect.gen(function* () {
       GIT_TRACE2_EVENT: traceFilePath,
       // Brief events leave out `file`, which tells Git's own errors from another tool's.
       GIT_TRACE2_EVENT_BRIEF: "0",
+      // Inherited when a traced Git started this server; that Git writes no event here.
+      GIT_TRACE2_PARENT_SID: undefined,
     },
     failure: readFailure.pipe(
       Effect.catch((cause) =>
@@ -1350,7 +1436,7 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
     !progress?.onCredentialHelperStarted &&
     !progress?.onCredentialHelperFinished
   ) {
-    if (!input.tracesErrors) return UNTRACED;
+    if (!input.tracesErrors && !relaysWhatItStarts(input.args)) return UNTRACED;
     // A command runs without its trace: it only explains a failure that may never come.
     return yield* makeTrace2File.pipe(
       Effect.map(({ env, failure }) => ({ env, flush: Effect.void, failure })),
@@ -1810,8 +1896,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (listed.exitCode === 1 && listed.stdout === "") return [];
     const unreadable = new GitCommandError({
       ...gitCommandContext(command),
+      ...gitFailureFacts(listed),
       detail: "Could not read the hooks in Git's configuration.",
-      exitCode: listed.exitCode,
     });
     if (listed.exitCode !== 0 || listed.stdoutTruncated) return yield* unreadable;
     const sections = new Map<string, { command: string; events: Array<string>; off: boolean }>();
@@ -1937,8 +2023,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   });
 
   const pushHooks: GitVcsDriver.GitVcsDriver["Service"]["pushHooks"] = (cwd) =>
-    Effect.map(readPushHooks(cwd), ({ run }) =>
-      run === null ? null : { files: run.files, commands: run.commands, digest: run.digest },
+    readPushHooks(cwd).pipe(
+      retryWhileOsBusy({
+        ...GIT_CLASH_RETRY,
+        while: (error) => error.reason === "config_unreadable",
+      }),
+      Effect.map(({ run }) =>
+        run === null ? null : { files: run.files, commands: run.commands, digest: run.digest },
+      ),
     );
 
   /**
@@ -2248,24 +2340,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
 
-  // Git reads its config before doing anything, so a command that died reading it did nothing.
   const executeRetryingUnreadableConfig = (input: GitVcsDriver.ExecuteGitInput) =>
     executeRaw(input).pipe(
       Effect.filterOrFail(
-        (result) =>
-          result.exitCode === 0 || classifyGitFailure(result.stderr) !== "config_unreadable",
-        (result) => ({ _tag: "UnreadableConfigResult" as const, result }),
+        (result) => result.exitCode === 0,
+        (result) => ({ _tag: "FailedGitResult" as const, result }),
       ),
       retryWhileOsBusy({
         ...GIT_CLASH_RETRY,
         while: (error) =>
-          error._tag === "UnreadableConfigResult" || error.reason === "config_unreadable",
+          error._tag === "FailedGitResult"
+            ? canStartAgain(input, error.result)
+            : // Reading the hooks failed (hookLimits), so Git was never started.
+              error.reason === "config_unreadable",
       }),
-      Effect.catchTags({ UnreadableConfigResult: ({ result }) => Effect.succeed(result) }),
-      Effect.filterOrFail(
-        (result) => input.allowNonZeroExit === true || result.exitCode === 0,
-        (result) => unexpectedExit(input, result),
-      ),
+      Effect.catchTags({
+        FailedGitResult: ({ result }) =>
+          input.allowNonZeroExit
+            ? Effect.succeed(result)
+            : Effect.fail(unexpectedExit(input, result)),
+      }),
     );
 
   const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
@@ -2347,6 +2441,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...(options.quoteGitLines ? { tracesErrors: true } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       ...(options.pushes ? { pushes: true } : {}),
+      ...(options.leftNothing ? { leftNothing: options.leftNothing } : {}),
     });
     if (options.allowNonZeroExit || result.exitCode === 0) return result;
     const facts = gitFailureFacts(result, {
@@ -7600,21 +7695,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           // Hooks and filter drivers may print without bound; only progress lines are read.
           appendTruncationMarker: true,
           keepLineCallbacksAfterTruncation: true,
+          leftNothing,
           ...(registersOnly ? {} : checkoutProgressOptions),
         },
-      ).pipe(
-        // Git can die listing a sibling worktree another `worktree add` is still registering. That
-        // add created nothing, so it is repeated; a checkout already on disk means Git got further
-        // (a post-checkout hook can hit the same race) and its failure stands.
-        retryWhileOsBusy({
-          ...GIT_CLASH_RETRY,
-          while: (error) =>
-            error.reason === "worktree_registration_incomplete" &&
-            fileSystem.exists(worktreePath).pipe(
-              Effect.orElseSucceed(() => true),
-              Effect.map((checkoutExists) => !checkoutExists),
-            ),
-        }),
       );
     const stockCheckout = addCheckout({});
     const sparseCheckout =
