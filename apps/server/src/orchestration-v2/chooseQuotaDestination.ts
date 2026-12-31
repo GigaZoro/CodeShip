@@ -105,6 +105,7 @@ interface DestinationOptions {
   readonly declarationTaskId?: NodeId;
   readonly role?: DelegatedTaskRole;
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
+  readonly acceptsModel?: (provider: ServerProvider, model: string) => boolean;
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   /** The ways to go on with a started chat, best first, instead of `requiredOptions`. */
@@ -238,6 +239,7 @@ function selectionsForSeat(
   effortTier = autoEffortTier(undefined, seat?.role),
   /** Models to find the choices of as if their funding were proven. */
   supposedlyFunded?: ReadonlySet<string>,
+  acceptsModel?: DestinationOptions["acceptsModel"],
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -249,6 +251,7 @@ function selectionsForSeat(
     const base = context.selections.find((s) => s.instanceId === account.instanceId);
     const models = modelsBySlug(account.models);
     const funded = (slug: string) => {
+      if (acceptsModel && !acceptsModel(account, slug)) return false;
       const model = models.get(slug);
       if (!model) return false;
       if (supposedlyFunded?.has(slug)) return true;
@@ -639,6 +642,7 @@ function requestSelections(
     statesAutoTier(options.routingConstraints),
     autoEffortTier(options.routingConstraints, role),
     supposedlyFunded,
+    options.acceptsModel,
   ).filter((selection) => allowsProfile(options, providers.get(selection.instanceId)!, selection));
 }
 
@@ -753,6 +757,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     options.role ??
     options.linkedSeat?.participant.role ??
     demand.seat?.role ??
+    options.routingConstraints?.role ??
     (workClass === "delegated" ? "general" : undefined);
   const defaults = context.settings.delegatedTaskModelSelections;
   const applyRolePin = (member: ProviderWorkflowParticipant): ProviderWorkflowParticipant => {

@@ -898,6 +898,7 @@ export interface AutoQuotaCandidateRequest {
   readonly cwd: string | null;
   readonly registered: ReadonlySet<ProviderInstanceId>;
   readonly acceptsAccount?: (provider: ServerProvider) => boolean;
+  readonly acceptsModel?: (provider: ServerProvider, model: string) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   /** The ways to go on with a started chat, instead of `requiredOptions`. */
   readonly continuation?: ReturnType<typeof autoContinuationWays>;
@@ -1207,23 +1208,40 @@ function driverFailoverModels(
       if (!byInstance) {
         byInstance = new Map();
         byModel.set(choice.model, byInstance);
-        // A tiered model meets the requested tier through effort. Accounts can offer different efforts.
-        candidates.push(
-          prefersTieredAutoModel(driver, choice.model)
-            ? { model: choice.model, profiles: byInstance, tierDistance: 0 }
-            : {
-                model: choice.model,
-                ...(choice.options?.length ? { options: choice.options } : {}),
-                tierDistance,
-              },
-        );
+        // Every Auto profile keeps per-account options, since sibling accounts can offer different efforts.
+        candidates.push({
+          model: choice.model,
+          profiles: byInstance,
+          tierDistance: prefersTieredAutoModel(driver, choice.model) ? 0 : tierDistance,
+        });
       }
+      if (!byInstance.has(account.instanceId)) byInstance.set(account.instanceId, choice);
+    }
+  }
+  // An account whose top rank picked a newer sibling may still offer this model with its own effort.
+  for (const [slug, byInstance] of byModel) {
+    for (const { account } of profileLists) {
+      if (byInstance.has(account.instanceId)) continue;
+      const choice = resolveQuotaAwareAutoProfiles(
+        account,
+        (candidate) => candidate === slug,
+        [],
+        tiered,
+        effort,
+      )[0];
+      if (!choice) continue;
+      const model = modelsBySlug(account.models).get(choice.model);
+      if (quotaAwareAutoTierDistance(model ?? { slug: choice.model }, constraints) === null)
+        continue;
       byInstance.set(account.instanceId, choice);
     }
   }
   if (candidates.length > 0) {
     return candidates.sort(
-      (a, b) => a.tierDistance - b.tierDistance || Number(!!b.profiles) - Number(!!a.profiles),
+      (a, b) =>
+        a.tierDistance - b.tierDistance ||
+        Number(prefersTieredAutoModel(driver, b.model)) -
+          Number(prefersTieredAutoModel(driver, a.model)),
     );
   }
   const seen = new Set<string>();
@@ -1933,7 +1951,7 @@ function continuesSavedModel(
       planIncludesModel(provider),
       ask.requiredOptions,
       statesAutoTier(ask.routingConstraints),
-    autoEffortTier(ask.routingConstraints),
+      autoEffortTier(ask.routingConstraints),
     ).some((profile) => profile.model === savedModel);
   return (model) => model === savedModel || (replaced && modelFamily(provider, model) === family);
 }
@@ -2298,7 +2316,9 @@ function searchLimitFailover(
         ? selectionForAccount(input.providers, target, profile.options)
         : withModelSelectionOptions(
             { instanceId: target.instanceId, model: target.model },
-            sameFamily ? input.selection.options : (profiles?.get(target.instanceId)?.options ?? profile.options),
+            sameFamily
+              ? input.selection.options
+              : (profiles?.get(target.instanceId)?.options ?? profile.options),
           )),
       quotaAwareAuto: true as const,
     };
@@ -4235,10 +4255,11 @@ export const layer = Layer.effect(
           const addProfiles = (
             options: ModelSelection["options"],
             accepts: (profile: ModelSelection) => boolean = () => true,
+            acceptsModel?: typeof input.acceptsModel,
           ) => {
             const profiles = resolveQuotaAwareAutoProfiles(
               provider,
-              allowed,
+              acceptsModel ? (slug) => allowed(slug) && acceptsModel(provider, slug) : allowed,
               options,
               input.includeTierAlternatives,
               input.effortTier,
@@ -4257,6 +4278,7 @@ export const layer = Layer.effect(
                 (profile) =>
                   (input.acceptsSelection?.(provider, profile) ?? true) &&
                   continues(provider, profile),
+                input.acceptsModel,
               ) ?? [],
           );
           const standard = input.seats.length ? addProfiles([]) : undefined;

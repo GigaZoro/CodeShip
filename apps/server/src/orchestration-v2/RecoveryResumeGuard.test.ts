@@ -5706,9 +5706,12 @@ describe("Orchestrator recovery guards end-to-end", () => {
                 heldStarts,
                 cliStarts: yield* cliStartsFor(harness.turns, threadId),
               },
-              when === "after the run stopped"
-                ? { held: "OrchestratorContinuationSnoozedError", heldStarts: 0, cliStarts: 1 }
-                : { held: null, heldStarts: 1, cliStarts: 1 },
+              {
+                held:
+                  when === "after the run stopped" ? "OrchestratorContinuationSnoozedError" : null,
+                heldStarts: when === "after the run stopped" ? 0 : 1,
+                cliStarts: 1,
+              },
             );
           }).pipe(Effect.provide(harness.layer), Effect.scoped);
         }),
