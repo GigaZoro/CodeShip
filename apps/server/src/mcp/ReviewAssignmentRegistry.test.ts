@@ -6,6 +6,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import { READ_MATERIAL_MAX_RESULT_CHARS } from "@t3tools/provider-core/server/reviewMaterial";
 import { Tool } from "effect/ai";
+import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -424,8 +425,25 @@ it.effect("enforces the same read_material JSON result limit in Tool.Meta and re
     const registrySource = yield* fileSystem.readFileString(
       pathService.join(import.meta.dirname, "ReviewAssignmentRegistry.ts"),
     );
-    assert.include(toolsSource, "READ_MATERIAL_MAX_RESULT_CHARS");
-    assert.include(registrySource, "READ_MATERIAL_MAX_RESULT_CHARS");
+    const reviewMaterialSource = yield* fileSystem.readFileString(
+      pathService.join(
+        import.meta.dirname,
+        "../../../../packages/provider-core/src/server/reviewMaterial.ts",
+      ),
+    );
+    assert.match(
+      toolsSource,
+      /\.annotate\(\s*Tool\.Meta,\s*\{\s*"anthropic\/maxResultSizeChars":\s*READ_MATERIAL_MAX_RESULT_CHARS\s*,?\s*\}\s*\)/,
+    );
+    assert.match(registrySource, /resultChars\s*>\s*READ_MATERIAL_MAX_RESULT_CHARS\b/);
+    assert.match(
+      reviewMaterialSource,
+      /readMaterialResultChars\(text\)\s*>\s*READ_MATERIAL_MAX_RESULT_CHARS\b/,
+    );
+    assert.match(
+      reviewMaterialSource,
+      /READ_MATERIAL_MAX_RESULT_CHARS\s*-\s*READ_MATERIAL_JSON_WRAPPER_CHARS/,
+    );
     if (typeof annotatedLimit !== "number") return;
 
     const wrapperChars = JSON.stringify({ text: "" }).length;
@@ -494,7 +512,83 @@ it.effect("enforces the same read_material JSON result limit in Tool.Meta and re
     assert.equal(totalCapRefusal.reason, "too_large");
     assert.include(totalCapRefusal.message, "material[6]");
     assert.include(totalCapRefusal.message, "8388608");
+
+    // When a file violates both the aggregate assignment cap and the per-file result limit,
+    // registration must still name the file and the 500,000-character limit.
+    const simultaneousRefusal = yield* registry
+      .registerFiles({
+        owner,
+        material: [
+          ...Array.from({ length: 6 }, (_, idx) => ({
+            path: `src/part-${idx}.txt`,
+            file: euroFilePath,
+          })),
+          { side: "head", path: "src/oversized.txt", file: overLimitPath },
+        ],
+      })
+      .pipe(Effect.flip);
+    assert.equal(simultaneousRefusal.reason, "too_large");
+    assert.include(simultaneousRefusal.message, "material[6]");
+    assert.include(simultaneousRefusal.message, "src/oversized.txt");
+    assert.include(simultaneousRefusal.message, String(annotatedLimit));
   }).pipe(Effect.provide(registryLayer)),
+);
+
+it.effect(
+  "still names the file and result limit on simultaneous violation when stat reports size 0",
+  () =>
+    Effect.gen(function* () {
+      const zeroStatFileSystem = Layer.effect(
+        FileSystem.FileSystem,
+        Effect.map(FileSystem.FileSystem, (fileSystem) => ({
+          ...fileSystem,
+          stat: (file) =>
+            fileSystem
+              .stat(file)
+              .pipe(Effect.map((info) => ({ ...info, size: ByteSize.bytes(0) }))),
+        })),
+      );
+      yield* Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-review-zero-stat-",
+        });
+        const registry = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
+        const euroFilePath = `${directory}/euros.txt`;
+        const overLimitPath = `${directory}/oversized.txt`;
+        const wrapperChars = JSON.stringify({ text: "" }).length;
+        yield* fileSystem.writeFileString(euroFilePath, "€".repeat(450_000));
+        yield* fileSystem.writeFileString(
+          overLimitPath,
+          "a".repeat(READ_MATERIAL_MAX_RESULT_CHARS - wrapperChars + 1),
+        );
+
+        const refusal = yield* registry
+          .registerFiles({
+            owner,
+            material: [
+              ...Array.from({ length: 6 }, (_, idx) => ({
+                path: `src/part-${idx}.txt`,
+                file: euroFilePath,
+              })),
+              { side: "head", path: "src/oversized.txt", file: overLimitPath },
+            ],
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(refusal.reason, "too_large");
+        assert.include(refusal.message, "material[6]");
+        assert.include(refusal.message, "src/oversized.txt");
+        assert.include(refusal.message, String(READ_MATERIAL_MAX_RESULT_CHARS));
+      }).pipe(
+        Effect.provide(
+          ReviewAssignmentRegistry.layer.pipe(
+            Layer.provide(zeroStatFileSystem),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      );
+    }),
 );
 
 it.effect("refuses oversized custom-broker reads without recording a receipt", () =>
