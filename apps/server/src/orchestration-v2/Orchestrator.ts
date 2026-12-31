@@ -4374,14 +4374,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           resultBarrier === undefined &&
           (yield* hasPendingRestartContinuation(projection.runs));
         if (resultBarrier !== undefined || pendingRestart) {
-          const unheldBehindResult = projection.runs.filter(
-            (run) =>
-              run.status === "queued" &&
-              run.queueHeld !== true &&
-              run.repoCapStartedByPerson !== true &&
-              (waitsBehindHeldResult(projection.messages, run) ||
-                (pendingRestart && run.deliversResult === true)),
-          );
+          const unheldBehindResult = projection.runs.filter((run) => {
+            if (
+              run.status !== "queued" ||
+              run.queueHeld === true ||
+              run.repoCapStartedByPerson === true
+            )
+              return false;
+            if (resultBarrier !== undefined) {
+              return waitsBehindHeldResult(projection.messages, run);
+            }
+            if (run.deliversResult === true) return true;
+            const message = projection.messages.find(
+              (candidate) => candidate.id === run.userMessageId,
+            );
+            if (message?.createdBy === "agent" && message.creationSource === "provider") {
+              return false;
+            }
+            return waitsBehindHeldResult(projection.messages, run);
+          });
           if (unheldBehindResult.length > 0) {
             const now = yield* DateTime.now;
             yield* writeSystemEvents(
@@ -12916,7 +12927,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !alreadyHeldByOffRepoCapBarrier &&
       continuationSourceRunId === undefined &&
       (command.deliversResult === true ||
-        (!answersStop(abortRecovery, latestRun) &&
+        (!bufferedProviderWake &&
+          !answersStop(abortRecovery, latestRun) &&
           isUnattendedWork({ ...command, delegatedCompletion }))) &&
       (yield* hasPendingRestartContinuation(projection.runs).pipe(mapDispatchError(command)));
     // A result waits in line for its seat behind a running turn too: the turn's seat is given up
