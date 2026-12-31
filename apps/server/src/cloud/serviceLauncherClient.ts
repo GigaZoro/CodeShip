@@ -1,5 +1,6 @@
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/serverUpdate";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -289,7 +290,7 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
               forceKillAfter: "1 second",
             }),
           )
-          .pipe(Effect.timeout("30 seconds"), Effect.ignore)
+          .pipe(timeoutProcess("30 seconds"), Effect.ignore)
       : Effect.void;
 
   const exchange = (

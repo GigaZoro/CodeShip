@@ -14,6 +14,7 @@ import noManualMemo from "./rules/no-manual-memo.ts";
 import noManualEffectRuntimeInTests from "./rules/no-manual-effect-runtime-in-tests.ts";
 import noMobileUniwindThemeEscapeHatches from "./rules/no-mobile-uniwind-theme-escape-hatches.ts";
 import noAmbiguousDetailNavigation from "./rules/no-ambiguous-detail-navigation.ts";
+import noBareProcessTimeout from "./rules/no-bare-process-timeout.ts";
 import noCanonicalKeyComparison from "./rules/no-canonical-key-comparison.ts";
 import noMobilePullRequestGlyphLiterals from "./rules/no-mobile-pull-request-glyph-literals.ts";
 import noNativeTitleTooltip from "./rules/no-native-title-tooltip.ts";
@@ -63,7 +64,6 @@ import requireCenteredScrollGutter from "./rules/require-centered-scroll-gutter.
 import requireDisposableRender from "./rules/require-disposable-render.ts";
 import requireForceKillUnderDeadline from "./rules/require-force-kill-under-deadline.ts";
 import requireJsonWrappedSubquery from "./rules/require-json-wrapped-subquery.ts";
-import requireLiftedProcessLimitsInLiveTests from "./rules/require-lifted-process-limits-in-live-tests.ts";
 import requireSettledEditorFocus from "./rules/require-settled-editor-focus.ts";
 import requireSuppressionReason from "./rules/require-suppression-reason.ts";
 import noProviderDriverBranching from "./rules/no-provider-driver-branching.ts";
@@ -88,6 +88,7 @@ export default definePlugin({
     "no-manual-memo": noManualMemo,
     "no-mobile-uniwind-theme-escape-hatches": noMobileUniwindThemeEscapeHatches,
     "no-ambiguous-detail-navigation": noAmbiguousDetailNavigation,
+    "no-bare-process-timeout": noBareProcessTimeout,
     "no-canonical-key-comparison": noCanonicalKeyComparison,
     "no-mobile-pull-request-glyph-literals": noMobilePullRequestGlyphLiterals,
     "no-native-title-tooltip": noNativeTitleTooltip,
@@ -137,7 +138,6 @@ export default definePlugin({
     "require-disposable-render": requireDisposableRender,
     "require-force-kill-under-deadline": requireForceKillUnderDeadline,
     "require-json-wrapped-subquery": requireJsonWrappedSubquery,
-    "require-lifted-process-limits-in-live-tests": requireLiftedProcessLimitsInLiveTests,
     "require-settled-editor-focus": requireSettledEditorFocus,
     "require-suppression-reason": requireSuppressionReason,
     "no-provider-driver-branching": noProviderDriverBranching,

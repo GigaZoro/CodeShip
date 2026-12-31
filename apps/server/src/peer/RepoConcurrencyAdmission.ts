@@ -875,7 +875,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
   const isFolderMissing = yield* HostResources.makeMissingFolderCheck;
   const diskMetadataDirectories = options.commonGitDir
-    ? yield* makeDiskMetadataDirectories(options.commonGitDir)
+    ? makeDiskMetadataDirectories(options.commonGitDir)
     : () => Effect.succeed([]);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const worktreeCapacity = Option.getOrUndefined(

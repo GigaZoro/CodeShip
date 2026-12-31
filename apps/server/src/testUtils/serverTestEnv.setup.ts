@@ -1,6 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off -- resets the proxy of Node's own HTTP clients.
 import * as NodeHttp from "node:http";
 
+import { GitTraceProbeTimeoutFloor } from "@t3tools/provider-core/server/threadGitTrace";
+import { WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
+import { ProcessLimitsApply } from "@t3tools/shared/processDeadline";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+
 import { afterAll, beforeEach } from "vite-plus/test";
 
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
@@ -36,6 +43,17 @@ beforeEach(({ signal }) => {
     { once: true },
   );
 });
+
+const setDefault = <A>(reference: { defaultValue: () => A }, value: () => A) => {
+  reference.defaultValue = value;
+};
+// On the real clock a busy machine, not the code, would decide which process runs past its limit.
+// Only a `TestClock` has `adjust`.
+setDefault(ProcessLimitsApply, () => Clock.clockWith((clock) => Effect.succeed("adjust" in clock)));
+// No `TestClock` holds back the real worker that starts a job host, nor the probes of a Git trace, so
+// their limits are lifted on that clock too. A test about such a limit provides its own.
+setDefault(WindowsJobStartTimeout, () => Duration.infinity);
+setDefault(GitTraceProbeTimeoutFloor, () => Duration.infinity);
 
 // A live run (packages/shared/src/testing/providerEnv.ts) keeps the network and its proxy.
 if (process.env.T3CODE_TEST_KEEP_PROVIDER_ENV !== "1") {

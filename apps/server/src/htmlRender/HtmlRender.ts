@@ -18,6 +18,7 @@ import {
   T3_CODE_LIGHT_THEME_COLORS,
   type ThemeAppearance,
 } from "@t3tools/shared/themePalettes";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -446,7 +447,7 @@ const make = Effect.gen(function* () {
           urlFragment: MEASURE_FRAGMENT,
         }).pipe(Effect.provideContext(services)),
       ).pipe(
-        Effect.timeoutOrElse({
+        timeoutProcessOrElse({
           duration: MEASURE_TIMEOUT,
           orElse: () =>
             Effect.fail(

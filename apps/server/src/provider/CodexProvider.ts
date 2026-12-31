@@ -79,6 +79,7 @@ import {
   type CodexRateLimitsRead,
 } from "./codexUsageLimits.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import packageJson from "../../package.json" with { type: "json" };
 const isCodexAppServerSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 
@@ -965,7 +966,7 @@ const codexProcessGroupIsBusy = Effect.fn("codexProcessGroupIsBusy")(
 const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =>
   codexProcessGroupIsBusy(pid).pipe(
     Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: (busy) => busy }),
-    Effect.timeoutOption(CODEX_STARTUP_WORK_GRACE),
+    timeoutProcessOption(CODEX_STARTUP_WORK_GRACE),
     Effect.ensuring(Scope.close(processScope, Exit.void)),
   );
 
@@ -1150,7 +1151,7 @@ const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
   },
   (effect, input) =>
     effect.pipe(
-      Effect.timeoutOption(
+      timeoutProcessOption(
         resolveProviderProbeTimeoutMs("codex", DEFAULT_TIMEOUT_MS, input.environment),
       ),
     ),

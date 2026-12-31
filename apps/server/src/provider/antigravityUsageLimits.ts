@@ -33,6 +33,7 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 import {
   acquireAntigravityRuntimeTemp,
@@ -406,7 +407,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       input.withReadPermit(
         readUsage(key).pipe(
           Effect.scoped,
-          Effect.timeout("30 seconds"),
+          timeoutProcess("30 seconds"),
           Effect.catch((error) =>
             Effect.logWarning("Antigravity usage read failed.", { error: error._tag }).pipe(
               Effect.andThen(unavailable("probeFailed", FAILED_MESSAGE)),

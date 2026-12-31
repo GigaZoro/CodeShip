@@ -919,6 +919,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   const planFile = path.join(adminDir, windowsRemovalPlanName);
   const inspect = <B>(read: (signal: AbortSignal) => Promise<B>) =>
     Effect.tryPromise({ try: read, catch: inspectError }).pipe(
+      // oxlint-disable-next-line t3code/no-bare-process-timeout -- `read` reads files and starts no command.
       Effect.timeout("10 minutes"),
       Effect.mapError((error) => (error._tag === "GitCommandError" ? error : inspectError(error))),
     );

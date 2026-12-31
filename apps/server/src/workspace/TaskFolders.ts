@@ -356,9 +356,7 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const readWorktreesDirectory = yield* makeWorktreesDirectoryReader;
   const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
-  const diskMetadataDirectories = yield* makeDiskMetadataDirectories(
-    yield* makeGitDiskDirectoryReader,
-  );
+  const diskMetadataDirectories = makeDiskMetadataDirectories(yield* makeGitDiskDirectoryReader);
   const settings = yield* ServerSettings.ServerSettingsService;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;

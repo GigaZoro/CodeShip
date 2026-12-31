@@ -7,6 +7,7 @@ import type {
 } from "@t3tools/contracts/hostMemory";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -263,7 +264,7 @@ const probeThisMachine = Effect.fn("MemoryAdmission.probeThisMachine")(function*
         }),
       )
       .pipe(
-        Effect.timeout(timeout),
+        timeoutProcess(timeout),
         Effect.tapError((cause) =>
           Effect.logWarning("Could not read this machine's memory", { command, cause }),
         ),
