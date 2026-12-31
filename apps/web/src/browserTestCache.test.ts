@@ -61,6 +61,10 @@ it("gives each server its own bundle outside the checkout and removes it on clos
   ]);
   // Vite reports paths with forward slashes on Windows too.
   expect(NodePath.normalize(first.output)).toContain(scratch + NodePath.sep);
+  // An optimizer output outside node_modules would be compiled again as application code.
+  for (const { output } of [first, second]) {
+    expect(NodePath.relative(scratch, output).split(NodePath.sep)).toContain("node_modules");
+  }
   expect(NodePath.dirname(first.output)).not.toBe(NodePath.dirname(second.output));
 
   await first.server.close();

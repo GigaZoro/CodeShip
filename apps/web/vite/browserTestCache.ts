@@ -23,7 +23,9 @@ export function browserTestCachePlugin(parent = NodeOS.tmpdir()): Plugin {
           NodeFS.realpathSync.native(parent),
           `codeship-browser-${NodeCrypto.randomUUID()}`,
         );
-        return { cacheDir: folder };
+        // React Compiler excludes dependencies by their node_modules path. Compiling a bundled
+        // hook again can change how many hooks it calls between renders.
+        return { cacheDir: NodePath.join(folder, "node_modules", ".vite") };
       },
     },
     configureServer({ config }) {
