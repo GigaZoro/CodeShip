@@ -40,6 +40,7 @@ import {
   releasePath,
   worktreeReleaseName,
 } from "../workspace/worktreeRelease.ts";
+import { RELEASE_PROJECTION_TABLES_SQL } from "../workspace/worktreeRelease.testkit.ts";
 import { getWorkspaceInDatabase } from "../workspace/WorktreeOwnershipStore.ts";
 import {
   latestRunError,
@@ -321,19 +322,16 @@ const releaseCliFixture = Effect.gen(function* () {
     Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
     (database) => Effect.sync(() => database.close()),
   );
-  db.exec(`
-    CREATE TABLE orchestration_v2_projection_threads (
-      thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
-    CREATE TABLE orchestration_v2_projection_runs (
-      thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT);
-  `);
+  db.exec(RELEASE_PROJECTION_TABLES_SQL);
   const bind = (id: string, spelling: string, parentId: string | null = null, archived = false) => {
     const lineage = {
       rootThreadId: parentId ?? id,
       parentThreadId: parentId,
       relationshipToParent: parentId === null ? null : "subagent",
     };
-    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?, 'project', ?, NULL)").run(
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?, 'project', ?)",
+    ).run(
       id,
       JSON.stringify({
         branch: "finished",
@@ -343,7 +341,7 @@ const releaseCliFixture = Effect.gen(function* () {
       }),
     );
     db.prepare(
-      "INSERT INTO orchestration_v2_projection_runs VALUES(?, ?, 1, 'completed', '2026-01-01T00:00:00Z')",
+      "INSERT INTO orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, completed_at) VALUES (?, ?, 1, 'completed', '2026-01-01T00:00:00Z')",
     ).run(id, id + "-run");
   };
   const release = (id: string, spelling: string, ...flags: string[]) =>

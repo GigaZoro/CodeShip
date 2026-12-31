@@ -63,6 +63,7 @@ import {
   releaseHold,
   releasedWorktree,
 } from "./worktreeRelease.ts";
+import { RELEASE_PROJECTION_TABLES_SQL } from "./worktreeRelease.testkit.ts";
 
 type InspectorSpec = { readonly files?: true; readonly copyTo?: string };
 const inspector = vi.hoisted(() => ({
@@ -1527,59 +1528,7 @@ const checkoutFamilyDatabase = (fixture: { root: string; checkout: string }) =>
     Effect.sync(() => {
       const dbPath = NodePath.join(fixture.root, "statev2.sqlite");
       const db = new NodeSqlite.DatabaseSync(dbPath);
-      db.exec(`
-        CREATE TABLE orchestration_v2_projection_threads (
-          thread_id TEXT PRIMARY KEY,
-          project_id TEXT NOT NULL,
-          provider_instance_id TEXT,
-          deleted_at TEXT,
-          payload_json TEXT NOT NULL
-        );
-        CREATE TABLE orchestration_v2_projection_runs (
-          run_id TEXT PRIMARY KEY,
-          thread_id TEXT NOT NULL,
-          ordinal INTEGER NOT NULL,
-          status TEXT NOT NULL,
-          completed_at TEXT,
-          payload_json TEXT NOT NULL DEFAULT '{}'
-        );
-        CREATE TABLE orchestration_v2_projection_messages (
-          message_id TEXT PRIMARY KEY,
-          role TEXT NOT NULL,
-          payload_json TEXT NOT NULL
-        );
-        CREATE TABLE orchestration_v2_projection_turn_items (
-          turn_item_id TEXT PRIMARY KEY,
-          thread_id TEXT NOT NULL,
-          run_id TEXT,
-          node_id TEXT,
-          ordinal INTEGER NOT NULL,
-          type TEXT NOT NULL,
-          status TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          payload_json TEXT NOT NULL
-        );
-        CREATE TABLE orchestration_v2_projection_provider_sessions (
-          provider_session_id TEXT PRIMARY KEY,
-          provider_instance_id TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          payload_json TEXT NOT NULL
-        );
-        CREATE TABLE orchestration_v2_projection_provider_session_bindings (
-          provider_session_id TEXT NOT NULL,
-          thread_id TEXT NOT NULL
-        );
-        CREATE TABLE orchestration_v2_projection_subagents (
-          subagent_id TEXT PRIMARY KEY,
-          thread_id TEXT NOT NULL,
-          run_id TEXT,
-          child_thread_id TEXT,
-          origin TEXT NOT NULL,
-          status TEXT NOT NULL,
-          completed_at TEXT,
-          updated_at TEXT NOT NULL
-        );
-      `);
+      db.exec(RELEASE_PROJECTION_TABLES_SQL);
       const insertThread = db.prepare(
         `INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, deleted_at, payload_json) VALUES (?, ?, NULL, ?)`,
       );

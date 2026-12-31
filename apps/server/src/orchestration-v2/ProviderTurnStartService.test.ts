@@ -103,6 +103,7 @@ import {
   releasePath,
   restoreStagedWindowsCheckout,
 } from "../workspace/worktreeRelease.ts";
+import { RELEASE_PROJECTION_TABLES_SQL } from "../workspace/worktreeRelease.testkit.ts";
 import {
   withCheckpointRestoreReservation,
   withWorkspaceLease,
@@ -2868,14 +2869,13 @@ effectIt.live.each([
         Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
         (db) => Effect.sync(() => db.close()),
       );
-      db.exec(`
-      CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
-      CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT);
-    `);
+      db.exec(RELEASE_PROJECTION_TABLES_SQL);
       for (const stmt of WORKTREE_OWNERSHIP_SCHEMA_SQL) db.exec(stmt);
       const singleton = scenario.startsWith("singleton ");
       for (const id of singleton ? [thread.id] : [thread.id, "child"]) {
-        db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, payload_json) VALUES (?, ?, ?)",
+        ).run(
           id,
           thread.projectId,
           JSON.stringify({
@@ -2892,7 +2892,7 @@ effectIt.live.each([
           }),
         );
         db.prepare(
-          "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'completed', NULL)",
+          "INSERT INTO orchestration_v2_projection_runs (thread_id, run_id, ordinal, status) VALUES (?, ?, 1, 'completed')",
         ).run(id, id + "-finished");
       }
       const releaseArgs = [
