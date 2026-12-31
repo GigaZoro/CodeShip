@@ -647,6 +647,20 @@ export function toCustomModelSetting(entry: CustomModelDefinition): CustomModelS
   };
 }
 
+const slugIndexes = new WeakMap<object, ReadonlyMap<string, { readonly slug: string }>>();
+
+/** A catalog by slug, indexed once: judging an account looks each of its models up. */
+export function modelsBySlug<Model extends { readonly slug: string }>(
+  models: ReadonlyArray<Model>,
+): ReadonlyMap<string, Model> {
+  let index = slugIndexes.get(models) as ReadonlyMap<string, Model> | undefined;
+  if (index === undefined) {
+    index = new Map([...models].reverse().map((model) => [model.slug, model]));
+    slugIndexes.set(models, index);
+  }
+  return index;
+}
+
 export function resolveSelectableModel(
   provider: ProviderDriverKind,
   value: string | null | undefined,

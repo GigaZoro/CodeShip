@@ -65,9 +65,9 @@ import {
   type AutoContinuation,
   type AutoContinuationAsk,
   accountsWithRoom,
+  autoContinuationWays,
   autoLimitFailoverTarget,
   automaticAccountEligibility,
-  continuesAutoSelection,
   failoverLimitedLaunch,
   judgeAutoContinuation,
   limitReach,
@@ -7474,7 +7474,7 @@ describe("Operator Quota Firewall (allowBackground: false)", () => {
   );
 });
 
-describe("continuesAutoSelection (AB#21592)", () => {
+describe("autoContinuationWays (AB#21592)", () => {
   const [opus] = autoOpusModels;
   const listing = (driver: string, ...slugs: ReadonlyArray<string>) =>
     provider(primary, {
@@ -7535,7 +7535,10 @@ describe("continuesAutoSelection (AB#21592)", () => {
       continues: false,
     },
   ])("$what: $continues", ({ account, saved, offered, continues }) => {
-    assert.equal(continuesAutoSelection(saved)(account, offered), continues);
+    assert.equal(
+      autoContinuationWays(saved, {})(account).some((way) => way.continues(account, offered)),
+      continues,
+    );
   });
 });
 
@@ -7595,57 +7598,33 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       what: "a newer version, on the options Auto picks",
       account: listing([opus, older]),
       saved: on(older, high),
-      verdict: { kind: "allowed", requiredOptions: undefined },
-    },
-    {
-      what: "a newer version, on the saved options a held route keeps",
-      account: listing([opus]),
-      saved: on(older, high),
-      ask: { keepsOptions: true },
-      verdict: { kind: "allowed", requiredOptions: high },
-    },
-    {
-      what: "a newer version without one of the saved options",
-      account: listing([opus]),
-      saved: on(older, fast),
-      ask: { keepsOptions: true },
-      verdict: { kind: "allowed", requiredOptions: high },
-    },
-    {
-      what: "a version on the saved effort before one that keeps only another option",
-      account: listing([
-        { slug: "claude-opus-5-4", capabilities: withFastMode("xhigh") },
-        { slug: opus, capabilities: effort("high") },
-      ]),
-      saved: on("claude-opus-5-4", fast),
-      ask: { keepsOptions: true },
-      verdict: { kind: "allowed", requiredOptions: high },
+      verdict: { kind: "allowed" },
     },
     {
       what: "a newer version Auto runs only on the saved effort",
       account: listing([{ slug: opus, capabilities: effort("high") }]),
       saved: on(older, high),
-      verdict: { kind: "allowed", requiredOptions: high },
+      verdict: { kind: "allowed" },
     },
     {
       what: "an account whose models are unknown",
       account: listing([]),
       saved: on(older, high),
       ask: { keepsOptions: true },
-      verdict: { kind: "allowed", requiredOptions: high },
+      verdict: { kind: "allowed" },
     },
     {
       what: "a model only its funding could stop, which the router reports",
       account: listing([opus], { status: "authenticated", funding: "unknown" }),
       saved: on(older),
-      verdict: { kind: "allowed", requiredOptions: undefined },
+      verdict: { kind: "allowed" },
     },
     {
       what: "a tier the chat's work asked for",
       account: listing([opus, sonnet]),
       saved: on(sonnet),
       ask: { routingConstraints: { minTier: "standard" } },
-      verdict: { kind: "allowed", requiredOptions: undefined },
+      verdict: { kind: "allowed" },
     },
     {
       what: "a model below the tier the chat's work asked for",
@@ -7733,22 +7712,96 @@ describe("judgeAutoContinuation (AB#21592)", () => {
     assert.deepEqual(judgeAutoContinuation(account, saved, ask), verdict);
   });
 
+  it.each<{
+    readonly what: string;
+    readonly account: ServerProvider;
+    readonly saved: ModelSelection;
+    readonly ask?: AutoContinuationAsk;
+    readonly options: ReadonlyArray<ModelSelection["options"]>;
+  }>([
+    {
+      what: "what Auto picks, then the saved options",
+      account: listing([opus]),
+      saved: on(older, high),
+      options: [undefined, high],
+    },
+    {
+      what: "the saved options of a held route, then what Auto picks",
+      account: listing([opus]),
+      saved: on(older, high),
+      ask: { keepsOptions: true },
+      options: [high, undefined],
+    },
+    {
+      what: "the saved options the newer version still has",
+      account: listing([opus]),
+      saved: on(older, fast),
+      ask: { keepsOptions: true },
+      options: [high, undefined],
+    },
+    {
+      what: "the saved effort before another saved option",
+      account: listing([
+        { slug: "claude-opus-5-4", capabilities: withFastMode("xhigh") },
+        { slug: opus, capabilities: effort("high") },
+      ]),
+      saved: on("claude-opus-5-4", fast),
+      ask: { keepsOptions: true },
+      options: [high, [{ id: "fastMode", value: true }], undefined],
+    },
+    {
+      what: "the saved effort, though one version does not describe its options",
+      account: listing([
+        { slug: "claude-opus-5-7", capabilities: withFastMode("xhigh") },
+        { slug: opus, capabilities: withFastMode("high") },
+        { slug: older, capabilities: null },
+      ]),
+      saved: on("claude-opus-5-7", fast),
+      ask: { keepsOptions: true },
+      options: [fast, [{ id: "fastMode", value: true }], undefined],
+    },
+    {
+      what: "only the saved effort, when Auto has no other for that model",
+      account: listing([{ slug: opus, capabilities: effort("high") }]),
+      saved: on(older, high),
+      options: [high],
+    },
+    {
+      what: "only the options the message asked for",
+      account: listing([opus]),
+      saved: on(older, fast),
+      ask: { requiredOptions: high, keepsOptions: true },
+      options: [high],
+    },
+  ])("goes on with $what", ({ account, saved, ask = {}, options }) => {
+    assert.deepEqual(
+      autoContinuationWays(saved, ask)(account).map((way) => way.requiredOptions),
+      options,
+    );
+  });
+
+  /** Models that count how often something looks at their name. */
+  const countedModels = (family: string, count: number) => {
+    let reads = 0;
+    const models = Array.from({ length: count }, (_, minor) => ({
+      ...listing([opus]).models[0]!,
+      get slug() {
+        reads += 1;
+        return `${family}-${minor}`;
+      },
+    }));
+    return { models, readsPerModel: () => reads / count };
+  };
+
   it("reads each model an account lists a fixed number of times", () => {
     const readsPerModel = (count: number) => {
-      let reads = 0;
-      const models = Array.from({ length: count }, (_, minor) => ({
-        ...listing([opus]).models[0]!,
-        get slug() {
-          reads += 1;
-          return `claude-opus-5-${minor}`;
-        },
-      }));
+      const { models, readsPerModel: result } = countedModels("claude-opus-5", count);
       judgeAutoContinuation({ ...listing([]), models }, on("claude-opus-4-1", high), {
         keepsOptions: true,
       });
-      return reads / count;
+      return result();
     };
-    assert.approximately(readsPerModel(80), readsPerModel(10), 1);
+    assert.isAtMost(readsPerModel(80), readsPerModel(10) + 1);
   });
 
   const launch = { projectId, requesterThreadId: ThreadId.make("thread:dropped-model") };
@@ -7759,7 +7812,9 @@ describe("judgeAutoContinuation (AB#21592)", () => {
     /** What each account lists in the chat's folder; null when nothing could read it. */
     folderModels: (
       instanceId: ProviderInstanceId,
+      cachedOnly: boolean,
     ) => ServerProvider["models"] | null | undefined = () => undefined,
+    settings: Parameters<typeof ServerSettings.layerTest>[0] = {},
   ) =>
     AccountRouting.layer.pipe(
       Layer.provide(
@@ -7768,11 +7823,13 @@ describe("judgeAutoContinuation (AB#21592)", () => {
             providerInstances: Object.fromEntries(
               providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
             ),
+            ...settings,
           }).pipe(Layer.orDie),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
-            autoWorkspaceModels: ({ provider }) =>
-              Effect.succeed(folderModels(provider.instanceId)),
+            autoWorkspaceModels: ({ provider, cachedOnly }) =>
+              Effect.sync(() => folderModels(provider.instanceId, cachedOnly)),
+            fundingForWorkspace: () => Effect.succeed("included"),
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
@@ -8085,6 +8142,116 @@ describe("judgeAutoContinuation (AB#21592)", () => {
         ),
       ),
     ),
+  );
+
+  it.effect("reads no account a chat cannot move to", () => {
+    const probed: ProviderInstanceId[] = [];
+    const accounts = [listing([sonnet]), peer([opus]), peer([opus], third)];
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      yield* routing.routeStartedAuto!({
+        ...launch,
+        cwd: "/repo/wt",
+        unproven: true,
+        selection: on(older),
+      });
+      assert.deepEqual(probed, [primary]);
+    }).pipe(
+      Effect.provide(
+        layerOf(
+          accounts,
+          (instanceId) => {
+            probed.push(instanceId);
+            return undefined;
+          },
+          {
+            providerInstances: {
+              [primary]: { driver: claudeDriver, enabled: true },
+              [second]: { driver: claudeDriver, enabled: true },
+              [third]: { driver: claudeDriver, enabled: true, allowBackground: false },
+            },
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [second]: { enabled: false } } },
+            },
+          },
+        ),
+      ),
+    );
+  });
+
+  it.effect.each([
+    { what: "a check starts no provider to read this folder", cachedModelsOnly: true, probed: [] },
+    { what: "a message reads this folder", cachedModelsOnly: false, probed: [primary, second] },
+  ])("$what", ({ cachedModelsOnly, probed }) => {
+    const seen: ProviderInstanceId[] = [];
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      yield* routing.routeStartedAuto!({
+        ...launch,
+        cwd: "/repo/wt",
+        unproven: true,
+        cachedModelsOnly,
+        selection: on(older),
+      });
+      assert.deepEqual(seen, probed);
+    }).pipe(
+      Effect.provide(
+        layerOf([listing([sonnet]), peer([opus])], (instanceId, cachedOnly) => {
+          if (!cachedOnly) seen.push(instanceId);
+          return null;
+        }),
+      ),
+    );
+  });
+
+  it.effect("a check of a folder nothing has read yet goes by what the accounts list", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      assert.deepEqual(
+        yield* routing.routeStartedAuto!({
+          ...launch,
+          cwd: "/repo/wt",
+          unproven: true,
+          cachedModelsOnly: true,
+          selection: on(older),
+        }),
+        { kind: "same_provider", selection: { instanceId: second, model: opus } },
+      );
+    }).pipe(Effect.provide(layerOf([listing([sonnet]), peer([opus])], () => null))),
+  );
+
+  it.effect("reads each model a fixed number of times to leave a full account", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const readsPerModel = Effect.fnUntraced(function* (count: number) {
+        const { models, readsPerModel: result } = countedModels("claude-sonnet-5", count);
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          yield* routing.routeStartedAuto!({
+            ...launch,
+            cwd: "/repo/wt",
+            unproven: true,
+            ask: { routingConstraints: { minTier: "standard" } },
+            selection: on("claude-opus-5-4"),
+          });
+        }).pipe(
+          Effect.provide(
+            layerOf([
+              {
+                ...listing([], { status: "authenticated", fundingScope: "workspace" }),
+                ...usage(100),
+                models,
+              },
+            ]),
+          ),
+        );
+        return result();
+      });
+      assert.isAtMost(yield* readsPerModel(80), (yield* readsPerModel(10)) + 1);
+    }),
   );
 
   it.effect.each([true, false])(

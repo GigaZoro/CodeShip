@@ -370,22 +370,55 @@ it.effect.each([
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect.each(["slug", "capabilities"] as const)(
-  "explaining an account reads the %s of each of its models a fixed number of times",
-  (field) =>
+it.effect.each([
+  { field: "slug", driver: "claudeAgent" },
+  { field: "capabilities", driver: "claudeAgent" },
+  // Its ids say nothing: the account names the family each belongs to, and so its usage window.
+  { field: "slug", driver: "antigravity" },
+] as const)(
+  "explaining a $driver account reads the $field of each of its models a fixed number of times",
+  ({ field, driver }) =>
     Effect.gen(function* () {
       yield* runMigrations();
       const readsPerModel = (count: number) => {
         let reads = 0;
+        const base = provider(driver);
+        const opaque = driver === "antigravity";
         const account: ServerProvider = {
-          ...provider("claudeAgent"),
+          ...base,
           auth: { status: "authenticated", funding: "unknown" },
+          ...(opaque && {
+            usageLimits: {
+              ...base.usageLimits!,
+              windows: [
+                {
+                  ...base.usageLimits!.windows[0]!,
+                  id: "gemini-5h",
+                  scope: "gemini-default" as const,
+                  usedPercent: 100,
+                },
+              ],
+            },
+          }),
           models: Array.from({ length: count }, (_, minor) => {
+            const slug = opaque ? `model-${minor}` : `claude-opus-5-${minor}`;
             const model = {
-              slug: `claude-opus-5-${minor}`,
-              name: `claude-opus-5-${minor}`,
+              slug,
+              name: slug,
               isCustom: false,
-              capabilities: null,
+              ...(opaque && { nativeModelFamily: `gemini-3.${minor}-neon` }),
+              capabilities: opaque
+                ? {
+                    optionDescriptors: [
+                      {
+                        id: "thought_level",
+                        label: "Thinking",
+                        type: "select" as const,
+                        options: [{ id: "xhigh", label: "Extra high" }],
+                      },
+                    ],
+                  }
+                : null,
             };
             return new Proxy(model, {
               get: (target, key, receiver) => {
@@ -407,6 +440,143 @@ it.effect.each(["slug", "capabilities"] as const)(
       };
       expect(Math.abs((yield* readsPerModel(80)) - (yield* readsPerModel(10)))).toBeLessThan(1);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+/** A Claude account that lists the models given, each with its efforts. */
+const claudeAccount = (
+  id: string,
+  efforts: Readonly<Record<string, ReadonlyArray<string>>>,
+  usageLimits: Partial<NonNullable<ServerProvider["usageLimits"]>> = {},
+): ServerProvider => {
+  const base = provider("claudeAgent");
+  return {
+    ...base,
+    instanceId: ProviderInstanceId.make(id),
+    usageLimits: { ...base.usageLimits!, ...usageLimits },
+    models: Object.entries(efforts).map(([slug, ids]) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Effort",
+            type: "select",
+            options: ids.map((effort) => ({ id: effort, label: effort })),
+          },
+        ],
+      },
+    })),
+  };
+};
+const claudeContext = (accounts: ReadonlyArray<ServerProvider>) => ({
+  ...context,
+  providers: accounts,
+  executableInstanceIds: new Set(accounts.map(({ instanceId }) => instanceId)),
+  settings: {
+    ...context.settings,
+    providerInstances: Object.fromEntries(
+      accounts.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
+    ),
+  },
+});
+
+it.effect.each(["unknown", "included"] as const)(
+  "an account is out of usage once another one on its plan saw that, whatever its funding (%s)",
+  (funding) =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const model = "claude-opus-5-6";
+      const [window] = provider("claudeAgent").usageLimits!.windows;
+      const [owner, peer] = [
+        { id: "owner", usedPercent: 20, checkedAt: time(-2) },
+        { id: "peer", usedPercent: 100, checkedAt: time(0) },
+      ].map(({ id, usedPercent, checkedAt }) => ({
+        ...claudeAccount(
+          id,
+          { [model]: ["xhigh"] },
+          { accountKey: "one-plan", checkedAt, windows: [{ ...window!, usedPercent }] },
+        ),
+        auth: { status: "authenticated" as const, fundingScope: "workspace" as const },
+      })) as [ServerProvider, ServerProvider];
+      const result = yield* chooseQuotaDestination(
+        {
+          ...claudeContext([owner, peer]),
+          selections: [owner, peer].map(({ instanceId }) => ({
+            instanceId,
+            model,
+            options: [{ id: "effort", value: "xhigh" }],
+          })),
+          workspaceFundingByModel: new Map([
+            [owner.instanceId, new Map([[model, funding]])],
+            [peer.instanceId, new Map([[model, "included" as const]])],
+          ]),
+        },
+        "interactive",
+        { accepts: (account) => account.instanceId === owner.instanceId },
+      );
+      expect(result.exclusions).toContainEqual(
+        expect.objectContaining({ instanceId: owner.instanceId, reason: "usage_limited" }),
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each([
+  {
+    outcome: "takes the next way when the best one is at its limit",
+    full: ["claude-opus-5-6"],
+    expected: {
+      kind: "selected",
+      decision: { selection: { model: "claude-opus-5-5" } },
+      requiredOptions: undefined,
+    },
+  },
+  {
+    outcome: "says what stops the best way when no way is left",
+    full: ["claude-opus-5-6", "claude-opus-5-5"],
+    expected: {
+      kind: "unavailable",
+      exclusions: [{ model: "claude-opus-5-6", reason: "usage_limited" }],
+    },
+  },
+])("a started chat with two ways to go on $outcome", ({ full, expected }) =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const [window] = provider("claudeAgent").usageLimits!.windows;
+    const account = claudeAccount(
+      "owner",
+      { "claude-opus-5-6": ["high"], "claude-opus-5-5": ["xhigh"] },
+      {
+        windows: [
+          window!,
+          ...full.map((model) => ({
+            ...window!,
+            id: `full ${model}`,
+            scope: { models: [model] as const },
+            usedPercent: 100,
+          })),
+        ],
+      },
+    );
+    const high = [{ id: "effort", value: "high" }];
+    const result = yield* chooseQuotaDestination(
+      {
+        ...claudeContext([account]),
+        selections: [high, undefined].flatMap((options) =>
+          resolveQuotaAwareAutoProfiles(account, undefined, options),
+        ),
+      },
+      "interactive",
+      {
+        continuation: AccountRouting.autoContinuationWays(
+          { instanceId: account.instanceId, model: "claude-opus-5-4", options: high },
+          { keepsOptions: true },
+        ),
+      },
+    );
+    expect(result).toMatchObject(expected);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect("explains unverified managed Codex and Claude token logins even with quota left", () =>

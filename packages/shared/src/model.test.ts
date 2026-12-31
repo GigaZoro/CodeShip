@@ -17,6 +17,7 @@ import {
   getProviderOptionStatedValue,
   readCustomModelEntries,
   modelPicksEqual,
+  modelsBySlug,
   modelSelectionsEqual,
   pickModelSelection,
   withImplicitFastModeDefault,
@@ -507,5 +508,15 @@ describe("withImplicitFastModeDefault", () => {
     expect(withImplicitFastModeDefault(caps, [{ id: "fastMode", value: true }])).toEqual([
       { id: "fastMode", value: true },
     ]);
+  });
+});
+
+describe("modelsBySlug", () => {
+  it("finds the first model of a name listed twice, as a search of the list does", () => {
+    const listed = [
+      { slug: "opus", name: "first" },
+      { slug: "opus", name: "second" },
+    ];
+    expect(modelsBySlug(listed).get("opus")).toBe(listed.find(({ slug }) => slug === "opus"));
   });
 });

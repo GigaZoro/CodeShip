@@ -20,6 +20,7 @@ import {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   modelSelectionsEqual,
+  modelsBySlug,
   withLegacyOptionSelections,
   withLegacyThinkingLevelOption,
 } from "@t3tools/shared/model";
@@ -38,6 +39,7 @@ import * as Struct from "effect/Struct";
 import {
   allowsProfile,
   asksForTier,
+  type AutoContinuationWay,
   autoDiagnosticModel,
   autoFundingEvidence,
   automaticAccountEligibility,
@@ -51,6 +53,7 @@ import {
   autoQuotaCapacities,
   autoQuotaEntitlementKey,
   earliestAutoQuotaRecovery,
+  fundedUsage,
   type AutoQuotaEntitlement,
   type AutoQuotaRoute,
 } from "./autoQuotaCapacity.ts";
@@ -103,6 +106,8 @@ interface DestinationOptions {
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
+  /** The ways to go on with a started chat, best first, instead of `requiredOptions`. */
+  readonly continuation?: (provider: ServerProvider) => ReadonlyArray<AutoContinuationWay>;
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
 }
 
@@ -240,7 +245,7 @@ function selectionsForSeat(
   for (const account of context.providers) {
     if (!context.executableInstanceIds.has(account.instanceId)) continue;
     const base = context.selections.find((s) => s.instanceId === account.instanceId);
-    const models = new Map(account.models.map((model) => [model.slug, model]));
+    const models = modelsBySlug(account.models);
     const funded = (slug: string) => {
       const model = models.get(slug);
       if (!model) return false;
@@ -548,10 +553,10 @@ export function excludesQuotaVendor(
  * Only a scheduled task must wait for an allowed vendor. Interactive and delegated requests
  * can fall back to the excluded family when no other family has room.
  */
-export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
+const chooseWithVendorRules = Effect.fn("AutoQuota.chooseWithVendorRules")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions = {},
+  options: DestinationOptions,
 ) {
   const { routingConstraints } = options;
   if (excludedVendorFamilies(routingConstraints).size > 0) {
@@ -564,6 +569,33 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
     if (workClass === "scheduled" || dissimilar.kind === "selected") return dissimilar;
   }
   return yield* chooseRoute(context, workClass, options);
+});
+
+/** A catalog without a way to go on still gets a verdict, which names what each account lacks. */
+const NO_WAY: AutoContinuationWay = { requiredOptions: undefined, continues: () => false };
+
+export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
+  context: AutoQuotaCandidateContext,
+  workClass: AutoRouteDecision["workClass"],
+  options: DestinationOptions = {},
+) {
+  const { continuation, ...request } = options;
+  if (continuation === undefined) return yield* chooseWithVendorRules(context, workClass, options);
+  const choose = ({ requiredOptions, continues }: AutoContinuationWay) =>
+    chooseWithVendorRules(context, workClass, {
+      ...request,
+      requiredOptions,
+      accepts: (provider, selection) =>
+        (request.accepts?.(provider, selection) ?? true) && continues(provider, selection),
+    });
+  const [best = NO_WAY, ...others] = context.providers.flatMap(continuation);
+  const first = yield* choose(best);
+  if (first.kind === "selected") return first;
+  for (const way of others) {
+    const next = yield* choose(way);
+    if (next.kind === "selected") return next;
+  }
+  return first;
 });
 
 function fundingIssue(auth: ServerProvider["auth"], source: AutoRouteExclusion["fundingSource"]) {
@@ -605,15 +637,15 @@ type RunsOn = (
   supposedlyFunded?: ReadonlySet<string>,
 ) => readonly ModelSelection[];
 
-/** Why this account cannot take `model` now. Funding counts only when nothing else stops it too. */
-function exclusionReason(
-  context: AutoQuotaCandidateContext,
-  provider: ServerProvider,
-  model: string,
-): AutoRouteExclusion["reason"] {
-  const { kind } = automaticAccountEligibility(provider, { ...context, model });
-  if (kind === "eligible" || kind === "account_unavailable") return "not_eligible";
-  return usageStanding(provider, context, model).limited ? "usage_limited" : kind;
+/** Why an account cannot take `model` now. Funding counts only when nothing else stops it too. */
+function exclusionReasons(context: AutoQuotaCandidateContext) {
+  const usageOf = fundedUsage(context);
+  return (provider: ServerProvider, model: string): AutoRouteExclusion["reason"] => {
+    const { kind } = automaticAccountEligibility(provider, { ...context, model });
+    if (kind === "eligible" || kind === "account_unavailable") return "not_eligible";
+    const { observed, context: known } = usageOf(provider, model);
+    return usageStanding(observed, known, model).limited ? "usage_limited" : kind;
+  };
 }
 
 /**
@@ -621,15 +653,15 @@ function exclusionReason(
  * one that only its own funding rules out. Another model's funding would mislead.
  */
 function excludedModel(
-  context: AutoQuotaCandidateContext,
   provider: ServerProvider,
   runsOn: RunsOn,
+  reasonFor: ReturnType<typeof exclusionReasons>,
 ): string | null {
   const [funded] = runsOn(provider);
   if (funded) return funded.model;
   const blocked = Map.groupBy(
     provider.models.map(({ slug }) => slug),
-    (model) => exclusionReason(context, provider, model),
+    (model) => reasonFor(provider, model),
   );
   for (const models of new Set([
     blocked.get("funding_unverified"),
@@ -651,6 +683,7 @@ function routeExclusions(
     eligibleAccounts.flatMap((account) => account.routes),
     (route) => route.selection.instanceId,
   );
+  const reasonFor = exclusionReasons(context);
   const drops = new Map(context.dropped?.map((entry) => [entry.instanceId, entry]));
   const exclusions: AutoRouteExclusion[] = [];
   for (const provider of context.providers) {
@@ -659,7 +692,7 @@ function routeExclusions(
       const onlyFunding =
         drop.reason !== "metered" ||
         runsOn(provider, new Set(provider.models.map(({ slug }) => slug))).some(
-          ({ model }) => exclusionReason(context, provider, model) === "metered",
+          ({ model }) => reasonFor(provider, model) === "metered",
         );
       exclusions.push(
         onlyFunding ? drop : { ...drop, reason: "not_eligible", fundingSource: "none" },
@@ -669,13 +702,13 @@ function routeExclusions(
     const admitted = routes.get(provider.instanceId);
     if (admitted?.some((route) => route.recovery.kind === "ready")) continue;
     const limited = admitted?.[0];
-    const model = limited?.selection.model ?? excludedModel(context, provider, runsOn);
+    const model = limited?.selection.model ?? excludedModel(provider, runsOn, reasonFor);
     const { source } = autoFundingEvidence(provider, model, context);
     let reason: AutoRouteExclusion["reason"] = "not_eligible";
     if (limited) {
       reason = "usage_limited";
     } else if (context.executableInstanceIds.has(provider.instanceId) && model !== null) {
-      reason = exclusionReason(context, provider, model);
+      reason = reasonFor(provider, model);
     }
     const issue = reason === "funding_unverified" ? fundingIssue(provider.auth, source) : undefined;
     exclusions.push({
@@ -1096,7 +1129,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         a.budget.remaining - a.budget.reserved - (b.budget.remaining - b.budget.reserved),
     )[0];
   const winnerProvider = current.get(winner.route.selection.instanceId);
-  const model = winnerProvider?.models.find((m) => m.slug === winner.route.selection.model);
+  const model = modelsBySlug(winnerProvider?.models ?? []).get(winner.route.selection.model);
   const effortOption = model?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
   const selectedEffort = winner.route.selection.options?.find(
     (o) => o.id === effortOption?.id,
@@ -1146,6 +1179,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   return {
     kind: "selected" as const,
     decision,
+    requiredOptions: options.requiredOptions,
     exclusions,
     fundingEvidence:
       winnerProvider &&

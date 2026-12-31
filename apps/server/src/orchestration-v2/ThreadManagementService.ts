@@ -1846,13 +1846,15 @@ const make = Effect.gen(function* () {
             (checked.kind === "reroute" && !recoveryTarget
               ? checked.routingConstraints
               : yield* readRoutingConstraints(command.commandId, input.threadId, autoRunId));
+          // The router decides the version from what the account lists when it reads that.
           const proposed =
             recoveryTarget ??
             (checked.kind === "reroute"
               ? undefined
-              : checked.kind === "dropped"
-                ? owner
-                : checked.selection);
+              : checked.kind === "same_provider"
+                ? { ...owner, instanceId: checked.selection.instanceId }
+                : owner);
+          const continuationAsk = { ...ask, routingConstraints };
           const judge =
             proposed &&
             ((cachedOnly: boolean) =>
@@ -1861,8 +1863,7 @@ const make = Effect.gen(function* () {
                 projectId,
                 cwd,
                 requesterThreadId: input.threadId,
-                ...ask,
-                routingConstraints,
+                ...continuationAsk,
                 cachedOnly,
               }));
           const logRefusal = (reason: string, detail: string) =>
@@ -1883,23 +1884,14 @@ const make = Effect.gen(function* () {
               detail,
             });
           }
-          const requiredOptions = continuation ? continuation.requiredOptions : requestedOptions;
-          const continues =
-            proposed &&
-            AccountRouting.continuesAutoSelection(proposed, {
-              requiredOptions,
-              routingConstraints,
-            });
           // One selection per command: the first one recorded under its id is the evidence kept.
           const autoRoute = yield* selectQuotaRoute(
             {
               ...baseDestination,
               ...(routingConstraints === undefined ? {} : { routingConstraints }),
-              ...(continues && {
-                accepts: (provider, profile) =>
-                  baseDestination.accepts(provider, profile) && continues(provider, profile),
-              }),
-              ...(requiredOptions === undefined ? {} : { requiredOptions }),
+              ...(proposed
+                ? { continuation: AccountRouting.autoContinuationWays(proposed, continuationAsk) }
+                : requestedOptions && { requiredOptions: requestedOptions }),
             },
             (cause) =>
               proposed && judge

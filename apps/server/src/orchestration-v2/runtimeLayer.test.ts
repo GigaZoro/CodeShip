@@ -23731,17 +23731,25 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               routingLayer,
               Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
                 withAdmission: (effect) => effect,
-                select: ({ accepts, requiredOptions, routingConstraints }) =>
+                select: ({ accepts, continuation, requiredOptions, routingConstraints }) =>
                   Effect.gen(function* () {
                     for (const provider of yield* readProviders) {
                       // An ACP Registry account reports no usage.
                       if ((provider.usageLimits?.windows[0]?.usedPercent ?? 0) >= 100) continue;
-                      const selection = resolveQuotaAwareAutoProfiles(
-                        provider,
-                        undefined,
-                        requiredOptions,
-                        asksForTier(routingConstraints),
-                      ).find((profile) => accepts(provider, profile));
+                      const ways = continuation?.(provider) ?? [
+                        { requiredOptions, continues: () => true },
+                      ];
+                      const [selection] = ways.flatMap((way) =>
+                        resolveQuotaAwareAutoProfiles(
+                          provider,
+                          undefined,
+                          way.requiredOptions,
+                          asksForTier(routingConstraints),
+                        ).filter(
+                          (profile) =>
+                            accepts(provider, profile) && way.continues(provider, profile),
+                        ),
+                      );
                       if (selection) return yield* autoRouteTo(provider, selection);
                     }
                     return yield* new AutoQuotaRouting.QuotaRouteUnavailable({

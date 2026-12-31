@@ -4780,6 +4780,7 @@ export const layer = Layer.effect(
                   scheduled: true,
                   background: true,
                   requesterThreadId: boundAutoThread.id,
+                  cachedModelsOnly: options.cachedOnly,
                 })
               : ({ kind: "stay", selection: owner } as const);
           if (routed.kind === "reroute") {
