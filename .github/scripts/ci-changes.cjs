@@ -101,7 +101,8 @@ function readWorkspace() {
     packages.push({
       name: manifest.name,
       dir,
-      hasTest: Boolean(manifest.scripts?.test),
+      hasTest:
+        typeof manifest.scripts?.test === "string" && manifest.scripts.test.trim().length > 0,
       exports: manifest.exports,
       deps: Object.keys(deps).filter(
         (dep) =>

@@ -107,6 +107,7 @@ import {
   isFileAt,
   isReferenceRepoPath,
   isTestFile,
+  knipCheckPassArgs,
   MAX_SERVER_CHAINS,
   nameKey,
   RETRIED_TEST_MARKER,
@@ -1217,9 +1218,20 @@ const decodeTestSummary = Schema.decodeEffect(
     }),
   ),
 );
-const decodeRootPackageJson = Schema.decodeEffect(
-  Schema.fromJsonString(Schema.Struct({ scripts: Schema.Struct({ "knip:check": Schema.String }) })),
+const decodePackageTestManifest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      scripts: Schema.optional(Schema.Struct({ test: Schema.optional(Schema.Unknown) })),
+    }),
+  ),
 );
+
+export const hasPackageTestScript = (manifestJson: string): boolean =>
+  Option.match(decodePackageTestManifest(manifestJson), {
+    onNone: () => false,
+    onSome: (parsed) =>
+      typeof parsed.scripts?.test === "string" && parsed.scripts.test.trim().length > 0,
+  });
 
 const collectBytes = (stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>) =>
   Stream.runCollect(stream).pipe(Effect.map((chunks) => Buffer.concat(chunks)));
@@ -2990,7 +3002,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     for (const directory of input.suites) {
       const manifest = path.join(root, directory, "package.json");
       const hasTest = yield* fs.readFileString(manifest).pipe(
-        Effect.map((text) => text.includes('"test":')),
+        Effect.map(hasPackageTestScript),
         Effect.orElseSucceed(() => false),
       );
       if (!hasTest) {
@@ -3528,21 +3540,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const runKnip = files.some(
     (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
   );
-  // CI runs knip:check as one script of `vp run <task> && vp run <task>` passes, each a
-  // cached task in vite.config.ts. The passes do not depend on each other, so they run side by
-  // side here.
-  const rootPackage = yield* fs
-    .readFileString(inRoot("package.json"))
-    .pipe(Effect.flatMap(decodeRootPackageJson), Effect.orDie);
-  const knipCheck = rootPackage.scripts["knip:check"];
-  const knipPasses: Array<Array<string>> = [];
-  for (const command of knipCheck.split(" && ")) {
-    const task = /^vp run ([\w:-]+)$/.exec(command.trim())?.[1];
-    if (task === undefined) {
-      return yield* Effect.fail(`check:changed cannot split knip:check: ${command}`);
-    }
-    knipPasses.push(["run", task]);
-  }
+  // Independent cached tasks in vite.config.ts (KNIP_CHECK_PASSES); run side by side here.
+  const knipPasses = knipCheckPassArgs();
 
   // A version bump can leave a patch unused, causing pnpm to reject the install
   // with ERR_PNPM_UNUSED_PATCH. Check it here as Release Smoke does in CI.
