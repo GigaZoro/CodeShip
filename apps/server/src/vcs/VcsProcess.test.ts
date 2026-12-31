@@ -685,6 +685,67 @@ describe("VcsProcess.run", () => {
     }).pipe(Effect.scoped, provideLive, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each([
+    {
+      name: "Git out of processes",
+      command: "git",
+      stderr: "error: cannot fork() for git: Resource temporarily unavailable",
+      fails: true,
+    },
+    {
+      name: "Git out of open files",
+      command: "git",
+      stderr:
+        "warning: unable to access '.git/config': Too many open files\nfatal: not a git repository",
+      fails: true,
+    },
+    {
+      name: "Git's own answer",
+      command: "git",
+      stderr: "fatal: not a git repository",
+      fails: false,
+    },
+    {
+      name: "another program's output",
+      command: "gh",
+      stderr: "error: open: Too many open files",
+      fails: false,
+    },
+  ])("fails a caller that accepts a non-zero exit only for $name", ({ command, stderr, fails }) =>
+    Effect.gen(function* () {
+      const process = yield* VcsProcess.make.pipe(
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: () =>
+              Effect.succeed({
+                stdout: "",
+                stderr,
+                code: ChildProcessSpawner.ExitCode(128),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
+          }),
+        ),
+      );
+      const accepting = process.run({ ...baseInput, command, allowNonZeroExit: true });
+      if (!fails) {
+        assert.strictEqual((yield* accepting).exitCode, 128);
+        return;
+      }
+      const error = yield* Effect.flip(accepting);
+      assert.deepInclude(error, {
+        _tag: "VcsProcessExitError",
+        exitCode: 128,
+        hostExhausted: true,
+        detail: "This computer is out of processes, open files or memory.",
+      });
+    }),
+  );
+
   it.effect("classifies authentication failures without retaining stderr", () =>
     Effect.gen(function* () {
       const secretStderr = "authentication failed for token super-secret-token";

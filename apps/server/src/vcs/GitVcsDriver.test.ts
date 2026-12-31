@@ -3360,7 +3360,10 @@ const gitCommandTiming = (operation: string) =>
   Metric.value(Metric.withAttributes(gitCommandDuration, [["operation", operation]]));
 
 // Keep VcsProcess's exit classification; replace only the subprocess and its clock.
-const makeMeteredDriver = Effect.fn("test.makeMeteredDriver")(function* (exitCode: number) {
+const makeMeteredDriver = Effect.fn("test.makeMeteredDriver")(function* (
+  exitCode: number,
+  stderr = exitCode === 0 ? "" : "fatal: test failure",
+) {
   const process = yield* VcsProcess.make.pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, {
       run: () =>
@@ -3368,7 +3371,7 @@ const makeMeteredDriver = Effect.fn("test.makeMeteredDriver")(function* (exitCod
           Effect.as({
             code: ChildProcessSpawner.ExitCode(exitCode),
             stdout: "git output",
-            stderr: exitCode === 0 ? "" : "fatal: test failure",
+            stderr,
             timedOut: false,
             stdoutTruncated: false,
             stderrTruncated: false,
@@ -3421,6 +3424,32 @@ it.effect("GitVcsDriver counts an allowed non-zero exit as a success", () =>
     const timing = yield* gitCommandTiming(operation);
     assert.strictEqual(timing.count, 1);
     assert.strictEqual(timing.sum, 250);
+  }).pipe(
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
+  ),
+);
+
+it.effect("GitVcsDriver counts an allowed exit the computer had no room for as a failure", () =>
+  Effect.gen(function* () {
+    const operation = "GitVcsDriver.checkpoints.hasHeadCommit";
+    const driver = yield* makeMeteredDriver(
+      128,
+      "error: cannot fork() for cat: Resource temporarily unavailable",
+    );
+
+    const error = yield* driver
+      .execute({
+        operation,
+        cwd: "/repo",
+        args: ["rev-parse", "--verify", "HEAD"],
+        allowNonZeroExit: true,
+      })
+      .pipe(Effect.flip);
+
+    assert.strictEqual(error._tag, "VcsProcessExitError");
+    assert.strictEqual(yield* gitCommandCount(operation, "failure"), 1);
+    assert.strictEqual(yield* gitCommandCount(operation, "success"), 0);
   }).pipe(
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Effect.provideService(Metric.MetricRegistry, new Map()),

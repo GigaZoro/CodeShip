@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
 import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 
+import * as ProcessRunner from "../processRunner.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriverRegistry from "./VcsDriverRegistry.ts";
@@ -181,5 +182,41 @@ describe("VcsDriverRegistry", () => {
       );
       assert.equal(fallbackFailure._tag, "VcsProcessExitError");
     }),
+  );
+
+  it.effect("does not read a Git the computer had no room for as no repository", () =>
+    Effect.gen(function* () {
+      const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+      const error = yield* Effect.flip(registry.detect({ cwd: "/repo" }));
+      assert.deepInclude(error, { _tag: "VcsProcessExitError", hostExhausted: true });
+    }).pipe(
+      Effect.provide(
+        Layer.effect(VcsDriverRegistry.VcsDriverRegistry, VcsDriverRegistry.make).pipe(
+          Layer.provide(
+            Layer.mock(VcsProjectConfig.VcsProjectConfig)({
+              resolveKind: (input) => Effect.succeed(input.requestedKind ?? "auto"),
+            }),
+          ),
+          Layer.provide(Layer.effect(VcsProcess.VcsProcess, VcsProcess.make)),
+          Layer.provide(
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: () =>
+                Effect.succeed({
+                  stdout: "",
+                  stderr:
+                    "warning: unable to access '.git/config': Too many open files\nfatal: not a git repository",
+                  code: ChildProcessSpawner.ExitCode(128),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+            }),
+          ),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
   );
 });

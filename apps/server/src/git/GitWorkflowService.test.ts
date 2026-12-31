@@ -1,7 +1,14 @@
 import { assert, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { GitCommandError, VcsCheckoutBusyError } from "@t3tools/contracts/git";
-import { VcsProcessSpawnError, VcsProcessTimeoutError } from "@t3tools/contracts/vcs";
+import { GitCommandError, GitManagerError, VcsCheckoutBusyError } from "@t3tools/contracts/git";
+import {
+  VcsProcessExitError,
+  VcsProcessMissingExitCodeError,
+  VcsProcessOutputReadError,
+  VcsProcessSpawnError,
+  VcsProcessStdinWriteError,
+  VcsProcessTimeoutError,
+} from "@t3tools/contracts/vcs";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -9,6 +16,7 @@ import * as Option from "effect/Option";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 
 import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
@@ -366,21 +374,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       Layer.provideMerge(NodeServices.layer),
     );
 
-  const exhaustedDetection = new VcsProcessSpawnError({
-    operation: "GitVcsDriver.detectRepository",
-    command: "git",
-    cwd: "/repo",
-    cause: Object.assign(new Error("spawn git EAGAIN"), { code: "EAGAIN" }),
-  });
-
   it.effect("keeps why the VCS driver could not be resolved in the Git command error", () =>
     Effect.gen(function* () {
       const workflow = yield* GitWorkflowService.GitWorkflowService;
       const error = yield* Effect.flip(workflow.hasRefNamed({ cwd: "/repo", refName: "main" }));
       assert.instanceOf(error, GitCommandError);
       assert.include(error.detail, "Failed to resolve the VCS driver for this Git command.");
-      assert.include(error.message, "timed out");
-      assert.include(error.message, "5000ms");
+      assert.include(error.detail, "5000ms");
+      assert.strictEqual(error.message, "Git timed out, so please try again.");
     }).pipe(
       Effect.provide(
         layerWithRegistry(
@@ -400,30 +401,113 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
     ),
   );
 
-  it.effect(
-    "keeps that the host was out of processes when it could not look for a repository",
-    () =>
-      Effect.gen(function* () {
-        const workflow = yield* GitWorkflowService.GitWorkflowService;
-        const errors = [
-          yield* Effect.flip(workflow.hasRefNamed({ cwd: "/repo", refName: "main" })),
-          yield* Effect.flip(workflow.listRefs({ cwd: "/repo" })),
-        ];
-        for (const error of errors) {
+  const detectionContext = {
+    operation: "GitVcsDriver.detectRepository",
+    command: "git",
+    cwd: "/repo",
+  };
+  const spawnError = (code: string, pathOrDescriptor = "git") =>
+    new VcsProcessSpawnError({
+      ...detectionContext,
+      cause: PlatformError.systemError({
+        _tag: code === "ENOENT" ? "NotFound" : "Unknown",
+        module: "ChildProcess",
+        method: "spawn",
+        pathOrDescriptor,
+        cause: Object.assign(new Error(`spawn git ${code}`), { code }),
+      }),
+    });
+  const readFailure = new Error("read EIO");
+
+  it.effect.each([
+    { name: "no processes left", cause: spawnError("EAGAIN"), reason: "host_exhausted" },
+    { name: "a start the system refused", cause: spawnError("EACCES"), reason: "no_answer" },
+    {
+      name: "a timeout",
+      cause: new VcsProcessTimeoutError({ ...detectionContext, timeoutMs: 5_000 }),
+      reason: "timed_out",
+    },
+    {
+      name: "unreadable output",
+      cause: new VcsProcessOutputReadError({
+        ...detectionContext,
+        stream: "stdout",
+        cause: readFailure,
+      }),
+      reason: "no_answer",
+    },
+    {
+      name: "input Git never took",
+      cause: new VcsProcessStdinWriteError({
+        ...detectionContext,
+        stdinBytes: 1,
+        cause: readFailure,
+      }),
+      reason: "no_answer",
+    },
+    {
+      name: "a killed Git",
+      cause: new VcsProcessMissingExitCodeError(detectionContext),
+      reason: "no_answer",
+    },
+    {
+      name: "a Git that ran out of open files",
+      cause: new VcsProcessExitError({
+        ...detectionContext,
+        exitCode: 128,
+        detail: "",
+        hostExhausted: true,
+      }),
+      reason: "host_exhausted",
+    },
+    // These say something about the folder, so they are answers.
+    { name: "a missing folder", cause: spawnError("ENOENT", "/repo"), reason: undefined },
+    { name: "a missing Git", cause: spawnError("ENOENT"), reason: undefined },
+    {
+      name: "a Git error",
+      cause: new VcsProcessExitError({ ...detectionContext, exitCode: 128, detail: "" }),
+      reason: undefined,
+    },
+  ])("says whether looking for a repository got an answer: $name", ({ cause, reason }) =>
+    Effect.gen(function* () {
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const cwd = "/repo";
+      const commandErrors = [
+        yield* Effect.flip(workflow.hasRefNamed({ cwd, refName: "main" })),
+        yield* Effect.flip(workflow.listRefs({ cwd })),
+      ];
+      for (const error of commandErrors) {
+        assert.instanceOf(error, GitCommandError);
+        assert.strictEqual("reason" in error ? error.reason : undefined, reason);
+      }
+      const workflowErrors = [
+        yield* Effect.flip(workflow.status({ cwd })),
+        yield* Effect.flip(workflow.localStatus({ cwd })),
+        yield* Effect.flip(workflow.currentBranch(cwd)),
+        yield* Effect.flip(workflow.unmergedWork({ cwd })),
+        yield* Effect.flip(workflow.remoteStatus({ cwd })),
+        yield* Effect.flip(workflow.repositoryRoot(cwd)),
+        yield* Effect.flip(workflow.renameBranch({ cwd, oldBranch: "a", newBranch: "b" })),
+      ];
+      for (const error of workflowErrors) {
+        if (reason === undefined) {
+          assert.instanceOf(error, GitManagerError);
+        } else {
           assert.instanceOf(error, GitCommandError);
-          assert.propertyVal(error, "reason", "host_exhausted");
-          assert.include(error.message, "out of processes");
+          assert.propertyVal(error, "reason", reason);
         }
-      }).pipe(
-        Effect.provide(
-          layerWithRegistry(
-            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
-              resolve: () => Effect.fail(exhaustedDetection),
-              detect: () => Effect.fail(exhaustedDetection),
-            }),
-          ),
+        assert.strictEqual(error.cause, cause);
+      }
+    }).pipe(
+      Effect.provide(
+        layerWithRegistry(
+          Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+            resolve: () => Effect.fail(cause),
+            detect: () => Effect.fail(cause),
+          }),
         ),
       ),
+    ),
   );
 
   it.effect("says why Git could not read a folder the registry finds no repository in", () =>

@@ -430,25 +430,65 @@ it.effect.each([
     reason: "host_exhausted",
   },
   { stderr: "fatal: mmap failed: Cannot allocate memory", reason: "host_exhausted" },
+  {
+    stderr: "fatal: Out of memory, malloc failed (tried to allocate 4096 bytes)",
+    reason: "host_exhausted",
+  },
+  // Git names the cause in a warning, then dies on a line without it.
+  {
+    stderr:
+      "warning: unable to access '.git/info/exclude': Too many open files\nfatal: cannot use .git/info/exclude as an exclude file",
+    reason: "host_exhausted",
+  },
+  {
+    stderr:
+      "warning: unable to access '.git/config': Too many open files\nfatal: not a git repository (or any of the parent directories): .git",
+    reason: "host_exhausted",
+  },
   // The network, not the host: Git could run.
   { stderr: "fatal: read error: Resource temporarily unavailable", reason: undefined },
   { stderr: "fatal: cannot open 'Too many open files.txt': Permission denied", reason: undefined },
+  // Another computer's memory, and names the caller typed.
+  { stderr: "fatal: remote error: upload-pack: Cannot allocate memory", reason: undefined },
+  { stderr: "remote: fatal: mmap failed: Cannot allocate memory", reason: undefined },
+  {
+    stderr: "fatal: Not a valid object name foo: Cannot allocate memory",
+    reason: "ref_not_found",
+  },
+  { stderr: "fatal: invalid reference: foo: Cannot allocate memory", reason: "ref_not_found" },
+  // Git prints this for a filter program that is not installed, too.
+  {
+    stderr:
+      "error: cannot run no-such-filter: No such file or directory\nerror: cannot fork to run external filter 'no-such-filter'",
+    reason: undefined,
+  },
 ])("reads Git's own failed fork as an exhausted host: $stderr", ({ stderr, reason }) =>
   Effect.gen(function* () {
     const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeFailedHandle(stderr)));
     const driver = yield* makeGitVcsDriverCore().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
-    const error = yield* driver
-      .execute({
-        operation: "GitVcsDriver.test.failedFork",
-        cwd: yield* makeTmpDir(),
-        args: ["worktree", "add", "x"],
-      })
-      .pipe(Effect.flip);
+    const command = {
+      operation: "GitVcsDriver.test.failedFork",
+      cwd: yield* makeTmpDir(),
+      args: ["worktree", "add", "x"],
+    };
+    const error = yield* driver.execute(command).pipe(Effect.flip);
 
     assert.strictEqual(error.exitCode, 1);
     assert.strictEqual(error.reason, reason);
+
+    // A caller that reads the exit code would take this one for Git's answer.
+    const accepted = yield* driver
+      .execute({ ...command, allowNonZeroExit: true })
+      .pipe(Effect.result);
+    if (reason === "host_exhausted") {
+      assert.isTrue(Result.isFailure(accepted));
+      if (Result.isFailure(accepted)) assert.strictEqual(accepted.failure.reason, reason);
+    } else {
+      assert.isTrue(Result.isSuccess(accepted));
+      if (Result.isSuccess(accepted)) assert.strictEqual(accepted.success.exitCode, 1);
+    }
   }).pipe(
     Effect.provide(
       layerServerConfig.pipe(

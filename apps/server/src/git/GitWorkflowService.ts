@@ -33,14 +33,18 @@ import {
   type VcsStatusResult,
   type VcsUnmergedWorkResult,
 } from "@t3tools/contracts/git";
+import type { VcsError } from "@t3tools/contracts/vcs";
 import { gitOutputLine } from "@t3tools/shared/git";
-import { isHostExhaustedError } from "@t3tools/shared/shell";
 
 import * as GitManager from "./GitManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { gitFailureFacts, makeWorktreeSpaceCheck } from "../vcs/GitVcsDriverCore.ts";
+import {
+  gitFailureFacts,
+  makeWorktreeSpaceCheck,
+  unansweredVcsReason,
+} from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import {
   type CheckoutRecoveryOptions,
@@ -269,9 +273,25 @@ const UNMERGED_WORK_FETCH_TIMEOUT = Duration.seconds(10);
 export const resolveFailureDetail = (base: string, cause: { readonly message: string }) =>
   `${base} ${cause.message}`;
 
-// Repository detection starts Git too; a wrapper that hid an exhausted host would read as an answer.
-const hostExhaustedReason = (cause: unknown) =>
-  isHostExhaustedError(cause) ? ({ reason: "host_exhausted" } as const) : {};
+const detectionCommandError = (operation: string, cwd: string, detail: string, cause: VcsError) => {
+  const reason = unansweredVcsReason(cause);
+  return new GitCommandError({
+    operation,
+    command: "vcs-route",
+    cwd,
+    ...(reason === null ? {} : { reason }),
+    detail,
+    cause,
+  });
+};
+
+// A Git that never answered keeps its typed reason: wrapped, it would read as "no repository here".
+const detectionError = (operation: string, cwd: string, detail: string, cause: VcsError) => {
+  const error = detectionCommandError(operation, cwd, detail, cause);
+  return error.reason === undefined
+    ? new GitManagerError({ operation, cwd, detail, cause })
+    : error;
+};
 
 export const make = Effect.gen(function* () {
   const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
@@ -393,17 +413,13 @@ export const make = Effect.gen(function* () {
     cwd: string,
   ) {
     const handle = yield* resolveRepository(cwd).pipe(
-      Effect.mapError(
-        (cause) =>
-          new GitManagerError({
-            operation,
-            cwd,
-            detail: resolveFailureDetail(
-              "Failed to resolve the VCS driver for this Git workflow.",
-              cause,
-            ),
-            cause,
-          }),
+      Effect.mapError((cause) =>
+        detectionError(
+          operation,
+          cwd,
+          resolveFailureDetail("Failed to resolve the VCS driver for this Git workflow.", cause),
+          cause,
+        ),
       ),
     );
     return handle;
@@ -414,60 +430,53 @@ export const make = Effect.gen(function* () {
     cwd: string,
   ) {
     const handle = yield* resolveRepository(cwd).pipe(
-      Effect.mapError(
-        (cause) =>
-          new GitCommandError({
-            operation,
-            command: "vcs-route",
-            cwd,
-            ...hostExhaustedReason(cause),
-            detail: resolveFailureDetail(
-              "Failed to resolve the VCS driver for this Git command.",
-              cause,
-            ),
-            cause,
-          }),
+      Effect.mapError((cause) =>
+        detectionCommandError(
+          operation,
+          cwd,
+          resolveFailureDetail("Failed to resolve the VCS driver for this Git command.", cause),
+          cause,
+        ),
       ),
     );
     return handle;
   });
 
-  const detectGitRepositoryForStatus = Effect.fn("GitWorkflowService.detectGitRepositoryForStatus")(
-    function* (operation: string, cwd: string) {
-      const handle = yield* registry.detect({ cwd }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new GitManagerError({
-              operation,
-              cwd,
-              detail: "Failed to detect a VCS repository for this Git workflow.",
-              cause,
-            }),
+  const detectRepository = (operation: string, cwd: string) =>
+    registry
+      .detect({ cwd })
+      .pipe(
+        Effect.mapError((cause) =>
+          detectionError(
+            operation,
+            cwd,
+            "Failed to detect a VCS repository for this Git workflow.",
+            cause,
+          ),
         ),
       );
-      if (!handle) {
-        return false;
-      }
-      return true;
+
+  const detectGitRepositoryForStatus = Effect.fn("GitWorkflowService.detectGitRepositoryForStatus")(
+    function* (operation: string, cwd: string) {
+      return (yield* detectRepository(operation, cwd)) !== null;
     },
   );
 
   const detectGitRepositoryForCommand = Effect.fn(
     "GitWorkflowService.detectGitRepositoryForCommand",
   )(function* (operation: string, cwd: string) {
-    const handle = yield* registry.detect({ cwd }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new GitCommandError({
+    const handle = yield* registry
+      .detect({ cwd })
+      .pipe(
+        Effect.mapError((cause) =>
+          detectionCommandError(
             operation,
-            command: "vcs-route",
             cwd,
-            ...hostExhaustedReason(cause),
-            detail: "Failed to detect a VCS repository for this Git command.",
+            "Failed to detect a VCS repository for this Git command.",
             cause,
-          }),
-      ),
-    );
+          ),
+        ),
+      );
     if (!handle) {
       return false;
     }
@@ -484,17 +493,8 @@ export const make = Effect.gen(function* () {
 
   return GitWorkflowService.of({
     repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function (cwd) {
-      return registry.detect({ cwd }).pipe(
+      return detectRepository("GitWorkflowService.repositoryRoot", cwd).pipe(
         Effect.map((handle) => (handle?.kind === "git" ? handle.repository.rootPath : null)),
-        Effect.mapError(
-          (cause) =>
-            new GitManagerError({
-              operation: "GitWorkflowService.repositoryRoot",
-              cwd,
-              detail: "Failed to detect a VCS repository for this Git workflow.",
-              cause,
-            }),
-        ),
       );
     }),
     hasCommit: Effect.fn("GitWorkflowService.hasCommit")(function (input) {

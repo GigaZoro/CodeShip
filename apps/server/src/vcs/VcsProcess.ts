@@ -241,6 +241,21 @@ export function isNonRepositoryGitStderr(stderr: string): boolean {
   );
 }
 
+const HOST_EXHAUSTED_STDERR =
+  /^(?:error|fatal|warning): (?!remote error: |(?:not a valid object name|invalid reference:|couldn't find remote ref) )(?:(?:cannot fork\(\)|cannot create async thread|unable to create thread)[^\r\n]*: Resource temporarily unavailable|out of memory\b[^\r\n]*|[^\r\n]*: (?:Too many open files(?: in system)?|Cannot allocate memory))$/im;
+
+// The system refused Git a process, file or memory; the cause can sit in a warning above the fatal
+// line. Left out: a bare "Resource temporarily unavailable" (a network read), "cannot fork to run"
+// (also a missing filter program), remote errors and unquoted ref names (someone else's text).
+export const isHostExhaustedGitStderr = (stderr: string): boolean =>
+  HOST_EXHAUSTED_STDERR.test(stderr);
+
+const isHostExhaustedExit = (
+  input: VcsProcessInput,
+  result: Pick<ProcessRunner.ProcessRunOutput, "code" | "stderr">,
+): boolean =>
+  input.command === "git" && result.code !== 0 && isHostExhaustedGitStderr(result.stderr);
+
 // Classify before discarding stderr; keep paths and process output out of errors.
 const isTransientGitExit = (stderr: string) =>
   /unable to create [^\n]*\.lock['"]?: file exists/i.test(stderr) ||
@@ -319,7 +334,10 @@ export const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.tap((result) => {
-          failedExit = result.code === null || (!input.allowNonZeroExit && result.code !== 0);
+          failedExit =
+            result.code === null ||
+            (!input.allowNonZeroExit && result.code !== 0) ||
+            isHostExhaustedExit(input, result);
           return Effect.void;
         }),
         Effect.mapError(
@@ -396,7 +414,8 @@ export const make = Effect.gen(function* () {
       return yield* new VcsProcessMissingExitCodeError(baseError);
     }
 
-    if (!input.allowNonZeroExit && result.code !== 0) {
+    const hostExhausted = isHostExhaustedExit(input, result);
+    if (hostExhausted || (!input.allowNonZeroExit && result.code !== 0)) {
       const failureKind = classifyNonZeroExit(result.stderr, input.classifyFailure);
       const error = VcsProcessExitError.fromProcessExit(
         baseError,
@@ -411,6 +430,7 @@ export const make = Effect.gen(function* () {
             input.command === "git" &&
             failureKind === "command-failed" &&
             isTransientGitExit(result.stderr),
+          hostExhausted,
           ...(input.notFoundDetail === undefined ? {} : { notFoundDetail: input.notFoundDetail }),
         },
       );

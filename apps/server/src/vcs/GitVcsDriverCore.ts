@@ -16,6 +16,7 @@ import type {
 } from "@t3tools/contracts/review";
 import { MIN_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts/settings";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+import type { VcsError } from "@t3tools/contracts/vcs";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -61,6 +62,7 @@ import {
   resolveSpawnCommand,
   runsGitWithoutConsole,
 } from "@t3tools/shared/shell";
+import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -91,6 +93,7 @@ import {
   Background,
   DEFAULT_MAX_OUTPUT_BYTES,
   gitConfigEnv,
+  isHostExhaustedGitStderr,
   isNonRepositoryGitStderr,
   serverGitConfigEnv,
   unsetInheritedRepositoryEnv,
@@ -656,12 +659,6 @@ const GIT_DISK_FULL =
   /(?:^|: )(?:no space left on device|there is not enough space on the disk|ENOSPC)(?:\.?$|[:,] )/im;
 const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFailureReason]> = [
   [GIT_DISK_FULL, "disk_full"],
-  // Git ran but the system refused it a process, thread, file or memory. A bare "Resource
-  // temporarily unavailable" can also come from a network read, so only process starts count.
-  [
-    /^(?:error|fatal): (?:(?:cannot fork\(\)|cannot create async thread|unable to create thread)[^\n]*: Resource temporarily unavailable|[^\n]*: (?:Too many open files(?: in system)?|Cannot allocate memory))$/im,
-    "host_exhausted",
-  ],
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
   [/is already (?:used by worktree at|checked out at)/i, "branch_checked_out_in_worktree"],
   [
@@ -763,6 +760,8 @@ function classifyGitFailure(
   stderr: string,
   lastGitLines: ReadonlyArray<string> = [],
 ): GitCommandFailureReason | null {
+  // First: an exhausted computer also makes Git claim there is no repository or ref.
+  if (isHostExhaustedGitStderr(stderr)) return "host_exhausted";
   const diagnostics = gitDiagnostics([...stderr.split(OUTPUT_LINE_SEPARATOR), ...lastGitLines]);
   // Right behind a progress update they are the words of a hook or a filter, and a clash is
   // repeated: that would run it again.
@@ -819,6 +818,13 @@ export function isMissingGitCwdError(error: Pick<GitCommandError, "cwd" | "cause
   );
 }
 
+const noAnswerReason = (cwd: string, cause: unknown) =>
+  isMissingGitCwdError({ cwd, cause })
+    ? null
+    : isHostExhaustedError(cause)
+      ? "host_exhausted"
+      : "no_answer";
+
 /**
  * Git could not be started or read, so it said nothing about the repository. A missing folder
  * keeps no reason: that is an answer, and `isMissingGitCwdError` reads it from the cause.
@@ -828,13 +834,38 @@ function gitGaveNoAnswer(
   detail: string,
   cause: unknown,
 ): GitCommandError {
-  const reason = isHostExhaustedError(cause) ? "host_exhausted" : "no_answer";
+  const reason = noAnswerReason(input.cwd, cause);
   return new GitCommandError({
     ...gitCommandContext(input),
-    ...(isMissingGitCwdError({ cwd: input.cwd, cause }) ? {} : { reason }),
+    ...(reason === null ? {} : { reason }),
     detail,
     cause,
   });
+}
+
+/**
+ * Why looking for a repository got no answer from Git, or null when it did. A missing folder and
+ * a missing Git are answers: asking again finds the same.
+ */
+export function unansweredVcsReason(error: VcsError) {
+  switch (error._tag) {
+    case "VcsProcessTimeoutError":
+      return "timed_out";
+    case "VcsProcessSpawnError":
+      return isMissingExecutable(error) ? null : noAnswerReason(error.cwd, error.cause);
+    case "VcsProcessStdinWriteError":
+    case "VcsProcessOutputReadError":
+      return noAnswerReason(error.cwd, error.cause);
+    case "VcsProcessMissingExitCodeError":
+      return "no_answer";
+    case "VcsProcessExitError":
+      return error.hostExhausted === true ? "host_exhausted" : null;
+    case "VcsCheckpointStorageError":
+    case "VcsProcessOutputLimitError":
+    case "VcsRepositoryDetectionError":
+    case "VcsUnsupportedOperationError":
+      return null;
+  }
 }
 
 export { isNonRepositoryGitStderr };
@@ -2220,6 +2251,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         });
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
+
+        if (exitCode !== 0 && isHostExhaustedGitStderr(stderr.text)) {
+          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderr.text });
+          return yield* new GitCommandError({
+            ...gitCommandContext(commandInput),
+            ...facts,
+            detail: gitFailureDetail(facts.reason ?? null),
+          });
+        }
 
         return {
           exitCode,
