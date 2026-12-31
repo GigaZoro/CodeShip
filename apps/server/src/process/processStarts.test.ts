@@ -201,8 +201,8 @@ if (mode === "stop") {
   child.once("exit", (code) => ${lingers} || process.exit(code ?? 1));
   const owner = new (require("node:net").Socket)({ fd: control }).resume();
   owner.once("end", () => child.kill("SIGKILL"));
-  // Its job closes with it.
-  process.once("SIGTERM", () => {
+  // Its job closes with it. Were the listener gone, a second signal would end it before its command.
+  process.on("SIGTERM", () => {
     fs.mkdirSync(stopped, { recursive: true });
     child.kill("SIGKILL");
     process.exit(1);
