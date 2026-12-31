@@ -6,9 +6,8 @@ import * as NodePath from "node:path";
 import * as DateTime from "effect/DateTime";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { type CacheAudit, readCacheAudit, updateCacheAudit } from "./lib/cache-audit.ts";
-import { TEST_FILES_MARKER } from "./lib/cached-tests.ts";
-import { createViteCacheDb, readViteCacheDb } from "./lib/vite-task-cache.testkit.ts";
+import { auditFile, type CacheAudit, readCacheAudit, writeCacheAudit } from "./lib/cache-audit.ts";
+import { cachedOutputs, createViteCacheDb, testGroupKey } from "./lib/vite-task-cache.testkit.ts";
 
 const HOUR = 60 * 60 * 1000;
 const SUSPENDED = { since: "2026-12-30T00:00:00.000Z", commit: "0123456", record: "a.test.ts" };
@@ -33,9 +32,11 @@ const run = (args: ReadonlyArray<string>, scripts = import.meta.dirname) =>
 /** Records a clean comparison that started this long before the repository was made. */
 const cleanAgo = (ms: number, suspended: CacheAudit["suspended"] = {}) => {
   const cleanAt = DateTime.formatIso(DateTime.makeUnsafe(NodeFS.statSync(root).mtimeMs - ms));
-  updateCacheAudit(directory, () => ({ cleanAt, suspended }));
-  return cleanAt;
+  const audit: CacheAudit = { epoch: "one", since: cleanAt, cleanAt, suspended };
+  writeCacheAudit(directory, audit);
+  return audit;
 };
+const suspended = () => readCacheAudit(directory).audit?.suspended;
 
 describe("cache-audit due", () => {
   it("starts a run without a clean comparison, and skips it while one is recent", () => {
@@ -48,7 +49,7 @@ describe("cache-audit due", () => {
 
   it("starts a run when the recorded comparison cannot be read", () => {
     NodeFS.mkdirSync(directory, { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(directory, "cache-audit.json"), "{");
+    NodeFS.writeFileSync(auditFile(directory), "{");
     expect(run(["due"])).toMatchObject({ status: 0, stderr: "" });
   });
 
@@ -68,28 +69,41 @@ describe("cache-audit due", () => {
 
 describe("cache-audit status", () => {
   it("prints the recorded comparison with what stops cached passes", () => {
-    const cleanAt = cleanAgo(49 * HOUR, { "a.test.ts": SUSPENDED });
+    const { cleanAt } = cleanAgo(49 * HOUR, { "a.test.ts": SUSPENDED });
     const { status, stdout } = run(["status"]);
     expect(status).toBe(0);
     expect(stdout).toContain(`"cleanAt": "${cleanAt}"`);
     expect(stdout).toContain("running every check uncached");
+    expect(stdout).toContain("ALERT: no uncached comparison of the check cache has succeeded for");
     expect(stdout).toContain("ALERT: an uncached run contradicted the cached pass of a.test.ts");
+  });
+
+  it("says that no check has run in the clone, or why its audit cannot be read", () => {
+    expect(run(["status"])).toMatchObject({
+      status: 0,
+      stdout: expect.stringMatching(/^\{\}\n.*this clone has no clean uncached comparison/),
+    });
+    NodeFS.mkdirSync(directory, { recursive: true });
+    NodeFS.writeFileSync(auditFile(directory), "{");
+    expect(run(["status"]).stdout).toContain("the cache audit cannot be read");
   });
 });
 
 describe("cache-audit resume", () => {
   const record = () =>
     createViteCacheDb(NodePath.join(directory, "tests", "install.0"), "v23", [
-      { key: "suspended", value: `${TEST_FILES_MARKER}{"a.test.ts":"passed"}\n` },
-      { key: "other", value: `${TEST_FILES_MARKER}{"b.test.ts":"passed"}\n` },
+      { key: testGroupKey(["a.test.ts"]), value: "suspended" },
+      { key: testGroupKey(["b.test.ts"]), value: "other" },
     ]);
 
   it("removes what was still recorded before it lifts the suspension of just that check", () => {
     const file = record();
-    const cleanAt = cleanAgo(HOUR, { "a.test.ts": SUSPENDED, "b.test.ts": SUSPENDED });
+    const audit = cleanAgo(HOUR, { "a.test.ts": SUSPENDED, "b.test.ts": SUSPENDED });
     expect(run(["resume", "a.test.ts"])).toMatchObject({ status: 0, stderr: "" });
-    expect(readViteCacheDb(file).entries.map(({ key }) => key)).toEqual(["other"]);
-    expect(readCacheAudit(directory)).toEqual({ cleanAt, suspended: { "b.test.ts": SUSPENDED } });
+    expect(cachedOutputs(file)).toEqual(["other"]);
+    expect(readCacheAudit(directory)).toEqual({
+      audit: { ...audit, suspended: { "b.test.ts": SUSPENDED } },
+    });
   });
 
   it("keeps a check suspended whose passes it could not remove", () => {
@@ -98,7 +112,16 @@ describe("cache-audit resume", () => {
     const { status, stderr } = run(["resume", "a.test.ts"]);
     expect(status).toBe(1);
     expect(stderr).toContain("Still suspended, since passes could not be removed");
-    expect(readCacheAudit(directory).suspended).toEqual({ "a.test.ts": SUSPENDED });
+    expect(suspended()).toEqual({ "a.test.ts": SUSPENDED });
+  });
+
+  it("lifts nothing from an audit it cannot read", () => {
+    NodeFS.mkdirSync(directory, { recursive: true });
+    NodeFS.writeFileSync(auditFile(directory), "{");
+    const { status, stderr } = run(["resume", "a.test.ts"]);
+    expect(status).toBe(1);
+    expect(stderr).toContain("holds no audit");
+    expect(NodeFS.readFileSync(auditFile(directory), "utf8")).toBe("{");
   });
 
   it("refuses a check that is not suspended, naming those that are", () => {
@@ -106,6 +129,6 @@ describe("cache-audit resume", () => {
     const { status, stderr } = run(["resume", "a.test.ts", "c.test.ts"]);
     expect(status).toBe(1);
     expect(stderr).toContain("Not suspended: c.test.ts. Suspended: a.test.ts.");
-    expect(readCacheAudit(directory).suspended).toEqual({ "a.test.ts": SUSPENDED });
+    expect(suspended()).toEqual({ "a.test.ts": SUSPENDED });
   });
 });

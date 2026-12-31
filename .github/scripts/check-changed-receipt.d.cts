@@ -9,7 +9,10 @@ export interface CheckedTests {
 export interface CheckedRun extends CheckedTests {
   readonly commit: string;
 }
-export function recordPass(cwd: string, tree: string, base: string, run?: CheckedRun): void;
+/** Answers the file the pass is recorded in. */
+export function recordPass(cwd: string, tree: string, base: string, run?: CheckedRun): string;
+/** Removes every recorded pass of the clone. */
+export function forgetPasses(cwd: string): void;
 /** What failed on a kept tree: the commit HEAD was at, and each failed step with the tests it names. */
 export interface FailedCheck {
   readonly commit: string;
@@ -32,6 +35,8 @@ export function retainFailedTree(
   failure: FailedCheck,
   now?: number,
 ): string;
+/** Removes the refs of failed trees past their age or number. */
+export function expireFailedTrees(cwd: string, now?: number): void;
 export function checkedTests(cwd: string, commit: string, base: string): CheckedTests | undefined;
 export function requirePass(cwd: string, localSha: string, remoteSha: string): void;
 export function sweepStaleTempDirs(options?: {

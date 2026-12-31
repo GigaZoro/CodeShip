@@ -5,13 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
 
 import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
-import {
-  cacheTrust,
-  cleanAge,
-  DUE_MS,
-  readCacheAudit,
-  updateCacheAudit,
-} from "./lib/cache-audit.ts";
+import { auditDue, cacheTrust, readCacheAudit } from "./lib/cache-audit.ts";
 import { parseCommandLine } from "./lib/command-line.ts";
 
 const USAGE = "Usage: node scripts/cache-audit.ts due | status | resume <check>...";
@@ -33,47 +27,33 @@ const auditDirectory = () =>
   );
 
 function due() {
-  const audit = readCacheAudit(auditDirectory());
-  const age = cleanAge(audit, Date.now());
-  if (audit.unreadable === undefined && age !== undefined && age <= DUE_MS) {
-    console.log(`The last clean comparison started at ${audit.cleanAt}.`);
-    process.exitCode = SKIP_EXIT_CODE;
+  const recorded = readCacheAudit(auditDirectory());
+  if (auditDue(recorded, Date.now())) {
+    console.log("An uncached comparison is due.");
     return;
   }
-  console.log("An uncached comparison is due.");
+  console.log(`The last clean comparison started at ${recorded.audit?.cleanAt}.`);
+  process.exitCode = SKIP_EXIT_CODE;
 }
 
 function status() {
-  const audit = readCacheAudit(auditDirectory());
-  console.log(JSON.stringify(audit, undefined, 2));
-  for (const line of cacheTrust(audit, Date.now()).lines) console.log(line);
+  const recorded = readCacheAudit(auditDirectory());
+  console.log(JSON.stringify(recorded.audit ?? {}, undefined, 2));
+  for (const line of cacheTrust(recorded, Date.now()).lines) console.log(line);
 }
 
-/** Lets runs cache these checks again, once no pass recorded before the fix is left to replay. */
 async function resume(checks: ReadonlyArray<string>) {
   const directory = auditDirectory();
-  const { suspended } = readCacheAudit(directory);
-  const unknown = checks.filter((check) => !Object.hasOwn(suspended, check));
-  if (unknown.length > 0) {
-    throw new Error(
-      `Not suspended: ${unknown.join(", ")}. Suspended: ${Object.keys(suspended).join(", ") || "none"}.`,
-    );
-  }
-  const [Effect, { listedCheckouts, wipeRecords }] = await Promise.all([
+  // Loaded here, so that the other commands answer without an install.
+  const [Effect, { listedCheckouts, wipeRecords }, { resumeCaching }] = await Promise.all([
     import("effect/Effect"),
     import("./lib/cache-records.ts"),
+    import("./lib/compare-cached-passes.ts"),
   ]);
   const checkouts = listedCheckouts(git("worktree", "list", "--porcelain", "-z"));
-  const failures = await Effect.runPromise(wipeRecords(directory, checkouts, checks));
-  if (failures.length > 0) {
-    throw new Error(`Still suspended, since passes could not be removed: ${failures.join("; ")}`);
-  }
-  updateCacheAudit(directory, (audit) => ({
-    ...audit,
-    suspended: Object.fromEntries(
-      Object.entries(audit.suspended).filter(([check]) => !checks.includes(check)),
-    ),
-  }));
+  await Effect.runPromise(
+    resumeCaching(directory, checks, wipeRecords(directory, checkouts, checks)),
+  );
   console.log(`Cached again: ${checks.join(", ")}.`);
 }
 

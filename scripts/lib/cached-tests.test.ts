@@ -8,7 +8,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
-import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
 import {
   ARGUMENT_CHARACTERS,
@@ -33,20 +33,7 @@ import {
   TEST_FILES_MARKER,
 } from "./cached-tests.ts";
 import { readsCheckoutGit } from "./run-cached-test-group.ts";
-
-// Vite+'s fspy skips tracking paths under /dev (such as Linux /dev/shm), so nested `vp run --cache`
-// fixture workspaces must live outside /dev even when the outer test runner sets TMPDIR to /dev/shm.
-const tracedTempDir = (): string => {
-  const dir = NodeOS.tmpdir();
-  if (!isLinuxHost) return dir;
-  let resolved = dir;
-  try {
-    resolved = NodeFS.realpathSync(dir);
-  } catch {
-    // Keep dir as-is if realpath fails.
-  }
-  return resolved === "/dev" || resolved.startsWith("/dev/") ? "/tmp" : dir;
-};
+import { tracedTempDir } from "./vite-task-cache.testkit.ts";
 
 function writeLinuxDurations(serverDir: string, weights: Record<string, number>) {
   const table = Object.fromEntries(
@@ -942,10 +929,13 @@ describe("cachedTestTasks", () => {
     );
     try {
       const request = NodePath.join(directory, "request.json");
+      const groupTasks = (raw?: string) => {
+        const tasks = cachedTestTasks(raw, undefined, "linux");
+        return tasks["test-cache"]!.dependsOn!.map((key) => tasks[key]!);
+      };
       const load = async (body: object) => {
         await NodeFSP.writeFile(request, JSON.stringify({ groupSize: 5, ...body }));
-        const tasks = cachedTestTasks(undefined, undefined, "linux");
-        return tasks["test-cache"]!.dependsOn!.map((key) => tasks[key]!);
+        return groupTasks();
       };
       vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
       const files = [
@@ -956,13 +946,16 @@ describe("cachedTestTasks", () => {
       ];
       // No run of this checkout groups these files so: "c" before "a", and "b" apart from both.
       const groups = [["apps/web/c.test.ts", "apps/web/a.test.ts"], ["apps/server/d.test.ts"]];
-      const tasks = await load({ files, groups });
-      expect(
-        tasks.map((task) => [task.cwd, task.command.match(/\.\/[^']+\.test\.ts/g)]).sort(),
-      ).toEqual([
-        ["apps/server", ["./d.test.ts"]],
-        ["apps/web", ["./c.test.ts", "./a.test.ts"]],
-      ]);
+      // A nested Vite+ run gets the request as text.
+      const asText = groupTasks(JSON.stringify({ files, groupSize: 5, groups }));
+      for (const tasks of [await load({ files, groups }), asText]) {
+        expect(
+          tasks.map((task) => [task.cwd, task.command.match(/\.\/[^']+\.test\.ts/g)]).sort(),
+        ).toEqual([
+          ["apps/server", ["./d.test.ts"]],
+          ["apps/web", ["./c.test.ts", "./a.test.ts"]],
+        ]);
+      }
       expect(countTestGroups({ files, groupSize: 5, groups }, undefined, "linux")).toEqual({
         server: 1,
         other: 1,

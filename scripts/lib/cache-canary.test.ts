@@ -4,7 +4,12 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
-import { CANARY_CHANNELS, CANARY_DIRECTORY } from "./compare-cached-passes.ts";
+import {
+  CANARY_CHANNELS,
+  CANARY_DIRECTORY,
+  CANARY_SUITE,
+  canaryTitle,
+} from "./compare-cached-passes.ts";
 
 // `vp run cache:audit` edits these inputs and expects a rerun each time (runCacheCanary). Without them, as in every
 // other run, there is nothing to read and the test passes.
@@ -22,8 +27,8 @@ const read = {
     ),
 } satisfies Record<(typeof CANARY_CHANNELS)[number], (file: string) => string>;
 
-describe("cache canary", () => {
-  it.each(CANARY_CHANNELS)("passes until its %s input says otherwise", (channel) => {
+describe(CANARY_SUITE, () => {
+  it.each(CANARY_CHANNELS)(canaryTitle("%s"), (channel) => {
     const file = NodePath.join(import.meta.dirname, "../..", CANARY_DIRECTORY, `${channel}.txt`);
     expect(read[channel](file)).not.toBe("fail");
   });

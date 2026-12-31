@@ -132,6 +132,9 @@ export function relativeTestPath(base: string, target: string): string {
  */
 export const TEST_FILES_MARKER = "__T3_TEST_FILES__=";
 export const GROUP_TIME_MARKER = "__T3_GROUP_TIME__=";
+/** The program each group runs with, in scripts/lib. */
+export const TEST_GROUP_RUNNER = "run-cached-test-group.ts";
+
 export const testGroupTask = (files: readonly string[]) =>
   "test-cache:" + NodeCrypto.createHash("sha256").update(files.join("\0")).digest("hex");
 
@@ -1040,8 +1043,9 @@ export function cachedTestTasks(
   }
   const named = changed && "edited" in request;
   const edited = named ? names("edited", "edited test files") : [];
-  // The cache audit runs recorded groups again as they were, whatever this checkout would group.
-  const recorded: unknown = changed && "groups" in request ? request.groups : undefined;
+  // The cache audit runs recorded groups again as they were, whatever this checkout would group. check:changed names
+  // its groups from the request itself, so a request passed as text has to give the same ones.
+  const recorded: unknown = "groups" in request ? request.groups : undefined;
   const requested = new Set<unknown>(request.files);
   if (
     recorded !== undefined &&
@@ -1087,7 +1091,7 @@ export function cachedTestTasks(
     }
     const runner = relativeTestPath(
       directory,
-      NodePath.join(normalizedRoot, "scripts/lib/run-cached-test-group.ts"),
+      NodePath.join(normalizedRoot, "scripts/lib", TEST_GROUP_RUNNER),
     );
     // check:changed runs the tests beside a change as `vp test run --passWithNoTests` would, so a
     // test the package's config leaves out passes there, while test:cached and a job whose caller

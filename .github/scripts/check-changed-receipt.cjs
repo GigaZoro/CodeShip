@@ -82,6 +82,9 @@ function gitUnlessAbsent(cwd, args) {
   }
 }
 
+// Starts the temporary name of a pass being written, which names no tree.
+const WRITING = "writing-";
+
 // Every worktree of a repository shares its git directory, so a pass in one worktree covers a push from another.
 const receiptDirectory = (cwd) =>
   path.join(
@@ -150,10 +153,21 @@ function recordPass(cwd, tree, base, run) {
     const stat = fs.statSync(file, { throwIfNoEntry: false });
     if (stat && now - stat.mtimeMs > RECEIPT_DAYS * DAY_MS) fs.rmSync(file, { force: true });
   }
-  // Written then renamed, so a reader never finds half of it. The temporary name names no tree.
-  const temp = path.join(directory, `writing-${process.pid}-${tree}.${base}`);
+  // Written then renamed, so a reader never finds half of it.
+  const temp = path.join(directory, `${WRITING}${process.pid}-${tree}.${base}`);
   fs.writeFileSync(temp, run === undefined ? "" : JSON.stringify(run));
-  fs.renameSync(temp, path.join(directory, `${tree}.${base}`));
+  const receipt = path.join(directory, `${tree}.${base}`);
+  fs.renameSync(temp, receipt);
+  return receipt;
+}
+
+// Removes every recorded pass, so that each tree is checked again before main or a review takes it. One being written
+// stays: its run asks afterwards whether it still holds.
+function forgetPasses(cwd) {
+  const directory = receiptDirectory(cwd);
+  for (const name of fs.existsSync(directory) ? fs.readdirSync(directory) : []) {
+    if (!name.startsWith(WRITING)) fs.rmSync(path.join(directory, name), { force: true });
+  }
 }
 
 // Keeps the tree a failed check ran on, whose new objects are in `objects`, as a commit on `base` whose message is
@@ -196,18 +210,29 @@ function retainFailedTree(cwd, objects, tree, base, failure, now = Date.now()) {
     .trim();
   const ref = `${FAILED_TREE_REFS}${tree}`;
   git(cwd, ["update-ref", ref, commit]);
+  expireFailedTrees(cwd, now);
+  return ref;
+}
+
+// Every check runs this, passing or not: with failures alone doing it, the last ones would stay for good.
+function expireFailedTrees(cwd, now = Date.now()) {
   const kept = git(cwd, [
     "for-each-ref",
     "--sort=-committerdate",
-    "--format=%(refname) %(committerdate:unix)",
+    "--format=%(refname) %(objectname) %(committerdate:unix)",
     FAILED_TREE_REFS,
   ]).split("\n");
-  for (const [index, line] of kept.entries()) {
-    const [name, seconds] = line.split(" ");
+  for (const [index, line] of kept.filter(Boolean).entries()) {
+    const [ref, commit, seconds] = line.split(" ");
     const expired = now - Number(seconds) * 1000 > FAILED_TREE_DAYS * DAY_MS;
-    if (expired || index >= FAILED_TREES_KEPT) git(cwd, ["update-ref", "-d", name]);
+    if (!expired && index < FAILED_TREES_KEPT) continue;
+    try {
+      git(cwd, ["update-ref", "-d", ref, commit]);
+    } catch (error) {
+      // The tree failed again meanwhile and its ref names that failure, or another run removed it first.
+      if (gitUnlessAbsent(cwd, ["rev-parse", "--verify", "--quiet", ref]) === commit) throw error;
+    }
   }
-  return ref;
 }
 
 // The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that recorded them:
@@ -322,6 +347,8 @@ function reviewCoverage(cwd, sha) {
 module.exports = {
   alternateObjectDirectory,
   checkedTests,
+  expireFailedTrees,
+  forgetPasses,
   recordPass,
   requirePass,
   retainFailedTree,

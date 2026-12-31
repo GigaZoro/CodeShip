@@ -6,7 +6,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { isTestFile, TEST_FILES_MARKER } from "./cached-tests.ts";
+import { EDITED_TEST, isTestFile, TEST_GROUP_RUNNER } from "./cached-tests.ts";
 import {
   cacheVersions,
   databaseName,
@@ -69,29 +69,72 @@ export const replayedChecks = Effect.fn("cacheAudit.replayedChecks")(function* (
     .map(([check]) => check);
 });
 
-/** The test files of each pass `value` prints, in the order their group ran them. */
-function markedGroups(value: Buffer) {
-  const groups: Array<ReadonlyArray<string>> = [];
-  for (
-    let at = value.indexOf(TEST_FILES_MARKER);
-    at !== -1;
-    at = value.indexOf(TEST_FILES_MARKER, at + 1)
-  ) {
-    const start = at + TEST_FILES_MARKER.length;
-    const end = value.indexOf("}", start);
-    if (end === -1) break;
-    let files: unknown;
-    try {
-      files = JSON.parse(value.toString("utf8", start, end + 1));
-    } catch {
-      // A test can print the marker without a group behind it.
-      continue;
-    }
-    if (typeof files === "object" && files !== null && Object.keys(files).length > 0) {
-      groups.push(Object.keys(files));
-    }
+/** Reads the fields a key is made of: little-endian numbers, and texts behind their length. */
+function keyFields(key: Uint8Array) {
+  const bytes = Buffer.from(key.buffer, key.byteOffset, key.byteLength);
+  let at = 0;
+  const take = (length: number) => {
+    if (at + length > bytes.length) throw new Error("the key ends early");
+    at += length;
+    return bytes.subarray(at - length, at);
+  };
+  const size = () => Number(take(8).readBigUInt64LE());
+  const text = () => take(size()).toString("utf8");
+  const end = () => {
+    if (at < bytes.length) throw new Error("the key goes on");
+  };
+  return { kind: () => take(4).readUInt32LE(), size, text, end };
+}
+
+/** The directory and arguments of the command a cache entry's key starts with. Its environment follows. */
+function keyCommand(key: Uint8Array) {
+  const { kind, size, text } = keyFields(key);
+  const cwd = text();
+  // Whether the program is a name or a path.
+  kind();
+  text();
+  return { cwd, args: Array.from({ length: size() }, text) };
+}
+
+/** The task a fingerprint's key names, by its package's directory, empty for a root task. */
+function keyTask(key: Uint8Array) {
+  const { kind, size, text, end } = keyFields(key);
+  if (kind() !== 0) throw new Error("the key names no task");
+  const task = text();
+  size();
+  size();
+  // Arguments added to the task's own.
+  Array.from({ length: size() }, text);
+  const directory = text();
+  end();
+  return { task, directory };
+}
+
+/** What `read` finds in `key`, or undefined where Vite+ wrote one this module does not know. */
+function decoded<A>(read: (key: Uint8Array) => A, key: unknown) {
+  if (!(key instanceof Uint8Array)) return undefined;
+  try {
+    return read(key);
+  } catch {
+    return undefined;
   }
-  return groups;
+}
+
+/**
+ * The test files of the group a key's command runs, in their order. What the group printed cannot tell them: a
+ * worker that was replaced prints its files apart from the others.
+ */
+function keyGroup(key: Uint8Array) {
+  const { cwd, args } = keyCommand(key);
+  const runner = args.findIndex((arg) => NodePath.posix.basename(arg) === TEST_GROUP_RUNNER);
+  const end = args.indexOf("--");
+  if (runner === -1 || end === -1) return undefined;
+  const files = args
+    .slice(runner + 1, end)
+    .filter((arg) => !arg.startsWith("--"))
+    .map((arg) => (arg.startsWith(EDITED_TEST) ? arg.slice(EDITED_TEST.length) : arg))
+    .map((file) => NodePath.posix.join(cwd, file));
+  return files.length > 0 && files.every(isTestFile) ? files : undefined;
 }
 
 const openCache = (version: string, options: NodeSqlite.DatabaseSyncOptions = {}) => {
@@ -116,7 +159,7 @@ function holdsRecords(database: NodeSqlite.DatabaseSync, version: string) {
   return true;
 }
 
-/** Every group of test files with a pass in `cache`, and how many records name none. */
+/** Every group of test files with a pass in `cache`, and how many passes name none. */
 export function recordedGroups(cache: string) {
   const groups = new Map<string, ReadonlyArray<string>>();
   let unreadable = 0;
@@ -124,20 +167,23 @@ export function recordedGroups(cache: string) {
     const version = NodePath.join(cache, name);
     using database = openCache(version, { readOnly: true });
     if (!holdsRecords(database, version)) continue;
-    for (const { value } of database.prepare("SELECT value FROM cache_entries").iterate()) {
-      const marked =
-        value instanceof Uint8Array
-          ? markedGroups(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
-          : [];
-      if (marked.length === 0) unreadable += 1;
-      for (const files of marked) groups.set(files.join("\0"), files);
+    for (const { key } of database.prepare("SELECT key FROM cache_entries").iterate()) {
+      const files = decoded(keyGroup, key);
+      if (files === undefined) unreadable += 1;
+      else groups.set(files.join("\0"), files);
     }
   }
   return { groups: [...groups.values()], unreadable };
 }
 
-/** Runs `remove` in one transaction on every version of `cache`, and answers what failed. */
-function pruneCache(cache: string, remove: (database: NodeSqlite.DatabaseSync) => void) {
+/** A cache entry's key, and that of the fingerprint that names its task, which only the latest entry has. */
+interface RecordKeys {
+  readonly entry: unknown;
+  readonly fingerprint: unknown;
+}
+
+/** Removes the passes `wrong` picks, or all, from every version of `cache`, and answers what failed. */
+function pruneCache(cache: string, wrong: ((keys: RecordKeys) => boolean) | "all") {
   const failures: Array<string> = [];
   let versions: ReadonlyArray<string>;
   try {
@@ -151,11 +197,23 @@ function pruneCache(cache: string, remove: (database: NodeSqlite.DatabaseSync) =
       using database = openCache(version);
       if (!holdsRecords(database, version)) continue;
       database.exec("BEGIN IMMEDIATE");
-      remove(database);
-      // A task's fingerprint without its pass would still explain a miss by it.
-      database.exec(
-        "DELETE FROM task_fingerprints WHERE value NOT IN (SELECT key FROM cache_entries)",
-      );
+      if (wrong === "all") {
+        database.exec("DELETE FROM cache_entries; DELETE FROM task_fingerprints");
+      } else {
+        const keys = database
+          .prepare(
+            "SELECT c.key AS entry, f.key AS fingerprint FROM cache_entries c LEFT JOIN task_fingerprints f ON f.value = c.key",
+          )
+          .all();
+        const remove = database.prepare("DELETE FROM cache_entries WHERE key = ?");
+        for (const { entry, fingerprint } of keys) {
+          if (entry !== undefined && wrong({ entry, fingerprint })) remove.run(entry);
+        }
+        // A task's fingerprint without its pass would still explain a miss by it.
+        database.exec(
+          "DELETE FROM task_fingerprints WHERE value NOT IN (SELECT key FROM cache_entries)",
+        );
+      }
       database.exec("COMMIT");
     } catch (error) {
       failures.push(`${version}: ${error instanceof Error ? error.message : String(error)}`);
@@ -165,22 +223,24 @@ function pruneCache(cache: string, remove: (database: NodeSqlite.DatabaseSync) =
 }
 
 /**
- * Removes every pass that ran one of `files` from every install's shared cache, and answers what it
+ * Removes every pass that ran one of `files`, or every pass, from each install's shared cache, and answers what it
  * could not remove. The lock keeps a rollover from copying a pass while it is removed.
  */
 const wipeTestRecords = Effect.fn("cacheAudit.wipeTestRecords")(
-  function* (partitions: string, files: ReadonlyArray<string>) {
+  function* (partitions: string, files: ReadonlyArray<string> | "all") {
     if (files.length === 0 || !NodeFS.existsSync(partitions)) return [];
     yield* holdPartitionLock(partitions);
     return yield* Effect.try({
       try: () =>
         NodeFS.readdirSync(partitions).flatMap((partition) =>
-          pruneCache(NodePath.join(partitions, partition), (database) => {
-            const named = database.prepare(
-              "DELETE FROM cache_entries WHERE instr(value, CAST(? AS BLOB)) > 0",
-            );
-            for (const file of files) named.run(`${JSON.stringify(file)}:"`);
-          }),
+          pruneCache(
+            NodePath.join(partitions, partition),
+            files === "all"
+              ? "all"
+              : ({ entry }) =>
+                  // A pass that names no group could be of any test.
+                  decoded(keyGroup, entry)?.some((file) => files.includes(file)) ?? true,
+          ),
         ),
       catch: String,
     });
@@ -192,41 +252,45 @@ const wipeTestRecords = Effect.fn("cacheAudit.wipeTestRecords")(
     ),
 );
 
-/** Removes every pass of these tasks (`<package>#<task>` or a root task) from each checkout's own cache. */
-const wipeTaskRecords = (checkouts: ReadonlyArray<string>, tasks: ReadonlyArray<string>) =>
-  tasks.length === 0
-    ? []
-    : checkouts.flatMap((checkout) =>
-        pruneCache(NodePath.join(checkout, CHECKOUT_CACHE), (database) => {
-          for (const task of tasks) {
-            const parts = task.split("#");
-            database
-              .prepare(
-                `DELETE FROM cache_entries WHERE key IN (SELECT value FROM task_fingerprints WHERE ${parts
-                  .map(() => "instr(key, CAST(? AS BLOB)) > 0")
-                  .join(" AND ")})`,
-              )
-              .run(...parts);
-          }
-          // A pass no fingerprint names could be any task's.
-          database.exec(
-            "DELETE FROM cache_entries WHERE key NOT IN (SELECT value FROM task_fingerprints)",
-          );
-        }),
-      );
+/** Removes every pass of these tasks (`<package>#<task>` or a root task), or every pass, from each checkout's cache. */
+function wipeTaskRecords(checkouts: ReadonlyArray<string>, checks: ReadonlyArray<string> | "all") {
+  if (checks.length === 0) return [];
+  const tasks =
+    checks === "all"
+      ? []
+      : checks.map((check) => {
+          const [directory, task] = check.includes("#") ? check.split("#") : ["", check];
+          return { directory, task };
+        });
+  const wrong = ({ entry, fingerprint }: RecordKeys) => {
+    // An earlier pass of a task has no fingerprint left, and only its directory tells whose it can be.
+    const named = decoded(keyTask, fingerprint);
+    const directory = named?.directory ?? decoded(keyCommand, entry)?.cwd;
+    return (
+      directory === undefined ||
+      tasks.some(
+        (task) => task.directory === directory && (named === undefined || task.task === named.task),
+      )
+    );
+  };
+  return checkouts.flatMap((checkout) =>
+    pruneCache(NodePath.join(checkout, CHECKOUT_CACHE), checks === "all" ? "all" : wrong),
+  );
+}
 
-/** Removes every pass of these checks from every cache a run in this clone replays, and answers what it could not. */
+/**
+ * Removes every pass of these checks, or every pass, from each cache a run in this clone replays, and answers what
+ * it could not.
+ */
 export const wipeRecords = Effect.fn("cacheAudit.wipeRecords")(function* (
   directory: string,
   checkouts: ReadonlyArray<string>,
-  checks: ReadonlyArray<string>,
+  checks: ReadonlyArray<string> | "all",
 ) {
-  const files = checks.filter(isTestFile);
+  const files = checks === "all" ? checks : checks.filter(isTestFile);
+  const tasks = checks === "all" ? checks : checks.filter((check) => !isTestFile(check));
   return [
     ...(yield* wipeTestRecords(NodePath.join(directory, "tests"), files)),
-    ...wipeTaskRecords(
-      checkouts,
-      checks.filter((check) => !isTestFile(check)),
-    ),
+    ...wipeTaskRecords(checkouts, tasks),
   ];
 });

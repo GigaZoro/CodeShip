@@ -257,14 +257,17 @@ It also edits a file a cached test reads, itself and through a child process, an
 
 - A check that fails twice against its cached pass is suspended for that clone, its passes are removed from every checkout, and later runs print an `ALERT:` line and run it uncached.
   Once its fix is on main, `node scripts/cache-audit.ts resume <check>` lets runs cache it again.
+- An edit that the cache misses makes every pass doubtful: all are removed, and runs neither replay nor share passes until a comparison is clean again.
+- A run that was under way when a comparison found a wrong pass fails and asks to be repeated, since it may rest on that pass.
+  Trees that passed before are checked again before main takes them, for the same reason.
 - Cached passes count for 48 hours after the last clean comparison started.
-  Past that, or in a clone that never had one, `check:changed` runs every check uncached and says why. It still publishes its passes for later runs.
-- After 36 hours without a clean comparison every run prints an `ALERT:` line, since the task is then off or failing.
+  Past that, or in a clone that never had one, `check:changed` runs every check uncached and says why. It still shares its test passes for later runs.
+- After 36 hours without a clean comparison, counted from a clone's first check if it never had one, every run prints an `ALERT:` line, since the task is then off or failing.
 
 `node scripts/cache-audit.ts status` shows the last comparison and the suspended checks, which live in `t3-check-changed/cache-audit.json` in the clone's common Git folder.
+A file that cannot be read stops all replay and is never overwritten, because it may name wrong passes. Move it away and run the comparison to start a new one.
 The comparison covers the test groups, typecheck, knip and license passes. Format, lint and `node --test` files are never cached.
-`vp run cache:audit` refuses any commit but main's, since a branch's own failures say nothing about the cache.
-To try it on a committed branch, name the commit to compare with: `node scripts/check-changed.ts --audit HEAD`.
+`vp run cache:audit` fetches main and refuses any other commit: a branch's own failures say nothing about the cache, and what it finds decides what every later run trusts.
 
 A failed `check:changed` keeps the tree it ran on for 14 days, at most 200 of them, so that a change to test selection or to the cache can be tried on real failures.
 Each is a local commit on the compared base, whose message holds the failed steps and tests as JSON:

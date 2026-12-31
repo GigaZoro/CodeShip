@@ -8,6 +8,8 @@ const path = require("node:path");
 const {
   alternateObjectDirectory,
   checkedTests,
+  expireFailedTrees,
+  forgetPasses,
   recordPass,
   requirePass,
   retainFailedTree,
@@ -524,6 +526,61 @@ test("a failed tree goes after 14 days, and the oldest go beyond 200", () =>
     assert.equal(refs().length, 200);
     assert.ok(refs().includes(newest));
     assert.ok(!refs().includes(recent));
+  }));
+
+test("main refuses every tree whose pass was forgotten", () =>
+  withRoot((root) => {
+    const { work, base, git, objects } = fixture(root);
+    forgetPasses(work);
+    recordPass(work, workingTree(work, objects), base);
+    const head = git("rev-parse", "HEAD");
+    requirePass(work, head, base);
+    forgetPasses(work);
+    assert.throws(() => requirePass(work, head, base), /has not passed/);
+  }));
+
+test("expired trees go without a new failure, and one that failed again meanwhile stays", (t) =>
+  withRoot((root) => {
+    const { work, base, git, write, objects } = fixture(root);
+    const day = 24 * 60 * 60 * 1000;
+    const now = 1_800_000_000_000;
+    const old = now - 15 * day;
+    expireFailedTrees(work, now);
+    const fail = (text) => {
+      write("app.txt", text);
+      return retainFailedTree(work, objects, workingTree(work, objects), base, FAILURE, old);
+    };
+    const [, removed, again] = ["expired\n", "removed\n", "again\n"].map(fail);
+    const latest = git("commit-tree", "-m", "check:changed failed", `${again}^{tree}`);
+    const childProcess = require("node:child_process");
+    const real = childProcess.execFileSync;
+    let others = () => {
+      git("update-ref", "-d", removed);
+      git("update-ref", again, latest);
+    };
+    t.mock.method(childProcess, "execFileSync", (file, args, options) => {
+      if (!args.includes("-d")) return real(file, args, options);
+      const act = others;
+      others = () => {};
+      act();
+      return real(file, args, options);
+    });
+    delete require.cache[require.resolve("./check-changed-receipt.cjs")];
+    require("./check-changed-receipt.cjs").expireFailedTrees(work, now);
+    assert.equal(
+      git("for-each-ref", "--format=%(refname) %(objectname)", "refs/t3/failed-checks/"),
+      `${again} ${latest}`,
+    );
+  }));
+
+test("a failed tree that cannot be removed is reported", () =>
+  withRoot((root) => {
+    const { work, base, git, objects } = fixture(root);
+    const now = 1_800_000_000_000;
+    const tree = workingTree(work, objects);
+    const ref = retainFailedTree(work, objects, tree, base, FAILURE, now);
+    fs.writeFileSync(path.join(work, git("rev-parse", "--git-path", `${ref}.lock`)), "");
+    assert.throws(() => expireFailedTrees(work, now + 15 * 24 * 60 * 60 * 1000), /cannot lock ref/);
   }));
 
 test("a receipt read whose git call timed out once runs again past its lock, and twice fails", (t) =>
