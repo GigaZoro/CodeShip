@@ -1399,14 +1399,7 @@ const make = Effect.gen(function* () {
     const thread = yield* orchestrator.getThreadShell(threadId);
     if (thread === null || (thread.activeProviderThreadId === null && thread.latestRunId === null))
       return;
-    const current = thread.modelSelection;
-    // Picking Auto again leaves the chat where its last route put it.
-    if (
-      current.quotaAwareAuto === true &&
-      current.instanceId === pick.instanceId &&
-      current.model === pick.model
-    )
-      return;
+    if (Orchestrator.keepsAutoRoute(thread, pick)) return;
     const constraints = yield* readRoutingConstraints(
       commandId,
       threadId,
@@ -1802,6 +1795,37 @@ const make = Effect.gen(function* () {
             command.type === "message.dispatch" && !recoveryTarget
               ? yield* recoveryAccountFilter(command)
               : undefined;
+          // Re-routing a started Auto thread must not carry the previous provider's option IDs
+          // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
+          // for a different selection explicitly.
+          const { requiredOptions: _priorOptions, ...baseDestination } = destination;
+          const requestedOptions =
+            command.requestedModelSelection !== undefined
+              ? command.requestedModelSelection.options
+              : input.selection === undefined ||
+                  // Auto offers a person no options: a composer sends those of the run it shows.
+                  (command.type === "message.dispatch" && typedByPersonInClient(command)) ||
+                  modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
+                ? undefined
+                : input.selection.options;
+          const ask: AccountRouting.AutoContinuationAsk = {
+            accepts: baseDestination.accepts,
+            routingConstraints: input.routingConstraints,
+            // A recovery names the options of the run it continues; nobody asked for them now.
+            requiredOptions:
+              recoveryTarget && command.requestedModelSelection === undefined
+                ? undefined
+                : requestedOptions,
+            // A new route for the model of a proven one keeps its options, on another account too.
+            keepsOptions: recoveryTarget !== undefined || thread.autoRouteOwnerRunId !== undefined,
+          };
+          // A later turn of the same work names no constraints of its own.
+          const autoRunId =
+            (command.type === "message.dispatch"
+              ? command.automaticContinuationOfRunId
+              : undefined) ??
+            thread.latestRunId ??
+            undefined;
           const checked =
             !recoveryTarget &&
             Object.hasOwn(routing, "routeStartedAuto") &&
@@ -1814,39 +1838,19 @@ const make = Effect.gen(function* () {
                   background,
                   requesterThreadId: input.threadId,
                   ...(acceptsRecovery && { acceptsRecovery }),
+                  ask,
+                  autoRunId,
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
           // A route proves one model, so the next version of a dropped one needs its own.
           if (checked.kind === "stay" && proven && checked.selection.model === owner.model)
             return stayOn(checked.selection);
-          // Re-routing a started Auto thread must not carry the previous provider's option IDs
-          // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
-          // for a different selection explicitly.
-          const { requiredOptions: _priorOptions, ...baseDestination } = destination;
-          // A later turn of the same work names no constraints of its own.
           const routingConstraints =
             input.routingConstraints ??
             (checked.kind === "reroute" && !recoveryTarget
               ? checked.routingConstraints
-              : yield* readRoutingConstraints(
-                  command.commandId,
-                  input.threadId,
-                  (command.type === "message.dispatch"
-                    ? command.automaticContinuationOfRunId
-                    : undefined) ??
-                    thread.latestRunId ??
-                    undefined,
-                ));
-          const requestedOptions =
-            command.requestedModelSelection !== undefined
-              ? command.requestedModelSelection.options
-              : input.selection === undefined ||
-                  // Auto offers a person no options: a composer sends those of the run it shows.
-                  (command.type === "message.dispatch" && typedByPersonInClient(command)) ||
-                  modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
-                ? undefined
-                : input.selection.options;
+              : yield* readRoutingConstraints(command.commandId, input.threadId, autoRunId));
           const proposed =
             recoveryTarget ??
             (checked.kind === "reroute"
@@ -1861,17 +1865,8 @@ const make = Effect.gen(function* () {
               projectId,
               cwd,
               requesterThreadId: input.threadId,
-              accepts: baseDestination.accepts,
+              ...ask,
               routingConstraints,
-              // A recovery names the options of the run it continues; nobody asked for them now.
-              requiredOptions:
-                recoveryTarget && command.requestedModelSelection === undefined
-                  ? undefined
-                  : requestedOptions,
-              // A new route for the account and model the thread stays on keeps its saved options.
-              keepsOptions:
-                recoveryTarget !== undefined ||
-                (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined),
             });
           const logRefusal = (reason: string, detail: string) =>
             Effect.logWarning("Auto could not continue a started conversation", {

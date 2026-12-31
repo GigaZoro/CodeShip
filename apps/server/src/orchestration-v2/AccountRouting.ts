@@ -1892,7 +1892,6 @@ function continuationProfile(
   saved: ModelSelection,
   ask: AutoContinuationAsk,
   includesModel: (slug: string) => boolean,
-  includeTierAlternatives = asksForTier(ask.routingConstraints),
 ) {
   const kept = listedVersions(provider, saved).flatMap((model) => {
     const options = acceptedOptionSelections(model.capabilities?.optionDescriptors, saved.options);
@@ -1905,13 +1904,8 @@ function continuationProfile(
         ? [...kept, undefined]
         : [undefined, ...kept];
   for (const requiredOptions of optionSets) {
-    const offered = offeredProfiles(
-      provider,
-      { ...ask, requiredOptions },
-      includesModel,
-      includeTierAlternatives,
-    ).find((profile) =>
-      continuesAutoSelection(provider, saved, profile, { ...ask, requiredOptions }),
+    const offered = offeredProfiles(provider, { ...ask, requiredOptions }, includesModel).find(
+      (profile) => continuesAutoSelection(provider, saved, profile, { ...ask, requiredOptions }),
     );
     if (offered !== undefined) return { offered, requiredOptions };
   }
@@ -1937,13 +1931,12 @@ function offeredProfiles(
   provider: ServerProvider,
   ask: Pick<AutoContinuationAsk, "accepts" | "requiredOptions" | "routingConstraints">,
   includesModel: (slug: string) => boolean,
-  includeTierAlternatives: boolean,
 ): ModelSelection[] {
   return resolveQuotaAwareAutoProfiles(
     provider,
     includesModel,
     ask.requiredOptions,
-    includeTierAlternatives,
+    asksForTier(ask.routingConstraints),
   ).filter((profile) => allowsProfile(ask, provider, profile));
 }
 
@@ -2001,12 +1994,9 @@ export function judgeAutoContinuation(
     };
   const offered = [
     ...new Set(
-      offeredProfiles(
-        provider,
-        anyOptions,
-        planIncludesModel(provider),
-        asksForTier(ask.routingConstraints),
-      ).map((profile) => profile.model),
+      offeredProfiles(provider, anyOptions, planIncludesModel(provider)).map(
+        (profile) => profile.model,
+      ),
     ),
   ];
   const named = offered.flatMap((slug) => nameOf(slug) ?? []).slice(0, MODELS_NAMED_IN_REFUSAL);
@@ -2025,17 +2015,25 @@ export function judgeAutoContinuation(
 const droppedModel = (provider: ServerProvider, saved: ModelSelection) =>
   resolveSelectableModel(provider.driver, saved.model, provider.models) === null;
 
-/** `saved`, or the version of its model that its account lists once it dropped the saved one. */
-function listedAutoSelection(
-  providers: ReadonlyArray<ServerProvider>,
+/** The version that continues `saved` on the account that dropped it, or `saved` without one. */
+function replacedAutoSelection(
+  provider: ServerProvider,
   saved: ModelSelection,
+  ask: AutoContinuationAsk,
 ): ModelSelection {
-  const provider = providers.find((candidate) => candidate.instanceId === saved.instanceId);
-  if (provider === undefined || !droppedModel(provider, saved)) return saved;
-  // Whether the chat's work allows that version's tier is for its next message to judge.
-  const next = continuationProfile(provider, saved, {}, planIncludesModel(provider), true);
-  return next === null ? saved : selectionForAccount(providers, next.offered, saved.options);
+  const next = continuationProfile(provider, saved, ask, planIncludesModel(provider));
+  return next === null ? saved : selectionForAccount([provider], next.offered, saved.options);
 }
+
+/** The models a free choice for `ask` could put the chat on without leaving that account. */
+const modelsAutoCouldPick = (provider: ServerProvider, ask: AutoContinuationAsk) =>
+  new Set(
+    [undefined, ask.requiredOptions].flatMap((requiredOptions) =>
+      offeredProfiles(provider, { ...ask, requiredOptions }, planIncludesModel(provider)).map(
+        (profile) => profile.model,
+      ),
+    ),
+  );
 
 type LimitFailoverInput = AccountRoutingContext &
   McpSignIns &
@@ -2406,7 +2404,7 @@ export type StartedAutoRoute =
   | { readonly kind: "unavailable" }
   | { readonly kind: "stay"; readonly selection: ModelSelection }
   | { readonly kind: "same_provider"; readonly selection: ModelSelection }
-  /** Its account has room, but lists neither its model nor another version of it any more. */
+  /** Its account has room for Auto, but lists no version of its model that can go on. */
   | { readonly kind: "dropped" }
   | {
       readonly kind: "reroute";
@@ -3148,7 +3146,13 @@ export class AccountRouting extends Context.Service<
      * can move to another account of the same provider, or needs Auto to re-route it elsewhere.
      */
     readonly routeStartedAuto?: (
-      input: StartedAutoInput & CreditRequest,
+      input: StartedAutoInput &
+        CreditRequest & {
+          /** What the message needs of another version, once the account dropped the chat's model. */
+          readonly ask?: AutoContinuationAsk;
+          /** The run whose routing constraints the message carries on, unless `ask` names some. */
+          readonly autoRunId?: RunId | undefined;
+        },
     ) => Effect.Effect<StartedAutoRoute>;
     /**
      * Whether Auto can continue a started chat on the account and model of `selection`, from what
@@ -4799,13 +4803,24 @@ export const layer = Layer.effect(
           ),
       ),
       routeStartedAuto: Effect.fn("AccountRouting.routeStartedAuto")(
-        function* (request) {
+        function* ({ ask: asked, autoRunId, ...request }) {
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
+          const owner = providers.find((p) => p.instanceId === request.selection.instanceId);
+          const readConstraints =
+            asked?.routingConstraints !== undefined || request.requesterThreadId === undefined
+              ? Effect.succeed(asked?.routingConstraints)
+              : projections.getAutoRoutingConstraints(request.requesterThreadId, autoRunId);
+          const dropped =
+            owner !== undefined && droppedModel(owner, request.selection)
+              ? { owner, ask: { ...asked, routingConstraints: yield* readConstraints } }
+              : undefined;
           const input = {
             ...request,
-            selection: listedAutoSelection(providers, request.selection),
+            selection: dropped
+              ? replacedAutoSelection(dropped.owner, request.selection, dropped.ask)
+              : request.selection,
           };
           const nowMs = DateTime.toEpochMillis(now);
           const recordedLimits = yield* readLimits(now, providers);
@@ -4855,7 +4870,6 @@ export const layer = Layer.effect(
               ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
             };
           });
-          const owner = providers.find((p) => p.instanceId === input.selection.instanceId);
           // Every message of an Auto chat comes here: check the other accounts only when its own
           // cannot take it. A recovery guard can prefer another account, so it needs them all.
           const ownerLaunch =
@@ -4873,18 +4887,18 @@ export const layer = Layer.effect(
               : null;
           const route = activeRuns?.size ? startedAutoRoute({ ...launch, activeRuns }) : initial;
           if (route.kind !== "reroute") return route;
-          if (owner !== undefined && droppedModel(owner, input.selection)) {
-            const [offered] = resolveQuotaAwareAutoProfiles(owner, planIncludesModel(owner));
-            if (
-              offered !== undefined &&
-              startedAutoRoute(yield* readLaunch([owner], offered)).kind === "stay"
-            )
-              return { kind: "dropped" } satisfies StartedAutoRoute;
+          // An account Auto can use says why the chat's model cannot go on, instead of switching it.
+          if (dropped && droppedModel(dropped.owner, input.selection)) {
+            const { instanceId } = dropped.owner;
+            for (const model of modelsAutoCouldPick(dropped.owner, dropped.ask)) {
+              const room = yield* readLaunch([dropped.owner], { instanceId, model });
+              if (startedAutoRoute(room).kind === "stay")
+                return { kind: "dropped" } satisfies StartedAutoRoute;
+            }
           }
-          if (input.requesterThreadId === undefined) return route;
-          const routingConstraints = yield* projections.getAutoRoutingConstraints(
-            input.requesterThreadId,
-          );
+          const routingConstraints = dropped
+            ? dropped.ask.routingConstraints
+            : yield* readConstraints;
           return { ...route, ...(routingConstraints && { routingConstraints }) };
         },
         (effect) =>

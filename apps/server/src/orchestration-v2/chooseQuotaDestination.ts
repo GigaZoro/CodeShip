@@ -227,6 +227,8 @@ function selectionsForSeat(
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
   includeTierAlternatives = false,
+  /** Models to find the choices of as if their funding were proven. */
+  supposedlyFunded?: ReadonlySet<string>,
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -240,6 +242,7 @@ function selectionsForSeat(
     const funded = (slug: string) => {
       const model = models.get(slug);
       if (!model) return false;
+      if (supposedlyFunded?.has(slug)) return true;
       if (account.auth.fundingScope !== "workspace")
         return (model.funding ?? account.auth.funding) === "included";
       if (model.funding === "unknown" || model.funding === "metered") return false;
@@ -266,7 +269,7 @@ function selectionsForSeat(
           continue;
         const requested = new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o]));
         const options = [...requested.values()];
-        if (!base && !options.length) continue;
+        if (!base && !options.length && supposedlyFunded === undefined) continue;
         for (const profile of resolveQuotaAwareAutoProfiles(
           account,
           funded,
@@ -577,6 +580,45 @@ function fundingIssue(auth: ServerProvider["auth"], source: AutoRouteExclusion["
   return undefined;
 }
 
+/**
+ * The model this request would run on an account it left out: one it could already pay for, else
+ * one that only its own funding rules out. Another model's funding would mislead.
+ */
+function excludedModel(
+  context: AutoQuotaCandidateContext,
+  seat: ProviderWorkflowParticipant | undefined,
+  options: DestinationOptions,
+  provider: ServerProvider,
+): string | null {
+  const only = {
+    ...context,
+    providers: [provider],
+    executableInstanceIds: new Set([provider.instanceId]),
+  };
+  const choices = (supposedlyFunded?: ReadonlySet<string>) =>
+    selectionsForSeat(
+      only,
+      seat,
+      options.requiredOptions,
+      asksForTier(options.routingConstraints),
+      supposedlyFunded,
+    ).filter((selection) => allowsProfile(options, provider, selection));
+  const [funded] = choices();
+  if (funded) return funded.model;
+  const blocked = Map.groupBy(
+    provider.models.flatMap(({ slug }) =>
+      choices(new Set([slug])).some((selection) => selection.model === slug) ? [slug] : [],
+    ),
+    (model) => automaticAccountEligibility(provider, { ...context, model }).kind,
+  );
+  const [models] = [
+    blocked.get("funding_unverified"),
+    blocked.get("metered"),
+    ...blocked.values(),
+  ].filter((group) => group !== undefined);
+  return models ? (choices(new Set(models))[0]?.model ?? null) : null;
+}
+
 function routeExclusions(
   context: AutoQuotaCandidateContext,
   seat: ProviderWorkflowParticipant | undefined,
@@ -598,20 +640,7 @@ function routeExclusions(
     const admitted = routes.get(provider.instanceId);
     if (admitted?.some((route) => route.recovery.kind === "ready")) continue;
     const limited = admitted?.[0];
-    const targeted = seat?.targets?.find(
-      (target) =>
-        !target.environmentId &&
-        (!target.driverKind || target.driverKind === provider.driver) &&
-        (!target.providerInstanceId || target.providerInstanceId === provider.instanceId),
-    );
-    // The model this request could have run there: another one's funding would mislead.
-    const profile = resolveQuotaAwareAutoProfiles(
-      provider,
-      () => true,
-      options.requiredOptions,
-      asksForTier(options.routingConstraints),
-    ).find((candidate) => allowsProfile(options, provider, candidate));
-    const model = limited?.selection.model ?? targeted?.model ?? profile?.model ?? null;
+    const model = limited?.selection.model ?? excludedModel(context, seat, options, provider);
     const { source } = autoFundingEvidence(provider, model, context);
     let reason: AutoRouteExclusion["reason"] = "not_eligible";
     if (limited) {
@@ -619,7 +648,6 @@ function routeExclusions(
     } else if (
       eligibleAccounts !== undefined &&
       context.executableInstanceIds.has(provider.instanceId) &&
-      (!seat?.targets || targeted) &&
       model !== null
     ) {
       const admission = automaticAccountEligibility(provider, { ...context, model });

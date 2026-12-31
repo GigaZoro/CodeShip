@@ -1172,8 +1172,24 @@ function picksAutoAgain(current: ModelSelection, pick: ModelSelection): boolean 
 
 /** Clients pick Auto for a chat without options, which keeps the saved options and the route that
  * proves them. Agents may name options, or clear them with an empty list. */
-function threadSelectionAfterPick(current: ModelSelection, pick: ModelSelection): ModelSelection {
+function threadSelectionAfterPick(
+  thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
+  pick: ModelSelection,
+): ModelSelection {
+  const current = threadSelectionWithAuto(thread.modelSelection, threadIsAuto(thread));
   return pick.options === undefined && picksAutoAgain(current, pick) ? current : pick;
+}
+
+/** Whether saving `pick` leaves an Auto chat on the selection, and so the route, it has. */
+export function keepsAutoRoute(
+  thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
+  pick: ModelSelection,
+): boolean {
+  return (
+    pick.quotaAwareAuto === true &&
+    threadIsAuto(thread) &&
+    modelSelectionsEqual(thread.modelSelection, threadSelectionAfterPick(thread, pick))
+  );
 }
 
 /** Auto offers a person no options, but a composer saves an edit with those of the model it shows.
@@ -7416,10 +7432,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       requested.type === "thread.model-selection.set" || requested.type === "provider.switch"
         ? {
             ...requested,
-            modelSelection: threadSelectionAfterPick(
-              threadSelectionWithAuto(thread.modelSelection, threadIsAuto(thread)),
-              requested.modelSelection,
-            ),
+            modelSelection: threadSelectionAfterPick(thread, requested.modelSelection),
           }
         : requested;
     if (thread.deletedAt !== null) {
@@ -8677,11 +8690,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
         case "thread.model-selection.set":
         case "provider.switch": {
-          const preservedOwner =
-            command.modelSelection.quotaAwareAuto === true &&
-            modelSelectionsEqual(thread.modelSelection, command.modelSelection)
-              ? thread.autoRouteOwnerRunId
-              : undefined;
+          const preservedOwner = keepsAutoRoute(thread, command.modelSelection)
+            ? thread.autoRouteOwnerRunId
+            : undefined;
           return {
             ...withThreadModelSelection(thread, command.modelSelection, preservedOwner, now),
             updatedAt: now,
