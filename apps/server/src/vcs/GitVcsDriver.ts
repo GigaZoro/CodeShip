@@ -78,6 +78,11 @@ export interface ExecuteGitInput {
   readonly writesSharedConfig?: boolean;
   /** A push: the one command `RepositoryHooks` "approved-push" lets run the repository's hooks. */
   readonly pushes?: boolean;
+  /**
+   * Whether a failed run left nothing behind. A command that died on a config another Git was
+   * replacing is repeated when it did so before anything else; later on, only when this is true.
+   */
+  readonly leftNothing?: Effect.Effect<boolean>;
 }
 
 export interface ExecuteRemoteGitInput {
@@ -97,6 +102,12 @@ export interface ExecuteGitResult {
   readonly stderr: string;
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
+  /** Set when stdout was cut off: its whole size, the dropped part counted in bytes. */
+  readonly stdoutLength?: number;
+  /** Set when stderr was cut off: its whole size, the dropped part counted in bytes. */
+  readonly stderrLength?: number;
+  /** Set when stderr was cut off and its lines were still read: the last ones of Git's own. */
+  readonly lastGitLines?: ReadonlyArray<string>;
   /** Set on a failure: the shape of each message in Git's own trace, by the message it printed. */
   readonly errorShapes?: ReadonlyMap<string, string>;
 }
