@@ -114,6 +114,12 @@ vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
 
 const decodeServerProvider = Schema.decodeSync(ServerProvider);
 const encodeServerProvider = Schema.encodeSync(ServerProvider);
+const decodeLegacyCredit = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    balanceState: Schema.Literals(["available", "exhausted"]),
+    configurationError: Schema.String,
+  }),
+);
 const decodeServerSettings = Schema.decodeSync(ServerSettings);
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const encodedDefaultServerSettings = encodeServerSettings(DEFAULT_SERVER_SETTINGS);
@@ -1787,6 +1793,10 @@ it.layer(
               "Could not read the API credits key from 1Password. Check the server's service account token. Then refresh.",
             );
             assert.equal(livePlan?.payPerUse?.balanceState, "unknown");
+            // Older readers drop the entire provider on an unfamiliar balance state.
+            const wire = encodeServerProvider(livePlan!);
+            assert.equal((yield* decodeLegacyCredit(wire.payPerUse)).balanceState, "exhausted");
+            assert.equal(decodeServerProvider(wire).payPerUse?.balanceState, "unknown");
             assert.equal(livePlan?.payPerUse?.grantUsd, 200);
             assert.equal(livePlan?.payPerUse?.cycleEnd, "2026-12-26T00:00:00.000Z");
             assert.equal(livePlan?.payPerUse?.spendUsd, 12.5);

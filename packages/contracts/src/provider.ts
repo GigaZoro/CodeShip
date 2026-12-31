@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { IsoDateTime, ProviderThreadId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
@@ -94,6 +95,26 @@ export const ServerProviderApiCredit = Schema.Struct({
   configurationError: Schema.optional(TrimmedNonEmptyString),
 });
 export type ServerProviderApiCredit = typeof ServerProviderApiCredit.Type;
+
+// Older readers discard the entire account on an unknown literal. Keep their
+// existing unavailable-credit shape and distinguish it from a spent grant.
+const CreditOnWire = Schema.Struct({
+  ...ServerProviderApiCredit.fields,
+  balanceUnknown: Schema.optionalKey(Schema.Literal(true)),
+});
+export const CompatibleServerProviderApiCredit = CreditOnWire.pipe(
+  Schema.decodeTo(
+    Schema.toType(ServerProviderApiCredit),
+    SchemaTransformation.transform<ServerProviderApiCredit, typeof CreditOnWire.Type>({
+      decode: ({ balanceUnknown, ...credit }) =>
+        balanceUnknown ? { ...credit, balanceState: "unknown" } : credit,
+      encode: (credit) =>
+        credit.balanceState === "unknown"
+          ? { ...credit, balanceState: "exhausted", balanceUnknown: true }
+          : credit,
+    }),
+  ),
+);
 
 export const isProviderAvailable = (snapshot: {
   readonly availability?: ServerProviderAvailability | undefined;

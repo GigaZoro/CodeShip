@@ -143,10 +143,11 @@ const isQuotaRouteUnavailable = Schema.is(AutoQuotaRouting.QuotaRouteUnavailable
 function autoProfileRequirements(
   requested: ModelSelection,
   runtimeMode: OrchestrationV2ThreadShell["runtimeMode"],
-  restrictedReview = false,
-): Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "linkedSeat" | "role"> {
+  assignment?: OrchestrationV2AppThread["reviewAssignment"],
+): Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "linkedSeat" | "role" | "planOnly"> {
   const binding = requested.quotaBinding;
   return {
+    ...(assignment?.planOnly && { planOnly: true as const }),
     ...(binding
       ? {
           linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, requested),
@@ -156,7 +157,7 @@ function autoProfileRequirements(
     accepts: (provider, profile) =>
       (!binding ||
         (provider.driver === binding.driver && modelSelectionsEqual(requested, profile))) &&
-      (!restrictedReview || RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
+      (!assignment || RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
       (!provider.supportedRuntimeModes?.length ||
         provider.supportedRuntimeModes.includes(runtimeMode)),
   };
@@ -1302,12 +1303,12 @@ const make = Effect.gen(function* () {
     });
 
   // Only a subagent can have a review assignment. Its private handle never travels in the shell.
-  const isRestrictedReview = Effect.fn("ThreadManagementService.isRestrictedReview")(function* (
+  const readReviewAssignment = Effect.fn("ThreadManagementService.readReviewAssignment")(function* (
     thread: OrchestrationV2ThreadShell,
   ) {
-    if (thread.lineage?.relationshipToParent !== "subagent") return false;
+    if (thread.lineage?.relationshipToParent !== "subagent") return undefined;
     const records = yield* orchestrator.getThreadRecords(thread.id, []);
-    return records.thread.reviewAssignment !== undefined;
+    return records.thread.reviewAssignment;
   });
 
   /** The account that did the work a run hands to a reviewer. The run the thread shows can be a
@@ -1584,7 +1585,7 @@ const make = Effect.gen(function* () {
             ...autoProfileRequirements(
               selection,
               thread.runtimeMode,
-              yield* isRestrictedReview(thread),
+              yield* readReviewAssignment(thread),
             ),
           },
           thread.id,
@@ -1689,8 +1690,10 @@ const make = Effect.gen(function* () {
           selection,
           runtimeMode,
           command.type === "delegated_task.request"
-            ? command.reviewAssignment !== undefined
-            : selection.quotaAwareAuto === true && (yield* isRestrictedReview(thread)),
+            ? command.reviewAssignment
+            : selection.quotaAwareAuto === true
+              ? yield* readReviewAssignment(thread)
+              : undefined,
         ),
       };
       if (selection.quotaAwareAuto === true) {
@@ -1723,6 +1726,7 @@ const make = Effect.gen(function* () {
             routing.routeStartedAuto !== undefined
               ? yield* routing.routeStartedAuto({
                   selection: owner,
+                  planOnly: destination.planOnly,
                   projectId,
                   ...(cwd === null ? {} : { cwd }),
                   scheduled: input.scheduled,
@@ -2117,11 +2121,7 @@ const make = Effect.gen(function* () {
                   : message?.scheduledTaskId
                     ? "scheduled"
                     : "interactive",
-              ...autoProfileRequirements(
-                requested,
-                thread.runtimeMode,
-                thread.reviewAssignment !== undefined,
-              ),
+              ...autoProfileRequirements(requested, thread.runtimeMode, thread.reviewAssignment),
             },
             thread.id,
             requested,

@@ -112,6 +112,25 @@ const astra = {
   },
 };
 
+const paidAccount = provider("claude_api", {
+  billingKind: "payPerUse",
+  auth: { status: "authenticated", type: "apiKey" },
+  payPerUse: {
+    balanceState: "available",
+    linkedPlanInstanceId: ProviderInstanceId.make("claudeAgent"),
+    grantUsd: 200,
+    meteringStartedAt: "2026-10-01T00:00:00.000Z",
+    unpricedUsage: false,
+    cycleStart: "2026-10-01T00:00:00.000Z",
+    cycleEnd: "2026-11-01T00:00:00.000Z",
+    billingConfirmedUntil: "2026-11-01T00:00:00.000Z",
+    estimatedRemainingUsd: 195,
+    checkedAt: "2026-10-29T11:59:00.000Z",
+    spendUsd: 5,
+    spendSource: "metered",
+  },
+});
+
 const thread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
   id: ThreadId.make("thread:failover"),
   projectId,
@@ -925,6 +944,37 @@ describe("limitRecoveryTarget", () => {
         ),
       ),
     );
+
+  it.effect.each([true, false])(
+    "checks subscription room before recovery with plan-only research=%s",
+    (planOnly) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+        const idle = yield* Queue.unbounded<void>();
+        const layer = sweepLayer({
+          candidate: {
+            ...thread,
+            restrictedReview: true,
+            ...(planOnly && { planOnly: true as const }),
+            limitRecovery: { runId, resetAt, autoResume: true, snooze: false },
+          },
+          providers: [provider("claudeAgent", { payPerUse: paidAccount.payPerUse! })],
+          limits: () =>
+            new Map([
+              [thread.providerInstanceId, [{ resetAt, refusedAt: "2026-10-29T11:55:00.000Z" }]],
+            ]),
+          dispatched,
+          idle,
+          credit: true,
+        });
+        const outcome = yield* Effect.raceFirst(
+          Queue.take(dispatched).pipe(Effect.map((command) => command.type)),
+          Queue.take(idle).pipe(Effect.as("waiting")),
+        ).pipe(Effect.provide(layer));
+        assert.equal(outcome, planOnly ? "waiting" : "message.dispatch");
+      }),
+  );
 
   it.effect.each(["reset_credit_room", "reset_elapsed", "early_resume_room"] as const)(
     "records the account and qualification at the %s decision",
@@ -2392,24 +2442,6 @@ describe("signedInResumeCommand", () => {
 
 describe("pay-per-use recovery isolation", () => {
   const paidId = ProviderInstanceId.make("claude_api");
-  const paidAccount = provider("claude_api", {
-    billingKind: "payPerUse",
-    auth: { status: "authenticated", type: "apiKey" },
-    payPerUse: {
-      balanceState: "available",
-      linkedPlanInstanceId: ProviderInstanceId.make("claudeAgent"),
-      grantUsd: 200,
-      meteringStartedAt: "2026-10-01T00:00:00.000Z",
-      unpricedUsage: false,
-      cycleStart: "2026-10-01T00:00:00.000Z",
-      cycleEnd: "2026-11-01T00:00:00.000Z",
-      billingConfirmedUntil: "2026-11-01T00:00:00.000Z",
-      estimatedRemainingUsd: 195,
-      checkedAt: "2026-10-29T11:59:00.000Z",
-      spendUsd: 5,
-      spendSource: "metered",
-    },
-  });
   const recoverySettings = {
     ...DEFAULT_SERVER_SETTINGS,
     failoverLimitedThreads: true,

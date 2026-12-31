@@ -31,6 +31,7 @@ import {
   nextAutoFailoverRoomAt,
   nextCrossProviderRoomAt,
   nextScheduledFallbackFailoverRoomAt,
+  providersForBilling,
   readActiveRunCounts,
   readMcpSignIns,
   recoveryReach,
@@ -425,13 +426,14 @@ const makeSweep = Effect.gen(function* () {
     const routings = new Map(
       routing === null
         ? []
-        : creditAccessEntries.map(([threadId, creditAccess]) => {
+        : activeThreads.map(({ id: threadId, planOnly }) => {
             const workspaceFundingByModel = workspaceFundingByThread.get(threadId);
             return [
               threadId,
               {
                 ...routing,
-                creditAccess,
+                providers: providersForBilling(routing.providers, planOnly),
+                creditAccess: creditAccessByThread.get(threadId)!,
                 ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
               },
             ] as const;

@@ -5022,6 +5022,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
   const makeWakeHarnessWithOptions = (options?: {
+    readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly onUsageLimits?: Effect.Success<
       NonNullable<ClaudeAdapterV2.ClaudeAdapterV2Options["bindUsageLimits"]>
     >;
@@ -5315,13 +5316,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         threadId,
         providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        runtimePolicy: options?.runtimePolicy ?? CLAUDE_TEST_RUNTIME_POLICY,
         promptSuggestions: Effect.succeed(options?.promptSuggestions === true),
       });
       const providerThread = yield* runtime.ensureThread({
         threadId,
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        runtimePolicy: options?.runtimePolicy ?? CLAUDE_TEST_RUNTIME_POLICY,
       });
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       yield* runtime.events.pipe(
@@ -5481,7 +5482,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }> = [];
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       // Each prepare opens the assignment in a new workspace under the same credential.
-      const useWorkspace = (workspace: string) =>
+      const useWorkspace = (workspace: string, planOnly = false) =>
         mcpSessions.set({
           environmentId: EnvironmentId.make("environment-claude-review"),
           threadId: harness.threadId,
@@ -5492,6 +5493,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           browserToolsAvailable: false,
           reviewAssignment: {
             handle: "assignment-1",
+            ...(planOnly ? { planOnly: true as const } : {}),
             cwd: workspace,
             attest: (evidence) =>
               Effect.sync(() => {
@@ -5501,7 +5503,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         });
       yield* useWorkspace(cwd);
       const now = yield* DateTime.now;
-      const makeTurn = (attempt: string, providerTurnOrdinal = 1) =>
+      const makeTurn = (attempt: string, providerTurnOrdinal = 1, planOnly = false) =>
         makeClaudeTestTurnInput({
           threadId: harness.threadId,
           providerThread: harness.providerThread,
@@ -5513,7 +5515,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           nativeThreadHasTurns: providerTurnOrdinal > 1,
           runtimePolicy: {
             ...CLAUDE_TEST_RUNTIME_POLICY,
-            reviewAssignment: { handle: "assignment-1" },
+            reviewAssignment: {
+              handle: "assignment-1",
+              ...(planOnly ? { planOnly: true as const } : {}),
+            },
           },
         });
       return {
@@ -5946,6 +5951,112 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "refuses a mismatched billing policy and replaces a review process for plan-only research",
+    () =>
+      Effect.gen(function* () {
+        const review = yield* makeReviewHarness(Effect.succeed(reviewInspection));
+        const { harness } = review;
+        const mismatch = yield* harness.runtime
+          .startTurn(review.makeTurn("mismatch", 1, true))
+          .pipe(Effect.flip);
+        assert.equal(
+          reviewRefusalIn(mismatch)?.reason,
+          "the MCP session serves another assignment",
+        );
+        assert.isUndefined(harness.getOpenedOptions());
+        yield* harness.runtime.startTurn(review.turnInput);
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        yield* review.useWorkspace(review.cwd, true);
+        yield* harness.runtime.startTurn(review.makeTurn("research", 2, true));
+        assert.equal(yield* Ref.get(review.closes), 1);
+        assert.lengthOf(review.attested, 2);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect("refuses to remove plan-only billing from an open Claude session", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        runtimePolicy: {
+          ...CLAUDE_TEST_RUNTIME_POLICY,
+          reviewAssignment: { handle: "research", planOnly: true },
+        },
+      });
+      const refused = yield* harness.runtime
+        .startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("removed-restriction"),
+            text: "Work.",
+            attachments: [],
+          }),
+        )
+        .pipe(Effect.flip);
+      assert.include(reviewRefusalIn(refused)?.reason ?? "", "requires a subscription");
+      assert.isUndefined(harness.getOpenedOptions());
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([false, true])(
+    "plan-only research with overage available and usage active=%s",
+    (inUse) =>
+      Effect.gen(function* () {
+        const review = yield* makeReviewHarness(Effect.succeed(reviewInspection));
+        const { harness } = review;
+        yield* review.useWorkspace(review.cwd, true);
+        yield* harness.runtime.startTurn(review.makeTurn("research-overage", 1, true));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "rate_limit_event",
+            rate_limit_info: {
+              status: "allowed",
+              utilization: 0.2,
+              rateLimitType: "seven_day",
+              overageStatus: "allowed",
+              isUsingOverage: inUse,
+            },
+            uuid: "research-overage-event",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        // Complete the mock turn after the usage event, even when the adapter requested a stop.
+        yield* Queue.offer(harness.sdkMessages, turnOneResult);
+        const terminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(terminal.status, inUse ? "failed" : "completed");
+        if (inUse) assert.equal(terminal.failure?.code, "claude_paid_overage_detected");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect("starts a new Claude process when the review's workspace changes", () =>

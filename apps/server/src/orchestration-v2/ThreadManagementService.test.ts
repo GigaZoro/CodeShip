@@ -1141,30 +1141,36 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
           selection: { instanceId: routed, model: "funded-model" },
         },
       });
-      yield* threads.dispatch({
-        type: "delegated_task.request",
-        createdBy: "agent",
-        creationSource: "mcp",
-        commandId: CommandId.make("command:thread-management:restricted-review"),
-        parentThreadId: threadId,
-        parentRunId: RunId.make("run:thread-management:chokepoint"),
-        parentNodeId: NodeId.make("node:thread-management:chokepoint"),
-        task: "Review the diff.",
-        role: "review",
-        reviewAssignment: { handle: "assignment-1" },
-        modelSelection: unresolved,
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        projectId,
-      } as OrchestrationV2ServerCommand);
-      // A restricted review may only open on a driver whose session enforces its tool limits.
-      const review = destinationRequests.at(-1)!;
-      const offer = (driver: string) =>
-        review.accepts({ driver: ProviderDriverKind.make(driver) } as never, {
-          instanceId: routed,
-          model: "funded-model",
-        });
-      expect([offer("codex"), offer("claudeAgent")]).toEqual([false, true]);
+      for (const role of ["review", "research"] as const) {
+        yield* threads.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make("command:thread-management:restricted-" + role),
+          parentThreadId: threadId,
+          parentRunId: RunId.make("run:thread-management:chokepoint"),
+          parentNodeId: NodeId.make("node:thread-management:chokepoint"),
+          task: "Review the diff.",
+          role,
+          reviewAssignment: {
+            handle: "assignment-1",
+            ...(role === "research" && { planOnly: true }),
+          },
+          modelSelection: unresolved,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          projectId,
+        } as OrchestrationV2ServerCommand);
+        // A restricted review may only open on a driver whose session enforces its tool limits.
+        const review = destinationRequests.at(-1)!;
+        expect(review.planOnly).toBe(role === "research" ? true : undefined);
+        const offer = (driver: string) =>
+          review.accepts({ driver: ProviderDriverKind.make(driver) } as never, {
+            instanceId: routed,
+            model: "funded-model",
+          });
+        expect([offer("codex"), offer("claudeAgent")]).toEqual([false, true]);
+      }
     }).pipe(Effect.provide(layerTest));
   },
 );

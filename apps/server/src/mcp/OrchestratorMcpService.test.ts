@@ -12115,7 +12115,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(commands.at(-1)?.reviewAssignment, { handle: "assignment-1" });
           yield* service.delegateTask(scope, {
             task: "Compare the proposals.",
-            role: "research",
+            workflowParticipation: {
+              participant: "analyst",
+              rounds: [{ id: "one", participants: [{ id: "analyst", role: "research" }] }],
+            },
             isolation: { type: "assignment", handle: "assignment-1" },
             target: { providerInstanceId: claudeInstanceId, model: "claude-opus" },
             mode: "async",

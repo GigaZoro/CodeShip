@@ -390,6 +390,62 @@ describe("pay-per-use account priority", () => {
     );
   });
 
+  it.effect("ignores available API credits for plan-only admission and Auto selection", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const account = provider(second, {
+        auth: { status: "authenticated", funding: "included" },
+        models: autoOpusModels,
+        usageLimits: full,
+        payPerUse: api("available").payPerUse!,
+      });
+      const routing = yield* AccountRouting.AccountRouting.pipe(
+        Effect.provide(
+          AccountRouting.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest(settings([second])).pipe(Layer.orDie),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed([account]),
+                  refreshUsageIfStale: () => Effect.succeed([account]),
+                  autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
+                }),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                }),
+                Layer.mock(ProviderMcp.ProviderMcp)({
+                  listLoaded: () => Effect.succeedNone,
+                  discover: () => Effect.succeedNone,
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      const launch = { projectId, selection: { instanceId: second, model: opus.model } };
+      assert.isNull(yield* routing.launchLimit(launch));
+      const limit = yield* routing.launchLimit({ ...launch, planOnly: true });
+      assert.equal(limit?.limitedUntil, full.windows[0]!.resetsAt);
+      const context = yield* routing.quotaCandidateContext({
+        projectId,
+        cwd: "/workspace",
+        registered: new Set([second]),
+        seats: [],
+        planOnly: true,
+      });
+      assert.isNull(
+        AccountRouting.modelWithRoom(context.providers[0]!, { ...context, model: opus.model }),
+      );
+      const byDriver = { driver: claude, projectId, model: opus.model };
+      assert.deepEqual(
+        (yield* routing.accountsWithRoom(byDriver)).map((row) => row.instanceId),
+        [second],
+      );
+      assert.deepEqual(yield* routing.accountsWithRoom({ ...byDriver, planOnly: true }), []);
+      assert.isDefined(account.payPerUse);
+    }),
+  );
+
   it.effect("excludes pay-per-use accounts from quotaCandidateContext as metered", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);

@@ -13378,9 +13378,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.isUndefined(ordinary?.restrictedReview);
 
       yield* sql`UPDATE orchestration_v2_projection_threads
-        SET payload_json = json_set(payload_json, '$.reviewAssignment', json('{"handle":"review_limited"}'))
+        SET payload_json = json_set(payload_json, '$.reviewAssignment', json('{"handle":"review_limited","planOnly":true}'))
         WHERE thread_id = ${threadId}`;
-      assert.isTrue((yield* candidate)?.restrictedReview);
+      assert.deepInclude(yield* candidate, { restrictedReview: true, planOnly: true });
     }),
   );
 

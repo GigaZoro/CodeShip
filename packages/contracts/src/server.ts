@@ -23,7 +23,7 @@ import { EditorId, FileManagerRevealKind, RemoteOpenTarget } from "./editor.ts";
 import { ManagedPolicySummary } from "./managedPolicy.ts";
 import { ProviderOptionDescriptor, ServerProviderFunding } from "./model.ts";
 import {
-  ServerProviderApiCredit,
+  CompatibleServerProviderApiCredit,
   ServerProviderAvailability,
   ServerProviderCompatibilityStatus,
   ServerProviderModel,
@@ -293,7 +293,7 @@ const ServerProviderFields = Schema.Struct({
   status: ServerProviderState,
   auth: ServerProviderAuth,
   billingKind: Schema.optional(Schema.Literals(["plan", "payPerUse"])),
-  payPerUse: Schema.optional(ServerProviderApiCredit),
+  payPerUse: Schema.optional(CompatibleServerProviderApiCredit),
   checkedAt: IsoDateTime,
   message: Schema.optional(TrimmedNonEmptyString),
   availability: Schema.optional(ServerProviderAvailability),

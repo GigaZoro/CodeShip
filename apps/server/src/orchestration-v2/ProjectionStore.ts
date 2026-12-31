@@ -274,6 +274,7 @@ export type ProjectionSignedOutCandidate = Pick<
   | "settledOverride"
   | "snoozedUntil"
 > & {
+  readonly planOnly?: true;
   readonly latestRunId: RunId;
   /** The account whose login failed; the thread may point elsewhere since. */
   readonly latestRunProviderInstanceId: ProviderInstanceId | null;
@@ -342,6 +343,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly delegated?: true;
   /** Set on a restricted review, whose provider must enforce its tool limits. */
   readonly restrictedReview?: true;
+  readonly planOnly?: true;
   /** The thread's runtime mode, used to filter cross-provider failover targets. */
   readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
   /** The account the limited run used; the thread may point elsewhere since. */
@@ -6718,6 +6720,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             : {}),
           ...(isDelegatedAppThread(thread) ? { delegated: true as const } : {}),
           ...(thread.reviewAssignment === undefined ? {} : { restrictedReview: true as const }),
+          ...(thread.reviewAssignment?.planOnly && { planOnly: true as const }),
           runtimeMode: thread.runtimeMode,
           ...(thread.worktreePath !== null ? { worktreePath: thread.worktreePath } : {}),
           latestRunProviderInstanceId:
@@ -6951,6 +6954,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             id: thread.id,
             projectId: thread.projectId,
             providerInstanceId: thread.providerInstanceId,
+            ...(thread.reviewAssignment?.planOnly && { planOnly: true as const }),
             modelSelection: thread.modelSelection,
             archivedAt: thread.archivedAt,
             settledOverride: thread.settledOverride,

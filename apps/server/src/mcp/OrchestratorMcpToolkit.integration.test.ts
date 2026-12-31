@@ -507,10 +507,18 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
     assignment: string,
     clientRequestId: string,
     task = delegatedPrompt,
-    research = false,
+    research?: "workflow" | "explicit",
   ) =>
     invoke("delegate_task", {
-      ...(research ? { role: "research" } : {}),
+      ...(research
+        ? {
+            workflowParticipation: {
+              participant: "analyst",
+              rounds: [{ id: "one", participants: [{ id: "analyst", role: "research" }] }],
+            },
+            ...(research === "explicit" ? { role: "research" } : {}),
+          }
+        : {}),
       task,
       target: { providerInstanceId: instanceId, model: options.model },
       isolation: { type: "assignment", handle: assignment },
@@ -527,7 +535,7 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
     assignment: string,
     clientRequestId: string,
     task?: string,
-    research = false,
+    research?: "workflow",
   ) {
     const afterSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
     const call = yield* delegate(assignment, clientRequestId, task, research);
@@ -1736,8 +1744,16 @@ describe("orchestrator MCP toolkit", () => {
           registered.handle,
           "delegate-restricted-review-2",
           undefined,
-          true,
+          "workflow",
         );
+        // Inheriting the declared role and stating it explicitly have identical billing.
+        const retry = yield* review.delegate(
+          registered.handle,
+          "delegate-restricted-review-2",
+          undefined,
+          "explicit",
+        );
+        expect(retry.structuredContent).toMatchObject({ taskId: secondStatus.taskId });
         // The same handle cannot turn plan-only research into a credit-enabled review on retry.
         const downgrade = yield* review.delegate(registered.handle, "delegate-restricted-review-2");
         expect(downgrade.isError).toBe(true);

@@ -5379,6 +5379,7 @@ export const layer: Layer.Layer<
                           Effect.flatMap((registered) =>
                             verifyInitializedAutoRoute({
                               registered: new Set(registered),
+                              planOnly: projection.thread.reviewAssignment?.planOnly,
                               decision: expectedRoute,
                               threadId: projection.thread.id,
                               projectId: projection.thread.projectId,

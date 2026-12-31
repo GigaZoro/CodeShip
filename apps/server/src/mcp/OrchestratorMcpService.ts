@@ -850,6 +850,7 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
   function* (
     input: {
       readonly selection: ModelSelection;
+      readonly planOnly?: true | undefined;
       readonly projectId: ProjectId;
       readonly allowFailover?: boolean;
       readonly background?: boolean;
@@ -2650,6 +2651,7 @@ const make = Effect.gen(function* () {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpModelTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
+    readonly planOnly?: true | undefined;
     readonly heldSelection?: ModelSelection;
     readonly skipAgentModeRefusal?: boolean;
     readonly validateInheritedModel?: boolean;
@@ -2722,11 +2724,13 @@ const make = Effect.gen(function* () {
           (yield* accountRouting.value.launchLimit({
             projectId: input.parent.thread.projectId,
             selection: { instanceId, model: driverModel },
+            ...(input.planOnly && { planOnly: input.planOnly }),
             background: true,
             requesterThreadId: input.parent.thread.id,
           })) === null;
         const withRoom = yield* accountRouting.value.accountsWithRoom({
           driver: requestedDriver,
+          ...(input.planOnly && { planOnly: input.planOnly }),
           projectId: input.parent.thread.projectId,
           model: driverModel,
           background: true,
@@ -5019,15 +5023,8 @@ const make = Effect.gen(function* () {
           }
         }
         // Refuse before receipt reuse or peer forwarding can turn a restricted request into ordinary work.
-        const reviewAssignment =
-          typeof input.isolation === "object"
-            ? {
-                handle: input.isolation.handle,
-                ...(input.role === "research" ? { planOnly: true as const } : {}),
-              }
-            : undefined;
-        if (reviewAssignment !== undefined) {
-          yield* requireRestrictableReview(scope.thread.threadId, input, reviewAssignment);
+        if (typeof input.isolation === "object") {
+          yield* requireRestrictableReview(scope.thread.threadId, input, input.isolation);
         }
         const targetNamesProvider = namesProvider(input.target);
         const key = yield* requestKey(input.clientRequestId);
@@ -5080,6 +5077,13 @@ const make = Effect.gen(function* () {
               workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
           if (role !== undefined) input = { ...input, role };
         }
+        const reviewAssignment =
+          typeof input.isolation === "object"
+            ? {
+                handle: input.isolation.handle,
+                ...(input.role === "research" ? { planOnly: true as const } : {}),
+              }
+            : undefined;
         const review = yield* reviewRequest(input);
         const itemKey = delegatedItemKey(input, parent.thread);
         // Pin the item before choosing a destination. A linked preview, its launch and
@@ -5524,6 +5528,7 @@ const make = Effect.gen(function* () {
                 {
                   parent: { thread: { ...parent.thread, projectId, modelSelection } },
                   target: input.target,
+                  planOnly: reviewAssignment?.planOnly,
                   providers,
                   cwd,
                   heldSelection: parent.thread.modelSelection,
@@ -5662,6 +5667,7 @@ const make = Effect.gen(function* () {
                   projectId,
                   workClass: "delegated",
                   role: "review",
+                  planOnly: reviewAssignment?.planOnly,
                   background: true,
                   requesterThreadId: parent.thread.id,
                   runtimeMode: RESTRICTED_REVIEW_RUNTIME_MODE,
@@ -5753,13 +5759,19 @@ const make = Effect.gen(function* () {
               reviewAssignment !== undefined &&
               primaryTarget.modelSelection.quotaAwareAuto !== true
             ) {
-              const driver = providers.find(
+              const account = providers.find(
                 (provider) => provider.instanceId === primaryTarget.modelSelection.instanceId,
-              )?.driver;
-              if (driver === undefined || !RESTRICTED_REVIEW_DRIVERS.has(driver)) {
+              );
+              if (account === undefined || !RESTRICTED_REVIEW_DRIVERS.has(account.driver)) {
                 return yield* failure(
                   "restricted_review_unsupported",
                   "Assignment isolation needs a Claude account: only its sessions are verified before inference.",
+                );
+              }
+              if (reviewAssignment.planOnly && isPayPerUseAccount(account)) {
+                return yield* failure(
+                  "restricted_review_unsupported",
+                  "Isolated research needs a Claude subscription.",
                 );
               }
             }
@@ -5795,6 +5807,7 @@ const make = Effect.gen(function* () {
               yield* requireAccountWithRoom(
                 {
                   selection: target.modelSelection,
+                  planOnly: reviewAssignment?.planOnly,
                   projectId,
                   background: true,
                   requesterThreadId: parent.thread.id,

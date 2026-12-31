@@ -14082,9 +14082,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return;
             }
             if (
-              (context.input.workspaceFundingAccount !== undefined ||
-                context.input.runtimePolicy.reviewAssignment?.planOnly) &&
-              isClaudeOverageMetered(update?.overage) &&
+              ((context.input.workspaceFundingAccount !== undefined &&
+                isClaudeOverageMetered(update?.overage)) ||
+                (context.input.runtimePolicy.reviewAssignment?.planOnly &&
+                  update?.overage?.inUse === true)) &&
               !context.paidOverageStopRequested &&
               context.retryBudgetFailure === undefined &&
               !(yield* Ref.get(interruptedTurns)).has(context.providerTurnId)

@@ -96,6 +96,7 @@ type QuotaRouteError =
   | Schema.SchemaError;
 
 export interface QuotaDestinationRequest {
+  readonly planOnly?: true | undefined;
   readonly retryOfRunId?: RunId;
   readonly retryWorkflowAssignment?: WorkflowAssignmentRetry;
   readonly linkedSeat?: LinkedWorkflowSeat;
@@ -204,6 +205,7 @@ export const layer = Layer.effect(
           input.workClass === "scheduled" && hasVendorExclusions(input.routingConstraints);
         const context = yield* accounts.quotaCandidateContext({
           projectId: input.projectId,
+          planOnly: input.planOnly,
           ...(input.requesterThreadId === undefined
             ? {}
             : { requesterThreadId: input.requesterThreadId }),

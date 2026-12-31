@@ -56,6 +56,7 @@ export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFund
 export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInitializedRoute")(
   function* (input: {
     readonly decision: AutoRouteDecision;
+    readonly planOnly?: true | undefined;
     readonly projectId: ProjectId;
     readonly threadId: ThreadId;
     readonly cwd: string | null;
@@ -98,6 +99,7 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
       : undefined;
     const context = yield* input.accounts.quotaCandidateContext({
       projectId: input.projectId,
+      planOnly: input.planOnly,
       cwd,
       requesterThreadId: input.threadId,
       registered: input.registered,

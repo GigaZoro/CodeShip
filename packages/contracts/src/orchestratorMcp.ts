@@ -26,7 +26,7 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import { MemoryStarvation } from "./hostMemory.ts";
-import { ServerProviderApiCredit } from "./provider.ts";
+import { CompatibleServerProviderApiCredit } from "./provider.ts";
 import { RepoCapExemption, RepoCapPriority, ThreadIntent } from "./repoCap.ts";
 import {
   RUN_CONDITION_FAILING_STREAK,
@@ -1284,7 +1284,7 @@ export type OrchestratorMcpLastRedemption = typeof OrchestratorMcpLastRedemption
 
 export const OrchestratorMcpProviderUsage = Schema.Struct({
   billingKind: Schema.optional(Schema.Literals(["plan", "payPerUse"])),
-  payPerUse: Schema.optional(ServerProviderApiCredit),
+  payPerUse: Schema.optional(CompatibleServerProviderApiCredit),
   /** The same on every machine for one provider account; never the account id itself. */
   accountKey: Schema.NullOr(Schema.String),
   plan: Schema.NullOr(Schema.String),

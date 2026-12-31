@@ -2160,9 +2160,19 @@ it.effect.each(["compactThread", "adoptTurn"] as const)(
     }),
 );
 
-it.effect(
-  "ProviderSessionManagerV2 never starts a restricted review on a driver that cannot verify it",
-  () =>
+const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
+const reviewPolicy = { ...runtimePolicy, reviewAssignment: { handle: "assignment-1" } };
+const reviewBroker: ReviewAssignmentRegistry.ReviewAssignmentBroker = {
+  handle: "assignment-1",
+  owner: ThreadId.make("thread-review-owner"),
+  allowedReads: [{ handle: "assignment-1", side: "head", path: "src/app.ts" }],
+  read: async () => new TextEncoder().encode("const answer = 42;\n"),
+  record: async () => undefined,
+};
+
+it.effect.each(["unverified driver", "turn billing mismatch", "thread billing mismatch"] as const)(
+  "ProviderSessionManagerV2 never starts a restricted review with %s",
+  (reason) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       const started = yield* Ref.make(0);
@@ -2171,6 +2181,9 @@ it.effect(
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
         const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const verified = reason !== "unverified driver";
+        if (verified)
+          yield* (yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry).register(reviewBroker);
         const now = yield* DateTime.now;
         const threadId = ThreadId.make("thread-provider-session-manager-restricted-review");
         const providerSessionId = yield* idAllocator.allocate.providerSession({
@@ -2178,20 +2191,32 @@ it.effect(
           threadId,
         });
         yield* eventSink.write({
-          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+          events: [
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId,
+              now,
+              delegatedBy: reviewBroker.owner,
+            }),
+          ],
         });
         const runtime = yield* manager.open({
           threadId,
           providerSessionId,
           modelSelection,
-          runtimePolicy,
+          runtimePolicy: verified ? reviewPolicy : runtimePolicy,
         });
         const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
 
+        const assignment = { handle: reviewBroker.handle, planOnly: true as const };
         const refused = yield* Effect.flip(
           runtime
             .startTurn({
-              appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+              appThread: {
+                ...(yield* projectionStore.getThreadProjection(threadId)).thread,
+                reviewAssignment:
+                  reason === "thread billing mismatch" ? assignment : reviewPolicy.reviewAssignment,
+              },
               threadId,
               runId,
               runOrdinal: 1,
@@ -2207,11 +2232,12 @@ it.effect(
                 attachments: [],
               },
               modelSelection,
-              runtimePolicy: { ...runtimePolicy, reviewAssignment: { handle: "assignment-1" } },
+              runtimePolicy:
+                reason === "turn billing mismatch"
+                  ? { ...runtimePolicy, reviewAssignment: assignment }
+                  : reviewPolicy,
             })
-            .pipe(
-              Effect.andThen(Effect.die("the review turn reached a driver that cannot verify it")),
-            ),
+            .pipe(Effect.andThen(Effect.die("the mismatched review reached the driver"))),
         );
 
         assert.equal(yield* Ref.get(started), 0);
@@ -2225,6 +2251,9 @@ it.effect(
       }).pipe(
         Effect.provide(
           layerTest({
+            ...(reason === "unverified driver"
+              ? {}
+              : { driver: CLAUDE_DRIVER, reviewAssignments: true }),
             state,
             idleTimeoutMs: 60_000,
             startTurn: Ref.update(started, (count) => count + 1),
@@ -2233,16 +2262,6 @@ it.effect(
       );
     }),
 );
-
-const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
-const reviewPolicy = { ...runtimePolicy, reviewAssignment: { handle: "assignment-1" } };
-const reviewBroker: ReviewAssignmentRegistry.ReviewAssignmentBroker = {
-  handle: "assignment-1",
-  owner: ThreadId.make("thread-review-owner"),
-  allowedReads: [{ handle: "assignment-1", side: "head", path: "src/app.ts" }],
-  read: async () => new TextEncoder().encode("const answer = 42;\n"),
-  record: async () => undefined,
-};
 
 it.effect.each(["fails", "is interrupted"] as const)(
   "ProviderSessionManagerV2 leaves no credential or workspace when a review's prepare %s",

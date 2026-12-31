@@ -115,6 +115,18 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { waitingRunId } from "./ResumeEligibility.ts";
 
+/** Keep plan refusals and usage windows binding even when the account also has API credits. */
+export function providersForBilling(
+  providers: ReadonlyArray<ServerProvider>,
+  planOnly: boolean | undefined,
+) {
+  return planOnly
+    ? providers.map((provider) =>
+        provider.payPerUse ? { ...provider, payPerUse: undefined } : provider,
+      )
+    : providers;
+}
+
 export interface AccountRoutingContext {
   readonly settings: Pick<
     ServerSettingsValue,
@@ -856,6 +868,7 @@ interface AccountSearch extends AccountRoutingContext, Pick<ModelAdmissionInput,
 }
 
 export interface AutoQuotaCandidateRequest {
+  readonly planOnly?: true | undefined;
   readonly projectId: ProjectId;
   readonly requesterThreadId?: ThreadId;
   readonly cwd: string | null;
@@ -2151,6 +2164,7 @@ export function nextScheduledFallbackFailoverRoomAt(
 }
 
 interface StartedAutoInput extends LaunchInput {
+  readonly planOnly?: true | undefined;
   readonly acceptsRecovery?: (
     context: AccountRoutingContext,
     instanceId: ProviderInstanceId,
@@ -2812,6 +2826,7 @@ export class AccountRouting extends Context.Service<
     readonly accountsWithRoom: (
       input: {
         readonly driver: ProviderDriverKind;
+        readonly planOnly?: true | undefined;
         readonly projectId: ProjectId;
         readonly model: string;
         readonly background?: boolean | undefined;
@@ -2876,6 +2891,7 @@ export class AccountRouting extends Context.Service<
     readonly launchLimit: (
       input: {
         readonly selection: ModelSelection;
+        readonly planOnly?: true | undefined;
         readonly projectId: ProjectId;
         readonly allowFailover?: boolean;
         readonly background?: boolean | undefined;
@@ -3874,7 +3890,7 @@ export const layer = Layer.effect(
         const availableById = new Map(
           initial.map((provider) => [provider.instanceId, catalog(provider).models]),
         );
-        const providers = input.cachedOnly
+        const refreshed = input.cachedOnly
           ? initial
           : yield* providerRegistry
               .refreshUsageIfStale({
@@ -3891,6 +3907,7 @@ export const layer = Layer.effect(
                 },
               })
               .pipe(Effect.flatMap((rows) => workspaceCatalogs(rows, true)));
+        const providers = providersForBilling(refreshed, input.planOnly);
         const kept: ServerProvider[] = [];
         const dropped: AutoRouteExclusion[] = [];
         for (const provider of providers) {
@@ -4075,7 +4092,10 @@ export const layer = Layer.effect(
       accountsWithRoom: Effect.fn("AccountRouting.accountsWithRoom")(
         function* (input) {
           const now = yield* DateTime.now;
-          const providers = yield* providerRegistry.getProviders;
+          const providers = providersForBilling(
+            yield* providerRegistry.getProviders,
+            input.planOnly,
+          );
           const settings = yield* serverSettings.getSettings;
           const cwd = input.cwd;
           const checkFunding = providerRegistry.fundingForWorkspace;
@@ -4275,7 +4295,16 @@ export const layer = Layer.effect(
           const shell = yield* projections.getThreadShell(threadId);
           if (shell === null) return null;
           const now = yield* DateTime.now;
-          const providers = yield* providerRegistry.getProviders;
+          const isAuto =
+            shell.modelSelection.quotaAwareAuto === true || shell.autoRouteOwnerRunId !== undefined;
+          const snapshots = yield* providerRegistry.getProviders;
+          // Only Auto reach and attached credits depend on the private assignment.
+          const assignment =
+            shell.lineage?.relationshipToParent === "subagent" &&
+            (isAuto || snapshots.some((provider) => provider.payPerUse !== undefined))
+              ? (yield* projections.getThreadRecords(threadId, [])).thread.reviewAssignment
+              : undefined;
+          const providers = providersForBilling(snapshots, assignment?.planOnly);
           const settings = yield* serverSettings.getSettings;
           const recordedLimits = yield* readLimits(now, providers);
           const nowMs = DateTime.toEpochMillis(now);
@@ -4296,8 +4325,6 @@ export const layer = Layer.effect(
           };
           const ownModel = runnableModel(own, ownContext);
           if (ownModel !== null && accountLimitEnd(own, ownContext, ownModel) === null) return null;
-          const isAuto =
-            shell.modelSelection.quotaAwareAuto === true || shell.autoRouteOwnerRunId !== undefined;
           const routingConstraints = isAuto
             ? yield* projections
                 .getAutoRoutingConstraints(threadId)
@@ -4319,9 +4346,7 @@ export const layer = Layer.effect(
                   isAuto
                     ? {
                         auto: true,
-                        restrictedReview:
-                          (yield* projections.getThreadRecords(threadId, [])).thread
-                            .reviewAssignment !== undefined,
+                        restrictedReview: assignment !== undefined,
                       }
                     : {
                         auto: false,
@@ -4382,7 +4407,10 @@ export const layer = Layer.effect(
         function* (input) {
           if (input.selection.quotaAwareAuto === true) return null;
           const now = yield* DateTime.now;
-          const providers = yield* providerRegistry.getProviders;
+          const providers = providersForBilling(
+            yield* providerRegistry.getProviders,
+            input.planOnly,
+          );
           const limited = yield* readLimits(now, providers);
           const settings = yield* serverSettings.getSettings;
           const context = {
@@ -4555,7 +4583,10 @@ export const layer = Layer.effect(
         function* (input) {
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
-          const providers = yield* providerRegistry.getProviders;
+          const providers = providersForBilling(
+            yield* providerRegistry.getProviders,
+            input.planOnly,
+          );
           const nowMs = DateTime.toEpochMillis(now);
           const recordedLimits = yield* readLimits(now, providers);
           const creditAccess = yield* readCreditAccess(
@@ -4717,7 +4748,10 @@ export const layer = Layer.effect(
           const now = yield* DateTime.now;
           const nowMs = DateTime.toEpochMillis(now);
           const settings = yield* serverSettings.getSettings;
-          const providers = yield* providerRegistry.getProviders;
+          const providers = providersForBilling(
+            yield* providerRegistry.getProviders,
+            thread.planOnly,
+          );
           const recordedLimits = yield* projections.getUsageLimitedProviderInstances(
             now,
             runLiftsScope(providers),
