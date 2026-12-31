@@ -162,6 +162,7 @@ export const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     nowMs: number,
     isResult = false,
+    preSnapshot?: RepoConcurrencyAdmission.BlockedResultSnapshot,
   ) {
     return yield* Effect.gen(function* () {
       const dispatched = yield* orchestrator.dispatch({
@@ -202,19 +203,34 @@ export const make = Effect.gen(function* () {
         !(yield* UpdateDrain.isDraining())
       ) {
         if (isResult) {
+          // Bind backoff/exclusion strictly to the state actually judged under the thread lock
+          // (or preSnapshot if dispatch did not return one) and never cache a post-lock state
+          // that changed concurrently after refusal.
+          const judgedSnapshot = dispatched.repoCapRefusalSnapshot ?? preSnapshot;
           const threadAfter = yield* threadOf(run.threadId);
-          if (threadAfter !== null) {
-            refusalSnapshot = RepoConcurrencyAdmission.blockedResultSnapshotOf(
-              threadAfter,
-              runsAfter,
-              run.id,
-            );
+          const postSnapshot =
+            threadAfter === null
+              ? undefined
+              : RepoConcurrencyAdmission.blockedResultSnapshotOf(threadAfter, runsAfter, run.id);
+          if (
+            judgedSnapshot !== undefined &&
+            postSnapshot !== undefined &&
+            RepoConcurrencyAdmission.sameBlockedResultSnapshot(judgedSnapshot, postSnapshot)
+          ) {
+            refusalSnapshot = judgedSnapshot;
+            blockedBackoff.set(run.id, {
+              untilMs: nowMs + REPO_CAP_BLOCKED_RETRY_MS,
+              snapshot: judgedSnapshot,
+            });
+          } else {
+            blockedBackoff.delete(run.id);
+            yield* due.invalidate;
           }
+        } else {
+          blockedBackoff.set(run.id, {
+            untilMs: nowMs + REPO_CAP_BLOCKED_RETRY_MS,
+          });
         }
-        blockedBackoff.set(run.id, {
-          untilMs: nowMs + REPO_CAP_BLOCKED_RETRY_MS,
-          ...(refusalSnapshot === undefined ? {} : { snapshot: refusalSnapshot }),
-        });
       }
       return {
         lifted,
@@ -468,17 +484,17 @@ export const make = Effect.gen(function* () {
         blockedBackoff.delete(result.id);
       }
       const outcome = Option.isNone(admission)
-        ? { admitted: true as const, value: yield* admit(result, nowMs, true) }
+        ? { admitted: true as const, value: yield* admit(result, nowMs, true, currentSnapshot) }
         : yield* admission.value.withReservation(
             { projectId, wakeThreadId: result.threadId, resumesResult: result.id },
-            () => admit(result, nowMs, true),
+            () => admit(result, nowMs, true, currentSnapshot),
           );
       if (!outcome.admitted) {
         stillWaiting = true;
         return outcome.decision.gateFailure === "machine_full" ? null : currentSnapshot;
       }
       if (!outcome.value.lifted || outcome.value.threadStillHasHeld) stillWaiting = true;
-      return outcome.value.lifted ? null : (outcome.value.snapshot ?? currentSnapshot);
+      return outcome.value.lifted ? null : (outcome.value.snapshot ?? null);
     });
     // Answers whether the chat started a send, so a landing chain can try the next one down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (

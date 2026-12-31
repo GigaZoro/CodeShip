@@ -12,7 +12,6 @@ import {
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
 import type {
-  OrchestrationV2AppThread,
   OrchestrationV2LinkedSender,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
@@ -650,51 +649,11 @@ const fallbackOnNonInterrupt = <A, E, R>(
     Effect.catchDefect(() => Effect.sync(fallback)),
   );
 
-/**
- * Persisted state captured when the wake queue skipped a thread's held result for a non-barrier
- * runtime reason (usage limit, mode ceiling, failed setup). Admission re-validates each snapshot
- * under the machine lock and keeps the thread unexcluded if anything changed or cannot be read.
- */
-export interface BlockedResultSnapshot {
-  readonly runId: RunId;
-  readonly updatedAt: DateTime.Utc;
-  readonly runtimeMode: OrchestrationV2AppThread["runtimeMode"];
-  readonly worktreePath: string | null;
-  readonly limitRecoveryRunId: RunId | null;
-  readonly queuedSignature: string;
-}
-
-export function blockedResultSnapshotOf(
-  thread: Pick<
-    OrchestrationV2AppThread,
-    "updatedAt" | "runtimeMode" | "worktreePath" | "limitRecovery"
-  >,
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  runId: RunId,
-): BlockedResultSnapshot {
-  return {
-    runId,
-    updatedAt: thread.updatedAt,
-    runtimeMode: thread.runtimeMode,
-    worktreePath: thread.worktreePath,
-    limitRecoveryRunId: thread.limitRecovery?.runId ?? null,
-    queuedSignature: ProjectionStore.formatBlockedResultQueuedSignature(runs),
-  };
-}
-
-export function sameBlockedResultSnapshot(
-  left: BlockedResultSnapshot,
-  right: BlockedResultSnapshot,
-): boolean {
-  return (
-    left.runId === right.runId &&
-    DateTime.toEpochMillis(left.updatedAt) === DateTime.toEpochMillis(right.updatedAt) &&
-    left.runtimeMode === right.runtimeMode &&
-    left.worktreePath === right.worktreePath &&
-    left.limitRecoveryRunId === right.limitRecoveryRunId &&
-    left.queuedSignature === right.queuedSignature
-  );
-}
+export {
+  type BlockedResultSnapshot,
+  blockedResultSnapshotOf,
+  sameBlockedResultSnapshot,
+} from "../orchestration-v2/ProjectionStore.ts";
 
 /**
  * Counts local and linked implementation work against the repository cap. A missed
@@ -709,7 +668,7 @@ export class RepoConcurrencyAdmission extends Context.Service<
     readonly finishDrainCheck?: (taskId: ScheduledTaskId) => Effect.Effect<void>;
     /** Threads whose held result cannot start now, validated live under admission. Replaces the last map. */
     readonly setBlockedResults?: (
-      blocked: ReadonlyMap<ThreadId, BlockedResultSnapshot>,
+      blocked: ReadonlyMap<ThreadId, ProjectionStore.BlockedResultSnapshot>,
     ) => Effect.Effect<void>;
     readonly lastObservedFleetSeats?: Effect.Effect<number | undefined>;
     readonly parkedImplementationSlots?: Effect.Effect<
@@ -997,9 +956,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     pruneDrains(yield* Clock.monotonicTimeNanos);
     if (waitingDrains.has(taskId)) waitingDrains.set(taskId, null);
   });
-  let blockedResults: ReadonlyMap<ThreadId, BlockedResultSnapshot> = new Map();
+  let blockedResults: ReadonlyMap<ThreadId, ProjectionStore.BlockedResultSnapshot> = new Map();
   const setBlockedResults = Effect.fn("RepoConcurrencyAdmission.setBlockedResults")(function* (
-    blocked: ReadonlyMap<ThreadId, BlockedResultSnapshot>,
+    blocked: ReadonlyMap<ThreadId, ProjectionStore.BlockedResultSnapshot>,
   ) {
     yield* Effect.sync(() => void (blockedResults = blocked));
   });
@@ -1761,7 +1720,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         if (
           state !== undefined &&
           !state.hasActiveRun &&
-          sameBlockedResultSnapshot(snapshot, {
+          ProjectionStore.sameBlockedResultSnapshot(snapshot, {
             runId: snapshot.runId,
             updatedAt: state.updatedAt,
             runtimeMode: state.runtimeMode,

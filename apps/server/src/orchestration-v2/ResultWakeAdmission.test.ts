@@ -120,6 +120,10 @@ interface Machine {
   /** Count `getThreadRecords` vs batched `getBlockedResultValidationStates` reads. */
   threadRecordsReads?: number;
   blockedValidationReads?: number;
+  /** Optional hook to wrap the orchestrator's `ProjectionStoreV2` (e.g. to count message reads). */
+  wrapOrchestratorProjections?: (
+    store: ProjectionStore.ProjectionStoreV2Shape,
+  ) => ProjectionStore.ProjectionStoreV2Shape;
   /** Reuse a shared database layer to verify persisted order across server restarts. */
   databaseLayer?: Layer.Layer<SqlClient.SqlClient>;
 }
@@ -215,6 +219,9 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
         runEffectWorker: false,
         runContinuationWorker: machine.runContinuationWorker ?? true,
         ...(machine.managedPolicy === undefined ? {} : { managedPolicy: machine.managedPolicy }),
+        ...(machine.wrapOrchestratorProjections === undefined
+          ? {}
+          : { wrapProjectionStore: machine.wrapOrchestratorProjections }),
         wrapEventStore: (store) => ({
           ...store,
           latestSequence: (input) =>
@@ -2821,6 +2828,321 @@ it.effect(
       const afterMutation = yield* admission.check({ projectId });
       assert.isFalse(afterMutation.allowed);
       assert.equal(afterMutation.resultsAhead, 1);
+
+      // Part 3: EXPLAIN QUERY PLAN verifies the partial recovery index is used for 1, 3, and 100
+      // blocked chats (never walking thread_ordinal_idx across completed history).
+      const sql = yield* SqlClient.SqlClient;
+      for (const batchSize of [1, 3, 100]) {
+        const ids = Array.from({ length: batchSize }, (_, i) => ThreadId.make(`thread:plan:${i}`));
+        const plan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT
+            thread_id,
+            run_id,
+            ordinal,
+            status,
+            json_extract(payload_json, '$.queueHeld') AS queue_held,
+            json_extract(payload_json, '$.queueHeldByRepoCap') AS queue_held_by_repo_cap,
+            json_extract(payload_json, '$.repoCapStartedByPerson') AS repo_cap_started_by_person
+          FROM orchestration_v2_projection_runs
+            INDEXED BY orchestration_v2_projection_runs_recovery_idx
+          WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            AND thread_id IN ${sql.in(ids)}
+        `;
+        const details = plan.map((row) => row.detail).join(" | ");
+        assert.include(details, "orchestration_v2_projection_runs_recovery_idx");
+        assert.notInclude(details, "orchestration_v2_projection_runs_thread_ordinal_idx");
+        assert.notInclude(details, "SCAN orchestration_v2_projection_runs");
+      }
+    }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
+  },
+);
+
+it.effect(
+  "does not cache a post-refusal runtime-mode change made between dispatch refusal and wake-queue snapshot read",
+  () => {
+    const machine: Machine = {
+      managedPolicy: {
+        schemaVersion: 1,
+        organization: "Example Corp",
+        limits: { maxRuntimeMode: "auto-accept-edits" },
+      },
+    };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+
+      const blockedOlder = yield* chatWaitingForCommand("race-ceiling-older", {
+        runtimeMode: "auto-accept-edits",
+      });
+      yield* endCommand(blockedOlder);
+      const olderThread = (yield* orchestrator.getThreadProjection(blockedOlder)).thread;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:race-raise-mode-older"),
+            type: "thread.runtime-mode-updated",
+            threadId: blockedOlder,
+            occurredAt: yield* DateTime.now,
+            payload: { ...olderThread, runtimeMode: "full-access" },
+          },
+        ],
+      });
+
+      const newer = yield* chatWaitingForCommand("race-ceiling-newer", {
+        runtimeMode: "auto-accept-edits",
+      });
+      yield* endCommand(newer);
+
+      // Interleave lowering blockedOlder's mode right after run.repo-cap-admit refuses it under
+      // the thread lock and before RepoCapWakeQueue.admit reads threadOf(run.threadId).
+      let refusalObserved = false;
+      let refusalMode: OrchestrationV2AppThread["runtimeMode"] | undefined;
+      const wrappedOrchestrator: Orchestrator.OrchestratorV2Shape = {
+        ...orchestrator,
+        dispatch: (command) =>
+          orchestrator.dispatch(command).pipe(
+            Effect.tap((result) => {
+              if (
+                command.type !== "run.repo-cap-admit" ||
+                command.threadId !== blockedOlder ||
+                refusalObserved
+              ) {
+                return Effect.void;
+              }
+              refusalObserved = true;
+              refusalMode = result.repoCapRefusalSnapshot?.runtimeMode;
+              return orchestrator
+                .dispatch({
+                  type: "thread.runtime-mode.set",
+                  commandId: CommandId.make("command:race-lower-mode-older"),
+                  threadId: blockedOlder,
+                  runtimeMode: "auto-accept-edits",
+                })
+                .pipe(Effect.asVoid, Effect.orDie);
+            }),
+          ),
+      };
+      const queue = yield* RepoCapWakeQueue.make.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, wrappedOrchestrator),
+      );
+
+      // Sweep 1 must reject the stale exclusion instead of stamping the newly eligible mode as
+      // refused, so newer CANNOT jump ahead of blockedOlder.
+      yield* queue.queueChanged;
+      assert.isTrue(refusalObserved);
+      assert.equal(refusalMode, "full-access");
+      assert.isFalse(queue.isBlockedResultThread(blockedOlder));
+      assert.deepEqual(yield* activeChats([blockedOlder, newer]), []);
+
+      // Sweep 2 immediately admits blockedOlder first.
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([blockedOlder, newer]), [blockedOlder]);
+    }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
+  },
+);
+
+it.effect(
+  "applies restart hold ahead of repo-cap reclassification when pending continuation, cap-held result, and unheld legacy completion coexist",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const queue = yield* RepoCapWakeQueue.make;
+      const now = yield* DateTime.now;
+
+      // Chat A: active turn cut with a pending continuation, an existing cap-held result, and an
+      // unheld pre-upgrade completion run (delegatedCompletion on message, no deliversResult/hold).
+      const chatA = yield* chatWaitingForCommand("pending-cont-legacy-reclassify");
+      yield* endCommand(chatA);
+      const projA = yield* orchestrator.getThreadProjection(chatA);
+      const firstRun = projA.runs[0]!;
+      const legacyCompletion = projA.runs.at(-1)!;
+      const {
+        deliversResult: _d,
+        queueHeld: _h,
+        queueHeldByRepoCap: _rc,
+        resultArrivalOrder: _o,
+        ...legacyBase
+      } = legacyCompletion;
+
+      // Add a second cap-held result on Chat A and cut firstRun with a pending continuation.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:cap-held-alongside-legacy"),
+        threadId: chatA,
+        messageId: MessageId.make("message:cap-held-alongside-legacy"),
+        text: "Second result",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        modelSelection,
+        createdBy: "agent",
+        creationSource: "server",
+        deliversResult: true,
+      });
+      yield* sink.writeWithEffects({
+        events: [
+          {
+            id: EventId.make("event:cut-first-with-legacy"),
+            type: "run.updated",
+            threadId: chatA,
+            runId: firstRun.id,
+            occurredAt: now,
+            payload: { ...firstRun, status: "cancelled", startedAt: now, completedAt: now },
+          },
+          {
+            id: EventId.make("event:strip-legacy-completion-hold"),
+            type: "run.updated",
+            threadId: chatA,
+            runId: legacyCompletion.id,
+            occurredAt: now,
+            payload: { ...legacyBase, status: "queued" },
+          },
+        ],
+        effects: [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:cont-legacy:${firstRun.id}`),
+            threadId: chatA,
+            sourceRunId: firstRun.id,
+          }),
+        ],
+      });
+
+      const newerChat = yield* chatWaitingForCommand("after-pending-cont-legacy");
+      yield* endCommand(newerChat);
+      const newerResult = yield* runOf(newerChat);
+
+      // resumeQueuedRuns must place the unheld legacy completion on a restart hold (not repo-cap
+      // hold) so SQL sees an off-cap barrier on chatA and newerChat starts immediately on 1 seat.
+      yield* orchestrator.resumeQueuedRuns;
+      const afterResume = (yield* orchestrator.getThreadProjection(chatA)).runs.find(
+        (run) => run.id === legacyCompletion.id,
+      )!;
+      assert.isTrue(afterResume.deliversResult);
+      assert.isTrue(afterResume.queueHeld);
+      assert.isTrue(afterResume.queueHeldByRestart);
+      assert.isUndefined(afterResume.queueHeldByRepoCap);
+      assert.equal(
+        yield* projections.countThreadsWithHeldResults({
+          excluding: [],
+          before: newerResult.id,
+          limit: 2,
+        }),
+        0,
+      );
+
+      // Re-seed legacyCompletion with queueHeldByUpdateDrain: true (drain reconciliation path) and
+      // verify drain reconciliation also honors pendingRestart instead of moving it to repo-cap.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:drain-legacy-behind-pending-cont"),
+            type: "run.updated",
+            threadId: chatA,
+            runId: legacyCompletion.id,
+            occurredAt: now,
+            payload: { ...legacyBase, status: "queued", queueHeldByUpdateDrain: true },
+          },
+        ],
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const afterDrainReconcile = (yield* orchestrator.getThreadProjection(chatA)).runs.find(
+        (run) => run.id === legacyCompletion.id,
+      )!;
+      assert.isTrue(afterDrainReconcile.deliversResult);
+      assert.isTrue(afterDrainReconcile.queueHeld);
+      assert.isTrue(afterDrainReconcile.queueHeldByRestart);
+      assert.isUndefined(afterDrainReconcile.queueHeldByRepoCap);
+
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([chatA, newerChat]), [newerChat]);
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "keeps message classification and lookup strictly linear during real MCP queue.resume with many queued siblings",
+  () => {
+    let counting = false;
+    let messageIdReads = 0;
+    const machine: Machine = {
+      wrapOrchestratorProjections: (store) => ({
+        ...store,
+        getThreadRecords: ((threadId: ThreadId, tables: ReadonlyArray<string>, filter?: unknown) =>
+          (
+            store.getThreadRecords as (
+              id: ThreadId,
+              t: ReadonlyArray<string>,
+              f?: unknown,
+            ) => Effect.Effect<Record<string, unknown>, ProjectionStore.ProjectionStoreV2Error>
+          )(threadId, tables, filter).pipe(
+            Effect.map((records) => {
+              if (!counting || !Array.isArray(records.messages)) return records;
+              return {
+                ...records,
+                messages: (
+                  records.messages as ReadonlyArray<OrchestrationV2ConversationMessage>
+                ).map((msg) => {
+                  const id = msg.id;
+                  const wrapped = { ...msg };
+                  Object.defineProperty(wrapped, "id", {
+                    enumerable: true,
+                    get() {
+                      messageIdReads += 1;
+                      return id;
+                    },
+                  });
+                  return wrapped;
+                }),
+              };
+            }),
+          )) as ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"],
+      }),
+    };
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+
+      const chat = yield* chatWaitingForCommand("mcp-linear-resume");
+      yield* endCommand(chat);
+      const siblingCount = 20;
+      for (let i = 0; i < siblingCount; i++) {
+        yield* send(chat, `mcp-linear-sibling-${i}`, "agent at a full machine");
+      }
+      // Put all queued runs on a plain hold so MCP queue.resume processes all 21 queued runs.
+      const queued = (yield* orchestrator.getThreadProjection(chat)).runs.filter(
+        (run) => run.status === "queued",
+      );
+      yield* sink.write({
+        events: queued.map((run) => {
+          const { queueHeldByRepoCap: _drop, ...rest } = run;
+          return {
+            id: EventId.make(`event:plain-hold-linear:${run.id}`),
+            type: "run.updated" as const,
+            threadId: chat,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...rest, queueHeld: true },
+          };
+        }),
+      });
+      const totalMessages = (yield* orchestrator.getThreadProjection(chat)).messages.length;
+      assert.isAtLeast(totalMessages, siblingCount + 2);
+
+      messageIdReads = 0;
+      counting = true;
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("command:mcp-linear-resume-dispatch"),
+        threadId: chat,
+        respectRepoCapHold: true,
+      });
+      counting = false;
+
+      // With O(R * M) scans, 21 queued runs x 22+ messages x 2 scans would exceed 900 reads.
+      // Indexed lookup stays strictly linear in message count.
+      assert.isAtMost(messageIdReads, totalMessages * 5);
     }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
   },
 );

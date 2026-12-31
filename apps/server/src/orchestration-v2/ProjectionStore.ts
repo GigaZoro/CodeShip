@@ -2577,7 +2577,21 @@ export interface BlockedResultValidationState {
   readonly queuedSignature: string;
 }
 
-export function formatBlockedResultQueuedSignature(
+/**
+ * Persisted state captured when a thread's held result is refused for a non-barrier runtime reason
+ * (usage limit, mode ceiling, failed setup). Admission re-validates each snapshot under the
+ * machine lock and keeps the thread unexcluded if anything changed or cannot be read.
+ */
+export interface BlockedResultSnapshot {
+  readonly runId: RunId;
+  readonly updatedAt: DateTime.Utc;
+  readonly runtimeMode: OrchestrationV2AppThread["runtimeMode"];
+  readonly worktreePath: string | null;
+  readonly limitRecoveryRunId: RunId | null;
+  readonly queuedSignature: string;
+}
+
+function formatBlockedResultQueuedSignature(
   runs: ReadonlyArray<
     Pick<
       OrchestrationV2Run,
@@ -2593,6 +2607,38 @@ export function formatBlockedResultQueuedSignature(
         `${run.id}:${run.queueHeld === true ? 1 : 0}:${run.queueHeldByRepoCap === true ? 1 : 0}:${run.repoCapStartedByPerson === true ? 1 : 0}`,
     )
     .join(",");
+}
+
+export function blockedResultSnapshotOf(
+  thread: Pick<
+    OrchestrationV2AppThread,
+    "updatedAt" | "runtimeMode" | "worktreePath" | "limitRecovery"
+  >,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  runId: RunId,
+): BlockedResultSnapshot {
+  return {
+    runId,
+    updatedAt: thread.updatedAt,
+    runtimeMode: thread.runtimeMode,
+    worktreePath: thread.worktreePath,
+    limitRecoveryRunId: thread.limitRecovery?.runId ?? null,
+    queuedSignature: formatBlockedResultQueuedSignature(runs),
+  };
+}
+
+export function sameBlockedResultSnapshot(
+  left: BlockedResultSnapshot,
+  right: BlockedResultSnapshot,
+): boolean {
+  return (
+    left.runId === right.runId &&
+    DateTime.toEpochMillis(left.updatedAt) === DateTime.toEpochMillis(right.updatedAt) &&
+    left.runtimeMode === right.runtimeMode &&
+    left.worktreePath === right.worktreePath &&
+    left.limitRecoveryRunId === right.limitRecoveryRunId &&
+    left.queuedSignature === right.queuedSignature
+  );
 }
 
 export interface RepoCapHeldRunsCursor {
@@ -9527,6 +9573,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           `;
           if (threadRows.length === 0) continue;
           const liveIds = threadRows.map((row) => row.thread_id);
+          // Pin the partial recovery index (status, thread_id) and omit SQL ORDER BY so SQLite
+          // never walks thread_ordinal_idx across completed history for small blocked batches.
           const runRows = yield* sql<{
             readonly thread_id: ThreadId;
             readonly run_id: RunId;
@@ -9545,27 +9593,44 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               json_extract(payload_json, '$.queueHeldByRepoCap') AS queue_held_by_repo_cap,
               json_extract(payload_json, '$.repoCapStartedByPerson') AS repo_cap_started_by_person
             FROM orchestration_v2_projection_runs
-            WHERE thread_id IN ${sql.in(liveIds)}
-              AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-            ORDER BY thread_id, ordinal ASC, run_id ASC
+              INDEXED BY orchestration_v2_projection_runs_recovery_idx
+            WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+              AND thread_id IN ${sql.in(liveIds)}
           `;
           const activeByThread = new Set<ThreadId>();
-          const queuedEntriesByThread = new Map<ThreadId, Array<string>>();
+          const queuedRunsByThread = new Map<
+            ThreadId,
+            Array<
+              Pick<
+                OrchestrationV2Run,
+                | "id"
+                | "ordinal"
+                | "status"
+                | "queueHeld"
+                | "queueHeldByRepoCap"
+                | "repoCapStartedByPerson"
+              >
+            >
+          >();
           for (const row of runRows) {
             if (row.status === "queued") {
-              let list = queuedEntriesByThread.get(row.thread_id);
+              let list = queuedRunsByThread.get(row.thread_id);
               if (list === undefined) {
                 list = [];
-                queuedEntriesByThread.set(row.thread_id, list);
+                queuedRunsByThread.set(row.thread_id, list);
               }
-              const held = row.queue_held === 1 || row.queue_held === true ? 1 : 0;
-              const repoCap =
-                row.queue_held_by_repo_cap === 1 || row.queue_held_by_repo_cap === true ? 1 : 0;
-              const person =
-                row.repo_cap_started_by_person === 1 || row.repo_cap_started_by_person === true
-                  ? 1
-                  : 0;
-              list.push(`${row.run_id}:${held}:${repoCap}:${person}`);
+              list.push({
+                id: row.run_id,
+                ordinal: row.ordinal,
+                status: row.status,
+                ...(row.queue_held === 1 || row.queue_held === true ? { queueHeld: true } : {}),
+                ...(row.queue_held_by_repo_cap === 1 || row.queue_held_by_repo_cap === true
+                  ? { queueHeldByRepoCap: true }
+                  : {}),
+                ...(row.repo_cap_started_by_person === 1 || row.repo_cap_started_by_person === true
+                  ? { repoCapStartedByPerson: true }
+                  : {}),
+              });
             } else {
               activeByThread.add(row.thread_id);
             }
@@ -9577,7 +9642,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               worktreePath: row.worktree_path,
               limitRecoveryRunId: row.limit_recovery_run_id,
               hasActiveRun: activeByThread.has(row.thread_id),
-              queuedSignature: (queuedEntriesByThread.get(row.thread_id) ?? []).join(","),
+              queuedSignature: formatBlockedResultQueuedSignature(
+                queuedRunsByThread.get(row.thread_id) ?? [],
+              ),
             });
           }
         }
