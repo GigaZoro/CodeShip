@@ -6,6 +6,7 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { assert, it } from "@effect/vitest";
@@ -969,6 +970,14 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     stderr: string,
     beforeFailing?: Effect.Effect<void>,
   ) => failFirst(1, matches, stderr, beforeFailing);
+  /** Git commands of another program, for `beforeFailing`: they run outside the raced driver. */
+  const someoneRuns = Effect.fn(function* (cwd: string, ...commands: Array<Array<string>>) {
+    const someone = yield* GitVcsDriver.GitVcsDriver;
+    return Effect.forEach(commands, (args) => git(cwd, args), { discard: true }).pipe(
+      Effect.provideService(GitVcsDriver.GitVcsDriver, someone),
+      Effect.orDie,
+    );
+  });
 
   it.effect.each(["No space left on device", "There is not enough space on the disk.", "ENOSPC"])(
     "reports a full volume when git worktree add fails with %s",
@@ -1162,7 +1171,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         (args) =>
           left === "sparse"
             ? args[0] === "sparse-checkout"
-            : isWorktreeAdd(args) || (left === "branch" && args[1] === "-D"),
+            : isWorktreeAdd(args) || (left === "branch" && args[0] === "update-ref"),
         left === "reason"
           ? "fatal: 'feature/kept' is already checked out at '/elsewhere'"
           : failedReset,
@@ -1185,6 +1194,249 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       assert.equal(worktreeAdds().length, 1);
       if (left === "sparse")
         assert.include(error.message, "fatal: Could not reset index file to revision '…'.");
+    }),
+  );
+
+  it.effect.each(["made another branch of that name", "checked the branch out"] as const)(
+    "keeps the new branch of a failed worktree add when someone %s meanwhile",
+    (change) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const other = yield* git(cwd, ["commit-tree", "-m", "other", "-p", "HEAD", "HEAD^{tree}"]);
+        const elsewhere = NodePath.join(yield* makeTmpDir("git-worktrees-"), "elsewhere");
+        const commands =
+          change === "checked the branch out"
+            ? [["worktree", "add", elsewhere, "feature/shared"]]
+            : [
+                ["branch", "-m", "feature/shared", "feature/renamed"],
+                ["branch", "feature/shared", other],
+              ];
+        const { driver, worktreeAdds } = yield* raceOnce(
+          isWorktreeAdd,
+          failedReset,
+          yield* someoneRuns(cwd, ...commands),
+        );
+
+        yield* driver
+          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/shared" })
+          .pipe(Effect.flip);
+
+        assert.equal(worktreeAdds().length, 1);
+        assert.equal(
+          yield* git(cwd, ["rev-parse", "refs/heads/feature/shared"]),
+          change === "checked the branch out" ? yield* git(cwd, ["rev-parse", "HEAD"]) : other,
+        );
+      }),
+  );
+
+  it.effect.each(["origin/feature/base", "feature/base", "-", "HEAD"])(
+    "leaves neither the new branch nor its upstream when a worktree from %s cannot be added",
+    (refName) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["checkout", "-b", "elsewhere"]);
+        yield* git(cwd, ["remote", "add", "origin", cwd]);
+        yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/base", "HEAD"]);
+        const next = yield* git(cwd, ["commit-tree", "-m", "next", "-p", "HEAD", "HEAD^{tree}"]);
+        const { driver, worktreeAdds } = yield* failFirst(
+          2,
+          isWorktreeAdd,
+          failedReset,
+          // A fetch in between moves the start point, but not the commit the repeat starts at.
+          yield* someoneRuns(cwd, ["update-ref", "refs/remotes/origin/feature/base", next]),
+        );
+
+        yield* driver
+          .createWorktree({
+            cwd,
+            path: null,
+            refName,
+            newRefName: "feature/tracked",
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(worktreeAdds().length, 2);
+        assert.equal(yield* git(cwd, ["branch", "--list", "feature/tracked"]), "");
+        assert.notInclude(yield* git(cwd, ["config", "--list"]), "branch.feature/tracked");
+      }),
+  );
+
+  it.effect.each([
+    { existed: false, reason: "an unknown reason", printed: failedReset },
+    { existed: false, reason: "a replaced config", printed: unreadableConfigMessage },
+    { existed: true, reason: "an unknown reason", printed: failedReset },
+    { existed: true, reason: "a replaced config", printed: unreadableConfigMessage },
+  ])(
+    "a worktree add of a remote branch that failed for $reason, local branch there before: $existed",
+    ({ existed, printed }) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["remote", "add", "origin", cwd]);
+        yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/remote", "HEAD"]);
+        const makeBranch = ["branch", "feature/remote", "origin/feature/remote"];
+        if (existed) yield* git(cwd, makeBranch);
+        // As Git does for a name that only the remote has.
+        const { driver, worktreeAdds } = yield* raceOnce(
+          isWorktreeAdd,
+          printed,
+          existed ? Effect.void : yield* someoneRuns(cwd, makeBranch),
+        );
+
+        const outcome = yield* driver
+          .createWorktree({ cwd, path: null, refName: "feature/remote" })
+          .pipe(Effect.result);
+
+        assert.equal(Result.isSuccess(outcome), existed);
+        assert.equal(worktreeAdds().length, existed ? 2 : 1);
+        assert.equal(
+          yield* git(cwd, ["branch", "--list", "--format=%(refname:short)", "feature/remote"]),
+          "feature/remote",
+        );
+      }),
+  );
+
+  // The filter fails for good, so each start of Git leaves one line in `runs`.
+  const addFailingFilter = Effect.fn(function* (cwd: string) {
+    const runs = NodePath.join(yield* makeTmpDir("git-filter-"), "runs");
+    yield* writeTextFile(cwd, ".gitattributes", "filtered.txt filter=failing\n");
+    yield* writeTextFile(cwd, "filtered.txt", "text\n");
+    yield* git(cwd, ["add", "."]);
+    yield* git(cwd, ["commit", "-m", "a filtered file"]);
+    const smudge = `echo run >> '${runs.replaceAll("\\", "/")}'; exit 1`;
+    yield* git(cwd, ["config", "filter.failing.smudge", smudge]);
+    yield* git(cwd, ["config", "filter.failing.required", "true"]);
+    return () => NodeFS.readFileSync(runs, "utf8");
+  });
+
+  it.effect("does not repeat a failed worktree add that made a local branch of a remote one", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const filterRuns = yield* addFailingFilter(cwd);
+      yield* git(cwd, ["remote", "add", "origin", cwd]);
+      yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/remote", "HEAD"]);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "remote");
+
+      yield* driver
+        .createWorktree({ cwd, path: worktreePath, refName: "feature/remote" })
+        .pipe(Effect.flip);
+
+      assert.isFalse(NodeFS.existsSync(worktreePath));
+      assert.equal(filterRuns(), "run\n");
+    }),
+  );
+
+  it.effect("does not repeat a worktree add that failed after a file system monitor ran", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const filterRuns = yield* addFailingFilter(cwd);
+      const monitor = NodePath.join(yield* makeTmpDir("git-hooks-"), "monitor");
+      NodeFS.writeFileSync(
+        monitor,
+        `#!/bin/sh\necho '${unreadableConfigMessage}' >&2\nexit 128\n`,
+        {
+          mode: 0o755,
+        },
+      );
+      yield* git(cwd, ["config", "core.fsmonitorHookVersion", "2"]);
+      yield* git(cwd, ["config", "core.fsmonitor", monitor.replaceAll("\\", "/")]);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      const error = yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/monitor" })
+        .pipe(Effect.flip);
+
+      assert.equal(error.reason, "config_unreadable");
+      assert.equal(filterRuns(), "run\n");
+    }),
+  );
+
+  const addRefHook = Effect.fn(function* (cwd: string, committed: string) {
+    yield* writeTextFile(
+      cwd,
+      ".git/hooks/reference-transaction",
+      `#!/bin/sh\n[ "$1" = committed ] || exit 0\n${committed}\n`,
+    );
+    NodeFS.chmodSync(NodePath.join(cwd, ".git/hooks/reference-transaction"), 0o755);
+  });
+
+  it.effect.each([
+    ["on the first try", 0],
+    ["on the repeat", 1],
+  ] as const)(
+    "creates a worktree whose new branch started a hook that prints a lot, %s",
+    ([, failures]) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* addRefHook(cwd, "head -c 1200000 /dev/zero | tr '\\0' x >&2");
+        const { driver, worktreeAdds } = yield* failFirst(failures, isWorktreeAdd, failedReset);
+
+        const { worktree } = yield* driver.createWorktree({
+          cwd,
+          path: null,
+          refName: initialBranch,
+          newRefName: "feature/loud",
+        });
+
+        assert.equal(worktreeAdds().length, failures + 1);
+        assert.equal(yield* git(worktree.path, ["branch", "--show-current"]), "feature/loud");
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "removes a new branch that Git had written when it was killed",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const written = NodePath.join(cwd, "written");
+        yield* addRefHook(
+          cwd,
+          `grep -v ' ${"0".repeat(40)} ' | grep -q ' refs/heads/feature/killed$' || exit 0\n` +
+            `git rev-parse refs/heads/feature/killed > '${written}'\nkill -9 $PPID`,
+        );
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        const error = yield* driver
+          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/killed" })
+          .pipe(Effect.flip);
+
+        assert.equal(error.operation, "GitVcsDriver.createWorktree.createBranch");
+        assert.equal(
+          NodeFS.readFileSync(written, "utf8").trim(),
+          yield* git(cwd, ["rev-parse", "HEAD"]),
+        );
+        assert.equal(yield* git(cwd, ["branch", "--list", "feature/killed"]), "");
+      }),
+  );
+
+  it.effect.each([
+    ["was there before Git could not be started to make it", true],
+    ["someone else made just before", false],
+  ] as const)("keeps a branch that %s", ([, existed]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const makeBranch = ["branch", "feature/mine"];
+      if (existed) yield* git(cwd, makeBranch);
+      const { driver, spawned } = yield* raceOnce(
+        (args) => args[0] === "branch" && args.includes("--no-track"),
+        "fatal: a branch named 'feature/mine' already exists",
+        existed ? Effect.die(new Error("spawn E2BIG")) : yield* someoneRuns(cwd, makeBranch),
+      );
+
+      yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/mine" })
+        .pipe(Effect.exit);
+
+      assert.equal(yield* Ref.get(spawned), 1);
+      assert.include(yield* git(cwd, ["branch", "--list"]), "feature/mine");
     }),
   );
 
@@ -1340,7 +1592,8 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         .pipe(Effect.flip);
 
       assert.equal(worktreeAdds().length, 1);
-      assert.isTrue(NodeFS.existsSync(worktreePath));
+      // Git keeps such a worktree, so its branch stays too.
+      assert.equal(yield* git(worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), "feature/hook");
     }),
   );
 
@@ -2525,6 +2778,25 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
         "draft\n",
       );
     }),
+  );
+
+  it.effect(
+    "says why a worktree could not be removed when Git's words are in no listed shape",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        // On Windows the driver removes a linked worktree itself, so Git is asked about this one.
+        const checkout = NodePath.join(yield* makeTmpDir("git-worktrees-"), "private-checkout");
+        yield* git(cwd, ["init", checkout]);
+        yield* git(cwd, ["config", "core.bare", "private-value"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        const error = yield* driver.removeWorktree({ cwd, path: checkout }).pipe(Effect.flip);
+
+        assert.include(error.message, "fatal: bad boolean config value '…' for '…'");
+        assert.notInclude(error.message, "private-");
+      }),
   );
 
   it.effect.skipIf(!symlinksSupported)(

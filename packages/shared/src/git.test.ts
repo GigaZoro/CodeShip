@@ -9,6 +9,7 @@ import {
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
   gitSubcommand,
+  gitSubcommandWords,
   isBareGitConfig,
   isCommitSha,
   isTemporaryWorktreeBranch,
@@ -130,6 +131,12 @@ describe("gitSubcommand", () => {
     ["-C push", undefined],
   ])("reads git %s", (args, subcommand) => {
     expect(gitSubcommand(args.split(" "))).toBe(subcommand);
+  });
+
+  it("keeps the words after the subcommand, options and all", () => {
+    const args = ["-c", "checkout.workers=1", "worktree", "add", "--", "../stash"];
+    expect(gitSubcommandWords(args)).toEqual(["worktree", "add", "--", "../stash"]);
+    expect(gitSubcommandWords(["-C", "repo"])).toEqual([]);
   });
 });
 
