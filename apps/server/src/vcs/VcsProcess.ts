@@ -21,6 +21,7 @@ import {
   VcsProcessTimeoutError,
 } from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { retryWhileOsBusy } from "@t3tools/shared/osWait";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -488,7 +489,7 @@ export const make = Effect.gen(function* () {
                 errorTag: error._tag,
               }),
             ),
-            Effect.retry({
+            retryWhileOsBusy({
               times: 2,
               while: (error) => error._tag === "VcsProcessExitError" && error.retryable === true,
               schedule: Schedule.spaced(Duration.millis(75)),

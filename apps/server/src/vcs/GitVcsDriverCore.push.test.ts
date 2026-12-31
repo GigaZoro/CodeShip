@@ -1,6 +1,5 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as TestClock from "effect/testing/TestClock";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
   layerTest,
@@ -187,8 +186,7 @@ it.layer(layerTest)("Git branch publishing", (it) => {
       yield* writeTextFile(cwd, ".git/config.lock", "");
       const driver = yield* GitVcsDriver.GitVcsDriver;
 
-      // Recording the upstream retries on the real clock before giving up.
-      const pushed = yield* TestClock.withLive(driver.pushCurrentBranch(cwd, null));
+      const pushed = yield* driver.pushCurrentBranch(cwd, null);
 
       assert.deepInclude(pushed, { status: "pushed", setUpstream: false });
       assert.include(

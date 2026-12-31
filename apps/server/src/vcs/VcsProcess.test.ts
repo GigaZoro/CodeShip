@@ -232,9 +232,8 @@ describe("VcsProcess.run", () => {
           operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
           args: ["add", "--all"],
         })
-        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
-      yield* TestClock.adjust("1 second");
-      expect(Exit.isSuccess(yield* Fiber.join(capture))).toBe(true);
+        .pipe(Effect.exit);
+      expect(Exit.isSuccess(capture)).toBe(true);
       expect(attempts).toBe(2);
 
       attempts = 0;

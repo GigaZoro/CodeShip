@@ -3,8 +3,6 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1736,10 +1734,6 @@ it.effect.each([
       if (nestedRecovery) yield* git(["init", "empty"]);
       const originalIndex = yield* fs.readFile(path.join(cwd, ".git", "index"));
       const refLockPath = path.join(cwd, ".git", `${checkpointRef}.lock`);
-      const failed = yield* Deferred.make<void>();
-      const retryReached = yield* Deferred.make<void>();
-      const allowRetry = yield* Deferred.make<void>();
-      const clock = yield* Clock.Clock;
       const privateIndexes = new Set<string>();
       let racedAttempts = 0;
       let discoveries = 0;
@@ -1764,7 +1758,8 @@ it.effect.each([
               yield* fs.writeFileString(lockPath, "concurrent ref writer").pipe(Effect.orDie);
               return yield* liveRunner.run(input).pipe(
                 Effect.ensuring(fs.remove(lockPath).pipe(Effect.orDie)),
-                Effect.tap(() => Deferred.succeed(failed, undefined)),
+                // Past the recovery deadline before the wait for the next attempt can end.
+                Effect.tap(() => (expireRecovery ? TestClock.adjust("5 seconds") : Effect.void)),
               );
             });
           },
@@ -1783,24 +1778,9 @@ it.effect.each([
         }),
       );
       const captureStore = yield* makeCaptureStore(captureDriver, cwd);
-      const fiber = yield* captureStore.captureCheckpoint({ cwd, checkpointRef }).pipe(
-        Effect.provideService(Clock.Clock, {
-          ...clock,
-          sleep: (duration) =>
-            Duration.toMillis(duration) === 75
-              ? Deferred.succeed(retryReached, undefined).pipe(
-                  Effect.andThen(Deferred.await(allowRetry)),
-                )
-              : clock.sleep(duration),
-        }),
-        Effect.exit,
-        Effect.forkScoped,
-      );
-      yield* Deferred.await(failed);
-      yield* Deferred.await(retryReached);
-      if (expireRecovery) yield* TestClock.adjust("5 seconds");
-      else yield* Deferred.succeed(allowRetry, undefined);
-      const result = yield* Fiber.join(fiber);
+      const result = yield* captureStore
+        .captureCheckpoint({ cwd, checkpointRef })
+        .pipe(Effect.exit);
       if (expireRecovery) {
         if (Exit.isSuccess(result))
           return yield* Effect.die("Expected the recovery deadline to expire");
@@ -3535,7 +3515,6 @@ it.effect("git metrics finalize cancellation without exposing arbitrary operatio
 
 it.effect("git metrics count fsync fallback and transient retry subprocesses separately", () =>
   Effect.gen(function* () {
-    const retryReady = yield* Deferred.make<void>();
     const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
     let attempts = 0;
     const process = yield* VcsProcess.make.pipe(
@@ -3547,7 +3526,6 @@ it.effect("git metrics count fsync fallback and transient retry subprocesses sep
             yield* TestClock.adjust("250 millis");
             if (attempts === 2) {
               assert.include(input.args, "core.fsyncMethod=writeout-only");
-              yield* Deferred.succeed(retryReady, undefined);
             }
             return {
               code: ChildProcessSpawner.ExitCode(attempts < 3 ? 128 : 0),
@@ -3570,12 +3548,11 @@ it.effect("git metrics count fsync fallback and transient retry subprocesses sep
     const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
       Effect.provideService(VcsProcess.VcsProcess, process),
     );
-    const fiber = yield* driver
-      .execute({ operation, cwd: "/repo", args: ["-c", "core.fsyncMethod=batch", "add"] })
-      .pipe(Effect.forkChild);
-    yield* Deferred.await(retryReady);
-    yield* TestClock.adjust("75 millis");
-    yield* Fiber.join(fiber);
+    yield* driver.execute({
+      operation,
+      cwd: "/repo",
+      args: ["-c", "core.fsyncMethod=batch", "add"],
+    });
 
     assert.strictEqual(attempts, 3);
     assert.strictEqual(yield* gitCommandCount(operation, "failure"), 2);

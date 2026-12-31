@@ -6073,8 +6073,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         const lockPath = NodePath.join(repo.repoDir, ".git", "config.lock");
         NodeFS.writeFileSync(lockPath, "");
         const locked = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
-        // The upstream write retries on the real clock before giving up.
-        const lockedError = yield* Effect.flip(TestClock.withLive(repo.create(locked.manager)));
+        const lockedError = yield* Effect.flip(repo.create(locked.manager));
         NodeFS.rmSync(lockPath);
         expect(lockedError.message).toContain("could not record it as the branch's upstream");
         expect(yield* repo.remoteHead("feature/locked")).toBe(yield* repo.localHead());

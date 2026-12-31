@@ -39,6 +39,7 @@ import {
   RAISE_OOM_SCORE_LINE,
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { withWallClock } from "@t3tools/shared/osWait";
 import { owningWindowsJobs } from "@t3tools/shared/windowsJobSpawner";
 import { isProcessAlive as isProcessAliveByProbe } from "@t3tools/shared/processProbe";
 import { timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
@@ -485,11 +486,6 @@ export function makeLinuxCgroupController(): AcpLinuxCgroupController {
     },
   };
 }
-
-// OS-state polls need wall time; TestClock sleep requires explicit advancement.
-const wallClock = Clock.Clock.defaultValue();
-const withWallClock = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-  Effect.provideService(effect, Clock.Clock, wallClock);
 
 export function terminateLinuxCgroupLease(
   lease: AcpLinuxCgroupLease,
@@ -1362,7 +1358,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ? Effect.succeed(error)
       : Deferred.await(stderrDrained).pipe(
           Effect.timeout("250 millis"),
-          Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+          withWallClock,
           Effect.ignore,
           Effect.andThen(Ref.get(stderrTailRef)),
           Effect.map((tail) => {

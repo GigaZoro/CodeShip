@@ -55,6 +55,7 @@ import {
   makeFailedGitHandle,
   makeSuccessfulHandle,
   makeTmpDir,
+  makeUnreadableConfigHandle,
   writeTextFile,
   git,
   initRepoWithCommit,
@@ -794,6 +795,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       // overlaps another fails, and a branch can then be left without its worktree.
       let configWriters = 0;
       let peakConfigWriters = 0;
+      let unreadableConfigs = 0;
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
       const countingSpawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
@@ -804,6 +806,11 @@ it.layer(layerTest)("Git worktree creation", (it) => {
               (args[1] === "-m" || args[1]?.startsWith("--set-upstream-to"))) ||
             (args[0] === "config" && !args[1]?.startsWith("-"));
           if (!writesConfig) return yield* delegate.spawn(command);
+          // On Windows, reading .git/config while another Git replaces it kills the command.
+          if (unreadableConfigs === 0) {
+            unreadableConfigs += 1;
+            return makeUnreadableConfigHandle();
+          }
           configWriters += 1;
           peakConfigWriters = Math.max(peakConfigWriters, configWriters);
           const handle = yield* delegate.spawn(command);
@@ -847,6 +854,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         { concurrency: "unbounded" },
       );
 
+      assert.equal(unreadableConfigs, 1);
       assert.equal(peakConfigWriters, 1);
       for (const branch of branches) {
         const renamed = `${branch}-renamed`;
@@ -1097,10 +1105,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       );
       const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "racing");
 
-      // The retry waits on the real clock.
-      yield* TestClock.withLive(
-        driver.createWorktree({ cwd, path: worktreePath, refName: "feature/racing" }),
-      );
+      yield* driver.createWorktree({ cwd, path: worktreePath, refName: "feature/racing" });
 
       assert.equal(yield* Ref.get(spawned), 2);
       assert.equal(yield* git(worktreePath, ["branch", "--show-current"]), "feature/racing");
@@ -1121,9 +1126,9 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         Effect.sync(() => NodeFS.mkdirSync(worktreePath, { recursive: true })),
       );
 
-      const error = yield* TestClock.withLive(
-        driver.createWorktree({ cwd, path: worktreePath, refName: "feature/racing" }),
-      ).pipe(Effect.flip);
+      const error = yield* driver
+        .createWorktree({ cwd, path: worktreePath, refName: "feature/racing" })
+        .pipe(Effect.flip);
 
       assert.equal(yield* Ref.get(spawned), 1);
       assert.equal(error.reason, "worktree_registration_incomplete");
@@ -1140,9 +1145,9 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         siblingRegistrationFailure(".git/worktrees/sibling/commondir"),
       );
 
-      const error = yield* TestClock.withLive(
-        driver.execute({ operation: "test.addWorktree", cwd, args }),
-      ).pipe(Effect.flip);
+      const error = yield* driver
+        .execute({ operation: "test.addWorktree", cwd, args })
+        .pipe(Effect.flip);
 
       assert.equal(yield* Ref.get(spawned), 1);
       assert.equal(error.reason, "worktree_registration_incomplete");
@@ -1936,16 +1941,13 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
       yield* writeTextFile(cwd, ".git/config.lock", "");
       const driver = yield* GitVcsDriver.GitVcsDriver;
 
-      // The base-ref write retries on the real clock before giving up.
-      const created = yield* TestClock.withLive(
-        driver.createWorktree({
-          cwd,
-          path: worktreePath,
-          refName: initialBranch,
-          newRefName: "feature/locked-config",
-          baseRefName: initialBranch,
-        }),
-      );
+      const created = yield* driver.createWorktree({
+        cwd,
+        path: worktreePath,
+        refName: initialBranch,
+        newRefName: "feature/locked-config",
+        baseRefName: initialBranch,
+      });
 
       assert.deepEqual(created.worktree, {
         path: worktreePath,

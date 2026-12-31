@@ -53,6 +53,7 @@ import {
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
+import { retryWhileOsBusy } from "@t3tools/shared/osWait";
 import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
@@ -642,8 +643,7 @@ function gitCommandContext(
 }
 
 // Stderr can echo credentials from argv/URLs; classify fixed patterns without exposing matched text.
-const TRANSIENT_FAILURE_RETRIES = 10;
-const TRANSIENT_FAILURE_RETRY_DELAY = "50 millis";
+const GIT_CLASH_RETRY = { times: 10, schedule: Schedule.spaced("50 millis") };
 
 const GIT_DISK_FULL =
   /(?:^|: )(?:no space left on device|there is not enough space on the disk|ENOSPC)(?:\.?$|[:,] )/im;
@@ -2064,29 +2064,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
 
   // Git reads its config before doing anything, so a command that died reading it did nothing.
-  const executeRetryingUnreadableConfig = (
-    input: GitVcsDriver.ExecuteGitInput,
-    attemptsLeft = TRANSIENT_FAILURE_RETRIES,
-  ): ReturnType<GitVcsDriver.GitVcsDriver["Service"]["execute"]> => {
-    const again = Effect.sleep(TRANSIENT_FAILURE_RETRY_DELAY).pipe(
-      Effect.andThen(
-        Effect.suspend(() => executeRetryingUnreadableConfig(input, attemptsLeft - 1)),
-      ),
-    );
-    return executeRaw(input).pipe(
-      Effect.filterOrElse(
+  const executeRetryingUnreadableConfig = (input: GitVcsDriver.ExecuteGitInput) =>
+    executeRaw(input).pipe(
+      Effect.filterOrFail(
         (result) =>
-          attemptsLeft <= 0 ||
-          result.exitCode === 0 ||
-          classifyGitFailure(result.stderr) !== "config_unreadable",
-        () => again,
+          result.exitCode === 0 || classifyGitFailure(result.stderr) !== "config_unreadable",
+        (result) => ({ _tag: "UnreadableConfigResult" as const, result }),
       ),
-      Effect.catchIf(
-        (error) => attemptsLeft > 0 && error.reason === "config_unreadable",
-        () => again,
-      ),
+      retryWhileOsBusy({
+        ...GIT_CLASH_RETRY,
+        while: (error) =>
+          error._tag === "UnreadableConfigResult" || error.reason === "config_unreadable",
+      }),
+      Effect.catchTags({ UnreadableConfigResult: ({ result }) => Effect.succeed(result) }),
     );
-  };
 
   const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
     Effect.andThen(countGitSpawn, executeRetryingUnreadableConfig(input)).pipe(
@@ -6596,14 +6587,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   // Git never waits for .git/config.lock, and git run outside T3, such as an agent's, can hold it.
   // Only writes that are safe to repeat retry.
-  const retryWhileConfigLocked = <A>(effect: Effect.Effect<A, GitCommandError>) =>
-    effect.pipe(
-      Effect.retry({
-        while: (error) => error.reason === "config_locked",
-        times: 10,
-        schedule: Schedule.spaced("50 millis"),
-      }),
-    );
+  const retryWhileConfigLocked = retryWhileOsBusy({
+    ...GIT_CLASH_RETRY,
+    while: (error: GitCommandError) => error.reason === "config_locked",
+  });
 
   const writeConfigValue: GitVcsDriver.GitVcsDriver["Service"]["writeConfigValue"] = Effect.fn(
     "writeConfigValue",
@@ -7426,30 +7413,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Git can die listing a sibling worktree another `worktree add` is still registering. That
     // add created nothing, so it is repeated; a checkout already on disk means Git got further
     // (a post-checkout hook can hit the same race) and its failure stands.
-    const addCheckoutRetryingSiblingRegistration = (
-      attemptsLeft: number,
-    ): Effect.Effect<unknown, GitCommandError> =>
-      addCheckout.pipe(
-        Effect.catchIf(
-          (error) => attemptsLeft > 0 && error.reason === "worktree_registration_incomplete",
-          (error) =>
-            fileSystem.exists(worktreePath).pipe(
-              Effect.orElseSucceed(() => true),
-              Effect.flatMap((checkoutExists) =>
-                checkoutExists
-                  ? Effect.fail(error)
-                  : Effect.sleep(TRANSIENT_FAILURE_RETRY_DELAY).pipe(
-                      Effect.andThen(
-                        Effect.suspend(() =>
-                          addCheckoutRetryingSiblingRegistration(attemptsLeft - 1),
-                        ),
-                      ),
-                    ),
-              ),
-            ),
-        ),
-      );
-    const stockCheckout = addCheckoutRetryingSiblingRegistration(TRANSIENT_FAILURE_RETRIES);
+    const stockCheckout = addCheckout.pipe(
+      retryWhileOsBusy({
+        ...GIT_CLASH_RETRY,
+        while: (error) =>
+          error.reason === "worktree_registration_incomplete" &&
+          fileSystem.exists(worktreePath).pipe(
+            Effect.orElseSucceed(() => true),
+            Effect.map((checkoutExists) => !checkoutExists),
+          ),
+      }),
+    );
     const sparseCheckout =
       sparsePatterns === null
         ? Effect.void

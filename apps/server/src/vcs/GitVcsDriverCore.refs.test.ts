@@ -564,14 +564,12 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
           lockPath,
         );
 
-        yield* TestClock.withLive(
-          driver.setBranchUpstream({
-            cwd,
-            branch: "review/pr-head",
-            remoteName: "origin",
-            remoteBranch: "pr-head",
-          }),
-        );
+        yield* driver.setBranchUpstream({
+          cwd,
+          branch: "review/pr-head",
+          remoteName: "origin",
+          remoteBranch: "pr-head",
+        });
 
         assert.equal(yield* Ref.get(failures), 1);
         assert.equal(
@@ -706,8 +704,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         lockPath,
       );
 
-      // The retry waits on the real clock; the lock is already gone by then.
-      yield* TestClock.withLive(driver.writeConfigValue({ cwd, key: "t3.test", value: "written" }));
+      yield* driver.writeConfigValue({ cwd, key: "t3.test", value: "written" });
 
       assert.equal(yield* Ref.get(failures), 1);
       assert.equal(yield* git(cwd, ["config", "t3.test"]), "written");
@@ -740,15 +737,12 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         Effect.provide(layerServerConfig),
       );
 
-      // The retry waits on the real clock.
-      const result = yield* TestClock.withLive(
-        driver.execute({
-          operation: "test.readConfig",
-          cwd,
-          args: ["config", "--get", "t3.test"],
-          allowNonZeroExit,
-        }),
-      );
+      const result = yield* driver.execute({
+        operation: "test.readConfig",
+        cwd,
+        args: ["config", "--get", "t3.test"],
+        allowNonZeroExit,
+      });
 
       assert.equal(result.stdout.trim(), "present");
       assert.equal(yield* Ref.get(attempts), 2);
@@ -775,20 +769,15 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
           lockPath,
         );
 
-        // The upstream retry waits on the real clock; the lock is already gone by then.
         if (operation === "createWorktree") {
-          yield* TestClock.withLive(
-            driver.createWorktree({
-              cwd,
-              path: path.join(yield* makeTmpDir("git-worktrees-"), "tracked"),
-              refName: "origin/feature/tracked",
-              newRefName: "feature/tracked",
-            }),
-          );
+          yield* driver.createWorktree({
+            cwd,
+            path: path.join(yield* makeTmpDir("git-worktrees-"), "tracked"),
+            refName: "origin/feature/tracked",
+            newRefName: "feature/tracked",
+          });
         } else {
-          const switched = yield* TestClock.withLive(
-            driver.switchRef({ cwd, refName: "origin/feature/tracked" }),
-          );
+          const switched = yield* driver.switchRef({ cwd, refName: "origin/feature/tracked" });
           assert.equal(switched.refName, "feature/tracked");
         }
 
@@ -814,10 +803,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       yield* fileSystem.writeFileString(lockPath, "");
       const driver = yield* GitVcsDriver.GitVcsDriver;
 
-      // The upstream retry waits on the real clock before giving up.
-      yield* TestClock.withLive(driver.switchRef({ cwd, refName: "upstream/feature" })).pipe(
-        Effect.flip,
-      );
+      yield* driver.switchRef({ cwd, refName: "upstream/feature" }).pipe(Effect.flip);
       assert.equal(yield* git(cwd, ["branch", "--show-current"]), initialBranch);
       assert.equal(yield* git(cwd, ["branch", "--list", "feature"]), "");
 
@@ -846,14 +832,12 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         lockPath,
       );
 
-      yield* TestClock.withLive(
-        driver.fetchRemoteBranch({
-          cwd,
-          remoteName: "origin",
-          remoteBranch: "pr-head",
-          localBranch: "review/pr-head",
-        }),
-      );
+      yield* driver.fetchRemoteBranch({
+        cwd,
+        remoteName: "origin",
+        remoteBranch: "pr-head",
+        localBranch: "review/pr-head",
+      });
 
       assert.equal(yield* Ref.get(failures), 1);
       assert.equal(

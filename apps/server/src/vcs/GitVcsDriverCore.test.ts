@@ -5175,9 +5175,11 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* writeTextFile(cwd, ".git/config.lock", "");
         const driver = yield* GitVcsDriver.GitVcsDriver;
 
-        const renamed = yield* TestClock.withLive(
-          driver.renameBranch({ cwd, oldBranch: "t3/abcd1234", newBranch: "t3/fix-login" }),
-        );
+        const renamed = yield* driver.renameBranch({
+          cwd,
+          oldBranch: "t3/abcd1234",
+          newBranch: "t3/fix-login",
+        });
 
         assert.equal(renamed.branch, "t3/fix-login");
         assert.equal(yield* git(cwd, ["branch", "--show-current"]), "t3/fix-login");
