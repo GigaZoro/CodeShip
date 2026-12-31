@@ -8754,6 +8754,8 @@ module.exports = {
   main,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
+    reviewLocator,
+    proposedCarryFile,
     readPastFailures,
     RemoteFailure,
     conflictsWith,
