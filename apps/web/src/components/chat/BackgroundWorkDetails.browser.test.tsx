@@ -163,7 +163,7 @@ it("shows finished delegated tasks awaiting delivery as waiting to continue with
     />,
   );
 
-  await expect.element(page.getByText("Waiting to continue · 2 subagents")).toBeVisible();
+  await expect.element(page.getByText(/^Waiting to continue · 2 subagents/)).toBeVisible();
   await expect
     .element(page.getByText(/^Auto found no account\. This chat tries again/))
     .toBeVisible();
