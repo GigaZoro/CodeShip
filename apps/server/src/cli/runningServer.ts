@@ -1,16 +1,26 @@
 import type { AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import {
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+} from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import { RpcClient, RpcSerialization } from "effect/rpc";
+import { Socket } from "effect/socket";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
@@ -49,16 +59,39 @@ const REQUEST_TIMEOUT = Duration.seconds(30);
 export const serverClient = Effect.fn("RunningServer.serverClient")(function* (
   origin: string,
   scopes: ReadonlyArray<AuthEnvironmentScope>,
+  ttl = SESSION_TTL,
 ) {
   const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
   const session = yield* Effect.acquireRelease(
-    environmentAuth.issueSession({ scopes, subject: "cli", label: "t3 cli", ttl: SESSION_TTL }),
+    environmentAuth.issueSession({ scopes, subject: "cli", label: "t3 cli", ttl }),
     ({ sessionId }) => environmentAuth.revokeSession(sessionId).pipe(Effect.ignore({ log: true })),
   );
   return yield* HttpApiClient.make(EnvironmentHttpApi, {
     baseUrl: origin,
     transformClient: HttpClient.mapRequest(HttpClientRequest.bearerToken(session.token)),
   }).pipe(Effect.provide(FetchHttpClient.layer));
+});
+
+// Only a single-use ticket goes in the URL. A lost reply must never replay a mutation.
+export const rpcClient = Effect.fn("RunningServer.rpcClient")(function* (
+  client: ServerClient,
+  origin: string,
+) {
+  const ticket = yield* client.auth.webSocketTicket({ headers: {} });
+  const url = new URL("/ws", origin);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set(ORCHESTRATION_PROTOCOL_QUERY_PARAM, ORCHESTRATION_PROTOCOL_VERSION_TEXT);
+  url.searchParams.set("wsTicket", Redacted.value(ticket.ticket));
+  const protocol = RpcClient.layerProtocolSocket({ retryPolicy: Schedule.recurs(0) }).pipe(
+    Layer.provide(
+      Socket.layerWebSocket(url.href, { openTimeout: "10 seconds" }).pipe(
+        Layer.provide(Socket.layerWebSocketConstructorGlobal),
+      ),
+    ),
+    Layer.provide(RpcSerialization.layerJson),
+  );
+  const context = yield* Layer.build(protocol);
+  return yield* RpcClient.make(WsRpcGroup).pipe(Effect.provide(context));
 });
 
 // The request never reached a server, so it changed nothing there.

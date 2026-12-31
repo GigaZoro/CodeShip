@@ -10,6 +10,13 @@ import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
+export interface ProviderAuthOwner {
+  readonly awaitEnd: (
+    onConnectionChange: (disconnected: boolean) => Effect.Effect<void>,
+  ) => Effect.Effect<void>;
+  readonly disconnected: Effect.Effect<boolean>;
+}
+
 export interface ProviderAuthController {
   readonly credentialBinding?: { readonly owner: "provider" | "t3"; readonly key: string };
   readonly reconnectProfile?: (
@@ -26,6 +33,7 @@ export interface ProviderAuthController {
   readonly isChangingCredentials?: Effect.Effect<boolean>;
   /** Interactive sign-in may reserve the binding for setup while sessions still use the old identity. */
   readonly isAccessBlocked?: Effect.Effect<boolean>;
+  readonly supportsAccountVerification?: boolean;
   readonly invalidate?: Effect.Effect<void>;
   readonly refreshMethods?: Effect.Effect<void>;
   readonly removeMethod?: (
@@ -42,6 +50,10 @@ export interface ProviderAuthController {
     callbackMode?: "server" | "client",
     bindingInstances?: ReadonlyArray<ProviderInstanceId>,
     reserveIdleBinding?: Effect.Effect<boolean, never, Scope.Scope>,
+    session?: {
+      readonly owner?: ProviderAuthOwner;
+      readonly expectedAccountHash?: string;
+    },
   ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
   readonly complete: (
     ownerSessionId: string,

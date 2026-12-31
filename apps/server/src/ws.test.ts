@@ -53,6 +53,17 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Bind an isolated WebSocket negotiation fixture.
 import * as NodeHttp from "node:http";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Exercise the real CLI with a parent-held stdin pipe.
+import * as NodeChildProcess from "node:child_process";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
+import type { ProviderAuthState } from "@t3tools/contracts/providerSetup";
+import * as ProviderInstanceRegistrySync from "./provider/ProviderInstanceRegistrySync.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "./serverRuntimeState.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -71,7 +82,7 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { Headers, HttpRouter, HttpServer } from "effect/http";
+import { Headers, HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 import * as Context from "effect/Context";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
@@ -1005,6 +1016,252 @@ const layerConfigSources = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const wsSessionId = AuthSessionId.make("loopback-test");
+const disconnected = Effect.succeed(false);
+const socketServices = (
+  subject: string,
+  scopes: ReadonlyArray<AuthEnvironmentScope> = [],
+  ended: Effect.Effect<void> = Effect.never,
+) =>
+  Layer.mergeAll(
+    layerUnusedConfigRpcServices,
+    Layer.mock(ServerBrowser.ServerBrowser)({
+      profileReporter: Effect.succeed(() => Effect.void),
+    }),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+      authenticateWebSocketUpgrade: () =>
+        Effect.succeed({
+          sessionId: wsSessionId,
+          subject,
+          method: "bearer-access-token",
+          scopes,
+        }),
+    }),
+    Layer.mock(SessionStore.SessionStore)({
+      cookieName: "compression-test",
+      legacyCookieName: undefined,
+      markConnected: () => Effect.void,
+      markDisconnected: () => Effect.void,
+      awaitInvalidation: () => Effect.never,
+      isDisconnected: (sessionId) => {
+        assert.equal(sessionId, wsSessionId);
+        return disconnected;
+      },
+      awaitSignInEnd: (sessionId) => {
+        assert.equal(sessionId, wsSessionId);
+        return ended;
+      },
+    }),
+    Layer.mock(AnalyticsService.AnalyticsService)({
+      recordOwners: () => Effect.void,
+      record: () => Effect.succeed(true),
+    }),
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      namedProjectsRoot: process.cwd(),
+    }),
+    Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+    Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+    Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+    Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+    Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+    Layer.mock(VcsProcess.VcsProcess)({
+      run: (input) =>
+        Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: "No VCS commands in the loopback fixture",
+          }),
+        ),
+    }),
+    ProviderInstallationGate.layer,
+    FetchHttpClient.layer,
+  );
+
+it.live(
+  "the sign-in CLI exits with stdin still open and keeps approval data out of WebSocket logs",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "sign-in-pipe-" });
+      const random = yield* SecureRandom.SecureRandom;
+      const input = yield* random.uuidV4();
+      const query = yield* random.uuidV4();
+      const authorizationUrl = `https://accounts.google.com/o/oauth2/auth?state=${query}`;
+      const instanceId = ProviderInstanceId.make("stub");
+      const expectedAccountHash = "a".repeat(64);
+      const expiresAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 5 }));
+      const state = {
+        instanceId,
+        expectedAccountHash,
+        expiresAt,
+        flowId: "flow",
+        message: null,
+        authorizationUrl: null,
+      };
+      const submitted = yield* Deferred.make<void>();
+      const ended = Deferred.await(yield* Deferred.make<void>());
+      const auth: ProviderAuthService.ProviderAuthController = {
+        supportsAccountVerification: true,
+        start: (owner, _stop, _method, _url, _mode, _peers, _reserve, session) =>
+          Effect.sync(() => {
+            assert.equal(owner, wsSessionId);
+            assert.isTrue(session?.owner?.awaitEnd(() => Effect.void) === ended);
+            assert.isTrue(session?.owner?.disconnected === disconnected);
+            assert.equal(session?.expectedAccountHash, expectedAccountHash);
+            return { ...state, phase: "starting" as const };
+          }),
+        subscribe: () =>
+          Stream.succeed<ProviderAuthState>({
+            ...state,
+            phase: "waiting",
+            authorizationUrl,
+            interaction: {
+              type: "credentials",
+              id: state.flowId,
+              fields: [{ name: "code", label: "Code", secret: true }],
+            },
+          }).pipe(
+            Stream.concat(
+              Stream.fromEffect(
+                Deferred.await(submitted).pipe(
+                  Effect.as<ProviderAuthState>({
+                    ...state,
+                    phase: "succeeded",
+                    accountHash: expectedAccountHash,
+                  }),
+                ),
+              ),
+            ),
+          ),
+        respond: (owner, request) =>
+          Effect.gen(function* () {
+            assert.equal(owner, wsSessionId);
+            assert.isTrue(
+              request.response.type === "credentials" && request.response.values.code === input,
+            );
+            yield* Effect.logInfo("Received provider response.");
+            yield* Deferred.succeed(submitted, undefined);
+            return { ...state, phase: "verifying" as const };
+          }),
+        cancel: () => Effect.die("unexpected cancellation"),
+        complete: () => Effect.die("unexpected callback"),
+        logout: () => Effect.die("unexpected logout"),
+      };
+      const changes = yield* PubSub.unbounded<void>();
+      const provider = Layer.effect(
+        ProviderAuthService.ProviderAuthService,
+        ProviderAuthService.makeProviderAuthService,
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: (id) =>
+                Effect.succeed(
+                  id === instanceId ? ({ instanceId, auth } as ProviderInstance) : undefined,
+                ),
+              subscribeChanges: PubSub.subscribe(changes),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+            ProviderInstanceRegistrySync.layerTest,
+          ),
+        ),
+      );
+      const logs: string[] = [];
+      const logger = Logger.make((event) => {
+        logs.push(
+          JSON.stringify([
+            event.message,
+            event.cause,
+            event.fiber.getRef(References.CurrentLogAnnotations),
+          ]),
+        );
+      });
+      const ticketRoute = HttpRouter.add(
+        "POST",
+        "/api/auth/websocket-ticket",
+        HttpServerResponse.jsonUnsafe({ ticket: yield* random.uuidV4(), expiresAt }),
+      );
+      const context = yield* Layer.build(
+        HttpRouter.serve(Layer.merge(Ws.layer, ticketRoute), { disableListenLog: true }).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+          ),
+          Layer.provide(
+            Layer.merge(socketServices("cli", [AuthProvidersManageScope], ended), provider),
+          ),
+          Layer.provide(layerConfigSources),
+          Layer.provide(Logger.layer([logger])),
+        ),
+      );
+      const address = Context.get(context, HttpServer.HttpServer).address;
+      if (!("port" in address)) return yield* Effect.die("Expected TCP server");
+      yield* persistServerRuntimeState({
+        path: path.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: address.port,
+        }),
+      });
+      const child = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          NodeChildProcess.spawn(
+            process.execPath,
+            [
+              path.join(import.meta.dirname, "bin.ts"),
+              "provider",
+              "sign-in",
+              instanceId,
+              "--json",
+              "--expect-account",
+              expectedAccountHash,
+              "--base-dir",
+              baseDir,
+            ],
+            {
+              cwd: baseDir,
+              env: { ...process.env, T3CODE_HOME: baseDir, HOME: baseDir, USERPROFILE: baseDir },
+            },
+          ),
+        ),
+        (child) =>
+          Effect.sync(() => {
+            if (child.exitCode === null) child.kill();
+          }),
+      );
+      let stdout = "";
+      let stderr = "";
+      const exit = yield* Effect.promise(
+        () =>
+          new Promise<number | null>((resolve, reject) => {
+            child.once("error", reject);
+            child.once("close", resolve);
+            child.stderr.on("data", (chunk) => {
+              stderr += String(chunk);
+            });
+            child.stdout.on("data", (chunk) => {
+              const first = !stdout.includes("\n");
+              stdout += String(chunk);
+              if (first && stdout.includes("\n")) child.stdin.write(input + "\n");
+            });
+          }),
+      );
+      assert.isTrue(yield* Deferred.isDone(submitted), "the provider should receive the response");
+      assert.isTrue(stdout.includes(authorizationUrl) && stdout.includes('"type":"signed-in"'));
+      assert.isTrue(logs.some((entry) => entry.includes("Received provider response.")));
+      assert.isFalse(stdout.includes(input));
+      assert.isFalse(
+        [...logs, stderr].some((line) => line.includes(input) || line.includes(query)),
+      );
+      assert.equal(exit, 0, "the CLI should exit without waiting for EOF");
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: false },
   { subject: "desktop-bootstrap", extensions: "", framed: true },
@@ -1014,52 +1271,7 @@ it.live.each([
   "negotiates compression for $subject sessions (framed=$framed)",
   ({ subject, extensions, framed }) =>
     Effect.gen(function* () {
-      const services = Layer.mergeAll(
-        layerUnusedConfigRpcServices,
-        Layer.mock(ServerBrowser.ServerBrowser)({
-          profileReporter: Effect.succeed(() => Effect.void),
-        }),
-        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-          authenticateWebSocketUpgrade: () =>
-            Effect.succeed({
-              sessionId: AuthSessionId.make("compression-test"),
-              subject,
-              method: "bearer-access-token",
-              scopes: [],
-            }),
-        }),
-        Layer.mock(SessionStore.SessionStore)({
-          cookieName: "compression-test",
-          legacyCookieName: undefined,
-          markConnected: () => Effect.void,
-          markDisconnected: () => Effect.void,
-          awaitInvalidation: () => Effect.never,
-        }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-          namedProjectsRoot: process.cwd(),
-        }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-        Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
-            Effect.fail(
-              new VcsProcessSpawnError({
-                operation: input.operation,
-                command: input.command,
-                cwd: input.cwd,
-                cause: "No VCS commands in the compression fixture",
-              }),
-            ),
-        }),
-        ProviderInstallationGate.layer,
-        FetchHttpClient.layer,
-      );
+      const services = socketServices(subject);
       const context = yield* Layer.build(
         HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
           Layer.provideMerge(

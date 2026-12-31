@@ -2994,7 +2994,11 @@ export const layerWsRpc = (
               grants: [...grants].map(([instanceId, grant]) => ({ instanceId, ...grant })),
             })),
           ),
-        [WS_METHODS.providerAuthStart]: (input) => providerAuth.start(input, currentSessionId),
+        [WS_METHODS.providerAuthStart]: (input) =>
+          providerAuth.start(input, currentSessionId, {
+            awaitEnd: (onChange) => sessions.awaitSignInEnd(currentSessionId, onChange),
+            disconnected: sessions.isDisconnected(currentSessionId),
+          }),
         [WS_METHODS.providerAuthRespond]: (input) =>
           Effect.annotateCurrentSpan({ instanceId: input.instanceId }).pipe(
             Effect.andThen(providerAuth.respond(input, currentSessionId)),

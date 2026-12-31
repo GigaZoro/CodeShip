@@ -35,6 +35,25 @@ export const ANTIGRAVITY_AUTH_BROWSER_MARKER = "__T3_ANTIGRAVITY_AUTH_URL__";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to Antigravity in Settings before you continue.";
 
+// The CLI can show these fixed diagnostics verbatim. Keep provider data out of them.
+export const antigravitySignInErrors = {
+  notResponding: "Antigravity did not respond. Its runtime may not run on this machine.",
+  unreachable:
+    "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again.",
+  forwardingFailed: "Could not deliver the sign-in response. Start sign-in again.",
+  verificationFailed: "Could not verify the Google account.",
+  expired: "Google sign-in expired. Start sign-in again.",
+  denied: "Google sign-in was not approved. Start sign-in again.",
+  subscriptionRequired: "Google requires an eligible Antigravity subscription for this account.",
+  initializationFailed:
+    "Antigravity authenticated, but could not initialize a session or load models.",
+  sessionEnded: "The sign-in session ended.",
+  failed: "Google sign-in failed. Start sign-in again.",
+  cancelled: "Google sign-in was cancelled.",
+  signedOut: "Google sign-in was cancelled by sign-out.",
+  replaced: "Another client started sign-in while disconnected.",
+} as const;
+
 const maxAuthorizationUrlLength = 16_384;
 const maxBrowserHelperLineLength =
   Math.max(ANTIGRAVITY_AUTH_BROWSER_MARKER.length, ANTIGRAVITY_AUTH_STDOUT_PREFIX.length) +
@@ -951,6 +970,10 @@ export const parseAntigravityAuthorizationUrl = Effect.fn("parseAntigravityAutho
   },
 );
 
+export const ANTIGRAVITY_CODE_MAX_LENGTH = 2_048;
+export const isAntigravityLoginCode = (value: string) =>
+  value.length <= ANTIGRAVITY_CODE_MAX_LENGTH && /^[\w./~-]+$/.test(value);
+
 /**
  * What `agy acp --login` reads after its link: the code the Antigravity page shows, or that page's
  * URL, which must answer this sign-in. Undefined for anything else, including any line break.
@@ -960,7 +983,7 @@ export function antigravityLoginResponse(
   response: string,
 ): string | undefined {
   const value = response.trim();
-  if (/^[\w./~-]{1,2048}$/.test(value)) return value;
+  if (isAntigravityLoginCode(value)) return value;
   if (value.length > maxAuthorizationUrlLength || /\s/.test(value)) return undefined;
   const url = URL.parse(value);
   if (

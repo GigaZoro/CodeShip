@@ -494,6 +494,11 @@ export class SessionStore extends Context.Service<
       SessionCredentialInternalError
     >;
     readonly streamChanges: Stream.Stream<SessionCredentialChange>;
+    readonly awaitSignInEnd: (
+      sessionId: AuthSessionId,
+      onConnectionChange: (disconnected: boolean) => Effect.Effect<void>,
+    ) => Effect.Effect<void>;
+    readonly isDisconnected: (sessionId: AuthSessionId) => Effect.Effect<boolean>;
     /** Completes when a live socket's session is revoked or expires without a renewal for its DPoP key. */
     readonly awaitInvalidation: (
       sessionId: AuthSessionId,
@@ -1472,6 +1477,51 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const isDisconnected = (sessionId: AuthSessionId) =>
+    Ref.get(connectedSessionsRef).pipe(Effect.map((counts) => !counts.has(sessionId)));
+
+  const awaitSignInEnd = Effect.fn("SessionStore.awaitSignInEnd")(function* (
+    sessionId: AuthSessionId,
+    onConnectionChange: (disconnected: boolean) => Effect.Effect<void>,
+  ) {
+    // Revocation can race the sign-in worker's first subscription.
+    const changes = yield* PubSub.subscribe(changesPubSub);
+    const owner = yield* loadActiveSession(sessionId).pipe(
+      Effect.catch(() =>
+        Effect.logWarning("Could not confirm the sign-in session.").pipe(Effect.as(Option.none())),
+      ),
+    );
+    if (Option.isNone(owner)) return;
+    const disconnected = isDisconnected(sessionId);
+    const next = Effect.gen(function* () {
+      while (true) {
+        const change = yield* PubSub.take(changes);
+        if (change.type === "clientRemoved") {
+          if (change.sessionId === sessionId) return "removed";
+        } else if (change.clientSession.sessionId === sessionId) {
+          return "changed";
+        }
+      }
+    });
+    let wasDisconnected = false;
+    while (true) {
+      const absent = yield* disconnected;
+      if (absent !== wasDisconnected) {
+        wasDisconnected = absent;
+        yield* onConnectionChange(absent);
+      }
+      if (!absent) {
+        if ((yield* next) === "removed") return;
+      } else {
+        // Opening the approval page can suspend a mobile socket. Another client can
+        // already claim the slot while this timer bounds an uncontested absence.
+        const change = yield* next.pipe(Effect.timeoutOption("2 minutes"));
+        if (Option.isSome(change) && change.value === "removed") return;
+        if (Option.isNone(change) && (yield* disconnected)) return;
+      }
+    }
+  }, Effect.scoped);
+
   return SessionStore.of({
     cookieName,
     legacyCookieName,
@@ -1484,6 +1534,8 @@ const make = Effect.gen(function* () {
     verifyWebSocketToken,
     listActive,
     awaitInvalidation,
+    awaitSignInEnd,
+    isDisconnected,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },

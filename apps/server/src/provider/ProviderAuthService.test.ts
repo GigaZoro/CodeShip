@@ -540,6 +540,11 @@ describe("ProviderAuthService", () => {
   it.effect("routes typed interactions to the flow owner and rejects unsupported controllers", () =>
     Effect.gen(function* () {
       const { service, actions } = yield* makeHarness({ responds: true });
+      const refused = yield* service
+        .start({ instanceId, expectedAccountHash: "a".repeat(64) }, owner)
+        .pipe(Effect.flip);
+      assert.equal(refused.operation, "verifyAccount");
+      assert.deepEqual(actions, []);
       yield* service.start({ instanceId }, owner);
       const request = {
         instanceId,

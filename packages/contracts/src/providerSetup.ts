@@ -104,8 +104,11 @@ export const ProviderAuthResponse = Schema.Union([
 ]);
 export type ProviderAuthResponse = typeof ProviderAuthResponse.Type;
 
+export const ProviderAccountHash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+
 export const ProviderAuthStartInput = Schema.Struct({
   instanceId: ProviderInstanceId,
+  expectedAccountHash: Schema.optionalKey(ProviderAccountHash),
   purpose: Schema.optionalKey(ProviderAuthPurpose),
   methodId: Schema.optionalKey(SetupOperationId),
   returnUrl: Schema.optionalKey(Schema.String),
@@ -129,6 +132,9 @@ export type ProviderAuthRespondInput = typeof ProviderAuthRespondInput.Type;
 
 export const ProviderAuthState = Schema.Struct({
   instanceId: ProviderInstanceId,
+  expectedAccountHash: Schema.optionalKey(ProviderAccountHash),
+  accountHash: Schema.optionalKey(ProviderAccountHash),
+  accountMismatch: Schema.optionalKey(Schema.Literal(true)),
   phase: Schema.Literals([
     "idle",
     "starting",

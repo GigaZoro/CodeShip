@@ -125,6 +125,9 @@ const decodeTokenResponse = Schema.decodeUnknownEffect(
   Schema.Struct({ access_token: Schema.NonEmptyString }),
 );
 const decodeUserInfo = Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.NonEmptyString }));
+const decodeVerifiedAccount = Schema.decodeUnknownEffect(
+  Schema.Struct({ email: Schema.NonEmptyString, verified_email: Schema.Literal(true) }),
+);
 
 // Every reading carries the source: readings without it are dropped from Usage → Limits.
 function unavailableAntigravityLimits(
@@ -247,9 +250,10 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const hash = (text: string) =>
     digester.digest(Digest.sha256, new TextEncoder().encode(text)).pipe(Effect.map(Hex.encode));
   /** The saved sign-in, or undefined when there is none. Fails when it could not be read. */
-  const readCredential = Effect.fn("AntigravityUsageProbe.readCredential")(function* () {
+  const readCredential = Effect.fn("AntigravityUsageProbe.readCredential")(function* (
+    profileDirectory = input.profileDirectory,
+  ) {
     if (!tokenFiles) return undefined;
-    const profileDirectory = input.profileDirectory;
     const startedGeneration = generation;
     let contents = "";
     for (const tokenFile of tokenFiles) {
@@ -459,46 +463,83 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       ? Option.none<OwnerAccessToken>()
       : yield* new AutoStartAccountUnanswered({});
   });
+  const googleUser = (accessToken: string) =>
+    request(
+      HttpClientRequest.get("https://www.googleapis.com/oauth2/v2/userinfo").pipe(
+        HttpClientRequest.setHeaders({ Authorization: `Bearer ${accessToken}` }),
+      ),
+    ).pipe(Effect.timeout("2 seconds"));
+
+  const ownerAccess = (
+    credential: Credential,
+    staged: boolean,
+  ):
+    | Effect.Effect<
+        OwnerAccessToken,
+        | HttpClientError.HttpClientError
+        | Schema.SchemaError
+        | Cause.TimeoutError
+        | Cause.NoSuchElementError
+        | AutoStartAccountUnanswered
+      >
+    | undefined => {
+    const { token } = credential;
+    if (token?.client_id && token.client_secret && token.refresh_token) {
+      const { client_id, client_secret, refresh_token } = token;
+      return request(
+        HttpClientRequest.post("https://oauth2.googleapis.com/token").pipe(
+          HttpClientRequest.bodyUrlParams({
+            client_id,
+            client_secret,
+            refresh_token,
+            grant_type: "refresh_token",
+          }),
+        ),
+      ).pipe(
+        Effect.flatMap(decodeTokenResponse),
+        Effect.map(({ access_token }): OwnerAccessToken => ({ accessToken: access_token })),
+        Effect.timeout("5 seconds"),
+      );
+    }
+    const runtime = token?.token;
+    if (!runtime?.refresh_token) return undefined;
+    if (staged) {
+      return runtime.access_token
+        ? Effect.succeed<OwnerAccessToken>({ accessToken: runtime.access_token })
+        : undefined;
+    }
+    return refreshedAccessToken(credential, runtime.refresh_token).pipe(
+      Effect.flatMap(Effect.fromOption),
+    );
+  };
+  // Only the staged credential may answer this check. The active profile's cached owner and
+  // quota copy both describe the sign-in we must preserve on a mismatch.
+  const resolveAccountHash = Effect.fn("AntigravityUsageProbe.resolveAccountHash")(
+    function* (profile: string) {
+      const credential = yield* readCredential(profile);
+      if (!credential) return undefined;
+      const access = ownerAccess(credential, true);
+      if (!access) return undefined;
+      const { accessToken } = yield* access;
+      const { email } = yield* googleUser(accessToken).pipe(Effect.flatMap(decodeVerifiedAccount));
+      const current = yield* readCredential(profile);
+      if (!email.trim() || current?.contents !== credential.contents) return undefined;
+      return yield* hash(email.trim().toLowerCase());
+    },
+    Effect.catch((error) =>
+      Effect.logWarning("Antigravity could not verify the staged Google account.", {
+        error: error._tag,
+      }).pipe(Effect.as(undefined)),
+    ),
+  );
   // "identity" (quota display and dedupe) keeps a resolved Google account until the credential
   // changes; "confirm" (Auto routing) re-checks that the credential still refreshes.
   const readOwner = Effect.fn("AntigravityUsageProbe.readOwner")(function* (
     credential: Credential,
     purpose: "identity" | "confirm",
   ) {
-    const { key, token } = credential;
-    const client =
-      token?.client_id && token.client_secret && token.refresh_token
-        ? {
-            client_id: token.client_id,
-            client_secret: token.client_secret,
-            refresh_token: token.refresh_token,
-          }
-        : undefined;
-    const runtimeRefreshToken = token?.token?.refresh_token;
-    const accessToken:
-      | Effect.Effect<
-          OwnerAccessToken,
-          | HttpClientError.HttpClientError
-          | Schema.SchemaError
-          | Cause.TimeoutError
-          | Cause.NoSuchElementError
-          | AutoStartAccountUnanswered
-        >
-      | undefined = client
-      ? request(
-          HttpClientRequest.post("https://oauth2.googleapis.com/token").pipe(
-            HttpClientRequest.bodyUrlParams({ ...client, grant_type: "refresh_token" }),
-          ),
-        ).pipe(
-          Effect.flatMap(decodeTokenResponse),
-          Effect.map(({ access_token }): OwnerAccessToken => ({ accessToken: access_token })),
-          Effect.timeout("5 seconds"),
-        )
-      : runtimeRefreshToken
-        ? refreshedAccessToken(credential, runtimeRefreshToken).pipe(
-            Effect.flatMap(Effect.fromOption),
-          )
-        : undefined;
+    const { key } = credential;
+    const accessToken = ownerAccess(credential, false);
     if (!accessToken)
       return { account: key.fingerprint, confirmed: false, resolved: false, unanswered: false };
     const now = yield* Clock.currentTimeMillis;
@@ -519,14 +560,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       readonly validUntil?: number | undefined;
     } = yield* accessToken.pipe(
       Effect.flatMap(({ accessToken, validUntil }) =>
-        request(
-          HttpClientRequest.get("https://www.googleapis.com/oauth2/v2/userinfo").pipe(
-            HttpClientRequest.setHeaders({ Authorization: `Bearer ${accessToken}` }),
-          ),
-        ).pipe(
+        googleUser(accessToken).pipe(
           Effect.flatMap(decodeUserInfo),
           Effect.flatMap(({ id }) => hash(`google-account\0${id}`)),
-          Effect.timeout("2 seconds"),
           Effect.map((account) => ({
             account,
             resolved: true,
@@ -593,6 +629,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       : undefined;
   });
   return {
+    resolveAccountHash,
     invalidateFailure: Effect.gen(function* () {
       if (!failure) return false;
       const { key } = failure;

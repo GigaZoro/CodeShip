@@ -1,8 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- sha256 assertion and temp paths in CLI tests.
 import * as NodeCrypto from "node:crypto";
+import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
 import * as NodeCryptoLayer from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
@@ -16,10 +18,20 @@ import {
   type SetClaudeOAuthTokenResult,
 } from "@t3tools/contracts/provider";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  ProviderAuthRespondInput,
+  ProviderAuthStartInput,
+  ProviderAuthState,
+  ProviderAuthTargetInput,
+} from "@t3tools/contracts/providerSetup";
+import { WS_METHODS } from "@t3tools/contracts/wsMethods";
 import * as NetService from "@t3tools/shared/Net";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -32,7 +44,8 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
+import { Rpc, RpcGroup, RpcServer, RpcSerialization } from "effect/rpc";
 import { vi } from "vite-plus/test";
 
 import { cli } from "../binCli.ts";
@@ -69,12 +82,12 @@ const encodeNotClaudeInstanceError = Schema.encodeSync(ClaudeOAuthTokenNotClaude
 const encodeInvalidTokenError = Schema.encodeSync(ClaudeOAuthTokenInvalidTokenError);
 const encodeInvalidExpiresAtError = Schema.encodeSync(ClaudeOAuthTokenInvalidExpiresAtError);
 
-const makeStdioLayer = (stdinText: string, isTty: boolean) =>
+const makeStdioLayer = (input: string | Stream.Stream<Uint8Array>, isTty: boolean) =>
   Layer.succeed(
     Stdio.Stdio,
     Stdio.make({
       args: Effect.succeed([]),
-      stdin: Stream.make(new TextEncoder().encode(stdinText)),
+      stdin: typeof input === "string" ? Stream.make(new TextEncoder().encode(input)) : input,
       stdinIsTerminal: Effect.succeed(isTty),
       stdout: () => Sink.drain,
       stderr: () => Sink.drain,
@@ -90,7 +103,7 @@ const exitCodeOf = (exit: Exit.Exit<unknown, unknown>): number | undefined => {
 
 const runProviderCli = (options: {
   readonly args: ReadonlyArray<string>;
-  readonly stdin?: string;
+  readonly stdin?: string | Stream.Stream<Uint8Array>;
   readonly isTty?: boolean;
   readonly fetch?: typeof globalThis.fetch;
 }) =>
@@ -144,6 +157,211 @@ const seedRunningServer = (baseDir: string, port = 3_773) =>
       }),
     });
   });
+
+const signInGroup = RpcGroup.make(
+  Rpc.make(WS_METHODS.providerAuthStart, {
+    payload: ProviderAuthStartInput,
+    success: ProviderAuthState,
+  }),
+  Rpc.make(WS_METHODS.providerAuthSubscribe, {
+    payload: ProviderAuthTargetInput,
+    success: ProviderAuthState,
+    stream: true,
+  }),
+  Rpc.make(WS_METHODS.providerAuthRespond, {
+    payload: ProviderAuthRespondInput,
+    success: ProviderAuthState,
+  }),
+);
+
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))("t3 provider sign-in", (it) => {
+  const instanceId = ProviderInstanceId.make("stub");
+  const accountHash = sha256("stub");
+  const args = ["sign-in", instanceId, "--json", "--expect-account", accountHash];
+
+  it.effect("refuses a code argument without echoing it or starting a flow", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "sign-in-args-" });
+      const marker = NodeCrypto.randomUUID();
+      for (const extra of [[marker], ["--code", marker], [`--code=${marker}`]]) {
+        const run = yield* runProviderCli({ args: [...args, "--base-dir", baseDir, ...extra] });
+        assert.equal(run.exitCode, 4);
+        assert.isFalse([run.stdout, run.stderr, run.logs].some((s) => s.includes(marker)));
+      }
+    }),
+  );
+
+  it.effect.each([
+    "success",
+    "mismatch",
+    "unverified-server",
+    "early-failure",
+    "unreachable",
+    "runtime",
+    "private-message",
+    "expiry",
+  ] as const)("signs in over loopback with stdin (%s)", (result) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "sign-in-" });
+      const serverLogs: string[] = [];
+      const capture = Logger.make((event) => {
+        serverLogs.push(
+          JSON.stringify([
+            event.message,
+            event.cause,
+            event.fiber.getRef(References.CurrentLogAnnotations),
+          ]),
+        );
+      });
+      const input = NodeCrypto.randomUUID();
+      const query = NodeCrypto.randomUUID();
+      const authorizationUrl = `https://accounts.google.com/o/oauth2/auth?state=${query}`;
+      const diagnostics: Partial<Record<typeof result, string>> = {
+        "early-failure": "Could not verify the Google account.",
+        unreachable:
+          "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again.",
+        runtime: "Antigravity did not respond. Its runtime may not run on this machine.",
+        "private-message": authorizationUrl,
+      };
+      const errorMessage = diagnostics[result];
+      const expiresAt = DateTime.formatIso(
+        yield* DateTime.now.pipe(Effect.map(DateTime.add({ minutes: 5 }))),
+      );
+      const submitted = yield* Deferred.make<void>();
+      const reading = yield* Deferred.make<void>();
+      const state = {
+        instanceId,
+        flowId: "flow",
+        expiresAt,
+        authorizationUrl: null,
+        message: null,
+        expectedAccountHash: accountHash,
+      };
+      const handlers = signInGroup.toLayer({
+        [WS_METHODS.providerAuthStart]: (request) =>
+          Effect.sync(() => {
+            assert.equal(request.instanceId, instanceId);
+            assert.equal(request.expectedAccountHash, accountHash);
+            return result === "unverified-server"
+              ? {
+                  instanceId,
+                  flowId: state.flowId,
+                  expiresAt,
+                  authorizationUrl: null,
+                  message: null,
+                  phase: "starting" as const,
+                }
+              : { ...state, phase: "starting" as const };
+          }),
+        [WS_METHODS.providerAuthSubscribe]: () =>
+          Stream.succeed<ProviderAuthState>({
+            ...state,
+            phase: "waiting",
+            authorizationUrl,
+            interaction: {
+              type: "credentials",
+              id: "flow",
+              fields: [{ name: "code", label: "Code", secret: true }],
+            },
+          }).pipe(
+            Stream.concat(
+              Stream.fromEffect(
+                Deferred.await(errorMessage ? reading : submitted).pipe(
+                  Effect.as<ProviderAuthState>(
+                    errorMessage
+                      ? {
+                          ...state,
+                          phase: "failed",
+                          message: errorMessage,
+                        }
+                      : result === "success"
+                        ? { ...state, phase: "succeeded", accountHash }
+                        : { ...state, phase: "failed", accountMismatch: true },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        [WS_METHODS.providerAuthRespond]: (request) =>
+          Effect.gen(function* () {
+            assert.equal(request.flowId, state.flowId);
+            assert.equal(request.interactionId, state.flowId);
+            assert.isTrue(
+              request.response.type === "credentials" && request.response.values.code === input,
+            );
+            yield* Effect.logInfo("Stub received sign-in response.");
+            yield* Deferred.succeed(submitted, undefined);
+            return { ...state, phase: "verifying" as const };
+          }),
+      });
+      const routes = RpcServer.layerHttp({
+        group: signInGroup,
+        path: "/ws",
+        protocol: "websocket",
+      }).pipe(Layer.provide(handlers), Layer.provide(RpcSerialization.layerJson));
+      const server = yield* Layer.build(
+        HttpRouter.serve(routes, { disableListenLog: true }).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+          ),
+          Layer.provide(Logger.layer([capture])),
+        ),
+      );
+      const address = Context.get(server, HttpServer.HttpServer).address;
+      if (!("port" in address)) return yield* Effect.die("Expected TCP server");
+      yield* seedRunningServer(baseDir, address.port);
+      const command = runProviderCli({
+        args: [...args, "--base-dir", baseDir],
+        stdin:
+          errorMessage || result === "expiry"
+            ? Stream.fromEffect(
+                Deferred.succeed(reading, undefined).pipe(Effect.andThen(Effect.never)),
+              )
+            : `${input}\n`,
+        fetch: async () => Response.json({ ticket: NodeCrypto.randomUUID(), expiresAt }),
+      });
+      const running = yield* command.pipe(Effect.forkScoped());
+      if (result === "expiry") {
+        yield* Deferred.await(reading);
+        yield* TestClock.adjust("5 minutes");
+      }
+      const run = yield* Fiber.join(running);
+      if (errorMessage || result === "expiry") {
+        assert.equal(run.exitCode, 1);
+        const expected =
+          result === "private-message"
+            ? "Provider sign-in failed."
+            : (errorMessage ?? "Google sign-in expired. Start sign-in again.");
+        assert.isTrue(run.stderr.includes(expected));
+        assert.isFalse(yield* Deferred.isDone(submitted));
+        assert.isFalse(run.stderr.includes(query));
+        return;
+      }
+      if (result === "unverified-server") {
+        assert.equal(run.exitCode, 1);
+        assert.equal(run.stdoutLines.length, 0);
+        assert.isFalse(yield* Deferred.isDone(submitted));
+        return;
+      }
+      assert.equal(run.exitCode, result === "success" ? 0 : 5);
+      assert.isTrue(serverLogs.some((line) => line.includes("Stub received sign-in response.")));
+      assert.isTrue(yield* Deferred.isDone(submitted));
+      assert.isTrue(
+        run.stdoutLines[0] === JSON.stringify({ type: "approval", authorizationUrl, expiresAt }),
+      );
+      assert.equal(run.stdoutLines.length, result === "success" ? 2 : 1);
+      if (result === "success") {
+        assert.isTrue(run.stdoutLines[1] === JSON.stringify({ type: "signed-in", accountHash }));
+      }
+      assert.isFalse(run.stdout.includes(input));
+      for (const line of [...serverLogs, run.stderr, run.logs]) {
+        assert.isFalse(line.includes(input) || line.includes(query));
+      }
+    }),
+  );
+});
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))(
   "t3 provider claude-token CLI",

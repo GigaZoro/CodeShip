@@ -6,9 +6,12 @@ import { usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
 import type { AntigravityAuthMethod } from "@t3tools/contracts/settings";
 import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -126,6 +129,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
     authMethod?: AntigravityAuthMethod;
     refreshToken?: string;
     userId?: string;
+    identity?: { email: string; verified_email: boolean };
     userInfoStatus?: number;
     respond?: Respond;
     version?: string | null;
@@ -193,7 +197,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
           HttpClientResponse.fromWeb(
             request,
             options.userId
-              ? Response.json({ id: options.userId })
+              ? Response.json({ id: options.userId, ...options.identity })
               : Response.json({}, { status: options.userInfoStatus ?? 503 }),
           ),
         ),
@@ -227,6 +231,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
   return {
     ...usage,
+    profileDirectory,
     tokenPath: path.join(acpDirectory, "acp_token.json"),
     respond,
     writeToken,
@@ -245,6 +250,32 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
 
 // The probe hashes refresh tokens, so every probe test needs Node's Digest.
 const probeServices = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+
+it.effect("only hashes a verified, normalized identity read from the staged sign-in", () =>
+  Effect.gen(function* () {
+    const identity = { email: "  MixedCase  ", verified_email: false };
+    const active = yield* fixture({ userId: "user", identity });
+    const staged = yield* fixture({ refreshToken: "" });
+    expect(yield* active.resolveAccountHash(staged.profileDirectory)).toBeUndefined();
+    yield* staged.writeToken(yield* (yield* SecureRandom.SecureRandom).uuidV4());
+    const logs: string[] = [];
+    const capture = Logger.make(({ message }) => {
+      logs.push(JSON.stringify(message));
+    });
+    expect(
+      yield* active
+        .resolveAccountHash(staged.profileDirectory)
+        .pipe(Effect.provide(Logger.layer([capture]))),
+    ).toBeUndefined();
+    expect(logs.some((entry) => entry.includes("SchemaError"))).toBe(true);
+    expect(logs.some((entry) => entry.includes(identity.email.trim()))).toBe(false);
+    identity.verified_email = true;
+    const digest = yield* Digest.Digest;
+    const expected = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode("mixedcase"));
+    expect(yield* active.resolveAccountHash(staged.profileDirectory)).toBe(expected);
+    expect(active.reads()).toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(probeServices)),
+);
 
 it("declares renewal only for recognized Antigravity periods", () => {
   const groups = [

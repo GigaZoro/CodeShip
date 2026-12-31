@@ -655,6 +655,9 @@ export const AntigravityDriver: ProviderDriver<
       instanceId,
       makeRuntime: makeDisposableRuntime,
       stage: browserAuth ? profiles.stage : false,
+      ...(auth.authMethod === "oauth-personal"
+        ? { resolveAccountHash: (profile: string) => usage.resolveAccountHash(profile) }
+        : {}),
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>
         Effect.suspend(() => provider.onSignedIn).pipe(

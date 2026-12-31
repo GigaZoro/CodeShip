@@ -2,9 +2,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { assert, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError, type ProviderAuthState } from "@t3tools/contracts/providerSetup";
 import * as Deferred from "effect/Deferred";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -15,6 +17,11 @@ import * as TestClock from "effect/testing/TestClock";
 import * as AcpErrors from "effect-acp/errors";
 import type * as AcpSchema from "effect-acp/compat";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   makeAntigravityAuth,
   type AntigravityAuth,
@@ -66,6 +73,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     readonly beforeInitialize?: Effect.Effect<void>;
     readonly forwardCallback?: Effect.Effect<void, ProviderSetupError>;
     readonly codeLogin?: boolean;
+    readonly accountHash?: string;
   } = {},
 ) {
   const loginCodes: string[] = [];
@@ -82,6 +90,9 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   let catalog = ["previous-account-model"];
   const auth = yield* makeAntigravityAuth({
     instanceId,
+    ...(options.accountHash !== undefined
+      ? { resolveAccountHash: () => Effect.succeed(options.accountHash || undefined) }
+      : {}),
     stage: () =>
       Effect.succeed({
         home: "private-candidate",
@@ -189,7 +200,204 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   };
 });
 
+const sessionLayer = SessionStore.layer.pipe(
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(
+    Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+      getEnvironmentId: Effect.succeed(EnvironmentId.make("sign-in-test")),
+    }),
+  ),
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-sign-in-" })),
+);
+
+const startOwned = Effect.fn("startOwned")(function* () {
+  const sessions = yield* SessionStore.SessionStore;
+  const { sessionId } = yield* sessions.issue({ subject: "owner" });
+  yield* sessions.markConnected(sessionId);
+  const { auth } = yield* makeHarness({ codeLogin: true });
+  const first = yield* auth.controller.start(
+    sessionId,
+    Effect.void,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      owner: {
+        awaitEnd: (onChange) => sessions.awaitSignInEnd(sessionId, onChange),
+        disconnected: sessions.isDisconnected(sessionId),
+      },
+    },
+  );
+  yield* phase(auth, "waiting", sessionId);
+  return { sessions, sessionId, auth, first };
+});
+
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth", (it) => {
+  it.effect.each(["revoke", "markDisconnected"] as const)(
+    "admits another client within two seconds of %s",
+    (end) =>
+      Effect.gen(function* () {
+        const { sessions, sessionId, auth, first } = yield* startOwned();
+        yield* sessions[end](sessionId);
+        const restart = yield* auth.controller
+          .start(otherOwner)
+          .pipe(
+            Effect.timeout(end === "revoke" ? "500 millis" : "2 seconds"),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        yield* TestClock.adjust("2 seconds");
+        const next = yield* Fiber.join(restart);
+        assert.notEqual(next.flowId, first.flowId);
+        assert.equal((yield* phase(auth, "waiting", otherOwner)).flowId, next.flowId);
+      }).pipe(Effect.provide(sessionLayer)),
+  );
+
+  it.effect("offers sign-in to other subscribers only while the last owner socket is gone", () =>
+    Effect.gen(function* () {
+      const { sessions, sessionId, auth, first } = yield* startOwned();
+      const states: ProviderAuthState[] = [];
+      yield* auth.controller.subscribe(otherOwner).pipe(
+        Stream.runForEach((state) =>
+          Effect.sync(() => {
+            states.push(state);
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* sessions.markConnected(sessionId);
+      yield* sessions.markDisconnected(sessionId);
+      yield* TestClock.adjust("100 millis");
+      assert.equal(states.at(-1)?.phase, "waiting");
+      yield* sessions.markDisconnected(sessionId);
+      yield* TestClock.adjust("500 millis");
+      const available = states.at(-1);
+      assert.equal(available?.phase, "idle");
+      assert.isNull(available?.message);
+      assert.isNull(available?.interaction);
+      const opened = yield* auth.controller
+        .subscribe(otherOwner)
+        .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+      assert.equal(opened.phase, "idle");
+      yield* sessions.markConnected(sessionId);
+      yield* TestClock.adjust("500 millis");
+      assert.equal(states.at(-1)?.phase, "waiting");
+      assert.isTrue(
+        states.every(
+          (state) => !state.flowId && !state.authorizationUrl && !state.expectedAccountHash,
+        ),
+      );
+      assert.equal((yield* auth.controller.start(sessionId)).flowId, first.flowId);
+      assert.isTrue(Exit.isFailure(yield* auth.controller.start(otherOwner).pipe(Effect.exit)));
+    }).pipe(Effect.provide(sessionLayer)),
+  );
+
+  it.effect("keeps the owner's sign-in across a reconnect and overlapping sockets", () =>
+    Effect.gen(function* () {
+      const { sessions, sessionId, auth, first } = yield* startOwned();
+      yield* sessions.markDisconnected(sessionId);
+      yield* TestClock.adjust("15 seconds");
+      yield* sessions.markConnected(sessionId);
+      yield* sessions.markConnected(sessionId);
+      yield* sessions.markDisconnected(sessionId);
+      yield* TestClock.adjust("2 seconds");
+      assert.equal((yield* auth.controller.start(sessionId)).flowId, first.flowId);
+      assert.isNull((yield* phase(auth, "waiting", otherOwner)).flowId);
+      assert.isTrue(Exit.isFailure(yield* auth.controller.start(otherOwner).pipe(Effect.exit)));
+    }).pipe(Effect.provide(sessionLayer)),
+  );
+
+  it.effect("revocation cancels the owner's sign-in without a competing client", () =>
+    Effect.gen(function* () {
+      const { sessions, sessionId, auth } = yield* startOwned();
+      yield* sessions.revoke(sessionId);
+      yield* TestClock.adjust("500 millis");
+      const state = yield* auth.controller
+        .subscribe(sessionId)
+        .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+      assert.equal(state.phase, "cancelled");
+    }).pipe(Effect.provide(sessionLayer)),
+  );
+
+  it.effect("observes a revocation that raced with owner subscription", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const { sessionId } = yield* sessions.issue({ subject: "owner" });
+      yield* sessions.markConnected(sessionId);
+      yield* sessions.revoke(sessionId);
+      const end = yield* sessions
+        .awaitSignInEnd(sessionId, () => Effect.void)
+        .pipe(Effect.timeoutOption("500 millis"), Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(Option.isSome(yield* Fiber.join(end)));
+    }).pipe(Effect.provide(sessionLayer)),
+  );
+
+  it.effect("cleans up an uncontested sign-in after sustained disconnection", () =>
+    Effect.gen(function* () {
+      const { sessions, sessionId, auth } = yield* startOwned();
+      yield* sessions.markDisconnected(sessionId);
+      yield* TestClock.adjust("2 minutes");
+      assert.equal(
+        (yield* auth.controller
+          .subscribe(sessionId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow))).phase,
+        "cancelled",
+      );
+    }).pipe(Effect.provide(sessionLayer)),
+  );
+
+  it.effect.each(["match", "mismatch", "unresolved"] as const)(
+    "publishes the staged profile only after verifying its account (%s)",
+    (result) =>
+      Effect.gen(function* () {
+        const expectedAccountHash = "a".repeat(64);
+        const h = yield* makeHarness({
+          codeLogin: true,
+          accountHash:
+            result === "match" ? expectedAccountHash : result === "mismatch" ? "b".repeat(64) : "",
+        });
+        const stop = Effect.sync(() => {
+          h.events.push("retired");
+        });
+        yield* h.auth.controller.start(
+          owner,
+          stop,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { expectedAccountHash },
+        );
+        const { flowId } = yield* phase(h.auth, "waiting");
+        yield* h.auth.controller.respond!(owner, {
+          instanceId,
+          flowId: flowId!,
+          interactionId: flowId!,
+          response: {
+            type: "credentials",
+            values: { code: yield* (yield* SecureRandom.SecureRandom).uuidV4() },
+          },
+        });
+        yield* Deferred.succeed(h.authenticated, undefined);
+        yield* Deferred.succeed(h.discovered, undefined);
+        const terminal = yield* h.auth.controller.subscribe(owner).pipe(
+          Stream.filter((s) => s.phase === "succeeded" || s.phase === "failed"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        assert.equal(terminal.phase, result === "match" ? "succeeded" : "failed");
+        assert.equal(terminal.accountHash, result === "match" ? expectedAccountHash : undefined);
+        assert.equal(terminal.accountMismatch === true, result === "mismatch");
+        assert.equal(h.events.includes("saved"), result === "match");
+        assert.equal(h.events.includes("retired"), result === "match");
+        assert.equal(h.events.includes("catalog-published"), result === "match");
+      }),
+  );
+
   it.effect("accepts a delayed duplicate after callback completion starts", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();

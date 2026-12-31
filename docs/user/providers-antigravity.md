@@ -25,6 +25,34 @@ Choose **Sign-in method** in the Antigravity instance settings:
 
 API keys are stored outside `settings.json`, and ambient `GEMINI_API_KEY` / Google env vars do not override the instance's configured method.
 
+### Sign in from a script
+
+Run `t3 provider sign-in <instance> --json --expect-account <hash>` on the machine running the server. Use the instance ID of an enabled **Google account** provider. If the server uses a custom data directory, pass the same `--base-dir`. No CodeShip window is required.
+
+Compute `<hash>` from the expected Google account's email address. Trim surrounding whitespace, lowercase the address, then hash its UTF-8 bytes with SHA-256 and use all 64 lowercase hexadecimal digits. CodeShip checks the verified Google address in a private profile before replacing the current sign-in. A different account or an identity that Google cannot verify leaves the current sign-in in place.
+
+Keep the process running with stdin and stdout connected to private pipes. Each stdout line is one JSON object.
+
+1. Read the `approval` line. Its `authorizationUrl` opens Google's approval page and `expiresAt` is the UTC deadline in ISO 8601 format. Treat the full link as private and keep it out of logs.
+2. Write the code from the Antigravity completion page to stdin followed by a newline, or close stdin after writing it. The command refuses interactive input and codes passed as arguments.
+3. Wait for the `signed-in` line and exit status 0. Its `accountHash` matches the expected hash. Errors go to stderr. A failed sign-in has no success line.
+
+```jsonl
+{"type":"approval","authorizationUrl":"<private link>","expiresAt":"<UTC deadline>"}
+{"type":"signed-in","accountHash":"<hash>"}
+```
+
+| Exit | Meaning                                                      |
+| ---- | ------------------------------------------------------------ |
+| 0    | Signed in and verified                                       |
+| 1    | Server, connection, approval, expiry or verification failure |
+| 2    | No running server in the selected data directory             |
+| 3    | Invalid instance or unsupported sign-in method               |
+| 4    | Invalid input, including a code supplied as an argument      |
+| 5    | The approved account differs from the expected account       |
+
+Revoking the client session cancels its pending sign-in immediately. When the last connection closes, another client can start a new sign-in right away. If nobody does, the original session can reconnect and continue for up to two minutes, subject to the original approval deadline.
+
 ## Models, planning, and goals
 
 - Models (including Claude and GPT when included in your plan) and thinking levels come from your Antigravity account.

@@ -22,7 +22,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderInstanceRegistrySync from "./ProviderInstanceRegistrySync.ts";
-import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
+import type { ProviderAuthController, ProviderAuthOwner } from "@t3tools/provider-core/server/auth";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 export type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
@@ -63,6 +63,7 @@ export class ProviderAuthService extends Context.Service<
     readonly start: (
       input: ProviderAuthStartInput,
       ownerSessionId: string,
+      owner?: ProviderAuthOwner,
     ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
     readonly complete: (
       input: ProviderAuthTarget & { readonly flowId: string; readonly callbackUrl: string },
@@ -297,14 +298,29 @@ export const makeProviderAuthService = Effect.gen(function* () {
         }),
       );
     }, Effect.flatMap(whenSignedIn)),
-    start: Effect.fn("ProviderAuthService.start")(function* (input, ownerSessionId) {
+    start: Effect.fn("ProviderAuthService.start")(function* (
+      input,
+      ownerSessionId,
+      owner?: ProviderAuthOwner,
+    ) {
       yield* Effect.annotateCurrentSpan({
         instanceId: input.instanceId,
         purpose: input.purpose ?? "account",
       });
       return yield* credentialChanges.withPermit(
         Effect.gen(function* () {
-          const auth = yield* getController(input.instanceId, "start", input.purpose);
+          const auth = yield* getController(
+            input.instanceId,
+            input.expectedAccountHash ? "verifyAccount" : "start",
+            input.purpose,
+          );
+          if (input.expectedAccountHash !== undefined && !auth.supportsAccountVerification) {
+            return yield* new ProviderSetupError({
+              instanceId: input.instanceId,
+              operation: "verifyAccount",
+              detail: "This provider does not support verified account sign-in.",
+            });
+          }
           // A limits login sits beside the account's own sign-in, so its sessions keep running.
           const limitsLogin = input.purpose === "limits";
           if (!limitsLogin) yield* checkSharedBinding(input.instanceId, "start", auth);
@@ -323,6 +339,12 @@ export const makeProviderAuthService = Effect.gen(function* () {
             limitsLogin
               ? undefined
               : Effect.suspend(() => providerSessions.reserveIdleCredentialBinding(peers)),
+            {
+              ...(owner ? { owner } : {}),
+              ...(input.expectedAccountHash
+                ? { expectedAccountHash: input.expectedAccountHash }
+                : {}),
+            },
           );
         }),
       );
