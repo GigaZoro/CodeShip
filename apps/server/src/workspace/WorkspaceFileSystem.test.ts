@@ -97,8 +97,8 @@ const writeTextFile = Effect.fn("writeTextFile")(function* (
   yield* fileSystem.writeFileString(absolutePath, contents).pipe(Effect.orDie);
 });
 
-const makeWslHost = Effect.gen(function* () {
-  const { mountRoot, underWsl } = yield* makeFakeWslHost;
+const makeWslHost = Effect.fnUntraced(function* (wslpathSeconds?: string) {
+  const { mountRoot, underWsl } = yield* makeFakeWslHost(wslpathSeconds);
   const service = yield* underWsl(
     WorkspaceFileSystem.make.pipe(Effect.provide(layerKnownWorkspacesTest)),
   );
@@ -197,10 +197,23 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
     );
 
     it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "maps a Windows drive path under WSL on a machine where wslpath outlasts its limit",
+      () =>
+        Effect.gen(function* () {
+          const { mountRoot, service, underWsl } = yield* makeWslHost("1.5");
+          yield* writeTextFile(mountRoot, "c/notes.md", "# Notes\n");
+
+          const { entries } = yield* underWsl(service.getMetadata({ paths: ["C:\\notes.md"] }));
+
+          expect(entries).toEqual([{ kind: "file", byteLength: 8 }]);
+        }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       "reports a Windows drive path under WSL as the file it maps to",
       () =>
         Effect.gen(function* () {
-          const { mountRoot, service, underWsl } = yield* makeWslHost;
+          const { mountRoot, service, underWsl } = yield* makeWslHost();
           yield* writeTextFile(mountRoot, "c/Users/me/Documents/notes.md", "# Notes\n");
 
           const { entries } = yield* underWsl(
@@ -445,7 +458,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
       "reads a Windows drive path under WSL from where wslpath mounts it",
       () =>
         Effect.gen(function* () {
-          const { mountRoot, service, underWsl } = yield* makeWslHost;
+          const { mountRoot, service, underWsl } = yield* makeWslHost();
           const cwd = yield* makeTempDir;
           yield* writeTextFile(mountRoot, "c/Users/me/Documents/notes.md", "# Notes\n");
 

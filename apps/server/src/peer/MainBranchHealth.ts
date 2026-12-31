@@ -2,6 +2,7 @@ import * as Cache from "effect/Cache";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 type Health = "red" | "green" | "unknown";
 
@@ -80,7 +81,7 @@ export const makeMainBranchHealth = Effect.gen(function* () {
             ? "green"
             : "unknown";
         }),
-        Effect.timeout("2 seconds"),
+        timeoutProcess("2 seconds"),
         Effect.orElseSucceed(() => "unknown" as const),
       );
     },

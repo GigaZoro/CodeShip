@@ -104,6 +104,7 @@ import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClie
 import { terminalOutputStream } from "./OutputProtocol.ts";
 import { isServerOnlyEnvKey } from "./userShellEnv.ts";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 
 export {
   TerminalCwdError,
@@ -706,17 +707,27 @@ function uniqueShellCandidates(candidates: Array<ShellCandidate | null>): ShellC
   return ordered;
 }
 
+const shellPreparationTimedOut = () =>
+  Effect.fail(new Cause.TimeoutError("Terminal shell preparation timed out."));
+
 // Preparation can wait on a stalled filesystem while startup holds the terminal locks.
-const withShellPreparationTimeout = <A, E, R>(
-  effect: Effect.Effect<A, E, R>,
-  duration: Duration.Input = SHELL_PREPARATION_TIMEOUT,
-) =>
+const withShellPreparationTimeout = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.interruptible,
     Effect.timeoutOrElse({
-      duration,
-      orElse: () => Effect.fail(new Cause.TimeoutError("Terminal shell preparation timed out.")),
+      duration: SHELL_PREPARATION_TIMEOUT,
+      orElse: shellPreparationTimedOut,
     }),
+  );
+
+/** The same for a preparation step that runs a command. */
+const withShellCommandTimeout = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  duration: Duration.Input,
+) =>
+  effect.pipe(
+    Effect.interruptible,
+    timeoutProcessOrElse({ duration, orElse: shellPreparationTimedOut }),
   );
 
 const probeShellExecutable = (paths: ReadonlyArray<string>) =>
@@ -2989,7 +3000,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const lookup =
       platform === "win32"
         ? Result.succeed(candidate.shell)
-        : yield* withShellPreparationTimeout(
+        : yield* withShellCommandTimeout(
             // The default resolver's fs promises cannot be aborted; an injected resolver is kept as given.
             resolveExecutable === SpawnExecutableResolution.defaultValue()
               ? probeShellExecutable(
@@ -3023,8 +3034,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       );
     }
 
-    const launch = yield* agentScope
-      .wrap({
+    const launch = yield* withShellCommandTimeout(
+      agentScope.wrap({
         command: lookup.success,
         args: candidate.args ?? [],
         name: "terminal",
@@ -3033,8 +3044,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         env: spawnEnv,
         cwd: session.cwd,
         survivesRestart: true,
-      })
-      .pipe(withShellPreparationTimeout);
+      }),
+      SHELL_PREPARATION_TIMEOUT,
+    );
 
     const attempt = yield* Effect.result(
       options.ptyAdapter.spawn({

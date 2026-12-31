@@ -34,6 +34,7 @@ import {
   type VcsUnmergedWorkResult,
 } from "@t3tools/contracts/git";
 import { gitOutputLine } from "@t3tools/shared/git";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 import * as GitManager from "./GitManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -601,7 +602,7 @@ export const make = Effect.gen(function* () {
       });
       if (input.remoteDefault === undefined) {
         yield* fetchDefaultBranch().pipe(
-          Effect.timeout(UNMERGED_WORK_FETCH_TIMEOUT),
+          timeoutProcess(UNMERGED_WORK_FETCH_TIMEOUT),
           Effect.ignore,
         );
       }

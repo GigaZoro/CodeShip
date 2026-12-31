@@ -10,7 +10,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
+import { ProcessLimitsApply, timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { windowsStartTurns } from "@t3tools/shared/processStartTurns";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { processPipe } from "@t3tools/shared/testing/leftoverChild";
@@ -42,7 +42,6 @@ import { vi } from "vite-plus/test";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { probeClaudeCapabilities } from "../provider/ClaudeProvider.ts";
-import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import * as SpawnWorker from "./SpawnWorker.ts";
 import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
 
@@ -317,7 +316,7 @@ describe("windowsStartTurns", () => {
         endOther();
         const started = yield* Fiber.join(waiting);
         assert.equal(yield* started.exitCode, 0);
-      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+      }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   const startThenTakeTurn = Effect.gen(function* () {
@@ -344,11 +343,11 @@ describe("windowsStartTurns", () => {
   // On Windows a command's job host starts it, and reports that once its own start is long over.
   it.live.skipIf(isWindowsHost)(
     "a git or other command is reported as started before the next start begins",
-    () => startThenTakeTurn.pipe(Effect.provide([commands, layerLiftedProcessDeadlines])),
+    () => startThenTakeTurn.pipe(Effect.provide(commands)),
   );
 
   it.live("an agent is reported as started before the next start begins", () =>
-    startThenTakeTurn.pipe(Effect.provide([agentsOn("win32"), layerLiftedProcessDeadlines])),
+    startThenTakeTurn.pipe(Effect.provide(agentsOn("win32"))),
   );
 
   it.effect.each(starters)(
@@ -387,7 +386,7 @@ describe("windowsStartTurns", () => {
         assert.isUndefined(work.pollUnsafe());
         yield* TestClock.adjust("1 millis");
         assert.isTrue(Option.isNone(yield* Fiber.join(work)));
-      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+      }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   it.effect.each(starters)(
@@ -408,7 +407,7 @@ describe("windowsStartTurns", () => {
         assert.isTrue(Option.isNone(yield* Fiber.join(exit)));
         assert.isTrue(yield* running.isRunning);
         endOther();
-      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+      }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   it.effect.each(starters)(
@@ -447,7 +446,7 @@ describe("windowsStartTurns", () => {
         assert.isTrue(yield* expires(first.exitCode));
         assert.isFalse(yield* expires(second.exitCode));
         assert.isFalse(yield* expires(second.kill()));
-      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+      }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   /** A child is told to answer, and says that it has, past the worker that started it. */
@@ -525,7 +524,7 @@ describe("windowsStartTurns", () => {
         });
 
         assert.deepEqual(heard, Option.some("answer"));
-      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+      }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   const startHangingAgent = Effect.sync(() => {
@@ -619,7 +618,7 @@ describe("windowsStartTurns", () => {
         });
 
         assert.deepEqual(heard, Option.some("ended"));
-      }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+      }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   /**
@@ -704,7 +703,7 @@ describe("windowsStartTurns", () => {
       assert.isFalse(yield* hasEnded);
       yield* pass(0.01);
       assert.isTrue(yield* hasEnded);
-    }).pipe(Effect.scoped, Effect.provide(layerLiftedProcessDeadlines)),
+    }).pipe(Effect.scoped, Effect.provideService(ProcessLimitsApply, Effect.succeed(true))),
   );
 
   it.effect.each(starters)("a start that throws leaves the deadline of $starter", ({ spawner }) =>
@@ -728,7 +727,7 @@ describe("windowsStartTurns", () => {
       yield* TestClock.adjust("1 second");
 
       assert.isTrue(Option.isNone(yield* Fiber.join(work)));
-    }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+    }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   /** Runs an agent, and asks its launcher for news while that hangs in the start of another. */
@@ -857,7 +856,8 @@ describe("windowsStartTurns", () => {
       yield* Effect.promise(() => left);
     }).pipe(
       Effect.scoped,
-      Effect.provide([NodeServices.layer, commands, layerLiftedProcessDeadlines]),
+      Effect.provideService(ProcessLimitsApply, Effect.succeed(true)),
+      Effect.provide([NodeServices.layer, commands]),
     ),
   );
 
@@ -977,10 +977,7 @@ describe("windowsStartTurns", () => {
         assert.isFalse(yield* agent.isRunning);
         yield* end;
         yield* Effect.promise(() => left);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide([NodeServices.layer, agentsOn("win32"), layerLiftedProcessDeadlines]),
-      ),
+      }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, agentsOn("win32")])),
   );
 
   it.live.skipIf(isWindowsHost)(
@@ -1002,10 +999,7 @@ describe("windowsStartTurns", () => {
 
         assert.isDefined(ending.pollUnsafe());
         yield* Fiber.join(ending);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide([NodeServices.layer, agentsOn("win32"), layerLiftedProcessDeadlines]),
-      ),
+      }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, agentsOn("win32")])),
   );
 
   it.live.each([
@@ -1095,10 +1089,7 @@ describe("windowsStartTurns", () => {
       yield* running.ended;
       assert.isFalse(yield* child.isRunning);
       assert.equal(helpers(), 1);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide([NodeServices.layer, spawner, layerLiftedProcessDeadlines]),
-    ),
+    }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, spawner])),
   );
 
   it.effect.each(
@@ -1118,17 +1109,10 @@ describe("windowsStartTurns", () => {
         yield* stopPastDeadline(close ? Scope.close(scope, Exit.void) : child.kill());
 
         yield* running.ended;
-      }).pipe(
-        Effect.scoped,
-        Effect.provide([NodeServices.layer, spawner, layerLiftedProcessDeadlines]),
-      ),
+      }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, spawner])),
   );
 
-  const commandsInJobs = Layer.mergeAll(
-    NodeServices.layer,
-    commandsOn("win32"),
-    layerLiftedProcessDeadlines,
-  );
+  const commandsInJobs = Layer.mergeAll(NodeServices.layer, commandsOn("win32"));
 
   describe("a command whose worker hangs in a start", () => {
     /** A command in a job whose worker hangs in a start that `work` makes, by default another one's. */
@@ -1357,10 +1341,7 @@ describe("windowsStartTurns", () => {
 
           yield* running.ended;
           assert.equal(helpers(), 2);
-        }).pipe(
-          Effect.scoped,
-          Effect.provide([NodeServices.layer, spawner, layerLiftedProcessDeadlines]),
-        ),
+        }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, spawner])),
     );
 
     it.effect(
@@ -1405,7 +1386,7 @@ describe("windowsStartTurns", () => {
       yield* Effect.flip(spawn(ChildProcess.make("t3-no-such-program"))).pipe(Scope.provide(scope));
 
       assert.equal(scope.state._tag, "Empty");
-    }).pipe(Effect.scoped, Effect.provide([agentsOn("win32"), layerLiftedProcessDeadlines])),
+    }).pipe(Effect.scoped, Effect.provide(agentsOn("win32"))),
   );
 
   it.live("an agent whose caller is cancelled while it starts ends at once", () =>
@@ -1428,7 +1409,7 @@ describe("windowsStartTurns", () => {
 
       assert.includeMembers(told, ["spawn", "exit"]);
       assert.equal(scope.state._tag, "Empty");
-    }).pipe(Effect.scoped, Effect.provide([agentsOn("win32"), layerLiftedProcessDeadlines])),
+    }).pipe(Effect.scoped, Effect.provide(agentsOn("win32"))),
   );
 
   it.live.each([
@@ -1528,7 +1509,7 @@ describe("windowsStartTurns", () => {
 
       yield* Fiber.join(died);
       assert.equal(yield* string(node("process.stdout.write('ok')")), "ok");
-    }).pipe(Effect.scoped, Effect.provide([spawner, layerLiftedProcessDeadlines])),
+    }).pipe(Effect.scoped, Effect.provide(spawner)),
   );
 
   it.live.runIf(isWindowsHost)("stopping a command waits for a start on another thread", () =>
@@ -1545,7 +1526,7 @@ describe("windowsStartTurns", () => {
 
       endOther();
       yield* Fiber.join(stopping);
-    }).pipe(Effect.scoped, Effect.provide([commands, layerLiftedProcessDeadlines])),
+    }).pipe(Effect.scoped, Effect.provide(commands)),
   );
 
   it.live.runIf(isWindowsHost)(
@@ -1574,6 +1555,6 @@ describe("windowsStartTurns", () => {
           ).pipe(Effect.scoped);
           assert.equal(output, "ok");
         }
-      }).pipe(Effect.scoped, Effect.provide([agentsOn("win32"), layerLiftedProcessDeadlines])),
+      }).pipe(Effect.scoped, Effect.provide(agentsOn("win32"))),
   );
 });

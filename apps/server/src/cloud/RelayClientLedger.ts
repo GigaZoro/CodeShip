@@ -1,6 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -100,7 +101,7 @@ export const make = Effect.fn("RelayClientLedger.make")(function* (input: {
         }),
       )
       .pipe(
-        Effect.timeout("5 seconds"),
+        timeoutProcess("5 seconds"),
         Effect.map((output) => {
           for (const line of output.split("\n")) {
             const match = DARWIN_PS_LINE.exec(line);

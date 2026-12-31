@@ -35,6 +35,7 @@ import { isGitImport, parseTurnDiffFilesFromNumstat } from "../checkpointing/Dif
 import type { CheckpointStoreError } from "../checkpointing/Errors.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { timeoutProcess, timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 
 const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints";
@@ -426,7 +427,7 @@ export const layer: Layer.Layer<
         const bounded: Effect.Effect<
           CheckpointStore.CheckpointRange | null,
           CheckpointStoreError | Cause.TimeoutError
-        > = baseline ? capture.pipe(Effect.timeout(baselineCaptureBudget)) : capture;
+        > = baseline ? capture.pipe(timeoutProcess(baselineCaptureBudget)) : capture;
         return yield* bounded.pipe(
           Effect.tap(() =>
             Effect.andThen(
@@ -1023,7 +1024,7 @@ export const layer: Layer.Layer<
               ),
             ),
           { concurrency: REPOSITORY_SCOPE_CONCURRENCY, discard: true },
-        ).pipe(Effect.timeoutOption(baselineCaptureBudget));
+        ).pipe(timeoutProcessOption(baselineCaptureBudget));
         if (Option.isNone(captured)) {
           yield* Effect.logWarning(
             "orchestration V2 repository baselines ran out of time; the rest start without one",

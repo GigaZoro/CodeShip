@@ -1,4 +1,5 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -106,7 +107,7 @@ const make = Effect.gen(function* () {
                     Effect.map((submitted) => (submitted ? SUBMITTED : UNMERGED)),
                   ),
         ),
-        Effect.timeout("10 seconds"),
+        timeoutProcess("10 seconds"),
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.interrupt

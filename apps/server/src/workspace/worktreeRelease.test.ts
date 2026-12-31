@@ -12,7 +12,6 @@ import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -260,15 +259,6 @@ const releaseReceipt = (worktreePath: string) => ({
     },
   ],
 });
-
-it.effect(
-  "the shared real-Git test layer lifts Git's default deadline and the job host start limit",
-  () =>
-    Effect.gen(function* () {
-      expect(Duration.isFinite(yield* GitVcsDriver.DefaultCommandTimeout)).toBe(false);
-      expect(Duration.isFinite(yield* WindowsJobStartTimeout)).toBe(false);
-    }).pipe(Effect.provide(layerWorktreeReleaseTest)),
-);
 
 it.effect("holds a valid case-variant release record without spreading damage to other paths", () =>
   Effect.gen(function* () {

@@ -27,6 +27,7 @@ import {
   normalizeCliError,
   toJsonSchemaObject,
 } from "@t3tools/provider-core/server/textGenerationUtils";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import { compileClaudeModelSelection, withClaudeSelectionSettings } from "../claudeModelOptions.ts";
 import {
   type ClaudeModelCatalog,
@@ -677,16 +678,13 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           ),
       ),
       Effect.scoped,
-      Effect.timeoutOption(investigate?.timeoutMs ?? CLAUDE_TIMEOUT_MS),
-      Effect.flatMap(
-        Option.match({
-          onNone: () =>
-            Effect.fail(
-              new TextGenerationError({ operation, detail: "Claude CLI request timed out." }),
-            ),
-          onSome: (value) => Effect.succeed(value),
-        }),
-      ),
+      timeoutProcessOrElse({
+        duration: investigate?.timeoutMs ?? CLAUDE_TIMEOUT_MS,
+        orElse: () =>
+          Effect.fail(
+            new TextGenerationError({ operation, detail: "Claude CLI request timed out." }),
+          ),
+      }),
       Effect.onError(() =>
         Effect.sync(() => {
           if (started) reportUsage([unknownCallUsage(selection.apiModelId)]);

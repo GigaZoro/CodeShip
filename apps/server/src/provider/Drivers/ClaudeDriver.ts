@@ -116,6 +116,7 @@ import {
 } from "./ClaudeHome.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { overrideEnvironment } from "@t3tools/shared/shell";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
@@ -252,7 +253,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                       ? Effect.void
                       : Effect.logWarning("Could not remove a staged Claude Keychain login."),
                   ),
-                  Effect.timeout("5 seconds"),
+                  timeoutProcess("5 seconds"),
                   Effect.ignoreCause({ log: true }),
                 ),
             ),
@@ -416,8 +417,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               args: ["mcp", "get", serverName],
               environment: claudeEnvironment,
               cwd: stateDir,
+              timeout: MCP_SIGN_IN_RENEW_TIMEOUT,
             }).pipe(
-              Effect.timeout(MCP_SIGN_IN_RENEW_TIMEOUT),
               Effect.flatMap((result) =>
                 result.code === 0 ? Effect.void : Effect.fail({ exitCode: result.code }),
               ),

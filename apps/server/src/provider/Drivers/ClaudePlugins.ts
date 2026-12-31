@@ -169,18 +169,18 @@ export const makeClaudePluginManagement = Effect.fn("makeClaudePluginManagement"
       function* (
         _operation: ProviderPluginOperation,
         args: ReadonlyArray<string>,
-        _timeout: Duration.Input,
+        timeout: Duration.Input,
       ) {
         return yield* runClaudeCli({
           binaryPath: options.binaryPath,
           args,
           environment: options.environment,
           cwd: options.cwd,
+          timeout,
         });
       },
-      (effect, operation, _args, timeout) =>
+      (effect, operation) =>
         effect.pipe(
-          Effect.timeout(timeout),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.mapError((cause) => failure(operation, undefined, cause)),
         ),
