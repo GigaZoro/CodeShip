@@ -78,15 +78,10 @@ export const isRemadeInWorktree = (name: string) =>
 export const SPARSE_SETTING = /^(core\.sparsecheckout(cone)?|index\.sparse)$/;
 
 type Setting = readonly [name: string, value: string];
-const valuesOf = (settings: ReadonlyArray<Setting>, name: RegExp) =>
-  settings.filter(([found]) => name.test(found)).map(([, value]) => value);
-export const remoteUrls = (settings: ReadonlyArray<Setting>) =>
-  valuesOf(settings, /^remote\..+\.url$/);
-export const submoduleUrls = (settings: ReadonlyArray<Setting>) =>
-  valuesOf(settings, /^submodule\..+\.url$/);
+type Submodule = { path: string; url: string; update: string | undefined };
 
-/** What `git submodule init` makes of a URL in the `.gitmodules` of a repository with this remote. */
-export const resolveSubmoduleUrl = (url: string, remote: string) => {
+/** What "git submodule init" makes of a relative URL using its immediate parent's remote. */
+const resolveSubmoduleUrl = (url: string, remote: string) => {
   if (!/^\.\.?\//.test(url)) return url;
   const parts = url.split("/");
   let from = remote.replace(/[\\/]$/, "");
@@ -95,35 +90,82 @@ export const resolveSubmoduleUrl = (url: string, remote: string) => {
   return [from, ...parts].join("/").replace(/\/$/, "");
 };
 
-const CLONED_SETTING =
-  /^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|worktree|ignorecase|precomposeunicode|symlinks)|submodule\..+\.active)$/;
-/**
- * The name of a setting that a new clone of this submodule would not have, if there is one.
- * `declared` holds the URLs that the repository around it gives for its submodules.
- */
+export const declaredSubmodules = (settings: ReadonlyArray<Setting>, remote: string) => {
+  const values = new Map<string, string>();
+  for (const [key, value] of settings) {
+    if (values.has(key)) return null;
+    values.set(key, value);
+  }
+  const children = new Map<string, Submodule>();
+  for (const [key, path] of values) {
+    const name = /^submodule\.(.+)\.path$/s.exec(key)?.[1];
+    if (!name) continue;
+    const url = values.get("submodule." + name + ".url");
+    if (!path || !url) return null;
+    children.set(name, {
+      path,
+      url: resolveSubmoduleUrl(url, remote),
+      update: values.get("submodule." + name + ".update"),
+    });
+  }
+  return children;
+};
+
+/** Git probes these filesystem properties when it creates the repository around the submodules too. */
+const FILESYSTEM_SETTINGS = [
+  "core.filemode",
+  "core.ignorecase",
+  "core.precomposeunicode",
+  "core.symlinks",
+];
+
+/** A clone has one origin, and each initialized child takes its settings from this clone's .gitmodules. */
 export const privateSubmoduleSetting = (
   settings: ReadonlyArray<Setting>,
-  declared: ReadonlySet<string>,
+  expected: {
+    url: string;
+    children: ReadonlyMap<string, Submodule>;
+    local: ReadonlyMap<string, string>;
+    matchesWorktree: (value: string) => boolean;
+    sha256: boolean;
+    table: boolean;
+  },
 ) => {
-  const isCloned = ([name, value]: Setting) => {
-    if (CLONED_SETTING.test(name)) return true;
-    const [, section, subject, key] =
-      /^(remote|branch|submodule)\.(.+)\.([a-z]+)$/s.exec(name) ?? [];
-    switch (`${section}.${key}`) {
-      case "remote.url":
-      case "submodule.url":
-        return declared.has(value);
-      case "remote.fetch": {
-        const [, branch, tracking] = /^\+refs\/heads\/(.+):refs\/remotes\/(.+)$/.exec(value) ?? [];
-        return tracking !== undefined && tracking === `${subject}/${branch}`;
-      }
-      case "branch.remote":
-        return settings.some(([found]) => found === `remote.${value}.url`);
-      case "branch.merge":
-        return value.startsWith("refs/heads/");
-      default:
-        return false;
+  const defaults = new Map<string, string>([
+    ["core.repositoryformatversion", expected.sha256 || expected.table ? "1" : "0"],
+    ["core.bare", "false"],
+    ["core.logallrefupdates", "true"],
+    ["remote.origin.url", expected.url],
+    ["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+  ]);
+  for (const key of FILESYSTEM_SETTINGS) {
+    const value = expected.local.get(key);
+    if (value !== undefined) defaults.set(key, value);
+  }
+  if (expected.sha256) defaults.set("extensions.objectformat", "sha256");
+  if (expected.table) defaults.set("extensions.refstorage", "reftable");
+  const seen = new Set<string>();
+  for (const [key, value] of settings) {
+    if (seen.has(key)) return key;
+    seen.add(key);
+    if (defaults.get(key) === value) continue;
+    if (key === "core.worktree" && expected.matchesWorktree(value)) continue;
+    const branch = /^branch\.(.+)\.(remote|merge)$/s.exec(key);
+    if (branch && value === (branch[2] === "remote" ? "origin" : "refs/heads/" + branch[1]))
+      continue;
+    const childKey = /^submodule\.(.+)\.(active|url|update)$/s.exec(key);
+    const child = childKey && expected.children.get(childKey[1]!);
+    if (child) {
+      if (childKey[2] === "active" && value === "true") continue;
+      if (childKey[2] === "url" && value === child.url) continue;
+      if (
+        childKey[2] === "update" &&
+        value === child.update &&
+        /^(checkout|merge|rebase|none)$/.test(value)
+      )
+        continue;
     }
-  };
-  return settings.find((setting) => !isCloned(setting))?.[0];
+    return key;
+  }
+  return [...defaults.keys()].find((key) => !seen.has(key));
 };
