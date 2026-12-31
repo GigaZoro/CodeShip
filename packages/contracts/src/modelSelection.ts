@@ -136,5 +136,20 @@ export const AutoRoutingConstraints = Schema.Struct({
 });
 export type AutoRoutingConstraints = typeof AutoRoutingConstraints.Type;
 
+/**
+ * Constraints as an Auto decision stores them. The server reads `turnTier` from the person's own
+ * message, so no caller sends it. It sets the effort, never the model, and only when no caller
+ * asked for a tier or floor.
+ */
+export const AutoRouteConstraints = Schema.Struct({
+  ...AutoRoutingConstraints.fields,
+  turnTier: Schema.optional(AutoCapabilityTier),
+});
+export type AutoRouteConstraints = typeof AutoRouteConstraints.Type;
+
+/** Whether someone asked for a tier or a floor, which also decides the model Auto picks. */
+export const statesAutoTier = (constraints: AutoRoutingConstraints | null | undefined) =>
+  constraints?.capabilityTier !== undefined || constraints?.minTier !== undefined;
+
 export const hasVendorExclusions = (constraints: AutoRoutingConstraints | null | undefined) =>
   Boolean(constraints?.excludeVendorFamily?.length);

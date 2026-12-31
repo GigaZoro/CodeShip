@@ -20,6 +20,8 @@ export interface QuotaRow extends VersionStanding {
   readonly tierDistance: number;
   /** At a usage limit now. It counts toward its provider's room but cannot be chosen. */
   readonly usedUp: boolean;
+  /** Anonymous driver group. Older snapshots and drivers without a preference omit it. */
+  readonly modelPreference?: { readonly group: number; readonly preferred: boolean };
   /** When a usable plan allowance is lost at its weekly reset, however far away. */
   readonly planResetMs: number | null;
   /** Its week reset after the last reading, and only a turn can read the new one. */
@@ -290,7 +292,19 @@ export function rankQuota(input: QuotaRanking) {
     "independent_review",
   );
   const uncertain = routes.some((r) => r.accepted === null);
-  routes = minimum(routes, (r) => r.tierDistance);
+  // Only a driver already at the nearest tier may offer its adjustable-effort model.
+  // Keep its other routes through the allowance and workflow checks for fallback.
+  const distance = Math.min(...routes.map((row) => row.tierDistance));
+  const groupsAtTier = new Set(
+    routes.flatMap((row) =>
+      row.tierDistance === distance && row.modelPreference ? [row.modelPreference.group] : [],
+    ),
+  );
+  routes = routes.filter(
+    (row) =>
+      row.tierDistance === distance ||
+      (row.modelPreference?.preferred && groupsAtTier.has(row.modelPreference.group)),
+  );
   /** Ready, then running dry, then just failed. */
   const risk = (r: QuotaRow) => (r.lastJobFailed ? 2 : Number(r.draining));
   const current = routes;
@@ -355,7 +369,22 @@ export function rankQuota(input: QuotaRanking) {
       "workflow_headroom",
     );
   }
-  routes = onePerPool(routes, tie);
+  // Uncertain reservations skip global scoring. Even then a model preference
+  // must not replace a healthy route with an unread or draining one.
+  const preferModel = (rows: QuotaRow[]): QuotaRow[] => {
+    const modelRanks = new Map<number, number>();
+    const modelRank = (row: QuotaRow) =>
+      2 * quotaTier(row) + Number(!row.modelPreference?.preferred);
+    for (const row of rows) {
+      if (!row.modelPreference) continue;
+      const { group } = row.modelPreference;
+      modelRanks.set(group, Math.min(modelRanks.get(group) ?? Infinity, modelRank(row)));
+    }
+    return rows.filter(
+      (row) => !row.modelPreference || modelRank(row) === modelRanks.get(row.modelPreference.group),
+    );
+  };
+  routes = onePerPool(preferModel(routes), tie);
   let comparisonFailure: "accepted_workflow" | "missing_budget" | undefined;
   /** Keep the routes of the best group. `pools` is everything that counts toward a group. */
   const choose = (groupOf: (row: QuotaRow) => number, pools: QuotaRow[]) => {
@@ -371,13 +400,13 @@ export function rankQuota(input: QuotaRanking) {
   };
   // Compare providers by all their accounts together, used-up ones included. The
   // order in which one spends its accounts must not change its share of the work.
-  const { signIn, tierDistance } = eligible[0]!;
+  const { signIn } = eligible[0]!;
   const spent = input.rows.flatMap((r) =>
     // An account on credits has used up its plan too.
     (r.usedUp || r.paid) &&
     !eligible.includes(r) &&
     r.signIn === signIn &&
-    r.tierDistance === tierDistance &&
+    r.tierDistance === distance &&
     !outdated(r)
       ? [
           {
@@ -396,7 +425,7 @@ export function rankQuota(input: QuotaRanking) {
   if (!weekDecided) {
     const { provider } = routes[0]!;
     const due = eligible.filter((r) => r.provider === provider && weekEnd(r) < Infinity);
-    const first = onePerPool(due.filter(nextInLine), tie);
+    const first = onePerPool(preferModel(due.filter(nextInLine)), tie);
     const isFirst = (r: QuotaRow) => first.some((next) => next.pool === r.pool);
     const later = onePerPool([...due, ...routes], tie).filter((r) => !isFirst(r));
     // Weeks that end together leave the choice made above in place.

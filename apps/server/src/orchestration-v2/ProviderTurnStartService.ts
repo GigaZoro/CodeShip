@@ -38,6 +38,7 @@ import { AccountRouting, creditRefusalMessage } from "./AccountRouting.ts";
 import { readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
 import { manualQuotaBinding } from "./autoQuotaCapacity.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
+import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import {
   AutoQuotaFundingUnverified,
   verifyInitializedAutoRoute,
@@ -3273,11 +3274,13 @@ export const layer: Layer.Layer<
           run.autoRoute !== undefined ||
           projection.thread.autoRouteOwnerRunId !== undefined ||
           projection.thread.modelSelection.quotaAwareAuto === true;
-        if (
+        const unproven =
           automatic &&
           (expectedRoute === null ||
-            expectedRoute.selection.instanceId !== activeRun.providerInstanceId)
-        ) {
+            expectedRoute.selection.instanceId !== activeRun.providerInstanceId);
+        // A wake's turn already ran on its own account, which can differ from the chat's. Its adapter
+        // may deliver that output, and refuses below to send a prompt there without a proof.
+        if (unproven && !isBufferedProviderNotification(message)) {
           const refusal = new AutoQuotaFundingUnverified({
             message:
               "Auto could not verify funding for this account and model. Retry to select a funded account.",
@@ -4861,6 +4864,7 @@ export const layer: Layer.Layer<
           restartNote,
           autoBriefed,
           expectedRoute,
+          unproven,
           expectedExecutionProfile,
           effectiveHandoffs,
           portableForkFallback,
@@ -4896,6 +4900,7 @@ export const layer: Layer.Layer<
           restartNote,
           autoBriefed,
           expectedRoute,
+          unproven,
           expectedExecutionProfile,
           effectiveHandoffs,
           portableForkFallback,
@@ -5192,6 +5197,7 @@ export const layer: Layer.Layer<
           restartNote,
           autoBriefed,
           expectedRoute,
+          unproven,
           expectedExecutionProfile,
           effectiveHandoffs,
           handoffContext,
@@ -5223,6 +5229,7 @@ export const layer: Layer.Layer<
         restartNote,
         autoBriefed,
         expectedRoute,
+        unproven,
         expectedExecutionProfile,
         effectiveHandoffs,
         handoffContext,
@@ -5364,10 +5371,11 @@ export const layer: Layer.Layer<
             turnInput: {
               ...(prompted ? contextInput : startInput),
               ...expectedExecutionProfile,
-              ...(expectedRoute === null
+              ...(expectedRoute === null && !unproven
                 ? {}
                 : {
-                    verifyAutoFunding: (Option.isNone(providerRegistry) ||
+                    verifyAutoFunding: (expectedRoute === null ||
+                    Option.isNone(providerRegistry) ||
                     Option.isNone(accountRouting) ||
                     Option.isNone(providerAdapters)
                       ? Effect.fail(
