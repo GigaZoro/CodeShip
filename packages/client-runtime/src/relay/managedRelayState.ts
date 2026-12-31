@@ -343,8 +343,8 @@ export function createManagedRelayQueryManager(
     input: Omit<ManagedRelayQueryEvent, "phase" | "message" | "traceId">,
     effect: Effect.Effect<A, E, R>,
   ): Effect.fn.Return<A, E, R> {
-    options?.onQueryEvent?.({ ...input, phase: "start" });
-    return yield* effect.pipe(
+    return yield* Effect.sync(() => options?.onQueryEvent?.({ ...input, phase: "start" })).pipe(
+      Effect.andThen(effect),
       Effect.onExit((exit) =>
         Effect.sync(() => {
           if (exit._tag === "Success") {

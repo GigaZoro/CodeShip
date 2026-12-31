@@ -18,6 +18,7 @@ import noCanonicalKeyComparison from "./rules/no-canonical-key-comparison.ts";
 import noMobilePullRequestGlyphLiterals from "./rules/no-mobile-pull-request-glyph-literals.ts";
 import noNativeTitleTooltip from "./rules/no-native-title-tooltip.ts";
 import noSparklesIcon from "./rules/no-sparkles-icon.ts";
+import noStateBeforeCleanup from "./rules/no-state-before-cleanup.ts";
 import noStoredThreadTitle from "./rules/no-stored-thread-title.ts";
 import noUnboundedKill from "./rules/no-unbounded-kill.ts";
 import noUnreasonedStateSync from "./rules/no-unreasoned-state-sync.ts";
@@ -91,6 +92,7 @@ export default definePlugin({
     "no-mobile-pull-request-glyph-literals": noMobilePullRequestGlyphLiterals,
     "no-native-title-tooltip": noNativeTitleTooltip,
     "no-sparkles-icon": noSparklesIcon,
+    "no-state-before-cleanup": noStateBeforeCleanup,
     "no-stored-thread-title": noStoredThreadTitle,
     "no-unbounded-kill": noUnboundedKill,
     "no-unreasoned-state-sync": noUnreasonedStateSync,

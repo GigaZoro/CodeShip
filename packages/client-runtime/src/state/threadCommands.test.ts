@@ -211,15 +211,13 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
     scopes: [AuthOrchestrationOperateScope],
     permissions: [AuthOrchestrationOperateScope],
   };
+  const sessionStateAtom = createEnvironmentSessionAtoms(runtime).sessionStateAtom(ENVIRONMENT_ID);
   const registry = AtomRegistry.make({
-    initialValues: [
-      [
-        createEnvironmentSessionAtoms(runtime).sessionStateAtom(ENVIRONMENT_ID),
-        AsyncResult.success(grant),
-      ],
-    ],
+    initialValues: [[sessionStateAtom, AsyncResult.success(grant)]],
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+  // The registry drops an initial value that nothing holds, and commands then wait for a grant.
+  registry.mount(sessionStateAtom);
   const visibleAtom = commands.snapshotAtom(ENVIRONMENT_ID);
   registry.mount(visibleAtom);
   const pendingSyncAtom = commands.pendingSyncAtom(ENVIRONMENT_ID);
@@ -242,6 +240,25 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
     connection,
     connectionFollowed,
   };
+});
+
+/** Interrupts the run from inside its own early change, before the request can go out. */
+const interruptWhenShown = Effect.fnUntraced(function* <A, E>(
+  registry: AtomRegistry.AtomRegistry,
+  shown: Atom.Atom<unknown>,
+  command: Effect.Effect<A, E>,
+) {
+  let changes = 0;
+  const fiber = yield* Effect.forkChild(command);
+  const unsubscribe = registry.subscribe(shown, () => {
+    changes += 1;
+    fiber.interruptUnsafe();
+  });
+  const exit = yield* Fiber.await(fiber);
+  unsubscribe();
+  expect(Exit.hasInterrupts(exit)).toBe(true);
+  // Shown, then taken back.
+  expect(changes).toBe(2);
 });
 
 describe("history loading", () => {
@@ -550,7 +567,7 @@ describe("remote thread lifecycle commands", () => {
   ] as const;
 
   it.effect.each(actions)(
-    "shows %s before a delayed remote reply and rolls back a rejection",
+    "shows %s before a delayed remote reply and rolls back a rejection or an interruption",
     ([action, input, expected]) =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
@@ -573,29 +590,30 @@ describe("remote thread lifecycle commands", () => {
           ],
         };
         h.registry.set(source, initial);
-        const result = yield* Effect.forkChild(
-          Effect.exit(
-            h.commands[action].run(h.registry, {
-              environmentId: ENVIRONMENT_ID,
-              input: {
-                threadId: THREAD_ID,
-                commandId: CommandId.make(action),
-                reason: "user",
-                enabled: false,
-                orderKey: "a",
-                snoozedUntil: "2099-01-01T00:00:00.000Z",
-                folder: null,
-                ...input,
-              },
-            }),
-          ),
-          { startImmediately: true },
-        );
+        const send = () =>
+          h.commands[action].run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              threadId: THREAD_ID,
+              commandId: CommandId.make(action),
+              reason: "user",
+              enabled: false,
+              orderKey: "a",
+              snoozedUntil: "2099-01-01T00:00:00.000Z",
+              folder: null,
+              ...input,
+            },
+          });
+        const result = yield* Effect.forkChild(Effect.exit(send()), { startImmediately: true });
         expect(h.registry.get(h.visibleAtom)?.threads[0]).toMatchObject(expected);
         const request = yield* Queue.take(h.requests);
         expect(h.registry.get(source)).toBe(initial);
         yield* Deferred.fail(request.reply, new Error("Remote rejected the action"));
         expect((yield* Fiber.join(result))._tag).toBe("Failure");
+        expect(h.registry.get(h.visibleAtom)).toBe(initial);
+
+        yield* interruptWhenShown(h.registry, h.visibleAtom, send());
+        expect(yield* Queue.size(h.requests)).toBe(0);
         expect(h.registry.get(h.visibleAtom)).toBe(initial);
       }),
   );
@@ -810,12 +828,16 @@ describe("remote thread lifecycle commands", () => {
         yield* Effect.promise(() => vi.advanceTimersByTimeAsync(ms));
         own.reopen();
       });
-      const rename = yield* own.send(
+      const renameTo = (title: string) =>
         own.commands.updateMetadata.run(own.registry, {
           environmentId: ENVIRONMENT_ID,
-          input: { threadId, title: "New" },
-        }),
-      );
+          input: { threadId, title },
+        });
+      // An interrupted rename must not hold the state open either.
+      yield* interruptWhenShown(own.registry, own.visible, renameTo("Interrupted"));
+      expect(yield* Queue.size(own.requests)).toBe(0);
+      expect(own.registry.get(own.visible)).toBe(own.registry.get(own.state));
+      const rename = yield* own.send(renameTo("New"));
 
       // The server has yet to answer, however long that takes.
       yield* stayClosedFor(2 * THREAD_SNAPSHOT_IDLE_TTL_MS);
@@ -952,17 +974,22 @@ describe("remote thread lifecycle commands", () => {
       const whileRefusing = registry.get(visible);
       replies[2]!(Effect.fail("Remote refused the save"));
       yield* Fiber.join(refused);
+      yield* interruptWhenShown(registry, visible, run(["E"]));
+      const afterInterruption = registry.get(visible);
       stored(["A"]);
 
+      expect(replies).toHaveLength(3);
       expect({
         afterReply,
         afterLaterReorder,
         whileRefusing,
+        afterInterruption,
         settled: registry.get(visible),
       }).toEqual({
         afterReply: ["B", "Z", "A"],
         afterLaterReorder: ["A", "C", "B", "Z"],
         whileRefusing: ["D", "A", "C", "B", "Z"],
+        afterInterruption: ["A", "C", "B", "Z"],
         settled: ["A"],
       });
     }),

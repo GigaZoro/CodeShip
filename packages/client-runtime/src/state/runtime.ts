@@ -217,6 +217,7 @@ const awaitSharedRun = <A, E>(
   restore: <X, XE, XR>(effect: Effect.Effect<X, XE, XR>) => Effect.Effect<X, XE, XR>,
   abandon: Effect.Effect<void>,
 ): Effect.Effect<A, E> => {
+  // oxlint-disable-next-line t3code/no-state-before-cleanup -- Callers are inside the `uninterruptibleMask` that `restore` comes from.
   run.waiters++;
   return restore(Deferred.await(run.result as Deferred.Deferred<A, E>)).pipe(
     Effect.onInterrupt(() => (--run.waiters === 0 ? abandon : Effect.void)),

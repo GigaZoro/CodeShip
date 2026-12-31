@@ -49,5 +49,11 @@ active connections stay manageable without extending the credential's lifetime.
   cache.
 - Durable subscriptions follow replacement sessions automatically. Reconnection never auto-replays
   mutations—retry and idempotency belong to each operation.
+- State a command shows before its answer (an early change, "running") is published by the effect
+  that takes it back: `Effect.acquireUseRelease`, or inside an effect that already has its `onExit`.
+  Code that publishes and then returns `command.pipe(Effect.onExit(…))` leaves a gap. An
+  interruption arriving as the state shows ends the run before `onExit` is installed, so nothing is
+  sent and the state stays. `t3code/no-state-before-cleanup` reports a bare statement that does this.
+  It cannot see state that an earlier `yield*` published.
 
 When a host sleeps or restarts, clients wait until the next retry because the host cannot wake them. Over T3 Connect each attempt normally consumes one relay request.

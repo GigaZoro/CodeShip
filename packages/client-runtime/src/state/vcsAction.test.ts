@@ -13,6 +13,8 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -594,6 +596,23 @@ describe("vcsActionState", () => {
       expect(registry.get(manager.stateAtom(targetKey))).toEqual(EMPTY_VCS_ACTION_STATE);
       expect(registry.get(state).revision).toBe(3);
       expect(removed).toEqual([`${environmentId}:*`, `${environmentId}:*`, `${environmentId}:*`]);
+
+      const requestsBefore = rpcInputs.length;
+      const interruptedAsShown = yield* Effect.forkChild(
+        // @effect-diagnostics-next-line anyUnknownInErrorContext:off - The command leaves its error unknown.
+        manager
+          .runStackedAction(targetKey)
+          .run(registry, { actionId: "interrupted-as-shown", action, changeRequestTerminology }),
+      );
+      const shown: Array<boolean> = [];
+      registry.subscribe(manager.stateAtom(targetKey), ({ isRunning }) => {
+        shown.push(isRunning);
+        interruptedAsShown.interruptUnsafe();
+      });
+      expect(Exit.hasInterrupts(yield* Fiber.await(interruptedAsShown))).toBe(true);
+      expect(shown).toEqual([true, false]);
+      expect(rpcInputs).toHaveLength(requestsBefore);
+      expect(registry.get(manager.stateAtom(targetKey))).toEqual(EMPTY_VCS_ACTION_STATE);
     }),
   );
 });

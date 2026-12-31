@@ -108,6 +108,36 @@ describe("mobile preferences state", () => {
     }),
   );
 
+  it.effect("takes back a patch whose save is interrupted as it shows", () =>
+    Effect.gen(function* () {
+      let writes = 0;
+      const state = makePreferencesState({
+        load: Effect.succeed({ baseFontSize: 18 }),
+        savePatch: (patch) =>
+          Effect.sync(() => {
+            writes += 1;
+            return patch;
+          }),
+      });
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      registry.mount(state.preferencesAtom);
+      yield* AtomRegistry.getResult(registry, state.preferencesAtom, { suspendOnWaiting: true });
+
+      const save = yield* Effect.forkChild(
+        state.savePreferences.run(registry, { baseFontSize: 24 }),
+      );
+      const shown: Array<number | undefined> = [];
+      registry.subscribe(state.preferencesAtom, (preferences) => {
+        shown.push(AsyncResult.getOrThrow(preferences).baseFontSize);
+        save.interruptUnsafe();
+      });
+      expect(Exit.hasInterrupts(yield* Fiber.await(save))).toBe(true);
+      expect(writes).toBe(0);
+      expect(shown).toEqual([24, 18]);
+    }),
+  );
+
   it.effect("keeps both favorites when the React command sends updates before a render", () =>
     Effect.gen(function* () {
       let persisted: MobilePreferences.Preferences = { modelFavorites: [] };

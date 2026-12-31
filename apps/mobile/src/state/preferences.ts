@@ -100,12 +100,13 @@ export function createMobilePreferencesState(
     registry: AtomRegistry.AtomRegistry,
   ) {
     const store = yield* MobilePreferences.MobilePreferencesStore;
-    const staged = yield* Effect.sync(() => stage(update, registry));
-    return yield* (
-      "transform" in update ? store.update(update.transform) : store.savePatch(staged.patch)
-    ).pipe(
-      Effect.tap((saved) => Effect.sync(() => registry.set(confirmedPreferencesAtom, saved))),
-      Effect.ensuring(Effect.sync(() => settlePatch(registry, staged.patch, staged.version))),
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => stage(update, registry)),
+      ({ patch }) =>
+        ("transform" in update ? store.update(update.transform) : store.savePatch(patch)).pipe(
+          Effect.tap((saved) => Effect.sync(() => registry.set(confirmedPreferencesAtom, saved))),
+        ),
+      ({ patch, version }) => Effect.sync(() => settlePatch(registry, patch, version)),
     );
   });
 

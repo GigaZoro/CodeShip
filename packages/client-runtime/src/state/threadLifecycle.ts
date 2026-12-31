@@ -161,38 +161,37 @@ export function createOptimisticThreadLifecycle(
     return {
       ...command,
       run: (registry, target) =>
-        Effect.suspend(() => {
-          const now = DateTime.nowUnsafe();
-          const pending = pendingAtom(target.environmentId);
-          const source = sourceSnapshotAtom(target.environmentId);
-          const update: PendingThreadUpdate = {
-            threadId: threadIdOf(target.input),
-            apply: (thread) => apply(thread, target.input, now, update.sequence !== undefined),
-          };
-          const remove = () =>
-            registry.update(pending, (current) => current.filter((item) => item !== update));
-          // Stays applied after the reply until a snapshot at or past its sequence replaces it.
-          const confirm = (sequence: number) => {
-            update.sequence = sequence;
-            registry.update(pending, (current) => [...current]);
-            const reconcile = (snapshot: OrchestrationV2ShellSnapshot | null) => {
-              if (snapshot === null || snapshot.snapshotSequence >= sequence) {
-                remove();
-                unsubscribe();
-              }
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const now = DateTime.nowUnsafe();
+            const pending = pendingAtom(target.environmentId);
+            const source = sourceSnapshotAtom(target.environmentId);
+            const update: PendingThreadUpdate = {
+              threadId: threadIdOf(target.input),
+              apply: (thread) => apply(thread, target.input, now, update.sequence !== undefined),
             };
-            const unsubscribe = registry.subscribe(source, reconcile);
-            reconcile(registry.get(source));
-          };
-          registry.update(pending, (current) => [...current, update]);
-          return command
-            .run(registry, target)
-            .pipe(
-              Effect.onExit((exit) =>
-                Effect.sync(() => (Exit.isSuccess(exit) ? confirm(exit.value.sequence) : remove())),
-              ),
-            );
-        }),
+            const remove = () =>
+              registry.update(pending, (current) => current.filter((item) => item !== update));
+            // Stays applied after the reply until a snapshot at or past its sequence replaces it.
+            const confirm = (sequence: number) => {
+              update.sequence = sequence;
+              registry.update(pending, (current) => [...current]);
+              const reconcile = (snapshot: OrchestrationV2ShellSnapshot | null) => {
+                if (snapshot === null || snapshot.snapshotSequence >= sequence) {
+                  remove();
+                  unsubscribe();
+                }
+              };
+              const unsubscribe = registry.subscribe(source, reconcile);
+              reconcile(registry.get(source));
+            };
+            registry.update(pending, (current) => [...current, update]);
+            return { confirm, remove };
+          }),
+          () => command.run(registry, target),
+          ({ confirm, remove }, exit) =>
+            Effect.sync(() => (Exit.isSuccess(exit) ? confirm(exit.value.sequence) : remove())),
+        ),
     };
   }
 
@@ -231,23 +230,24 @@ export function createOptimisticThreadLifecycle(
           const { environmentId, input } = target;
           const updates = ownUpdatesAtom(threadKey({ environmentId, threadId: input.threadId }));
           const update: OwnThreadUpdate = { source: command, apply };
-          // Closing the thread must not lose an update the server has yet to answer.
-          const release = registry.mount(updates);
-          registry.update(updates, (current) => [...current, update]);
-          return wrap(command, apply)
-            .run(registry, target)
-            .pipe(
-              Effect.onExit((exit) =>
-                Effect.sync(() => {
-                  registry.update(updates, (current) =>
-                    Exit.isSuccess(exit)
-                      ? acceptOwnUpdate(current, update, exit.value.sequence)
-                      : current.filter((item) => item !== update),
-                  );
-                  release();
-                }),
-              ),
-            );
+          return Effect.acquireUseRelease(
+            Effect.sync(() => {
+              // Closing the thread must not lose an update the server has yet to answer.
+              const unmount = registry.mount(updates);
+              registry.update(updates, (current) => [...current, update]);
+              return unmount;
+            }),
+            () => wrap(command, apply).run(registry, target),
+            (unmount, exit) =>
+              Effect.sync(() => {
+                registry.update(updates, (current) =>
+                  Exit.isSuccess(exit)
+                    ? acceptOwnUpdate(current, update, exit.value.sequence)
+                    : current.filter((item) => item !== update),
+                );
+                unmount();
+              }),
+          );
         }),
     };
   }

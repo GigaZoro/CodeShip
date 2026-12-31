@@ -2523,6 +2523,39 @@ describe("manual update drain", () => {
       if (result._tag === "Failure") expect(Cause.hasInterruptsOnly(result.cause)).toBe(true);
       expect(yield* Ref.get(handoffCalls)).toBe(0);
       expect(registry.get(serverUpdateStateAtom(TARGET.environmentId))).toEqual({ status: "idle" });
+
+      // Interrupted in a pause right after its first "running" state, before anything is sent.
+      let pauseNext = false;
+      class PausingScheduler extends Scheduler.MixedScheduler {
+        override shouldYield() {
+          const pause = pauseNext;
+          pauseNext = false;
+          return pause;
+        }
+      }
+      const update = yield* Effect.forkChild(
+        // @effect-diagnostics-next-line anyUnknownInErrorContext:off - The command leaves its error unknown.
+        atoms.updateServer
+          .run(registry, {
+            environmentId: TARGET.environmentId,
+            input: { targetVersion: "0.0.31" },
+          })
+          .pipe(Effect.provideService(Scheduler.Scheduler, new PausingScheduler())),
+      );
+      const shown: Array<string> = [];
+      const stopWatching = registry.subscribe(
+        serverUpdateStateAtom(TARGET.environmentId),
+        ({ status }) => {
+          shown.push(status);
+          if (status !== "running") return;
+          pauseNext = true;
+          queueMicrotask(() => update.interruptUnsafe());
+        },
+      );
+      expect(Exit.hasInterrupts(yield* Fiber.await(update))).toBe(true);
+      stopWatching();
+      expect(shown).toEqual(["running", "idle"]);
+      expect(registry.get(serverUpdateStateAtom(TARGET.environmentId))).toEqual({ status: "idle" });
     }).pipe(Effect.scoped),
   );
 

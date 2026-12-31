@@ -512,6 +512,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
       if (!queuedMessage.creation) {
         setThreadComposerError(threadKey, message, queuedMessage.messageId);
       }
+      // oxlint-disable-next-line t3code/no-state-before-cleanup -- A send runs uninterruptible (see `deliverThread`).
       stampRecoveryDraftProject(queuedMessage, draftKey);
       // The merge publishes even when persisting it fails, so the rollback is captured either way.
       yield* storage("restore-to-draft", queuedMessage.messageId, () =>
@@ -1467,8 +1468,8 @@ export function createThreadOutboxDelivery(): {
         }
         // A send that started finishes, even when its thread leaves the queue meanwhile; only
         // its wait on a shared upload stops early.
-        beginDispatchingQueuedMessage(step.messageId);
-        const sent = yield* step.run.pipe(
+        const sent = yield* Effect.sync(() => beginDispatchingQueuedMessage(step.messageId)).pipe(
+          Effect.andThen(step.run),
           Effect.as(true),
           Effect.catchTags({ DeliveryRetry: () => Effect.succeed(false) }),
           // A send that throws backs off like any failure, not straight back into the send.

@@ -60,34 +60,34 @@ export function createSavedThreadFolders(
     return {
       ...command,
       run: (registry, target) =>
-        Effect.suspend(() => {
-          const pending = pendingAtom(target.environmentId);
-          const source = sourceAtom(target.environmentId);
-          const change = (folders: SavedFolders) => apply(folders, target.input);
-          const seen: SavedFolders[] = [registry.get(source)];
-          let replied = false;
-          const finish = () => {
-            unsubscribe();
-            registry.update(pending, (current) => current.filter((item) => item !== change));
-          };
-          const unsubscribe = registry.subscribe(source, (folders) => {
-            if (replied) finish();
-            else seen.push(folders);
-          });
-          registry.update(pending, (current) => [...current, change]);
-          return command.run(registry, target).pipe(
-            Effect.onExit((exit) =>
-              Effect.sync(() => {
-                if (Exit.isFailure(exit)) {
-                  finish();
-                  return;
-                }
-                replied = true;
-                if (seen.some((folders) => sameFolders(folders, exit.value.folders))) finish();
-              }),
-            ),
-          );
-        }),
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const pending = pendingAtom(target.environmentId);
+            const source = sourceAtom(target.environmentId);
+            const change = (folders: SavedFolders) => apply(folders, target.input);
+            const seen: SavedFolders[] = [registry.get(source)];
+            let replied = false;
+            const finish = () => {
+              unsubscribe();
+              registry.update(pending, (current) => current.filter((item) => item !== change));
+            };
+            const unsubscribe = registry.subscribe(source, (folders) => {
+              if (replied) finish();
+              else seen.push(folders);
+            });
+            registry.update(pending, (current) => [...current, change]);
+            return (exit: Exit.Exit<A, E>) => {
+              if (Exit.isFailure(exit)) {
+                finish();
+                return;
+              }
+              replied = true;
+              if (seen.some((folders) => sameFolders(folders, exit.value.folders))) finish();
+            };
+          }),
+          () => command.run(registry, target),
+          (settle, exit) => Effect.sync(() => settle(exit)),
+        ),
     };
   }
 

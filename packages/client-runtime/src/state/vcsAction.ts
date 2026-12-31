@@ -527,15 +527,6 @@ export function createVcsActionManager<R, E>(
           });
         }
         const transportActionId = createVcsActionTransportId(target, input.actionId);
-        registry.set(
-          stateAtom,
-          beginVcsActionState({
-            operation: "run_change_request",
-            label: RUN_ACTION_LABEL,
-            actionId: input.actionId,
-          }),
-        );
-
         const rpcInput: GitRunStackedActionInput = {
           actionId: transportActionId,
           cwd: target.cwd,
@@ -552,7 +543,17 @@ export function createVcsActionManager<R, E>(
             registry.set(stateAtom, EMPTY_VCS_ACTION_STATE);
           }
         });
-        return yield* consumeVcsActionProgress(
+        const begin = Effect.sync(() =>
+          registry.set(
+            stateAtom,
+            beginVcsActionState({
+              operation: "run_change_request",
+              label: RUN_ACTION_LABEL,
+              actionId: input.actionId,
+            }),
+          ),
+        );
+        const action = consumeVcsActionProgress(
           runStreamInEnvironment(
             target.environmentId,
             runStreamGuarded(WS_METHODS.gitRunStackedAction, rpcInput),
@@ -579,7 +580,9 @@ export function createVcsActionManager<R, E>(
                 }
               }),
           },
-        ).pipe(
+        );
+        return yield* begin.pipe(
+          Effect.andThen(action),
           Effect.provideService(RpcPermissionGuard, {
             authorize: (id, method, payload) =>
               createCommandPermissions(runtime, method).authorize(registry, id, payload),

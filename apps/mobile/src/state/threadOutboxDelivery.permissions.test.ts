@@ -725,6 +725,32 @@ describe("queued delivery timing", () => {
     expect(state.start).toHaveBeenCalledTimes(2);
   });
 
+  it("clears the sending mark when the message is removed as the mark shows", async () => {
+    // The fiber waits for access first, so the removal interrupts one that is already running.
+    await state.manager.enqueue(message());
+    startDelivery();
+    const shown: Array<ReadonlyArray<string>> = [];
+    const removed = Promise.withResolvers<void>();
+    const nextSent = Promise.withResolvers<void>();
+    const release = appAtomRegistry.subscribe(dispatchingQueuedMessageIdsAtom, (ids) => {
+      shown.push(Object.keys(ids));
+      if (shown.length > 1) return;
+      appAtomRegistry.set(state.manager.queuedMessagesByThreadKeyAtom, {});
+      removed.resolve();
+    });
+    setOperateGrant("secondary", true);
+    await removed.promise;
+    state.start.mockImplementationOnce(async () => {
+      nextSent.resolve();
+      return AsyncResult.success({});
+    });
+    await state.manager.enqueue(
+      message({ messageId: MessageId.make("next"), commandId: CommandId.make("next-command") }),
+    );
+    await nextSent.promise.finally(release);
+    expect(shown).toEqual([["message"], [], ["next"]]);
+  });
+
   it("sends another thread's message while one thread's send is still running", async () => {
     setOperateGrant("secondary", true);
     const other = { ...state.thread, id: "other" };

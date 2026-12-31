@@ -1414,14 +1414,14 @@ export function createServerEnvironmentAtoms<R, E>(
         targetVersion;
       let currentStage: ServerUpdateStage = "downloading";
       let desktopCommitLostTransport = false;
-      atomRegistry.set(stateAtom, {
-        status: "running",
-        stage: currentStage,
-        fromVersion,
-        targetVersion,
-      });
 
       return Effect.gen(function* () {
+        atomRegistry.set(stateAtom, {
+          status: "running",
+          stage: currentStage,
+          fromVersion,
+          targetVersion,
+        });
         const environmentRegistry = yield* EnvironmentRegistry.EnvironmentRegistry;
         const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
         const startupReports = Option.match(httpClient, {
