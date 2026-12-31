@@ -195,7 +195,9 @@ for (const [history, expected] of [
       const {
         LANDING_REVIEW_PROGRAM,
       } = require("../../apps/server/src/peer/landingReviewProgram.ts");
-      const { cwd, git, head, base, landed, mover, commit, source } = await unconfirmedCopy(t);
+      const repo = history === "used" ? await unconfirmedCopy(t) : await setupReviewedStack(t);
+      const { cwd, git, head, base, landed, commit, source } = repo;
+      const mover = repo.mover ?? repo.clone("publisher");
       const locator = await reviewLocator(cwd, head, base);
       assert.equal(locator.head, head);
       if (history === "used") {
@@ -217,7 +219,10 @@ for (const [history, expected] of [
       }
       commit(mover, "newer.txt");
       const oldMain = git(mover, "rev-parse", "HEAD");
-      const request = { ...locator, oldMain, newMain: head };
+      assert.throws(() => git(cwd, "rev-parse", "--verify", "--quiet", oldMain + "^{commit}"));
+      git(mover, "fetch", "-q", cwd, head);
+      git(mover, "cherry-pick", base + ".." + head);
+      const request = { ...locator, oldMain, newMain: git(mover, "rev-parse", "HEAD") };
       const decision = spawnSync(
         process.execPath,
         ["--input-type=module", "-e", LANDING_REVIEW_PROGRAM],
@@ -240,6 +245,10 @@ test("AB#23400: a pruned unpublished copy leaves the review usable", POSIX_ONLY,
   const tree = git(cwd, "rev-parse", "HEAD^{tree}");
   const proposed = git(cwd, "commit-tree", tree, "-p", base, "-m", "Unpublished copy");
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "invalid");
+  const invalid = await land({ cwd, remote: "origin", check: () => assert.fail("invalid marker") });
+  assert.equal(invalid.status, "review-failed");
+  assert.deepEqual(readMainPushes(), []);
   fs.writeFileSync(file, proposed);
   git(cwd, "prune", "--expire=now");
   assert.throws(() => git(cwd, "rev-parse", "--verify", "--quiet", proposed + "^{commit}"));
@@ -285,6 +294,7 @@ for (const offload of [true, false]) {
       assert.deepEqual(readMainPushes(), before);
       assert.equal(git(origin, "rev-parse", "main"), reverted);
       assert.equal(result.status, "review-failed");
+      assert.equal(git(cwd, "rev-parse", "HEAD"), head);
       if (offload) assert.equal(result.reason, "review already used on main");
     },
   );

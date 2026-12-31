@@ -1251,9 +1251,20 @@ function proposedCarryLanded(cwd, reviewedCommit, main) {
   const file = proposedCarryFile(cwd, reviewedCommit);
   if (!fs.statSync(file, { throwIfNoEntry: false })) return false;
   const copy = fs.readFileSync(file, "utf8").trim();
-  if (!OBJECT_ID.test(copy)) throw new Error("Invalid proposed landing commit.");
+  if (!OBJECT_ID.test(copy)) throw new Error("Invalid proposed landing commit");
+  // An unpublished copy can become unreachable and be pruned. Git distinguishes
+  // a missing commit (quiet verification exits 1) from a failed history lookup.
+  const known = git(
+    cwd,
+    ["rev-parse", "--verify", "--quiet", "--end-of-options", copy + "^{commit}"],
+    {
+      allowFailure: true,
+    },
+  );
+  if (known.status === 1 && !known.stderr) return false;
+  if (!known.ok) throw new Error("Cannot resolve the proposed landing commit");
   const held = git(cwd, ["merge-base", "--is-ancestor", copy, main], { allowFailure: true });
-  if (!held.ok && held.status !== 1) throw new Error("Cannot check the proposed landing on main.");
+  if (!held.ok && held.status !== 1) throw new Error("Cannot check the proposed landing on main");
   return held.ok;
 }
 
@@ -3012,7 +3023,7 @@ async function rebaseOnto(
         report(`renumbered ${registry.label} ${from} -> ${id}`);
     }
     // Before the ref cleanup below, which can wait out a lock: a stop during that wait must find the head recorded.
-    onRebasedHead(git(cwd, ["rev-parse", "HEAD"]).stdout);
+    onRebasedHead(git(cwd, ["rev-parse", "HEAD"]).stdout, base, tip);
   } finally {
     await dropRebaseRefs(cwd);
   }
@@ -5078,6 +5089,15 @@ async function runLanding(
     record.note({ reviewedCommit: error.result.reviewedCommit });
     return error.result;
   };
+  const onRebasedHead = (head, base, original) => {
+    // landedAlready ruled out an existing copy. Git may still drop all the old
+    // cherry-picks after a revert. Relaunching at main would report a false success.
+    if (head === base) {
+      git(cwd, ["reset", "--keep", "--quiet", original]);
+      throw new ReviewRefused(base, original, null, "rebase dropped the entire change");
+    }
+    recordRemoteRebase(head);
+  };
   const attemptLanding = async (attemptRebased) => {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -5099,7 +5119,7 @@ async function runLanding(
       const refusal = remoteReviewInput()?.reason;
       if (refusal) return reviewFailure(new ReviewRefused(checked, tip, null, refusal));
       await record.time("rebase", () =>
-        rebaseOnto(cwd, checked, { remote, report, mainCallMs, onRebasedHead: recordRemoteRebase }),
+        rebaseOnto(cwd, checked, { remote, report, mainCallMs, onRebasedHead }),
       );
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
@@ -5162,7 +5182,7 @@ async function runLanding(
             remote,
             report,
             mainCallMs,
-            onRebasedHead: recordRemoteRebase,
+            onRebasedHead,
           }),
         );
         tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
@@ -5248,7 +5268,7 @@ async function runLanding(
                 remote,
                 report,
                 mainCallMs,
-                onRebasedHead: recordRemoteRebase,
+                onRebasedHead,
               }),
             );
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
@@ -5681,7 +5701,7 @@ async function runLanding(
                   report,
                   progress,
                   mainCallMs,
-                  onRebasedHead: recordRemoteRebase,
+                  onRebasedHead,
                 }),
               );
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
@@ -6007,7 +6027,7 @@ async function runLanding(
   try {
     let attemptRebased = rebased;
     for (;;) {
-      const outcome = await attemptLanding(attemptRebased);
+      const outcome = await attemptLanding(attemptRebased).catch(reviewFailure);
       if (outcome.status !== "sync-lease") return outcome;
       if (
         outcome.releaseConfirmed === false ||
