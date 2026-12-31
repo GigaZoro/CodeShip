@@ -1252,18 +1252,17 @@ function proposedCarryLanded(cwd, reviewedCommit, main) {
   if (!fs.statSync(file, { throwIfNoEntry: false })) return false;
   const copy = fs.readFileSync(file, "utf8").trim();
   if (!OBJECT_ID.test(copy)) throw new Error("Invalid proposed landing commit");
-  // An unpublished copy can become unreachable and be pruned. Git distinguishes
-  // a missing commit (quiet verification exits 1) from a failed history lookup.
+  // A pruned, unpublished copy is absent from the remote too. A lazy fetch
+  // would turn Git's quiet missing-object result into a transport error.
+  const local = { allowFailure: true, localRead: true };
   const known = git(
     cwd,
     ["rev-parse", "--verify", "--quiet", "--end-of-options", copy + "^{commit}"],
-    {
-      allowFailure: true,
-    },
+    local,
   );
   if (known.status === 1 && !known.stderr) return false;
   if (!known.ok) throw new Error("Cannot resolve the proposed landing commit");
-  const held = git(cwd, ["merge-base", "--is-ancestor", copy, main], { allowFailure: true });
+  const held = git(cwd, ["merge-base", "--is-ancestor", copy, main], local);
   if (!held.ok && held.status !== 1) throw new Error("Cannot check the proposed landing on main");
   return held.ok;
 }
@@ -5066,7 +5065,12 @@ async function runLanding(
     // cherry-picks after a revert. Relaunching at main would report a false success.
     if (head === base) {
       git(cwd, ["reset", "--keep", "--quiet", original]);
-      throw new ReviewRefused(base, original, null, "rebase dropped the entire change");
+      throw new ReviewRefused(
+        base,
+        original,
+        null,
+        "rebase dropped the entire change and it may have already landed",
+      );
     }
     recordRemoteRebase(head);
   };
