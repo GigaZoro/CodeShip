@@ -22,14 +22,16 @@ const vitePlusTestDefaults = {
 
 /** Tests that need the machine's own bash, and tests that check:changed runs for a module that
  * starts one: on macOS the file tracker runs every bash and sh as Vite+'s bundled Oils osh, which
- * refuses the flags that scripts/machine-bash-tests.test.ts looks for. That test names one missing
- * here, itself included. */
+ * rejects some flags and does not report login mode as bash does. The scan in
+ * scripts/machine-bash-tests.test.ts names missing tests, itself included. */
 export const machineBashTests = [
   "apps/desktop/src/electron/ElectronUpdater.test.ts",
   "apps/desktop/src/updates/DesktopRemoteUpdates.test.ts",
   "apps/desktop/src/updates/DesktopUpdates.test.ts",
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
   "apps/server/src/peer/ThreadIntent.test.ts",
   "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
+  "packages/provider-core/src/server/threadGitTrace.test.ts",
   "packages/ssh/src/tunnel.test.ts",
   "scripts/command-arguments.test.ts",
   "scripts/machine-bash-tests.test.ts",

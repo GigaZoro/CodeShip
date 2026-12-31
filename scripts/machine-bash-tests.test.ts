@@ -9,7 +9,7 @@ import { isTestFile, machineBashTests } from "./lib/cached-tests.ts";
 import type { ImportedPackage } from "./lib/import-targets.ts";
 
 // Any mention counts, comments included: a rule about what is code would have a way around it.
-const MENTION = /--no(?:profile|rc)\b|\bHOLDER_FLAGS\b/g;
+const MENTION = /--no(?:profile|rc)\b|\b(?:HOLDER_FLAGS|login_shell)\b/g;
 const mentions = (text = "") => text.match(MENTION)?.length ?? 0;
 
 // The process holder starts only a bash it has seen take the flags, so the tests that reach it can
@@ -18,7 +18,7 @@ const HOLDER = "packages/shared/src/processGroup.ts";
 const HOLDER_MENTIONS = 5;
 
 /**
- * The tests that name bash's own flags, and those `check:changed` runs for a module that does.
+ * The tests that name bash's own options, and those `check:changed` runs for a module that does.
  * The `node --test` files are left out: no cached group runs them, so they always get the real shell.
  */
 function testsNamingFlags(
@@ -41,7 +41,7 @@ function testsNamingFlags(
   ).vitestTests;
 }
 
-it("keeps every test that starts bash with bash's own flags out of the file tracker", () => {
+it("keeps tests that need bash's own options out of the file tracker", () => {
   const root = NodePath.join(import.meta.dirname, "..");
   const files = new Map(
     checkoutFiles(root, isMachineBashInput).map(({ file, text }) => [file, text]),
@@ -55,14 +55,16 @@ it("keeps every test that starts bash with bash's own flags out of the file trac
   expect(tests).toContain("scripts/scenarios/start-app.test.ts");
   expect(
     tests.filter((file) => !machineBashTests.includes(file)),
-    "On macOS a cached run gives these tests a shell that refuses bash's own flags. Add them to machineBashTests in scripts/lib/cached-tests.ts, or reword a comment that names a flag",
+    "On macOS the file tracker substitutes a shell that lacks these bash options. Add the tests to machineBashTests in scripts/lib/cached-tests.ts, or reword a comment that names an option",
   ).toEqual([]);
 });
 
-it("finds the flags in a test, and in a module that a test reaches", () => {
+it("finds bash options in a test and in a module that a test reaches", () => {
   const files = {
     "a/own.test.js": 'spawn("bash", ["--norc"]);',
     "a/comment.test.ts": "/* why */ spawn(bash, [...HOLDER_FLAGS]);",
+    "a/login.test.ts": 'const profile = "if shopt -q login_shell; then exit; fi";',
+    "a/config.test.ts": "const config = { allow_login_shell: true };",
     "a/other.test.ts": 'spawn("bash", ["-c", "--no-color"]);',
     "a/shell.ts": 'spawn("bash", ["--noprofile"]);',
     "a/relative.test.ts": 'import { run } from "./shell.ts";',
@@ -85,6 +87,7 @@ it("finds the flags in a test, and in a module that a test reaches", () => {
   const packages = [{ name: "@t3tools/a", dir: "a", exports: { "./run": "./shell.ts" } }];
   expect(testsNamingFlags(new Map(Object.entries(files)), packages).toSorted()).toEqual([
     "a/comment.test.ts",
+    "a/login.test.ts",
     "a/own.test.js",
     "a/package.test.ts",
     "a/program.report.test.ts",
