@@ -27,7 +27,7 @@ import {
   pendingGuestMessageCount,
   type ThreadGuestShare,
 } from "@t3tools/contracts/guestShare";
-import { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import { AutoRouteConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   applyOrchestrationV2ThreadVisit,
   AUTH_REFRESH_FAILED_FAILURE_CODE,
@@ -360,7 +360,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunStopRequested?: boolean | undefined;
   readonly scheduledFallbacks?: ScheduledRunFallbacks;
   /** What the limited Auto run's task asked Auto for (`getAutoRoutingConstraints`). */
-  readonly routingConstraints?: AutoRoutingConstraints;
+  readonly routingConstraints?: AutoRouteConstraints;
   /**
    * Set when the provider holds the running attempt until the usage limit resets, instead of
    * stopping it. The thread then reads as running.
@@ -1100,13 +1100,13 @@ export interface ProjectionStoreV2Shape {
     readonly threadId?: ThreadId;
   }) => Effect.Effect<ReadonlyArray<ProjectionLimitRecoveryCandidate>, ProjectionStoreV2Error>;
   /**
-   * What the task behind an Auto thread asked Auto for: the constraints `runId` was routed with,
-   * else those of the thread's first run, since later turns of the same work record none.
+   * What an Auto thread's work needs: the constraints `runId` was routed with, else those of the
+   * last run a person's message raised, else those of the first run. Other later turns record none.
    */
   readonly getAutoRoutingConstraints: (
     threadId: ThreadId,
     runId?: RunId,
-  ) => Effect.Effect<AutoRoutingConstraints | undefined, ProjectionStoreV2Error>;
+  ) => Effect.Effect<AutoRouteConstraints | undefined, ProjectionStoreV2Error>;
   /** The saved fallbacks of the scheduled run `runId` belongs to; undefined when it has none. */
   readonly getScheduledRunFallbacks: (
     threadId: ThreadId,
@@ -2437,7 +2437,7 @@ const decodeFallbackModelSelectionsOption = Schema.decodeUnknownOption(
 );
 
 const decodeAutoRoutingConstraintsOption = Schema.decodeUnknownOption(
-  Schema.fromJsonString(AutoRoutingConstraints),
+  Schema.fromJsonString(AutoRouteConstraints),
 );
 
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
@@ -6532,9 +6532,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AS routing_constraints_json
           FROM orchestration_v2_projection_runs
           WHERE thread_id = ${threadId}
-            AND (ordinal = 1 OR run_id = ${runId ?? null})
+            AND (ordinal = 1 OR run_id = ${runId ?? null}
+              -- A raise applies to the chat once its run starts, as latestExecutedRun decides it.
+              OR (json_extract(payload_json, '$.autoRoute.routingConstraints.turnTier') IS NOT NULL
+                AND status <> 'queued'
+                AND NOT (status = 'cancelled'
+                  AND json_extract(payload_json, '$.startedAt') IS NULL)))
             AND routing_constraints_json IS NOT NULL
-          ORDER BY ordinal DESC
+          ORDER BY run_id IS ${runId ?? null} DESC, ordinal DESC
           LIMIT 1
         `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
         if (row === undefined) return undefined;
