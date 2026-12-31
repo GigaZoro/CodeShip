@@ -1,5 +1,6 @@
 import type {
   DetectedManualStepEntry,
+  ManualStepClass,
   ManualStepsView,
   MemoryStarvationEntry,
 } from "@t3tools/client-runtime/state/manualSteps";
@@ -41,6 +42,8 @@ const state = vi.hoisted(() => ({
   lift: (_ids: ReadonlyArray<string>) => {},
   /** A blocker the server starts listing later. */
   add: (_entry: DetectedManualStepEntry) => {},
+  /** Titles of the chats this client knows, by thread id. */
+  chats: new Map<string, string>(),
 }));
 
 // The server answers each retry by lifting the hold, as it does for a real account.
@@ -74,6 +77,12 @@ vi.mock("../../state/server", async (importOriginal) => {
     },
   };
 });
+
+vi.mock("../../state/entities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/entities")>()),
+  useThreadTitle: (ref: { threadId: string } | null) =>
+    ref === null ? null : (state.chats.get(ref.threadId) ?? null),
+}));
 
 // The walk itself is real. Its MCP step reads the server's answer, which here says it worked.
 vi.mock("../../state/query", async (importOriginal) => ({
@@ -130,14 +139,25 @@ const starvation = (machine: string): MemoryStarvationEntry => ({
   holder: { name: "fseventsd", pid: 282, bytes: 9907 * 1024 ** 2 },
 });
 
+const manualStep = (title: string): ManualStep => ({
+  threadId: title,
+  title,
+  step: title,
+  kind: "hands-on",
+  machine: "Mac",
+  updatedAt: "2026-12-20T09:00:00.000Z",
+  url: "https://thread.page",
+});
+
 const view = (
   detectedEntries: ReadonlyArray<DetectedManualStepEntry>,
   steps: ReadonlyArray<ManualStep>,
+  classes: ReadonlyArray<ManualStepClass> = [],
 ): ManualStepsView => ({
   status: "listed",
   groups: [{ machine: "Mac", steps, detected: detectedEntries }],
-  classes: [],
-  count: detectedEntries.length + steps.length,
+  classes,
+  count: detectedEntries.length + steps.length + classes.length,
   reviewEnvironmentId: null,
   chatHosts: [],
   readFailures: [],
@@ -149,6 +169,7 @@ function Harness(props: {
   readonly detected?: ReadonlyArray<DetectedManualStepEntry>;
   readonly holds?: ReadonlyArray<OperatorUsageHold>;
   readonly starvations?: ReadonlyArray<MemoryStarvationEntry>;
+  readonly classes?: ReadonlyArray<ManualStepClass>;
   /** Shows the group inside a Needs you box as short as a small window makes it. */
   readonly box?: {
     readonly waiting: readonly string[];
@@ -161,7 +182,7 @@ function Harness(props: {
   const [signIns, setSignIns] = useState(props.detected ?? []);
   const selection = selectOperatorBlockers({
     threads: [],
-    manualSteps: view(signIns, []),
+    manualSteps: view(signIns, [], props.classes),
     memoryStarvations: props.starvations ?? [],
     usageHolds: holds,
     canRetryHold: () => true,
@@ -356,6 +377,88 @@ it("collapses to three rows, and and-more lists the rest in place with their act
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
   await expect.element(screen.getByText("a Mac", { exact: true })).not.toBeVisible();
+});
+
+const chatStep = (threadId: string, overrides: Partial<ManualStep> = {}): ManualStep => ({
+  ...manualStep(threadId),
+  classKey: "sign-in",
+  ...overrides,
+});
+
+/** Three steps of one cause; the oldest is the one a chat on the VPS waits for. */
+const signInClass: ManualStepClass = {
+  classKey: "sign-in",
+  kind: "hands-on",
+  machines: ["Luffy-VPS", "Mac"],
+  steps: [
+    chatStep("Sign in to Codex"),
+    chatStep("Sign in to Cursor"),
+    chatStep("Sign in to Claude", {
+      machine: "Luffy-VPS",
+      updatedAt: "2026-12-19T09:00:00.000Z",
+      chat: { environmentId, threadId: "chat-1" as ThreadId },
+    }),
+  ],
+};
+
+const holdsOnFourMachines = ["Desktop", "Laptop", "Mac", "VPS"].map((machine) => ({
+  ...hold("claude"),
+  environmentId: `environment-${machine}` as EnvironmentId,
+  machine,
+}));
+
+// regression: AB#23551 the box showed three of four held accounts, and "Sign in, 3 steps" behind them.
+it("beside four held accounts names a step's machine and its waiting chat", async () => {
+  state.chats = new Map([["chat-1", "Fix the nightly run"]]);
+  await using screen = await render(
+    <Harness holds={holdsOnFourMachines} classes={[signInClass]} />,
+    { router: "/" },
+  );
+  expect(systemRows().map((row) => row.getAttribute("data-ui-usage"))).toEqual([
+    "system-blocker:usage-hold",
+    "system-blocker:usage-hold",
+    "system-blocker:manual-step",
+  ]);
+  const row = screen.getByRole("listitem").filter({ hasText: "3 steps" });
+  await expect.element(row.getByText("Luffy-VPS, Mac")).toBeVisible();
+  await expect.element(row.getByText("3 steps · Sign in to Claude")).toBeVisible();
+  await expect
+    .element(row.getByRole("link", { name: "Open manual step: Sign in to Claude" }))
+    .toHaveAttribute("href", "/manual-steps?step=Sign+in+to+Claude");
+  await expect
+    .element(row.getByRole("link", { name: "Open chat: Fix the nightly run" }))
+    .toHaveAttribute("href", "/environment-mac/chat-1");
+  expect(await axeViolations(screen.container)).toEqual([]);
+  const inView = systemRows().map((element) => element.textContent);
+  await screen.getByRole("button", { name: "and 2 more" }).click();
+  expect(systemRows()).toHaveLength(5);
+  // The rest joins below, so no row moves away from the pointer.
+  expect(
+    systemRows()
+      .slice(0, 3)
+      .map((element) => element.textContent),
+  ).toEqual(inView);
+});
+
+// regression: AB#23551 one expired login among five machines did not say where to sign in.
+it.each([
+  { kind: "login-expired" as const, action: /^Sign in to .* again \(Luffy-VPS\)$/ },
+  { kind: "mcp-needs-auth" as const, action: /^Sign in to linear for .* \(Luffy-VPS\)$/ },
+])("a lone $kind row and its button name the machine", async ({ kind, action }) => {
+  const entry = detected(kind, "claude", "linear");
+  await using screen = await render(
+    <Harness detected={[{ ...entry, step: { ...entry.step, machine: "Luffy-VPS" } }]} />,
+    { router: "/" },
+  );
+  await expect.element(screen.getByText(/^Luffy-VPS: /)).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: action })).toBeVisible();
+});
+
+it("offers no chat link while this client does not know the chat", async () => {
+  state.chats = new Map();
+  await using screen = await render(<Harness classes={[signInClass]} />, { router: "/" });
+  await expect.element(screen.getByText("3 steps · Sign in to Claude")).toBeVisible();
+  expect(screen.getByRole("link", { name: /^Open chat/ }).query()).toBeNull();
 });
 
 it("a short box keeps its threads in view and its system rows apart", async () => {
@@ -612,16 +715,6 @@ const repairGroups = (count: number) =>
     threads: [{ id: `repair-${index}` as ThreadId, title: `Repair ${index}`, environmentId }],
   }));
 
-const manualStep = (title: string): ManualStep => ({
-  threadId: title,
-  title,
-  step: title,
-  kind: "hands-on",
-  machine: "Mac",
-  updatedAt: "2026-12-20T09:00:00.000Z",
-  url: "https://thread.page",
-});
-
 /**
  * The box in the chat's details column, which caps it at 40% of the chat's height, or in a tight
  * 240px host to exercise its layout floors.
@@ -636,6 +729,7 @@ async function renderShortBox(props: {
   /** Puts an account that checks API credit first, so its row carries the cost note. */
   readonly apiCreditAccount?: string;
   readonly steps?: ReadonlyArray<ManualStep>;
+  readonly classes?: ReadonlyArray<ManualStepClass>;
   readonly whileAway?: WhileAwaySummary;
   /** Failures automation gave up on, each its own cause with one chat. */
   readonly repairs?: number;
@@ -644,13 +738,14 @@ async function renderShortBox(props: {
   const selection = selectOperatorBlockers({
     threads: [],
     manualSteps:
-      props.steps === undefined && props.signIns === undefined
+      props.steps === undefined && props.classes === undefined && props.signIns === undefined
         ? null
         : view(
             numbered("account", props.signIns ?? 0).map((account) =>
               detected("login-expired", account),
             ),
             props.steps ?? [],
+            props.classes,
           ),
     memoryStarvations: [],
     usageHolds: Array.from({ length: props.holds }, (_, index) =>
@@ -806,6 +901,27 @@ it.each([
     expectNoNestedScrolling();
   },
 );
+
+it.each([
+  { host: "the details column", width: undefined },
+  { host: "the narrowest sidebar", width: 190 },
+])("in a very short box at $host shows a whole row of steps with both links", async ({ width }) => {
+  state.chats = new Map([["chat-1", "Fix the nightly run"]]);
+  await using screen = await renderShortBox({
+    height: 250,
+    width,
+    answers: ["First", "Second"],
+    holds: 0,
+    classes: [signInClass],
+  });
+  const [row] = systemRows();
+  expect(whollyInside(row!, restScroller())).toBe(true);
+  for (const link of screen.getByRole("link", { name: /^Open/ }).elements()) {
+    expect(whollyInside(link, row!)).toBe(true);
+  }
+  expectWholeSystemRows();
+  expectNoNestedScrolling();
+});
 
 // regression: AB#14028 a taller row that became the first kept the scroller at the old row's floor.
 it("in a short box makes room for System items' new first row when it is taller", async () => {

@@ -3,6 +3,7 @@ import type {
   EnvironmentId,
   ManualStep,
   ProviderInstanceId,
+  ThreadId,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -69,10 +70,11 @@ const hold = (
     readonly apiCredit?: boolean;
     readonly chargeStopped?: boolean;
     readonly environmentId?: EnvironmentId;
+    readonly machine?: string;
   } = {},
 ): OperatorUsageHold => ({
   environmentId: options.environmentId ?? environmentId,
-  machine: "Mac",
+  machine: options.machine ?? "Mac",
   instanceId: instanceId as ProviderInstanceId,
   accountName: instanceId,
   hold: {
@@ -81,6 +83,13 @@ const hold = (
     ...(options.chargeStopped ? { chargeStopped: true } : {}),
   },
 });
+
+const linkedChat = { environmentId, threadId: "chat-1" as ThreadId };
+
+/** One account held on each of four machines, which is more than the box shows. */
+const holdsOnFourMachines = ["Desktop", "Laptop", "Mac", "VPS"].map((machine) =>
+  hold("claudeAgent", { environmentId: `environment-${machine}` as EnvironmentId, machine }),
+);
 
 const starved = (machine: string): MemoryStarvationEntry => ({
   environmentId: `environment-${machine}` as EnvironmentId,
@@ -162,7 +171,7 @@ describe("selectOperatorBlockers", () => {
     );
   });
 
-  it("ranks sign-ins, MCP, memory-starved machines, holds, then manual steps, money first", () => {
+  it("ranks sign-ins, MCP, memory-starved machines, holds, then manual steps, the top one in the last shown row", () => {
     const selection = select({
       manualSteps: listed({
         detected: [detected("mcp-needs-auth", "b", "linear"), detected("login-expired", "a")],
@@ -177,17 +186,17 @@ describe("selectOperatorBlockers", () => {
     expect(selection.blockers.map((blocker) => blocker.kind)).toEqual([
       "provider-sign-in",
       "mcp-sign-in",
+      "manual-step",
       "memory-starved",
       "memory-starved",
       "usage-hold",
       "manual-step",
-      "manual-step",
     ]);
     expect(selection.blockers.map((blocker) => blocker.key).slice(2)).toEqual([
+      "manual-step:money",
       "memory-starved:environment-Mac",
       "memory-starved:environment-VPS",
       "usage-hold:environment-mac:codex",
-      "manual-step:money",
       "manual-step:hands",
     ]);
   });
@@ -247,6 +256,103 @@ describe("selectOperatorBlockers", () => {
     });
     expect(three.visible).toHaveLength(3);
     expect(three.hidden).toBe(0);
+  });
+
+  // regression: AB#23551 four held accounts put every manual step behind "and N more".
+  it("keeps the most urgent manual step in view when usage holds fill the rows", () => {
+    const steps = [
+      manualStep("newest", { classKey: "sign-in", updatedAt: "2026-12-06T12:00:00.000Z" }),
+      manualStep("older", { classKey: "sign-in", updatedAt: "2026-12-06T11:00:00.000Z" }),
+      manualStep("waiting-chat", {
+        classKey: "sign-in",
+        machine: "Luffy-VPS",
+        updatedAt: "2026-12-06T08:00:00.000Z",
+        chat: linkedChat,
+      }),
+    ];
+    const selection = select({
+      manualSteps: listed({
+        classes: [{ classKey: "sign-in", kind: "hands-on", steps, machines: ["Luffy-VPS", "Mac"] }],
+      }),
+      usageHolds: holdsOnFourMachines,
+    });
+    // The step keeps its place in the full list, so "and N more" does not move it.
+    expect(selection.blockers.map((blocker) => blocker.key)).toEqual([
+      "usage-hold:environment-Desktop:claudeAgent",
+      "usage-hold:environment-Laptop:claudeAgent",
+      "manual-class:sign-in",
+      "usage-hold:environment-Mac:claudeAgent",
+      "usage-hold:environment-VPS:claudeAgent",
+    ]);
+    expect(selection.visible).toEqual(selection.blockers.slice(0, MAX_VISIBLE_OPERATOR_BLOCKERS));
+    expect(selection.hidden).toBe(2);
+    expect(selection.visible[2]).toMatchObject({
+      lead: { threadId: "waiting-chat" },
+      machines: ["Luffy-VPS", "Mac"],
+    });
+  });
+
+  it("moves only the most urgent manual step, and only when none is in view already", () => {
+    const kinds = (holds: number, steps: number) =>
+      select({
+        manualSteps: listed({
+          steps: Array.from({ length: steps }, (_, index) => manualStep(`step-${index}`)),
+        }),
+        usageHolds: holdsOnFourMachines.slice(0, holds),
+      }).blockers.map((blocker) => (blocker.kind === "manual-step" ? blocker.key : blocker.kind));
+    expect(kinds(2, 2)).toEqual([
+      "usage-hold",
+      "usage-hold",
+      "manual-step:step-0",
+      "manual-step:step-1",
+    ]);
+    expect(kinds(3, 2)).toEqual([
+      "usage-hold",
+      "usage-hold",
+      "manual-step:step-0",
+      "usage-hold",
+      "manual-step:step-1",
+    ]);
+    expect(kinds(4, 0)).toEqual(["usage-hold", "usage-hold", "usage-hold", "usage-hold"]);
+  });
+
+  it("ranks manual steps by money, then a chat that waits on them, then the newest", () => {
+    const money = manualStep("money", {
+      classKey: "sign-in",
+      kind: "needs-you",
+      machine: "VPS",
+      updatedAt: "2026-12-06T07:00:00.000Z",
+    });
+    const chat = manualStep("chat", { chat: linkedChat, updatedAt: "2026-12-06T08:00:00.000Z" });
+    const classChat = { ...chat, threadId: "class-chat", classKey: "sign-in" };
+    const selection = select({
+      manualSteps: listed({
+        steps: [
+          manualStep("old", { updatedAt: "2026-12-06T09:00:00.000Z" }),
+          manualStep("new", { updatedAt: "2026-12-06T10:00:00.000Z" }),
+          chat,
+        ],
+        classes: [
+          {
+            classKey: "sign-in",
+            kind: "needs-you",
+            steps: [classChat, money],
+            machines: ["Mac", "VPS"],
+          },
+        ],
+      }),
+    });
+    expect(selection.blockers.map((blocker) => blocker.key)).toEqual([
+      "manual-class:sign-in",
+      "manual-step:chat",
+      "manual-step:new",
+      "manual-step:old",
+    ]);
+    // The lead's machine comes first, so the row's text and its links name the same step.
+    expect(selection.blockers[0]).toMatchObject({
+      lead: { threadId: "money" },
+      machines: ["VPS", "Mac"],
+    });
   });
 
   it("offers a batch for a resolvable kind with two or more blockers, not for manual steps", () => {

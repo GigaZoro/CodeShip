@@ -174,6 +174,10 @@ On web and desktop the rail's **Threads** count also includes money decisions wa
 Things that stop agents until you act appear in a **System items** group in **Needs you**,
 below the approvals and above **Finished, not seen**: an expired provider sign-in, an MCP server that needs sign-in, a machine whose memory has refused
 every scheduled run for an hour, an account on a usage hold, and Manual steps. It shows three rows; **and N more** lists the rest in place.
+One of the three is always your most urgent manual step, however many accounts are on hold: money
+decisions first, then steps a chat waits for, then the newest. Steps with the same cause share a row,
+which names their machines and the most urgent step. **Open** goes to that step, and **Open chat** to
+the chat that waits for it, when the app is connected to that chat's machine.
 Each row resolves in place with **Sign in** or **Try again**, and two or more of one kind offer a
 single action for all of them, except API-credit accounts, whose **Check** can bill: those always
 need their own click, and say so beside the button. A machine short of memory clears once a

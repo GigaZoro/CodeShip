@@ -62,8 +62,11 @@ export type OperatorBlocker =
       readonly key: string;
       /** A class of steps that share a root cause counts once, as on the Manual steps page. */
       readonly steps: ReadonlyArray<ManualStep>;
+      /** The most urgent of the steps, which the row names and links to. */
+      readonly lead: ManualStep;
+      /** Where the steps wait, the lead's machine first. */
+      readonly machines: ReadonlyArray<string>;
       readonly label: string;
-      readonly moneyDecision: boolean;
     };
 
 /** Threads waiting on the user, already in the Needs you order (AB#7844). */
@@ -98,11 +101,11 @@ export interface OperatorBlockerSelection<Thread> {
 
 type ManualStepBlocker = Extract<OperatorBlocker, { kind: "manual-step" }>;
 
-/** Money decisions first, then the most recently updated, as the Manual steps page orders them. */
-const byManualUrgency = (left: ManualStepBlocker, right: ManualStepBlocker) =>
-  Number(right.moneyDecision) - Number(left.moneyDecision) ||
-  (right.steps[0]?.updatedAt ?? "").localeCompare(left.steps[0]?.updatedAt ?? "") ||
-  left.key.localeCompare(right.key);
+/** Money decisions first, then steps a chat waits for, then the most recently updated. */
+const byStepUrgency = (left: ManualStep, right: ManualStep) =>
+  Number(right.kind === "needs-you") - Number(left.kind === "needs-you") ||
+  Number(right.chat !== undefined) - Number(left.chat !== undefined) ||
+  right.updatedAt.localeCompare(left.updatedAt);
 
 const isSignIn =
   (kind: SignInBlocker["kind"]) =>
@@ -128,23 +131,46 @@ function detectedBlockers(view: Extract<ManualStepsView, { status: "listed" }>) 
 function manualStepBlockers(
   view: Extract<ManualStepsView, { status: "listed" }>,
 ): ReadonlyArray<ManualStepBlocker> {
-  const classes = view.classes.map((entry): ManualStepBlocker => ({
-    kind: "manual-step",
-    key: `manual-class:${entry.classKey}`,
-    steps: entry.steps,
-    label: manualStepClassName(entry.classKey),
-    moneyDecision: entry.kind === "needs-you",
-  }));
+  const classes = view.classes.flatMap((entry): ManualStepBlocker[] => {
+    const [lead] = [...entry.steps].sort(byStepUrgency);
+    if (lead === undefined) return [];
+    return [
+      {
+        kind: "manual-step",
+        key: `manual-class:${entry.classKey}`,
+        steps: entry.steps,
+        lead,
+        machines: [...new Set([lead.machine, ...entry.machines])],
+        label: manualStepClassName(entry.classKey),
+      },
+    ];
+  });
   const steps = view.groups.flatMap((group) =>
     group.steps.map((step): ManualStepBlocker => ({
       kind: "manual-step",
       key: `manual-step:${step.threadId}`,
       steps: [step],
+      lead: step,
+      machines: [step.machine],
       label: step.title,
-      moneyDecision: step.kind === "needs-you",
     })),
   );
-  return [...classes, ...steps].sort(byManualUrgency);
+  return [...classes, ...steps].sort(
+    (left, right) => byStepUrgency(left.lead, right.lead) || left.key.localeCompare(right.key),
+  );
+}
+
+/**
+ * Manual steps rank last, so the most urgent one moves up to the last row the box shows: held
+ * accounts on every machine must not hide them all. It moves in the full list, so "and N more"
+ * adds rows below it and never moves it.
+ */
+function keepStepInView(ranked: ReadonlyArray<OperatorBlocker>): ReadonlyArray<OperatorBlocker> {
+  const lastRow = MAX_VISIBLE_OPERATOR_BLOCKERS - 1;
+  const index = ranked.findIndex((blocker) => blocker.kind === "manual-step");
+  const step = ranked[index];
+  if (step === undefined || index <= lastRow) return ranked;
+  return [...ranked.slice(0, lastRow), step, ...ranked.slice(lastRow).filter((it) => it !== step)];
 }
 
 /**
@@ -182,13 +208,13 @@ export function selectOperatorBlockers<Thread>(input: {
       key: `memory-starved:${starvation.environmentId}`,
       starvation,
     }));
-  const blockers = [
+  const blockers = keepStepInView([
     ...detected.filter((blocker) => blocker.kind === "provider-sign-in"),
     ...detected.filter((blocker) => blocker.kind === "mcp-sign-in"),
     ...starved,
     ...holds,
     ...(listed === null ? [] : manualStepBlockers(listed)),
-  ];
+  ]);
   const candidates = [
     { kind: "provider-sign-in", members: blockers.filter(isSignIn("provider-sign-in")) },
     { kind: "mcp-sign-in", members: blockers.filter(isSignIn("mcp-sign-in")) },

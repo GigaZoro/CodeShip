@@ -26,6 +26,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "~/lib/utils";
+import { useThreadTitle } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
@@ -96,6 +97,26 @@ function HoldRetryButton(props: {
   );
 }
 
+/** Opens the chat that waits for a step; hidden while this client is not connected to its machine. */
+function StepChatLink({ chat }: { readonly chat: ScopedThreadRef }) {
+  const title = useThreadTitle(chat);
+  if (title === null) return null;
+  return (
+    <InlineButton
+      tone="muted"
+      render={
+        <Link
+          to="/$environmentId/$threadId"
+          params={{ environmentId: chat.environmentId, threadId: chat.threadId }}
+        />
+      }
+      aria-label={t("Open chat: {chat}", { chat: title })}
+    >
+      {t("Open chat")}
+    </InlineButton>
+  );
+}
+
 function BlockerRow(props: {
   readonly blocker: OperatorBlocker;
   readonly onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
@@ -116,14 +137,16 @@ function BlockerRow(props: {
     case "provider-sign-in":
     case "mcp-sign-in": {
       const text = detectedStepText(blocker.entry);
+      const { machine } = blocker.entry.step;
       icon = <KeyRoundIcon aria-hidden className="size-3.5 shrink-0 text-destructive-foreground" />;
       title = text.step;
-      detail = text.detail;
+      // Not beside the title, where a long account name would cut it off.
+      detail = `${machine}: ${text.detail}`;
       action = (
         <Button
           size="xs"
           variant="outline"
-          aria-label={text.step}
+          aria-label={`${text.step} (${machine})`}
           onClick={() => props.onSignIn([blocker.entry])}
         >
           {t("Sign in")}
@@ -171,24 +194,29 @@ function BlockerRow(props: {
       break;
     }
     case "manual-step": {
-      const first = blocker.steps[0];
-      if (blocker.moneyDecision) {
+      const { lead, machines, steps } = blocker;
+      if (lead.kind === "needs-you") {
         icon = (
           <CircleDollarSignIcon aria-hidden className="size-3.5 shrink-0 text-warning-foreground" />
         );
       }
       title = blocker.label;
-      detail =
-        blocker.steps.length > 1
-          ? tn(blocker.steps.length, "{count} step", "{count} steps")
-          : (first?.machine ?? "");
+      if (steps.length > 1) {
+        machineName = machines.join(", ");
+        detail = `${tn(steps.length, "{count} step", "{count} steps")} · ${lead.title}`;
+      } else {
+        detail = lead.machine;
+      }
       action = (
-        <InlineButton
-          render={<Link to="/manual-steps" search={first ? { step: first.threadId } : {}} />}
-          aria-label={t("Open manual step: {step}", { step: title })}
-        >
-          {t("Open")}
-        </InlineButton>
+        <span className="flex flex-col items-end gap-2">
+          <InlineButton
+            render={<Link to="/manual-steps" search={{ step: lead.threadId }} />}
+            aria-label={t("Open manual step: {step}", { step: lead.title })}
+          >
+            {t("Open")}
+          </InlineButton>
+          {lead.chat ? <StepChatLink chat={lead.chat} /> : null}
+        </span>
       );
       break;
     }

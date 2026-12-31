@@ -11949,6 +11949,7 @@ const catalog: MessageCatalog = {
   "Open change request": "Відкритий запит на зміну",
   "Open change request #{number} on host": "Відкрити запит на зміни №{number} на хості",
   "Open chat": "Відкрити чат",
+  "Open chat: {chat}": "Відкрити чат: {chat}",
   "Open ChatGPT sign-in": "Відкрити вхід у ChatGPT",
   "Open ChatGPT usage": "Відкрити використання в ChatGPT",
   "Open chatgpt.com/plugins on the web, then + and Add custom MCP server.":
