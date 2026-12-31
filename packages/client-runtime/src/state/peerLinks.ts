@@ -255,7 +255,7 @@ export interface LinkHost {
   readonly links: ReadonlyArray<PeerLinkSummary>;
 }
 
-const pairsThroughLink = (link: PeerLinkSummary, now: DateTime.Utc) =>
+export const pairsThroughLink = (link: PeerLinkSummary, now: DateTime.Utc) =>
   link.access === "full-access" && peerLinkHealth(link, now).kind === "reachable";
 
 const linkThroughRoute = (host: LinkHost, link: PeerLinkSummary): LinkThroughRoute => ({

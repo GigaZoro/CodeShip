@@ -15,7 +15,12 @@ ordinary gets more:
 - For a machine that is offline, when it was last seen and **Reconnect**, or **Switch on** if you
   switched it off. A switched-off machine does not count as needing attention.
 
-The **Machines** page shows the same machines as a table with one row for each:
+The popovers also offer linked machines you haven't added to this app. Choose
+[**Add to this app**](./remote-access.md#link-another-environment) to connect, or dismiss
+the suggestion on this device. You can still add it from **Settings → Machines & access →
+Linked environments**.
+
+The **Machines** page shows your saved machines as a table with one row for each:
 
 | Column             | Shows                                                                                                  |
 | ------------------ | ------------------------------------------------------------------------------------------------------ |

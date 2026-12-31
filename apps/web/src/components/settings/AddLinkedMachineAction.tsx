@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type { AddLinkedMachineRoute } from "@t3tools/client-runtime/link-request";
 import {
   RelayConnectionRegistration,
@@ -7,12 +8,16 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { PeerLinkSummary } from "@t3tools/contracts";
+import { pairsThroughLink } from "@t3tools/client-runtime/state/peerLinks";
+import type { EnvironmentId, PeerLinkSummary } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { useId, useState } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
 import { connectPairing as connectPairingAtom } from "~/connection/onboarding";
 import { t } from "~/i18n";
+import { peerLinkEnvironment } from "~/state/peerLinks";
+import { usePairThroughLink } from "~/state/proofKeyRecovery";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Button } from "../ui/button";
 import {
@@ -24,7 +29,6 @@ import {
   DialogPanel,
   DialogPopup,
   DialogTitle,
-  DialogTrigger,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -45,27 +49,50 @@ const addedToast = (name: string) =>
     description: t("It now shows in the machine list and reconnects on app startup."),
   });
 
-/**
- * Puts a machine that is linked for agents into this app's machine list. The click is the
- * user's confirmation: over T3 Connect it adds the route at once, otherwise the dialog asks
- * for a pairing code from that machine.
- */
 export function AddLinkedMachineAction({
+  viaEnvironmentId,
   link,
   route,
 }: {
-  readonly link: Pick<PeerLinkSummary, "environmentId" | "label">;
+  readonly viaEnvironmentId: EnvironmentId;
+  readonly link: PeerLinkSummary;
   readonly route: Exclude<AddLinkedMachineRoute, { readonly kind: "in-app" }>;
 }) {
   const register = useAtomCommand(environmentCatalog.register, { reportFailure: false });
+  const mayPair = useAtomValue(peerLinkEnvironment.pairClient.permissionAtom(viaEnvironmentId));
+  const pairThroughLink = usePairThroughLink();
   const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
   const [open, setOpen] = useState(false);
-  const [host, setHost] = useState(route.kind === "pairing" ? (route.host ?? "") : "");
+  const [host, setHost] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [busy, setBusy] = useState(false);
   const formId = useId();
+  const codeId = useId();
+  const hintId = useId();
 
-  const addOverConnect = async () => {
+  const add = async () => {
+    if (busy) return;
+    if (route.kind === "pairing") {
+      let address = route.host;
+      if (mayPair && pairsThroughLink(link, DateTime.nowUnsafe())) {
+        setBusy(true);
+        const outcome = await pairThroughLink({
+          viaEnvironmentId,
+          environmentId: link.environmentId,
+          label: link.label,
+          urls: link.urls,
+        });
+        setBusy(false);
+        if (outcome.type === "connected") {
+          addedToast(link.label);
+          return;
+        }
+        if (outcome.type === "manual") address = outcome.host ?? address;
+      }
+      setHost(address ?? "");
+      setOpen(true);
+      return;
+    }
     setBusy(true);
     const result = await register(
       new RelayConnectionRegistration({
@@ -100,28 +127,30 @@ export function AddLinkedMachineAction({
     }
   };
 
-  if (route.kind === "connect") {
-    return (
-      <Button size="xs" variant="outline" disabled={busy} onClick={() => void addOverConnect()}>
-        {busy ? t("Adding…") : t("Add to this app")}
-      </Button>
-    );
-  }
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
         if (!next && busy) return;
+        if (!next) setPairingCode("");
         setOpen(next);
       }}
     >
-      <DialogTrigger
-        render={
-          <Button size="xs" variant="outline">
+      <Button
+        size="xs"
+        variant="outline"
+        aria-description={link.label}
+        aria-disabled={busy}
+        aria-busy={busy}
+        onClick={() => void add()}
+      >
+        <span className="grid">
+          <span className={busy ? "invisible col-start-1 row-start-1" : "col-start-1 row-start-1"}>
             {t("Add to this app")}
-          </Button>
-        }
-      />
+          </span>
+          {busy ? <span className="col-start-1 row-start-1">{t("Adding…")}</span> : null}
+        </span>
+      </Button>
       <DialogPopup className="max-w-md">
         <DialogHeader>
           <DialogTitle>{t("Add {name} to this app", { name: link.label })}</DialogTitle>
@@ -152,9 +181,13 @@ export function AddLinkedMachineAction({
                 spellCheck={false}
               />
             </label>
-            <label className="block space-y-1.5">
-              <span className="block text-xs font-medium text-foreground">{t("Pairing code")}</span>
+            <div className="space-y-1.5">
+              <label htmlFor={codeId} className="block text-xs font-medium text-foreground">
+                {t("Pairing code")}
+              </label>
               <Input
+                id={codeId}
+                aria-describedby={hintId}
                 value={pairingCode}
                 onChange={(event) => setPairingCode(event.target.value)}
                 placeholder={t("Paste the code")}
@@ -164,13 +197,13 @@ export function AddLinkedMachineAction({
                 nativeInput
                 spellCheck={false}
               />
-              <span className="block text-xs text-muted-foreground">
+              <span id={hintId} className="block text-xs text-muted-foreground">
                 {t(
                   "Create a link on {name}: Settings → Machines & access → Authorized clients → Create link, then paste its code here.",
                   { name: link.label },
                 )}
               </span>
-            </label>
+            </div>
           </form>
         </DialogPanel>
         <DialogFooter variant="bare">

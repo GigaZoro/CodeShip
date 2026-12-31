@@ -1,6 +1,7 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
+import { usePeerLinkHosts } from "../../state/peerLinks";
 import { MachineBadge } from "../MachineBadge";
 import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
@@ -13,16 +14,17 @@ import { t, tn } from "~/i18n";
 const FLEET_DESTINATION: SidebarNavDestination = "fleet";
 
 /**
- * Every machine at a glance, for users who run more than one. The strip reads only connection
- * state; resources, thread counts and usage limits load while its popover is open.
+ * The first machine may link to others. Only the open popover asks for those links and
+ * loads resources, thread counts and usage limits.
  */
 export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
   const machines = useSidebarMachines();
-  if (machines.length < 2) return null;
+  const hosts = usePeerLinkHosts();
+  if (machines.length < 2 && hosts.length === 0) return null;
   return <MachineStripPopover machines={machines} />;
 });
 
-// Owns the open state, so dropping below two machines discards it: a returning machine
+// Owns the open state, so hiding the strip discards it: a returning machine
 // must not reopen the popover (and restart its polling) without the user asking.
 function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[] }) {
   const [open, setOpen] = useState(false);

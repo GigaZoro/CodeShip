@@ -20,7 +20,7 @@ import { peerLinkEnvironment, readLinkHosts, useLinkHosts } from "./peerLinks";
 import { useAtomCommand } from "./use-atom-command";
 
 /** Pairs this client with `route`'s environment through the environment that links to it. */
-function usePairThroughLink() {
+export function usePairThroughLink() {
   const registry = useContext(RegistryContext);
   const quiet = { reportFailure: false, reportDefect: false } as const;
   const requestPairing = useAtomCommand(peerLinkEnvironment.pairClient, quiet);

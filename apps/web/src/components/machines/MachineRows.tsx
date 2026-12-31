@@ -42,6 +42,7 @@ import {
   limitWindowLabel,
 } from "../usage/UsageLimitsGlance";
 import { type MachineLoad, useMachineLoads } from "./MachineResources";
+import { LinkedMachineSuggestions } from "./LinkedMachineSuggestions";
 import type { MachineThreadCounts } from "./machineTable";
 import { machineThreadCountsAtom } from "./machineThreadCounts";
 import { t, tn } from "~/i18n";
@@ -357,6 +358,7 @@ export function MachineRows(props: {
         {rows.map(({ health: _health, tightest: _tightest, ...row }) => (
           <MachineRow key={row.machine.environmentId} {...row} onLeave={props.onLeave} />
         ))}
+        <LinkedMachineSuggestions machines={props.machines} />
       </ul>
     </div>
   );

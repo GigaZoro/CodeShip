@@ -511,10 +511,13 @@ Paste one only for an address you trust: the code is sent there.
   update both, when the two versions do not compare), and keeps saying so, also while that
   machine does not answer, until it runs another version.
   `t3 environment list` shows the same line.
-- A link is for agents only: it does not add the machine to this app's machine
-  list (bottom-left of the sidebar). A linked machine that is missing there is
-  marked in **Linked environments**; choose **Add to this app** (one click for a
-  machine on your T3 Connect account, otherwise paste a pairing code from it).
+- Linking a machine gives agents access. To open its threads yourself, choose
+  **Add to this app** in **Linked environments** or in the machine list at the
+  bottom of the sidebar. A machine on your T3 Connect account can be added directly.
+  You can also pair in one click through a full-access link if you can manage access
+  on the linking machine. The new connection gets at most the permissions you have
+  there. If pairing through the link is unavailable, check the suggested address
+  and enter a pairing code from the machine you want to add.
 - Run `t3 environment task-status <task-id> --peer <environment-id>` to check a shared task
   directly. Repeat `--peer` for more machines. The JSON result shows when the latest
   run started, when the last no-work check finished and when any current check started.

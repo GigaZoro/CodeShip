@@ -7286,6 +7286,7 @@ const catalog: MessageCatalog = {
   "Disk free": "Вільно на диску",
   Dismiss: "Закрити",
   "Dismiss ({shortcut})": "Закрити ({shortcut})",
+  "Dismiss {name} on this device": "Приховати {name} на цьому пристрої",
   "Dismiss {provider} provider notice": "Закрити сповіщення провайдера {provider}",
   "Dismiss branch change notice": "Закрити сповіщення про зміну гілки",
   "Dismiss device error": "Закрити помилку пристрою",
@@ -9988,8 +9989,8 @@ const catalog: MessageCatalog = {
   "Linked environments is off on {target}, so {checker} can't ask it.":
     "На комп’ютері {target} вимкнено зв’язки між середовищами, тому {checker} не може надіслати йому запит.",
   "Linked environments is off on {via}": "У середовищі {via} вимкнено пов’язані середовища",
-  "Linked for agents only: not in this app's machine list, so it is missing from the sidebar.":
-    "Зв’язано лише для агентів: комп’ютера немає в списку комп’ютерів цього застосунку, тож його не видно на бічній панелі.",
+  "Linked for agents only. Add it to this app to open its threads.":
+    "Зв’язано лише для агентів. Додайте комп’ютер до цього застосунку, щоб відкривати його чати.",
   "Linked from {count} machines": {
     one: "Є зв’язок від {count} комп’ютера",
     few: "Є зв’язки від {count} комп’ютерів",
@@ -10014,6 +10015,7 @@ const catalog: MessageCatalog = {
   "Linked thread": "Зв’язаний чат",
   "Linked threads": "Прив’язані чати",
   "Linked to {path}. The link will be kept.": "Пов’язано з {path}. Посилання буде збережено.",
+  "Linked via {name}": "Зв’язано через {name}",
   "Linked: {environments}": "Пов’язано: {environments}",
   "Linking {changeRequest} #{number}": "Прив’язування {changeRequest} #{number}",
   "Linking a pull request": "Прив’язування пул-реквесту",

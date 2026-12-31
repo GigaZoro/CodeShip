@@ -287,16 +287,18 @@ function LinkedEnvironmentRow({
           <p className="truncate text-xs text-muted-foreground/80">{link.urls.join(", ")}</p>
           {addRoute.kind === "in-app" ? null : (
             <p className="text-xs text-muted-foreground">
-              {t(
-                "Linked for agents only: not in this app's machine list, so it is missing from the sidebar.",
-              )}
+              {t("Linked for agents only. Add it to this app to open its threads.")}
             </p>
           )}
         </div>
         {canUnlink || addRoute.kind !== "in-app" ? (
           <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
             {addRoute.kind === "in-app" ? null : (
-              <AddLinkedMachineAction link={link} route={addRoute} />
+              <AddLinkedMachineAction
+                viaEnvironmentId={environmentId}
+                link={link}
+                route={addRoute}
+              />
             )}
             {canUnlink ? (
               <Button

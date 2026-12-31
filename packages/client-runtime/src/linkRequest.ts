@@ -158,7 +158,7 @@ function environmentLinkUrls(
 /**
  * How a machine linked for agents gets into this app's machine list, which only saved
  * connections fill: nothing when it is there already, a T3 Connect route when the user's account
- * lists it, otherwise a pairing code redeemed at one of the addresses it was linked at.
+ * lists it, otherwise pairing through the link or by hand at one of its addresses.
  */
 export type AddLinkedMachineRoute =
   | { readonly kind: "in-app" }

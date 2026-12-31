@@ -1,5 +1,5 @@
 import { msg, t, tn } from "~/i18n";
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   type ConnectionRouteKind,
   connectionRouteId,
@@ -42,7 +42,6 @@ import {
   type MouseEvent,
   type PointerEvent,
   type ReactNode,
-  useContext,
   useEffect,
   useEffectEvent,
   useRef,
@@ -51,7 +50,7 @@ import {
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
-import { useLiveRefresh } from "~/hooks/useLiveRefresh";
+import { usePeerLinkLists } from "~/hooks/usePeerLinkLists";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
@@ -63,7 +62,6 @@ import {
   useRetainedRelayEnvironments,
 } from "~/state/environments";
 import { environmentIdsKey } from "~/state/environmentAtomList";
-import { peerLinkEnvironment, peerLinkListsAtom, usePeerLinkHosts } from "~/state/peerLinks";
 import { formatEnvironmentQueryError } from "~/state/query";
 import { relayEnvironmentDiscovery } from "~/state/relay";
 import { preparedConnectionsAtom, useEnvironmentsWithScope } from "~/state/session";
@@ -266,23 +264,8 @@ function useConnectMachines() {
 
 function useFleetGraph() {
   const { environments } = useEnvironments();
-  const hosts = usePeerLinkHosts();
+  const { hosts, lists } = usePeerLinkLists();
   const nowMinute = useNowMinute();
-  const hostsKey = environmentIdsKey(hosts.map((host) => host.environmentId));
-  const lists = useAtomValue(peerLinkListsAtom(hostsKey));
-  const registry = useContext(RegistryContext);
-  // Links made from another client or the CLI bump nothing these lists read, so coming back to
-  // the window asks again, as the list view does, and so does a change in which machines can be
-  // asked. Listing probes every linked machine: too costly for a timer.
-  useLiveRefresh(
-    () => {
-      for (const host of hosts) {
-        const list = peerLinkEnvironment.list({ environmentId: host.environmentId, input: {} });
-        if (!registry.get(list).waiting) registry.refresh(list);
-      }
-    },
-    { key: `environments-map:${hostsKey}`, intervalMs: null, refreshOnShow: true },
-  );
   const prepared = useAtomValue(
     preparedConnectionsAtom(
       environmentIdsKey(environments.map((environment) => environment.environmentId)),
