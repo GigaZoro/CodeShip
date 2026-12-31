@@ -32,6 +32,9 @@ const row = Schema.Struct({
   family: Schema.NullOr(Schema.Natural),
   versionsBehind: Schema.Natural,
   usedUp: Schema.Boolean,
+  modelPreference: Schema.optionalKey(
+    Schema.Struct({ group: Schema.Natural, preferred: Schema.Boolean }),
+  ),
   planResetMs: optionalAmount,
   unreadWeek: Schema.Boolean,
   settled: Schema.Boolean,
