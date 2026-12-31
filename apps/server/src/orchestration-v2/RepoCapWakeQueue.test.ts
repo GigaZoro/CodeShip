@@ -2959,45 +2959,70 @@ it.effect.each([
   },
 );
 
-it.effect("a drain refused for memory does not hold back the sends behind it", () => {
-  let drain: ThreadId | undefined;
-  const admission = RepoConcurrencyAdmission.layerTest({
-    withReservation: (input, use) =>
-      Effect.gen(function* () {
-        const allowed = input.wakeThreadId !== drain;
-        const decision = {
-          allowed,
-          activeCount: 1,
-          requestedCount: 1,
-          limit: 4,
-          repoKey: "github.com/gigazoro/codeship",
-          breakdown: [],
-        };
-        if (allowed) return { admitted: true as const, decision, value: yield* use(decision) };
-        const memoryShortage = {
-          kind: "available" as const,
-          totalBytes: 32,
-          availableBytes: 1,
-          reserveBytes: 2,
-        };
-        return { admitted: false as const, decision: { ...decision, memoryShortage } };
-      }),
-  });
-  return Effect.gen(function* () {
-    drain = yield* createIdleThread("memory-drain");
-    const ordinary = yield* createIdleThread("memory-ordinary");
-    yield* agentSend(drain, "memory-drain", true);
-    yield* TestClock.adjust("1 second");
-    const [held] = yield* agentSend(ordinary, "memory-ordinary", true);
-    const queue = yield* RepoCapWakeQueue.make;
-    yield* queue.queueChanged;
+it.effect(
+  "short memory is asked once: it holds the later sends, except an exempt schedule's and a review's",
+  () => {
+    const attempts: Array<ThreadId | undefined> = [];
+    let isShort = true;
+    const passes = new Set<ThreadId | undefined>();
+    const admission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          attempts.push(input.wakeThreadId);
+          const allowed = !isShort || passes.has(input.wakeThreadId);
+          const decision = {
+            allowed,
+            activeCount: 1,
+            requestedCount: 1,
+            limit: 4,
+            repoKey: "github.com/gigazoro/codeship",
+            breakdown: [],
+          };
+          if (allowed) return { admitted: true as const, decision, value: yield* use(decision) };
+          const memoryShortage = {
+            kind: "available" as const,
+            totalBytes: 32,
+            availableBytes: 1,
+            reserveBytes: 2,
+          };
+          return { admitted: false as const, decision: { ...decision, memoryShortage } };
+        }),
+    });
+    return Effect.gen(function* () {
+      const names = ["first", "second", "incident", "review"];
+      const threads: Array<ThreadId> = [];
+      for (const name of names) {
+        const threadId = yield* createIdleThread(
+          `memory-${name}`,
+          null,
+          projectId,
+          name === "review" ? ["review"] : undefined,
+        );
+        yield* agentSend(threadId, `memory-${name}`, true);
+        yield* TestClock.adjust("1 second");
+        threads.push(threadId);
+      }
+      const [first, second, incident, review] = threads;
+      yield* seedScheduledPrompt(incident!, "incident");
+      passes.add(incident).add(review);
+      const started = Effect.forEach(threads, (threadId) =>
+        runsOf(threadId).pipe(Effect.map((runs) => runs[0]?.status === "starting")),
+      );
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      assert.deepEqual(attempts, [first, incident, review]);
+      assert.deepEqual(yield* started, [false, false, true, true]);
+      assert.isTrue(yield* queue.isWaiting);
 
-    assert.equal((yield* runsOf(drain))[0]?.status, "queued");
-    const started = (yield* runsOf(ordinary)).find((run) => run.id === held?.id);
-    assert.equal(started?.status, "starting");
-    assert.isTrue(yield* queue.isWaiting);
-  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
-});
+      isShort = false;
+      yield* TestClock.adjust("30 seconds");
+      yield* queue.queueChanged;
+      assert.deepEqual(attempts.slice(3), [first, second]);
+      assert.deepEqual(yield* started, [true, true, true, true]);
+      assert.isFalse(yield* queue.isWaiting);
+    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+  },
+);
 
 it.effect(
   "a full repository holds back only its own sends, not a worktree of another repository in the same project",

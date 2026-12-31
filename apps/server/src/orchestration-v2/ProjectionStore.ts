@@ -89,6 +89,7 @@ import {
   type OrchestrationV2UndeliveredResultSummary,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { NON_IMPLEMENTATION_TAGS } from "@t3tools/contracts/repoCap";
 import { ScheduledTaskCapExemption, ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
 import {
@@ -1502,6 +1503,25 @@ export interface ProjectionStoreV2Shape {
   readonly getRepoCapHeldRuns: (
     options?: RepoCapHeldRunsPageOptions,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
+  /**
+   * The command and delegate results held for a machine seat, on threads with no turn running, in
+   * the order they arrived: they start before every other held run and every new start. The next
+   * page starts after the last run of this one.
+   */
+  readonly getHeldResultRuns: (options?: {
+    readonly after?: RunId | undefined;
+    readonly limit?: number;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
+  /**
+   * How many other seat-bearing implementation threads getHeldResultRuns would name (excluding
+   * passive threads and threads whose next start is already claimed by a person), for results that
+   * arrived before `before` when it is given, counting no further than `limit`.
+   */
+  readonly countThreadsWithHeldResults: (options: {
+    readonly excluding: ReadonlyArray<ThreadId>;
+    readonly before?: RunId | undefined;
+    readonly limit: number;
+  }) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** The turns running or waiting on the user on these accounts, in chats not deleted. */
   readonly getRunsUnderwayOn: (
     instanceIds: ReadonlyArray<ProviderInstanceId>,
@@ -9282,6 +9302,74 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    // The first status term is the recovery index's own condition (see getMemoryAdmissionQueue).
+    const heldResults = sql`
+      FROM orchestration_v2_projection_runs AS run
+      JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+      WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        AND run.status = 'queued'
+        AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
+        AND json_extract(run.payload_json, '$.deliversResult') IS 1
+        AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs AS active
+          WHERE active.thread_id = run.thread_id
+            AND active.status IN ('preparing', 'starting', 'running', 'waiting')
+        )`;
+
+    // Results that arrive together share a request time. A row keeps the rowid of its insert, so
+    // only that says which was first.
+    const arrivalOf = (runId: RunId) =>
+      sql`(SELECT rowid FROM orchestration_v2_projection_runs WHERE run_id = ${runId})`;
+
+    const getHeldResultRuns = Effect.fn("ProjectionStore.getHeldResultRuns")(
+      function* (options?: { readonly after?: RunId | undefined; readonly limit?: number }) {
+        const after = options?.after;
+        const rows = yield* sql<PayloadRow>`
+          SELECT run.payload_json ${heldResults}
+            AND run.rowid > ${after === undefined ? sql`0` : arrivalOf(after)}
+          ORDER BY run.rowid
+          LIMIT ${options?.limit ?? REPO_CAP_HELD_RUNS_LIMIT}
+        `;
+        return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const countThreadsWithHeldResults = Effect.fn("ProjectionStore.countThreadsWithHeldResults")(
+      function* (options: {
+        readonly excluding: ReadonlyArray<ThreadId>;
+        readonly before?: RunId | undefined;
+        readonly limit: number;
+      }) {
+        const { before } = options;
+        const rows = yield* sql<{ readonly threads: number }>`
+          SELECT COUNT(*) AS threads FROM (
+            SELECT DISTINCT run.thread_id ${heldResults}
+              AND run.thread_id NOT IN (SELECT value FROM json_each(${encodeIdList(options.excluding)}))
+              ${before === undefined ? sql`` : sql`AND run.rowid < ${arrivalOf(before)}`}
+              AND json_extract(thread.payload_json, '$.interactionMode') IS NOT 'plan'
+              AND COALESCE(json_type(thread.payload_json, '$.reviewAssignment'), 'null') != 'object'
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(thread.payload_json, '$.tags') AS tag
+                WHERE json_type(thread.payload_json, '$.tags') = 'array'
+                  AND typeof(tag.value) = 'text'
+                  AND lower(trim(tag.value, ${JAVASCRIPT_TRIM_WHITESPACE})) IN ${sql.in(NON_IMPLEMENTATION_TAGS)}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs AS picked
+                WHERE picked.thread_id = run.thread_id
+                  AND picked.status = 'queued'
+                  AND json_extract(picked.payload_json, '$.repoCapStartedByPerson') IS 1
+              )
+            LIMIT ${options.limit}
+          )
+        `;
+        return rows[0]?.threads ?? 0;
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
     const getRunsUnderwayOn = Effect.fn("ProjectionStore.getRunsUnderwayOn")(
       function* (instanceIds: ReadonlyArray<ProviderInstanceId>) {
         if (instanceIds.length === 0) return [];
@@ -14775,6 +14863,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getRepoCapHeldRuns: readOnReader(getRepoCapHeldRuns),
+      getHeldResultRuns: readOnReader(getHeldResultRuns),
+      countThreadsWithHeldResults: readOnReader(countThreadsWithHeldResults),
       getMemoryAdmissionQueue: readOnReader(getMemoryAdmissionQueue),
       getRunsUnderwayOn: readOnReader(getRunsUnderwayOn),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),

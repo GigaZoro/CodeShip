@@ -1383,46 +1383,65 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     const member = (
       threadId: string,
       parentId: string | null,
-      state: "runs" | "waits" | "idle",
+      work: MachinePlacement.SeatWork,
     ): MachinePlacement.SeatMember => ({
       threadId: ThreadId.make(threadId),
       parentId: parentId === null ? null : ThreadId.make(parentId),
-      running: state !== "idle",
-      lends: state === "waits",
+      work,
     });
 
-    it("runs each turn in a seat and a waiting member's seat in a child it delegated", () => {
+    it("runs each turn in a seat and a blocked member's seat in a child it delegated", () => {
       const cases: ReadonlyArray<[string, ReadonlyArray<MachinePlacement.SeatMember>, number]> = [
         ["no members", [], 0],
         ["an idle unit", [member("a", null, "idle"), member("b", "a", "idle")], 0],
         [
-          "a waiting parent of an idle child",
-          [member("a", null, "waits"), member("b", "a", "idle")],
+          "chats waiting for a command or a delegate",
+          [member("a", null, "waiting"), member("b", "a", "waiting")],
+          0,
+        ],
+        [
+          "a blocked parent of an idle child",
+          [member("a", null, "blocked"), member("b", "a", "idle")],
           1,
         ],
         [
-          "a waiting parent of a running and an idle child",
-          [member("a", null, "waits"), member("b", "a", "runs"), member("c", "a", "idle")],
+          "a blocked parent of a child waiting for its command",
+          [member("a", null, "blocked"), member("b", "a", "waiting")],
+          1,
+        ],
+        [
+          "a blocked parent of a running and an idle child",
+          [member("a", null, "blocked"), member("b", "a", "turn"), member("c", "a", "idle")],
           1,
         ],
         [
           "a chain beside a running sibling",
           [
-            member("a", null, "waits"),
-            member("b", "a", "waits"),
-            member("c", "b", "runs"),
-            member("d", "a", "runs"),
+            member("a", null, "blocked"),
+            member("b", "a", "blocked"),
+            member("c", "b", "turn"),
+            member("d", "a", "turn"),
           ],
           2,
         ],
         [
-          "a chain waiting outside the unit",
-          [member("a", null, "waits"), member("b", "a", "waits")],
+          "a chain through a child whose turn ended while its delegate runs",
+          [member("a", null, "blocked"), member("b", "a", "waiting"), member("c", "b", "turn")],
           1,
         ],
         [
-          "a running parent of a child waiting outside the unit",
-          [member("a", null, "runs"), member("b", "a", "waits")],
+          "a chain cut by an idle child, whose own delegate the parent does not wait on",
+          [member("a", null, "blocked"), member("b", "a", "idle"), member("c", "b", "turn")],
+          2,
+        ],
+        [
+          "a chain blocked outside the unit",
+          [member("a", null, "blocked"), member("b", "a", "blocked")],
+          1,
+        ],
+        [
+          "a running parent of a child blocked outside the unit",
+          [member("a", null, "turn"), member("b", "a", "blocked")],
           2,
         ],
       ];
@@ -1434,7 +1453,24 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     const seatsOf = (threads: ReadonlyArray<FixtureThread>) =>
       read({ threads }).pipe(Effect.map(({ capacity }) => capacity.occupiedImplementationSeats));
 
-    it.effect("keeps repository slots for idle work and a seat for automatic command wakes", () =>
+    it.effect("leaves nine seats free while nine chats only wait for their commands", () =>
+      Effect.gen(function* () {
+        const { capacity } = yield* read({
+          threads: Array.from({ length: 9 }, (_, index) => ({
+            name: `waiting-${index}`,
+            worktreePath: `/wt/codeship-${index}`,
+            turning: false,
+            commands: [{ command: "npm test", cwd: `/wt/codeship-${index}` }],
+          })),
+        });
+        // Each still has work of its own in the repository.
+        assert.equal(capacity.activeImplementationThreadsByRepo?.[CODESHIP_KEYS[0]!], 9);
+        assert.equal(capacity.occupiedImplementationSeats, 0);
+        assert.deepEqual(capacity.occupiedSeatsByReason, { turn: 0, command: 0, delegate: 0 });
+      }),
+    );
+
+    it.effect("keeps repository slots, not seats, for idle work and command waits", () =>
       Effect.gen(function* () {
         const { capacity } = yield* read({
           threads: [
@@ -1453,7 +1489,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           ],
         });
         assert.equal(capacity.activeImplementationThreadsByRepo?.[CODESHIP_KEYS[0]!], 3);
-        assert.equal(capacity.occupiedImplementationSeats, 2);
+        assert.equal(capacity.occupiedImplementationSeats, 1);
       }),
     );
 
@@ -1500,7 +1536,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       }),
     );
 
-    it.effect("lends the seat of an idle parent whose delegate runs", () =>
+    it.effect("takes no seat for a parent whose turn ended while its delegate runs", () =>
       Effect.gen(function* () {
         assert.equal(
           yield* seatsOf([
@@ -1513,6 +1549,24 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
             { name: "c1", parent: "lander", worktreePath: "/wt/codeship-lander" },
           ]),
           1,
+        );
+        // Its child runs on another machine, or only reads, so nothing here takes a seat.
+        assert.equal(
+          yield* seatsOf([
+            {
+              name: "lander",
+              worktreePath: "/wt/codeship-lander",
+              turning: false,
+              wakeReason: "active delegate",
+            },
+            {
+              name: "reader",
+              parent: "lander",
+              worktreePath: "/wt/codeship-lander",
+              tags: ["research"],
+            },
+          ]),
+          0,
         );
       }),
     );
@@ -1594,7 +1648,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
     const commandInRepository = [{ command: "npm test", cwd: "/wt/codeship-waiting" }];
 
-    it.effect("wakes a thread waiting for its own command into the seat it holds", () =>
+    it.effect("adds a seat, not a slot, for a wake of a chat waiting for its own command", () =>
       Effect.gen(function* () {
         const { capacity, wake, wakeRunning } = yield* read({
           threads: [
@@ -1609,8 +1663,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           wake: "waiting",
           target: CODESHIP_KEYS,
         });
-        assert.equal(capacity.occupiedImplementationSeats, 2);
-        assert.deepEqual([wake.seats, wakeRunning], [0, { seats: 0, slots: 0 }]);
+        assert.equal(capacity.occupiedImplementationSeats, 1);
+        assert.deepEqual([wake.seats, wakeRunning], [1, { seats: 1, slots: 0 }]);
       }),
     );
 
@@ -1634,7 +1688,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       }),
     );
 
-    it.effect("adds a seat for a woken parent only when a running child took the one it lent", () =>
+    it.effect("adds a seat for a woken parent whether or not its delegate runs here", () =>
       Effect.gen(function* () {
         const parent = {
           name: "lander",
@@ -1643,7 +1697,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           wakeReason: "active delegate",
         } as const;
         const alone = yield* read({ threads: [parent], wake: "lander" });
-        assert.deepEqual([alone.capacity.occupiedImplementationSeats, alone.wake.seats], [1, 0]);
+        assert.deepEqual([alone.capacity.occupiedImplementationSeats, alone.wake.seats], [0, 1]);
         const lent = yield* read({
           threads: [parent, { name: "c1", parent: "lander" }],
           wake: "lander",
@@ -2073,8 +2127,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         ],
         wake: "woken",
       });
-      // Its command already holds its seat.
-      assert.deepEqual([capacity.occupiedImplementationSeats, wake.seats], [2, 0]);
+      assert.deepEqual([capacity.occupiedImplementationSeats, wake.seats], [1, 1]);
       assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
         "github.com/gigazoro/other-repo": 1,
       });

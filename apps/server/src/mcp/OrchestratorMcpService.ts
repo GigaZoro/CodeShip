@@ -6151,6 +6151,8 @@ const make = Effect.gen(function* () {
                   needsRepoSlot,
                   capExemption: input.capExemption,
                   delegatingThreadId: parent.thread.id,
+                  // dispatchDelegation queues the child for memory itself.
+                  waitsForMemory: true,
                   ...(input.isolation === "worktree" ? { createsWorktree: true } : {}),
                   // A local shared child of this project works in its parent's checkout; an
                   // isolated one gets a worktree of the project's own repository.

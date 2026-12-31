@@ -1372,6 +1372,11 @@ export const OrchestrationV2Run = Schema.Struct({
    */
   repoCapStartedByPerson: Schema.optional(Schema.Literal(true)),
   /**
+   * Delivers the result of a command or delegate its chat gave its machine seat back for. Only
+   * the repo-cap queue starts it, once a seat is free, or a person does.
+   */
+  deliversResult: Schema.optional(Schema.Literal(true)),
+  /**
    * True while this run's current `cancelled` state came from server-restart recovery and has not
    * yet been consumed by requeue or revival; false once requeued or revived so a later explicit
    * cancellation cannot be mistaken for a restart cut even at equal clock times.
@@ -5487,6 +5492,8 @@ type LaunchCommand =
       /** Only the server can wake the chat which launched a stopped run. */
       readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
+      /** Server-only: see `deliversResult` on the run. */
+      readonly deliversResult?: true;
       /**
        * Server-only: a task's own occurrence, which may leave a limited account for another of its
        * provider, else for these saved fallbacks.

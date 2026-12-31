@@ -76,7 +76,7 @@ export const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequest
 );
 
 /**
- * At a full cap a person's request bypasses the limit and an agent's first run can wait.
+ * At a full cap or short of memory, a person's request starts and an agent's first run can wait.
  * A blocker start uses up the caller's own reservation in the project.
  */
 export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoSlotOrUserRequest")(
@@ -98,6 +98,8 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
       readonly createsWorktree?: boolean;
       readonly needsRepoSlot?: boolean;
       readonly capExemption?: RepoCapExemption | undefined;
+      /** The start waits for memory in a queue of its own, so a shortage does not refuse it. */
+      readonly waitsForMemory?: boolean;
       readonly caller: ShellOrigin | undefined;
       readonly runId: RunId | null;
       readonly hold?: (reason: string) => Effect.Effect<A, E, R>;
@@ -160,6 +162,7 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
         ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
         ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
         ...(input.createsWorktree ? { createsWorktree: true } : {}),
+        ...(input.waitsForMemory === true ? { waitsForMemory: true } : {}),
         ...requester,
         ...(precheckedUserRequested === true ? { reserveOnRefusal: false } : {}),
       },
@@ -169,16 +172,17 @@ export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoS
     const full = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(reserved.decision, {
       canHoldPlace: input.caller !== undefined && input.wakeThreadId === undefined,
     });
-    if (full.code !== "repo_capacity_full") return yield* full;
+    if (full.code !== "repo_capacity_full" && full.code !== "memory_short") return yield* full;
     const requested =
       precheckedUserRequested ??
       (input.caller !== undefined &&
         (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId)));
     if (requested) return yield* withExemption("user_requested");
     // A blocker has its own reservation and wake. Enqueuing a second start would compete with it.
+    // Short memory takes no reservation, so there the queue is the only thing that starts it.
     if (
       input.hold === undefined ||
-      input.priority === "blocker" ||
+      (input.priority === "blocker" && full.code !== "memory_short") ||
       !RepoConcurrencyAdmission.holdsAgentStartAtCap(reserved.decision)
     )
       return yield* full;

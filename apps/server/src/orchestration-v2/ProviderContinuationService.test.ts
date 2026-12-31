@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -358,6 +359,51 @@ describe("ProviderContinuationService", () => {
       );
     });
   });
+
+  const deliveries = {
+    "a delegated completion": {
+      delivery: "message_text",
+      delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+    },
+    "a result the provider delivers as text": { delivery: "message_text" },
+    "output the provider already streams": { delivery: "adapter_buffered" },
+  } as const;
+  it.effect.each([
+    { result: "a delegated completion", countsSeats: true, waits: true },
+    { result: "a delegated completion", countsSeats: false, waits: undefined },
+    { result: "a result the provider delivers as text", countsSeats: true, waits: true },
+    { result: "a result the provider delivers as text", countsSeats: false, waits: undefined },
+    // The provider's turn already runs, so there is no start to hold.
+    { result: "output the provider already streams", countsSeats: true, waits: undefined },
+  ] as const)(
+    "$result waits for a seat: $waits (the server counts seats: $countsSeats)",
+    ({ result, countsSeats, waits }) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Queue.unbounded<unknown>();
+        yield* Effect.gen(function* () {
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          yield* requests.offer({
+            threadId,
+            providerThreadId,
+            driver,
+            detail: null,
+            ...deliveries[result],
+          });
+          const command = (yield* Queue.take(dispatched)) as { readonly deliversResult?: true };
+          assert.equal(command.deliversResult, waits);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              dispatched,
+              getThreadRecords: () => Effect.succeed(delegatedProjection()),
+            }).pipe(
+              Layer.provide(countsSeats ? RepoConcurrencyAdmission.layerTest() : Layer.empty),
+            ),
+          ),
+          Effect.scoped,
+        );
+      }),
+  );
 
   it.effect("reports a completion as an error once it has been refused for a minute", () =>
     Effect.gen(function* () {

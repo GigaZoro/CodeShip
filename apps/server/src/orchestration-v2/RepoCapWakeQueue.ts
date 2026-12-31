@@ -11,6 +11,7 @@ import type {
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -31,6 +32,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   intendedQueuedRun,
+  isSupersededResume,
   pendingWorkspacePreparation,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
@@ -80,10 +82,10 @@ const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
 };
 
 /**
- * Starts the messages agents sent to idle implementation threads while no slot was free, oldest
- * first, each through the reservation a fresh wake takes. Idle slot holders compete only with the
- * running ones, so they cannot keep each other waiting, and a thread whose own turn completes
- * first starts its sends itself.
+ * Starts what waits for this machine on idle implementation threads, each through the reservation a
+ * fresh wake takes: first the results of commands and delegates, then the messages agents sent and
+ * new agent starts, oldest first. Idle slot holders compete only with the running ones, so they
+ * cannot keep each other waiting, and a thread whose own turn completes first starts its own.
  */
 export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -96,6 +98,14 @@ export const make = Effect.gen(function* () {
   let waiting = false;
   let attempts = 0;
   const blockedUntilMs = new Map<RunId, number>();
+  // The chats whose held result something other than a full machine keeps from starting, which
+  // leaves the free seats to others.
+  let blockedResults: ReadonlySet<ThreadId> = new Set();
+  const setBlockedResults = Effect.fnUntraced(function* (threadIds: ReadonlySet<ThreadId>) {
+    blockedResults = threadIds;
+    if (Option.isSome(admission))
+      yield* admission.value.setBlockedResults?.(threadIds) ?? Effect.void;
+  });
 
   const threadRuns = (threadId: ThreadId) =>
     projections.getThreadRecords(threadId, ["runs"]).pipe(
@@ -255,6 +265,7 @@ export const make = Effect.gen(function* () {
       .getRepoCapHeldRuns({ limit: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT })
       .pipe(NodeSqliteClient.inBackground);
     if (page.length === 0) {
+      yield* setBlockedResults(new Set());
       blockedUntilMs.clear();
       waiting = false;
       yield* due.record(readVersion, Infinity, nowMs);
@@ -276,14 +287,17 @@ export const make = Effect.gen(function* () {
     const seenHeldIds = new Set<RunId>();
     let stillWaiting = false;
     let drainedMidSweep = false;
+    // Every start needs the same memory, so one refusal answers for the sends behind it.
+    let memoryIsShort = false;
     const considered = new Set<RunId>();
     // Whether each chat a landing chain judged started a send; a started send may not be the one
     // first seen held, so a later chain asks the chat, not its runs.
     const landingChatStarted = new Map<ThreadId, boolean>();
-    // Answers whether the chat started a send, so a landing chain can try the next one down.
-    const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
+    const isBackingOff = (candidate: OrchestrationV2Run) =>
+      (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
+    /** The held run's chat, judged once a sweep: `busy`, or nothing when it can start nothing now. */
+    const openThread = Effect.fn("RepoCapWakeQueue.openThread")(function* (
       run: OrchestrationV2Run,
-      landsReadyChange = false,
     ) {
       considered.add(run.id);
       seenHeldIds.add(run.id);
@@ -291,30 +305,20 @@ export const make = Effect.gen(function* () {
       if (yield* UpdateDrain.isDraining()) {
         stillWaiting = true;
         drainedMidSweep = true;
-        return false;
+        return undefined;
       }
       const thread = yield* threadOf(run.threadId);
-      if (thread === null) return false;
-      const { projectId } = thread;
-      const repository = Option.isNone(admission)
-        ? projectId
-        : yield* admission.value.repositoryOf({ projectId, wakeThreadId: run.threadId });
+      if (thread === null) return undefined;
       if (seenThreads.has(run.threadId)) {
         stillWaiting = true;
-        return false;
+        return undefined;
       }
-      // The cap that refused an older send does not hold a chat that works for an exempt schedule.
-      const lineRequires = requiredSlots.get(repository);
-      const requiresSlot =
-        lineRequires === undefined || (yield* skipsRepoCap(run.threadId))
-          ? undefined
-          : lineRequires;
       seenThreads.add(run.threadId);
       const runs = yield* threadRuns(run.threadId);
       // A thread that is busy again takes nothing new; its run ending wakes the queue.
       if (runs.some(isActiveRun)) {
         stillWaiting = true;
-        return false;
+        return "busy" as const;
       }
       const messages = yield* projections
         .getMessagesById(
@@ -328,11 +332,77 @@ export const make = Effect.gen(function* () {
       const intended = intendedQueuedRun(ordered);
       if (intended !== undefined && intended.repoCapStartedByPerson === true) {
         stillWaiting = true;
+        return undefined;
+      }
+      return { thread, runs, messages, held: ordered.filter(isHeldByRepoCap) };
+    });
+    // Answers whether the result is blocked. One that waits for a seat is not, nor is one whose chat
+    // works, which counts again as soon as that turn ends.
+    const considerResult = Effect.fn("RepoCapWakeQueue.considerResult")(function* (
+      result: OrchestrationV2Run,
+    ) {
+      const opened = yield* openThread(result);
+      if (opened === "busy") return false;
+      if (opened === undefined) return true;
+      const latest = latestExecutedRun(opened.runs);
+      if (
+        opened.runs.some(
+          (candidate) =>
+            candidate.status === "queued" &&
+            candidate.queueHeld === true &&
+            candidate.queueHeldByRepoCap !== true &&
+            !isSupersededResume(candidate, latest),
+        )
+      ) {
+        return true;
+      }
+      const { projectId } = opened.thread;
+      if (isBackingOff(result)) {
+        stillWaiting = true;
+        return true;
+      }
+      const outcome = Option.isNone(admission)
+        ? { admitted: true as const, value: yield* admit(result, nowMs) }
+        : yield* admission.value.withReservation(
+            { projectId, wakeThreadId: result.threadId, resumesResult: result.id },
+            () => admit(result, nowMs),
+          );
+      if (!outcome.admitted) {
+        stillWaiting = true;
+        return outcome.decision.gateFailure !== "machine_full";
+      }
+      if (!outcome.value.lifted || outcome.value.threadStillHasHeld) stillWaiting = true;
+      return !outcome.value.lifted;
+    });
+    // Answers whether the chat started a send, so a landing chain can try the next one down.
+    const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
+      run: OrchestrationV2Run,
+      landsReadyChange = false,
+    ) {
+      const opened = yield* openThread(run);
+      if (opened === undefined || opened === "busy") return false;
+      const { thread, runs, messages, held } = opened;
+      // One that arrived after this sweep read the results, or waits behind a cut turn. Its
+      // arrival woke the queue again, which starts it behind the results that came before it.
+      if (
+        runs.some((candidate) => candidate.status === "queued" && candidate.deliversResult === true)
+      ) {
+        if (held.some((candidate) => candidate.deliversResult === true)) stillWaiting = true;
         return false;
       }
-      const held = ordered.filter(isHeldByRepoCap);
-      const isBackingOff = (candidate: OrchestrationV2Run) =>
-        (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
+      const { projectId } = thread;
+      const repository = Option.isNone(admission)
+        ? projectId
+        : yield* admission.value.repositoryOf({ projectId, wakeThreadId: run.threadId });
+      const lineRequires = requiredSlots.get(repository);
+      // What refused an older send does not hold a chat that works for an exempt schedule.
+      const isExempt =
+        (memoryIsShort || lineRequires !== undefined) && (yield* skipsRepoCap(run.threadId));
+      if (memoryIsShort && !isExempt && isLiveImplementationThread(thread)) {
+        stillWaiting = true;
+        return false;
+      }
+      const requiresSlot = isExempt ? undefined : lineRequires;
       // On a chat with a change ready to land, the send that lands it goes ahead of its others.
       const drain = landsReadyChange
         ? yield* firstFromDrainSender(
@@ -375,10 +445,10 @@ export const make = Effect.gen(function* () {
         if (rework !== undefined) result = yield* reserve(rework);
       }
       if (!result.admitted) {
-        // A drain's memory or a new checkout's disk shortage says nothing about later sends.
-        if (
+        // Short memory and a new checkout's disk shortage say nothing about slots.
+        if (result.decision.memoryShortage !== undefined) memoryIsShort = true;
+        else if (
           result.decision.gateFailure === undefined &&
-          result.decision.memoryShortage === undefined &&
           result.decision.diskShortage === undefined &&
           requiredSlots.get(repository) !== "running"
         ) {
@@ -390,17 +460,6 @@ export const make = Effect.gen(function* () {
       if (!result.value.lifted || result.value.threadStillHasHeld) stillWaiting = true;
       return result.value.started;
     });
-    // A change ready to land goes first, longest ready first: its send lands it, freeing its seat.
-    const awaitingLanding = yield* projections.getThreadsAwaitingLanding.pipe(
-      Effect.tapError((cause) =>
-        Effect.logWarning("orchestration-v2.repo-cap-queue.awaiting-landing-read-failed", {
-          cause,
-        }),
-      ),
-      Effect.orElseSucceed((): ReadonlyArray<ThreadId> => []),
-      NodeSqliteClient.inBackground,
-    );
-    // Each ready change's send waits on the chat it lands through, read wherever it sits in line.
     // A chat whose read fails keeps its place in line instead of holding up the rest.
     const skipUnreadable =
       (threadId: ThreadId) =>
@@ -414,6 +473,43 @@ export const make = Effect.gen(function* () {
           ),
           Effect.orElseSucceed(() => undefined),
         );
+    // Results come before every send: each continues work this machine started, oldest first.
+    const results: Array<OrchestrationV2Run> = [];
+    let resultPage: ReadonlyArray<OrchestrationV2Run>;
+    do {
+      resultPage = yield* projections
+        .getHeldResultRuns({
+          limit: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT,
+          after: results.at(-1)?.id,
+        })
+        .pipe(NodeSqliteClient.inBackground);
+      results.push(...resultPage);
+    } while (resultPage.length === ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT);
+    // What blocked a listed chat before holds until it is judged again, so new work elsewhere does
+    // not leave it a seat meanwhile. One that is not listed can start by the time its chat is idle.
+    const listed = new Set(results.map(({ threadId }) => threadId));
+    const blocked = new Set([...blockedResults].filter((threadId) => listed.has(threadId)));
+    yield* setBlockedResults(new Set(blocked));
+    for (const result of results) {
+      if (drainedMidSweep) break;
+      const { threadId } = result;
+      if (seenThreads.has(threadId)) continue;
+      const isBlocked = yield* considerResult(result).pipe(skipUnreadable(threadId));
+      if (isBlocked === undefined) stillWaiting = true;
+      if (isBlocked === false) blocked.delete(threadId);
+      else blocked.add(threadId);
+      yield* setBlockedResults(new Set(blocked));
+    }
+    // Then a change ready to land, longest ready first: its send lands it, freeing its seat.
+    const awaitingLanding = yield* projections.getThreadsAwaitingLanding.pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("orchestration-v2.repo-cap-queue.awaiting-landing-read-failed", {
+          cause,
+        }),
+      ),
+      Effect.orElseSucceed((): ReadonlyArray<ThreadId> => []),
+      NodeSqliteClient.inBackground,
+    );
     const considerReadable = (run: OrchestrationV2Run, landsReadyChange = false) =>
       consider(run, landsReadyChange).pipe(
         skipUnreadable(run.threadId),
@@ -423,7 +519,7 @@ export const make = Effect.gen(function* () {
         }),
       );
     // The send of the chat a change lands through goes first, else the closest one below it waiting
-    // or the next one down when that one cannot start.
+    // or the next one down when that one cannot start, read wherever it sits in line.
     const landingChains: Array<ReadonlyArray<ThreadId>> = [];
     for (const threadId of awaitingLanding) {
       const chain = yield* landingChainOf(threadId).pipe(skipUnreadable(threadId));

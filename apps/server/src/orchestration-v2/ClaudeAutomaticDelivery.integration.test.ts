@@ -1072,6 +1072,7 @@ it.effect("offers a continuation for a later wake after a queued continuation is
 // it, even when they share a millisecond and the later one picks another model.
 it.effect.each([
   "Claude cancels it twice",
+  "Claude cancels it and it delivers a result",
   "the Claude process exits",
   "the server restarts",
   "Claude cancels it and the user stops",
@@ -1123,6 +1124,7 @@ it.effect.each([
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const threadId = ThreadId.make("thread:unread-steer");
       const steerId = MessageId.make("steer");
+      const deliversResult = outcome === "Claude cancels it and it delivers a result";
       const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
         orchestrator.streamDomainEvents.pipe(
           Stream.filter(predicate),
@@ -1210,8 +1212,14 @@ it.effect.each([
           attachments: [],
           ...(model === undefined ? {} : { modelSelection: { ...modelSelection, model } }),
           dispatchMode,
-          createdBy: "user",
-          creationSource: "web",
+          ...(id === "steer" && deliversResult && dispatchMode.type === "steer_active"
+            ? {
+                deliversResult,
+                demandSourceRunId: dispatchMode.targetRunId,
+                createdBy: "agent",
+                creationSource: "server",
+              }
+            : { createdBy: "user", creationSource: "web" }),
         });
       yield* send("first", { type: "start_immediately" });
       yield* worker.drain();
@@ -1288,6 +1296,24 @@ it.effect.each([
         assert.equal(offers.length, 5);
         assert.equal(offers[4]?.priority, undefined);
         assert.include(offeredText(offers[4]), "Message steer");
+        return;
+      }
+
+      if (deliversResult) {
+        const ended = yield* settled(parent.id, "completed");
+        const requeued = yield* watch(
+          (event) =>
+            event.type === "run.created" &&
+            event.payload.userMessageId === steerId &&
+            event.payload.status === "queued",
+        );
+        yield* answer(offers[0]!);
+        yield* cancel(offers[1]!);
+        yield* Fiber.join(ended);
+        yield* worker.drain();
+        yield* Fiber.join(requeued);
+        const requeuedSteer = (yield* queued).find((run) => run.userMessageId === steerId);
+        assert.include(requeuedSteer, { deliversResult: true, queueHeldByRepoCap: true });
         return;
       }
 
