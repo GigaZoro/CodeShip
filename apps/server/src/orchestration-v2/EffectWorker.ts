@@ -89,6 +89,8 @@ export interface OrchestrationEffectExecutorV2Shape {
     effect: EffectOutbox.OrchestrationEffectV2,
     options?: { readonly willRetry: boolean },
   ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
+  /** Optional hook invoked right after an effect reaches a terminal outbox state. */
+  readonly onEffectSettled?: (effect: EffectOutbox.OrchestrationEffectV2) => Effect.Effect<void>;
 }
 
 export class OrchestrationEffectExecutorV2 extends Context.Service<
@@ -176,6 +178,7 @@ export const layerExecutor: Layer.Layer<
             return continueRestartedRun({
               threadId: effect.threadId,
               sourceRunId,
+              deferRestartHoldRelease: true,
               ...(effect.request.processLossCount === undefined
                 ? {}
                 : { processLossCount: effect.request.processLossCount }),
@@ -187,14 +190,19 @@ export const layerExecutor: Layer.Layer<
               Effect.onError((cause) =>
                 willRetry || Cause.hasInterruptsOnly(cause)
                   ? Effect.void
-                  : threads.recoverDelegatedTask(effect.threadId, { sourceRunId }).pipe(
-                      Effect.catchCause((recoverCause) =>
-                        Effect.logError("orchestration-v2.delegated-task-recover-failed", {
-                          effectId: effect.id,
-                          cause: Cause.pretty(recoverCause),
-                        }),
+                  : threads
+                      .recoverDelegatedTask(effect.threadId, {
+                        sourceRunId,
+                        deferRestartHoldRelease: true,
+                      })
+                      .pipe(
+                        Effect.catchCause((recoverCause) =>
+                          Effect.logError("orchestration-v2.delegated-task-recover-failed", {
+                            effectId: effect.id,
+                            cause: Cause.pretty(recoverCause),
+                          }),
+                        ),
                       ),
-                    ),
               ),
               Effect.mapError(
                 (cause) =>
@@ -820,6 +828,24 @@ export const layerExecutor: Layer.Layer<
               );
         }
       }),
+      onEffectSettled: Effect.fn("OrchestrationEffectExecutorV2.onEffectSettled")(
+        function* (effect) {
+          if (effect.request.type !== "provider-runtime.continue") return;
+          yield* threads
+            .recoverDelegatedTask(effect.threadId, {
+              sourceRunId: effect.request.sourceRunId,
+              restartHoldReleaseOnly: true,
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logError("orchestration-v2.restart-hold-release-failed", {
+                  effectId: effect.id,
+                  cause: Cause.pretty(cause),
+                }),
+              ),
+            );
+        },
+      ),
     });
   }),
 );
@@ -1039,7 +1065,11 @@ export const layerWithOptions = (
             }
             return false;
           }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
-          if (cancelledBeforeExecution) return true;
+          const notifySettled = () => executor.onEffectSettled?.(effect) ?? Effect.void;
+          if (cancelledBeforeExecution) {
+            yield* notifySettled();
+            return true;
+          }
 
           const execution = executor
             .execute(effect, { willRetry: effect.attemptCount < maxAttempts })
@@ -1048,25 +1078,34 @@ export const layerWithOptions = (
             Effect.ensuring(outbox.clearCancellation(effect.id)),
           );
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
+            yield* notifySettled();
             return true;
           }
           if (Exit.isSuccess(exit)) {
             return yield* Effect.gen(function* () {
               const completed = yield* outbox.succeed({ effectId: effect.id, workerId });
               if (!completed) {
-                if (yield* wasCancelled(effect.id)) return true;
+                if (yield* wasCancelled(effect.id)) {
+                  yield* notifySettled();
+                  return true;
+                }
                 return yield* new OrchestrationEffectWorkerError({
                   operation: "complete",
                   effectId: effect.id,
                   cause: "The worker no longer owns the effect lease.",
                 });
               }
+              yield* notifySettled();
               return true;
             }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
           }
 
           const error = Cause.pretty(exit.cause);
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
+          const terminalFailure =
+            !nonRetryable &&
+            effect.attemptCount >= maxAttempts &&
+            (!ownsStartingRun(effect.request.type) || cannotSettleRun(exit.cause));
           yield* Effect.logWarning("Orchestration effect execution failed", {
             effectId: effect.id,
             effectType: effect.request.type,
@@ -1078,8 +1117,7 @@ export const layerWithOptions = (
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : effect.attemptCount >= maxAttempts &&
-                (!ownsStartingRun(effect.request.type) || cannotSettleRun(exit.cause))
+            : terminalFailure
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
                   .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
@@ -1092,12 +1130,18 @@ export const layerWithOptions = (
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {
-            if (yield* wasCancelled(effect.id)) return true;
+            if (yield* wasCancelled(effect.id)) {
+              yield* notifySettled();
+              return true;
+            }
             return yield* new OrchestrationEffectWorkerError({
               operation: "reschedule",
               effectId: effect.id,
               cause: "The worker no longer owns the effect lease.",
             });
+          }
+          if (nonRetryable || terminalFailure) {
+            yield* notifySettled();
           }
           return true;
         },

@@ -68,6 +68,8 @@ import {
   hasConfirmedProviderStart,
   isResultDeliveryRun,
   queuedRunsInDeliveryOrder,
+  restartHoldFields,
+  withDeliversResult,
 } from "./QueuedRunOrder.ts";
 import { hasRepoConcurrencyAdmission } from "../peer/RepoCapTuning.ts";
 import {
@@ -1131,10 +1133,7 @@ export const make = Effect.gen(function* () {
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
-                payload:
-                  runIsResult && withoutDrain.deliversResult !== true
-                    ? { ...withoutDrain, deliversResult: true as const }
-                    : withoutDrain,
+                payload: withDeliversResult(withoutDrain, runIsResult),
               });
             }
             continue;
@@ -1156,8 +1155,7 @@ export const make = Effect.gen(function* () {
               providerInstanceId: run.providerInstanceId,
               occurredAt: now,
               payload: {
-                ...withoutDrain,
-                deliversResult: true as const,
+                ...withDeliversResult(withoutDrain),
                 queueHeld: true,
                 queueHeldByRepoCap: true,
               },
@@ -1189,10 +1187,7 @@ export const make = Effect.gen(function* () {
             continue;
         }
         const { queueHeldByRepoCap, queueHeldByUpdateDrain: _staleDrain, ...unowned } = run;
-        const normalized =
-          runIsResult && unowned.deliversResult !== true
-            ? { ...unowned, deliversResult: true as const }
-            : unowned;
+        const normalized = withDeliversResult(unowned, runIsResult);
         const withoutDrain =
           queueHeldByRepoCap === undefined || resultBehindCutTurn
             ? normalized
@@ -1215,8 +1210,7 @@ export const make = Effect.gen(function* () {
             : {
                 ...withoutDrain,
                 status: "queued",
-                queueHeld: true,
-                ...(continueAfterRestart ? { queueHeldByRestart: true } : {}),
+                ...restartHoldFields(continueAfterRestart),
               },
         });
       }

@@ -1712,7 +1712,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const validatedExclusions: Array<ThreadId> = [];
     if (blockedResults.size > 0) {
       const states = yield* fallbackOnNonInterrupt(
-        store.getBlockedResultValidationStates([...blockedResults.keys()]),
+        store
+          .getBlockedResultValidationStates([...blockedResults.keys()])
+          .pipe(
+            Effect.tapError((cause) =>
+              Effect.logWarning("repo-capacity.held-results-read-failed", { cause }),
+            ),
+          ),
         () => new Map(),
       );
       for (const [threadId, snapshot] of blockedResults) {

@@ -50,6 +50,38 @@ export function isResultDeliveryRun(
   return isAutomaticCompletionRun(projection, run);
 }
 
+/** Normalizes a run carrying a command or delegate result so downstream SQL and queues see it. */
+export function withDeliversResult<T extends { readonly deliversResult?: true | undefined }>(
+  run: T,
+  isResult = true,
+): T {
+  return isResult && run.deliversResult !== true ? { ...run, deliversResult: true as const } : run;
+}
+
+/** Queue hold fields for a run waiting behind a restart continuation (or plain hold when off). */
+export function restartHoldFields(markRestart = true): {
+  readonly queueHeld: true;
+  readonly queueHeldByRestart?: true;
+} {
+  return markRestart ? { queueHeld: true, queueHeldByRestart: true } : { queueHeld: true };
+}
+
+/** Hold marker fields inherited from an active off-repo-cap barrier (restart, failure, or plain). */
+export function offRepoCapHoldFields(
+  barrier?: Pick<OrchestrationV2Run, "queueHeldByRestart" | "queueHeldByFailure">,
+):
+  | { readonly queueHeld: true; readonly queueHeldByRestart: true }
+  | { readonly queueHeld: true; readonly queueHeldByFailure: RunId }
+  | { readonly queueHeld: true } {
+  if (barrier === undefined || barrier.queueHeldByRestart === true) {
+    return { queueHeld: true, queueHeldByRestart: true };
+  }
+  if (barrier.queueHeldByFailure !== undefined) {
+    return { queueHeld: true, queueHeldByFailure: barrier.queueHeldByFailure };
+  }
+  return { queueHeld: true };
+}
+
 export interface ResultOrderKey {
   readonly arrivalOrder: number;
   readonly originRequestedAtMs: number;
@@ -117,6 +149,28 @@ export function wakeResultOrderKey(
 }
 
 /**
+ * Open claimed delegated completions whose wake run has not been created yet, in `O(R)`.
+ * Pass `ignoreMessageId` when dispatching that delivery's own wake run.
+ */
+export function eligiblePendingResultClaims(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  ignoreMessageId?: OrchestrationV2Run["userMessageId"],
+): ReadonlyArray<OrchestrationV2Run> {
+  const wakeMessageIds = new Set(runs.map((run) => run.userMessageId));
+  return runs.filter((run) => {
+    const delivery = run.delegatedCompletion?.delivery;
+    return (
+      run.delegatedCompletion?.disposition === "open" &&
+      delivery !== null &&
+      delivery !== undefined &&
+      run.providerThreadId !== null &&
+      (ignoreMessageId === undefined || delivery.messageId !== ignoreMessageId) &&
+      !wakeMessageIds.has(delivery.messageId)
+    );
+  });
+}
+
+/**
  * True while this chat has an open claimed delegated completion whose wake run has not been
  * created yet. Pass `ignoreMessageId` when dispatching that delivery's own wake run.
  */
@@ -124,24 +178,25 @@ export function hasEligiblePendingResultClaim(
   runs: ReadonlyArray<OrchestrationV2Run>,
   ignoreMessageId?: OrchestrationV2Run["userMessageId"],
 ): boolean {
-  return runs.some((run) => {
-    const delivery = run.delegatedCompletion?.delivery;
-    if (
-      run.delegatedCompletion?.disposition !== "open" ||
-      delivery === null ||
-      delivery === undefined ||
-      run.providerThreadId === null ||
-      (ignoreMessageId !== undefined && delivery.messageId === ignoreMessageId)
-    ) {
-      return false;
-    }
-    return !runs.some((wake) => wake.userMessageId === delivery.messageId);
-  });
+  return eligiblePendingResultClaims(runs, ignoreMessageId).length > 0;
 }
 
 export function isSupersededResume(run: OrchestrationV2Run, latest: OrchestrationV2Run | null) {
   return (
     run.manualContinuationOfRunId !== undefined && run.manualContinuationOfRunId !== latest?.id
+  );
+}
+
+/** A queued hold outside the repo-cap seat line (person/Stop, failure, or restart-cut turn). */
+export function isActiveOffRepoCapHold(
+  run: OrchestrationV2Run,
+  latest: OrchestrationV2Run | null,
+): boolean {
+  return (
+    run.status === "queued" &&
+    run.queueHeld === true &&
+    run.queueHeldByRepoCap !== true &&
+    !isSupersededResume(run, latest)
   );
 }
 

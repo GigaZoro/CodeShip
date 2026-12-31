@@ -392,6 +392,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     readonly sourceRunId: RunId;
     readonly processLossCount?: number;
     readonly cause?: BackgroundWorkLossCause;
+    readonly deferRestartHoldRelease?: boolean;
   }) {
     const settings = yield* ServerSettings.ServerSettingsService;
     const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
@@ -661,13 +662,17 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         }),
       );
   },
-  // Declined child continuations still owe parent results; existing continuation runs settle them instead.
+  // Declined child continuations still owe parent results, and any holds placed behind a
+  // pending continuation must re-evaluate once it stands down without creating a run.
   (effect, input) =>
     effect.pipe(
       Effect.andThen(
         Effect.gen(function* () {
           const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.recoverDelegatedTask(input.threadId, { sourceRunId: input.sourceRunId });
+          yield* threads.recoverDelegatedTask(input.threadId, {
+            sourceRunId: input.sourceRunId,
+            ...(input.deferRestartHoldRelease === true ? { deferRestartHoldRelease: true } : {}),
+          });
         }),
       ),
     ),

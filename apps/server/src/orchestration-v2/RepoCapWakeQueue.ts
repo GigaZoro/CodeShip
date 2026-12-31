@@ -33,7 +33,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   hasEligiblePendingResultClaim,
   intendedQueuedRun,
-  isSupersededResume,
+  isActiveOffRepoCapHold,
   oldestQueuedResult,
   pendingWorkspacePreparation,
   queuedRunsInDeliveryOrder,
@@ -442,15 +442,7 @@ export const make = Effect.gen(function* () {
       if (opened === "busy" || opened === undefined) return null;
       const latest = latestExecutedRun(opened.runs);
       const messageList = [...opened.messages.values()];
-      if (
-        opened.runs.some(
-          (candidate) =>
-            candidate.status === "queued" &&
-            candidate.queueHeld === true &&
-            candidate.queueHeldByRepoCap !== true &&
-            !isSupersededResume(candidate, latest),
-        )
-      ) {
+      if (opened.runs.some((candidate) => isActiveOffRepoCapHold(candidate, latest))) {
         stillWaiting = true;
         return null;
       }

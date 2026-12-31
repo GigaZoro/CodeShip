@@ -6,6 +6,7 @@ import {
   ProjectId,
   RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
@@ -43,13 +44,14 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
-import { oldestQueuedResult } from "./QueuedRunOrder.ts";
+import { isActiveOffRepoCapHold, oldestQueuedResult } from "./QueuedRunOrder.ts";
 import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import { supersededRun } from "./RestartBackgroundNote.ts";
 import { isActiveRun } from "./ThreadManagementService.ts";
@@ -117,6 +119,8 @@ interface Machine {
   managedPolicy?: NonNullable<
     Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2]
   >["managedPolicy"];
+  /** Override `continueThreadsAfterServerUpdate` in ServerSettings. */
+  continueThreadsAfterServerUpdate?: boolean;
   /** Count `getThreadRecords` vs batched `getBlockedResultValidationStates` reads. */
   threadRecordsReads?: number;
   blockedValidationReads?: number;
@@ -219,6 +223,9 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
         runEffectWorker: false,
         runContinuationWorker: machine.runContinuationWorker ?? true,
         ...(machine.managedPolicy === undefined ? {} : { managedPolicy: machine.managedPolicy }),
+        ...(machine.continueThreadsAfterServerUpdate === undefined
+          ? {}
+          : { continueThreadsAfterServerUpdate: machine.continueThreadsAfterServerUpdate }),
         ...(machine.wrapOrchestratorProjections === undefined
           ? {}
           : { wrapProjectionStore: machine.wrapOrchestratorProjections }),
@@ -2829,31 +2836,61 @@ it.effect(
       assert.isFalse(afterMutation.allowed);
       assert.equal(afterMutation.resultsAhead, 1);
 
-      // Part 3: EXPLAIN QUERY PLAN verifies the partial recovery index is used for 1, 3, and 100
-      // blocked chats (never walking thread_ordinal_idx across completed history).
+      // Part 3: Capture the actual production SQL statements via Effect's Tracer and verify
+      // EXPLAIN QUERY PLAN uses the partial recovery index for 1, 3, and 100 blocked chats as well
+      // as for getHeldResultRuns (never falling back to thread_ordinal_idx or full table scan).
       const sql = yield* SqlClient.SqlClient;
+      const captureStatements = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.gen(function* () {
+          const statements: Array<string> = [];
+          const tracer = Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              const end = span.end.bind(span);
+              span.end = (endTime, exit) => {
+                end(endTime, exit);
+                const query = span.attributes.get("db.query.text");
+                if (typeof query === "string") statements.push(query);
+              };
+              return span;
+            },
+          });
+          yield* effect.pipe(Effect.withTracer(tracer));
+          return statements;
+        });
+
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
       for (const batchSize of [1, 3, 100]) {
-        const ids = Array.from({ length: batchSize }, (_, i) => ThreadId.make(`thread:plan:${i}`));
-        const plan = yield* sql<{ readonly detail: string }>`
-          EXPLAIN QUERY PLAN
-          SELECT
-            thread_id,
-            run_id,
-            ordinal,
-            status,
-            json_extract(payload_json, '$.queueHeld') AS queue_held,
-            json_extract(payload_json, '$.queueHeldByRepoCap') AS queue_held_by_repo_cap,
-            json_extract(payload_json, '$.repoCapStartedByPerson') AS repo_cap_started_by_person
-          FROM orchestration_v2_projection_runs
-            INDEXED BY orchestration_v2_projection_runs_recovery_idx
-          WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-            AND thread_id IN ${sql.in(ids)}
-        `;
+        const ids = Array.from({ length: batchSize }, (_, i) =>
+          i < blockedChats.length ? blockedChats[i]! : ThreadId.make(`thread:plan:${i}`),
+        );
+        const captured = yield* captureStatements(
+          projections.getBlockedResultValidationStates(ids),
+        );
+        const runQuery = captured.find((statement) =>
+          statement.includes("FROM orchestration_v2_projection_runs"),
+        );
+        assert.isDefined(runQuery);
+        const plan = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${runQuery}`,
+        );
         const details = plan.map((row) => row.detail).join(" | ");
         assert.include(details, "orchestration_v2_projection_runs_recovery_idx");
         assert.notInclude(details, "orchestration_v2_projection_runs_thread_ordinal_idx");
         assert.notInclude(details, "SCAN orchestration_v2_projection_runs");
       }
+
+      const heldStatements = yield* captureStatements(projections.getHeldResultRuns({ limit: 50 }));
+      const heldQuery = heldStatements.find((statement) =>
+        statement.includes("FROM orchestration_v2_projection_runs"),
+      );
+      assert.isDefined(heldQuery);
+      const heldPlan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${heldQuery}`,
+      );
+      const heldDetails = heldPlan.map((row) => row.detail).join(" | ");
+      assert.include(heldDetails, "orchestration_v2_projection_runs_recovery_idx");
+      assert.notInclude(heldDetails, "SCAN orchestration_v2_projection_runs");
     }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
   },
 );
@@ -3145,4 +3182,373 @@ it.effect(
       assert.isAtMost(messageIdReads, totalMessages * 5);
     }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
   },
+);
+
+const seedPendingRestartNoteOnCompletedRun = Effect.fn("test.resultWake.seedPendingRestartNote")(
+  function* (
+    name: string,
+    options?: {
+      readonly processLossCount?: number;
+      readonly includeStopInterrupt?: boolean;
+      readonly startOpenCommand?: boolean;
+    },
+  ) {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const now = yield* DateTime.now;
+    const chat = yield* runningChat(name);
+    if (options?.startOpenCommand !== false) {
+      yield* startCommand(chat, name);
+    }
+    yield* endTurn(chat, "completed");
+    yield* outbox.cancelUnsettled({
+      threadId: chat,
+      effectTypes: ["provider-turn.start"],
+      reason: "test-completed-turn",
+    });
+    const completedRun = (yield* orchestrator.getThreadProjection(chat)).runs[0]!;
+    const completedWithLostWork: OrchestrationV2Run = {
+      ...completedRun,
+      restartCancelledBackgroundWork: [
+        {
+          kind: "shell",
+          id: `cmd:lost:${name}`,
+          label: "lost background command",
+          awaited: true,
+        },
+      ],
+    };
+    yield* sink.writeWithEffects({
+      commandId: CommandId.make(`command:seed-restart-note:${name}`),
+      events: [
+        {
+          id: EventId.make(`event:seed-restart-note:${name}`),
+          type: "run.updated",
+          threadId: chat,
+          runId: completedRun.id,
+          occurredAt: now,
+          payload: completedWithLostWork,
+        },
+        ...(options?.includeStopInterrupt === true
+          ? [
+              {
+                id: EventId.make(`event:seed-stop-interrupt:${name}`),
+                type: "turn-item.updated" as const,
+                threadId: chat,
+                runId: completedRun.id,
+                nodeId: completedRun.rootNodeId!,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`item:stop:${name}`),
+                  type: "run_interrupt_request" as const,
+                  threadId: chat,
+                  runId: completedRun.id,
+                  nodeId: completedRun.rootNodeId!,
+                  providerThreadId: completedRun.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 99,
+                  status: "completed" as const,
+                  title: "Interrupt requested",
+                  startedAt: now,
+                  updatedAt: now,
+                  completedAt: now,
+                  message: "user_stop",
+                },
+              },
+            ]
+          : []),
+      ],
+      effects: [
+        EffectOutbox.restartContinuationEffect({
+          commandId: CommandId.make(`command:restart-continue:${name}`),
+          threadId: chat,
+          sourceRunId: completedRun.id,
+          ...(options?.processLossCount === undefined
+            ? {}
+            : { processLossCount: options.processLossCount }),
+        }),
+      ],
+    });
+    return { chat, sourceRunId: completedRun.id };
+  },
+);
+
+it.effect(
+  "releases restart-held results and plain server wakes when continueThreadsAfterServerUpdate is false",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      // Case 1: result arrives while continuation is pending with continueThreadsAfterServerUpdate: false.
+      const { chat: resultChat } = yield* seedPendingRestartNoteOnCompletedRun("standdown-result");
+      yield* endCommand(resultChat);
+      const heldResult = yield* runOf(resultChat);
+      assert.equal(heldResult.status, "queued");
+      assert.isTrue(heldResult.queueHeld);
+      assert.isTrue(heldResult.queueHeldByRestart);
+      assert.isUndefined(heldResult.queueHeldByRepoCap);
+
+      // EffectWorker runs provider-runtime.continue -> stands down ("disabled") -> settles outbox
+      // -> re-evaluates restart holds -> moves result onto repo-cap seat line.
+      assert.isTrue(yield* worker.runOnce());
+      const afterStandDown = (yield* orchestrator.getThreadProjection(resultChat)).runs.find(
+        (run) => run.id === heldResult.id,
+      )!;
+      assert.isUndefined(afterStandDown.queueHeldByRestart);
+      assert.isTrue(afterStandDown.queueHeldByRepoCap);
+
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([resultChat]), [resultChat]);
+
+      // A second result arriving after stand-down also runs instead of getting stuck.
+      yield* startCommand(resultChat, "standdown-result-2");
+      yield* endTurn(resultChat, "completed");
+      yield* endCommand(resultChat);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([resultChat]), [resultChat]);
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* outbox.cancelUnsettled({
+        threadId: resultChat,
+        effectTypes: ["provider-turn.start"],
+        reason: "test-admitted",
+      });
+
+      // Case 2: plain server wake with continueThreadsAfterServerUpdate: false starts immediately.
+      const { chat: wakeChat } = yield* seedPendingRestartNoteOnCompletedRun("standdown-wake", {
+        startOpenCommand: false,
+      });
+      yield* send(wakeChat, "plain-server-wake", "server wake");
+      const heldWake = yield* runOf(wakeChat);
+      assert.isTrue(heldWake.queueHeldByRestart);
+
+      assert.isTrue(yield* worker.runOnce());
+      const afterWakeStandDown = (yield* orchestrator.getThreadProjection(wakeChat)).runs.find(
+        (run) => run.id === heldWake.id,
+      )!;
+      assert.isUndefined(afterWakeStandDown.queueHeldByRestart);
+      assert.isNotTrue(afterWakeStandDown.queueHeld);
+      assert.equal(afterWakeStandDown.status, "starting");
+      assert.deepEqual(yield* activeChats([wakeChat]), [wakeChat]);
+    }).pipe(
+      Effect.provide(layerMachine(4, { continueThreadsAfterServerUpdate: false })),
+      withIsolatedMachineChecks,
+    ),
+);
+
+it.effect(
+  "releases restart-held results on restart-loop limit and non-Stop cancellation, while keeping normal continuations and Stop holds intact",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      // Case 3: default settings with processLossCount: 4 (restart-loop limit) releases result.
+      const { chat: loopChat } = yield* seedPendingRestartNoteOnCompletedRun("restart-loop-limit", {
+        processLossCount: 4,
+      });
+      yield* endCommand(loopChat);
+      const loopResult = yield* runOf(loopChat);
+      assert.isTrue(loopResult.queueHeldByRestart);
+
+      assert.isTrue(yield* worker.runOnce());
+      const afterLoopLimit = (yield* orchestrator.getThreadProjection(loopChat)).runs.find(
+        (run) => run.id === loopResult.id,
+      )!;
+      assert.isUndefined(afterLoopLimit.queueHeldByRestart);
+      assert.isTrue(afterLoopLimit.queueHeldByRepoCap);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([loopChat]), [loopChat]);
+      yield* outbox.cancelUnsettled({
+        threadId: loopChat,
+        effectTypes: ["provider-turn.start"],
+        reason: "test-admitted",
+      });
+
+      // Case 4: non-Stop cancellation of provider-runtime.continue releases restart-held result.
+      const { chat: cancelChat } = yield* seedPendingRestartNoteOnCompletedRun("non-stop-cancel");
+      yield* endCommand(cancelChat);
+      const cancelResult = yield* runOf(cancelChat);
+      assert.isTrue(cancelResult.queueHeldByRestart);
+      yield* outbox.cancelUnsettled({
+        threadId: cancelChat,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "stale-continuation",
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const afterCancel = (yield* orchestrator.getThreadProjection(cancelChat)).runs.find(
+        (run) => run.id === cancelResult.id,
+      )!;
+      assert.isUndefined(afterCancel.queueHeldByRestart);
+      assert.isTrue(afterCancel.queueHeldByRepoCap);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([cancelChat]), [cancelChat]);
+      yield* outbox.cancelUnsettled({
+        threadId: cancelChat,
+        effectTypes: ["provider-turn.start"],
+        reason: "test-admitted",
+      });
+
+      // Control A: Stop (run_interrupt_request) must NOT auto-release restart holds.
+      const { chat: stopChat } = yield* seedPendingRestartNoteOnCompletedRun("stop-preserved", {
+        includeStopInterrupt: true,
+      });
+      yield* endCommand(stopChat);
+      const stopResult = yield* runOf(stopChat);
+      assert.isTrue(stopResult.queueHeldByRestart);
+      assert.isTrue(yield* worker.runOnce());
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([stopChat]), []);
+      assert.isTrue(
+        (yield* orchestrator.getThreadProjection(stopChat)).runs.find(
+          (run) => run.id === stopResult.id,
+        )?.queueHeld,
+      );
+
+      // Control B: normal continuation (default settings, processLossCount: 1) starts its
+      // continuation run and keeps the result held behind it until that continuation ends.
+      const { chat: normalChat } = yield* seedPendingRestartNoteOnCompletedRun("normal-continue", {
+        processLossCount: 1,
+      });
+      yield* endCommand(normalChat);
+      const normalResult = yield* runOf(normalChat);
+      assert.isTrue(normalResult.queueHeldByRestart);
+      assert.isTrue(yield* worker.runOnce());
+      const normalRuns = (yield* orchestrator.getThreadProjection(normalChat)).runs;
+      assert.isTrue(
+        normalRuns.some((run) => run.restartContinuationOfRunId !== undefined && isActiveRun(run)),
+      );
+      assert.equal(normalRuns.find((run) => run.id === normalResult.id)?.status, "queued");
+    }).pipe(Effect.provide(layerMachine(4)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "matches ProjectionStore SQL off-repo-cap hold exclusion with shared isActiveOffRepoCapHold",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+
+      type HoldCase = {
+        readonly name: string;
+        readonly expectOffCapBarrier: boolean;
+        readonly setup: (
+          latestExecutedId: RunId,
+          olderExecutedId: RunId,
+          sibling: OrchestrationV2Run,
+        ) => ReadonlyArray<OrchestrationV2Run>;
+      };
+
+      const cases: ReadonlyArray<HoldCase> = [
+        {
+          name: "plain-stop-hold",
+          expectOffCapBarrier: true,
+          setup: (_latest, _older, sibling) => [{ ...sibling, queueHeld: true }],
+        },
+        {
+          name: "failure-hold",
+          expectOffCapBarrier: true,
+          setup: (latest, _older, sibling) => [
+            { ...sibling, queueHeld: true, queueHeldByFailure: latest },
+          ],
+        },
+        {
+          name: "restart-hold",
+          expectOffCapBarrier: true,
+          setup: (_latest, _older, sibling) => [
+            { ...sibling, queueHeld: true, queueHeldByRestart: true },
+          ],
+        },
+        {
+          name: "active-manual-resume",
+          expectOffCapBarrier: true,
+          setup: (latest, _older, sibling) => [
+            { ...sibling, queueHeld: true, manualContinuationOfRunId: latest },
+          ],
+        },
+        {
+          name: "superseded-manual-resume",
+          expectOffCapBarrier: false,
+          setup: (_latest, older, sibling) => [
+            { ...sibling, queueHeld: true, manualContinuationOfRunId: older },
+          ],
+        },
+        {
+          name: "repo-cap-hold",
+          expectOffCapBarrier: false,
+          setup: (_latest, _older, sibling) => [
+            { ...sibling, queueHeld: true, queueHeldByRepoCap: true },
+          ],
+        },
+        {
+          name: "unheld-queued",
+          expectOffCapBarrier: false,
+          setup: (_latest, _older, sibling) => [{ ...sibling, queueHeld: false }],
+        },
+      ];
+
+      const seenChats: Array<ThreadId> = [];
+      for (const holdCase of cases) {
+        const chat = yield* chatWaitingForCommand(`parity-${holdCase.name}`);
+        const olderExecutedId = (yield* orchestrator.getThreadProjection(chat)).runs[0]!.id;
+        // Add a second executed run so olderExecutedId is strictly older than latestExecutedRun.
+        yield* continueTurn(chat);
+        yield* endTurn(chat, "completed");
+        const latestExecuted = (yield* orchestrator.getThreadProjection(chat)).runs.find(
+          (run) => run.id !== olderExecutedId && run.status === "completed",
+        )!;
+        yield* endCommand(chat);
+        // Queue a sibling without starting an active run on the idle chat.
+        yield* send(chat, `parity-sibling-${holdCase.name}`, "agent at a full machine");
+        const proj = yield* orchestrator.getThreadProjection(chat);
+        const rawSibling = proj.runs.at(-1)!;
+        assert.equal(rawSibling.status, "queued");
+        const {
+          queueHeld: _h,
+          queueHeldByRepoCap: _rc,
+          queueHeldByRestart: _rr,
+          queueHeldByFailure: _rf,
+          manualContinuationOfRunId: _mc,
+          ...cleanSibling
+        } = rawSibling;
+        const updatedSiblings = holdCase.setup(latestExecuted.id, olderExecutedId, cleanSibling);
+        yield* sink.write({
+          events: updatedSiblings.map((payload) => ({
+            id: EventId.make(`event:parity:${holdCase.name}:${payload.id}`),
+            type: "run.updated" as const,
+            threadId: chat,
+            runId: payload.id,
+            occurredAt: now,
+            payload,
+          })),
+        });
+        const afterRuns = (yield* orchestrator.getThreadProjection(chat)).runs;
+        const jsHasOffCapBarrier = afterRuns.some((run) =>
+          isActiveOffRepoCapHold(run, latestExecuted),
+        );
+        assert.equal(
+          jsHasOffCapBarrier,
+          holdCase.expectOffCapBarrier,
+          `JS isActiveOffRepoCapHold expectation mismatch for ${holdCase.name}`,
+        );
+        const sqlCountForChat = yield* projections.countThreadsWithHeldResults({
+          excluding: seenChats,
+          limit: 10,
+        });
+        assert.equal(
+          sqlCountForChat === 1,
+          !jsHasOffCapBarrier,
+          `SQL/JS off-repo-cap parity mismatch for ${holdCase.name}`,
+        );
+        seenChats.push(chat);
+      }
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
 );
