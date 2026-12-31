@@ -4,12 +4,17 @@ import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ReviewMaterialReceipt } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
+import { READ_MATERIAL_MAX_RESULT_CHARS } from "@t3tools/provider-core/server/reviewMaterial";
+import { Tool } from "effect/ai";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
+import { ReviewAssignmentToolkit } from "./toolkits/reviewAssignment/tools.ts";
 
 const handle = "assignment-1";
 const owner = ThreadId.make("thread-evaluator");
@@ -398,5 +403,140 @@ it.effect("drops the oldest idle assignment, never one a session reads, when it 
     );
 
     assert.deepEqual(held, [true, false, true, true]);
+  }).pipe(Effect.provide(registryLayer)),
+);
+
+it.effect("enforces the same read_material JSON result limit in Tool.Meta and registerFiles", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const pathService = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-review-limit-" });
+    const registry = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
+    const readMaterialTool = ReviewAssignmentToolkit.tools.read_material;
+    const toolMeta = Context.getOrUndefined(readMaterialTool.annotations, Tool.Meta);
+    const annotatedLimit = toolMeta?.["anthropic/maxResultSizeChars"];
+
+    assert.equal(READ_MATERIAL_MAX_RESULT_CHARS, 500_000);
+    assert.equal(annotatedLimit, READ_MATERIAL_MAX_RESULT_CHARS);
+    const toolsSource = yield* fileSystem.readFileString(
+      pathService.join(import.meta.dirname, "toolkits/reviewAssignment/tools.ts"),
+    );
+    const registrySource = yield* fileSystem.readFileString(
+      pathService.join(import.meta.dirname, "ReviewAssignmentRegistry.ts"),
+    );
+    assert.include(toolsSource, "READ_MATERIAL_MAX_RESULT_CHARS");
+    assert.include(registrySource, "READ_MATERIAL_MAX_RESULT_CHARS");
+    if (typeof annotatedLimit !== "number") return;
+
+    const wrapperChars = JSON.stringify({ text: "" }).length;
+    const atLimitPath = `${directory}/exact.txt`;
+    const overLimitPath = `${directory}/oversized.txt`;
+    const escapedOverLimitPath = `${directory}/escaped.json`;
+    const hugeFilePath = `${directory}/huge.txt`;
+    yield* fileSystem.writeFileString(atLimitPath, "a".repeat(annotatedLimit - wrapperChars));
+    yield* fileSystem.writeFileString(overLimitPath, "a".repeat(annotatedLimit - wrapperChars + 1));
+    // Fewer raw bytes than the limit, but JSON escaping doubles each quote past it.
+    yield* fileSystem.writeFileString(
+      escapedOverLimitPath,
+      '"'.repeat(Math.ceil((annotatedLimit - wrapperChars) / 2) + 1),
+    );
+    yield* fileSystem.writeFileString(hugeFilePath, "");
+    yield* fileSystem.truncate(hugeFilePath, 2 * 1024 * 1024);
+
+    const accepted = yield* registry.registerFiles({
+      owner,
+      material: [{ side: "head", path: "src/exact.txt", file: atLimitPath }],
+    });
+    assert.equal(accepted.material.length, 1);
+
+    const plainRefusal = yield* registry
+      .registerFiles({
+        owner,
+        material: [{ side: "head", path: "src/oversized.txt", file: overLimitPath }],
+      })
+      .pipe(Effect.flip);
+    assert.equal(plainRefusal.reason, "too_large");
+    assert.include(plainRefusal.message, "src/oversized.txt");
+    assert.include(plainRefusal.message, String(annotatedLimit));
+
+    const escapedRefusal = yield* registry
+      .registerFiles({
+        owner,
+        material: [{ path: "src/escaped.json", file: escapedOverLimitPath }],
+      })
+      .pipe(Effect.flip);
+    assert.equal(escapedRefusal.reason, "too_large");
+    assert.include(escapedRefusal.message, "src/escaped.json");
+    assert.include(escapedRefusal.message, String(annotatedLimit));
+
+    const hugeRefusal = yield* registry
+      .registerFiles({
+        owner,
+        material: [{ file: hugeFilePath }],
+      })
+      .pipe(Effect.flip);
+    assert.equal(hugeRefusal.reason, "too_large");
+    assert.include(hugeRefusal.message, hugeFilePath);
+    assert.include(hugeRefusal.message, String(annotatedLimit));
+
+    // Each 3-byte UTF-8 file fits inside 500,000 JSON chars, while 7 of them exceed the 8 MiB cap.
+    const euroFilePath = `${directory}/euros.txt`;
+    yield* fileSystem.writeFileString(euroFilePath, "€".repeat(450_000));
+    const totalCapRefusal = yield* registry
+      .registerFiles({
+        owner,
+        material: Array.from({ length: 7 }, (_, idx) => ({
+          path: `src/part-${idx}.txt`,
+          file: euroFilePath,
+        })),
+      })
+      .pipe(Effect.flip);
+    assert.equal(totalCapRefusal.reason, "too_large");
+    assert.include(totalCapRefusal.message, "material[6]");
+    assert.include(totalCapRefusal.message, "8388608");
+  }).pipe(Effect.provide(registryLayer)),
+);
+
+it.effect("refuses oversized custom-broker reads without recording a receipt", () =>
+  Effect.gen(function* () {
+    const registry = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
+    const receipts: Array<ReviewMaterialReceipt> = [];
+    const customHandle = "assignment-oversized-broker";
+    const customPin = { handle: customHandle, path: "brief.json" } as const;
+    yield* registry.register({
+      handle: customHandle,
+      owner,
+      allowedReads: [customPin],
+      read: async () => new TextEncoder().encode("x".repeat(500_001)),
+      record: async (receipt) => {
+        receipts.push(receipt);
+      },
+    });
+    const session = yield* registry.openSession({
+      threadId,
+      handle: customHandle,
+      owner,
+      providerInstanceId,
+    });
+    yield* session.attest({
+      runId: "run-oversized",
+      driver: "claudeAgent",
+      nativeAccount: digest,
+      model: "claude-sonnet-4-6",
+      effort: "high",
+      effectiveTools: [readTool],
+      mcpServers: [McpProviderSession.REVIEW_ASSIGNMENT_MCP_SERVER],
+      cwd: session.cwd,
+      instructionDigest: digest,
+      promptDigest: digest,
+    });
+
+    const failure = yield* registry
+      .readMaterial({ threadId, handle: customHandle }, customPin)
+      .pipe(Effect.flip);
+
+    assert.equal(failure._tag, "ReviewMaterialUnavailableError");
+    assert.deepEqual(receipts, []);
+    assert.deepEqual((yield* registry.evidence(threadId))?.receipts, []);
   }).pipe(Effect.provide(registryLayer)),
 );

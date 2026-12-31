@@ -18,6 +18,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { READ_MATERIAL_MAX_RESULT_CHARS } from "@t3tools/provider-core/server/reviewMaterial";
 import {
   decodeHttpClientMcpExchange,
   decodeMcpResponseStream,
@@ -3197,7 +3198,13 @@ it.effect(
                 (body) =>
                   (
                     body as {
-                      result: { tools: ReadonlyArray<{ name: string; description: string }> };
+                      result: {
+                        tools: ReadonlyArray<{
+                          name: string;
+                          description: string;
+                          _meta?: Record<string, unknown>;
+                        }>;
+                      };
                     }
                   ).result.tools,
               ),
@@ -3243,6 +3250,9 @@ it.effect(
         const tools = yield* reviewer.listed;
         expect(tools.map((tool) => tool.name)).toEqual([McpProviderSession.REVIEW_ASSIGNMENT_TOOL]);
         expect(tools[0]?.description).toMatch(/omit .side. unless/i);
+        expect(tools[0]?._meta).toEqual({
+          "anthropic/maxResultSizeChars": READ_MATERIAL_MAX_RESULT_CHARS,
+        });
         // Unattested, the session reads nothing.
         expect(yield* reviewer.read(pin)).toMatchObject(unavailable);
 
