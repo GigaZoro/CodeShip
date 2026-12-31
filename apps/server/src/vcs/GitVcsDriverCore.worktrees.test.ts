@@ -66,6 +66,7 @@ import {
   initRepoWithCommit,
   withGitFileProtocol,
   makeFailedHandle,
+  unreadableConfigMessage,
 } from "./GitVcsDriverCore.testkit.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
@@ -1034,6 +1035,42 @@ it.layer(layerTest)("Git worktree creation", (it) => {
 
   const failedReset = "fatal: Could not reset index file to revision 'HEAD'.";
 
+  it.effect.each([
+    {
+      name: "repeats and names a failure",
+      printed: "fatal: Could not write new index file.",
+      adds: 2,
+      said: "Git said: fatal: Could not write new index file.",
+    },
+    {
+      name: "does not repeat a known failure",
+      printed: "fatal: 'feature/late' is already checked out at '/elsewhere'",
+      adds: 1,
+      said: "(branch_checked_out_in_worktree)",
+    },
+  ])("$name that Git printed past the stored output", ({ printed, adds, said }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const stderr = `${"x".repeat(1_000_100)}\r${printed}\n`;
+      const { driver, worktreeAdds } = yield* failFirst(2, isWorktreeAdd, stderr);
+      const { logger, warnings } = collectWarnings();
+
+      const error = yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/late" })
+        .pipe(Effect.flip, Effect.provide(Logger.layer([logger])));
+
+      assert.equal(worktreeAdds().length, adds);
+      assert.include(error.message, said);
+      assert.equal(error.stderrLength, stderr.length);
+      const logged = JSON.stringify(warnings);
+      if (adds === 2) {
+        assert.include(logged, said);
+        assert.include(logged, `"stderrLength":${stderr.length}`);
+      }
+    }),
+  );
+
   it.effect.each(["a new branch", "an existing branch"] as const)(
     "repeats a worktree add of %s once when it failed for an unknown reason and left nothing",
     (branch) =>
@@ -1138,6 +1175,97 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       assert.equal(worktreeAdds().length, 1);
       if (left === "sparse")
         assert.include(error.message, "fatal: Could not reset index file to revision '…'.");
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "the first try reads the start point",
+      failures: 0,
+      nth: 1,
+      command: (branch: string) => `rev-parse --symbolic-full-name ${branch}`,
+    },
+    {
+      name: "the first try reads the base",
+      failures: 0,
+      nth: 1,
+      command: (branch: string) =>
+        `rev-parse --symbolic-full-name --verify --end-of-options ${branch}`,
+    },
+    {
+      name: "the repeat reads the start point",
+      failures: 1,
+      nth: 2,
+      command: (branch: string) => `rev-parse --symbolic-full-name ${branch}`,
+    },
+  ])("leaves no new branch when cancelled while $name", ({ failures, nth, command }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const reached = yield* Deferred.make<void>();
+      let seen = 0;
+      const pausing = ChildProcessSpawner.make((spawned) => {
+        const isPauseCommand =
+          ChildProcess.isStandardCommand(spawned) &&
+          spawned.args.map(String).join(" ") === command(initialBranch);
+        if (!isPauseCommand || ++seen !== nth) return delegate.spawn(spawned);
+        return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never));
+      });
+      const { driver, worktreeAdds } = yield* failFirst(failures, isWorktreeAdd, failedReset).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, pausing),
+      );
+
+      const creation = yield* driver
+        .createWorktree({
+          cwd,
+          path: null,
+          refName: initialBranch,
+          newRefName: "feature/cancelled",
+          baseRefName: initialBranch,
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(reached);
+      yield* Fiber.interrupt(creation);
+
+      assert.equal(worktreeAdds().length, failures);
+      assert.notInclude(yield* git(cwd, ["branch", "--list"]), "feature/cancelled");
+    }),
+  );
+
+  it.effect.each([
+    ["repeats a worktree add whose child died reading a config another git was replacing", "\n"],
+    [
+      "does not repeat a worktree add whose hook printed that after a progress update",
+      "\nHook progress 25%\r",
+    ],
+  ] as const)("%s", ([, separator]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "config");
+      const leavesFolder = separator !== "\n";
+      const { driver, worktreeAdds } = yield* raceOnce(
+        isWorktreeAdd,
+        `Preparing worktree (checking out 'feature/config')${separator}${unreadableConfigMessage}`,
+        leavesFolder ? Effect.sync(() => NodeFS.mkdirSync(worktreePath)) : Effect.void,
+      );
+
+      // The retry waits on the real clock.
+      const outcome = yield* TestClock.withLive(
+        driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/config",
+        }),
+      ).pipe(Effect.result);
+
+      assert.equal(worktreeAdds().length, leavesFolder ? 1 : 2);
+      assert.equal(
+        Result.isFailure(outcome) ? outcome.failure.reason : "created",
+        leavesFolder ? "config_unreadable" : "created",
+      );
     }),
   );
 
@@ -1637,6 +1765,11 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     );
     assert.equal(
       facts(traceErrorEvent(message, "%s: %s")),
+      "Exit code 128. Git said: fatal: (message withheld)",
+    );
+    // Longer than any format of Git's, so not one of them.
+    assert.equal(
+      facts(traceErrorEvent(message, `the gremlins ate %s ${"and more ".repeat(40)}`)),
       "Exit code 128. Git said: fatal: (message withheld)",
     );
   });

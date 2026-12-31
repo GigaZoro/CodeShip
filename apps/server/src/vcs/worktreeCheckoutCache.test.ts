@@ -12,13 +12,15 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Result from "effect/Result";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
-import { initRepoWithCommit, makeTmpDir } from "./GitVcsDriverCore.testkit.ts";
+import { initRepoWithCommit, makeFailedGitHandle, makeTmpDir } from "./GitVcsDriverCore.testkit.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 
 // Tests close their own scope first, so background cache builds finish before the temp folder goes.
@@ -69,10 +71,16 @@ const setup = Effect.gen(function* () {
   sh(repo, ["commit", "-qm", "initial"]);
 
   const spawned: Array<ReadonlyArray<string>> = [];
+  const failingAdds = { left: 0, stderr: "" };
   const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
   const spawner = ChildProcessSpawner.make((command) => {
-    if (ChildProcess.isStandardCommand(command)) spawned.push(command.args.map(String));
-    return delegate.spawn(command);
+    if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
+    const args = command.args.map(String);
+    spawned.push(args);
+    if (failingAdds.left === 0 || !args.includes("add") || args.includes("-h"))
+      return delegate.spawn(command);
+    failingAdds.left -= 1;
+    return Effect.succeed(makeFailedGitHandle(failingAdds.stderr));
   });
   const clone = yield* testCloner;
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -105,11 +113,15 @@ const setup = Effect.gen(function* () {
         args.includes(NodePath.join(root, name)) &&
         !args.includes("--no-checkout"),
     );
+  const addsOf = (name: string) =>
+    spawned.filter((args) => args.includes("add") && args.includes(NodePath.join(root, name)));
   return {
     root,
     repo,
     create,
     checkedOutWithGit,
+    addsOf,
+    failingAdds,
     cacheDir: worktreeCheckoutCacheDir,
     build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
   };
@@ -201,6 +213,40 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
       // The clone has its own files: editing one leaves the cache and the other worktree alone.
       NodeFS.writeFileSync(NodePath.join(fast, "README.md"), "changed\n");
       assert.equal(sh(stock, ["status", "--porcelain"]), "");
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect.each([
+    { name: "repeats a one-off failure once", failures: 1, known: false, adds: 2 },
+    { name: "reports a failure that comes back", failures: 9, known: false, adds: 2 },
+    { name: "does not repeat a known failure", failures: 9, known: true, adds: 1 },
+  ])("$name when it registers the worktree of a cached checkout", ({ failures, known, adds }) =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      yield* fixture.build(yield* fixture.create("stock", "main", false));
+      fixture.failingAdds.left = failures;
+      fixture.failingAdds.stderr = known
+        ? "fatal: 'fast' is already checked out at '/elsewhere'"
+        : "fatal: Could not write new index file.";
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make<unknown, void>(({ logLevel, message }) => {
+        if (logLevel === "Warn") warnings.push(message);
+      });
+
+      const outcome = yield* fixture
+        .create("fast")
+        .pipe(Effect.result, Effect.provide(Logger.layer([logger])));
+
+      assert.equal(Result.isSuccess(outcome), failures === 1);
+      assert.deepEqual(
+        fixture.addsOf("fast").map((args) => args.includes("--no-checkout")),
+        [true, false].slice(0, adds),
+      );
+      assert.equal(
+        JSON.stringify(warnings).split("fatal: Could not write new index file.").length - 1,
+        adds - 1,
+      );
+      if (failures > 1) assert.equal(sh(fixture.repo, ["branch", "--list", "fast"]), "");
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 

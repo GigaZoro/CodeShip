@@ -21,6 +21,8 @@ import {
   layerServerConfig,
   layerTest,
   makeDriverReleasingLock,
+  makeFailedGitHandle,
+  makeFailedHandle,
   makeUnreadableConfigHandle,
   makeTmpDir,
   writeTextFile,
@@ -28,6 +30,7 @@ import {
   initRepoWithCommit,
   gitWithStdin,
   makeSuccessfulHandle,
+  unreadableConfigMessage,
 } from "./GitVcsDriverCore.testkit.ts";
 
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -752,6 +755,51 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
 
       assert.equal(result.stdout.trim(), "present");
       assert.equal(yield* Ref.get(attempts), 2);
+    }),
+  );
+
+  it.effect.each([
+    [
+      "repeats a command that Windows warned before it died reading the config",
+      makeFailedGitHandle(
+        `warning: unable to access '.git/config': Permission denied\n${unreadableConfigMessage}`,
+      ),
+      2,
+    ],
+    [
+      "does not repeat a command whose hook printed the same after a progress update",
+      makeFailedGitHandle(`Hook progress 25%\r${unreadableConfigMessage}`),
+      1,
+    ],
+    [
+      "does not repeat a command that ended with its hook's own exit code",
+      makeFailedHandle(unreadableConfigMessage),
+      1,
+    ],
+  ] as const)("%s", ([, failed, attempts]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const spawned = yield* Ref.make(0);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) =>
+        ChildProcess.isStandardCommand(command) && command.args.includes("t3.test")
+          ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
+              Effect.map((count) => (count === 1 ? failed : makeSuccessfulHandle(""))),
+            )
+          : delegate.spawn(command),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+
+      // The retry waits on the real clock.
+      yield* TestClock.withLive(
+        driver.execute({ operation: "test.command", cwd, args: ["commit", "-m", "t3.test"] }),
+      ).pipe(Effect.ignore);
+
+      assert.equal(yield* Ref.get(spawned), attempts);
     }),
   );
 

@@ -161,8 +161,10 @@ export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
 
-export const makeUnreadableConfigHandle = () =>
-  makeFailedGitHandle("fatal: unknown error occurred while reading the configuration files");
+export const unreadableConfigMessage =
+  "fatal: unknown error occurred while reading the configuration files";
+
+export const makeUnreadableConfigHandle = () => makeFailedGitHandle(unreadableConfigMessage);
 
 export const makeFailedHandle = (stderr: string) =>
   ChildProcessSpawner.makeHandle({
