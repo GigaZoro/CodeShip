@@ -23,6 +23,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { retryWhileOsBusy } from "@t3tools/shared/osWait";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -502,7 +503,7 @@ export const make = Effect.gen(function* () {
     const { totalTimeoutMs } = input;
     if (totalTimeoutMs === undefined) return yield* execution;
     return yield* execution.pipe(
-      Effect.timeoutOrElse({
+      timeoutProcessOrElse({
         duration: totalTimeoutMs,
         orElse: () =>
           Effect.fail(

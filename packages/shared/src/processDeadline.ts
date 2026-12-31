@@ -1,3 +1,4 @@
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -15,6 +16,16 @@ const SETTLE_WINDOW_MS = 50;
 const ON_TIME_MS = 5;
 // Bounds the wait while the loop keeps stalling.
 const MAX_SETTLE_WINDOWS = 20;
+
+/**
+ * Whether a process that runs past its time limit is given up. The server's test setup lifts the
+ * limits of every test on the real clock, where a busy machine would otherwise decide its answer;
+ * a test about such a limit provides `Effect.succeed(true)`.
+ */
+export const ProcessLimitsApply = Context.Reference<Effect.Effect<boolean>>(
+  "@t3tools/shared/processDeadline/ProcessLimitsApply",
+  { defaultValue: () => Effect.succeed(true) },
+);
 
 /** Has a worker tell all it knows of its children. Ends once it has. */
 type HearWorker = Effect.Effect<void>;
@@ -210,12 +221,14 @@ const confirmExpired = Effect.fn("ProcessDeadline.expire")(function* (
 export const timeoutProcessOption =
   (duration: Duration.Input) =>
   <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<Option.Option<A>, E, R> =>
-    Effect.flatMap(Deadlines, (outer) => {
+    Effect.gen(function* () {
+      if (!(yield* yield* ProcessLimitsApply)) return yield* Effect.asSome(self);
+      const outer = yield* Deadlines;
       const deadline = new Deadline();
       const ms = Duration.toMillis(Duration.fromInputUnsafe(duration));
       // Untraced until the deadline passes: the race interrupts the deadline of every process that
       // exits first, and a span for it would record each such command as a failure.
-      return Effect.raceFirst(
+      return yield* Effect.raceFirst(
         Effect.asSome(Effect.provideService(self, Deadlines, [...outer, deadline])),
         Effect.as(
           Effect.flatMap(expired(deadline, ms), (lateMs) => confirmExpired(deadline, lateMs)),
@@ -223,3 +236,28 @@ export const timeoutProcessOption =
         ),
       );
     });
+
+/** `Effect.timeoutOrElse` for the same work: `orElse` runs once the process has been stopped. */
+export const timeoutProcessOrElse =
+  <A2, E2, R2>(options: {
+    readonly duration: Duration.Input;
+    readonly orElse: () => Effect.Effect<A2, E2, R2>;
+  }) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A | A2, E | E2, R | R2> =>
+    Effect.flatMap(
+      timeoutProcessOption(options.duration)(self),
+      (answer): Effect.Effect<A | A2, E2, R2> =>
+        Option.isSome(answer) ? Effect.succeed(answer.value) : options.orElse(),
+    );
+
+/** `Effect.timeout` for the same work: it fails with a `TimeoutError` at the deadline. */
+export const timeoutProcess = (duration: Duration.Input) =>
+  timeoutProcessOrElse({
+    duration,
+    orElse: () =>
+      Effect.fail(
+        new Cause.TimeoutError(
+          `Operation timed out after '${Duration.format(Duration.fromInputUnsafe(duration))}'`,
+        ),
+      ),
+  });

@@ -5,7 +5,7 @@ import * as NodeEvents from "node:events";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
+import { ProcessLimitsApply, timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { windowsStartTurns } from "@t3tools/shared/processStartTurns";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -401,7 +401,11 @@ describe("WorkerProcessSpawner", () => {
       const exitCode = yield* exited.exitCode.pipe(timeoutProcessOption("1 second"));
 
       assert.deepStrictEqual(exitCode, Option.some(ChildProcessSpawner.ExitCode(0)));
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(ProcessLimitsApply, Effect.succeed(true)),
+      Effect.provide(layer),
+    ),
   );
 
   // Node runs owned.js for the job host's "owned" mode, so the worker's Windows start runs on every
@@ -438,7 +442,9 @@ describe("WorkerProcessSpawner", () => {
     return { launch, host };
   });
 
-  it.effect("keeps waiting for a job host past its start limit once a live test lifts it", () =>
+  const hostStartLimit = Duration.seconds(WINDOWS_JOB_START_TIMEOUT_SECONDS);
+
+  it.effect("keeps waiting for a job host past its start limit, which the test setup lifts", () =>
     Effect.gen(function* () {
       const { launch, host } = yield* stalledHostLaunch;
       yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS * 4} seconds`);
@@ -446,7 +452,6 @@ describe("WorkerProcessSpawner", () => {
       yield* Fiber.interrupt(launch);
       yield* host.exited;
     }).pipe(
-      Effect.provideService(WindowsJobStartTimeout, Duration.infinity),
       Effect.scoped,
       Effect.provide(Layer.merge(NodeServices.layer, layer)),
       Effect.provideService(HostProcess.Platform, "win32"),
@@ -465,6 +470,7 @@ describe("WorkerProcessSpawner", () => {
       assert.include(error.message, "did not start the command within 30 s");
       yield* host.exited;
     }).pipe(
+      Effect.provideService(WindowsJobStartTimeout, hostStartLimit),
       Effect.scoped,
       Effect.provide(Layer.merge(NodeServices.layer, layer)),
       Effect.provideService(HostProcess.Platform, "win32"),
@@ -483,6 +489,7 @@ describe("WorkerProcessSpawner", () => {
       if (Option.isSome(started)) yield* started.value.exitCode;
     }).pipe(
       Effect.scoped,
+      Effect.provideService(ProcessLimitsApply, Effect.succeed(true)),
       Effect.provide(Layer.merge(NodeServices.layer, layer)),
       Effect.provideService(HostProcess.Platform, "win32"),
     ),
@@ -542,6 +549,7 @@ describe("WorkerProcessSpawner", () => {
       yield* started.exitCode;
       yield* host.exited;
     }).pipe(
+      Effect.provideService(WindowsJobStartTimeout, hostStartLimit),
       Effect.scoped,
       Effect.provide(Layer.merge(NodeServices.layer, layer)),
       Effect.provideService(HostProcess.Platform, "win32"),
@@ -584,7 +592,11 @@ describe("WorkerProcessSpawner", () => {
       const started = yield* node("", quiet).pipe(timeoutProcessOption("500 millis"));
 
       assert.isTrue(Option.isSome(started));
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(ProcessLimitsApply, Effect.succeed(true)),
+      Effect.provide(layer),
+    ),
   );
 
   it.live("logs a slow start with its length", () =>

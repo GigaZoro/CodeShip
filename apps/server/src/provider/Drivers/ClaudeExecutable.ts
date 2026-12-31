@@ -9,7 +9,9 @@ import {
   resolveSpawnCommand,
   SpawnExecutableResolution,
 } from "@t3tools/shared/shell";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
 /** Node 20.12+ cannot spawn Windows launcher scripts without a shell; the SDK cannot use these as executables. */
@@ -84,25 +86,32 @@ export const resolveClaudeSdkExecutablePath = Effect.fn("resolveClaudeSdkExecuta
   },
 );
 
-/** Runs the Claude CLI once with an account's environment and collects its output. */
-export const runClaudeCli = Effect.fn("runClaudeCli")(function* (input: {
-  readonly binaryPath: string;
-  readonly args: ReadonlyArray<string>;
-  readonly environment: NodeJS.ProcessEnv;
-  readonly cwd: string;
-}) {
-  const command = yield* resolveSpawnCommand(input.binaryPath, input.args, {
-    cwd: input.cwd,
-    env: input.environment,
-  });
-  return yield* spawnAndCollect(
-    input.binaryPath,
-    makeResolvedCommand(command, {
-      env: input.environment,
+/**
+ * Runs the Claude CLI once with an account's environment and collects its output. It takes the time
+ * limit itself, so that no caller puts a plain `Effect.timeout` around the process.
+ */
+export const runClaudeCli = Effect.fn("runClaudeCli")(
+  function* (input: {
+    readonly binaryPath: string;
+    readonly args: ReadonlyArray<string>;
+    readonly environment: NodeJS.ProcessEnv;
+    readonly cwd: string;
+    readonly timeout: Duration.Input;
+  }) {
+    const command = yield* resolveSpawnCommand(input.binaryPath, input.args, {
       cwd: input.cwd,
-    }),
-  );
-});
+      env: input.environment,
+    });
+    return yield* spawnAndCollect(
+      input.binaryPath,
+      makeResolvedCommand(command, {
+        env: input.environment,
+        cwd: input.cwd,
+      }),
+    );
+  },
+  (effect, { timeout }) => timeoutProcess(timeout)(effect),
+);
 
 /**
  * Returns an effect reading the real path of the installed Claude binary.

@@ -1,6 +1,4 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -8,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 import { resolveWorkspacePath } from "./workspace/workspaceLease.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
@@ -35,20 +34,14 @@ export function isFilesystemRoot(directory: string, path: Path.Path): boolean {
 
 /**
  * How long a disk check waits for Git to name a checkout's metadata folder before it measures the
- * checkout's own volume instead. Read when the service that runs the check is built. Live tests
- * over real Git lift it to `Duration.infinity`, so a stalled runner cannot change which volume
- * they measure.
+ * checkout's own volume instead.
  */
-export const DiskMetadataTimeout = Context.Reference<Duration.Duration>(
-  "t3/worktreesDirectory/DiskMetadataTimeout",
-  { defaultValue: () => Duration.seconds(1) },
-);
+const DISK_METADATA_TIMEOUT_MS = 1_000;
 
 // A command's cwd can be several folders below a linked worktree's .git pointer.
 export const makeGitDiskDirectoryReader = Effect.gen(function* () {
   const processes = yield* VcsProcess.VcsProcess;
   const path = yield* Path.Path;
-  const timeoutMs = Duration.toMillis(yield* DiskMetadataTimeout);
   return (cwd: string) =>
     processes
       .run({
@@ -56,7 +49,7 @@ export const makeGitDiskDirectoryReader = Effect.gen(function* () {
         command: "git",
         args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
         cwd,
-        timeoutMs,
+        timeoutMs: DISK_METADATA_TIMEOUT_MS,
         concurrency: { key: "workspace-disk-metadata", limit: 2 },
         allowNonZeroExit: true,
       })
@@ -85,31 +78,28 @@ export const makeGitDiskDirectoryReader = Effect.gen(function* () {
       );
 });
 
-export const makeDiskMetadataDirectories = (locate: (root: string) => Effect.Effect<string>) =>
-  Effect.map(
-    DiskMetadataTimeout,
-    (timeout) => (roots: ReadonlyArray<string>) =>
-      Effect.forEach(
-        new Set(roots),
-        (root) =>
-          // Process cleanup can wait on an unresponsive mount. Stop waiting for the result
-          // at the deadline, but leave the process permit with the probe through cleanup.
-          Effect.acquireUseRelease(
-            Effect.forkDetach(locate(root), { uninterruptible: false }),
-            Fiber.join,
-            (probe, exit) =>
-              Exit.isFailure(exit)
-                ? Effect.asVoid(Effect.forkDetach(Fiber.interrupt(probe)))
-                : Effect.void,
-          ).pipe(
-            Effect.timeout(timeout),
-            Effect.catch(() =>
-              Effect.logWarning("Timed out locating Git metadata").pipe(Effect.as(root)),
-            ),
+export const makeDiskMetadataDirectories =
+  (locate: (root: string) => Effect.Effect<string>) => (roots: ReadonlyArray<string>) =>
+    Effect.forEach(
+      new Set(roots),
+      (root) =>
+        // Process cleanup can wait on an unresponsive mount. Stop waiting for the result
+        // at the deadline, but leave the process permit with the probe through cleanup.
+        Effect.acquireUseRelease(
+          Effect.forkDetach(locate(root), { uninterruptible: false }),
+          Fiber.join,
+          (probe, exit) =>
+            Exit.isFailure(exit)
+              ? Effect.asVoid(Effect.forkDetach(Fiber.interrupt(probe)))
+              : Effect.void,
+        ).pipe(
+          timeoutProcess(DISK_METADATA_TIMEOUT_MS),
+          Effect.catch(() =>
+            Effect.logWarning("Timed out locating Git metadata").pipe(Effect.as(root)),
           ),
-        { concurrency: 2 },
-      ),
-  );
+        ),
+      { concurrency: 2 },
+    );
 
 export const makeWorktreesDirectoryReader = Effect.gen(function* () {
   const { worktreesDir } = yield* ServerConfig.ServerConfig;

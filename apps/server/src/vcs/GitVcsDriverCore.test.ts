@@ -70,6 +70,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Tracer from "effect/Tracer";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { ProcessLimitsApply } from "@t3tools/shared/processDeadline";
 import * as ServerConfig from "../config.ts";
 import { autoPullProjects } from "../serverRuntimeStartup.ts";
 
@@ -351,10 +352,7 @@ it.effect("reports a typed timeout when a local Git command does not exit", () =
   ),
 );
 
-it.effect.each([
-  { name: "times out at the default", lift: false },
-  { name: "outlasts the default once a live test lifts it", lift: true },
-])("a command with no deadline of its own $name", ({ lift }) =>
+it.effect("a command with no deadline of its own times out at the default", () =>
   Effect.gen(function* () {
     const started = yield* Deferred.make<void>();
     const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
@@ -369,9 +367,6 @@ it.effect.each([
     );
     const driver = yield* makeGitVcsDriverCore().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      lift
-        ? Effect.provideService(GitVcsDriver.DefaultCommandTimeout, Duration.infinity)
-        : (make) => make,
     );
     const cwd = yield* makeTmpDir();
     const command = yield* driver
@@ -389,9 +384,7 @@ it.effect.each([
     yield* Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0));
     const result = yield* Fiber.join(command);
 
-    if (lift) assert.deepInclude(result, { _tag: "Success" });
-    else
-      assert.deepInclude(Result.isFailure(result) ? result.failure : {}, { reason: "timed_out" });
+    assert.deepInclude(Result.isFailure(result) ? result.failure : {}, { reason: "timed_out" });
   }).pipe(
     Effect.provide(
       layerServerConfig.pipe(
@@ -846,7 +839,11 @@ it.live("returns the result of a command that exited while the event loop was bl
       },
     });
     assert.equal(result.exitCode, 0);
-  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  }).pipe(
+    Effect.provideService(ProcessLimitsApply, Effect.succeed(true)),
+    Effect.scoped,
+    Effect.provide(layerTest),
+  ),
 );
 
 // Process creation blocks its calling thread for as long as it takes, so none may run on this one.

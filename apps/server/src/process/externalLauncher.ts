@@ -16,7 +16,7 @@ import {
 } from "@t3tools/contracts/editor";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import {
   isCommandAvailable,
   makeResolvedCommand,
@@ -317,7 +317,7 @@ const hasUsableLinuxDirectoryHandler = Effect.fn("externalLauncher.hasUsableLinu
         ),
         Effect.map(([stdout, exitCode]) => exitCode === 0 && stdout.trim().length > 0),
         Effect.scoped,
-        Effect.timeout(LINUX_DIRECTORY_HANDLER_PROBE_TIMEOUT),
+        timeoutProcess(LINUX_DIRECTORY_HANDLER_PROBE_TIMEOUT),
         Effect.orElseSucceed(() => false),
       );
   },
@@ -432,7 +432,7 @@ export const resolveWslFileManagerPath = Effect.fn("externalLauncher.resolveWslF
             : wslUncFallbackPath(target, distroName);
         }),
         Effect.scoped,
-        Effect.timeout("2 seconds"),
+        timeoutProcess("2 seconds"),
         Effect.orElseSucceed(() => wslUncFallbackPath(target, distroName)),
       );
   },
@@ -774,7 +774,7 @@ const tryRevealLinuxItem = Effect.fn("externalLauncher.tryRevealLinuxItem")(
     );
     return exitCode === 0;
   },
-  Effect.timeout("2 seconds"),
+  timeoutProcess("2 seconds"),
   Effect.catchTags({
     BadArgument: () => Effect.succeed(false),
     PlatformError: () => Effect.succeed(false),
@@ -802,8 +802,7 @@ const hasStockWindowsFolderVerb = Effect.fn("externalLauncher.hasStockWindowsFol
     return exitCode === 0 && /REG_SZ\s+none\s*$/im.test(stdout);
   },
   Effect.scoped,
-  timeoutProcessOption("2 seconds"),
-  Effect.map(Option.getOrElse(() => false)),
+  timeoutProcess("2 seconds"),
   Effect.orElseSucceed(() => false),
 );
 
@@ -899,7 +898,7 @@ const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSession
       }),
     );
   },
-  Effect.timeout("2 seconds"),
+  timeoutProcess("2 seconds"),
   Effect.orElseSucceed((): NodeJS.ProcessEnv => ({})),
 );
 

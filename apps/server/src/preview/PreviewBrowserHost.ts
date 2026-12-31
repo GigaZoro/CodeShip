@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -104,7 +105,7 @@ export const missingLibraries = Effect.fn("PreviewBrowserHost.missingLibraries")
         includeStderr: true,
       })
       .pipe(
-        Effect.timeout("5 seconds"),
+        timeoutProcess("5 seconds"),
         Effect.orElseSucceed(() => ""),
       );
   const loaderError = LOADER_ERROR.exec(yield* run(executable, ["--version"]))?.[1];

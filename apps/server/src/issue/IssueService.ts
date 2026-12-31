@@ -60,6 +60,7 @@ import {
 } from "@t3tools/source-control-core/server/IssueTracker";
 import { asIssueTrackerAccount } from "@t3tools/source-control-core/server/IssueTrackerHost";
 import { parseUrl } from "@t3tools/shared/url";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -82,7 +83,7 @@ const LINK_LOOKUP_TIMEOUT = Duration.seconds(20);
 /** Ends a lookup made for a link with a failure the caller can retry. */
 export const withLinkDeadline = <A, E, R>(lookup: Effect.Effect<A, E, R>) =>
   lookup.pipe(
-    Effect.timeoutOrElse({
+    timeoutProcessOrElse({
       duration: LINK_LOOKUP_TIMEOUT,
       orElse: () =>
         Effect.fail(

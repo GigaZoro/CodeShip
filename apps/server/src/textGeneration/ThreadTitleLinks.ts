@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 
 const encodeSubject = Schema.encodeEffect(
@@ -35,7 +36,7 @@ export const resolveThreadTitleLinks = Effect.fn("resolveThreadTitleLinks")(func
           }),
         ),
         Effect.map((summary) => `${url}\n${summary}`),
-        Effect.timeout("3 seconds"),
+        timeoutProcess("3 seconds"),
         Effect.orElseSucceed(() => `${url}: unavailable`),
       ),
     { concurrency: 2 },

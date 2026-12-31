@@ -55,7 +55,7 @@ import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { retryWhileOsBusy } from "@t3tools/shared/osWait";
-import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
+import { timeoutProcessOption, timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
@@ -1894,6 +1894,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             cause,
           }),
       ),
+      // oxlint-disable-next-line t3code/no-bare-process-timeout -- This looks up paths and starts no command.
       Effect.timeoutOrElse({
         duration: WORKTREE_GIT_DIR_RESOLVE_TIMEOUT,
         orElse: () =>
@@ -1909,10 +1910,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
   const buildBeforeGitExecute = yield* GitVcsDriver.BeforeGitExecute;
-  const defaultCommandTimeout = yield* GitVcsDriver.DefaultCommandTimeout;
-  const defaultTimeoutMs = Duration.isFinite(defaultCommandTimeout)
-    ? Duration.toMillis(defaultCommandTimeout)
-    : null;
   type StatusFetchState = {
     phase: "queued" | "running" | "claimed";
     claimed: Deferred.Deferred<void>;
@@ -2168,7 +2165,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return exitCode;
     }).pipe(
       Effect.scoped,
-      Effect.timeoutOption(PUSH_HOOKS_START_TIMEOUT),
+      timeoutProcessOption(PUSH_HOOKS_START_TIMEOUT),
       Effect.mapError(cannotStart),
       // Synchronous spawn throws arrive as defects.
       Effect.catchDefect((cause) => Effect.fail(cannotStart(cause))),
@@ -2239,7 +2236,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...input,
         args: [...input.args],
       } as const;
-      const timeoutMs = input.timeoutMs === undefined ? defaultTimeoutMs : input.timeoutMs;
+      const timeoutMs =
+        input.timeoutMs === undefined ? GitVcsDriver.DEFAULT_COMMAND_TIMEOUT_MS : input.timeoutMs;
       const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
       const appendTruncationMarker = input.appendTruncationMarker ?? false;
       // Starting Git and running it each get the whole limit, so a slow start does not shorten the run.
@@ -2247,18 +2245,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         timeoutMs === null
           ? effect
           : effect.pipe(
-              timeoutProcessOption(timeoutMs),
-              Effect.flatMap((result) =>
-                Effect.fromOption(
-                  result,
-                  () =>
+              timeoutProcessOrElse({
+                duration: timeoutMs,
+                orElse: () =>
+                  Effect.fail(
                     new GitCommandError({
                       ...gitCommandContext(commandInput),
                       reason: "timed_out",
                       detail: GIT_COMMAND_TIMED_OUT_DETAIL,
                     }),
-                ),
-              ),
+                  ),
+              }),
             );
 
       const startGitProcess = Effect.fnUntraced(function* () {
@@ -2983,7 +2980,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
     yield* Effect.annotateCurrentSpan("statusFetch.joining", true);
     const result = yield* Fiber.join(fiber).pipe(
-      Effect.timeoutOption(STATUS_UPSTREAM_REFRESH_TIMEOUT),
+      timeoutProcessOption(STATUS_UPSTREAM_REFRESH_TIMEOUT),
     );
     if (Option.isNone(result)) {
       yield* Effect.logDebug(
@@ -3325,7 +3322,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (localRefs === null) return null;
       const gitCommonDir = yield* resolveGitCommonDir(cwd);
       const worktrees = yield* Cache.get(worktreeBranchPathsCache, gitCommonDir).pipe(
-        Effect.timeoutOption(5_000),
+        timeoutProcessOption(5_000),
         Effect.map(Option.getOrNull),
       );
       return worktrees === null ? null : `${localRefs}\0${worktrees.stamp}`;
@@ -7593,7 +7590,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       for (let oldest = oldestWithin(); oldest; oldest = oldestWithin())
         yield* Deferred.await(oldest);
     }).pipe(
-      Effect.timeoutOrElse({
+      timeoutProcessOrElse({
         duration: WORKTREE_INDEX_REFRESH_WAIT,
         orElse: () =>
           Effect.fail(

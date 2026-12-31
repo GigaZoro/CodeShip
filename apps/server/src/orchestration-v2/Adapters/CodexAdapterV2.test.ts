@@ -90,7 +90,6 @@ import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { layerLiftedProcessDeadlines } from "../../testUtils/liftedProcessDeadlines.ts";
 import { CHATGPT_TOKEN_REVOKED } from "../../provider/CodexLoginRejected.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
@@ -1674,7 +1673,6 @@ describe("CodexAdapterV2 per-turn T3 context", () => {
   });
   const provideCodexGitTrace = Effect.provide(
     Layer.mergeAll(
-      layerLiftedProcessDeadlines,
       IdAllocator.layer,
       McpProviderSessions.layer,
       NodeServices.layer,

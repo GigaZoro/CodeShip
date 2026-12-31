@@ -22,6 +22,7 @@ import {
   isTailnetHost,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
@@ -207,7 +208,7 @@ export const make = Effect.gen(function* () {
   const discoverNames = Effect.gen(function* () {
     const [elapsed, status] = yield* readTailscaleStatus.pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.timeoutOption(TAILSCALE_ENDPOINT_TIMEOUT),
+      timeoutProcessOption(TAILSCALE_ENDPOINT_TIMEOUT),
       Effect.orElseSucceed(() => Option.none()),
       Effect.timed,
     );

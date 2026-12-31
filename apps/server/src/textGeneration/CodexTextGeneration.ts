@@ -47,6 +47,7 @@ import {
 } from "@t3tools/shared/model";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import {
   nonNegativeCount,
   type TextGenerationCallUsage,
@@ -408,16 +409,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       return servers.filter((server) => server.enabled).map((server) => server.name);
     },
     Effect.scoped,
-    Effect.timeoutOption(CODEX_MCP_LIST_TIMEOUT_MS),
-    Effect.flatMap(
-      Option.match({
-        onNone: () =>
-          Effect.logWarning("codex mcp list failed", {
-            reason: "timeout",
-          }).pipe(Effect.as(null)),
-        onSome: (names) => Effect.succeed(names),
-      }),
-    ),
+    timeoutProcessOrElse({
+      duration: CODEX_MCP_LIST_TIMEOUT_MS,
+      orElse: () =>
+        Effect.logWarning("codex mcp list failed", { reason: "timeout" }).pipe(Effect.as(null)),
+    }),
     Effect.orElseSucceed(() => null),
   );
 
@@ -629,16 +625,13 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     return yield* Effect.gen(function* () {
       const { stdout, stderr, exitCode, model } = yield* runCodexCommand().pipe(
         Effect.scoped,
-        Effect.timeoutOption(investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
-        Effect.flatMap(
-          Option.match({
-            onNone: () =>
-              Effect.fail(
-                new TextGenerationError({ operation, detail: "Codex CLI request timed out." }),
-              ),
-            onSome: Effect.succeed,
-          }),
-        ),
+        timeoutProcessOrElse({
+          duration: investigate?.timeoutMs ?? CODEX_TIMEOUT_MS,
+          orElse: () =>
+            Effect.fail(
+              new TextGenerationError({ operation, detail: "Codex CLI request timed out." }),
+            ),
+        }),
         Effect.onError(() =>
           Effect.sync(() => {
             if (startedModel !== undefined) reportUsage([unknownCallUsage(startedModel)]);
