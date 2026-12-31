@@ -27,6 +27,33 @@ export function isSupersededResume(run: OrchestrationV2Run, latest: Orchestratio
   );
 }
 
+/**
+ * The oldest eligible queued result on a chat in persisted arrival order (`ordinal`, matching
+ * SQLite insertion `rowid` on one thread), skipping superseded resumes.
+ */
+export function oldestQueuedResult(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  latest: OrchestrationV2Run | null,
+): OrchestrationV2Run | undefined {
+  let oldest: OrchestrationV2Run | undefined;
+  for (const run of runs) {
+    if (run.status !== "queued" || run.deliversResult !== true || isSupersededResume(run, latest)) {
+      continue;
+    }
+    if (
+      oldest === undefined ||
+      run.ordinal < oldest.ordinal ||
+      (run.ordinal === oldest.ordinal &&
+        (DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(oldest.requestedAt) ||
+          (DateTime.toEpochMillis(run.requestedAt) === DateTime.toEpochMillis(oldest.requestedAt) &&
+            run.id < oldest.id)))
+    ) {
+      oldest = run;
+    }
+  }
+  return oldest;
+}
+
 export function queuedRunsInDeliveryOrder(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
 ): ReadonlyArray<OrchestrationV2Run> {
