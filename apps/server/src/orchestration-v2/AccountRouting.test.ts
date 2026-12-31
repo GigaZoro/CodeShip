@@ -446,6 +446,105 @@ describe("pay-per-use account priority", () => {
     }),
   );
 
+  it.effect.each([false, true])(
+    "subscription-only queue, notice and workspace checks with planOnly=%s",
+    (planOnly) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const id = ThreadId.make("thread:queued-research");
+        const selection = { instanceId: second, model: opus.model };
+        const account = provider(second, {
+          auth: { status: "authenticated", funding: "included" },
+          usageLimits: full,
+          payPerUse: api("available").payPerUse!,
+        });
+        const sibling = provider(third, { auth: workspaceAuth });
+        const probed: ProviderInstanceId[] = [];
+        const thread = {
+          id,
+          projectId,
+          providerInstanceId: second,
+          status: "failed",
+          lastErrorClass: "usage_limit",
+          latestRunId: RunId.make("run:limited"),
+          pendingRuntimeRequest: null,
+          archivedAt: null,
+          settledOverride: null,
+          snoozedUntil: null,
+          limitRecovery: null,
+          updatedAt: DateTime.makeUnsafe(nowMs),
+          modelSelection: selection,
+          worktreePath: "/repo",
+          runtimeMode: "full-access",
+          lineage: {
+            parentThreadId: ThreadId.make("thread:parent"),
+            relationshipToParent: "subagent",
+          },
+          ...(planOnly
+            ? {
+                reviewAssignment: { handle: "research", planOnly: true as const },
+                restrictedReview: true as const,
+                planOnly: true as const,
+              }
+            : {}),
+        } as const;
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest(settings([second, third])).pipe(Layer.orDie),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([account, sibling]),
+                observedWorkspaceFunding: () => Effect.succeed("unknown"),
+                fundingForWorkspace: ({ provider }) =>
+                  Effect.sync(() => {
+                    probed.push(provider.instanceId);
+                    return "unknown" as const;
+                  }),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadShell: () =>
+                  Effect.succeed({ ...thread, lastErrorClass: null } as OrchestrationV2ThreadShell),
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread,
+                    runs: [{ status: "queued", modelSelection: selection }],
+                  } as never),
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getLimitRecoveryCandidates: () => Effect.succeed([]),
+                getAutoRoutingConstraints: () => Effect.undefined,
+                getRunsUnderwayOn: () => Effect.succeed([]),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                listLoaded: () => Effect.succeedNone,
+                discover: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+        );
+        const routing = yield* AccountRouting.AccountRouting.pipe(Effect.provide(layer));
+        yield* routing.proveQueuedFunding!(id);
+        assert.equal(probed.includes(third), planOnly);
+        const context = yield* routing.queuedRecoveryContext!(thread);
+        assert.isNotNull(context);
+        assert.equal(
+          context!.providers.find((p) => p.instanceId === second)?.payPerUse === undefined,
+          planOnly,
+        );
+        assert.equal((yield* routing.threadLimitStand(id)) !== null, planOnly);
+        assert.isDefined(account.payPerUse);
+        // A background sweep must not start a provider to check a plan that cannot run.
+        probed.length = 0;
+        yield* routing.workspaceFundingForThreads!({
+          threads: [{ ...thread, planOnly: planOnly ? true : undefined }],
+          settings: settings([second]),
+          providers: [{ ...account, auth: workspaceAuth }],
+          recordedLimits: new Map(),
+          nowMs,
+        });
+        assert.deepEqual(probed, planOnly ? [] : [second]);
+      }),
+  );
+
   it.effect("excludes pay-per-use accounts from quotaCandidateContext as metered", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);

@@ -840,6 +840,7 @@ describe("limitRecoveryTarget", () => {
 
   const sweepLayer = (input: {
     readonly credit?: boolean;
+    readonly observeFunding?: (planOnly: boolean) => void;
     readonly candidate: ProjectionStore.ProjectionLimitRecoveryCandidate;
     readonly limits: () => ReadonlyMap<
       ProviderInstanceId,
@@ -937,7 +938,11 @@ describe("limitRecoveryTarget", () => {
             streamChanges: Stream.never,
           }),
           Layer.mock(AccountRouting.AccountRouting)({
-            workspaceFundingForThreads: () => Effect.succeed(new Map()),
+            workspaceFundingForThreads: ({ threads }) =>
+              Effect.sync(() => {
+                input.observeFunding?.(threads[0]?.planOnly === true);
+                return new Map();
+              }),
             releaseAllowedHolds: Effect.succeed(false),
             creditAccess: input.creditAccess ?? (() => Effect.succeed(NO_CREDIT_ACCESS)),
           }),
@@ -952,7 +957,10 @@ describe("limitRecoveryTarget", () => {
         yield* TestClock.setTime(now);
         const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
         const idle = yield* Queue.unbounded<void>();
+        const scopes: boolean[] = [];
         const layer = sweepLayer({
+          settings: { failoverLimitedThreads: true },
+          observeFunding: (scope) => scopes.push(scope),
           candidate: {
             ...thread,
             restrictedReview: true,
@@ -973,6 +981,7 @@ describe("limitRecoveryTarget", () => {
           Queue.take(idle).pipe(Effect.as("waiting")),
         ).pipe(Effect.provide(layer));
         assert.equal(outcome, planOnly ? "waiting" : "message.dispatch");
+        assert.equal(scopes[0], planOnly);
       }),
   );
 

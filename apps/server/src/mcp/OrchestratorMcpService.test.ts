@@ -11983,7 +11983,14 @@ describe("OrchestratorMcpService provider resolution", () => {
           readonly modelSelection?: unknown;
           readonly reviewAssignment?: unknown;
         }> = [];
-        const previewed: Array<{ readonly runtimeMode?: unknown; readonly codex: boolean }> = [];
+        const previewed: Array<{
+          readonly runtimeMode?: unknown;
+          readonly codex: boolean;
+          readonly planOnly: boolean;
+        }> = [];
+        const metered = ProviderInstanceId.make("claude_metered");
+        const checked: string[] = [];
+        let spent = false;
         let ready = true;
         const task = {
           id: taskId,
@@ -11995,7 +12002,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           status: "running",
           result: null,
         };
-        const providers = [
+        const providers: ServerProvider[] = [
           providerSnapshot({ instanceId: codexInstanceId, driver: codexDriver, model: "gpt-5.4" }),
           providerSnapshot({
             instanceId: claudeInstanceId,
@@ -12014,6 +12021,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           }),
         ];
         const pick = { instanceId: claudeInstanceId, model: "claude-opus" };
+        providers.push({ ...providers[1]!, instanceId: metered, billingKind: "payPerUse" });
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -12024,13 +12032,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
-                  ? parentProjection(commands.length > 0 ? [task] : [])
+                  ? parentProjection(commands.length > 0 ? [task] : [], pick)
                   : childProjection,
               ),
             previewQuotaRoute: (request) =>
               Effect.sync(() => {
                 previewed.push({
                   runtimeMode: request.runtimeMode,
+                  planOnly: request.planOnly === true,
                   codex: request.accepts(providers[0]!, {
                     instanceId: codexInstanceId,
                     model: "gpt-5.4",
@@ -12068,9 +12077,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           ServerSettings.layerTest({
             providerInstances: {
               [claudeInstanceId]: { driver: claudeDriver },
+              [metered]: { driver: claudeDriver },
               [codexInstanceId]: { driver: codexDriver },
             },
             delegatedTaskModelSelections: {
+              research: { ...pick, quotaAwareAuto: true },
               review: {
                 instanceId: codexInstanceId,
                 model: "gpt-5.4",
@@ -12079,7 +12090,23 @@ describe("OrchestratorMcpService provider resolution", () => {
             },
           }),
           providerRegistryLayer(providers),
-          adapterRegistryLayer([codexInstanceId, claudeInstanceId]),
+          adapterRegistryLayer([codexInstanceId, claudeInstanceId, metered]),
+          Layer.mock(AccountRouting.AccountRouting)({
+            launchLimit: ({ planOnly, selection }) =>
+              Effect.sync(() => {
+                checked.push(planOnly ? "subscription" : "ordinary");
+                return spent && planOnly
+                  ? { instanceId: selection.instanceId, limitedUntil: null }
+                  : null;
+              }),
+            accountsWithRoom: ({ planOnly }) =>
+              Effect.sync(() => {
+                checked.push(planOnly ? "subscription driver" : "ordinary driver");
+                return spent && planOnly
+                  ? []
+                  : [{ ...pick, mcpSignInsNeeded: [], onCredits: false }];
+              }),
+          }),
           Layer.mock(ReviewAssignmentRegistry.ReviewAssignmentRegistry)({
             isRegistered: () => Effect.succeed(true),
           }),
@@ -12128,6 +12155,42 @@ describe("OrchestratorMcpService provider resolution", () => {
             handle: "assignment-1",
             planOnly: true,
           });
+          assert.isFalse(previewed.some((entry) => entry.planOnly));
+          const research = (
+            clientRequestId: string,
+            target?:
+              | { providerInstanceId: ProviderInstanceId }
+              | { driverKind: ProviderDriverKind },
+          ) =>
+            service.delegateTask(scope, {
+              task: "Compare the proposals.",
+              role: "research",
+              isolation: { type: "assignment", handle: "assignment-1" },
+              ...(target ? { target: { ...target, model: pick.model } } : {}),
+              mode: "async",
+              clientRequestId,
+            });
+          yield* research("research-auto");
+          assert.isTrue(previewed.at(-1)?.planOnly);
+          const paid = yield* research("research-metered", { providerInstanceId: metered }).pipe(
+            Effect.flip,
+          );
+          assert.equal(paid.code, "restricted_review_unsupported");
+          assert.include(paid.message, "Claude subscription");
+          // The routing mock only reports a spent plan when the caller rules out attached credits.
+          spent = true;
+          checked.length = 0;
+          const named = yield* research("research-named", {
+            providerInstanceId: claudeInstanceId,
+          }).pipe(Effect.flip);
+          assert.equal(named.code, "provider_unavailable");
+          assert.deepEqual(checked, ["subscription"]);
+          checked.length = 0;
+          const driver = yield* research("research-driver", { driverKind: claudeDriver }).pipe(
+            Effect.flip,
+          );
+          assert.equal(driver.code, "provider_unavailable");
+          assert.deepEqual(checked, ["subscription", "subscription driver", "subscription"]);
           const badOption = yield* review("restricted-bad-option", [
             { id: "reasoningEffort", value: "xhigh" },
           ]).pipe(Effect.flip);
@@ -12137,7 +12200,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const refused = yield* review("restricted-unknown").pipe(Effect.flip);
           assert.equal(refused.code, "restricted_review_unsupported");
           assert.notInclude(refused.message, "requested options");
-          assert.equal(commands.length, 3);
+          assert.equal(commands.length, 4);
           assert.deepEqual(
             previewed.map((entry) => entry.runtimeMode),
             Array(previewed.length).fill("approval-required"),

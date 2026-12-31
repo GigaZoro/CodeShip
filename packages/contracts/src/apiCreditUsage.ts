@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 import { ProviderInstanceId } from "./providerInstance.ts";
-import { ServerProviderApiCredit } from "./provider.ts";
+import { CompatibleServerProviderApiCredit } from "./provider.ts";
 
 export const ApiCreditUsageRow = Schema.Struct({
   planInstanceId: ProviderInstanceId,
@@ -10,7 +10,7 @@ export const ApiCreditUsageRow = Schema.Struct({
     Schema.Struct({
       instanceId: ProviderInstanceId,
       displayName: Schema.String,
-      credit: ServerProviderApiCredit,
+      credit: CompatibleServerProviderApiCredit,
     }),
   ),
 });

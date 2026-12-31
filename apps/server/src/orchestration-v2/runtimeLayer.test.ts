@@ -2730,7 +2730,60 @@ const seedFallbackTask = Effect.fn(function* (
             )
           `;
 });
-for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } of [
+const limitedClaudeQueue = (credits: boolean) =>
+  Effect.gen(function* () {
+    const observed = yield* DateTime.now;
+    const now = DateTime.formatIso(observed);
+    const until = DateTime.formatIso(DateTime.add(observed, { days: 20 }));
+    const claude = (yield* queueReachProviders).find((p) => p.instanceId === claudeInstanceId)!;
+    return [
+      {
+        ...claude,
+        auth: { status: "authenticated", funding: "included" },
+        ...(credits
+          ? {
+              payPerUse: {
+                linkedPlanInstanceId: claudeInstanceId,
+                grantUsd: 200,
+                cycleStart: now,
+                cycleEnd: until,
+                billingConfirmedUntil: until,
+                balanceState: "available",
+                checkedAt: now,
+                spendUsd: 5,
+                estimatedRemainingUsd: 195,
+                spendSource: "metered",
+                meteringStartedAt: now,
+                unpricedUsage: false,
+                enabled: true,
+              },
+            }
+          : {}),
+      },
+    ] satisfies ServerProvider[];
+  });
+
+for (const {
+  name,
+  auto,
+  delegated,
+  restrictedReview,
+  savedFallback,
+  startsOn,
+  planOnly,
+  credits,
+} of [
+  { name: "research waits for its spent plan without credits", planOnly: true, credits: false },
+  {
+    name: "research waits for its spent plan with available credits",
+    planOnly: true,
+    credits: true,
+  },
+  {
+    name: "an ordinary chat uses available credits on a spent plan",
+    credits: true,
+    startsOn: sonnet.model,
+  },
   { name: "a chat takes another provider's plan usage", startsOn: "claude-opus-5-5" },
   {
     name: "an Auto chat takes another provider's plan usage",
@@ -2754,10 +2807,13 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
   readonly auto?: true;
   readonly delegated?: true;
   readonly restrictedReview?: true;
+  readonly planOnly?: true;
+  readonly credits?: boolean;
   readonly savedFallback?: ModelSelection;
   readonly startsOn?: string;
 }>) {
   const threadId = ThreadId.make(`queue-reach-${name.replaceAll(/\W+/g, "-")}`);
+  const selection = credits === undefined ? modelSelection : sonnet;
   const queueRouting = accountRoutingLayer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -2767,12 +2823,17 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
           providerInstances: queueReachInstances,
         }).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: queueReachProviders,
+          getProviders: credits === undefined ? queueReachProviders : limitedClaudeQueue(credits),
           observedWorkspaceFunding: () => Effect.succeed("included"),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getAutoRoutingConstraints: () => Effect.undefined,
-          getUsageLimitedProviderInstances: () => queueReachLimits,
+          getUsageLimitedProviderInstances: () =>
+            Effect.map(queueReachLimits, (limits) =>
+              credits === undefined
+                ? limits
+                : new Map([[claudeInstanceId, limits.get(modelSelection.instanceId)!]]),
+            ),
         }),
         Layer.mock(ProviderMcp.ProviderMcp)({
           listLoaded: () => Effect.succeedNone,
@@ -2810,7 +2871,7 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
           threadId,
           projectId,
           title: "Limited queue",
-          modelSelection: auto ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
+          modelSelection: auto ? { ...modelSelection, quotaAwareAuto: true } : selection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -2828,7 +2889,7 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
               }
             : {}),
         });
-        if (restrictedReview) {
+        if (restrictedReview || planOnly) {
           const { thread } = yield* orchestrator.getThreadProjection(threadId);
           yield* eventSink.write({
             events: [
@@ -2837,7 +2898,10 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
                 type: "thread.metadata-updated",
                 threadId,
                 occurredAt: now,
-                payload: { ...thread, reviewAssignment: { handle: "review_limited" } },
+                payload: {
+                  ...thread,
+                  reviewAssignment: { handle: "review_limited", ...(planOnly && { planOnly }) },
+                },
               },
             ],
           });
@@ -2853,7 +2917,7 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
             ...(savedFallback && type === "queue_after_active" ? { scheduledTaskId: taskId } : {}),
             text: `Prompt ${index}`,
             attachments: [],
-            modelSelection,
+            modelSelection: selection,
             ...(auto
               ? {
                   requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
@@ -2884,10 +2948,9 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
         );
         assert.deepEqual(
           { model: run?.modelSelection.model, waits: run?.queueWaitingForQuota === true },
-          startsOn
-            ? { model: startsOn, waits: false }
-            : { model: modelSelection.model, waits: true },
+          startsOn ? { model: startsOn, waits: false } : { model: selection.model, waits: true },
         );
+        if (credits !== undefined) assert.equal(run?.status, startsOn ? "starting" : "queued");
       }),
     );
   });

@@ -1,5 +1,7 @@
 import { it, expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { ApiCreditUsageRow } from "@t3tools/contracts/apiCreditUsage";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { confirmTestBilling, layerNoSpend } from "./ApiCreditBalance.testkit.ts";
@@ -8,6 +10,24 @@ import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/provi
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as ApiCreditUsage from "./ApiCreditUsage.ts";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
+
+const encodeUsageRows = Schema.encodeEffect(Schema.Array(ApiCreditUsageRow));
+const decodeUsageRows = Schema.decodeEffect(Schema.Array(ApiCreditUsageRow));
+const decodeLegacyUsageRows = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      apiAccounts: Schema.Array(
+        Schema.Struct({
+          credit: Schema.Struct({
+            balanceState: Schema.Literals(["available", "exhausted"]),
+            configurationError: Schema.optional(Schema.String),
+            chargeStopped: Schema.optionalKey(Schema.Literal(true)),
+          }),
+        }),
+      ),
+    }),
+  ),
+);
 
 it.effect("keeps an older registry view without a billing review out of usable credit", () =>
   Effect.gen(function* () {
@@ -86,6 +106,31 @@ it.effect(
       const usage = yield* ApiCreditUsage.ApiCreditUsage.pipe(
         Effect.provide(ApiCreditUsage.layer),
         Effect.provideService(ApiCreditBalance.ApiCreditBalance, balances),
+      );
+      // A locked key on a second plan must not hide the first plan's charge stop on older clients.
+      const other = ProviderInstanceId.make("locked");
+      const rows = yield* usage.listRows([
+        provider,
+        {
+          ...provider,
+          instanceId: other,
+          payPerUse: {
+            ...stale,
+            linkedPlanInstanceId: other,
+            balanceState: "unknown",
+            configurationError: "Missing key",
+          },
+        },
+      ]);
+      const wire = yield* encodeUsageRows(rows);
+      const legacy = yield* decodeLegacyUsageRows(wire);
+      expect(legacy[0]?.apiAccounts[0]?.credit.chargeStopped).toBe(true);
+      expect(legacy[1]?.apiAccounts[0]?.credit).toMatchObject({
+        balanceState: "exhausted",
+        configurationError: "Missing key",
+      });
+      expect((yield* decodeUsageRows(wire))[1]?.apiAccounts[0]?.credit.balanceState).toBe(
+        "unknown",
       );
       for (const row of [
         provider,

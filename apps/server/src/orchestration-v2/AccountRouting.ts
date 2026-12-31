@@ -1338,6 +1338,8 @@ export function recoveryReach(
 }
 
 interface LaunchInput {
+  /** A queued research assignment still requires subscription capacity on every recheck. */
+  readonly planOnly?: true | undefined;
   /** Moves an existing chat's selection only for exhaustion, preserving its other launch choices. */
   readonly recheck?: {
     /** The thread's last run on this account stopped on its usage limit. */
@@ -2164,7 +2166,6 @@ export function nextScheduledFallbackFailoverRoomAt(
 }
 
 interface StartedAutoInput extends LaunchInput {
-  readonly planOnly?: true | undefined;
   readonly acceptsRecovery?: (
     context: AccountRoutingContext,
     instanceId: ProviderInstanceId,
@@ -2949,6 +2950,7 @@ export class AccountRouting extends Context.Service<
         readonly projectId: ProjectId;
         readonly worktreePath?: string | null | undefined;
         readonly modelSelection: ModelSelection;
+        readonly planOnly: true | undefined;
         readonly auto?: boolean | undefined;
         /** The thread may leave its provider without a saved fallback (`limitReach`). */
         readonly crossProvider?: boolean | undefined;
@@ -4446,7 +4448,10 @@ export const layer = Layer.effect(
           if (input.selection.quotaAwareAuto === true) return stay;
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
-          const providers = yield* providerRegistry.getProviders;
+          const providers = providersForBilling(
+            yield* providerRegistry.getProviders,
+            input.planOnly,
+          );
           const named = input.selection;
           const namedAccount = providers.find(
             (provider) => provider.instanceId === named.instanceId,
@@ -4687,7 +4692,7 @@ export const layer = Layer.effect(
           for (const thread of input.threads) {
             const creditAccess = input.creditAccessByThread?.get(thread.id);
             const pairs = collectWorkspaceCandidatePairs({
-              providers: input.providers,
+              providers: providersForBilling(input.providers, thread.planOnly),
               settings: input.settings,
               projectId: thread.projectId,
               selection: thread.modelSelection,
@@ -4817,19 +4822,20 @@ export const layer = Layer.effect(
       proveQueuedFunding: Effect.fn("AccountRouting.proveQueuedFunding")(
         function* (threadId) {
           const settings = yield* serverSettings.getSettings;
-          const providers = yield* providerRegistry.getProviders;
+          const snapshots = yield* providerRegistry.getProviders;
           if (
             !settings.failoverLimitedThreads ||
-            !providers.some((provider) => provider.auth.fundingScope === "workspace")
+            !snapshots.some((provider) => provider.auth.fundingScope === "workspace")
           )
             return false;
           const shell = yield* projections.getThreadShell(threadId);
           if (shell === null) return false;
+          const { runs, thread } = yield* projections.getThreadRecords(threadId, ["runs"]);
+          const providers = providersForBilling(snapshots, thread.reviewAssignment?.planOnly);
           const now = yield* DateTime.now;
           const nowMs = DateTime.toEpochMillis(now);
           const recordedLimits = yield* readLimits(now, providers);
           const creditAccess = yield* readCreditAccess(settings, providers, threadId);
-          const { runs, thread } = yield* projections.getThreadRecords(threadId, ["runs"]);
           const limits = { settings, recordedLimits, nowMs, creditAccess };
           const queued = runs.filter(
             (run) =>

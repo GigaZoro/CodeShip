@@ -4699,6 +4699,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (accountChecked) {
           const route = yield* accountRouting.value.failoverLaunch({
             selection: originalRun.modelSelection,
+            planOnly: projection.thread.reviewAssignment?.planOnly,
             projectId: projection.thread.projectId,
             cwd: projection.thread.worktreePath,
             requesterThreadId: threadId,

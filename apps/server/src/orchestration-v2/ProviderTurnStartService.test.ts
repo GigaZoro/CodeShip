@@ -346,6 +346,7 @@ function makeLocalCommandHarness(input: {
   readonly retryAuto?: AutoQuotaRouting["Service"]["select"];
   /** The accounts an Auto turn's start check reads, answered by the login that owns them. */
   readonly autoStart?: AccountRouting.AutoQuotaCandidateContext;
+  readonly onAutoStartCheck?: (request: AccountRouting.AutoQuotaCandidateRequest) => void;
   readonly historyReadFailureAfterFallback?: unknown;
   readonly resumeThread?: ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"];
   readonly hostLoadPerCpu?: number;
@@ -1601,7 +1602,13 @@ function makeLocalCommandHarness(input: {
           : Layer.mock(AccountRouting.AccountRouting)({
               ...(autoStart === undefined
                 ? {}
-                : { quotaCandidateContext: () => Effect.succeed(autoStart) }),
+                : {
+                    quotaCandidateContext: (request) =>
+                      Effect.sync(() => {
+                        input.onAutoStartCheck?.(request);
+                        return autoStart;
+                      }),
+                  }),
               creditRefusal: () => Effect.succeed(input.creditRefusal ?? null),
             }),
         layerNoTaskFolders,
@@ -6795,9 +6802,10 @@ function executeNativeStart(
 effectIt.effect.each([
   { delivery: "scheduled wake", recorded: false },
   { delivery: "delegated completion", recorded: true },
+  { delivery: "plan-only research completion", recorded: true, planOnly: true },
 ])(
   "persists a verified usage limit before sending a $delivery on the prior Auto account",
-  ({ recorded }) =>
+  ({ recorded, planOnly }) =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("codex-personal");
       const driver = ProviderDriverKind.make("codex");
@@ -6849,10 +6857,12 @@ effectIt.effect.each([
           },
         ],
       };
+      const checks: Array<true | undefined> = [];
       const harness = makeLocalCommandHarness({
         text: "Continue on the same account",
         nativeTurn: true,
         autoStart: context,
+        onAutoStartCheck: (request) => checks.push(request.planOnly),
         ...(recorded
           ? { createdBy: "agent" as const }
           : { scheduledTaskId: ScheduledTaskId.make("task") }),
@@ -6882,7 +6892,14 @@ effectIt.effect.each([
       };
       harness.setProjection({
         ...projection,
-        thread: { ...projection.thread, archivedAt: null, autoRouteOwnerRunId: owner.id },
+        thread: {
+          ...projection.thread,
+          archivedAt: null,
+          autoRouteOwnerRunId: owner.id,
+          ...(planOnly
+            ? { reviewAssignment: { handle: "assignment-1", planOnly: true as const } }
+            : {}),
+        },
         messages: projection.messages.map((message) =>
           recorded && message.id === current.userMessageId
             ? {
@@ -6905,6 +6922,7 @@ effectIt.effect.each([
       expect(result.runs.at(-1)?.status).toBe("failed");
       const error = result.turnItems.find((item) => item.type === "error");
       expect(error?.failure).toMatchObject({ class: "usage_limit", resetAt });
+      expect(checks).toEqual([planOnly]);
       expect(error?.failure.modelScope).toBe(recorded ? "gpt" : undefined);
       const shell = ProjectionStore.threadShellFromProjection(result);
       expect(limitRecoveryCommand(shell, true, context.nowMs)).toMatchObject({

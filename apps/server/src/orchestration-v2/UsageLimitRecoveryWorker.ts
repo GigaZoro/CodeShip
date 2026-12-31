@@ -384,6 +384,7 @@ const makeSweep = Effect.gen(function* () {
             threads: [
               ...signedOut.map((thread) => ({
                 id: thread.id,
+                planOnly: thread.planOnly,
                 projectId: thread.projectId,
                 worktreePath: thread.worktreePath,
                 modelSelection: thread.modelSelection,
@@ -407,6 +408,7 @@ const makeSweep = Effect.gen(function* () {
                   worktreePath: thread.worktreePath,
                   modelSelection: thread.modelSelection,
                   auto: isAutoThread(thread),
+                  planOnly: thread.planOnly,
                   crossProvider: recoveryReach(thread).kind !== "own_provider",
                   ...(scheduledFallbacks === undefined
                     ? {}
