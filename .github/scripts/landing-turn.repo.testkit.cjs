@@ -28,9 +28,14 @@ function setup() {
     execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
   const origin = path.join(root, "origin.git");
   git(root, "init", "--bare", "-b", "main", origin);
-  const clone = (name) => {
+  const clone = (name, { partial = false } = {}) => {
     const dir = path.join(root, name);
-    git(root, "clone", "-q", origin, dir);
+    if (partial) {
+      git(origin, "config", "uploadpack.allowFilter", "true");
+      git(root, "clone", "-q", "--filter=blob:none", pathToFileURL(origin).href, dir);
+    } else {
+      git(root, "clone", "-q", origin, dir);
+    }
     return dir;
   };
   const seed = clone("seed");
@@ -261,7 +266,7 @@ async function setupReviewedStack(t, scenario) {
     }
   });
   Object.assign(process.env, source.env);
-  const cwd = cloneGated("workstation");
+  const cwd = cloneGated("workstation", { partial: scenario === "partial clone" });
   const base = git(origin, "rev-parse", "main");
   git(cwd, "switch", "-qc", "cs/workstation");
   const untagged = scenario === "untagged";
@@ -340,8 +345,8 @@ done
     { mode: 0o755 },
   );
 
-  const cloneGated = (name) => {
-    const dir = clone(name);
+  const cloneGated = (name, options) => {
+    const dir = clone(name, options);
     git(dir, "config", "core.hooksPath", ".vite-hooks");
     return dir;
   };
