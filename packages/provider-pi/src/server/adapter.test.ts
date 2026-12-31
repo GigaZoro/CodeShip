@@ -1,4 +1,4 @@
-import { makePiProtocolSpawner } from "./rpc.testkit.ts";
+import { besideRealPrograms, FAKE_PI_PATH, makePiProtocolSpawner } from "./rpc.testkit.ts";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -53,11 +53,9 @@ import { GitTraceProbeTimeoutFloor } from "@t3tools/provider-core/server/threadG
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
-import {
-  markWindowsJobSpawner,
-  owningWindowsJobs,
-  WindowsJobStartTimeout,
-} from "@t3tools/shared/windowsJobSpawner";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { owningWindowsJobs, WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
+import { stopWindowsProcessTree } from "@t3tools/shared/windowsProcessTree";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import {
@@ -449,7 +447,7 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
   };
   const spawner = makePiProtocolSpawner((command) =>
     Effect.gen(function* () {
-      if (!ChildProcess.isStandardCommand(command) || !command.args.includes("--mode")) {
+      if (!ChildProcess.isStandardCommand(command) || command.command !== FAKE_PI_PATH) {
         const program = ChildProcess.isStandardCommand(command)
           ? command.command.split(/[\\/]/).at(-1)
           : "a pipeline";
@@ -589,7 +587,7 @@ const makeAdapter = Effect.fnUntraced(function* (
       displayName: undefined,
       enabled: true,
       environment: [],
-      config: { enabled: true, binaryPath: "pi", launchArgs, customModels: [] },
+      config: { enabled: true, binaryPath: FAKE_PI_PATH, launchArgs, customModels: [] },
     }).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HostProcess.Environment, {}),
@@ -601,7 +599,7 @@ const makeAdapter = Effect.fnUntraced(function* (
   }
   return yield* makePiAdapterV2({
     instanceId: PI_INSTANCE_ID,
-    settings: { enabled: true, binaryPath: "pi", launchArgs, customModels: [] },
+    settings: { enabled: true, binaryPath: FAKE_PI_PATH, launchArgs, customModels: [] },
     environment: {},
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 });
@@ -7914,6 +7912,54 @@ describe("PiRpc early process exit", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("gives the fake Pi its own launch and stop, and real programs all the others", () =>
+    Effect.gen(function* () {
+      const started: Array<string> = [];
+      const fake = yield* makeFakePi;
+      const spawner = besideRealPrograms(
+        fake.spawner,
+        ChildProcessSpawner.make((command) =>
+          Effect.sync(() => {
+            started.push(
+              command._tag === "StandardCommand"
+                ? [command.command, ...command.args].join(" ")
+                : "a pipeline",
+            );
+            return makeHandle({
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              stderr: Stream.empty,
+            });
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        // The mark of a Git probe, as Pi inherits it where the tests run in a shell that has it.
+        yield* makePiRpcConnection({
+          command: FAKE_PI_PATH,
+          args: ["--mode", "rpc"],
+          cwd: undefined,
+          env: { T3_GIT_TRACE_CANARY_START: "inherited" },
+        }).pipe(Effect.scoped);
+        assert.deepEqual(fake.lastSpawn().args, ["--mode", "rpc"]);
+        assert.deepEqual(started, []);
+
+        yield* spawner.spawn(ChildProcess.make("git", ["--version"]));
+        yield* stopWindowsProcessTree({
+          pid: 7,
+          job: { host: "C:\\jobs\\host.exe", name: "probe", child: { pid: 7, created: "1" } },
+        });
+        assert.deepEqual(started, ["git --version", "C:\\jobs\\host.exe stop probe 7 1"]);
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        // npm installs Pi on Windows as a batch file.
+        Effect.provideService(SpawnExecutableResolution, (command) =>
+          command === "pi" ? "C:\\npm\\pi.cmd" : undefined,
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("reports a nonzero exit code instead of an unexplained stdout close", () =>
     Effect.gen(function* () {
       const secret = "API_KEY=super-secret\n";
@@ -7960,22 +8006,9 @@ describe("PiRpc early process exit", () => {
       () => import("@t3tools/provider-core/server/threadGitTrace"),
     );
     const processes = yield* ChildProcessSpawner.ChildProcessSpawner;
-    /**
-     * On Windows the Git probes start through Pi's spawner, and only real programs answer them. Each
-     * probe is told in its environment who starts it, which Pi never is. The arguments differ by probe.
-     */
-    const withRealGitProbes = (fakePi: FakePi["spawner"]): FakePi["spawner"] => {
-      if (!isWindowsHost) return fakePi;
-      const probes = owningWindowsJobs(processes, "win32");
-      return markWindowsJobSpawner(
-        ChildProcessSpawner.make((command) =>
-          command._tag === "StandardCommand" &&
-          command.options.env?.T3_GIT_TRACE_CANARY_START !== undefined
-            ? probes.spawn(command)
-            : fakePi.spawn(command),
-        ),
-      );
-    };
+    /** On Windows the Git probes start through Pi's spawner, and only real programs answer them. */
+    const withRealGitProbes = (fakePi: FakePi["spawner"]): FakePi["spawner"] =>
+      isWindowsHost ? besideRealPrograms(fakePi, owningWindowsJobs(processes, "win32")) : fakePi;
 
     /** Runs one turn and says whether its recorded Git activity would let the chat settle. */
     const runPiCase = Effect.fnUntraced(function* (options: {
@@ -7993,7 +8026,7 @@ describe("PiRpc early process exit", () => {
       const fake = yield* makeFakePi;
       const adapter = yield* makePiAdapterV2({
         instanceId: PI_INSTANCE_ID,
-        settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+        settings: { enabled: true, binaryPath: FAKE_PI_PATH, launchArgs: "", customModels: [] },
         environment: {
           ...process.env,
           HOME: home,
