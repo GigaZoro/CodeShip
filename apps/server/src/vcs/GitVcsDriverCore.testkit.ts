@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - the Git version probe runs synchronously at load.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -33,6 +34,13 @@ export const layerTest = GitVcsDriver.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+// As a pipe delivers it, with characters cut in two between reads.
+function* inPieces(text: string) {
+  const bytes = new TextEncoder().encode(text);
+  for (let start = 0; start < bytes.length; start += 65_535)
+    yield bytes.subarray(start, start + 65_535);
+}
+
 export const makeFailedGitHandle = (stderr: string) =>
   ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
@@ -42,7 +50,7 @@ export const makeFailedGitHandle = (stderr: string) =>
     unref: Effect.succeed(Effect.void),
     stdin: Sink.drain,
     stdout: Stream.empty,
-    stderr: Stream.encodeText(Stream.make(stderr)),
+    stderr: Stream.fromIterable(inPieces(stderr)),
     all: Stream.empty,
     getInputFd: () => Sink.drain,
     getOutputFd: () => Stream.empty,
@@ -160,6 +168,12 @@ export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
 });
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
+
+/** For a fake that stands in for Git: the trace of a run that started no hook. */
+export const writeTraceWithoutHook = (command: ChildProcess.StandardCommand) => {
+  const file = command.options.env?.GIT_TRACE2_EVENT;
+  if (typeof file === "string") NodeFS.writeFileSync(file, '{"event":"atexit","code":128}\n');
+};
 
 export const unreadableConfigMessage =
   "fatal: unknown error occurred while reading the configuration files";

@@ -71,16 +71,16 @@ const setup = Effect.gen(function* () {
   sh(repo, ["commit", "-qm", "initial"]);
 
   const spawned: Array<ReadonlyArray<string>> = [];
-  const failingAdds = { left: 0, stderr: "" };
+  const failing = { subcommand: "add", left: 0, stderr: "" };
   const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
   const spawner = ChildProcessSpawner.make((command) => {
     if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
     const args = command.args.map(String);
     spawned.push(args);
-    if (failingAdds.left === 0 || !args.includes("add") || args.includes("-h"))
+    if (failing.left === 0 || !args.includes(failing.subcommand) || args.includes("-h"))
       return delegate.spawn(command);
-    failingAdds.left -= 1;
-    return Effect.succeed(makeFailedGitHandle(failingAdds.stderr));
+    failing.left -= 1;
+    return Effect.succeed(makeFailedGitHandle(failing.stderr));
   });
   const clone = yield* testCloner;
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -121,7 +121,7 @@ const setup = Effect.gen(function* () {
     create,
     checkedOutWithGit,
     addsOf,
-    failingAdds,
+    failing,
     cacheDir: worktreeCheckoutCacheDir,
     build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
   };
@@ -224,8 +224,8 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
     Effect.gen(function* () {
       const fixture = yield* setup;
       yield* fixture.build(yield* fixture.create("stock", "main", false));
-      fixture.failingAdds.left = failures;
-      fixture.failingAdds.stderr = known
+      fixture.failing.left = failures;
+      fixture.failing.stderr = known
         ? "fatal: 'fast' is already checked out at '/elsewhere'"
         : "fatal: Could not write new index file.";
       const warnings: Array<unknown> = [];
@@ -287,6 +287,26 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
       assert.deepStrictEqual(snapshot(fast), snapshot(stock));
       assert.equal(sh(fast, ["status", "--porcelain"]), "");
       assert.isTrue(indexMatchesFiles(fast));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("runs no second git worktree add over a partial worktree it could not remove", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      yield* fixture.build(yield* fixture.create("stock", "main", false));
+      // This hook makes the cache give the checkout back to Git once the worktree is registered.
+      const hook = NodePath.join(fixture.repo, ".git", "hooks", "post-index-change");
+      NodeFS.writeFileSync(hook, "#!/bin/sh\n", { mode: 0o755 });
+      Object.assign(fixture.failing, { subcommand: "remove", left: 1, stderr: "fatal: busy" });
+
+      const error = yield* fixture.create("fast").pipe(Effect.flip);
+
+      assert.include(error.message, "could not remove the partially created worktree");
+      assert.notInclude(error.detail, fixture.root);
+      assert.deepEqual(
+        fixture.addsOf("fast").map((args) => args.includes("--no-checkout")),
+        [true],
+      );
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 

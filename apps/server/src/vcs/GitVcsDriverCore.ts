@@ -754,15 +754,36 @@ function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
   return null;
 }
 
-// Git reads its config before it acts, so one that died there did nothing. All it can print before
-// that is a warning about the file; anything else means Git, a hook or a child process ran first.
+// Git reads its config before it acts, so one that died there did nothing. That is all it prints
+// then, bar a warning about the file: any other line means Git or a program it started got further.
 function diedReadingConfig(result: GitVcsDriver.ExecuteGitResult): boolean {
   if (result.exitCode !== 128 || result.stdout !== "") return false;
-  const firstDiagnostic = result.stderr
+  const lines = result.stderr
     .split(OUTPUT_LINE_SEPARATOR)
-    .find((line) => !line.startsWith("warning: "));
-  return classifyGitFailure(firstDiagnostic ?? "") === "config_unreadable";
+    .filter((line) => line !== "" && !line.startsWith("warning: "));
+  return lines.length === 1 && classifyGitFailure(lines[0]!) === "config_unreadable";
 }
+
+const HOOK_EXIT_CODE_COMMANDS = new Set(["hook", "checkout", "restore", "clone"]);
+
+/**
+ * Whether Git can end this command with its hook's own exit code and print nothing itself, so that
+ * a hook that died reading the config looks like Git doing so. After any other hook Git adds a
+ * line. An argument that merely reads like one of these commands costs a trace file, no more.
+ */
+const endsWithHookExitCode = (args: ReadonlyArray<string>) =>
+  args.some((arg) => HOOK_EXIT_CODE_COMMANDS.has(arg)) ||
+  (args.includes("worktree") && args.includes("add"));
+
+/** Whether a failed run can start again without repeating anything Git or a hook already did. */
+const canReadConfigAgain = (
+  input: Pick<GitVcsDriver.ExecuteGitInput, "args" | "leftNothing">,
+  result: GitVcsDriver.ExecuteGitResult,
+): boolean | Effect.Effect<boolean> => {
+  if (diedReadingConfig(result)) return !(result.ranHook ?? endsWithHookExitCode(input.args));
+  if (input.leftNothing === undefined || result.ranHook !== false) return false;
+  return gitFailureFacts(result).reason === "config_unreadable" && input.leftNothing;
+};
 
 // `--short` and `--abbrev-ref` print `heads/<name>` when a tag shares the branch's name, so
 // branch reads take the full ref and strip the prefix themselves.
@@ -1216,11 +1237,13 @@ function isRefLockFailure(stderr: string): boolean {
     );
 }
 
+type TracedFailure = Pick<GitVcsDriver.ExecuteGitResult, "errorShapes" | "ranHook">;
+
 interface Trace2Monitor {
   readonly env: NodeJS.ProcessEnv;
   readonly flush: Effect.Effect<void, never>;
-  /** What gitErrorShapes reads from the trace once Git has exited. */
-  readonly errorShapes: Effect.Effect<ReadonlyMap<string, string>>;
+  /** What the trace adds to a failed result, read once Git has exited. */
+  readonly failure: Effect.Effect<TracedFailure>;
 }
 
 const nowUnixNano = DateTime.now.pipe(
@@ -1270,12 +1293,7 @@ function credentialHelperFromTrace2(record: Record<string, unknown>): string | n
   return `${/^[\w.+-]+$/.test(name) ? name : "inline helper"} ${action}`;
 }
 
-const NO_ERROR_SHAPES: ReadonlyMap<string, string> = new Map();
-const UNTRACED: Trace2Monitor = {
-  env: {},
-  flush: Effect.void,
-  errorShapes: Effect.succeed(NO_ERROR_SHAPES),
-};
+const UNTRACED: Trace2Monitor = { env: {}, flush: Effect.void, failure: Effect.succeed({}) };
 
 // Git reports a failure last, so the end of a long trace holds it.
 const TRACE_TAIL_READ_BYTES = 1024 * 1024;
@@ -1286,27 +1304,34 @@ const makeTrace2File = Effect.gen(function* () {
     prefix: `t3code-git-trace2-${process.pid}-`,
     suffix: ".json",
   });
-  const readTail = Effect.scoped(
+  const readFailure = Effect.scoped(
     Effect.gen(function* () {
       const file = yield* fs.open(traceFilePath, { flag: "r" });
       const size = Number((yield* file.stat).size);
       const start = Math.max(0, size - TRACE_TAIL_READ_BYTES);
       yield* file.seek(BigInt(start), "start");
-      return Option.match(yield* file.readAlloc(size - start), {
+      const trace = Option.match(yield* file.readAlloc(size - start), {
         onNone: () => "",
         onSome: (bytes) => decodeGitText(bytes),
       });
+      // Git stops tracing for good at a failed write, so only its last event proves that nothing
+      // is missing.
+      const whole = start === 0 && /"event":"atexit"[^\n]*\n$/.test(trace);
+      const ranHook = trace.includes('"child_class":"hook"');
+      return {
+        errorShapes: gitErrorShapes(trace),
+        ...(whole || ranHook ? { ranHook } : {}),
+      } satisfies TracedFailure;
     }),
   );
   return {
     traceFilePath,
     // Brief events leave out `file`, which tells Git's own errors from another tool's.
     env: { GIT_TRACE2_EVENT: traceFilePath, GIT_TRACE2_EVENT_BRIEF: "0" },
-    errorShapes: readTail.pipe(
-      Effect.map(gitErrorShapes),
+    failure: readFailure.pipe(
       Effect.catch((cause) =>
         Effect.logWarning("could not read Git's trace of a failed command", { cause }).pipe(
-          Effect.as(NO_ERROR_SHAPES),
+          Effect.as({}),
         ),
       ),
     ),
@@ -1327,10 +1352,10 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
     !progress?.onCredentialHelperStarted &&
     !progress?.onCredentialHelperFinished
   ) {
-    if (!input.tracesErrors) return UNTRACED;
-    // A command runs without its trace: it only words a failure that may never come.
+    if (!input.tracesErrors && !endsWithHookExitCode(input.args)) return UNTRACED;
+    // A command runs without its trace: it only explains a failure that may never come.
     return yield* makeTrace2File.pipe(
-      Effect.map(({ env, errorShapes }) => ({ env, flush: Effect.void, errorShapes })),
+      Effect.map(({ env, failure }) => ({ env, flush: Effect.void, failure })),
       Effect.catch((cause) =>
         Effect.logWarning("could not create a trace file for a Git command", { cause }).pipe(
           Effect.as(UNTRACED),
@@ -1341,7 +1366,7 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
 
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { traceFilePath, env, errorShapes } = yield* makeTrace2File;
+  const { traceFilePath, env, failure } = yield* makeTrace2File;
   const hookStartByChildKey = new Map<string, { hookName: string; startedAtMs: number }>();
   const credentialHelperByChildKey = new Map<string, string>();
   const traceTailState = yield* Ref.make<TraceTailState>({
@@ -1488,7 +1513,7 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
 
   yield* Effect.addFinalizer(finalizeTrace2Monitor);
 
-  return { env, flush: readTraceDelta, errorShapes };
+  return { env, flush: readTraceDelta, failure };
 });
 
 const GIT_CHECKOUT_PROGRESS_LINE = /Updating files:\s+(\d+)%\s+\((\d+)\/(\d+)\)/;
@@ -1567,7 +1592,12 @@ const collectOutput = Effect.fnUntraced(function* (
   const lineStreamDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const chunks: Array<Uint8Array> = [];
   let bytes = 0;
-  let droppedBytes = 0;
+  // Counts the characters of output that is cut off, across the cut and between chunks.
+  const lengthDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  let wholeLength = 0;
+  const addLength = (chunk: Uint8Array) => {
+    wholeLength += lengthDecoder.decode(chunk, { stream: true }).length;
+  };
   let lineBuffer = "";
   let truncated = false;
   // Bound newline-free output; oversized lines are not useful to callbacks.
@@ -1596,7 +1626,7 @@ const collectOutput = Effect.fnUntraced(function* (
 
   const processChunk = Effect.fnUntraced(function* (chunk: Uint8Array) {
     if (appendTruncationMarker && truncated) {
-      droppedBytes += chunk.byteLength;
+      addLength(chunk);
       if (lineDecoder) {
         lineBuffer += lineDecoder.decode(chunk, { stream: true });
         yield* emitCompleteLines(false);
@@ -1618,8 +1648,8 @@ const collectOutput = Effect.fnUntraced(function* (
         ? chunk.subarray(0, Math.max(0, maxOutputBytes - bytes))
         : chunk;
     bytes += chunkToDecode.byteLength;
-    droppedBytes += chunk.byteLength - chunkToDecode.byteLength;
     truncated = appendTruncationMarker && nextBytes > maxOutputBytes;
+    if (truncated) [...chunks, chunk].forEach(addLength);
 
     chunks.push(chunkToDecode);
     if (onLine) {
@@ -1647,7 +1677,8 @@ const collectOutput = Effect.fnUntraced(function* (
     yield* emitCompleteLines(true);
   }
   const text = decodeGitText(Buffer.concat(chunks), truncated);
-  return { text, truncated, length: text.length + droppedBytes };
+  const length = truncated ? wholeLength + lengthDecoder.decode().length : text.length;
+  return { text, truncated, length };
 });
 
 /** Windows Git needs core.longpaths beyond MAX_PATH (260); OS LongPathsEnabled alone is insufficient. */
@@ -1780,8 +1811,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (listed.exitCode === 1 && listed.stdout === "") return [];
     const unreadable = new GitCommandError({
       ...gitCommandContext(command),
+      ...gitFailureFacts(listed),
       detail: "Could not read the hooks in Git's configuration.",
-      exitCode: listed.exitCode,
     });
     if (listed.exitCode !== 0 || listed.stdoutTruncated) return yield* unreadable;
     const sections = new Map<string, { command: string; events: Array<string>; off: boolean }>();
@@ -1907,8 +1938,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   });
 
   const pushHooks: GitVcsDriver.GitVcsDriver["Service"]["pushHooks"] = (cwd) =>
-    Effect.map(readPushHooks(cwd), ({ run }) =>
-      run === null ? null : { files: run.files, commands: run.commands, digest: run.digest },
+    readPushHooks(cwd).pipe(
+      retryWhileOsBusy({
+        ...GIT_CLASH_RETRY,
+        while: (error) => error.reason === "config_unreadable",
+      }),
+      Effect.map(({ run }) =>
+        run === null ? null : { files: run.files, commands: run.commands, digest: run.digest },
+      ),
     );
 
   /**
@@ -2195,7 +2232,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...(stdout.truncated ? { stdoutLength: stdout.length } : {}),
           ...(stderr.truncated ? { stderrLength: stderr.length } : {}),
           ...(stderr.truncated && lastGitLines ? { lastGitLines: lastGitLines.lines } : {}),
-          ...(exitCode === 0 ? {} : { errorShapes: yield* trace2Monitor.errorShapes }),
+          ...(exitCode === 0 ? {} : yield* trace2Monitor.failure),
         } satisfies GitVcsDriver.ExecuteGitResult;
       });
 
@@ -2227,11 +2264,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       retryWhileOsBusy({
         ...GIT_CLASH_RETRY,
         while: (error) =>
-          error._tag === "FailedGitResult" &&
-          (diedReadingConfig(error.result) ||
-            (input.leftNothing !== undefined &&
-              gitFailureFacts(error.result).reason === "config_unreadable" &&
-              input.leftNothing)),
+          error._tag === "FailedGitResult"
+            ? canReadConfigAgain(input, error.result)
+            : // Reading the hooks failed (hookLimits), so Git was never started.
+              error.reason === "config_unreadable",
       }),
       Effect.catchTags({
         FailedGitResult: ({ result }) =>
