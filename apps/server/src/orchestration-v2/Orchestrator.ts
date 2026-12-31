@@ -15940,9 +15940,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         reviewHead: review?.subject?.head,
         bypassUpdateDrain: command.completionWake !== "always" || command.waitForMemory === true,
         waitsForMemory: command.waitForMemory === true,
-        repairMemoryExemption:
-          command.repairMemoryExemption === true ||
-          MemoryAdmission.isRepairCapExemption(command.repoCapBypass),
+        repairMemoryExemption: MemoryAdmission.hasRepairMemoryExemption(command),
       });
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);

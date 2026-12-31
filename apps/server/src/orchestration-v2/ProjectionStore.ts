@@ -1545,6 +1545,7 @@ export interface ProjectionStoreV2Shape {
     {
       readonly waiting: ReadonlyArray<OrchestrationV2Run>;
       readonly nextRepair?: OrchestrationV2Run | null;
+      readonly repairCandidates?: ReadonlyArray<OrchestrationV2Run>;
       readonly admittedStarting: boolean;
       readonly nextOffset?: number | undefined;
     },
@@ -2507,6 +2508,7 @@ function booleanInt(value: boolean): 0 | 1 {
 
 // Most machines have a few dozen chats. A page may be entirely blocked on disk space.
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
+const MEMORY_ADMISSION_OVERFLOW_REPAIR_LIMIT = 20;
 export const EDITED_FILES_LIMIT = 500;
 export const SCRATCH_ACTIVITY_ITEMS_LIMIT = 500;
 export const ACTIVITY_TEXT_CHARS_MAX = 65_536;
@@ -9694,20 +9696,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const waiting = yield* Effect.forEach(waitingRows, (row) =>
           decodeRunPayload(row.payload_json),
         );
-        let nextRepair =
-          waiting.find(
-            (run) => run.memoryAdmission?.repair === true && !run.memoryAdmission.diskFull,
-          ) ??
-          waiting.find((run) => run.memoryAdmission?.repair === true) ??
-          null;
-        // Only query past the page cap when the first page filled without surfacing an eligible queued repair.
+        const waitingNonDiskFullRepairs = waiting.filter(
+          (run) => run.memoryAdmission?.repair === true && !run.memoryAdmission.diskFull,
+        );
+        const waitingDiskFullRepairs = waiting.filter(
+          (run) => run.memoryAdmission?.repair === true && run.memoryAdmission.diskFull === true,
+        );
+        let repairCandidates: ReadonlyArray<OrchestrationV2Run> = [
+          ...waitingNonDiskFullRepairs,
+          ...waitingDiskFullRepairs,
+        ];
+        // Only query past the page cap when the first page filled without surfacing an eligible
+        // non-diskFull repair; return a bounded batch so a disk-blocked overflow repair cannot
+        // starve a later overflow repair whose disk recovered.
         if (
           offset === 0 &&
-          (nextRepair === null || nextRepair.memoryAdmission?.diskFull === true) &&
+          waitingNonDiskFullRepairs.length === 0 &&
           limit > 0 &&
           waitingRows.length >= limit
         ) {
-          const nextRepairRows = yield* sql<PayloadRow>`
+          const overflowRepairRows = yield* sql<PayloadRow>`
             SELECT payload_json FROM orchestration_v2_projection_runs
             WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
               AND status IN ('preparing', 'starting')
@@ -9716,16 +9724,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND json_extract(payload_json, '$.memoryAdmission.repair') IN (1, 'true')
             ORDER BY CASE WHEN json_extract(payload_json, '$.memoryAdmission.diskFull') IN (1, 'true') THEN 1 ELSE 0 END,
               json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
-            LIMIT 1
+            LIMIT ${MEMORY_ADMISSION_OVERFLOW_REPAIR_LIMIT}
           `;
-          const candidate =
-            nextRepairRows[0] === undefined
-              ? null
-              : yield* decodeRunPayload(nextRepairRows[0].payload_json);
-          if (candidate !== null && (nextRepair === null || !candidate.memoryAdmission?.diskFull)) {
-            nextRepair = candidate;
-          }
+          repairCandidates = yield* Effect.forEach(overflowRepairRows, (row) =>
+            decodeRunPayload(row.payload_json),
+          );
         }
+        const nextRepair = repairCandidates[0] ?? null;
         const admittedRows = yield* sql<{ readonly admitted: number }>`
           SELECT 1 AS admitted FROM orchestration_v2_projection_runs
           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
@@ -9736,6 +9741,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         return {
           waiting,
           nextRepair,
+          repairCandidates,
           admittedStarting: admittedRows.length > 0,
           nextOffset: waitingRows.length === limit ? offset + limit : undefined,
         };

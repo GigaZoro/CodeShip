@@ -3383,28 +3383,24 @@ it.effect("reads the memory admission queue through the recovery index", () =>
       );
     }
 
-    // Past the 200-row queue cap, an indexed overflow query surfaces the oldest queued repair.
+    // Past the 200-row queue cap, an indexed overflow query surfaces bounded overflow repairs.
     const baseMs = DateTime.toEpochMillis(now);
-    const templateRow = (yield* sql<{ readonly payload_json: string }>`
-      SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ${waiting.id}
-    `)[0]!;
-    const templatePayload = JSON.parse(templateRow.payload_json) as Record<string, unknown>;
     for (let i = 0; i < 200; i++) {
-      const waitingSince = DateTime.formatIso(DateTime.makeUnsafe(baseMs + (i + 1) * 10));
-      const overflowRunId = `run:memory-queue:overflow-${i}`;
-      const overflowPayload = JSON.stringify({
-        ...templatePayload,
-        id: overflowRunId,
+      const waitingSince = DateTime.makeUnsafe(baseMs + (i + 1) * 10);
+      const overflowRun = {
+        ...waiting,
+        id: RunId.make(`run:memory-queue:overflow-${i}`),
         ordinal: i + 3,
         requestedAt: waitingSince,
         memoryAdmission: { waitingSince },
+      };
+      yield* store.apply({
+        id: EventId.make(`memory-queue:overflow:${overflowRun.id}`),
+        type: "run.created",
+        threadId,
+        occurredAt: waitingSince,
+        payload: overflowRun,
       });
-      yield* sql`
-        INSERT INTO orchestration_v2_projection_runs
-          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-        VALUES
-          (${overflowRunId}, ${threadId}, ${i + 3}, 'codex', 'preparing', ${waitingSince}, NULL, ${overflowPayload})
-      `;
     }
     const repairWaitingSince = DateTime.makeUnsafe(baseMs + 10_000);
     const repairRun = {
@@ -3416,7 +3412,7 @@ it.effect("reads the memory admission queue through the recovery index", () =>
     };
     yield* store.apply({
       id: EventId.make(`memory-queue:${repairRun.id}`),
-      type: "run.updated",
+      type: "run.created",
       threadId,
       occurredAt: repairWaitingSince,
       payload: repairRun,
@@ -3429,6 +3425,10 @@ it.effect("reads the memory admission queue through the recovery index", () =>
     assert.lengthOf(overflowQueue.waiting, 200);
     assert.isFalse(overflowQueue.waiting.some((queued) => queued.id === repairRun.id));
     assert.equal(overflowQueue.nextRepair?.id, repairRun.id);
+    assert.deepEqual(
+      overflowQueue.repairCandidates?.map((candidate) => candidate.id),
+      [repairRun.id],
+    );
     const overflowStatements = overflowTrace.statements.filter((statement) =>
       statement.includes("memoryAdmission"),
     );
@@ -3443,7 +3443,8 @@ it.effect("reads the memory admission queue through the recovery index", () =>
       );
     }
 
-    // A disk-full repair past row 200 must not starve a later eligible repair on another disk.
+    // Multiple disk-full repairs past row 200 are returned in order behind any non-disk-full
+    // overflow repair so a still-blocked repair cannot starve a later recovered one.
     const diskFullRepair = {
       ...repairRun,
       memoryAdmission: {
@@ -3452,15 +3453,27 @@ it.effect("reads the memory admission queue through the recovery index", () =>
         diskFull: true as const,
       },
     };
+    const secondDiskFullWaitingSince = DateTime.makeUnsafe(baseMs + 15_000);
+    const secondDiskFullRepair = {
+      ...waiting,
+      id: RunId.make("run:memory-queue:repair-overflow-disk-full-2"),
+      ordinal: 206,
+      requestedAt: secondDiskFullWaitingSince,
+      memoryAdmission: {
+        waitingSince: secondDiskFullWaitingSince,
+        repair: true as const,
+        diskFull: true as const,
+      },
+    };
     const healthyRepairWaitingSince = DateTime.makeUnsafe(baseMs + 20_000);
     const healthyRepair = {
       ...waiting,
       id: RunId.make("run:memory-queue:repair-overflow-healthy"),
-      ordinal: 206,
+      ordinal: 207,
       requestedAt: healthyRepairWaitingSince,
       memoryAdmission: { waitingSince: healthyRepairWaitingSince, repair: true as const },
     };
-    for (const payload of [diskFullRepair, healthyRepair]) {
+    for (const payload of [diskFullRepair, secondDiskFullRepair, healthyRepair]) {
       yield* store.apply({
         id: EventId.make(`memory-queue:disk-order:${payload.id}`),
         type: "run.updated",
@@ -3471,6 +3484,10 @@ it.effect("reads the memory admission queue through the recovery index", () =>
     }
     const diskOrderedQueue = yield* store.getMemoryAdmissionQueue();
     assert.equal(diskOrderedQueue.nextRepair?.id, healthyRepair.id);
+    assert.deepEqual(
+      diskOrderedQueue.repairCandidates?.map((candidate) => candidate.id),
+      [healthyRepair.id, diskFullRepair.id, secondDiskFullRepair.id],
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

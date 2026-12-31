@@ -1,12 +1,17 @@
 import * as NodeOS from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
-import { AutomatedStartMemoryGuard } from "@t3tools/contracts/hostMemory";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { AutomatedStartMemoryGuard, type MemoryShortage } from "@t3tools/contracts/hostMemory";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -16,6 +21,9 @@ import { parseVmStat } from "./HostResources.ts";
 import {
   admitRepairMemoryStart,
   describeMemoryShortage,
+  hasRepairMemoryExemption,
+  holdShortage,
+  isActiveAdmittedRepairRun,
   isActiveRepairThread,
   isBelowMemoryHardFloor,
   isRepairCapExemption,
@@ -28,6 +36,7 @@ import {
   parseProcessListLargestHolder,
   parseTopLargestHolder,
   SAMPLE_SCRIPT,
+  SHORTAGE_RECHECK_MS,
 } from "./MemoryAdmission.ts";
 
 const GIB = 1024 ** 3;
@@ -480,38 +489,177 @@ describe("MemoryAdmission", () => {
         assert.strictEqual(isRepairCapExemption(null), false);
         assert.strictEqual(isRepairCapExemption(undefined), false);
 
+        assert.strictEqual(hasRepairMemoryExemption({ repairMemoryExemption: true }), true);
+        assert.strictEqual(hasRepairMemoryExemption({ capExemption: "incident" }), true);
+        assert.strictEqual(hasRepairMemoryExemption({ capExemption: "broken_main" }), true);
+        assert.strictEqual(hasRepairMemoryExemption({ repoCapBypass: "incident" }), true);
+        assert.strictEqual(hasRepairMemoryExemption({ capExemption: "drain" }), false);
+        assert.strictEqual(hasRepairMemoryExemption({ repoCapBypass: "user_requested" }), false);
+        assert.strictEqual(hasRepairMemoryExemption({}), false);
+
         const threadId = ThreadId.make("thread:repair-liveness");
+        const runId = RunId.make("run:repair-liveness");
+        const now = DateTime.makeUnsafe(1_700_000_000_000);
+        const runOf = (
+          status: OrchestrationV2Run["status"],
+          memoryAdmission?: OrchestrationV2Run["memoryAdmission"],
+        ): Pick<OrchestrationV2Run, "status" | "memoryAdmission"> => ({
+          status,
+          ...(memoryAdmission === undefined ? {} : { memoryAdmission }),
+        });
+
+        // Admitted runs stay active until they requeue (clearing admittedAt) or end.
+        assert.strictEqual(
+          yield* isActiveAdmittedRepairRun(
+            () => Effect.succeed(runOf("preparing", { waitingSince: now, admittedAt: now })),
+            threadId,
+            runId,
+          ),
+          true,
+        );
+        assert.strictEqual(
+          yield* isActiveAdmittedRepairRun(
+            () => Effect.succeed(runOf("running", { waitingSince: now, admittedAt: now })),
+            threadId,
+            runId,
+          ),
+          true,
+        );
+        assert.strictEqual(
+          yield* isActiveAdmittedRepairRun(
+            () => Effect.succeed(runOf("preparing", { waitingSince: now, diskFull: true })),
+            threadId,
+            runId,
+          ),
+          false,
+        );
+        assert.strictEqual(
+          yield* isActiveAdmittedRepairRun(
+            () => Effect.succeed(runOf("starting", { waitingSince: now })),
+            threadId,
+            runId,
+          ),
+          false,
+        );
+        assert.strictEqual(
+          yield* isActiveAdmittedRepairRun(() => Effect.succeed(runOf("queued")), threadId, runId),
+          false,
+        );
+        assert.strictEqual(
+          yield* isActiveAdmittedRepairRun(
+            () => Effect.succeed(runOf("cancelled")),
+            threadId,
+            runId,
+          ),
+          false,
+        );
+        assert.strictEqual(
+          yield* isActiveAdmittedRepairRun(() => Effect.undefined, threadId, runId),
+          false,
+        );
+
+        const warnings: Array<string> = [];
+        const captureWarnings = Logger.layer(
+          [
+            Logger.make(({ logLevel, message }) => {
+              if (logLevel === "Warn") warnings.push(JSON.stringify(message));
+            }),
+          ],
+          { mergeWithExisting: false },
+        );
+
         const shellOf = (
           status: OrchestrationV2ThreadShell["status"],
           activeRunId: string | null,
         ) => ({ status, activeRunId }) as unknown as OrchestrationV2ThreadShell;
+        yield* Effect.gen(function* () {
+          assert.strictEqual(
+            yield* isActiveRepairThread(
+              () => Effect.succeed(shellOf("running", "run:1")),
+              threadId,
+            ),
+            true,
+          );
+          assert.strictEqual(
+            yield* isActiveRepairThread(() => Effect.succeed(shellOf("queued", null)), threadId),
+            true,
+          );
+          assert.strictEqual(
+            yield* isActiveRepairThread(() => Effect.succeed(shellOf("completed", null)), threadId),
+            false,
+          );
+          assert.strictEqual(
+            yield* isActiveRepairThread(() => Effect.succeed(null), threadId),
+            false,
+          );
+          assert.strictEqual(
+            yield* isActiveRepairThread(() => Effect.fail("db busy"), threadId),
+            true,
+          );
+          assert.strictEqual(
+            yield* isActiveRepairThread(() => Effect.die(new Error("defect")), threadId),
+            true,
+          );
+          assert.strictEqual(
+            yield* isActiveAdmittedRepairRun(
+              () => Effect.fail("run lookup failed"),
+              threadId,
+              runId,
+            ),
+            true,
+          );
+          assert.strictEqual(
+            yield* isActiveAdmittedRepairRun(
+              () => Effect.die(new Error("run lookup defect")),
+              threadId,
+              runId,
+            ),
+            true,
+          );
+          // Gate-level fallback logs once when a raw caller check fails, and does not double-log
+          // when isActiveAdmittedRepairRun already handled and logged the error.
+          const loggedGate = yield* makeRepairStartGate;
+          yield* loggedGate.trackActiveRepair("raw:holder", () => Effect.fail("raw boom"));
+          assert.strictEqual(yield* loggedGate.isRepairBusy, true);
+          const handledGate = yield* makeRepairStartGate;
+          yield* handledGate.trackActiveRepair(runId, () =>
+            isActiveAdmittedRepairRun(() => Effect.fail("once only"), threadId, runId),
+          );
+          assert.strictEqual(yield* handledGate.isRepairBusy, true);
+        }).pipe(Effect.provide(captureWarnings));
         assert.strictEqual(
-          yield* isActiveRepairThread(() => Effect.succeed(shellOf("running", "run:1")), threadId),
-          true,
-        );
-        assert.strictEqual(
-          yield* isActiveRepairThread(() => Effect.succeed(shellOf("queued", null)), threadId),
-          true,
-        );
-        assert.strictEqual(
-          yield* isActiveRepairThread(() => Effect.succeed(shellOf("completed", null)), threadId),
-          false,
-        );
-        assert.strictEqual(
-          yield* isActiveRepairThread(() => Effect.succeed(null), threadId),
-          false,
-        );
-        assert.strictEqual(
-          yield* isActiveRepairThread(() => Effect.fail("db busy"), threadId),
-          true,
-        );
-        assert.strictEqual(
-          yield* isActiveRepairThread(() => Effect.die(new Error("defect")), threadId),
-          true,
+          warnings.filter((entry) =>
+            entry.includes("resource-telemetry.memory-admission.repair-liveness-check-failed"),
+          ).length,
+          6,
         );
 
-        const gate = yield* makeRepairStartGate;
+        // holdShortage.refresh clears a cached shortage immediately on healthy recovery.
         const reserveShortage = memoryShortage(linuxSample(1024 * 1024), defaultGuard)!;
+        const sampleRef = yield* Ref.make<MemoryShortage | null>(reserveShortage);
+        let reads = 0;
+        const held = holdShortage(
+          Effect.suspend(() => {
+            reads++;
+            return Ref.get(sampleRef);
+          }),
+        );
+        assert.deepStrictEqual((yield* held(1_000))?.shortage, reserveShortage);
+        assert.strictEqual(reads, 1);
+        yield* Ref.set(sampleRef, null);
+        // Unrefreshed read within recheckMs serves cached shortage without probing.
+        assert.deepStrictEqual(
+          (yield* held(1_000 + SHORTAGE_RECHECK_MS - 1))?.shortage,
+          reserveShortage,
+        );
+        assert.strictEqual(reads, 1);
+        // Refresh sees recovery and clears cache immediately so the next read sees healthy.
+        assert.strictEqual(yield* held.refresh(2_000), null);
+        assert.strictEqual(reads, 2);
+        assert.strictEqual(yield* held(2_500), null);
+        assert.strictEqual(reads, 3);
+
+        const gate = yield* makeRepairStartGate;
         const hardFloorShortage = memoryShortage(linuxSample(256 * 1024), defaultGuard)!;
         const admission = MemoryAdmission.of({
           shortage: Effect.succeed(reserveShortage),

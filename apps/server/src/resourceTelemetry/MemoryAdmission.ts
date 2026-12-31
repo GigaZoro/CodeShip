@@ -1,14 +1,20 @@
 import * as NodeOS from "node:os";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   AutomatedStartMemoryGuard,
   MemoryHolder,
   MemoryPressureLevel,
   MemoryShortage,
 } from "@t3tools/contracts/hostMemory";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import {
+  isOrchestrationV2TerminalRunStatus,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
+  orchestrationV2RunAwaitsMemory,
+} from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -136,6 +142,19 @@ export function isRepairCapExemption(
   return exemption === "broken_main" || exemption === "incident";
 }
 
+/** True when a command or request carries any repair memory exemption flag or cap exemption. */
+export function hasRepairMemoryExemption(input: {
+  readonly repairMemoryExemption?: boolean | undefined;
+  readonly capExemption?: string | null | undefined;
+  readonly repoCapBypass?: string | null | undefined;
+}): boolean {
+  return (
+    input.repairMemoryExemption === true ||
+    isRepairCapExemption(input.capExemption) ||
+    isRepairCapExemption(input.repoCapBypass)
+  );
+}
+
 /** Fail-closed liveness check for a repair thread backed by its shell projection. */
 export const isActiveRepairThread = <E>(
   getThreadShell: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E>,
@@ -153,7 +172,45 @@ export const isActiveRepairThread = <E>(
           shell.status === "waiting"),
     ),
     // Fail-closed: retain the repair reservation when thread liveness cannot be proven inactive.
-    Effect.catchCause(() => Effect.succeed(true)),
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.interrupt
+        : Effect.logWarning("resource-telemetry.memory-admission.repair-liveness-check-failed", {
+            resourceKind: "thread",
+            resourceId: threadId,
+            cause,
+          }).pipe(Effect.as(true)),
+    ),
+  );
+
+/** Fail-closed liveness check for an admitted repair run backed by its run projection. */
+export const isActiveAdmittedRepairRun = <E>(
+  getRun: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<Pick<OrchestrationV2Run, "status" | "memoryAdmission"> | undefined, E>,
+  threadId: ThreadId,
+  runId: RunId,
+): Effect.Effect<boolean> =>
+  getRun(threadId, runId).pipe(
+    Effect.map(
+      (run) =>
+        run !== undefined &&
+        !isOrchestrationV2TerminalRunStatus(run.status) &&
+        run.status !== "queued" &&
+        !orchestrationV2RunAwaitsMemory(run),
+    ),
+    // Fail-closed: retain the repair reservation when run liveness cannot be proven inactive.
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.interrupt
+        : Effect.logWarning("resource-telemetry.memory-admission.repair-liveness-check-failed", {
+            resourceKind: "run",
+            threadId,
+            resourceId: runId,
+            cause,
+          }).pipe(Effect.as(true)),
+    ),
   );
 
 const gib = (bytes: number) => `${Number((bytes / GIB).toFixed(1))} GiB`;
@@ -183,19 +240,26 @@ interface HeldShortage {
 
 /**
  * Reads `shortage` for a queue that looks often: a shortage it finds stands, unread, until
- * `recheckMs` after it was read. Room is read again every time.
+ * `recheckMs` after it was read. Room is read again every time. `refresh` samples immediately and
+ * updates (or clears) the cached shortage.
  */
 export const holdShortage = (
   shortage: Effect.Effect<MemoryShortage | null>,
   recheckMs: number = SHORTAGE_RECHECK_MS,
 ) => {
   let held: HeldShortage | null = null;
-  return Effect.fnUntraced(function* (nowMs: number) {
+  const read = Effect.fnUntraced(function* (nowMs: number) {
     if (held !== null && nowMs - held.readAtMs < recheckMs) return held;
     const found = yield* shortage;
     held = found === null ? null : { readAtMs: nowMs, shortage: found };
     return held;
   });
+  const refresh = Effect.fnUntraced(function* (nowMs: number) {
+    const found = yield* shortage;
+    held = found === null ? null : { readAtMs: nowMs, shortage: found };
+    return held;
+  });
+  return Object.assign(read, { refresh });
 };
 
 const UNIT_BYTES: Readonly<Record<string, number>> = {
@@ -279,7 +343,20 @@ export const makeRepairStartGate = Effect.gen(function* () {
       ? () => Effect.succeed(false)
       : () =>
           // Fail-closed: retain the holder when its liveness cannot be proven inactive.
-          check(resourceId).pipe(Effect.catchCause(() => Effect.succeed(true)));
+          check(resourceId).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning(
+                    "resource-telemetry.memory-admission.repair-liveness-check-failed",
+                    {
+                      resourceKind: "gate-holder",
+                      resourceId,
+                      cause,
+                    },
+                  ).pipe(Effect.as(true)),
+            ),
+          );
 
   // Untraced internal helpers: share the enclosing gate operation's span.
   const pruneActive = Effect.fnUntraced(function* (stopAtFirstActive: boolean) {
@@ -288,7 +365,7 @@ export const makeRepairStartGate = Effect.gen(function* () {
     const inactive: Array<readonly [string, () => Effect.Effect<boolean>]> = [];
     let busy = false;
     for (const [resourceId, isStillActive] of entries) {
-      const active = yield* isStillActive().pipe(Effect.catchCause(() => Effect.succeed(true)));
+      const active = yield* isStillActive();
       if (active) {
         busy = true;
         if (stopAtFirstActive) break;
