@@ -233,6 +233,8 @@ const checkoutEnv = "T3_CHECK_CHANGED_TEST_CHECKOUT";
  * Git state.
  */
 export const CHECKOUT_HEAD_ENV = "T3_CHECK_CHANGED_TEST_HEAD";
+/** Where the canary test of a cache comparison finds its inputs. Unset in every other run. */
+export const CANARY_FOLDER_ENV = "T3_CACHE_CANARY_FOLDER";
 const searchPathEnv = "T3_CHECK_CHANGED_TEST_PATH";
 const workspaceRoot = NodePath.resolve(import.meta.dirname, "../..");
 // Tests run without the user's global Git config, as on CI. Git for Windows maps /dev/null too.
@@ -348,6 +350,7 @@ const testEnv = [
   // A slot wrapper sets it to the machine's width at that moment, and Vitest reads it over the worker
   // count check:changed gives each group.
   "!VITEST_MAX_WORKERS",
+  CANARY_FOLDER_ENV,
   "T3_TEST_HOST_CAPABILITIES",
   "T3_TEST_LIVE_CLAUDE_REVIEW",
   "T3_TEST_LIVE_CLAUDE_REVIEW_MODEL",

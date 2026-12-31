@@ -683,6 +683,8 @@ async function runCachedTestGroup(args: string[]) {
   const collected = new Set<string>();
   const active = new Map<string, string>();
   const finished = new Set<string>();
+  // The specifications with a result of any kind; `finished` are those of them that did not fail.
+  const ended = new Set<string>();
   const failed = new Set<string>();
   const slowTests = new Map<string, SlowPassingTest>();
   const outliersPath = checkChanged ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
@@ -696,8 +698,8 @@ async function runCachedTestGroup(args: string[]) {
   let ambiguousModule: string | undefined;
   let undiscovered: Array<string> = [];
   let completed = false;
-  // Some file came to no result, so what the run reports is not all there is to its failure.
-  let cutShort = false;
+  // Until Vitest reports an end with a result for every file, what the run printed is not all there is to it.
+  let cutShort = true;
   const member = (file: string) => requested.has(NodePath.resolve(file));
   const checkoutPath = (file: string) => relativeTestPath(checkout, NodePath.resolve(file));
   // The second run names its files as it starts, so the summary has them only if it ran and however it ends.
@@ -714,6 +716,7 @@ async function runCachedTestGroup(args: string[]) {
     // even a terminal reporter event cannot identify which worker produced it.
     if (previous !== undefined && previous !== key) ambiguousModule ??= spec.moduleId;
     finished.delete(key);
+    ended.delete(key);
     active.set(spec.taskId, key);
   }
   function checkoutFile(module: TestModule) {
@@ -840,11 +843,17 @@ async function runCachedTestGroup(args: string[]) {
       const key = identity(spec);
       if (active.get(spec.taskId) !== key) return;
       active.delete(spec.taskId);
-      if (["passed", "skipped"].includes(module.state())) finished.add(key);
+      const state = module.state();
+      if (["passed", "skipped", "failed"].includes(state)) ended.add(key);
+      if (["passed", "skipped"].includes(state)) finished.add(key);
       else finished.delete(key);
     },
     onTestRunEnd(_modules, errors, reason) {
-      cutShort = [...startErrors, ...errors].some(lostFiles);
+      cutShort =
+        reason === "interrupted" ||
+        ambiguousModule !== undefined ||
+        [...startErrors, ...errors].some(lostFiles) ||
+        !scheduled.every((spec) => ended.has(identity(spec)));
       completed =
         reason === "passed" &&
         !errors.length &&

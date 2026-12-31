@@ -13,7 +13,7 @@ import {
   copyCache,
   recordedGroups,
   replayedChecks,
-  saysReplayed,
+  splitVerboseRun,
 } from "./cache-records.ts";
 import { EDITED_TEST, TEST_GROUP_RUNNER } from "./cached-tests.ts";
 import {
@@ -198,7 +198,22 @@ describe("checkoutCache", () => {
             replayedChecks(vp(cache, "--dry-run", "--json", ...args)),
           ).pipe(Effect.map((checks) => checks.flat()));
         const cache = checkoutCache(checkout, "one");
-        for (const args of plans) assert.isFalse(saysReplayed(vp(cache, ...args)));
+        /** Whether each task's pass came from the cache, by what the run and its summary printed. */
+        const saysReplayed = (args: ReadonlyArray<string>) => {
+          const { output, replayed } = splitVerboseRun({
+            stdout: vp(cache, "--verbose", ...args),
+            stderr: "",
+          });
+          assert.include(output, "$ node check.mjs");
+          assert.notInclude(output, "Statistics:");
+          // Without its summary it proves nothing, not even that it ran.
+          assert.deepStrictEqual(splitVerboseRun({ stdout: output, stderr: "" }), {
+            output,
+            replayed: true,
+          });
+          return replayed;
+        };
+        for (const args of plans) assert.isFalse(saysReplayed(args));
         const everything = [
           "packages/acp#typecheck",
           "packages/acp-registry#typecheck",
@@ -206,12 +221,12 @@ describe("checkoutCache", () => {
         ];
         assert.sameMembers(yield* replayed(cache), everything);
         assert.deepStrictEqual(yield* replayed(checkoutCache(checkout, "two")), []);
-        for (const args of plans) assert.isTrue(saysReplayed(vp(cache, ...args)));
+        for (const args of plans) assert.isTrue(saysReplayed(args));
         // One task replayed beside one that ran.
         write("packages/acp/check.mjs", "// edited");
-        assert.isTrue(saysReplayed(vp(cache, ...plans[0]!)));
+        assert.isTrue(saysReplayed(plans[0]!));
         write("check.mjs", "// edited");
-        assert.isFalse(saysReplayed(vp(cache, ...plans[1]!)));
+        assert.isFalse(saysReplayed(plans[1]!));
 
         for (const args of plans) vp(cache, ...args);
         const copy = NodePath.join(checkout, "copy");
@@ -219,4 +234,44 @@ describe("checkoutCache", () => {
         assert.sameMembers(yield* replayed(copy), everything);
       }).pipe(Effect.scoped),
   );
+});
+
+describe("splitVerboseRun", () => {
+  const rule = "\u2501".repeat(40);
+  const summary = (statistics: string, newline = "\n") =>
+    ["", rule, "    Vite+ Task Runner \u2022 Execution Summary", rule, "", statistics, ""].join(
+      newline,
+    );
+  const count = (hits: string, misses: string) =>
+    `Statistics:   12 tasks \u2022 ${hits} \u2022 ${misses}`;
+
+  it("takes only a count of no hits for proof that nothing was replayed", () => {
+    const replayed = (printed: string) =>
+      splitVerboseRun({ stdout: `$ tsc\n${printed}`, stderr: "" }).replayed;
+    assert.isFalse(replayed(summary(count("0 cache hits", "12 cache misses"))));
+    assert.isFalse(replayed(summary(count("\u001b[1m0\u001b[0m cache hits", "12 cache misses"))));
+    assert.isTrue(replayed(summary(count("1 cache hit", "11 cache misses"))));
+    assert.isTrue(replayed(summary(count("10 cache hits", "2 cache misses"))));
+    // Cut short, reworded, or printed by a task and not by the runner.
+    assert.isTrue(replayed(summary("")));
+    assert.isTrue(replayed(summary("Statistics:   12 tasks")));
+    assert.isTrue(replayed(count("0 cache hits", "12 cache misses")));
+    assert.isTrue(replayed(""));
+  });
+
+  it("keeps what the tasks printed, without the summary", () => {
+    for (const newline of ["\n", "\r\n"]) {
+      const printed = `$ tsc${newline}error${newline}`;
+      const { output } = splitVerboseRun({
+        stdout: printed + summary(count("0 cache hits", "1 cache miss"), newline),
+        stderr: `cannot find tsconfig.json${newline}`,
+      });
+      assert.deepStrictEqual(output.split(/[\r\n]+/).filter(Boolean), [
+        "$ tsc",
+        "error",
+        "cannot find tsconfig.json",
+      ]);
+    }
+    assert.strictEqual(splitVerboseRun({ stdout: "$ tsc\n", stderr: "no" }).output, "$ tsc\nno");
+  });
 });

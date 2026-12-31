@@ -2,7 +2,14 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
+const {
+  auditDirectory,
+  auditFile,
+  newAudit,
+  writeCacheAudit,
+} = require("../../scripts/lib/cache-audit.ts");
 const { recordPass } = require("./check-changed-receipt.cjs");
+const { CANDIDATE_REF } = require("./landing-turn.cjs");
 const { land, main, pushChecked } = require("./landing-turn.api.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 const { setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
@@ -34,6 +41,7 @@ function reviewedItem(t) {
        const row = JSON.parse(fs.readFileSync(file, "utf8"));
        if (!row || item !== row.item) return { covered: false };
        const receipt = { item, reviewed_commit: row.subject, base: row.base, verdict: "approved", reviewer: "fixture", round: 1, tier: 2 };
+       if (row.retire) fs.copyFileSync(...row.retire);
        if (row.vetoed) return { covered: false, vetoed: true };
        const exact = head === row.subject && base === row.base;
        const carried = head === row.rebased && base === row.onto;
@@ -160,6 +168,79 @@ test("the pre-push hook checks approval again after the lander verified the cand
   assert.deepEqual(readMainPushes(), []);
   assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
 });
+
+/** Shell for the pre-push hook: runs `then` where the push moves main. */
+const onMainPush = (then) => `case "$refs" in *refs/heads/main*) ${then} ;; esac`;
+/** Shell for the pre-push hook: runs `then` where the lease is renewed for the push of main. */
+const onPushRenewal = (then) =>
+  `case "$(git show -s "$(printf '%s' "$refs" | cut -d' ' -f2 | head -n 1)" 2>&1)" in *'"step":"push"'*) ${then} ;; esac`;
+
+// The worktree's own check of the same code replayed nothing, so it satisfies the hook's last gate throughout.
+for (const [when, { byReview = false, first = () => "", last = () => "", pushes }] of [
+  ["while the approval was read", { byReview: true, pushes: 0 }],
+  ["while the lease was renewed", { first: ({ retire }) => onPushRenewal(retire), pushes: 0 }],
+  [
+    "before the push was tried again",
+    { last: ({ retire, failPush }) => `${retire}; ${failPush}`, pushes: 1 },
+  ],
+  ["as the pre-push hook started", { first: ({ retire }) => onMainPush(retire), pushes: 1 }],
+]) {
+  test(`AB#22785: a landing pushes nothing once its check was retired ${when}`, async (t) => {
+    const { approved, base, git, home, origin, allow } = reviewedItem(t);
+    const shell = (file) => JSON.stringify(file.replaceAll("\\", "/"));
+    const audits = auditDirectory(path.join(approved, ".git"));
+    const retired = path.join(home, "retired");
+    const audit = newAudit("2026-12-31T12:00:00.000Z");
+    writeCacheAudit(audits, { ...audit, epoch: "one" });
+    writeCacheAudit(retired, { ...audit, epoch: "two" });
+    const copy = [auditFile(retired), auditFile(audits)];
+    const steps = {
+      retire: `cp ${copy.map(shell).join(" ")}`,
+      failPush: `GIT_DIR=${shell(origin)} git update-ref -d ${CANDIDATE_REF}`,
+    };
+    const hook = path.join(approved, ".vite-hooks", "pre-push");
+    const script = fs
+      .readFileSync(hook, "utf8")
+      .replace("refs=$(cat)", (line) =>
+        [line, onMainPush('echo tried >> "$HOME/tried"'), first(steps)].join("\n"),
+      );
+    fs.writeFileSync(hook, `${script.trimEnd()} || exit 1\n${last(steps)}\n`);
+    git(approved, "commit", "-qam", "Retire at push AB#11447");
+    const subject = git(approved, "rev-parse", "HEAD");
+    allow({ subject });
+    recordPass(approved, git(approved, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
+    let checks = 0;
+    const lines = [];
+
+    const refused = await land({
+      cwd: approved,
+      remote: "origin",
+      check: (_turn, checkedBase, _budget, directory) => {
+        checks += 1;
+        const tree = git(directory, "rev-parse", "HEAD^{tree}");
+        recordPass(directory, tree, checkedBase, { epoch: "one" });
+        if (byReview) allow({ subject, retire: copy });
+        return true;
+      },
+      // A finalizer makes the landing publish its candidate, whose loss is what a push is tried again after.
+      finalize: () => true,
+      report: (line) => lines.push(line),
+    });
+
+    const tried = path.join(home, "tried");
+    assert.deepEqual(
+      {
+        status: refused.status,
+        checks,
+        pushes: fs.existsSync(tried) ? fs.readFileSync(tried, "utf8").split("\n").length - 1 : 0,
+        main: git(origin, "rev-parse", "main"),
+        lease: git(origin, "for-each-ref", "refs/heads/landing-lease"),
+      },
+      { status: "check-failed", checks: 1, pushes, main: base, lease: "" },
+    );
+    assert.match(lines.at(-1), /so nothing was pushed; land again/);
+  });
+}
 
 test("a managed landing without any item marker still needs a covering receipt", async (t) => {
   const { git, origin, clone, cloneGated, commitChange, check, allow } = reviewedItem(t);

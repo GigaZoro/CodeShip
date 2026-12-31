@@ -1941,6 +1941,13 @@ describe("cachedTestTasks", () => {
       .toSorted();
   const groupRuns = async (directory: string) =>
     (await NodeFSP.readFile(NodePath.join(directory, "pkg/late-runs.txt"), "utf8")).length;
+  /** A reporter that stops the run as a key press in Vitest's terminal does. */
+  const cancelledAtFailure = `{reporters: ["default", {
+    onInit(vitest) { this.vitest = vitest; },
+    onTestCaseResult(test) {
+      if (test.result().state === "failed") void this.vitest.cancelCurrentRun("keyboard-input");
+    },
+  }]}`;
   /** Whether the group told that each of its files came to a result. */
   const reachedEnd = (result: { readonly stdout: string }) =>
     result.stdout.includes(GROUP_TIME_MARKER);
@@ -2056,6 +2063,30 @@ describe("cachedTestTasks", () => {
       expect(await groupRuns(directory)).toBe(1 + late);
       expect(reachedEnd(result)).toBe(false);
     }),
+  );
+
+  it.each([
+    { how: "as its config says", late: 0, root: "{bail: 1, fileParallelism: false}" },
+    { how: "as its config says", late: 1, root: "{bail: 1, fileParallelism: false}" },
+    { how: "by hand", late: 0, root: cancelledAtFailure },
+    { how: "by hand", late: 1, root: cancelledAtFailure },
+  ])(
+    "tells of no end when Vitest was stopped at a first failure $how (second run: $late)",
+    ({ late, root }) =>
+      withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+        await write("pkg/vite.config.ts", lateStart("{}", late, root));
+        await writeLateFiles(write);
+        await write(
+          "pkg/Late1.test.ts",
+          `import {expect, test} from "vite-plus/test"; test("fails", () => expect(1).toBe(2));`,
+        );
+
+        const result = runGroup("pkg", "--allow-excluded", ...lateFiles, "--");
+        expect(result.status, result.stdout + result.stderr).toBe(1);
+        expect(result.stderr).toContain("expected 1 to be 2");
+        expect(await groupRuns(directory)).toBe(1 + late);
+        expect(reachedEnd(result)).toBe(false);
+      }),
   );
 
   it("names the files of a second run that fails", () =>

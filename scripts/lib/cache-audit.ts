@@ -26,9 +26,11 @@ export interface Suspension extends Finding {
   readonly record: string;
 }
 
-/** The titles of the work items that a comparison calls for. */
+/** The titles of the work items that a comparison or a recovery calls for. */
 export const contradictedTitle = (check: string) => `Cached pass contradicted: ${check}`;
 export const MISSED_EDITS_TITLE = "Check cache replays passes after their inputs changed";
+/** Audits are replaced whole, so one that broke is worth a look by itself. */
+export const LOST_FINDINGS_TITLE = "Cache audit broke with findings that may have no work item";
 
 const OUTCOMES = ["clean", "contradiction", "incomplete"] as const;
 
@@ -92,7 +94,7 @@ function isTime(value: unknown) {
   return !Number.isNaN(time) && new Date(time).toISOString() === value;
 }
 
-const isFinding = (value: unknown): value is Record<string, unknown> =>
+const isFinding = (value: unknown): value is Record<string, unknown> & Finding =>
   isRecord(value) && isTime(value.since) && typeof value.commit === "string";
 
 const isRun = (value: unknown) =>
@@ -167,16 +169,18 @@ export function startCacheAudit(directory: string, now: string) {
   }
 }
 
-/** What an audit file still names in one of its lists, whatever else in it is broken; undefined where that is too. */
-function stillNamed(text: string | undefined, list: "suspended" | "unfiled", now: string) {
-  let value: unknown;
+/** The parts an audit file still has, whatever else in it is broken: none where it was cut short or is no JSON. */
+function partsLeft(text: string | undefined): Readonly<Record<string, unknown>> {
   try {
-    value = JSON.parse(text ?? "");
+    const value: unknown = JSON.parse(text ?? "");
+    return isRecord(value) ? value : {};
   } catch {
-    // A file cut short, or no JSON at all, tells no more than JSON without that part.
-    return undefined;
+    return {};
   }
-  const found = isRecord(value) ? value[list] : undefined;
+}
+
+/** What one of an audit's lists still names; undefined where the list itself is broken. */
+function stillNamed(found: unknown, now: string) {
   if (!isRecord(found)) return undefined;
   return Object.fromEntries(
     Object.entries(found).map(([name, finding]) => [
@@ -186,33 +190,47 @@ function stillNamed(text: string | undefined, list: "suspended" | "unfiled", now
   );
 }
 
-const foundUnreadable = (check: string, now: string): Suspension => ({
+const foundUnreadable = (record: string, now: string): Suspension => ({
   since: now,
   commit: "unknown",
-  record: check,
+  record,
 });
 
 /**
- * What takes the place of an audit file that cannot be read: it trusts no earlier pass and keeps suspended what the
- * file still names and what the caller does. Undefined when the file does not tell and `named` is undefined too.
- * Each suspended check counts as unfiled, since only a search for its item can tell.
+ * What takes the place of an audit file that cannot be read: it trusts no earlier pass, and keeps distrusted and
+ * suspended what the file still says and what the caller names. Undefined when the file does not tell what is
+ * suspended and `named` is undefined too. Each of these counts as unfiled, since only a search for its item can tell,
+ * and so does the loss of the list of unfiled findings, which may have held others.
  */
 export function rebuildAudit(
   text: string | undefined,
   named: ReadonlyArray<string> | undefined,
   now: string,
 ): CacheAudit | undefined {
-  const kept = stillNamed(text, "suspended", now);
+  const left = partsLeft(text);
+  const kept = stillNamed(left.suspended, now);
   if (kept === undefined && named === undefined) return undefined;
   const added = (named ?? []).map((check) => [check, foundUnreadable(check, now)] as const);
   const suspended = { ...Object.fromEntries(added), ...kept };
+  // Any trace of this finding counts, a broken one too.
+  const broken = left.distrusted === undefined ? undefined : { since: now, commit: "unknown" };
+  const distrusted = isFinding(left.distrusted) ? left.distrusted : broken;
   const unfiled = Object.entries(suspended).map(
     ([check, finding]) => [contradictedTitle(check), finding] as const,
   );
   return {
     ...newAudit(now),
+    ...(distrusted === undefined ? {} : { distrusted }),
     suspended,
-    unfiled: { ...stillNamed(text, "unfiled", now), ...Object.fromEntries(unfiled) },
+    unfiled: {
+      ...(distrusted === undefined
+        ? {}
+        : { [MISSED_EDITS_TITLE]: { ...distrusted, record: "unknown inputs" } }),
+      ...(stillNamed(left.unfiled, now) ?? {
+        [LOST_FINDINGS_TITLE]: foundUnreadable("unknown findings", now),
+      }),
+      ...Object.fromEntries(unfiled),
+    },
   };
 }
 
@@ -334,6 +352,8 @@ export interface UncachedResult {
   readonly outcome: "passed" | "failed" | "unsettled";
   /** The checks its failures name. A group can fail without naming any. */
   readonly failing: ReadonlyArray<string>;
+  /** The checks that an attempt named as failing when something stopped it, whatever another attempt came to. */
+  readonly interrupted: ReadonlyArray<string>;
 }
 
 export type UncachedRun = ReadonlyArray<UncachedResult>;
@@ -388,10 +408,13 @@ export function unsettledChecks([first = [], ...later]: ReadonlyArray<UncachedRu
   );
   return [
     ...first.filter(
-      ({ failing, checks }) => failing.length === 0 && !checks.every((check) => settled.has(check)),
+      ({ outcome, interrupted, checks }) =>
+        outcome === "unsettled" &&
+        interrupted.length === 0 &&
+        !checks.every((check) => settled.has(check)),
     ),
-    ...[first, ...later].flat().filter(({ failing }) => failing.length > 0),
-  ].filter(({ outcome }) => outcome === "unsettled");
+    ...[first, ...later].flat().filter(({ interrupted }) => interrupted.length > 0),
+  ];
 }
 
 export interface Contradiction {

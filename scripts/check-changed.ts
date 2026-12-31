@@ -111,7 +111,7 @@ import {
   listedCheckouts,
   recordedGroups,
   replayedChecks,
-  saysReplayed,
+  splitVerboseRun,
 } from "./lib/cache-records.ts";
 import { changedWebScenarios, isComparedForScenarios } from "./lib/changed-scenarios.ts";
 import {
@@ -121,6 +121,7 @@ import {
 import {
   ANY_ORDER_FLAG,
   ARGUMENT_CHARACTERS,
+  CANARY_FOLDER_ENV,
   cachedTestTasks,
   CHANGED_TEST_GROUP_SIZE,
   changedTestRequestEnv,
@@ -2151,21 +2152,25 @@ const spawnCommand = (
         }),
       );
       let output = "";
-      const [, exitCode] = yield* Effect.all(
-        [
-          Stream.runForEach(Stream.decodeText(handle.all), (chunk) =>
-            Effect.sync(() => {
-              output += chunk;
-              collect(chunk);
-            }),
-          ),
-          handle.exitCode,
-        ],
-        { concurrency: 2 },
-      );
-      return { ok: exitCode === 0, output };
+      const printed = { stdout: "", stderr: "" };
+      const read = (stream: keyof typeof printed) =>
+        Stream.runForEach(Stream.decodeText(handle[stream]), (chunk) =>
+          Effect.sync(() => {
+            output += chunk;
+            printed[stream] += chunk;
+            collect(chunk);
+          }),
+        );
+      const [exitCode] = yield* Effect.all([handle.exitCode, read("stdout"), read("stderr")], {
+        concurrency: 3,
+      });
+      return { ok: exitCode === 0, output, ...printed };
     }),
-  ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
+  ).pipe(
+    Effect.catch(({ message }) =>
+      Effect.succeed({ ok: false, output: message, stdout: "", stderr: message }),
+    ),
+  );
 
 const TEMP_ENV_KEYS = new Set(["TMPDIR", "TEMP", "TMP"]);
 const IGNORED_TEMP_CLEANUP_CODES = new Set(["EBUSY", "ENOTEMPTY"]);
@@ -2441,9 +2446,14 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     readonly output: string;
     readonly slept?: boolean;
   }>,
-  // Under the landing turn or failFast mode the first real failure ends the step: Vite+ has
-  // already stopped the groups in flight, and resuming them would only report more failures.
-  options: { readonly landing?: boolean; readonly failFast?: boolean } = {},
+  options: {
+    // Under the landing turn or failFast mode the first real failure ends the step: Vite+ has
+    // already stopped the groups in flight, and resuming them would only report more failures.
+    readonly landing?: boolean;
+    readonly failFast?: boolean;
+    // Called before another attempt with what every group came to so far, since one that errors answers nothing.
+    readonly beforeRetry?: (results: ReadonlyArray<UncachedResult>) => void;
+  } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
@@ -2458,7 +2468,12 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const outcomes = new Map<string, Pick<UncachedResult, "outcome" | "failing">>();
   // The files each group had named as failing when something stopped it, which no later attempt answers for.
   const interrupted = new Map<string, ReadonlySet<string>>();
-  const passing = { outcome: "passed", failing: [] } as const;
+  const resultsSoFar = () =>
+    [...groups].map(([task, files]): UncachedResult => ({
+      checks: files,
+      ...(outcomes.get(task) ?? { outcome: "unsettled", failing: [] }),
+      interrupted: [...(interrupted.get(task) ?? [])],
+    }));
   // Each group's latest result: replayed from the cache or run.
   const replayed = new Map<string, boolean>();
   const durations = new Map<string, { files: readonly string[]; ms: number }>();
@@ -2481,7 +2496,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     const result = yield* run(limit);
     const retryAfterSleep = !result.ok && result.slept === true && !sleepRetried;
     const summary = yield* readRunSummary(cache).pipe(
-      // A pass needs its summary only for the cache counts and the audit, which never fail a check.
+      // A pass without one says so in `accounted` and in the audit's results, and fails no check.
       Effect.catchIf(
         () => result.ok,
         () => Effect.undefined,
@@ -2497,6 +2512,9 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     const rejected = new Set<string>();
     const failedExits = new Map<string, number>();
     const resume = !result.ok && (!failFast || retryAfterSleep);
+    const timings = extractOutputMarkers(result.output, GROUP_TIME_MARKER, decodeTime);
+    // A group reports its time as the last thing it does.
+    const reachedEnd = new Set(timings.entries.map(({ files }) => testGroupTask(files)));
     for (const { task_name: task, result: ended } of tasks) {
       const files = groups.get(task);
       const end = taskEnd(ended);
@@ -2509,7 +2527,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       )
         continue;
       if (failure) failedExits.set(task, failure.exit_code);
-      else outcomes.set(task, passing);
+      else if (reachedEnd.has(task)) outcomes.set(task, { outcome: "passed", failing: [] });
       if (!resume || !remaining.delete(task)) continue;
       settled.add(task);
       if (failure) rejected.add(task);
@@ -2519,18 +2537,13 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     const retrying =
       resume && remaining.size > 0 && (retryAfterSleep || settled.size > 0 || retrySerially);
     const recorded = retrying ? settled : groups;
-    const timings = extractOutputMarkers(result.output, GROUP_TIME_MARKER, decodeTime);
-    // A group reports its time as the last thing it does.
-    const reachedEnd = new Set<string>();
     for (const timing of timings.entries) {
       const task = testGroupTask(timing.files);
-      reachedEnd.add(task);
       if (recorded.has(task)) durations.set(task, timing);
     }
-    for (const task of tasks) {
-      if (recorded.has(task.task_name)) {
-        replayed.set(task.task_name, task.result.CacheHit !== undefined);
-      }
+    for (const { task_name: task, result } of tasks) {
+      const end = taskEnd(result);
+      if (recorded.has(task) && end !== undefined) replayed.set(task, end === "replayed");
     }
     if (result.ok) {
       output += timings.cleanedOutput;
@@ -2600,6 +2613,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       break;
     }
     completed.push(...settled);
+    options.beforeRetry?.(resultsSoFar());
     // A task can itself exit 137. A serial attempt makes that distinguishable from fail-fast.
     if (!retryAfterSleep && (settled.size === 0 || killedExit === undefined)) limit = 1;
   }
@@ -2626,13 +2640,9 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     ok,
     output,
     cache: { hits, misses: replayed.size - hits },
-    results: [...groups].map(([task, files]): UncachedResult => {
-      const ended = outcomes.get(task);
-      const failing = [...(interrupted.get(task) ?? [])];
-      return ended?.outcome === "failed" || (ended !== undefined && failing.length === 0)
-        ? { checks: files, ...ended }
-        : { checks: files, outcome: "unsettled", failing };
-    }),
+    // Whether Vite+'s summaries say of every group that it ran or was replayed.
+    accounted: replayed.size === groups.size,
+    results: resultsSoFar(),
     failures: [...reported.values()],
   };
 });
@@ -3847,16 +3857,23 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     if (staticPasses === undefined || suspended.has(check)) {
       return command(name, ["run", "--no-cache", ...args]);
     }
-    const cached = ["run", ...(cacheScripts ? ["--cache"] : []), "--remote-cache", "off", ...args];
+    const cached = [
+      "run",
+      "--verbose",
+      ...(cacheScripts ? ["--cache"] : []),
+      "--remote-cache",
+      "off",
+      ...args,
+    ];
     return {
       name,
       run: (_slots: number, collect: (chunk: string) => void) =>
         spawnVp(spawner, platform, cached, root, { VITE_CACHE_PATH: staticPasses }, collect).pipe(
-          Effect.tap(({ output }) =>
-            Effect.sync(() => {
-              if (saysReplayed(output)) noteReplayed();
-            }),
-          ),
+          Effect.map((result) => {
+            const { output, replayed } = splitVerboseRun(result);
+            if (replayed) noteReplayed();
+            return { ok: result.ok, output };
+          }),
         ),
     };
   };
@@ -3902,6 +3919,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const openTests = Effect.fn("checkChanged.openTests")(function* (
     workers: number,
     shared?: { readonly epoch: string; readonly replay: boolean },
+    canaryFolder?: string,
   ) {
     const temp = yield* makeScopedTempDir(fs, "t3-check-changed-tests-", platform);
     // Keep the step TMPDIR a short sibling (in /dev/shm on Linux when room allows, or /tmp
@@ -3934,6 +3952,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ...changedTestRequestEnv(request, testRuntime, workers, cache, state.hash, head, install),
       ...hostCapabilitiesEnv(hostCapabilities),
       ...tempDirEnv(stepTmp),
+      ...(canaryFolder === undefined ? {} : { [CANARY_FOLDER_ENV]: canaryFolder }),
     };
     yield* keepOnlyCache(inRoot(`node_modules/.vitest-cache/check-changed/${install}`));
     const testCache = (args: ReadonlyArray<string>, collect: (chunk: string) => void) =>
@@ -3952,7 +3971,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     request: typeof TestRequest.Type,
     groupsAtOnce: number,
     collect: (chunk: string) => void,
-    stop: { readonly landing?: boolean; readonly failFast?: boolean },
+    options: Parameters<typeof runTestGroups>[6],
   ) =>
     runTestGroups(
       tests.cache,
@@ -3962,7 +3981,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       platform,
       (limit) =>
         noticingSleep(tests.testCache(["--concurrency-limit", String(limit)], collect), awakeNow),
-      stop,
+      options,
     );
   const provideTests = <A, E>(
     effect: Effect.Effect<
@@ -3988,6 +4007,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           const {
             results: _,
             failures: __,
+            accounted,
             ...result
           } = yield* runTests(
             tests,
@@ -4007,7 +4027,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             { landing, failFast },
           );
           const { changed, publishFailures, publishMillis } = yield* tests.finish;
-          if (result.cache.hits > 0) noteReplayed();
+          if (result.cache.hits > 0 || (!accounted && shared?.replay)) noteReplayed();
           metrics.onTestCache({ ...result.cache, publishMs: Math.round(publishMillis) });
           const { tests: slowTests, cleanedOutput: withoutSlow } = extractSlowPassingTests(
             result.output,
@@ -4060,6 +4080,16 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       groups?: ReadonlyArray<ReadonlyArray<string>>,
     ) {
       const ends = new Map<string, UncachedResult["outcome"]>();
+      let stopped: string | undefined;
+      // What the steps found so far stands, whatever ends them.
+      const runAll = (steps: ReadonlyArray<Step<never>>) =>
+        runSteps(steps, stepOptions).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              stopped = String(error);
+            }),
+          ),
+        );
       const steps = tasks.map(({ check, name, args }): Step<never> => ({
         name,
         run: (_slots, collect) =>
@@ -4079,13 +4109,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             }),
           ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: String(error) }))),
       }));
-      yield* runSteps(steps, stepOptions);
+      yield* runAll(steps);
       const taskResults = tasks.map(({ check }): UncachedResult => ({
         checks: [check],
         outcome: ends.get(check) ?? "unsettled",
         failing: [],
+        interrupted: [],
       }));
-      if (files.length === 0) return { results: taskResults } satisfies UncachedAttempt;
+      if (files.length === 0) return { results: taskResults, stopped } satisfies UncachedAttempt;
       const request = {
         files,
         groupSize: CHANGED_TEST_GROUP_SIZE,
@@ -4094,7 +4125,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       };
       const share = countTestGroups(request, root, platform);
       let groupResults: ReadonlyArray<UncachedResult> = [];
-      let stopped: string | undefined = "its tests ran into their time limit";
+      let testsEnded = false;
       const step: Step<never> = {
         name: `test (${files.length} files, uncached)`,
         run: (slots, collect) =>
@@ -4102,16 +4133,22 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             Effect.gen(function* () {
               const { serverChains, groupsAtOnce, workers } = shareTestSlots(slots, share);
               const tests = yield* openTests(workers);
-              const {
-                results,
-                failures: _,
-                ...result
-              } = yield* runTests(tests, { ...request, serverChains }, groupsAtOnce, collect, {});
+              const { ok, output, results } = yield* runTests(
+                tests,
+                { ...request, serverChains },
+                groupsAtOnce,
+                collect,
+                {
+                  beforeRetry: (sofar) => {
+                    groupResults = sofar;
+                  },
+                },
+              );
+              groupResults = results;
               const { changed } = yield* tests.finish;
               for (const change of changed) changedForTests.add(change);
-              groupResults = results;
-              stopped = undefined;
-              return { ...result, note: changed.length > 0 ? discardedTestsNote(changed) : [] };
+              testsEnded = true;
+              return { ok, output, note: changed.length > 0 ? discardedTestsNote(changed) : [] };
             }),
           ).pipe(
             Effect.catch((error) => {
@@ -4124,7 +4161,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         slowTest: true,
         timeoutSeconds: explicitTimeout ? testStepMaxSeconds : AUDIT_TEST_SECONDS,
       };
-      yield* runSteps([step], stepOptions);
+      yield* runAll([step]);
+      if (!testsEnded) stopped ??= "its tests ran into their time limit";
       return { results: [...taskResults, ...groupResults], stopped } satisfies UncachedAttempt;
     });
     const checkouts = yield* git(root, ["worktree", "list", "--porcelain", "-z"]).pipe(
@@ -4200,9 +4238,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     });
     const canary = provideTests(
       Effect.gen(function* () {
-        const tests = yield* openTests(1);
+        const { folder, edit } = yield* canaryInputs(root);
+        const tests = yield* openTests(1, undefined, folder);
         return yield* runCacheCanary(
-          yield* canaryInputs(root),
+          edit,
           // An edited input fails the test on purpose, so its group ends there and reports nothing.
           runTests(tests, { files: [CANARY_TEST], groupSize: 1, uncached: [] }, 1, () => {}, {
             failFast: true,
@@ -4221,8 +4260,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         );
       }),
     );
-    const commit = yield* gitCommit(root, "HEAD");
-    return yield* compareCachedPasses(cacheDirectory, commit, {
+    const checkoutNow = Effect.gen(function* () {
+      return yield* checkoutState({ root, objects, tree: yield* checkedTree });
+    });
+    const stateBefore = yield* checkoutNow;
+    return yield* compareCachedPasses(cacheDirectory, base, {
       canary,
       claims: (epoch) => provideTests(claimed(epoch)),
       everything: uncached(cachedTasks, vitestTests),
@@ -4244,11 +4286,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         const after = yield* fingerprints(base);
         const edited = differingFiles(before.bytes, after.bytes);
         const sameFiles = after.source === before.source && after.tree === tree;
+        const gitNow = yield* Effect.try({ try: () => gitEnvironment(), catch: String });
         return [
           ...changedForTests,
-          ...(head === commit ? [] : [`HEAD, now ${head.slice(0, 12)}`]),
+          // The audited commit was HEAD when the run started, and every fingerprint is against it.
+          ...(head === base ? [] : [`HEAD, now ${head.slice(0, 12)}`]),
           ...(edited.length === 0 && !sameFiles ? ["the checked tree"] : edited),
           ...generatedChanges(before, after),
+          ...checkoutStateChanges(stateBefore, yield* checkoutNow),
+          ...gitEnvironmentChanges(testGit, gitNow),
         ];
       }),
     });

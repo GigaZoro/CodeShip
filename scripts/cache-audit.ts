@@ -9,6 +9,7 @@ import {
   auditAlerts,
   auditDirectory,
   auditDue,
+  type CacheAudit,
   readCacheAudit,
   startCacheAudit,
   whyUncached,
@@ -49,6 +50,15 @@ function due() {
   process.exitCode = SKIP_EXIT_CODE;
 }
 
+/** What step 2 of automations/cache-audit.md files. */
+function printUnfiled({ unfiled }: Pick<CacheAudit, "unfiled">) {
+  for (const [title, { since, commit, record }] of Object.entries(unfiled)) {
+    console.log(
+      `TO FILE: ${title} (found at ${commit.slice(0, 12)}, ${since}; recorded as: ${record})`,
+    );
+  }
+}
+
 function status() {
   const recorded = readCacheAudit(directory());
   console.log(JSON.stringify(recorded.audit ?? {}, undefined, 2));
@@ -56,11 +66,7 @@ function status() {
   const uncached = whyUncached(recorded, now);
   if (uncached !== undefined) console.log(uncached);
   for (const alert of auditAlerts(recorded, now)) console.log(alert);
-  for (const [title, { since, commit, record }] of Object.entries(recorded.audit?.unfiled ?? {})) {
-    console.log(
-      `TO FILE: ${title} (found at ${commit.slice(0, 12)}, ${since}; recorded as: ${record})`,
-    );
-  }
+  if (recorded.audit !== undefined) printUnfiled(recorded.audit);
 }
 
 // Loaded on demand, so that the other commands answer without an install.
@@ -91,6 +97,7 @@ async function recover(named: ReadonlyArray<string>) {
   console.log(
     `Replaced the cache audit. Suspended: ${suspended}. The file it replaced is ${replaced}.`,
   );
+  printUnfiled(audit);
 }
 
 async function main() {

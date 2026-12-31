@@ -10,6 +10,7 @@ import {
   auditFile,
   type CacheAudit,
   contradictedTitle,
+  LOST_FINDINGS_TITLE,
   readCacheAudit,
   writeCacheAudit,
 } from "./lib/cache-audit.ts";
@@ -179,6 +180,10 @@ describe("cache-audit recover", () => {
     const { status, stdout, stderr } = run(["recover"]);
     expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
     expect(stdout).toContain("Suspended: a.test.ts.");
+    expect(stdout.match(/^TO FILE: .*(?= \(found at )/gm)).toEqual([
+      `TO FILE: ${LOST_FINDINGS_TITLE}`,
+      `TO FILE: ${TITLE}`,
+    ]);
     const { audit } = readCacheAudit(directory);
     expect(audit).toMatchObject({ suspended: { "a.test.ts": SUSPENDED } });
     expect(audit?.epoch).not.toBe("one");

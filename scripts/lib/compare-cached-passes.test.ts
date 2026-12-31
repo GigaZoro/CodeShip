@@ -20,8 +20,8 @@ import {
 } from "./cache-audit.ts";
 import {
   CANARY_CHANNELS,
-  CANARY_DIRECTORY,
   CANARY_SUITE,
+  canaryInput,
   type CanaryRun,
   canaryTitle,
   compareCachedPasses,
@@ -43,19 +43,22 @@ const passed = (...checks: Array<string>): UncachedResult => ({
   checks,
   outcome: "passed",
   failing: [],
+  interrupted: [],
 });
 const failed = (checks: Array<string>, ...failing: Array<string>): UncachedResult => ({
   checks,
   outcome: "failed",
   failing,
+  interrupted: [],
 });
 const unsettled = (...checks: Array<string>): UncachedResult => ({
   checks,
   outcome: "unsettled",
   failing: [],
+  interrupted: [],
 });
-/** Stopped after its first failures. */
-const interrupted = (check: string): UncachedResult => ({ ...unsettled(check), failing: [check] });
+/** Stopped after its first failures, whatever another attempt then came to. */
+const interrupted = (check: string, then = unsettled(check)) => ({ ...then, interrupted: [check] });
 const TYPECHECKED = passed("packages/a#typecheck");
 const ran = (...results: Array<UncachedResult>) => Effect.succeed({ results });
 
@@ -221,15 +224,25 @@ describe("compareCachedPasses", () => {
     }),
   );
 
-  it.effect("takes no later pass for the rest of a check that was stopped after it failed", () =>
+  it.effect.each<[string, UncachedResult, ReadonlyArray<string>]>([
+    ["was stopped after it failed", interrupted("c"), []],
+    [
+      "was stopped after it failed, and failed again to its end",
+      interrupted("c", failed(["c"], "c")),
+      ["failed once and passed again, so flaky: c", "red on this commit: c"],
+    ],
+  ])("takes no later pass for the rest of a check that %s", ([, first, notes]) =>
     Effect.gen(function* () {
       const { clean, audit } = yield* compare({
-        everything: ran(passed("a", "b"), interrupted("c"), TYPECHECKED),
+        everything: ran(passed("a", "b"), first, TYPECHECKED),
         later: [ran(passed("c"))],
       });
       assert.isFalse(clean);
       assert.strictEqual(audit.cleanAt, YESTERDAY);
-      assert.deepStrictEqual(audit.lastRun?.notes, ["checks that did not run to their end: c"]);
+      assert.deepStrictEqual(audit.lastRun?.notes, [
+        "checks that did not run to their end: c",
+        ...notes,
+      ]);
     }),
   );
 
@@ -281,19 +294,28 @@ describe("compareCachedPasses", () => {
       }),
   );
 
-  it.effect.each<[string, Partial<ComparisonRuns<string, never>>]>([
-    ["changed", { changed: Effect.succeed(["packages/a/dist/index.d.ts"]) }],
-    ["cannot be compared", { changed: Effect.fail("index.lock exists") }],
-  ])("holds nothing against a pass once the checkout %s", ([, runs]) =>
+  const wrongPass = {
+    everything: ran(failed(["a", "b"], "b"), passed("c"), TYPECHECKED),
+    later: [ran(failed(["a", "b"], "b"))],
+  };
+  const missedEdit = { canary: Effect.succeed({ missedEdits: ["child"] }) };
+  const moved = { changed: Effect.succeed(["HEAD"]) };
+  const unknown = { changed: Effect.fail("index.lock exists") };
+  it.effect.each([
+    { finds: "a wrong pass", checkout: "changed", runs: { ...wrongPass, ...moved } },
+    { finds: "a wrong pass", checkout: "cannot be compared", runs: { ...wrongPass, ...unknown } },
+    { finds: "a missed edit", checkout: "changed", runs: { ...missedEdit, ...moved } },
+    { finds: "a missed edit", checkout: "cannot be compared", runs: { ...missedEdit, ...unknown } },
+  ])("counts nothing that finds $finds once the checkout $checkout", ({ runs }) =>
     Effect.gen(function* () {
-      const { audit } = yield* compare({
-        ...runs,
-        everything: ran(failed(["a", "b"], "b"), passed("c"), TYPECHECKED),
-        later: [ran(failed(["a", "b"], "b"))],
-      });
+      const { clean, audit, output } = yield* compare(runs);
+      assert.isFalse(clean);
       assert.strictEqual(audit.lastRun?.outcome, "incomplete");
       assert.deepStrictEqual(audit.suspended, {});
+      assert.deepStrictEqual(audit.unfiled, {});
+      assert.isUndefined(audit.distrusted);
       assert.strictEqual(audit.epoch, "one");
+      assert.include(output, "not counted, since the checkout may have changed: ALERT: ");
     }),
   );
 
@@ -555,47 +577,115 @@ describe("runCacheCanary", () => {
 });
 
 describe("canaryInputs", () => {
-  /** Writes one input into a new checkout that `prepare` filled, and answers what is left of it after `during`. */
-  const leftAfter = Effect.fn("test.leftAfter")(function* (
-    prepare: (root: string) => void,
-    during: (root: string) => void = () => {},
-  ) {
-    const root = yield* tempDirectory;
-    prepare(root);
-    yield* Effect.scoped(
-      Effect.gen(function* () {
-        const edit = yield* canaryInputs(root);
-        yield* edit("direct", "pass");
-        const input = NodePath.join(root, CANARY_DIRECTORY, "direct.txt");
-        assert.strictEqual(NodeFS.readFileSync(input, "utf8"), "pass");
-        during(root);
-      }),
-    );
-    return NodeFS.readdirSync(root, { recursive: true, encoding: "utf8" })
+  const list = (root: string) =>
+    NodeFS.readdirSync(root, { recursive: true, encoding: "utf8" })
       .map((file) => file.replaceAll(NodePath.sep, "/"))
       .sort();
-  }, Effect.scoped);
-  const put = (file: string) => (root: string) => {
-    NodeFS.mkdirSync(NodePath.dirname(NodePath.join(root, file)), { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(root, file), "kept");
+  const put = (file: string) => {
+    NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+    NodeFS.writeFileSync(file, "kept");
   };
+  /** Runs `during` while the canary's inputs are in the checkout, and answers what is in it afterwards. */
+  const leftAfter = Effect.fn("test.leftAfter")(function* (
+    root: string,
+    during: (folder: string) => void = () => {},
+  ) {
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { folder, edit } = yield* canaryInputs(root);
+        for (const content of ["pass", "fail"]) {
+          yield* edit("direct", content);
+          assert.strictEqual(NodeFS.readFileSync(canaryInput(folder, "direct"), "utf8"), content);
+        }
+        during(folder);
+      }),
+    );
+    return list(root);
+  });
 
-  it.effect("leaves nothing of its own, nor of a run that was killed", () =>
+  it.effect("leaves nothing of its own in a checkout, nor a `.t3` it made", () =>
     Effect.gen(function* () {
-      assert.deepStrictEqual(yield* leftAfter(() => {}), []);
-      const killed = put(`${CANARY_DIRECTORY}/child.txt`);
-      assert.deepStrictEqual(yield* leftAfter(killed), [".t3"]);
-    }),
+      const root = yield* tempDirectory;
+      assert.deepStrictEqual(yield* leftAfter(root), []);
+      NodeFS.mkdirSync(NodePath.join(root, ".t3"));
+      assert.deepStrictEqual(yield* leftAfter(root), [".t3"]);
+    }).pipe(Effect.scoped),
   );
 
-  it.effect("removes no file it did not write, and no folder that holds one", () =>
+  it.effect("keeps every file it did not write, also under the names it uses", () =>
     Effect.gen(function* () {
-      const other = `${CANARY_DIRECTORY}/other.txt`;
-      assert.deepStrictEqual(yield* leftAfter(put(other)), [".t3", CANARY_DIRECTORY, other]);
-      // Written beside it while it ran, into the folder it made.
-      const beside = put(".t3/dev.sqlite");
-      assert.deepStrictEqual(yield* leftAfter(() => {}, beside), [".t3", ".t3/dev.sqlite"]);
-    }),
+      const root = yield* tempDirectory;
+      const files = [".t3/cache-canary/direct.txt", ".t3/cache-canary-1/child.txt", ".t3/dev.db"];
+      for (const file of files) put(NodePath.join(root, file));
+      const before = list(root);
+      assert.deepStrictEqual(yield* leftAfter(root), before);
+      for (const file of files) {
+        assert.strictEqual(NodeFS.readFileSync(NodePath.join(root, file), "utf8"), "kept");
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps what something else wrote beside its inputs, and `.t3` with it", () =>
+    Effect.gen(function* () {
+      const root = yield* tempDirectory;
+      const beside = () => put(NodePath.join(root, ".t3/dev.db"));
+      assert.deepStrictEqual(yield* leftAfter(root, beside), [".t3", ".t3/dev.db"]);
+      let folder = "";
+      const left = yield* leftAfter(root, (made) => {
+        folder = `.t3/${NodePath.basename(made)}`;
+        put(NodePath.join(made, "other.txt"));
+      });
+      assert.deepStrictEqual(left, [".t3", folder, `${folder}/other.txt`, ".t3/dev.db"].sort());
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("writes over no file that took one of its names", () =>
+    Effect.gen(function* () {
+      const root = yield* tempDirectory;
+      const left = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { folder, edit } = yield* canaryInputs(root);
+          const taken = canaryInput(folder, "direct");
+          put(taken);
+          assert.include(yield* Effect.flip(edit("direct", "pass")), "EEXIST");
+          return taken;
+        }),
+      );
+      assert.strictEqual(NodeFS.readFileSync(left, "utf8"), "kept");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("gives two comparisons in one checkout a folder each", () =>
+    Effect.gen(function* () {
+      const root = yield* tempDirectory;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const first = yield* canaryInputs(root);
+          yield* first.edit("direct", "first");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const second = yield* canaryInputs(root);
+              yield* second.edit("direct", "second");
+            }),
+          );
+          const input = canaryInput(first.folder, "direct");
+          assert.strictEqual(NodeFS.readFileSync(input, "utf8"), "first");
+        }),
+      );
+      assert.deepStrictEqual(list(root), []);
+    }).pipe(Effect.scoped),
+  );
+
+  // A junction needs no privilege on Windows, and is a link to `lstat` as well.
+  it.effect("refuses a `.t3` that is a link, and leaves what it leads to alone", () =>
+    Effect.gen(function* () {
+      const root = yield* tempDirectory;
+      const elsewhere = yield* tempDirectory;
+      put(NodePath.join(elsewhere, "direct.txt"));
+      NodeFS.symlinkSync(elsewhere, NodePath.join(root, ".t3"), "junction");
+      assert.include(yield* Effect.flip(leftAfter(root)), "is a link");
+      assert.deepStrictEqual(list(elsewhere), ["direct.txt"]);
+    }).pipe(Effect.scoped),
   );
 });
 

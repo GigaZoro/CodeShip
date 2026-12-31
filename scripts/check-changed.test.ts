@@ -114,7 +114,7 @@ import {
   writeCacheAudit,
 } from "./lib/cache-audit.ts";
 import { checkoutCache, recordedGroups } from "./lib/cache-records.ts";
-import { CANARY_DIRECTORY, CANARY_TEST } from "./lib/compare-cached-passes.ts";
+import { CANARY_TEST } from "./lib/compare-cached-passes.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
 import { commandKey, createViteCacheDb, tracedTempDir } from "./lib/vite-task-cache.testkit.ts";
@@ -503,12 +503,13 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   });
   const groupTime = (file: string, ms: number) =>
     `${GROUP_TIME_MARKER}${JSON.stringify({ files: [file], ms })}\n`;
-  /** What the groups of one of these files write last, when they failed and nothing stopped them. */
+  /** What the groups of one of these files write last, unless something stopped them. */
   const groupEnds = (tasks: ReadonlyArray<Task>, files: ReadonlyArray<string>) =>
     files
       .filter((file) => {
-        const ended = JSON.stringify(failed(testGroupTask([file]), 1));
-        return tasks.some((task) => JSON.stringify(task) === ended);
+        const task = testGroupTask([file]);
+        const ends = [failed(task, 1), hit(task), passed(task)].map((end) => JSON.stringify(end));
+        return tasks.some((ran) => ends.includes(JSON.stringify(ran)));
       })
       .map((file) => groupTime(file, 1_000))
       .join("");
@@ -627,6 +628,8 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           ok: false,
           output: expected,
           cache: counts,
+          // A landing leaves out the group that waited for the failed one.
+          accounted: !landing,
           failures: [],
         });
         assert.sameDeepMembers(
@@ -636,6 +639,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             // A landing stops at its first failure, before the group that waited for it.
             outcome: index === 0 ? "passed" : landing && index === 2 ? "unsettled" : "failed",
             failing: [],
+            interrupted: [],
           })),
         );
       }).pipe(Effect.provide(NodeServices.layer)),
@@ -694,8 +698,9 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   const runAttempts = (
     files: string[],
     platform: NodeJS.Platform,
-    attempts: Array<{ tasks: Task[]; output: string; ok: boolean; slept?: boolean }>,
+    attempts: Array<{ tasks: Task[] | undefined; output: string; ok: boolean; slept?: boolean }>,
     failFast = false,
+    beforeRetry: (results: ReadonlyArray<UncachedResult>) => void = () => {},
   ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -715,11 +720,13 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             const attempt = attempts.shift()!;
             yield* fs.writeFileString(
               NodePath.join(version, "last-summary.json"),
-              JSON.stringify({ tasks: attempt.tasks }),
+              attempt.tasks === undefined
+                ? "{ truncated"
+                : JSON.stringify({ tasks: attempt.tasks }),
             );
             return attempt;
           }).pipe(Effect.orDie),
-        { failFast },
+        { failFast, beforeRetry },
       ).pipe(
         Effect.provideService(Console.Console, {
           ...globalThis.console,
@@ -1037,6 +1044,7 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         const file = (name: string) => `packages/shared/${name}.test.ts`;
         const groups = [
           ["b", "a"],
+          ["silent"],
           ["c", "d"],
           ["e"],
           ["stopped"],
@@ -1044,14 +1052,19 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           ["crashed"],
           ["left"],
         ].map((names) => names.map(file));
-        const [passes, ...others] = groups.map(testGroupTask) as [string, ...Array<string>];
+        const [passes, silent, ...others] = groups.map(testGroupTask) as [
+          string,
+          string,
+          ...Array<string>,
+        ];
         // A signal exits with its own code on Unix, and Windows ends what it kills as an ordinary failure.
         const exits = [1, 1, 143, 1, 134];
         const failures = ["c", "stopped", "killed"].map((name) => ({
           file: file(name),
           name: "suite > breaks",
         }));
-        const reachedEnd = groups.filter(([first]) => first !== file("killed"));
+        const unended = ["silent", "killed"].map(file);
+        const reachedEnd = groups.filter(([first]) => !unended.includes(first!));
         const result = yield* runTestGroups(
           cache,
           NodePath.join(directory, "request.json"),
@@ -1063,7 +1076,11 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
               .writeFileString(
                 NodePath.join(version, "last-summary.json"),
                 JSON.stringify({
-                  tasks: [hit(passes), ...exits.map((code, index) => failed(others[index]!, code))],
+                  tasks: [
+                    hit(passes),
+                    passed(silent),
+                    ...exits.map((code, index) => failed(others[index]!, code)),
+                  ],
                 }),
               )
               .pipe(
@@ -1084,14 +1101,20 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             log: () => {},
           } as Console.Console),
         );
+        const none = { failing: [], interrupted: [] };
         assert.deepStrictEqual(result.results, [
-          { checks: ["b", "a"].map(file), outcome: "passed", failing: [] },
-          { checks: ["c", "d"].map(file), outcome: "failed", failing: [file("c")] },
-          { checks: [file("e")], outcome: "failed", failing: [] },
-          { checks: [file("stopped")], outcome: "unsettled", failing: [file("stopped")] },
-          { checks: [file("killed")], outcome: "unsettled", failing: [file("killed")] },
-          { checks: [file("crashed")], outcome: "unsettled", failing: [] },
-          { checks: [file("left")], outcome: "unsettled", failing: [] },
+          { ...none, checks: ["b", "a"].map(file), outcome: "passed" },
+          { ...none, checks: [file("silent")], outcome: "unsettled" },
+          { ...none, checks: ["c", "d"].map(file), outcome: "failed", failing: [file("c")] },
+          { ...none, checks: [file("e")], outcome: "failed" },
+          ...["stopped", "killed"].map((name) => ({
+            ...none,
+            checks: [file(name)],
+            outcome: "unsettled" as const,
+            interrupted: [file(name)],
+          })),
+          { ...none, checks: [file("crashed")], outcome: "unsettled" },
+          { ...none, checks: [file("left")], outcome: "unsettled" },
         ]);
         assert.deepStrictEqual(result.failures, failures);
       }).pipe(Effect.provide(NodeServices.layer)),
@@ -1103,23 +1126,20 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     slept?: boolean;
     stopped?: number;
     ended?: boolean;
-    retried?: "passed" | "failed";
-    outcome: UncachedResult["outcome"];
+    retried?: "failed";
   }>([
-    { title: "one that was stopped after a failure and then passed", outcome: "unsettled" },
+    { title: "one that was stopped after a failure and then passed" },
     {
       title: "one that Windows ended after a failure and that then passed",
       platform: "win32",
       stopped: 1,
-      outcome: "unsettled",
     },
-    { title: "one that was stopped and then failed", retried: "failed", outcome: "failed" },
+    { title: "one that was stopped after a failure and then failed", retried: "failed" },
     {
       title: "one that failed as the machine slept and then passed",
       slept: true,
       stopped: 1,
       ended: true,
-      outcome: "passed",
     },
   ])("tells what a group came to that ran again: $title", (group) =>
     Effect.gen(function* () {
@@ -1134,18 +1154,58 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           ok: false,
           slept,
           tasks: [passed(passes), failed(again, stopped)],
-          output: failure + (ended ? groupTime(file, 1_000) : ""),
+          output: groupTime(files[0]!, 1_000) + failure + (ended ? groupTime(file, 1_000) : ""),
         },
         group.retried === "failed"
           ? { ...completed, tasks: [failed(again, 1)] }
           : { ok: true, tasks: [passed(again)], output: groupTime(file, 1_000) },
       ]);
+      assert.deepStrictEqual(
+        results.map(({ outcome }) => outcome),
+        ["passed", group.retried ?? "passed"],
+      );
       assert.deepStrictEqual(results[1], {
         checks: [file],
-        outcome: group.outcome,
-        failing: group.outcome === "passed" ? [] : [file],
+        outcome: group.retried ?? "passed",
+        failing: group.retried === "failed" ? [file] : [],
+        // What stopped it left out whatever else it would have found, whichever way it then ends.
+        interrupted: ended ? [] : [file],
       });
     }),
+  );
+
+  it.effect(
+    "tells before each retry what every group came to, should the next one not answer",
+    () =>
+      Effect.gen(function* () {
+        const files = ["packages/shared/a.test.ts", "packages/shared/b.test.ts"];
+        const [a, b] = files.map((file) => testGroupTask([file])) as [string, string];
+        const failure = formatTestFailureMarker({ file: files[0]!, name: "breaks" });
+        const told: Array<ReadonlyArray<UncachedResult>> = [];
+        const error = yield* runAttempts(
+          files,
+          "linux",
+          [
+            {
+              ok: false,
+              tasks: [failed(a, 1), failed(b, 137)],
+              output: failure + groupTime(files[0]!, 1_000),
+            },
+            // Vite+ was stopped as it wrote what the rest came to.
+            { ok: false, tasks: undefined, output: "" },
+          ],
+          false,
+          (results) => void told.push(results),
+        ).pipe(Effect.flip);
+        assert.include(String(error), "Expected a valid JSON string");
+        const none = { failing: [], interrupted: [] };
+        assert.deepStrictEqual(told, [
+          [
+            { ...none, checks: [files[0]!], outcome: "failed", failing: [files[0]!] },
+            { ...none, checks: [files[1]!], outcome: "unsettled" },
+          ],
+        ]);
+      }),
   );
 
   it.effect.each([true, false])(
@@ -1158,7 +1218,11 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
           files,
           "linux",
           [
-            { ok: false, tasks: [passed(ran), unstarted(never)], output: "" },
+            {
+              ok: false,
+              tasks: [passed(ran), unstarted(never)],
+              output: groupTime(files[0]!, 1_000),
+            },
             // It is tried again as before, then alone, which might start it.
             ...(failFast
               ? []
@@ -1193,7 +1257,9 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         ],
         true,
       );
-      assert.deepStrictEqual(results, [{ checks: [file], outcome: "failed", failing: [file] }]);
+      assert.deepStrictEqual(results, [
+        { checks: [file], outcome: "failed", failing: [file], interrupted: [] },
+      ]);
       assert.deepStrictEqual(failures, [failure]);
     }),
   );
@@ -1279,7 +1345,15 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
         ok: true,
         output: "passed\n",
         cache: { hits: 0, misses: 0 },
-        results: [{ checks: ["packages/shared/a.test.ts"], outcome: "unsettled", failing: [] }],
+        accounted: false,
+        results: [
+          {
+            checks: ["packages/shared/a.test.ts"],
+            outcome: "unsettled",
+            failing: [],
+            interrupted: [],
+          },
+        ],
         failures: [],
       });
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -1340,12 +1414,14 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
             checks: [request.files[index]!],
             outcome,
             failing: [],
+            interrupted: [],
           })),
         );
         assert.deepStrictEqual(reported, {
           ok: false,
           output: `${middle} failed\n\ncheck:changed: a test group failed in fail-fast mode; the remaining groups were not run.\n`,
           cache: { hits: 1, misses: 2 },
+          accounted: false,
           failures: [],
         });
 
@@ -6283,6 +6359,10 @@ function cachedGroupFixture() {
   };
 }
 
+/** How check:changed runs a static check that the cache may answer. */
+const REPLAYABLE = "run --verbose --remote-cache off";
+const REPLAYABLE_TYPECHECK = "run --verbose --cache --remote-cache off --filter example typecheck";
+
 function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   const root = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "t3 checks & (fixture) ")),
@@ -6375,6 +6455,17 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     const args = process.argv.slice(2);
     // Windows gives a finished step's pid to the next process at once, so a pid-named record could be replaced.
     const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => ${CALLER_SETTINGS}.test(name)));
+    // As when Vite+ is stopped, or its disk is full, while it writes how its run ended. A marker calls for it once.
+    const spoilSummary = () => {
+      const { SPOIL_SUMMARY_OF: spoiled, SPOIL_ONCE: marker } = process.env;
+      if (!spoiled || !args.includes(spoiled) || (marker && !fs.existsSync(marker))) return false;
+      if (marker) fs.rmSync(marker);
+      for (const version of fs.readdirSync(process.env.VITE_CACHE_PATH)) {
+        const summary = path.join(process.env.VITE_CACHE_PATH, version, 'last-summary.json');
+        if (fs.existsSync(summary)) fs.writeFileSync(summary, '{ truncated');
+      }
+      return true;
+    };
     fs.writeFileSync(path.join(process.env.RECORDS, randomUUID() + '.json'), JSON.stringify({ args, cwd: process.cwd(), settings, workers: process.env.T3CODE_TEST_MAX_WORKERS, cachePath: process.env.VITE_CACHE_PATH }), { flag: 'wx' });
     const moveHead = () => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', 'commit', '--allow-empty', '-m', 'move HEAD']);
     // The node:test step ends before the Vitest step starts, and the render budget step starts after it ended.
@@ -6385,10 +6476,12 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     const editFile = () => process.env.EDIT_TEXT === undefined
       ? fs.appendFileSync(process.env.EDIT_FILE, "// edited\\n")
       : fs.writeFileSync(process.env.EDIT_FILE, process.env.EDIT_TEXT);
+    const editMode = () => process.env.EDIT_MODE && fs.chmodSync(process.env.EDIT_FILE, process.env.EDIT_MODE);
     const edit = args[0] === process.env.EDIT_STEP || args.includes(process.env.EDIT_STEP);
     if (edit && !args.includes('test-cache')) {
       fs.mkdirSync(path.dirname(process.env.EDIT_FILE), { recursive: true });
       editFile();
+      editMode();
     }
     if (args[0] === 'test' || args.includes('test-cache')) {
       // As knip and the tests load a config while the test step runs.
@@ -6400,6 +6493,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
         stdio: 'inherit',
       });
       if (edit) editFile();
+      spoilSummary();
       process.exit(result.status ?? 1);
     }
     if (args.slice(0, 3).join(' ') === 'exec node --test' && process.env.RUN_NODE_TESTS) {
@@ -6413,12 +6507,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     }
     const task_name = args.at(-1);
     const cwd = task_name === 'typecheck' ? 'packages/' + args.at(-2) : '';
-    // As Vite+ says it of a task it does not run.
-    if (args.includes('--remote-cache') && (process.env.CACHED_TASKS ?? '').split(' ').includes(cwd ? cwd + '#' + task_name : task_name)) {
-      console.log('$ fixture ◉ cache hit, replaying');
-    }
+    const hit = args.includes('--remote-cache') && (process.env.CACHED_TASKS ?? '').split(' ').includes(cwd ? cwd + '#' + task_name : task_name);
+    if (hit) console.log('$ fixture ◉ cache hit, replaying');
     console.log('fixture stdout: ' + args[0]);
-    console.error('fixture stderr: ' + args[0]);
     if (process.env.HANG_STEP && args.join(' ').startsWith(process.env.HANG_STEP)) {
       await new Promise((resolve) => setTimeout(resolve, 600_000));
     }
@@ -6431,6 +6522,12 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       fs.mkdirSync(version, { recursive: true });
       fs.writeFileSync(path.join(version, 'last-summary.json'), JSON.stringify({ tasks: [{ task_name, cwd, result: { Spawned: { outcome } } }] }));
     }
+    if (args.includes('--verbose') && !spoilSummary()) {
+      console.log('\\n━━━━\\n    Vite+ Task Runner • Execution Summary\\n━━━━\\n');
+      console.log('Statistics:   1 task • ' + (hit ? '1 cache hit • 0 cache misses' : '0 cache hits • 1 cache miss'));
+    }
+    // Another pipe than the summary's, so what a task says here can be read after it.
+    console.error('fixture stderr: ' + args[0]);
     process.exit(exitCode);
   `,
   );
@@ -6770,9 +6867,7 @@ it("checks changed source paths through the Windows launcher with a fixed step b
   expect(calls.some(({ args }) => args[0] === "fmt" && args.includes(project.source))).toBe(true);
   expect(calls.some(({ args }) => args[0] === "run" && args.includes("typecheck"))).toBe(true);
   for (const task of ["licenses:check", "knip:check:files", "knip:check:exports"]) {
-    expect(calls.some(({ args }) => args.join(" ") === `run --remote-cache off ${task}`)).toBe(
-      true,
-    );
+    expect(calls.some(({ args }) => args.join(" ") === `${REPLAYABLE} ${task}`)).toBe(true);
   }
   expect(calls.filter(({ args }) => args[0] === "install")).toEqual([
     { args: ["install", "--frozen-lockfile", "--prefer-offline"], cwd: project.root },
@@ -6796,7 +6891,7 @@ it("lints an Astro component and runs knip when only it changed", () => {
   ]);
   const commands = calls.map(({ args }) => args);
   for (const task of ["knip:check:files", "knip:check:exports"]) {
-    expect(commands).toContainEqual(["run", "--remote-cache", "off", task]);
+    expect(commands).toContainEqual([...REPLAYABLE.split(" "), task]);
   }
 });
 
@@ -8795,7 +8890,7 @@ describe.skipIf(isWindowsHost)("web scenarios", () => {
 
 it.each([
   ["unused patches", "install --lockfile-only"],
-  ["third-party licenses", "run --remote-cache off licenses:check"],
+  ["third-party licenses", `${REPLAYABLE} licenses:check`],
   ["lint", "lint"],
 ])("reports a failing %s step with its output", (step, failing) => {
   using project = launcherFixture();
@@ -8966,10 +9061,77 @@ it("retires every recorded pass and suspends the one that an uncached run contra
   expect(next.stdout).toMatch(/blind\.test\.ts'.* ⊘ cache disabled/);
 });
 
+it.each(["test-cache", "licenses:check"])(
+  "lets a pass rest on the cache where nothing says that %s was run and not replayed",
+  (task) => {
+    using project = auditFixture();
+    project.write("fixture.test.ts", PASSING_TEST);
+    const base = project.head();
+    const result = project.run("", "", project.source, [], { SPOIL_SUMMARY_OF: task });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    project.commit("the test");
+    expect(project.gatePasses(base)).toEqual(["one"]);
+  },
+);
+
+// Windows retries every group beside a failed one, so its second attempt starts without a result to keep.
+it.skipIf(isWindowsHost)(
+  "keeps a contradiction it found when the retry of the groups beside it tells nothing",
+  () => {
+    using project = auditFixture();
+    const [untracked, once, spoil] = ["untracked.txt", "once", "spoil"].map((name) =>
+      NodePath.join(project.home, name),
+    ) as [string, string, string];
+    NodeFS.writeFileSync(untracked, "pass");
+    const test = (name: string, whenChanged: string) =>
+      project.write(
+        `${name}.test.ts`,
+        `import * as NodeFS from "node:fs";
+        import { it, expect } from "vite-plus/test";
+        const [untracked, once, spoil] = ${JSON.stringify([untracked, once, spoil])};
+        it("reads an untracked file", async () => {
+          if (NodeFS.readFileSync(untracked, "utf8") === "pass") return;
+          ${whenChanged}
+        });`,
+      );
+    test(
+      "blind",
+      `while (!NodeFS.existsSync(once)) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect("changed").toBe("pass");`,
+    );
+    // Vite+ ends it with the failed group beside it, and then nothing says how its next attempt ended. The two
+    // names never share a group.
+    test(
+      "sound",
+      `if (!NodeFS.existsSync(once)) {
+        NodeFS.writeFileSync(once, "");
+        await new Promise((resolve) => setTimeout(resolve, 60_000));
+      }
+      NodeFS.writeFileSync(spoil, "");
+      process.kill(process.pid, "SIGKILL");`,
+    );
+    const recorded = project.run();
+    expect(recorded.status, recorded.stdout + recorded.stderr).toBe(0);
+    project.commit("the tests");
+    project.publish();
+    NodeFS.writeFileSync(untracked, "changed");
+
+    const audit = project.audit({ SPOIL_SUMMARY_OF: "test-cache", SPOIL_ONCE: spoil });
+    expect(audit.status, audit.stdout + audit.stderr).toBe(1);
+    const { epoch, suspended, lastRun } = project.findings();
+    expect(Object.keys(suspended), audit.stdout + audit.stderr).toEqual(["blind.test.ts"]);
+    expect(epoch).not.toBe("one");
+    expect(lastRun).toMatchObject({
+      outcome: "contradiction",
+      notes: expect.arrayContaining([expect.stringContaining("the comparison stopped: ")]),
+    });
+  },
+);
+
 // Vitest's worker is a thread of the group's runner, which writes each failure within the second this waits.
 const stoppedOnce = (input: string, content: string) => `
 it("is stopped", async () => {
-  const input = ${JSON.stringify(input)};
+  const input = ${input};
   if (!NodeFS.existsSync(input) || !NodeFS.readFileSync(input, "utf8").startsWith("${content}")) return;
   await new Promise((resolve) => setTimeout(resolve, 1_000));
   process.kill(process.pid);
@@ -8990,11 +9152,11 @@ it.each([
     import { it, expect } from "vite-plus/test";
     it("reads an untracked file", () =>
       expect(NodeFS.readFileSync(${JSON.stringify(untracked)}, "utf8")).toBe("pass"));
-    ${stoppedOnce(untracked, "changed")}`,
+    ${stoppedOnce(JSON.stringify(untracked), "changed")}`,
   );
   if (run.part === "the canary") {
     const canary = NodeFS.readFileSync(NodePath.join(project.root, CANARY_TEST), "utf8");
-    const input = NodePath.join(project.root, CANARY_DIRECTORY, "direct.txt");
+    const input = 'canaryInput(folder ?? "none", "direct")';
     project.write(CANARY_TEST, canary + stoppedOnce(input, "fail"));
   }
   const recorded = project.run();
@@ -9017,7 +9179,18 @@ it.each([
   });
 });
 
-it("holds nothing against a pass when a check changed what the checks read", () => {
+it.each([
+  { change: "wrote to", edit: {}, note: GENERATED },
+  ...(isWindowsHost
+    ? []
+    : [
+        {
+          change: "changed who may run",
+          edit: { EDIT_TEXT: "export {};\n", EDIT_MODE: "755" },
+          note: `${GENERATED} (execute bits none, now 111)`,
+        },
+      ]),
+])("holds nothing against a pass when a check $change a file the checks read", ({ edit, note }) => {
   using project = auditFixture();
   project.cacheStaticPass();
   project.write(GENERATED, "export {};\n");
@@ -9027,7 +9200,7 @@ it("holds nothing against a pass when a check changed what the checks read", () 
     "licenses:check",
     GENERATED,
     ["--audit"],
-    { CACHED_TASKS: "packages/example#typecheck" },
+    { CACHED_TASKS: "packages/example#typecheck", ...edit },
     project.root,
     null,
   );
@@ -9037,7 +9210,10 @@ it("holds nothing against a pass when a check changed what the checks read", () 
     suspended: {},
     lastRun: {
       outcome: "incomplete",
-      notes: [`the checkout changed while its checks ran: ${GENERATED}`],
+      notes: [
+        `the checkout changed while its checks ran: ${note}`,
+        expect.stringContaining("not counted, since the checkout may have changed: ALERT: "),
+      ],
     },
   });
 });
@@ -9058,13 +9234,13 @@ it("suspends a type check whose cached pass an uncached run contradicts, and ret
   project.write(project.source, "export const value = 2;\n");
   const next = project.run();
   expect(next.status, next.stdout + next.stderr).toBe(0);
-  const licenses = "run --remote-cache off licenses:check";
+  const licenses = `${REPLAYABLE} licenses:check`;
   expect(project.cachesOf(licenses)).toEqual([
     checkoutCache(project.root, project.findings().epoch),
   ]);
   expect(NodeFS.existsSync(checkoutCache(project.root, epoch))).toBe(false);
   const commands = project.calls().map(({ args }) => args.join(" "));
-  expect(commands).not.toContain("run --cache --remote-cache off --filter example typecheck");
+  expect(commands).not.toContain(REPLAYABLE_TYPECHECK);
 });
 
 it.each([
@@ -9103,11 +9279,9 @@ it("keeps static passes in the audit's own cache, whatever cache the caller chos
   expect(result.status, result.stdout + result.stderr).toBe(0);
   const own = checkoutCache(project.root, "one");
   for (const task of ["licenses:check", "knip:check:files"]) {
-    expect(project.cachesOf(`run --remote-cache off ${task}`)).toEqual([own]);
+    expect(project.cachesOf(`${REPLAYABLE} ${task}`)).toEqual([own]);
   }
-  expect(project.cachesOf("run --cache --remote-cache off --filter example typecheck")).toEqual([
-    own,
-  ]);
+  expect(project.cachesOf(REPLAYABLE_TYPECHECK)).toEqual([own]);
   expect(NodeFS.existsSync(elsewhere)).toBe(false);
 });
 

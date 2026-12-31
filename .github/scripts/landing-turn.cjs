@@ -134,6 +134,8 @@ const BUDGET_MERGE_CONFIG = [
   ],
 ];
 const TURN_ENV = "T3_LANDING_TURN";
+// Tells the pre-push hook that a landing pushes, whose own check must have passed: any other pass satisfies the hook.
+const OWN_CHECK_ENV = "T3_LANDING_OWN_CHECK";
 // What a landing's relaunch after its rebase gets of the first process's record.
 const RECORD_ENV = "T3_LANDING_RECORD";
 const REMOTE_HOST_ENV = "T3_LANDING_REMOTE_HOST";
@@ -294,6 +296,8 @@ function git(
   const bound = timedOut ? timeoutMs : undefined;
   return gitResult(args, { ...result, timeoutMs: bound, allowFailure, trimOutput });
 }
+
+const treeOf = (cwd, commit) => git(cwd, ["rev-parse", `${commit}^{tree}`]).stdout;
 
 /** Runs `run` once `ms` passed; the function it returns cancels that. */
 function runAfter(ms, run) {
@@ -901,6 +905,15 @@ class WaitAbortedError extends Error {
   constructor(result) {
     super(`landing turn: wait aborted (${result?.status ?? "unknown"})`);
     this.result = result;
+  }
+}
+
+/** The check a landing rests on stopped counting while it got ready to push, and main did not move. */
+class CheckRetired extends Error {
+  constructor() {
+    super(
+      "landing: the check of this code no longer counts: a comparison found cached passes it replayed wrong, or it is over a day old, so nothing was pushed; land again",
+    );
   }
 }
 
@@ -1802,7 +1815,10 @@ async function runWithTurn(
     // holder whose lease another lander took, however late the holder would learn of it. No renewal may move the lease
     // under the push, so the push starts on a fresh lease and is stopped before that lease runs out. A call's limit counts
     // the machine's sleep, so a push that ran out of it with less time awake runs again, on a renewed lease.
-    const pushUnderLease = async (branch, commit, base, review) => {
+    const pushUnderLease = async (branch, commit, base, review, ownCheck) => {
+      // Asked before every push, after the last wait: a comparison can retire the check while the review or origin answers.
+      const checkRetired = () =>
+        ownCheck && !landingPassed(options.cwd, treeOf(options.cwd, commit), base);
       progress("push");
       cancel();
       let sent = false;
@@ -1815,6 +1831,10 @@ async function runWithTurn(
           const leftMs = Math.min(mainCallMs, expiresAt - now());
           if (leftMs <= 0) {
             lose("the lease ran out before the push.");
+            break;
+          }
+          if (checkRetired()) {
+            failure = new CheckRetired();
             break;
           }
           // A failed push can still land. Keep local waiters from taking this turn until its lease is given back.
@@ -1835,7 +1855,12 @@ async function runWithTurn(
               options.remote,
               ...refspecs,
             ],
-            { env: { [TURN_ENV]: turn }, allowFailure: true, timeoutMs: leftMs, after },
+            {
+              env: { [TURN_ENV]: turn, [OWN_CHECK_ENV]: ownCheck ? "1" : undefined },
+              allowFailure: true,
+              timeoutMs: leftMs,
+              after,
+            },
           );
           if (pushed.ok) {
             candidatePresent = false;
@@ -1860,15 +1885,15 @@ async function runWithTurn(
               pushMessage
                 .split("\n")
                 .find((line) => line.startsWith(ReviewRefused.prefix(base, commit)));
-            failure = refusal
-              ? new ReviewRefused(
-                  base,
-                  commit,
-                  review.reviewedCommit,
-                  refusal.match(/\): ([a-z ]{1,80})\./)?.[1] ??
-                    "the pre-push hook refused approval",
-                )
-              : new Error(`git push failed: ${pushMessage}`);
+            if (refusal) {
+              failure = new ReviewRefused(
+                base,
+                commit,
+                review.reviewedCommit,
+                refusal.match(/\): ([a-z ]{1,80})\./)?.[1] ?? "the pre-push hook refused approval",
+              );
+            } else if (checkRetired()) failure = new CheckRetired();
+            else failure = new Error(`git push failed: ${pushMessage}`);
             break;
           }
         }
@@ -1877,6 +1902,7 @@ async function runWithTurn(
         failure = error;
       }
       if (!sent) {
+        if (failure) throw failure;
         loseTaken();
         return false;
       }
@@ -1896,8 +1922,11 @@ async function runWithTurn(
       lose("another lander took the lease before the push.");
       return false;
     };
-    /** Pushes `commit`, checked on `base` or else on origin's tip, and tells whether it landed: false when the turn was lost. */
-    const pushMain = async (branch, commit, base) => {
+    /**
+     * Pushes `commit`, checked on `base` or else on origin's tip, and tells whether it landed: false when the turn was
+     * lost. With `ownCheck` it goes only while a landing's own check of it still counts.
+     */
+    const pushMain = async (branch, commit, base, { ownCheck = false } = {}) => {
       if (base === undefined) {
         try {
           base = await readTip(branch, lost.signal);
@@ -1914,7 +1943,7 @@ async function runWithTurn(
         fs.mkdirSync(path.dirname(file), { recursive: true });
         writeFileAtomic(file, commit);
       }
-      const pushed = await pushUnderLease(branch, commit, base, review);
+      const pushed = await pushUnderLease(branch, commit, base, review, ownCheck);
       if (pushed && review) {
         try {
           review.landed?.();
@@ -2265,10 +2294,9 @@ function landedOnMain(cwd, base, tip) {
     .filter((line) => line.endsWith(` ${authored}`))
     .map((line) => line.split(" ")[0])
     .filter((commit) => identity(commit) === wanted);
-  const treeOf = (commit) => git(cwd, ["rev-parse", `${commit}^{tree}`]).stdout;
   if (differing.length === 0) {
     // A topic that changes nothing fits any tree: only its own copy says it landed.
-    return copies[0] ?? (treeOf(fork) === treeOf(tip) ? null : base);
+    return copies[0] ?? (treeOf(cwd, fork) === treeOf(cwd, tip) ? null : base);
   }
   // A lander and the mover it raced can commit under one name in the same second.
   const replays = (copy) => {
@@ -2285,7 +2313,7 @@ function landedOnMain(cwd, base, tip) {
       if (!bases.ok || !parent.ok || bases.stdout !== parent.stdout) return false;
       replayed = merge([]);
     }
-    return replayed.ok && replayed.stdout.split("\n")[0] === treeOf(copy);
+    return replayed.ok && replayed.stdout.split("\n")[0] === treeOf(cwd, copy);
   };
   return copies.find(replays) ?? null;
 }
@@ -3305,6 +3333,20 @@ function landingCheckout(worktree) {
     /^[0-9a-f]{16}$/.test(path.basename(cloneDir)) &&
     (/^\d+$/.test(base) || EXTRA_SLOT_NAME.test(base));
   return pooled || OLD_CHECKOUT.test(base) || isRemoteLandingWorktree(worktree);
+}
+
+/**
+ * Whether a landing's check passed for `tree` against `base` within the last day, by a pass the push gate takes too.
+ * One that a worktree's own `vp run check:changed` recorded read files a chat can edit, so it does not count here.
+ */
+function landingPassed(cwd, tree, base) {
+  return standingPasses(cwd, tree).some(
+    (pass) =>
+      pass.base === base &&
+      landingCheckout(pass.checkout) &&
+      // oxlint-disable-next-line t3code/no-wall-clock-duration -- recordedAt is the receipt's file time, which another process wrote.
+      Date.now() - pass.recordedAt <= PASS_TTL_MS,
+  );
 }
 
 function listQueueTickets(queueDir) {
@@ -4767,7 +4809,7 @@ async function runLanding(
   const { stdout: topic } = git(cwd, ["branch", "--show-current"], { allowFailure: true });
   let tipTree;
   const noteHead = () => {
-    tipTree = git(cwd, ["rev-parse", `${tip}^{tree}`]).stdout;
+    tipTree = treeOf(cwd, tip);
     record.note({ head: tip, tree: tipTree });
   };
   record.note({ branch: topic || null });
@@ -5042,20 +5084,10 @@ async function runLanding(
     if (result.status === "passed") recordWindowsPass(gitDir, tree, base);
     return result;
   };
-  // Whether a landing's check passed for `tree` against `base` within the last day, by a pass the push gate takes too.
-  // One that a worktree's own `vp run check:changed` recorded read files a chat can edit, so it does not count here.
-  const landingPassed = (tree, base) =>
-    standingPasses(cwd, tree).some(
-      (pass) =>
-        pass.base === base &&
-        landingCheckout(pass.checkout) &&
-        // oxlint-disable-next-line t3code/no-wall-clock-duration -- recordedAt is the receipt's file time, which another process wrote.
-        Date.now() - pass.recordedAt <= PASS_TTL_MS,
-    );
   // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
   // checked again at any stage.
   const checkOnce = async (stage, tree, base, run) => {
-    if (landingPassed(tree, base)) {
+    if (landingPassed(cwd, tree, base)) {
       noteReuse(stage);
       report(
         `landing: check:changed already passed for this code against ${base.slice(0, 12)}, so it does not run again`,
@@ -5764,7 +5796,7 @@ async function runLanding(
               // Its Windows result holds even where a comparison retired the local pass during the wait.
               const reuseSpeculative = ({ windowsResult }) => {
                 speculativeWindows = windowsResult;
-                speculativeReused = landingPassed(tipTree, base);
+                speculativeReused = landingPassed(cwd, tipTree, base);
                 if (speculativeReused) record.note({ speculativeReused: true });
               };
               if (rebasedUnderTurn && specTask && specTask.candidate === base) {
@@ -5841,7 +5873,7 @@ async function runLanding(
               const turnLocalSignal = AbortSignal.any([signal, turnLocalController.signal]);
               // A comparison can retire a pass at any time, one from before the wait on an unchanged base included.
               const checkNeeded = () =>
-                (rebasedUnderTurn && !speculativeReused) || !landingPassed(tipTree, base);
+                (rebasedUnderTurn && !speculativeReused) || !landingPassed(cwd, tipTree, base);
               if (turnWinPlan.run || Boolean(finalize) || checkNeeded()) ensureTurnSyncWatch();
               if (turnWinPlan.run) {
                 const controller = new AbortController();
@@ -5986,7 +6018,7 @@ async function runLanding(
                   windowsCheck: turnWinResult,
                 };
               }
-              if (!landingPassed(tipTree, base)) {
+              if (!landingPassed(cwd, tipTree, base)) {
                 const ended = await checkTip();
                 if (ended) return ended;
               }
@@ -5996,17 +6028,13 @@ async function runLanding(
               if (heldAtPush) return heldAtPush;
               const moved = movedFrom(tip);
               if (moved) return moved;
-              if (!landingPassed(tipTree, base)) {
-                report(
-                  "landing: the check of this code replayed cached passes that a comparison found wrong just before the push, so nothing was pushed; land again",
-                );
-                return { status: "check-failed" };
-              }
+              const push = () => pushMain(branch, tip, base, { ownCheck: true });
               try {
-                if (!(await record.time("push", () => pushMain(branch, tip, base))))
-                  return lostTurn();
+                if (!(await record.time("push", push))) return lostTurn();
               } catch (error) {
-                return reviewFailure(error);
+                if (!(error instanceof CheckRetired)) return reviewFailure(error);
+                report(error.message);
+                return { status: "check-failed" };
               }
               return {
                 status: "landed",
@@ -8736,7 +8764,14 @@ async function main(
       });
     verifyPush({ cwd, remote: rest[0], updates });
     for (const { localSha, remoteRef, remoteSha } of updates) {
-      if (remoteRef === "refs/heads/main") await requireReview(cwd, remoteSha, localSha);
+      if (remoteRef !== "refs/heads/main") continue;
+      await requireReview(cwd, remoteSha, localSha);
+      if (
+        process.env[OWN_CHECK_ENV] === "1" &&
+        !landingPassed(cwd, treeOf(cwd, localSha), remoteSha)
+      ) {
+        throw new CheckRetired();
+      }
     }
     return 0;
   }

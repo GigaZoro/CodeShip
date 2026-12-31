@@ -29,8 +29,8 @@ import {
 import { holdPartitionLock } from "./staged-test-cache.ts";
 
 export const CANARY_TEST = "scripts/lib/cache-canary.test.ts";
-/** Where the canary test's inputs are while a comparison runs. Git ignores it. */
-export const CANARY_DIRECTORY = ".t3/cache-canary";
+/** Git ignores it, so the canary's inputs are no change of the checkout. */
+const CANARY_PARENT = ".t3";
 /** How the canary test reads each input: by itself, and through a process it starts. */
 export const CANARY_CHANNELS = ["direct", "child"] as const;
 export const CANARY_SUITE = "cache canary";
@@ -155,36 +155,53 @@ export interface CanaryResult {
   readonly inconclusive?: string;
 }
 
+/** Where the canary test reads one of its inputs, in the folder its comparison made. */
+export const canaryInput = (folder: string, input: string) => NodePath.join(folder, `${input}.txt`);
+
 /**
- * Makes room for the canary test's inputs in a checkout, until the scope ends, and answers how to write one. A folder
- * left behind would change the listing that the tests' cached passes were recorded with. `.t3` also holds a
- * checkout's development data, so only the canary's own files go, and a folder only once nothing else is in it.
+ * Makes a folder in a checkout for the canary test's inputs, until the scope ends, and answers it and how to write
+ * one. `.t3` also holds a checkout's development data, so everything here is new: a folder that nothing else can have
+ * made, and files that take no name in use and follow no link. Only those are removed again.
  */
 export const canaryInputs = Effect.fn("cacheAudit.canaryInputs")(function* (root: string) {
-  const directory = NodePath.join(root, CANARY_DIRECTORY);
-  const parent = NodePath.dirname(directory);
-  const file = (input: string) => NodePath.join(directory, `${input}.txt`);
-  const folders = NodeFS.existsSync(parent) ? [directory] : [directory, parent];
-  yield* Effect.addFinalizer(() =>
+  const parent = NodePath.join(root, CANARY_PARENT);
+  const written = new Set<string>();
+  const { folder } = yield* Effect.acquireRelease(
     Effect.try({
       try: () => {
-        for (const input of [...CANARY_CHANNELS, CANARY_UNRELATED]) {
-          NodeFS.rmSync(file(input), { force: true });
+        const madeParent = NodeFS.mkdirSync(parent, { recursive: true }) !== undefined;
+        if (NodeFS.lstatSync(parent).isSymbolicLink()) {
+          throw new Error(`${parent} is a link, and the canary's inputs belong in the checkout`);
         }
-        for (const folder of folders) {
-          if (NodeFS.readdirSync(folder).length > 0) return;
-          // Never recursive: it refuses a folder that got an entry since.
-          NodeFS.rmdirSync(folder);
-        }
+        return { madeParent, folder: NodeFS.mkdtempSync(NodePath.join(parent, "cache-canary-")) };
       },
       catch: String,
-    }).pipe(
-      Effect.catch((error) => Console.warn(`Could not remove the canary's inputs: ${error}`)),
-    ),
+    }),
+    ({ madeParent, folder }) =>
+      Effect.try({
+        try: () => {
+          for (const file of written) NodeFS.rmSync(file, { force: true });
+          // Never recursive: it refuses a folder that holds what something else put there.
+          NodeFS.rmdirSync(folder);
+          if (madeParent && NodeFS.readdirSync(parent).length === 0) NodeFS.rmdirSync(parent);
+        },
+        catch: String,
+      }).pipe(
+        Effect.catch((error) => Console.warn(`Could not remove the canary's inputs: ${error}`)),
+      ),
   );
-  yield* Effect.try({ try: () => NodeFS.mkdirSync(directory, { recursive: true }), catch: String });
-  return (input: string, content: string) =>
-    Effect.try({ try: () => NodeFS.writeFileSync(file(input), content), catch: String });
+  const edit = (input: string, content: string) =>
+    Effect.try({
+      try: () => {
+        const file = canaryInput(folder, input);
+        // Set.delete answers whether it was one of ours; a name lost to something else is not ours to remove again.
+        if (written.delete(file)) NodeFS.rmSync(file);
+        NodeFS.writeFileSync(file, content, { flag: "wx" });
+        written.add(file);
+      },
+      catch: String,
+    });
+  return { folder, edit };
 });
 
 /** Short enough that Vitest prints it whole in the failure of the test that read it. */
@@ -272,7 +289,7 @@ export interface ComparisonRuns<E, R> {
   readonly everything: Effect.Effect<UncachedAttempt, E, R>;
   /** Runs exactly these recorded groups and tasks again, uncached. No check is in two of them. */
   readonly again: (claims: ReadonlyArray<CachedClaim>) => Effect.Effect<UncachedAttempt, E, R>;
-  /** What of the checkout differs from what the run started on, or did while a check read it. */
+  /** What of the checkout differs from the audited commit as the run found it, or did while a check read it. */
   readonly changed: Effect.Effect<ReadonlyArray<string>, E, R>;
 }
 
@@ -283,6 +300,21 @@ const listed = (names: ReadonlyArray<string>) =>
     : names.join("; ");
 
 const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** What someone has to look into, by the evidence that `recordComparison` acts on. */
+const alertsOf = ({ missedEdits, contradictions }: Omit<Found, "epoch">) => [
+  ...(missedEdits.length > 0
+    ? [
+        `ALERT: editing an input the canary test reads (${missedEdits.join(", ")}) replayed its old pass. ` +
+          "The cache misses edits, so every recorded pass is retired and none is replayed until a comparison is clean.",
+      ]
+    : []),
+  ...contradictions.map(
+    ({ claim, checks }) =>
+      `ALERT: ${checks.join(", ")} failed twice uncached, but its cached pass still matched ` +
+      `(recorded as: ${claimName(claim)}). Every pass recorded so far is retired, and reuse is suspended for it.`,
+  ),
+];
 
 const judged = (claims: ReadonlyArray<CachedClaim>, runs: ReadonlyArray<UncachedRun>) =>
   claims.map((claim) => ({ claim, ...judgeClaim(claim, runs) }));
@@ -300,7 +332,7 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
     outcome: AuditRun["outcome"],
     compared: number,
     notes: ReadonlyArray<string>,
-    found: Partial<Found> = {},
+    found: Partial<Omit<Found, "epoch">> = {},
   ) {
     const { lastRun } = yield* updateCacheAudit(directory, (audit) =>
       Effect.succeed(
@@ -340,6 +372,31 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
     return attempted?.results ?? [];
   });
 
+  /**
+   * Ends the comparison with what it found. Only here does it change what runs may replay, so only here does it ask
+   * whether the checkout is still the audited commit: the passes were recorded for that content and no other.
+   */
+  const conclude = Effect.fn("cacheAudit.conclude")(function* (
+    compared: number,
+    { incomplete, notes }: Record<"incomplete" | "notes", ReadonlyArray<string>>,
+    found: Partial<Omit<Found, "epoch">>,
+  ) {
+    const alerts = alertsOf({ missedEdits: [], contradictions: [], ...found });
+    const changed = yield* attempt(runs.changed);
+    if (changed === undefined || changed.length > 0) {
+      return yield* record("incomplete", 0, [
+        ...(changed === undefined
+          ? []
+          : [`the checkout changed while its checks ran: ${listed(changed)}`]),
+        ...stops,
+        ...alerts.map((alert) => `not counted, since the checkout may have changed: ${alert}`),
+      ]);
+    }
+    const outcome =
+      alerts.length > 0 ? "contradiction" : incomplete.length > 0 ? "incomplete" : "clean";
+    return yield* record(outcome, compared, [...alerts, ...incomplete, ...notes], found);
+  });
+
   // Read before the canary writes to the checkout: a file it adds would leave no pass to compare.
   const cached = yield* attempt(runs.claims(epoch));
   if (cached === undefined) return yield* record("incomplete", 0, [...stops]);
@@ -350,11 +407,8 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
   if (canary === undefined) return yield* record("incomplete", 0, [...stops]);
   const { missedEdits, inconclusive } = canary;
   if (missedEdits.length > 0) {
-    const note =
-      `ALERT: editing an input the canary test reads (${missedEdits.join(", ")}) replayed its old pass. ` +
-      "The cache misses edits, so every recorded pass is retired and none is replayed until a comparison is clean.";
-    const notes = inconclusive === undefined ? [note] : [note, inconclusive];
-    return yield* record("contradiction", 0, notes, { missedEdits });
+    const incomplete = inconclusive === undefined ? [] : [inconclusive];
+    return yield* conclude(0, { incomplete, notes: [] }, { missedEdits });
   }
   if (inconclusive !== undefined) {
     return yield* record("incomplete", 0, [`the canary proves nothing: ${inconclusive}`]);
@@ -372,14 +426,6 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
       attemptRun(runs.again(again)),
     );
     evidence.push(results.flat());
-  }
-
-  // An edit during the runs leaves nothing to compare: the passes were recorded for other content.
-  const changed = yield* attempt(runs.changed);
-  if (changed === undefined) return yield* record("incomplete", 0, [...stops]);
-  if (changed.length > 0) {
-    const note = `the checkout changed while its checks ran: ${listed(changed)}`;
-    return yield* record("incomplete", 0, [note, ...stops]);
   }
 
   const verdicts = judged(claims, evidence);
@@ -410,17 +456,9 @@ export const compareCachedPasses = Effect.fn("cacheAudit.compare")(function* <E,
     ...(claims.length === 0
       ? ["no cached pass matches this commit, so only the canary vouches for the cache"]
       : []),
-    ...contradictions.map(
-      ({ claim, checks }) =>
-        `ALERT: ${checks.join(", ")} failed twice uncached, but its cached pass still matched ` +
-        `(recorded as: ${claimName(claim)}). Every pass recorded so far is retired, and reuse is suspended for it.`,
-    ),
     ...about("failed once and passed again, so flaky", named("flaky")),
-    ...incomplete,
     ...about("red on this commit", red.sort()),
   ];
-  const outcome =
-    contradictions.length > 0 ? "contradiction" : incomplete.length > 0 ? "incomplete" : "clean";
   const compared = claims.length - named("suspected").length - named("undecided").length;
-  return yield* record(outcome, compared, notes, { contradictions });
+  return yield* conclude(compared, { incomplete, notes }, { contradictions });
 });

@@ -18,6 +18,8 @@ import {
   type Found,
   FRESH_MS,
   judgeClaim,
+  LOST_FINDINGS_TITLE,
+  MISSED_EDITS_TITLE,
   passCounts,
   readCacheAudit,
   rebuildAudit,
@@ -235,6 +237,7 @@ describe("the recorded audit", () => {
 
 describe("rebuildAudit", () => {
   const unknown = (check: string) => ({ since: ago(0), commit: "unknown", record: check });
+  const lostFindings = { [LOST_FINDINGS_TITLE]: unknown("unknown findings") };
 
   it.each<[string, string | undefined, ReadonlyArray<string> | undefined, object | undefined]>([
     ["nothing from a file cut short", '{"suspended":{"a.test.ts":', undefined, undefined],
@@ -259,11 +262,39 @@ describe("rebuildAudit", () => {
         epoch: expect.not.stringMatching(/^one$/),
         since: ago(0),
         suspended,
-        unfiled: Object.fromEntries(
-          Object.entries(suspended).map(([check, found]) => [contradictedTitle(check), found]),
-        ),
+        unfiled: {
+          ...lostFindings,
+          ...Object.fromEntries(
+            Object.entries(suspended).map(([check, found]) => [contradictedTitle(check), found]),
+          ),
+        },
       },
     );
+  });
+
+  it.each<[string, unknown, object]>([
+    ["with what it says", finding, finding],
+    ["whose own words are broken", { since: "yesterday" }, { since: ago(0), commit: "unknown" }],
+    ["that is null", null, { since: ago(0), commit: "unknown" }],
+  ])("keeps a finding that the cache misses edits %s, and files it", (_, left, distrusted) => {
+    const missedEdit = { [MISSED_EDITS_TITLE]: { ...distrusted, record: "unknown inputs" } };
+    for (const [unfiled, lost] of [
+      [{}, {}],
+      [undefined, lostFindings],
+      [null, lostFindings],
+    ]) {
+      const text = JSON.stringify({ distrusted: left, suspended: {}, unfiled });
+      const rebuilt = rebuildAudit(text, undefined, ago(0));
+      expect(rebuilt?.distrusted).toEqual(distrusted);
+      expect(rebuilt?.unfiled).toEqual({ ...missedEdit, ...lost });
+      expect(whyUncached({ audit: rebuilt! }, NOW)).toContain("the cache misses edits");
+    }
+  });
+
+  it("files the missed edit under what the file still says of it", () => {
+    const filed = { [MISSED_EDITS_TITLE]: { ...finding, record: "child" } };
+    const text = JSON.stringify({ distrusted: finding, suspended: {}, unfiled: filed });
+    expect(rebuildAudit(text, undefined, ago(0))?.unfiled).toEqual(filed);
   });
 
   it("keeps a finding whose check is no longer suspended", () => {
@@ -301,16 +332,19 @@ const passed = (...checks: Array<string>): UncachedResult => ({
   checks,
   outcome: "passed",
   failing: [],
+  interrupted: [],
 });
 const failed = (checks: Array<string>, ...failing: Array<string>): UncachedResult => ({
   checks,
   outcome: "failed",
   failing,
+  interrupted: [],
 });
 const unsettled = (...checks: Array<string>): UncachedResult => ({
   checks,
   outcome: "unsettled",
   failing: [],
+  interrupted: [],
 });
 
 describe("judgeClaim", () => {
@@ -418,9 +452,14 @@ describe("unsettledChecks", () => {
   });
 
   it("names what was stopped after a failure, whichever run it was in and whatever another says", () => {
-    const stopped = { ...unsettled("a"), failing: ["a"] };
+    const stopped = { ...unsettled("a"), interrupted: ["a"] };
     expect(unsettledChecks([[stopped], [passed("a")]])).toEqual([stopped]);
     expect(unsettledChecks([[failed(["a"], "a")], [stopped], [passed("a")]])).toEqual([stopped]);
+  });
+
+  it("names one whose stopped attempt a completed failure followed in the same run", () => {
+    const both = { ...failed(["a"], "a"), interrupted: ["a"] };
+    expect(unsettledChecks([[both], [passed("a")]])).toEqual([both]);
   });
 });
 

@@ -66,14 +66,20 @@ export const replayedChecks = Effect.fn("cacheAudit.replayedChecks")(function* (
 });
 
 /**
- * Whether a `vp run` printed that it answered a task from the cache. The count of a run with several tasks says "cache
- * hit" also when it had none; anything else that says so counts, since a replayed pass taken for a run is never
- * retired.
+ * Splits what `vp run --verbose` printed into its tasks' output and whether one of them may have been answered from
+ * the cache. Only the count in the summary at its end proves that none was, so a run without one counts as replayed:
+ * a replayed pass taken for a run is never retired. The summary ends stdout alone; stderr can arrive later than it.
  */
-export const saysReplayed = (output: string) =>
-  NodeUtil.stripVTControlCharacters(output)
-    .replaceAll(/\b0\/\d+ cache hit/g, "")
-    .includes("cache hit");
+export function splitVerboseRun({ stdout, stderr }: Readonly<Record<"stdout" | "stderr", string>>) {
+  const title = stdout.lastIndexOf("Vite+ Task Runner");
+  if (title < 0) return { output: stdout + stderr, replayed: true };
+  const summary = NodeUtil.stripVTControlCharacters(stdout.slice(title));
+  return {
+    // A rule on the line above the title starts the summary.
+    output: stdout.slice(0, title).replace(/(?:\r?\n[^\n]*){2}$/, "\n") + stderr,
+    replayed: !/^Statistics:.*\b0 cache hits\b/m.test(summary),
+  };
+}
 
 /** Reads the fields a key is made of: little-endian numbers, and texts behind their length. */
 function keyFields(key: Uint8Array) {

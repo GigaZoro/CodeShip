@@ -260,7 +260,8 @@ It also edits a file a cached test reads, itself and through a child process, an
   Once its fix is on main, `node scripts/cache-audit.ts resume <check>` lets runs cache it again. Until then no run records a summary for later ones to reuse.
 - The same finding retires every pass the clone recorded, since what hid one failure may hide others.
   Each cached pass and each receipt names the audit's epoch, and a wrong pass starts a new one, so the next run in each checkout starts cold.
-  The push gate, reviews, landings and the upstream sync all read the receipts, each time they need one, so none of them counts a retired pass. A landing asks again right before it pushes.
+  The push gate, reviews, landings and the upstream sync all read the receipts, each time they need one, so none of them counts a retired pass.
+  A landing asks again right before each push, and its push gate takes only a check that a landing ran.
   A receipt of a run that replayed no cached pass names no epoch and keeps counting.
 - An edit that the cache misses retires them too, and runs neither replay nor share passes until a comparison is clean again.
 - A run that was under way when a comparison found a wrong pass fails and asks to be repeated, since it may rest on that pass.
@@ -271,7 +272,8 @@ It also edits a file a cached test reads, itself and through a child process, an
 `node scripts/cache-audit.ts status` shows the last comparison and the suspended checks, which live in `t3-check-changed/cache-audit.json` in the clone's common Git folder.
 Each finding also stays there as a `TO FILE:` line until `node scripts/cache-audit.ts filed '<title>'` says that its work item exists, so a later clean comparison cannot hide one that nobody filed.
 Do not move or delete that file: a file that cannot be read stops all replay, because it may name wrong passes.
-`node scripts/cache-audit.ts recover` replaces it and keeps suspended the checks it still names. When it no longer tells, the command asks for their names, or `none`.
+`node scripts/cache-audit.ts recover` replaces it, keeps suspended the checks it still names and keeps its missed-edit finding, then prints what is left to file.
+When it no longer tells which checks were suspended, the command asks for their names, or `none`.
 `check:changed` keeps its type check, knip and license passes in a cache of its own, so it shares none with a plain `vp run typecheck`.
 The comparison covers the test groups, typecheck, knip and license passes. Format, lint and `node --test` files are never cached.
 `vp run cache:audit` fetches main and refuses any other commit: a branch's own failures say nothing about the cache, and what it finds decides what every later run trusts.
