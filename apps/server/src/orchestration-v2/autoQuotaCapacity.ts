@@ -242,14 +242,13 @@ function recoveryOf(
   };
 }
 
-/** Concrete routes from this destination only. Multiple executable aliases still share one entitlement. */
-export function autoQuotaCapacities(
-  input: AccountRoutingContext & {
-    readonly projectId: ProjectId;
-    readonly executableInstanceIds: ReadonlySet<ProviderInstanceId>;
-    readonly selections: ReadonlyArray<ModelSelection>;
-  },
-): AutoQuotaEntitlement[] {
+interface AllowanceInput extends AccountRoutingContext {
+  readonly projectId: ProjectId;
+  readonly executableInstanceIds: ReadonlySet<ProviderInstanceId>;
+}
+
+/** The accounts this destination can run, by the allowance they share. */
+function allowances(input: AllowanceInput) {
   const executable = input.providers.filter((p) => input.executableInstanceIds.has(p.instanceId));
   const groups = new Map<string, { key: string | null; members: ServerProvider[] }>();
   for (const provider of executable) {
@@ -259,36 +258,72 @@ export function autoQuotaCapacities(
     group.members.push(provider);
     groups.set(groupKey, group);
   }
+  return [...groups.values()];
+}
+
+/** What the members on `provider`'s plan that count for `model` have seen of their allowance. */
+function allowanceEvidence(
+  input: AllowanceInput,
+  members: ReadonlyArray<ServerProvider>,
+  provider: ServerProvider,
+  model: string,
+  counts: (peer: ServerProvider) => boolean = () => false,
+) {
+  const compatible = members.filter((peer) => {
+    if (peer.usageLimits?.plan !== provider.usageLimits?.plan) return false;
+    if (counts(peer)) return true;
+    const admission = automaticAccountEligibility(peer, { ...input, model });
+    return admission.kind === "eligible" || admission.kind === "usage_limited";
+  });
+  return {
+    limits: compatible.length > 1 ? mergedEntitlementLimits(compatible) : undefined,
+    refusals: compatible.flatMap((p) => input.recordedLimits.get(p.instanceId) ?? []),
+  };
+}
+
+/** The account and the refusals to judge it by once its allowance's other accounts are heard. */
+const withEvidence = <Input extends AccountRoutingContext>(
+  input: Input,
+  provider: ServerProvider,
+  evidence: ReturnType<typeof allowanceEvidence> | undefined,
+) => ({
+  observed: evidence?.limits ? { ...provider, usageLimits: evidence.limits } : provider,
+  context: evidence?.refusals.length
+    ? { ...input, recordedLimits: new Map([[provider.instanceId, evidence.refusals]]) }
+    : input,
+});
+
+/** Judges an account Auto left out by the usage its route would meet if its funding were proven. */
+export function fundedUsage<Input extends AllowanceInput>(input: Input) {
+  const shared = allowances(input).filter(({ key, members }) => key !== null && members.length > 1);
+  return (provider: ServerProvider, model: string) => {
+    const group = shared.find(({ members }) => members.includes(provider));
+    return withEvidence(
+      input,
+      provider,
+      group && allowanceEvidence(input, group.members, provider, model, (p) => p === provider),
+    );
+  };
+}
+
+/** Concrete routes from this destination only. Multiple executable aliases still share one entitlement. */
+export function autoQuotaCapacities(
+  input: AllowanceInput & { readonly selections: ReadonlyArray<ModelSelection> },
+): AutoQuotaEntitlement[] {
   const selectionsByInstance = Map.groupBy(input.selections, (selection) => selection.instanceId);
   const result: AutoQuotaEntitlement[] = [];
-  for (const { key, members } of groups.values()) {
-    const evidenceFor = (provider: ServerProvider, model: string) => {
-      const compatible = members.filter((peer) => {
-        if (peer.usageLimits?.plan !== provider.usageLimits?.plan) return false;
-        const admission = automaticAccountEligibility(peer, { ...input, model });
-        return admission.kind === "eligible" || admission.kind === "usage_limited";
-      });
-      return {
-        limits: compatible.length > 1 ? mergedEntitlementLimits(compatible) : undefined,
-        refusals: compatible.flatMap((p) => input.recordedLimits.get(p.instanceId) ?? []),
-      };
-    };
-    const evidenceByModelAndPlan = new Map<string, ReturnType<typeof evidenceFor>>();
+  for (const { key, members } of allowances(input)) {
+    const evidenceByModelAndPlan = new Map<string, ReturnType<typeof allowanceEvidence>>();
     const routes: AutoQuotaRoute[] = [];
     for (const provider of members) {
       for (const selection of selectionsByInstance.get(provider.instanceId) ?? []) {
         const cacheKey = JSON.stringify([selection.model, provider.usageLimits?.plan ?? null]);
         let evidence = evidenceByModelAndPlan.get(cacheKey);
         if (!evidence && key !== null && members.length > 1) {
-          evidence = evidenceFor(provider, selection.model);
+          evidence = allowanceEvidence(input, members, provider, selection.model);
           evidenceByModelAndPlan.set(cacheKey, evidence);
         }
-        const observed = evidence?.limits
-          ? { ...provider, usageLimits: evidence.limits }
-          : provider;
-        const context = evidence?.refusals.length
-          ? { ...input, recordedLimits: new Map([[provider.instanceId, evidence.refusals]]) }
-          : input;
+        const { observed, context } = withEvidence(input, provider, evidence);
         const admission = automaticAccountEligibility(observed, {
           ...context,
           model: selection.model,

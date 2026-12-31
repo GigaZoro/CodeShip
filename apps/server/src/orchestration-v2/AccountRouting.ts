@@ -1,5 +1,10 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
+import {
+  DEFAULT_MODEL_BY_PROVIDER,
+  isReasoningEffortOption,
+  REASONING_EFFORT_OPTION_IDS,
+  type ServerProviderFunding,
+} from "@t3tools/contracts/model";
 import type {
   AutoRouteExclusion,
   AutoRoutingConstraints,
@@ -48,6 +53,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   acceptedOptionSelections,
   modelPicksEqual,
+  modelsBySlug,
   pinnedModelSelection,
   resolveSelectableModel,
   withLegacyThinkingLevelOption,
@@ -58,6 +64,7 @@ import {
   isAccountReady,
   isMetaOrchestratorModel,
   orderProviderInstancesForFailover,
+  compareModelVersions,
   quotaAwareAutoProfiles,
   quotaAwareAutoModelTier,
   quotaAwareAutoModelVersion,
@@ -172,7 +179,10 @@ const pendingSignIns = (input: McpSignIns, instanceId: ProviderInstanceId) =>
   input.mcpSignInsNeeded.get(instanceId) ?? [];
 
 const canonicalModel = (provider: ServerProvider, slug: string) =>
-  resolveSelectableModel(provider.driver, slug, provider.models) ?? slug;
+  selectableModel(provider, slug) ?? slug;
+
+const selectableModel = (provider: ServerProvider, model: string): string | null =>
+  resolveSelectableModel(provider.driver, model, provider.models);
 
 /**
  * Whether later work, completed or answered, lifts a model-scoped refusal: its model, aliases
@@ -690,11 +700,10 @@ function runnableModel(provider: ServerProvider, input: ModelAdmissionInput): st
     })
   )
     return null;
-  const model = resolveSelectableModel(provider.driver, input.model, provider.models);
+  const model = selectableModel(provider, input.model);
   if (model === null || input.automatic !== true) return model;
   // Another account's slug can be this account's name for an orchestrator.
-  const entry = provider.models.find((candidate) => candidate.slug === model) ?? { slug: model };
-  return isMetaOrchestratorModel(entry) ? null : model;
+  return isMetaOrchestratorModel(listedModel(provider, model)) ? null : model;
 }
 
 /** The model this subscription account would run for `model`, usage limits aside, or null when it cannot. */
@@ -712,7 +721,8 @@ export function autoFundingEvidence(
   context: Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
 ): { funding: ServerProviderFunding | undefined; source: AutoRouteExclusion["fundingSource"] } {
   if (isMeteredAntigravity(provider)) return { funding: "metered", source: "snapshot" };
-  const modelFunding = provider.models.find((entry) => entry.slug === model)?.funding;
+  const modelFunding =
+    model === null ? undefined : modelsBySlug(provider.models).get(model)?.funding;
   if (provider.auth.fundingScope === "workspace") {
     if (modelFunding === "metered" || modelFunding === "unknown")
       return { funding: modelFunding, source: "model" };
@@ -746,22 +756,20 @@ function isExplicitWorkspaceFundingReading(
 export function autoDiagnosticModel(provider: ServerProvider, model: string | null): string | null {
   return model !== null &&
     /^[a-z0-9][a-z0-9_.:/-]{0,95}$/i.test(model) &&
-    provider.models.some((entry) => entry.slug === model && !entry.isCustom)
+    modelsBySlug(provider.models).get(model)?.isCustom === false
     ? model
     : null;
 }
 
 /** The limit that holds `model` on this account, and whether its provider allows more usage at all. */
-function usageStanding(provider: ServerProvider, input: LimitInput, model: string) {
+export function usageStanding(provider: ServerProvider, input: LimitInput, model: string) {
   const onCredits = runsOnCredits(provider, input, model);
-  return {
-    limit: usageLimitDetail(provider, input, model),
-    onCredits,
-    usageAllowed:
-      onCredits ||
-      hasUsableApiCredit(provider, input.nowMs) ||
-      provider.usageLimits?.usageAllowed !== false,
-  };
+  const limit = usageLimitDetail(provider, input, model);
+  const usageAllowed =
+    onCredits ||
+    hasUsableApiCredit(provider, input.nowMs) ||
+    provider.usageLimits?.usageAllowed !== false;
+  return { limit, onCredits, usageAllowed, limited: limit !== null || !usageAllowed };
 }
 
 /** Checks a proposed automatic pick before ranking it or waiting for its usage to reset. */
@@ -781,13 +789,12 @@ export function automaticAccountEligibility(
   const { funding, source } = autoFundingEvidence(provider, model, input);
   if (isPayPerUseAccount(provider)) return { kind: "metered" } as const;
   if (funding === "metered") return { kind: "metered" } as const;
-  const { limit, onCredits, usageAllowed } = usageStanding(provider, input, model);
+  const { limit, onCredits, usageAllowed, limited } = usageStanding(provider, input, model);
   // Neither a login cooldown nor a guessed hold establishes when the account reopens.
   const recovery =
     usageAllowed || knownLimitEnd(usageLimitDetail(provider, input))?.estimated === false
       ? knownLimitEnd(limit)
       : null;
-  const limited = limit !== null || !usageAllowed;
   const standing = {
     model,
     onCredits,
@@ -885,6 +892,8 @@ export interface AutoQuotaCandidateRequest {
   readonly registered: ReadonlySet<ProviderInstanceId>;
   readonly acceptsAccount?: (provider: ServerProvider) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
+  /** The ways to go on with a started chat, instead of `requiredOptions`. */
+  readonly continuation?: ReturnType<typeof autoContinuationWays>;
   readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly includeTierAlternatives?: boolean;
   readonly seats: readonly ProviderWorkflowParticipant[];
@@ -1132,7 +1141,7 @@ function driverFailoverModels(
   driver: ProviderDriverKind,
   constraints: AutoRoutingConstraints | undefined,
 ): ReadonlyArray<Pick<ModelSelection, "model" | "options"> & { readonly tierDistance: number }> {
-  const tiered = constraints?.capabilityTier !== undefined || constraints?.minTier !== undefined;
+  const tiered = asksForTier(constraints);
   const profileLists = orderProviderInstancesForFailover(
     settings.providerInstanceFailoverOrder,
     providers.filter((provider) => provider.driver === driver),
@@ -1150,7 +1159,7 @@ function driverFailoverModels(
       const choice = profiles[rank]?.() ?? null;
       if (choice === null || seen.has(choice.model)) continue;
       seen.add(choice.model);
-      const model = account.models.find((entry) => entry.slug === choice.model);
+      const model = modelsBySlug(account.models).get(choice.model);
       const tierDistance = quotaAwareAutoTierDistance(model ?? { slug: choice.model }, constraints);
       if (tierDistance === null) continue;
       candidates.push({
@@ -1166,7 +1175,7 @@ function driverFailoverModels(
   // The default can be an alias (`antigravity-default`): rank the model each account runs for it.
   for (const { account } of profileLists) {
     const slug = resolveSelectableModel(driver, fallback, account.models);
-    const model = account.models.find((entry) => entry.slug === slug);
+    const model = slug === null ? undefined : modelsBySlug(account.models).get(slug);
     if (model === undefined || seen.has(model.slug) || isMetaOrchestratorModel(model)) continue;
     seen.add(model.slug);
     const tierDistance = quotaAwareAutoTierDistance(model, constraints);
@@ -1661,9 +1670,8 @@ function crossProviderRoutes(
       const targetProvider = input.providers.find(
         (candidate) => candidate.instanceId === account.instanceId,
       );
-      const targetDescriptors = targetProvider?.models.find(
-        (candidate) => candidate.slug === account.model,
-      )?.capabilities?.optionDescriptors;
+      const targetDescriptors = modelsBySlug(targetProvider?.models ?? []).get(account.model)
+        ?.capabilities?.optionDescriptors;
       // A cross-provider route names its account, so it never carries an Auto flag on.
       const routedBase = pinnedModelSelection({
         ...selection,
@@ -1809,13 +1817,327 @@ function selectionForAccount(
   account: Pick<ModelSelection, "instanceId" | "model">,
   options: ModelSelection["options"],
 ): ModelSelection {
-  const descriptors = providers
-    .find((provider) => provider.instanceId === account.instanceId)
-    ?.models.find((model) => model.slug === account.model)?.capabilities?.optionDescriptors;
+  const provider = providers.find(({ instanceId }) => instanceId === account.instanceId);
+  const descriptors = modelsBySlug(provider?.models ?? []).get(account.model)?.capabilities
+    ?.optionDescriptors;
   return withModelSelectionOptions(
     { instanceId: account.instanceId, model: account.model },
     acceptedOptionSelections(descriptors, options),
   );
+}
+
+/** Accepts the models the account's plan covers; a workspace proves its own funding later. */
+function planIncludesModel(provider: ServerProvider): (slug: string) => boolean {
+  return (slug) => {
+    const model = modelsBySlug(provider.models).get(slug);
+    return (
+      model !== undefined &&
+      (provider.auth.fundingScope === "workspace"
+        ? model.funding !== "metered" && model.funding !== "unknown"
+        : (model.funding ?? provider.auth.funding) === "included")
+    );
+  };
+}
+
+/** Work that asked for a tier can also run on the models Auto does not pick by itself. */
+export const asksForTier = (constraints: AutoRoutingConstraints | undefined): boolean =>
+  constraints?.capabilityTier !== undefined || constraints?.minTier !== undefined;
+
+/** The model as the account lists it, or by its name alone. */
+export const listedModel = (provider: ServerProvider | undefined, slug: string) =>
+  (provider && modelsBySlug(provider.models).get(slug)) ?? { slug };
+
+const modelFamily = (provider: ServerProvider, slug: string) =>
+  quotaAwareAutoModelVersion(listedModel(provider, slug))?.family;
+
+/**
+ * Whether a model of the account carries on a chat saved on `saved`: that model, or another version
+ * of it once Auto offers the saved one there no more. A name Auto cannot place in a family
+ * continues only as itself.
+ */
+function continuesSavedModel(
+  provider: ServerProvider,
+  saved: ModelSelection,
+  ask: Pick<AutoContinuationAsk, "requiredOptions" | "routingConstraints">,
+): (model: string) => boolean {
+  const savedModel = canonicalModel(provider, saved.model);
+  const family = modelFamily(provider, savedModel);
+  const replaced =
+    family !== undefined &&
+    !resolveQuotaAwareAutoProfiles(
+      provider,
+      planIncludesModel(provider),
+      ask.requiredOptions,
+      asksForTier(ask.routingConstraints),
+    ).some((profile) => profile.model === savedModel);
+  return (model) => model === savedModel || (replaced && modelFamily(provider, model) === family);
+}
+
+/** What the next message of a started Auto chat needs from the account the chat stays on. */
+export interface AutoContinuationAsk {
+  /** The account rules of the chat; left out where the chat can still change them. */
+  readonly accepts?: ((provider: ServerProvider, profile: ModelSelection) => boolean) | undefined;
+  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  /** Options the message must run on. Without them the saved ones hold as far as the model has them. */
+  readonly requiredOptions?: ModelSelection["options"];
+  /** Prefers the saved options to the ones Auto would pick itself. */
+  readonly keepsOptions?: boolean | undefined;
+}
+
+export type AutoContinuation =
+  /** Nothing in the catalog rules it out. */
+  | { readonly kind: "allowed" }
+  | {
+      readonly kind: "refused";
+      readonly reason: "account" | "model" | "options" | "tier";
+      readonly detail: string;
+    };
+
+/** The order in which a chat goes on with the versions of its model. */
+const savedThenNewest = (
+  left: { readonly isSaved: boolean; readonly version: string },
+  right: { readonly isSaved: boolean; readonly version: string },
+) =>
+  Number(right.isSaved) - Number(left.isSaved) || compareModelVersions(right.version, left.version);
+
+/** The versions of `saved`'s model that its account lists. */
+function listedVersions(provider: ServerProvider, saved: ModelSelection) {
+  const savedModel = canonicalModel(provider, saved.model);
+  const family = modelFamily(provider, savedModel);
+  return provider.models
+    .flatMap((model) => {
+      const { slug } = model;
+      const isSaved = slug === savedModel;
+      const version = quotaAwareAutoModelVersion(model);
+      return isSaved || (family !== undefined && version?.family === family)
+        ? [{ model, slug, isSaved, version: version?.version ?? "" }]
+        : [];
+    })
+    .sort(savedThenNewest);
+}
+
+/** Options to ask a version for. The lowest `rank` comes first, also between accounts. */
+interface OptionChoice {
+  readonly options: ModelSelection["options"];
+  readonly rank: number;
+}
+
+/** What the versions can keep of the saved options. Another version is better than another effort. */
+function keptOptions(
+  versions: ReturnType<typeof listedVersions>,
+  saved: ModelSelection,
+): ReadonlyArray<OptionChoice> {
+  const catalogs = versions.map(({ model }) => model.capabilities?.optionDescriptors);
+  // A version that does not describe its options says nothing about which one is the effort.
+  const described = new Map(
+    catalogs.flatMap((descriptors) =>
+      (descriptors ?? []).map((option) => [option.id, isReasoningEffortOption(option)] as const),
+    ),
+  );
+  const isEffort = (id: string) => described.get(id) ?? REASONING_EFFORT_OPTION_IDS.includes(id);
+  const kept = new Map(
+    catalogs.flatMap((descriptors) => {
+      const options = acceptedOptionSelections(descriptors, saved.options);
+      if (!options?.length) return [];
+      const rank = options.some(({ id }) => isEffort(id)) ? 0 : 1;
+      return [[JSON.stringify(options), { options, rank }] as const];
+    }),
+  );
+  return [...kept.values()].sort((left, right) => left.rank - right.rank);
+}
+
+/** The options the next message can run on, best first; `undefined` leaves them to Auto. */
+function optionChoices(
+  versions: ReturnType<typeof listedVersions>,
+  saved: ModelSelection,
+  { requiredOptions, keepsOptions }: AutoContinuationAsk,
+): ReadonlyArray<OptionChoice> {
+  if (requiredOptions !== undefined) return [{ options: requiredOptions, rank: 0 }];
+  const kept = keptOptions(versions, saved);
+  return keepsOptions
+    ? [...kept, { options: undefined, rank: 1 }]
+    : [
+        { options: undefined, rank: 0 },
+        ...kept.map(({ options, rank }) => ({ options, rank: rank + 1 })),
+      ];
+}
+
+/** One way to go on with a started chat on its account. */
+export interface AutoContinuationWay {
+  readonly requiredOptions: ModelSelection["options"];
+  /** Whether a profile Auto offers for those options carries the chat on. */
+  readonly continues: (provider: ServerProvider, offered: ModelSelection) => boolean;
+}
+
+interface ContinuationWay extends AutoContinuationWay, Pick<OptionChoice, "rank"> {
+  /** The version it goes on with first. */
+  readonly next: ReturnType<typeof listedVersions>[number];
+  /** Whether the account's plan covers a version, or only its funding stops them all. */
+  readonly included: boolean;
+}
+
+/** The ways to go on with `saved` on its account by what that lists, best first. */
+function continuationWays(
+  provider: ServerProvider,
+  saved: ModelSelection,
+  ask: AutoContinuationAsk,
+): ReadonlyArray<ContinuationWay> {
+  const versions = listedVersions(provider, saved);
+  return optionChoices(versions, saved, ask)
+    .flatMap(({ options: requiredOptions, rank }) => {
+      const asked = { ...ask, requiredOptions };
+      const continues = continuesSavedModel(provider, saved, asked);
+      const firstOf = (includesModel: (slug: string) => boolean) => {
+        const offered = new Set(
+          offeredProfiles(provider, asked, includesModel).map(({ model }) => model),
+        );
+        return versions.find(({ slug }) => offered.has(slug) && continues(slug));
+      };
+      const covered = firstOf(planIncludesModel(provider));
+      const next = covered ?? firstOf(() => true);
+      if (next === undefined) return [];
+      return [
+        {
+          requiredOptions,
+          rank,
+          next,
+          included: covered !== undefined,
+          continues: ({ instanceId }: ServerProvider, offered: ModelSelection) =>
+            instanceId === saved.instanceId &&
+            offered.instanceId === saved.instanceId &&
+            continues(offered.model),
+        },
+      ];
+    })
+    .sort((left, right) => Number(right.included) - Number(left.included));
+}
+
+/** What the chat goes on with on its account when nothing but room and proof is missing. */
+function continuationProfile(
+  provider: ServerProvider,
+  saved: ModelSelection,
+  ask: AutoContinuationAsk,
+) {
+  const [way] = continuationWays(provider, saved, ask);
+  return way?.included ? { ...way.next, rank: way.rank } : null;
+}
+
+/**
+ * The ways to go on with `saved`, read from the very row an account is judged by: what it lists can
+ * change between two readings. No other account can go on with it.
+ */
+export const autoContinuationWays =
+  (saved: ModelSelection, ask: AutoContinuationAsk) =>
+  (provider: ServerProvider): ReadonlyArray<AutoContinuationWay> =>
+    provider.instanceId === saved.instanceId ? continuationWays(provider, saved, ask) : [];
+
+const reachesTier = (
+  provider: ServerProvider,
+  slug: string,
+  constraints: AutoRoutingConstraints | undefined,
+) => quotaAwareAutoTierDistance(listedModel(provider, slug), constraints) !== null;
+
+/** Whether the rules and the tier of the work let it run on `profile`. */
+export const allowsProfile = (
+  { accepts, routingConstraints }: Pick<AutoContinuationAsk, "accepts" | "routingConstraints">,
+  provider: ServerProvider,
+  profile: ModelSelection,
+) =>
+  (accepts?.(provider, profile) ?? true) &&
+  reachesTier(provider, profile.model, routingConstraints);
+
+function offeredProfiles(
+  provider: ServerProvider,
+  ask: Pick<AutoContinuationAsk, "accepts" | "requiredOptions" | "routingConstraints">,
+  includesModel: (slug: string) => boolean,
+): ModelSelection[] {
+  return resolveQuotaAwareAutoProfiles(
+    provider,
+    includesModel,
+    ask.requiredOptions,
+    asksForTier(ask.routingConstraints),
+  ).filter((profile) => allowsProfile(ask, provider, profile));
+}
+
+const MODELS_NAMED_IN_REFUSAL = 3;
+
+/**
+ * Whether Auto can continue a chat saved on `saved` on that account, judged by what the account
+ * lists: its room, funding and rank change by the minute, and the router reports those.
+ */
+export function judgeAutoContinuation(
+  provider: ServerProvider | undefined,
+  saved: ModelSelection,
+  ask: AutoContinuationAsk = {},
+): AutoContinuation {
+  if (!provider?.models.length || continuationWays(provider, saved, ask).length > 0)
+    return { kind: "allowed" };
+
+  const account = provider.instanceId;
+  const nameOf = (slug: string) => autoDiagnosticModel(provider, slug);
+  const model = nameOf(canonicalModel(provider, saved.model)) ?? "the chosen model";
+  const versions = listedVersions(provider, saved);
+  const minTier = ask.routingConstraints?.minTier;
+  if (
+    minTier !== undefined &&
+    versions.length > 0 &&
+    !versions.some(({ slug }) => reachesTier(provider, slug, ask.routingConstraints))
+  )
+    return {
+      kind: "refused",
+      reason: "tier",
+      detail: `Auto cannot continue this chat with ${model} on ${account}, because its work asked for at least the ${minTier} tier. Choose a model of that tier, or use this chat without Auto.`,
+    };
+  const anyOptions = { ...ask, requiredOptions: undefined };
+  if (continuationWays(provider, saved, anyOptions).length > 0)
+    return {
+      kind: "refused",
+      reason: "options",
+      detail: `Auto cannot run ${model} on ${account} with the options asked for. Choose other options, or use this chat without Auto.`,
+    };
+  if (continuationWays(provider, saved, { ...anyOptions, accepts: undefined }).length > 0)
+    return {
+      kind: "refused",
+      reason: "account",
+      detail: `Auto cannot continue this chat on ${account}, because that account does not support how this chat runs. Choose another account, or use this chat without Auto.`,
+    };
+  const offered = [
+    ...new Set(
+      offeredProfiles(provider, anyOptions, planIncludesModel(provider)).map(
+        (profile) => profile.model,
+      ),
+    ),
+  ];
+  const named = offered.flatMap((slug) => nameOf(slug) ?? []).slice(0, MODELS_NAMED_IN_REFUSAL);
+  const others = named.length === 0 ? "other models" : " and others";
+  return {
+    kind: "refused",
+    reason: "model",
+    detail:
+      offered.length === 0
+        ? `Auto offers no model on ${account} that can continue this chat. Choose another account, or use this chat without Auto.`
+        : `Auto offers ${named.join(", ")}${named.length < offered.length ? others : ""} on ${account}, but not ${model} or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+  };
+}
+
+/** Whether the account lists `saved`'s model no more, which leaves Auto nothing to check room for. */
+const droppedModel = (provider: ServerProvider, saved: ModelSelection) =>
+  selectableModel(provider, saved.model) === null;
+
+/** What the chat goes on with on each account that has it, best first, grouped by what is equal. */
+function continuationsElsewhere(
+  accounts: ReadonlyArray<ServerProvider>,
+  saved: ModelSelection,
+  ask: AutoContinuationAsk,
+) {
+  const ranked = accounts
+    .flatMap((provider) => {
+      const { instanceId } = provider;
+      const next = continuationProfile(provider, { ...saved, instanceId }, ask);
+      return next === null ? [] : [{ ...next, instanceId }];
+    })
+    .sort((left, right) => left.rank - right.rank || savedThenNewest(left, right));
+  return Map.groupBy(ranked, ({ rank, slug }) => `${rank} ${slug}`).values();
 }
 
 type LimitFailoverInput = AccountRoutingContext &
@@ -1869,6 +2191,7 @@ function searchLimitFailover(
     providers: providers.filter((provider) => supportsRuntimeMode(provider, context.runtimeMode)),
   };
   const original = canonicalModel(current, input.selection.model);
+  const family = modelFamily(current, original);
   const named = input.recheck !== undefined && input.recheck.autoRunId === undefined;
   const alternatives = named
     ? []
@@ -1896,8 +2219,18 @@ function searchLimitFailover(
       (account) => (!sameModel && !input.recheck) || account.instanceId !== current.instanceId,
     );
     if (!target) continue;
+    const account = input.providers.find(({ instanceId }) => instanceId === target.instanceId);
+    const sameFamily =
+      sameModel ||
+      (family !== undefined && account && modelFamily(account, target.model) === family);
     const selection = {
-      ...selectionForAccount(input.providers, target, profile.options),
+      // Auto chooses the version there next, so it decides which options that one takes.
+      ...(named
+        ? selectionForAccount(input.providers, target, profile.options)
+        : withModelSelectionOptions(
+            { instanceId: target.instanceId, model: target.model },
+            sameFamily ? input.selection.options : profile.options,
+          )),
       quotaAwareAuto: true as const,
     };
     if (target.onCredits) {
@@ -2091,9 +2424,8 @@ export function scheduledFallbackFailoverTarget(
       const targetProvider = input.providers.find(
         (candidate) => candidate.instanceId === account.instanceId,
       );
-      const targetDescriptors = targetProvider?.models.find(
-        (candidate) => candidate.slug === account.model,
-      )?.capabilities?.optionDescriptors;
+      const targetDescriptors = modelsBySlug(targetProvider?.models ?? []).get(account.model)
+        ?.capabilities?.optionDescriptors;
       const routedBase = pinnedModelSelection({
         ...fallback,
         instanceId: account.instanceId,
@@ -2176,6 +2508,8 @@ export function nextScheduledFallbackFailoverRoomAt(
 }
 
 interface StartedAutoInput extends LaunchInput {
+  /** Whether Auto can go on with the chat on that model of the account. */
+  readonly continues?: (instanceId: ProviderInstanceId, model: string) => boolean;
   readonly acceptsRecovery?: (
     context: AccountRoutingContext,
     instanceId: ProviderInstanceId,
@@ -2187,6 +2521,8 @@ export type StartedAutoRoute =
   | { readonly kind: "unavailable" }
   | { readonly kind: "stay"; readonly selection: ModelSelection }
   | { readonly kind: "same_provider"; readonly selection: ModelSelection }
+  /** Its account has room for Auto, but only for models that cannot go on with the chat. */
+  | { readonly kind: "dropped" }
   | {
       readonly kind: "reroute";
       /** What the chat's own task asked Auto for. */
@@ -2207,10 +2543,13 @@ export function startedAutoRoute(
   const admission = automaticAccountEligibility(current, { ...input, model: owner.model });
   const acceptsRecovery = (instanceId: ProviderInstanceId, model: string) =>
     input.acceptsRecovery?.(input, instanceId, model) ?? true;
+  const continues = (instanceId: ProviderInstanceId, model: string) =>
+    input.continues?.(instanceId, model) ?? true;
   const canStay =
     admission.kind === "eligible" &&
     !admission.onCredits &&
-    pendingSignIns(input, current.instanceId).length === 0;
+    pendingSignIns(input, current.instanceId).length === 0 &&
+    continues(current.instanceId, admission.model);
   if (canStay && acceptsRecovery(current.instanceId, admission.model)) {
     return { kind: "stay", selection: owner };
   }
@@ -2226,12 +2565,15 @@ export function startedAutoRoute(
       account.instanceId !== current.instanceId &&
       !account.onCredits &&
       pendingSignIns(input, account.instanceId).length === 0 &&
+      continues(account.instanceId, account.model) &&
       acceptsRecovery(account.instanceId, account.model),
   );
   if (target !== undefined) {
+    // Auto chooses the version there next, so it decides which of these options that one takes.
+    const { instanceId, model } = target;
     return {
       kind: "same_provider",
-      selection: selectionForAccount(input.providers, target, owner.options),
+      selection: withModelSelectionOptions({ instanceId, model }, owner.options),
     };
   }
   // If only scarcity ruled the owner out, preserve the guard's deferral so workers retry.
@@ -2270,8 +2612,7 @@ function fallbackLaunch(
     const model = runnableModel(provider, { ...input, model: fallback.model });
     if (model === null || accountLimitEnd(provider, input, model) !== null) continue;
     const base = { ...fallback, instanceId: provider.instanceId, model };
-    const descriptors = provider.models.find((entry) => entry.slug === model)?.capabilities
-      ?.optionDescriptors;
+    const descriptors = modelsBySlug(provider.models).get(model)?.capabilities?.optionDescriptors;
     return withModelSelectionOptions(base, acceptedOptionSelections(descriptors, fallback.options));
   }
   return null;
@@ -2931,8 +3272,30 @@ export class AccountRouting extends Context.Service<
      * can move to another account of the same provider, or needs Auto to re-route it elsewhere.
      */
     readonly routeStartedAuto?: (
-      input: StartedAutoInput & CreditRequest,
+      input: StartedAutoInput &
+        CreditRequest & {
+          /** What the message needs of the account and the version it continues on. */
+          readonly ask?: AutoContinuationAsk;
+          /**
+           * No route proved the saved model on its account, so Auto must offer it there. Otherwise
+           * the chat keeps it for as long as the account lists it.
+           */
+          readonly unproven?: boolean | undefined;
+          /** Starts no provider to read what accounts list in the chat's folder, as for a check. */
+          readonly cachedModelsOnly?: boolean | undefined;
+          /** The run whose routing constraints the message carries on, unless `ask` names some. */
+          readonly autoRunId?: RunId | undefined;
+        },
     ) => Effect.Effect<StartedAutoRoute>;
+    /**
+     * Whether Auto can continue a started chat on the account and model of `selection`, from what
+     * that account lists in the chat's folder. `cachedOnly` starts no provider to read that.
+     */
+    readonly autoContinuation: (
+      input: Pick<LaunchInput, "selection" | "projectId" | "cwd"> &
+        CreditRequest &
+        AutoContinuationAsk & { readonly cachedOnly: boolean },
+    ) => Effect.Effect<AutoContinuation>;
     /**
      * `usageBlock` for a scheduled occurrence. The usage of each account in the way is read again
      * first, at most once an hour per account, and a reading that shows room lifts its recorded
@@ -3169,6 +3532,20 @@ export const layer = Layer.effect(
     const projectStore = Option.getOrUndefined(
       yield* Effect.serviceOption(ProjectStore.ProjectStoreV2),
     );
+    /** The account with the models it lists in this folder; null when nothing could read them. */
+    const folderAccount = Effect.fnUntraced(function* (
+      provider: ServerProvider,
+      cwd: string | null,
+      cachedOnly: boolean,
+    ) {
+      const read = providerRegistry.autoWorkspaceModels;
+      if (read === undefined) return provider;
+      const recent = yield* read({ provider, cwd, cachedOnly: true });
+      const models =
+        recent === null && !cachedOnly ? yield* read({ provider, cwd, cachedOnly }) : recent;
+      if (models === undefined) return provider;
+      return models === null ? null : { ...provider, models };
+    });
     const resolveCwd = Effect.fnUntraced(function* (input: {
       readonly cwd?: string | null | undefined;
       readonly projectId: ProjectId;
@@ -3240,7 +3617,7 @@ export const layer = Layer.effect(
             automatic,
           });
           if (model === null) continue;
-          const modelFunding = provider.models.find((entry) => entry.slug === model)?.funding;
+          const modelFunding = modelsBySlug(provider.models).get(model)?.funding;
           if (modelFunding === "metered" || modelFunding === "unknown") continue;
           const limitInput: LimitInput = {
             settings: input.settings,
@@ -3770,33 +4147,36 @@ export const layer = Layer.effect(
             : [];
         });
         const catalog = (provider: ServerProvider) => {
-          const bySlug = new Map(provider.models.map((model) => [model.slug, model]));
-          const allowed = (slug: string) => {
-            const model = bySlug.get(slug);
-            return (
-              !!model &&
-              (provider.auth.fundingScope === "workspace"
-                ? model.funding !== "metered" && model.funding !== "unknown"
-                : (model.funding ?? provider.auth.funding) === "included")
-            );
-          };
+          const bySlug = modelsBySlug(provider.models);
+          const allowed = planIncludesModel(provider);
           const models = new Set<string>();
           const groups: ModelSelection[][] = [];
           const addProfiles = (
             options: ModelSelection["options"],
-            accepts?: typeof input.acceptsSelection,
+            accepts: (profile: ModelSelection) => boolean = () => true,
           ) => {
             const profiles = resolveQuotaAwareAutoProfiles(
               provider,
               allowed,
               options,
               input.includeTierAlternatives,
-            ).filter((profile) => !accepts || accepts(provider, profile));
+            ).filter(accepts);
             if (profiles.length) groups.push(profiles);
             for (const profile of profiles) models.add(profile.model);
             return profiles[0];
           };
-          const required = addProfiles(input.requiredOptions, input.acceptsSelection);
+          const asks: ReadonlyArray<AutoContinuationWay> = input.continuation?.(provider) ?? [
+            { requiredOptions: input.requiredOptions, continues: () => true },
+          ];
+          const [required] = asks.flatMap(
+            ({ requiredOptions, continues }) =>
+              addProfiles(
+                requiredOptions,
+                (profile) =>
+                  (input.acceptsSelection?.(provider, profile) ?? true) &&
+                  continues(provider, profile),
+              ) ?? [],
+          );
           const standard = input.seats.length ? addProfiles([]) : undefined;
           const base = standard ?? required;
           const named = new Set<string>();
@@ -3821,11 +4201,9 @@ export const layer = Layer.effect(
                 target.options,
               );
               addProfiles(targetOptions);
-              if (input.requiredOptions?.length) {
-                const requiredOptions = withLegacyThinkingLevelOption(
-                  providerOptionIds,
-                  input.requiredOptions,
-                );
+              for (const { requiredOptions: asked } of asks) {
+                if (!asked?.length) continue;
+                const requiredOptions = withLegacyThinkingLevelOption(providerOptionIds, asked);
                 addProfiles([
                   ...new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o])).values(),
                 ]);
@@ -3834,12 +4212,13 @@ export const layer = Layer.effect(
           }
           return { provider, base, models, groups, named, bySlug };
         };
-        const configured = (provider: ServerProvider) =>
-          !isPayPerUseAccount(provider) &&
+        const permitted = (provider: ServerProvider) =>
           input.registered.has(provider.instanceId) &&
           (input.acceptsAccount?.(provider) ?? true) &&
           resolveProjectProviderInstanceEnabled(settings, input.projectId, provider.instanceId) &&
           (!input.background || isProviderInstanceBackgroundAllowed(settings, provider.instanceId));
+        const configured = (provider: ServerProvider) =>
+          !isPayPerUseAccount(provider) && permitted(provider);
         const local = (provider: ServerProvider) =>
           configured(provider) && isAccountReady(provider);
         const unverifiedCatalogs = new Set<ProviderInstanceId>();
@@ -3929,7 +4308,8 @@ export const layer = Layer.effect(
             kept.push(provider);
             continue;
           }
-          const paid = isPayPerUseAccount(provider);
+          const paid =
+            isPayPerUseAccount(provider) && permitted(provider) && isAccountReady(provider);
           dropped.push({
             instanceId: provider.instanceId,
             model: null,
@@ -4597,37 +4977,35 @@ export const layer = Layer.effect(
           ),
       ),
       routeStartedAuto: Effect.fn("AccountRouting.routeStartedAuto")(
-        function* (input) {
+        function* ({ ask: asked, autoRunId, unproven, cachedModelsOnly = false, ...input }) {
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
-          const providers = providersForBilling(
-            yield* providerRegistry.getProviders,
-            input.planOnly,
-          );
+          const listed = providersForBilling(yield* providerRegistry.getProviders, input.planOnly);
+          const saved = input.selection;
+          const owner = listed.find((p) => p.instanceId === saved.instanceId);
           const nowMs = DateTime.toEpochMillis(now);
-          const recordedLimits = yield* readLimits(now, providers);
-          const creditAccess = yield* readCreditAccess(
-            settings,
-            providers,
-            input.requesterThreadId,
-          );
+          const recordedLimits = yield* readLimits(now, listed);
+          const creditAccess = yield* readCreditAccess(settings, listed, input.requesterThreadId);
           const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
             ...input,
             settings,
-            providers,
+            providers: listed,
             nowMs,
             mode: "loaded",
             automatic: true,
           });
           const readLaunch = Effect.fnUntraced(function* (
+            providers: ReadonlyArray<ServerProvider>,
             candidates: ReadonlyArray<ServerProvider>,
+            model: string,
           ) {
+            const selection = { ...saved, model };
             const workspaceFundingByModel = yield* resolveWorkspaceFundingForSelection(
               {
                 cwd: input.cwd,
                 requesterThreadId: input.requesterThreadId,
                 projectId: input.projectId,
-                selection: input.selection,
+                selection,
                 providers: candidates,
                 settings,
                 recordedLimits,
@@ -4641,6 +5019,7 @@ export const layer = Layer.effect(
             );
             return {
               ...input,
+              selection,
               settings,
               providers,
               recordedLimits,
@@ -4650,28 +5029,94 @@ export const layer = Layer.effect(
               ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
             };
           });
-          const owner = providers.find((p) => p.instanceId === input.selection.instanceId);
-          // Every message of an Auto chat comes here: check the other accounts only when its own
-          // cannot take it. A recovery guard can prefer another account, so it needs them all.
-          const ownerLaunch =
-            owner === undefined || input.acceptsRecovery !== undefined
-              ? undefined
-              : yield* readLaunch([owner]);
-          const launch =
-            ownerLaunch !== undefined && startedAutoRoute(ownerLaunch).kind === "stay"
-              ? ownerLaunch
-              : yield* readLaunch(providers);
-          const initial = startedAutoRoute(launch);
-          const activeRuns =
-            initial.kind === "same_provider" && owner
-              ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, owner.driver)
+          const staysOn = Effect.fnUntraced(function* (own: ServerProvider, model: string) {
+            const providers = listed.map((provider) => (provider === owner ? own : provider));
+            // Every message of an Auto chat comes here: check the other accounts only when its own
+            // cannot take it. A recovery guard compares them, so it needs them all.
+            const { acceptsRecovery } = input;
+            const launch = yield* readLaunch(providers, acceptsRecovery ? providers : [own], model);
+            const route = startedAutoRoute({
+              ...launch,
+              continues: (instanceId) => instanceId === own.instanceId,
+            });
+            return route.kind === "stay"
+              ? { route, accepted: acceptsRecovery?.(launch, own.instanceId, model) ?? true }
               : null;
-          const route = activeRuns?.size ? startedAutoRoute({ ...launch, activeRuns }) : initial;
-          if (route.kind !== "reroute" || input.requesterThreadId === undefined) return route;
-          const routingConstraints = yield* projections.getAutoRoutingConstraints(
-            input.requesterThreadId,
-          );
-          return { ...route, ...(routingConstraints && { routingConstraints }) };
+          });
+          const proven = unproven !== true;
+          const listsSaved = owner !== undefined && proven && !droppedModel(owner, saved);
+          const kept = listsSaved ? yield* staysOn(owner, saved.model) : null;
+          if (kept?.accepted) return kept.route;
+          const routingConstraints =
+            asked?.routingConstraints !== undefined || input.requesterThreadId === undefined
+              ? asked?.routingConstraints
+              : yield* projections.getAutoRoutingConstraints(input.requesterThreadId, autoRunId);
+          const reroute: StartedAutoRoute = {
+            kind: "reroute",
+            ...(routingConstraints && { routingConstraints }),
+          };
+          if (owner === undefined) return reroute;
+          const ask = { ...asked, routingConstraints };
+          const cwd = yield* resolveCwd(input);
+          // A check starts no provider: where nothing has read the folder yet, it goes by the account's list.
+          const inFolder = (provider: ServerProvider) =>
+            Effect.map(
+              folderAccount(provider, cwd, cachedModelsOnly),
+              (row) => row ?? (cachedModelsOnly ? provider : null),
+            );
+          // What no Auto chat can run on is not read: it is left whatever it lists here.
+          const canRun = (provider: ServerProvider, background: boolean) =>
+            !isPayPerUseAccount(provider) &&
+            canAccountRun(provider, settings, input.projectId, { background });
+          const read = canRun(owner, isBackgroundContext(input)) ? yield* inFolder(owner) : owner;
+          const own = read ?? owner;
+          const keepsSaved = proven && !droppedModel(own, saved);
+          const ownModel = keepsSaved ? saved.model : continuationProfile(own, saved, ask)?.slug;
+          const stays =
+            listsSaved && own === owner
+              ? kept
+              : ownModel === undefined
+                ? null
+                : yield* staysOn(own, ownModel);
+          // Nothing shows that an unread folder has the model, so an account that does goes first.
+          if (stays?.accepted && read !== null) return stays.route;
+          const siblings = yield* Effect.forEach(
+            listed.filter(
+              (provider) =>
+                provider !== owner &&
+                provider.driver === owner.driver &&
+                // The rule `startedAutoRoute` moves a chat by.
+                canRun(provider, true),
+            ),
+            inFolder,
+            { concurrency: 4 },
+          ).pipe(Effect.map((rows) => rows.filter((row) => row !== null)));
+          const seen = new Map([own, ...siblings].map((row) => [row.instanceId, row]));
+          const providers = listed.map((provider) => seen.get(provider.instanceId) ?? provider);
+          for (const equals of continuationsElsewhere(siblings, saved, ask)) {
+            const { slug: model } = equals[0]!;
+            const accounts = new Set(equals.map(({ instanceId }) => instanceId));
+            const launch = {
+              ...(yield* readLaunch(providers, providers, model)),
+              continues: (instanceId: ProviderInstanceId, candidate: string) =>
+                accounts.has(instanceId) && candidate === model,
+            };
+            const initial = startedAutoRoute(launch);
+            if (initial.kind !== "same_provider") continue;
+            const activeRuns = yield* readActiveRunCounts(
+              projections.getRunsUnderwayOn,
+              providers,
+              owner.driver,
+            );
+            return activeRuns.size ? startedAutoRoute({ ...launch, activeRuns }) : initial;
+          }
+          if (stays) return stays.route;
+          // An account Auto can use says why the chat cannot go on there, instead of switching it.
+          if (ownModel === undefined)
+            for (const { model } of offeredProfiles(own, ask, planIncludesModel(own)))
+              if ((yield* staysOn(own, model)) !== null)
+                return { kind: "dropped" } satisfies StartedAutoRoute;
+          return reroute;
         },
         (effect) =>
           effect.pipe(
@@ -4684,6 +5129,26 @@ export const layer = Layer.effect(
             ),
           ),
       ),
+      autoContinuation: Effect.fn("AccountRouting.autoContinuation")(function* ({
+        selection,
+        projectId,
+        cwd,
+        requesterThreadId,
+        cachedOnly,
+        ...ask
+      }) {
+        const provider = (yield* providerRegistry.getProviders).find(
+          (candidate) => candidate.instanceId === selection.instanceId,
+        );
+        const account =
+          provider &&
+          (yield* folderAccount(
+            provider,
+            yield* resolveCwd({ cwd, projectId, requesterThreadId }),
+            cachedOnly,
+          ));
+        return judgeAutoContinuation(account ?? undefined, selection, ask);
+      }),
       workspaceFundingForThreads: Effect.fn("AccountRouting.workspaceFundingForThreads")(
         function* (input) {
           const result = new Map<

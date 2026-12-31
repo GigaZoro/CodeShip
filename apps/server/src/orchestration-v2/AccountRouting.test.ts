@@ -46,6 +46,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
+import type { ServerProviderModel } from "@t3tools/contracts/provider";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
@@ -61,10 +62,14 @@ import {
 import {
   type AccountEligibility,
   type AccountRoutingContext,
+  type AutoContinuation,
+  type AutoContinuationAsk,
   accountsWithRoom,
+  autoContinuationWays,
   autoLimitFailoverTarget,
   automaticAccountEligibility,
   failoverLimitedLaunch,
+  judgeAutoContinuation,
   limitReach,
   type LimitReach,
   nextAccountRoomAt,
@@ -685,6 +690,11 @@ describe("pay-per-use account priority", () => {
             ),
           ),
         );
+      // An account that could not run anyway is not left out because it charges per use.
+      for (const off of [{ enabled: false }, { auth: { status: "unauthenticated" as const } }])
+        assert.deepEqual((yield* runWith([{ ...paid, ...off }])).dropped, [
+          { instanceId: primary, reason: "not_eligible", fundingSource: "none", model: null },
+        ]);
       const paidOnly = yield* runWith([paid]);
       assert.deepEqual(paidOnly.selections, []);
       assert.isFalse(paidOnly.executableInstanceIds.has(primary));
@@ -6613,13 +6623,18 @@ describe("soft-drain avoidance and headroom spreading", () => {
                   ),
               }),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
+                autoWorkspaceModels: () => Effect.undefined,
                 // Started Auto routes move only to accounts with verified plan funding.
                 getProviders: Effect.succeed(
                   [
                     withUsage(primary, [session(20)]),
                     withUsage(second, [session(24)]),
                     withUsage(third, [session(100)]),
-                  ].map((p) => ({ ...p, auth: { ...p.auth, funding: "included" as const } })),
+                  ].map((p) => ({
+                    ...p,
+                    auth: { ...p.auth, funding: "included" as const },
+                    models: autoOpusModels,
+                  })),
                 ),
               }),
             ),
@@ -7459,6 +7474,905 @@ describe("Operator Quota Firewall (allowBackground: false)", () => {
   );
 });
 
+describe("autoContinuationWays (AB#21592)", () => {
+  const [opus] = autoOpusModels;
+  const listing = (driver: string, ...slugs: ReadonlyArray<string>) =>
+    provider(primary, {
+      driver: ProviderDriverKind.make(driver),
+      auth: { status: "authenticated", funding: "included" },
+      models: slugs.map((slug) => ({ ...opus!, slug, name: slug })),
+    });
+  const on = (model: string, instanceId = primary) => ({ instanceId, model });
+
+  it.each([
+    {
+      what: "the saved model itself",
+      account: listing("claudeAgent", "claude-opus-5-5"),
+      saved: on("claude-opus-5-5"),
+      offered: on("claude-opus-5-5"),
+      continues: true,
+    },
+    {
+      what: "a newer version that Auto offers instead",
+      account: listing("claudeAgent", "claude-opus-5-6", "claude-opus-5-5"),
+      saved: on("claude-opus-5-5"),
+      offered: on("claude-opus-5-6"),
+      continues: true,
+    },
+    {
+      what: "the version left once the account dropped the saved one",
+      account: listing("claudeAgent", "claude-opus-5-5"),
+      saved: on("claude-opus-5-6"),
+      offered: on("claude-opus-5-5"),
+      continues: true,
+    },
+    {
+      what: "a newer version on another account",
+      account: listing("claudeAgent", "claude-opus-5-6"),
+      saved: on("claude-opus-5-5", second),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+    {
+      what: "another family",
+      account: listing("claudeAgent", "claude-opus-5-6", "claude-sonnet-5-5"),
+      saved: on("claude-sonnet-5-5"),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+    {
+      what: "a saved name of no known family",
+      account: listing("claudeAgent", "claude-opus-5-6", "opus-next"),
+      saved: on("opus-next"),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+    {
+      what: "another version while Auto still offers the saved one",
+      account: listing("cursor", "claude-opus-5-6", "claude-opus-5-5"),
+      saved: on("claude-opus-5-5"),
+      offered: on("claude-opus-5-6"),
+      continues: false,
+    },
+  ])("$what: $continues", ({ account, saved, offered, continues }) => {
+    assert.equal(
+      autoContinuationWays(saved, {})(account).some((way) => way.continues(account, offered)),
+      continues,
+    );
+  });
+});
+
+describe("judgeAutoContinuation (AB#21592)", () => {
+  const claudeDriver = ProviderDriverKind.make("claudeAgent");
+  const opus = "claude-opus-5-6";
+  const older = "claude-opus-5-5";
+  const sonnet = "claude-sonnet-5-5";
+  const effort = (...ids: ReadonlyArray<string>) => ({
+    optionDescriptors: [
+      {
+        id: "effort",
+        label: "Effort",
+        type: "select" as const,
+        options: ids.map((id) => ({ id, label: id })),
+      },
+    ],
+  });
+  const withFastMode = (...ids: ReadonlyArray<string>) => ({
+    optionDescriptors: [
+      ...effort(...ids).optionDescriptors,
+      { id: "fastMode", label: "Fast mode", type: "boolean" as const },
+    ],
+  });
+  const listing = (
+    models: ReadonlyArray<string | Partial<ServerProviderModel>>,
+    auth: ServerProvider["auth"] = { status: "authenticated", funding: "included" },
+  ) =>
+    provider(primary, {
+      driver: claudeDriver,
+      auth,
+      models: models.map((model) => ({
+        slug: "",
+        name: "",
+        isCustom: false,
+        capabilities: effort("high", "xhigh"),
+        ...(typeof model === "string" ? { slug: model } : model),
+      })),
+    });
+  const high = [{ id: "effort", value: "high" }];
+  const fast = [...high, { id: "fastMode", value: true }];
+  const on = (model: string, options?: ModelSelection["options"]): ModelSelection => ({
+    instanceId: primary,
+    model,
+    ...(options ? { options } : {}),
+  });
+  const useAnother = "Choose a model Auto offers there, or use this chat without Auto.";
+
+  it.each<{
+    readonly what: string;
+    readonly account: ServerProvider | undefined;
+    readonly saved: ModelSelection;
+    readonly ask?: AutoContinuationAsk;
+    readonly verdict: AutoContinuation;
+  }>([
+    {
+      what: "a newer version, on the options Auto picks",
+      account: listing([opus, older]),
+      saved: on(older, high),
+      verdict: { kind: "allowed" },
+    },
+    {
+      what: "a newer version Auto runs only on the saved effort",
+      account: listing([{ slug: opus, capabilities: effort("high") }]),
+      saved: on(older, high),
+      verdict: { kind: "allowed" },
+    },
+    {
+      what: "an account whose models are unknown",
+      account: listing([]),
+      saved: on(older, high),
+      ask: { keepsOptions: true },
+      verdict: { kind: "allowed" },
+    },
+    {
+      what: "a model only its funding could stop, which the router reports",
+      account: listing([opus], { status: "authenticated", funding: "unknown" }),
+      saved: on(older),
+      verdict: { kind: "allowed" },
+    },
+    {
+      what: "a tier the chat's work asked for",
+      account: listing([opus, sonnet]),
+      saved: on(sonnet),
+      ask: { routingConstraints: { minTier: "standard" } },
+      verdict: { kind: "allowed" },
+    },
+    {
+      what: "a model below the tier the chat's work asked for",
+      account: listing([opus, sonnet]),
+      saved: on(sonnet),
+      ask: { routingConstraints: { minTier: "frontier" } },
+      verdict: {
+        kind: "refused",
+        reason: "tier",
+        detail: `Auto cannot continue this chat with ${sonnet} on ${primary}, because its work asked for at least the frontier tier. Choose a model of that tier, or use this chat without Auto.`,
+      },
+    },
+    {
+      what: "options the message asked for and the model lacks",
+      account: listing([opus]),
+      saved: on(opus),
+      ask: { requiredOptions: fast },
+      verdict: {
+        kind: "refused",
+        reason: "options",
+        detail: `Auto cannot run ${opus} on ${primary} with the options asked for. Choose other options, or use this chat without Auto.`,
+      },
+    },
+    {
+      what: "an account the chat's rules exclude",
+      account: listing([opus]),
+      saved: on(opus),
+      ask: { accepts: () => false },
+      verdict: {
+        kind: "refused",
+        reason: "account",
+        detail: `Auto cannot continue this chat on ${primary}, because that account does not support how this chat runs. Choose another account, or use this chat without Auto.`,
+      },
+    },
+    {
+      what: "a family Auto does not offer",
+      account: listing([opus, sonnet]),
+      saved: on(sonnet),
+      verdict: {
+        kind: "refused",
+        reason: "model",
+        detail: `Auto offers ${opus} on ${primary}, but not ${sonnet} or another version of it. ${useAnother}`,
+      },
+    },
+    {
+      what: "a private name",
+      account: listing([opus, { slug: "example@example.test", isCustom: true }]),
+      saved: on("example@example.test"),
+      verdict: {
+        kind: "refused",
+        reason: "model",
+        detail: `Auto offers ${opus} on ${primary}, but not the chosen model or another version of it. ${useAnother}`,
+      },
+    },
+    {
+      what: "a private name among those Auto offers, of more than it lists",
+      account: {
+        ...listing([
+          { slug: "example@example.test", isCustom: true },
+          "one-model",
+          "two-model",
+          "three-model",
+          "four-model",
+        ]),
+        driver: ProviderDriverKind.make("cursor"),
+      },
+      saved: on("gone-model"),
+      verdict: {
+        kind: "refused",
+        reason: "model",
+        detail: `Auto offers one-model, two-model, three-model and others on ${primary}, but not the chosen model or another version of it. ${useAnother}`,
+      },
+    },
+    {
+      what: "an account that offers Auto nothing",
+      account: listing([sonnet]),
+      saved: on(sonnet),
+      verdict: {
+        kind: "refused",
+        reason: "model",
+        detail: `Auto offers no model on ${primary} that can continue this chat. Choose another account, or use this chat without Auto.`,
+      },
+    },
+  ])("$what: $verdict.kind", ({ account, saved, ask, verdict }) => {
+    assert.deepEqual(judgeAutoContinuation(account, saved, ask), verdict);
+  });
+
+  it.each<{
+    readonly what: string;
+    readonly account: ServerProvider;
+    readonly saved: ModelSelection;
+    readonly ask?: AutoContinuationAsk;
+    readonly options: ReadonlyArray<ModelSelection["options"]>;
+  }>([
+    {
+      what: "what Auto picks, then the saved options",
+      account: listing([opus]),
+      saved: on(older, high),
+      options: [undefined, high],
+    },
+    {
+      what: "the saved options of a held route, then what Auto picks",
+      account: listing([opus]),
+      saved: on(older, high),
+      ask: { keepsOptions: true },
+      options: [high, undefined],
+    },
+    {
+      what: "the saved options the newer version still has",
+      account: listing([opus]),
+      saved: on(older, fast),
+      ask: { keepsOptions: true },
+      options: [high, undefined],
+    },
+    {
+      what: "the saved effort before another saved option",
+      account: listing([
+        { slug: "claude-opus-5-4", capabilities: withFastMode("xhigh") },
+        { slug: opus, capabilities: effort("high") },
+      ]),
+      saved: on("claude-opus-5-4", fast),
+      ask: { keepsOptions: true },
+      options: [high, [{ id: "fastMode", value: true }], undefined],
+    },
+    {
+      what: "the saved effort, though one version does not describe its options",
+      account: listing([
+        { slug: "claude-opus-5-7", capabilities: withFastMode("xhigh") },
+        { slug: opus, capabilities: withFastMode("high") },
+        { slug: older, capabilities: null },
+      ]),
+      saved: on("claude-opus-5-7", fast),
+      ask: { keepsOptions: true },
+      options: [fast, [{ id: "fastMode", value: true }], undefined],
+    },
+    {
+      what: "only the saved effort, when Auto has no other for that model",
+      account: listing([{ slug: opus, capabilities: effort("high") }]),
+      saved: on(older, high),
+      options: [high],
+    },
+    {
+      what: "only the options the message asked for",
+      account: listing([opus]),
+      saved: on(older, fast),
+      ask: { requiredOptions: high, keepsOptions: true },
+      options: [high],
+    },
+  ])("goes on with $what", ({ account, saved, ask = {}, options }) => {
+    assert.deepEqual(
+      autoContinuationWays(saved, ask)(account).map((way) => way.requiredOptions),
+      options,
+    );
+  });
+
+  /** Models that count how often something looks at what they are called. */
+  const countedModels = (family: string, count: number) => {
+    let reads = 0;
+    const read = (value: string) => {
+      reads += 1;
+      return value;
+    };
+    const models = Array.from({ length: count }, (_, minor) => ({
+      ...listing([opus]).models[0]!,
+      get slug() {
+        return read(`${family}-${minor}`);
+      },
+      get name() {
+        return read(`${family}-${minor}`);
+      },
+    }));
+    return { models, readsPerModel: () => reads / count };
+  };
+
+  it("reads each model an account lists a fixed number of times", () => {
+    const readsPerModel = (count: number) => {
+      const { models, readsPerModel: result } = countedModels("claude-opus-5", count);
+      judgeAutoContinuation({ ...listing([]), models }, on("claude-opus-4-1", high), {
+        keepsOptions: true,
+      });
+      return result();
+    };
+    assert.isAtMost(readsPerModel(80), readsPerModel(10) + 1);
+  });
+
+  const launch = { projectId, requesterThreadId: ThreadId.make("thread:dropped-model") };
+  /** A run whose work asked Auto for the standard tier. */
+  const tierRun = RunId.make("run:asked-for-a-tier");
+  const layerOf = (
+    providers: ReadonlyArray<ServerProvider>,
+    /** What each account lists in the chat's folder; null when nothing could read it. */
+    folderModels: (
+      instanceId: ProviderInstanceId,
+      cachedOnly: boolean,
+    ) => ServerProvider["models"] | null | undefined = () => undefined,
+    settings: Parameters<typeof ServerSettings.layerTest>[0] = {},
+  ) =>
+    AccountRouting.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ServerSettings.layerTest({
+            providerInstances: Object.fromEntries(
+              providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
+            ),
+            ...settings,
+          }).pipe(Layer.orDie),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providers),
+            autoWorkspaceModels: ({ provider, cachedOnly }) =>
+              Effect.sync(() => folderModels(provider.instanceId, cachedOnly)),
+            fundingForWorkspace: () => Effect.succeed("included"),
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+            getAutoRoutingConstraints: (_, runId) =>
+              Effect.succeed(runId === tierRun ? { minTier: "standard" as const } : undefined),
+            getRunsUnderwayOn: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        ),
+      ),
+    );
+  const usage = (usedPercent: number): Partial<ServerProvider> => ({
+    usageLimits: {
+      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+      windows: [
+        {
+          id: "weekly",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent,
+          resetsAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 86_400_000)),
+        },
+      ],
+    },
+  });
+  const peer = (models: Parameters<typeof listing>[0], instanceId = second) => ({
+    ...listing(models),
+    instanceId,
+  });
+
+  it.effect.each<{
+    readonly what: string;
+    readonly saved: string;
+    readonly options?: ModelSelection["options"];
+    readonly accounts: ReadonlyArray<ServerProvider>;
+    readonly asks?: {
+      readonly ask?: AutoContinuationAsk;
+      readonly autoRunId?: RunId;
+      readonly unproven?: boolean;
+    };
+    readonly route: AccountRouting.StartedAutoRoute;
+  }>([
+    {
+      what: "stays on the version that replaced it",
+      saved: older,
+      accounts: [listing([opus]), peer([opus])],
+      route: { kind: "stay", selection: on(opus) },
+    },
+    {
+      what: "is not moved to an account that lists it but does not offer it to Auto",
+      saved: "opus-next",
+      accounts: [listing([opus]), peer([opus, "opus-next"])],
+      route: { kind: "dropped" },
+    },
+    {
+      what: "is not replaced by another model while its account has room",
+      saved: "opus-next",
+      accounts: [listing([opus]), peer([opus])],
+      route: { kind: "dropped" },
+    },
+    {
+      what: "leaves an account without room",
+      saved: "opus-next",
+      accounts: [{ ...listing([opus]), ...usage(100) }, peer([opus])],
+      route: { kind: "reroute" },
+    },
+    {
+      what: "moves to a new version on another account when its own offers Auto nothing",
+      saved: older,
+      accounts: [listing([sonnet]), peer([opus])],
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "leaves an account that offers Auto nothing when no other account has a version",
+      saved: older,
+      accounts: [listing([sonnet]), peer([sonnet])],
+      route: { kind: "reroute" },
+    },
+    {
+      what: "moves to a new version on another account before a model only its work's tier brings in",
+      saved: older,
+      accounts: [listing([sonnet]), peer([opus])],
+      asks: { autoRunId: tierRun },
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "is not replaced by a model only its work's tier brings in",
+      saved: older,
+      accounts: [listing([sonnet]), peer([sonnet])],
+      asks: { autoRunId: tierRun },
+      route: { kind: "dropped" },
+    },
+    {
+      what: "is not replaced by a model only the options asked for bring in",
+      saved: "opus-next",
+      accounts: [listing([{ slug: opus, capabilities: effort("high") }]), peer([opus])],
+      asks: { ask: { requiredOptions: high } },
+      route: { kind: "dropped" },
+    },
+    {
+      what: "stays on a new version its work's tier brings in",
+      saved: "claude-sonnet-5-4",
+      accounts: [listing([opus, sonnet]), peer([opus])],
+      asks: { autoRunId: tierRun },
+      route: { kind: "stay", selection: on(sonnet) },
+    },
+    {
+      what: "stays on the version that keeps its options",
+      saved: "claude-opus-5-4",
+      options: high,
+      accounts: [
+        listing([
+          { slug: opus, capabilities: effort("high") },
+          { slug: older, capabilities: effort("xhigh") },
+        ]),
+      ],
+      asks: { ask: { keepsOptions: true } },
+      route: { kind: "stay", selection: on(opus, high) },
+    },
+    {
+      what: "moves to an account that runs the options asked for when its own cannot",
+      saved: older,
+      accounts: [listing([{ slug: opus, capabilities: effort("xhigh") }]), peer([opus, older])],
+      asks: { ask: { requiredOptions: high } },
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "moves to a newer version than the one its own account cannot run as asked",
+      saved: "claude-opus-5-4",
+      accounts: [
+        listing([{ slug: older, capabilities: effort("xhigh") }]),
+        peer([{ slug: opus, capabilities: effort("high") }]),
+      ],
+      asks: { ask: { requiredOptions: high } },
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "moves past an account that cannot run the options asked for",
+      saved: "claude-opus-5-4",
+      accounts: [
+        listing([sonnet]),
+        peer([{ slug: opus, capabilities: effort("xhigh") }]),
+        peer([{ slug: older, capabilities: effort("high") }], third),
+      ],
+      asks: { ask: { requiredOptions: high } },
+      route: { kind: "same_provider", selection: { instanceId: third, model: older } },
+    },
+    {
+      what: "stays on the newest version, whatever its account lists first",
+      saved: "claude-sonnet-5-4",
+      accounts: [listing([sonnet, "claude-sonnet-5-6"])],
+      asks: { autoRunId: tierRun },
+      route: { kind: "stay", selection: on("claude-sonnet-5-6") },
+    },
+    {
+      what: "moves to the newest version elsewhere, whatever its full account lists",
+      saved: "claude-opus-5-4",
+      accounts: [{ ...listing([older]), ...usage(100) }, peer([older]), peer([opus], third)],
+      route: { kind: "same_provider", selection: { instanceId: third, model: opus } },
+    },
+    {
+      what: "moves to an older version on its effort before a newer one without it",
+      saved: "claude-opus-5-4",
+      options: high,
+      accounts: [
+        listing([sonnet]),
+        peer([{ slug: opus, capabilities: effort("xhigh") }]),
+        peer([{ slug: older, capabilities: effort("high") }], third),
+      ],
+      asks: { ask: { keepsOptions: true } },
+      route: {
+        kind: "same_provider",
+        selection: { instanceId: third, model: older, options: high },
+      },
+    },
+    {
+      what: "moves to a version on its effort, though that account lists one without its options",
+      saved: "claude-opus-5-4",
+      options: high,
+      accounts: [
+        listing([sonnet]),
+        peer([{ slug: opus, capabilities: effort("xhigh") }]),
+        peer(
+          [
+            { slug: older, capabilities: effort("high") },
+            { slug: "claude-opus-5-3", capabilities: null },
+          ],
+          third,
+        ),
+      ],
+      asks: { ask: { keepsOptions: true } },
+      route: {
+        kind: "same_provider",
+        selection: { instanceId: third, model: older, options: high },
+      },
+    },
+    {
+      what: "takes its options along for the account it moves to to choose from",
+      saved: older,
+      options: fast,
+      accounts: [listing([sonnet]), peer([opus])],
+      asks: { ask: { keepsOptions: true } },
+      route: {
+        kind: "same_provider",
+        selection: { instanceId: second, model: opus, options: fast },
+      },
+    },
+  ])("a chat whose account dropped its model $what", ({ saved, options, accounts, asks, route }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      assert.deepEqual(
+        yield* routing.routeStartedAuto!({ ...launch, ...asks, selection: on(saved, options) }),
+        route,
+      );
+    }).pipe(Effect.provide(layerOf(accounts))),
+  );
+
+  it.effect.each<{
+    readonly what: string;
+    readonly unproven: boolean;
+    readonly own: Partial<ServerProvider>;
+    readonly route: AccountRouting.StartedAutoRoute;
+  }>([
+    {
+      what: "moves on when no route proved it there",
+      unproven: true,
+      own: {},
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "stays when a route proved it there",
+      unproven: false,
+      own: {},
+      route: { kind: "stay", selection: on(opus) },
+    },
+    {
+      what: "moves on once its account has no room, though a route proved it there",
+      unproven: false,
+      own: usage(100),
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+  ])("a chat whose account lists its model without the effort asked for $what", (row) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      assert.deepEqual(
+        yield* routing.routeStartedAuto!({
+          ...launch,
+          ask: { requiredOptions: high },
+          unproven: row.unproven,
+          selection: on(opus),
+        }),
+        row.route,
+      );
+    }).pipe(
+      Effect.provide(
+        layerOf([
+          { ...listing([{ slug: opus, capabilities: effort("xhigh") }]), ...row.own },
+          peer([{ slug: opus, capabilities: effort("high") }]),
+        ]),
+      ),
+    ),
+  );
+
+  it.effect.each<{
+    readonly what: string;
+    readonly saved: string;
+    readonly own: ServerProvider["models"];
+    readonly inFolder: ServerProvider["models"] | null;
+    readonly peers?: ReadonlyArray<ServerProvider>;
+    readonly route: AccountRouting.StartedAutoRoute;
+  }>([
+    {
+      what: "moves when only other folders have its version",
+      saved: older,
+      own: listing([older]).models,
+      inFolder: listing([sonnet]).models,
+      peers: [peer([opus])],
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "stays on a version only this folder has",
+      saved: older,
+      own: listing([sonnet]).models,
+      inFolder: listing([opus]).models,
+      peers: [peer([opus])],
+      route: { kind: "stay", selection: on(opus) },
+    },
+    {
+      what: "moves to an account that shows a version here when its own shows nothing",
+      saved: older,
+      own: listing([opus]).models,
+      inFolder: null,
+      peers: [peer([opus])],
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "stays when no account shows what it lists here",
+      saved: older,
+      own: listing([opus]).models,
+      inFolder: null,
+      route: { kind: "stay", selection: on(opus) },
+    },
+    {
+      what: "is not switched when this folder has only another model",
+      saved: "opus-next",
+      own: listing([opus, "opus-next"]).models,
+      inFolder: listing([opus]).models,
+      route: { kind: "dropped" },
+    },
+  ])("a chat without a proven route $what", ({ saved, own, inFolder, peers = [], route }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      assert.deepEqual(
+        yield* routing.routeStartedAuto!({
+          ...launch,
+          cwd: "/repo/wt",
+          unproven: true,
+          selection: on(saved),
+        }),
+        route,
+      );
+    }).pipe(
+      Effect.provide(
+        layerOf([{ ...listing([]), models: own }, ...peers], (instanceId) =>
+          instanceId === primary
+            ? inFolder
+            : peers.find((account) => account.instanceId === instanceId)?.models,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("reads no account a chat cannot move to", () => {
+    const probed: ProviderInstanceId[] = [];
+    const accounts = [listing([sonnet]), peer([opus]), peer([opus], third)];
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      yield* routing.routeStartedAuto!({
+        ...launch,
+        cwd: "/repo/wt",
+        unproven: true,
+        selection: on(older),
+      });
+      assert.deepEqual(probed, [primary]);
+    }).pipe(
+      Effect.provide(
+        layerOf(
+          accounts,
+          (instanceId) => {
+            probed.push(instanceId);
+            return undefined;
+          },
+          {
+            providerInstances: {
+              [primary]: { driver: claudeDriver, enabled: true },
+              [second]: { driver: claudeDriver, enabled: true },
+              [third]: { driver: claudeDriver, enabled: true, allowBackground: false },
+            },
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [second]: { enabled: false } } },
+            },
+          },
+        ),
+      ),
+    );
+  });
+
+  it.effect.each([
+    { what: "a check starts no provider to read this folder", cachedModelsOnly: true, probed: [] },
+    { what: "a message reads this folder", cachedModelsOnly: false, probed: [primary, second] },
+  ])("$what", ({ cachedModelsOnly, probed }) => {
+    const seen: ProviderInstanceId[] = [];
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      yield* routing.routeStartedAuto!({
+        ...launch,
+        cwd: "/repo/wt",
+        unproven: true,
+        cachedModelsOnly,
+        selection: on(older),
+      });
+      assert.deepEqual(seen, probed);
+    }).pipe(
+      Effect.provide(
+        layerOf([listing([sonnet]), peer([opus])], (instanceId, cachedOnly) => {
+          if (!cachedOnly) seen.push(instanceId);
+          return null;
+        }),
+      ),
+    );
+  });
+
+  it.effect.each<{
+    readonly what: string;
+    readonly lists: string;
+    readonly route: AccountRouting.StartedAutoRoute;
+  }>([
+    {
+      what: "moves to the account that has the model",
+      lists: sonnet,
+      route: { kind: "same_provider", selection: { instanceId: second, model: opus } },
+    },
+    {
+      what: "stays when its own account has it too",
+      lists: opus,
+      route: { kind: "stay", selection: { instanceId: primary, model: opus } },
+    },
+  ])(
+    "a check of a folder nothing has read yet goes by what the accounts list and $what",
+    ({ lists, route }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const routing = yield* AccountRouting.AccountRouting;
+        assert.deepEqual(
+          yield* routing.routeStartedAuto!({
+            ...launch,
+            cwd: "/repo/wt",
+            unproven: true,
+            cachedModelsOnly: true,
+            selection: on(older),
+          }),
+          route,
+        );
+      }).pipe(Effect.provide(layerOf([listing([lists]), peer([opus])], () => null))),
+  );
+
+  it.effect("reads no folder for a pay-per-use account the chat has to leave", () => {
+    const probed: ProviderInstanceId[] = [];
+    const paid: ServerProvider = { ...listing([opus]), billingKind: "payPerUse" };
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const routing = yield* AccountRouting.AccountRouting;
+      assert.deepEqual(
+        yield* routing.routeStartedAuto!({
+          ...launch,
+          cwd: "/repo/wt",
+          unproven: true,
+          selection: on(older),
+        }),
+        { kind: "same_provider", selection: { instanceId: second, model: opus } },
+      );
+      assert.deepEqual(probed, [second]);
+    }).pipe(
+      Effect.provide(
+        layerOf([paid, peer([opus])], (instanceId) => {
+          probed.push(instanceId);
+          return undefined;
+        }),
+      ),
+    );
+  });
+
+  it.effect.each([
+    { others: "no other account", family: undefined },
+    { others: "another account that lists the same models", family: "claude-sonnet-5" },
+    { others: "another account that lists other models", family: "claude-haiku-5" },
+  ])("reads each model a fixed number of times to leave a full account for $others", ({ family }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const readsPerModel = Effect.fnUntraced(function* (count: number) {
+        const { models, readsPerModel: result } = countedModels("claude-sonnet-5", count);
+        const others = family === undefined ? [] : [countedModels(family, count)];
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          yield* routing.routeStartedAuto!({
+            ...launch,
+            cwd: "/repo/wt",
+            unproven: true,
+            ask: { routingConstraints: { minTier: "standard" } },
+            selection: on("claude-opus-5-4"),
+          });
+        }).pipe(
+          Effect.provide(
+            layerOf([
+              {
+                ...listing([], { status: "authenticated", fundingScope: "workspace" }),
+                ...usage(100),
+                models,
+              },
+              ...others.map((other) => ({ ...peer([]), models: other.models })),
+            ]),
+          ),
+        );
+        return others.reduce((total, other) => total + other.readsPerModel(), result());
+      });
+      assert.isAtMost(yield* readsPerModel(80), (yield* readsPerModel(10)) + 1);
+    }),
+  );
+
+  it.effect.each([true, false])(
+    "a chat whose model alone is at its limit is routed again, not refused (unproven: %s)",
+    (unproven) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const routing = yield* AccountRouting.AccountRouting;
+        assert.deepEqual(
+          yield* routing.routeStartedAuto!({ ...launch, unproven, selection: on(older) }),
+          { kind: "reroute" },
+        );
+      }).pipe(
+        Effect.provide(
+          layerOf([
+            {
+              ...listing([older, sonnet]),
+              usageLimits: {
+                ...usage(100).usageLimits!,
+                windows: [{ ...usage(100).usageLimits!.windows[0]!, scope: { models: [older] } }],
+              },
+            },
+          ]),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    { what: "lists", models: listing([opus]).models, verdict: "allowed" },
+    { what: "does not list", models: listing([sonnet]).models, verdict: "refused" },
+    { what: "has not been read for", models: null, verdict: "allowed" },
+  ])("judges by the chat's own folder when its account $what a version there", (row) =>
+    Effect.gen(function* () {
+      const routing = yield* AccountRouting.AccountRouting;
+      const verdict = yield* routing.autoContinuation({
+        ...launch,
+        cwd: "/repo/wt",
+        selection: on(older),
+        cachedOnly: true,
+      });
+      assert.equal(verdict.kind, row.verdict);
+    }).pipe(Effect.provide(layerOf([listing([sonnet])], () => row.models))),
+  );
+});
+
 describe("startedAutoRoute and autoLimitFailoverTarget", () => {
   const limitedUntil = "2026-11-03T18:00:00.000Z";
   const limitedReading = {
@@ -7709,6 +8623,93 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       instanceId: codexId,
       model: "gpt-6.2-astra",
       options: [{ id: "reasoningEffort", value: "xhigh" }],
+      quotaAwareAuto: true,
+    });
+  });
+
+  const effortHigh = [{ id: "effort", value: "high" }];
+  it.each([
+    { work: "an Auto chat takes along", recheck: undefined, options: effortHigh },
+    {
+      work: "a queued message on a named model leaves behind",
+      recheck: {
+        threadLimited: true,
+        staysOnAccount: false,
+        runtimeMode: "full-access" as const,
+        reach: { kind: "own_provider" as const },
+      },
+      options: undefined,
+    },
+  ])("$work an effort the account it moves to lacks", ({ recheck, options }) => {
+    const plan = (id: ProviderInstanceId, usageLimits: ServerProvider["usageLimits"]) =>
+      provider(id, {
+        auth: { status: "authenticated", funding: "included" },
+        models: autoOpusModels,
+        usageLimits,
+      });
+    const target = autoLimitFailoverTarget({
+      settings: settings([primary, second]),
+      providers: [plan(primary, limitedReading), plan(second, healthyReading)],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      ownProviderOnly: true,
+      ...(recheck && { recheck }),
+      selection: { instanceId: primary, model: opus.model, options: effortHigh },
+    });
+    assert.deepEqual(target, {
+      instanceId: second,
+      model: opus.model,
+      ...(options && { options }),
+      quotaAwareAuto: true,
+    });
+  });
+
+  it("an Auto chat at its limit keeps its effort on another account's version of its model", () => {
+    const plan = (
+      id: ProviderInstanceId,
+      slug: string,
+      usageLimits: ServerProvider["usageLimits"],
+    ) =>
+      provider(id, {
+        auth: { status: "authenticated", funding: "included" },
+        models: [
+          {
+            ...autoOpusModels[0]!,
+            slug,
+            name: slug,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select",
+                  options: ["high", "xhigh"].map((value) => ({ id: value, label: value })),
+                },
+              ],
+            },
+          },
+        ],
+        usageLimits,
+      });
+    const target = autoLimitFailoverTarget({
+      settings: settings([primary, second]),
+      providers: [
+        plan(primary, "claude-opus-5-4", limitedReading),
+        plan(second, "claude-opus-5-6", healthyReading),
+      ],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      ownProviderOnly: true,
+      selection: { instanceId: primary, model: "claude-opus-5-4", options: effortHigh },
+    });
+    assert.deepEqual(target, {
+      instanceId: second,
+      model: "claude-opus-5-6",
+      options: effortHigh,
       quotaAwareAuto: true,
     });
   });
@@ -8030,6 +9031,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
               }).pipe(Layer.orDie),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed(input.providers),
+                autoWorkspaceModels: () => Effect.undefined,
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
@@ -8053,6 +9055,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           const launch = {
             selection: { instanceId: codexId, model: "gpt-6.2-astra" },
             projectId,
+            cwd: "/repo/wt",
             requesterThreadId: threadId,
           };
           const recheck = {
@@ -8066,17 +9069,21 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
             recheck: { ...recheck, autoRunId: runId },
           });
           assert.equal(queued.selection.model, "claude-sonnet-5-5");
-          assert.deepEqual(yield* routing.routeStartedAuto!(launch), {
+          const next = { ...launch, autoRunId: runId };
+          assert.deepEqual(yield* routing.routeStartedAuto!(next), {
             kind: "reroute",
             routingConstraints: asked,
           });
-          assert.deepEqual(reads, [[threadId, runId], [threadId]]);
+          assert.deepEqual(reads, [
+            [threadId, runId],
+            [threadId, runId],
+          ]);
 
           // A pinned chat's queued turn asked Auto for nothing.
           yield* routing.failoverLaunch({ ...launch, recheck });
           assert.lengthOf(reads, 2);
           unreadable = true;
-          assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "unavailable");
+          assert.equal((yield* routing.routeStartedAuto!(next)).kind, "unavailable");
         }).pipe(Effect.provide(layer));
       }),
     );
@@ -8390,7 +9397,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         const threadId = ThreadId.make("thread:ws-funding");
         const resetAt = "2026-11-08T12:00:00.000Z";
         const codexModels = [
-          { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+          { ...autoAstraModels[0]!, slug: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
         ];
         const exhaustedCodex = provider(codexA, {
           driver: codexDriver,
@@ -8444,6 +9451,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
               }),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([exhaustedCodex, freeCodex]),
+                autoWorkspaceModels: () => Effect.undefined,
                 observedWorkspaceFunding: () => Effect.sync(() => observed),
                 fundingForWorkspace: ({ provider: candidate, cwd, model }) =>
                   Effect.sync(() => {
