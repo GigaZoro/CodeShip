@@ -669,6 +669,7 @@ it.effect.each([
       return yield* routes.select({
         requestId: CommandId.make(`refused-${funding}`),
         projectId,
+        planOnly: undefined,
         cwd: "/workspace",
         workClass: "interactive",
         accepts: () => funding === "unknown",
