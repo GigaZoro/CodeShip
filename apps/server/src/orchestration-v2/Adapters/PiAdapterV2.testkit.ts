@@ -453,7 +453,8 @@ export const PiOrchestratorReplayHarness: OrchestratorV2ProviderReplayHarness<
   makeProviderAdapterRegistryLayer: (transcript) =>
     layer({
       scenario: transcript.scenario,
-      binaryPath: "pi",
+      // A path is never searched for, so a Pi installed on the machine cannot change the launch.
+      binaryPath: "/replayed/pi",
       launchArgs: metadataString(transcript, "launchArgs"),
       spawner: Layer.effect(
         ChildProcessSpawner.ChildProcessSpawner,

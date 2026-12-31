@@ -1,4 +1,4 @@
-import { makePiProtocolSpawner } from "./rpc.testkit.ts";
+import { FAKE_PI_PATH, makePiProtocolSpawner } from "./rpc.testkit.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
@@ -171,7 +171,7 @@ const piDiscoverySpawner = (
 
 const settings = {
   enabled: true,
-  binaryPath: "pi",
+  binaryPath: FAKE_PI_PATH,
   launchArgs: "",
   customModels: [],
 } as const;
