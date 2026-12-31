@@ -197,9 +197,11 @@ interface CanaryScripts {
 
 /**
  * The canary of a shell the provider starts, then one from each shell a command there can start, by
- * name or by the path of a provider's shell: all in turn read what the first one exports.
+ * name or by the path of a provider's shell: all in turn read what the first one exports. Only the
+ * provider's shell starts others. One that gets this script by mistake would start seven more, and
+ * so would each of those, until the machine has no process left.
  */
-function buildCanaryScripts(offPathShells: ReadonlyArray<OffPathShell>): CanaryScripts {
+export function buildCanaryScripts(offPathShells: ReadonlyArray<OffPathShell>): CanaryScripts {
   const named = SHELL_NAMES.map((name) => {
     const word = `"$${shellPathEnvOf(name)}"`;
     return { word, canaries: nestedCanariesOf(name, name, word) };
@@ -219,8 +221,8 @@ function buildCanaryScripts(offPathShells: ReadonlyArray<OffPathShell>): CanaryS
     ...byPath.map(fishStart),
   ].join("");
   return {
-    posix: `${POSIX_CANARY} && (${posixNested}wait)`,
-    fish: `${FISH_CANARY}; and begin; set -g _t3_pids; ${fishNested}wait $_t3_pids; end`,
+    posix: `${POSIX_CANARY} && if [ "$${CANARY_START_ENV}" = ${PROVIDER_SHELL_START} ]; then (${posixNested}wait); fi`,
+    fish: `${FISH_CANARY}; and if test "$${CANARY_START_ENV}" = ${PROVIDER_SHELL_START}; set -g _t3_pids; ${fishNested}wait $_t3_pids; end`,
   };
 }
 const WINDOWS_SHELL_NAMES = [...SHELL_NAMES, "cmd", "pwsh", "powershell"];

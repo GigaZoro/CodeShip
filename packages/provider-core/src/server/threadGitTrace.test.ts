@@ -36,6 +36,7 @@ import {
   PosixAccountShell,
   TRACE2_FILES_MAX,
   type ThreadGitTraceShellLaunch,
+  buildCanaryScripts,
   discardThreadGitTraceRun,
   inspectThreadGitTraceForScratchSettle,
   GitTraceProbeTimeoutFloor,
@@ -62,6 +63,9 @@ const bash = isWindowsHost
 const zsh = isWindowsHost
   ? undefined
   : await resolveSpawnExecutableWithNode("zsh", HostProcess.Platform.defaultValue(), process.env);
+const fish = isWindowsHost
+  ? undefined
+  : await resolveSpawnExecutableWithNode("fish", HostProcess.Platform.defaultValue(), process.env);
 
 /**
  * A busy test machine can use up any time that production gives the probes, also the moment it waits
@@ -1818,6 +1822,51 @@ exec '${realGit}' "$@"
         );
       }),
     );
+
+    const probeScripts = buildCanaryScripts([]);
+    for (const [name, shell, script] of [
+      ["sh", "/bin/sh", probeScripts.posix],
+      ["bash", "/bin/bash", probeScripts.posix],
+      ["zsh", zsh, probeScripts.posix],
+      ["fish", fish, probeScripts.fish],
+    ] as const) {
+      it.effect.skipIf(shell === undefined)(
+        `starts no shell from a ${name} that a probe's shell started`,
+        () =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const { PATH } = yield* HostProcess.Environment;
+            const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-canary-starts-" });
+            const startLog = NodePath.join(home, "starts");
+            // Never the probe script itself: without its guard, that fills the machine with shells.
+            const nestedScript = 'echo "$T3_GIT_TRACE_CANARY_START" >> "$T3_TEST_START_LOG"';
+            const shellsStartedAs = Effect.fnUntraced(function* (start: string | undefined) {
+              yield* fs.writeFileString(startLog, "");
+              NodeChildProcess.execFileSync(shell!, ["-c", 'eval "$T3_GIT_TRACE_PROBE_SCRIPT"'], {
+                cwd: home,
+                env: withTestGitIdentity({
+                  PATH,
+                  HOME: home,
+                  T3_TEST_START_LOG: startLog,
+                  T3_GIT_TRACE_CANARY_KEY: name,
+                  T3_GIT_TRACE_PROBE_SCRIPT: script,
+                  T3_GIT_TRACE_CANARY_SCRIPT: nestedScript,
+                  T3_GIT_TRACE_FISH_CANARY_SCRIPT: nestedScript,
+                  T3_GIT_TRACE_CANARY_START: start,
+                }),
+                ...GIT_CALL_LIMITS,
+                windowsHide: true,
+                stdio: "pipe",
+              });
+              return (yield* fs.readFileString(startLog)).split("\n").filter(Boolean);
+            });
+
+            expect(yield* shellsStartedAs("provider")).toContain("sh -c");
+            expect(yield* shellsStartedAs("sh -c")).toEqual([]);
+            expect(yield* shellsStartedAs(undefined)).toEqual([]);
+          }),
+      );
+    }
 
     it.effect("ends what a probe leaves running and waits for none of it", () =>
       Effect.gen(function* () {
