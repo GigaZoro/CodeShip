@@ -13,7 +13,9 @@ const {
     buildRemoteAttachCommand,
     buildRemoteLandCommand,
     landedOnMain,
+    proposedCarryFile,
     remoteAttemptFile,
+    reviewLocator,
     syncLocalAfterRemoteLand,
     shellQuote,
   },
@@ -181,38 +183,112 @@ test(
   },
 );
 
-test("AB#23400: an old topic cannot hide a carry behind its fork point", POSIX_ONLY, async (t) => {
-  const { cwd, git, base, head, landed, mover, origin, remote, readMainPushes } =
-    await unconfirmedCopy(t);
-  await syncLocalAfterRemoteLand({
-    cwd,
-    remote: "origin",
-    branch: "main",
-    tip: head,
-    topic: "cs/workstation",
-    landedCommit: landed,
-    original: { base, head },
-    move: false,
-  });
-  assert.equal(git(cwd, "rev-parse", "HEAD"), head);
-  git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
-  git(mover, "push", "-q", "origin", "HEAD:main");
-  const reverted = git(mover, "rev-parse", "HEAD");
-  const before = readMainPushes();
-  const result = await landRemote({
-    cwd,
-    hosts: "publisher",
-    execSsh: async ({ remoteCommand, onStdout }) => {
-      const answer = await runShell(remoteCommand, remote.env);
-      if (onStdout) onStdout(answer.stdoutBytes);
-      return { ...answer, stdout: onStdout ? "" : answer.stdout };
+for (const [history, expected] of [
+  ["unused", "approved"],
+  ["used", "review already used on main"],
+  ["unavailable", "review service unavailable"],
+]) {
+  test(
+    `AB#23400: the origin lacks the publisher tip and its known main is ${history}`,
+    POSIX_ONLY,
+    async (t) => {
+      const {
+        LANDING_REVIEW_PROGRAM,
+      } = require("../../apps/server/src/peer/landingReviewProgram.ts");
+      const { cwd, git, head, base, landed, mover, commit, source } = await unconfirmedCopy(t);
+      const locator = await reviewLocator(cwd, head, base);
+      assert.equal(locator.head, head);
+      if (history === "used") {
+        await syncLocalAfterRemoteLand({
+          cwd,
+          remote: "origin",
+          branch: "main",
+          tip: head,
+          topic: "cs/workstation",
+          landedCommit: landed,
+          original: { base, head },
+          move: false,
+        });
+        git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
+        git(mover, "push", "-q", "origin", "HEAD:main");
+        git(cwd, "fetch", "-q", "origin");
+      } else if (history === "unavailable") {
+        git(cwd, "update-ref", "-d", "refs/remotes/origin/main");
+      }
+      commit(mover, "newer.txt");
+      const oldMain = git(mover, "rev-parse", "HEAD");
+      const request = { ...locator, oldMain, newMain: head };
+      const decision = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", LANDING_REVIEW_PROGRAM],
+        {
+          cwd: source.env.HOME,
+          encoding: "utf8",
+          timeout: 15000,
+          input: JSON.stringify({ request, worktree: cwd, dbPath: source.database }),
+        },
+      );
+      assert.equal(decision.status, 0);
+      assert.equal(decision.stdout, expected);
     },
-  });
-  assert.deepEqual(readMainPushes(), before);
-  assert.equal(git(origin, "rev-parse", "main"), reverted);
-  assert.equal(result.status, "review-failed");
-  assert.equal(result.reason, "review already used on main");
+  );
+}
+
+test("AB#23400: a pruned unpublished copy leaves the review usable", POSIX_ONLY, async (t) => {
+  const { cwd, git, head, base, readMainPushes } = await setupReviewedStack(t);
+  const file = proposedCarryFile(cwd, head);
+  const tree = git(cwd, "rev-parse", "HEAD^{tree}");
+  const proposed = git(cwd, "commit-tree", tree, "-p", base, "-m", "Unpublished copy");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, proposed);
+  git(cwd, "prune", "--expire=now");
+  assert.throws(() => git(cwd, "rev-parse", "--verify", "--quiet", proposed + "^{commit}"));
+  recordPass(cwd, tree, base);
+  const retry = await land({ cwd, remote: "origin", check: () => true });
+  assert.equal(retry.status, "landed");
+  assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
 });
+
+for (const offload of [true, false]) {
+  test(
+    `AB#23400: an old topic cannot hide a carry behind its fork point (remote: ${offload})`,
+    POSIX_ONLY,
+    async (t) => {
+      const { cwd, git, base, head, landed, mover, origin, remote, readMainPushes } =
+        await unconfirmedCopy(t);
+      await syncLocalAfterRemoteLand({
+        cwd,
+        remote: "origin",
+        branch: "main",
+        tip: head,
+        topic: "cs/workstation",
+        landedCommit: landed,
+        original: { base, head },
+        move: false,
+      });
+      assert.equal(git(cwd, "rev-parse", "HEAD"), head);
+      git(mover, "revert", "--no-edit", "HEAD", "HEAD~1");
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      const reverted = git(mover, "rev-parse", "HEAD");
+      const before = readMainPushes();
+      const result = offload
+        ? await landRemote({
+            cwd,
+            hosts: "publisher",
+            execSsh: async ({ remoteCommand, onStdout }) => {
+              const answer = await runShell(remoteCommand, remote.env);
+              if (onStdout) onStdout(answer.stdoutBytes);
+              return { ...answer, stdout: onStdout ? "" : answer.stdout };
+            },
+          })
+        : await land({ cwd, remote: "origin", check: () => assert.fail("already used") });
+      assert.deepEqual(readMainPushes(), before);
+      assert.equal(git(origin, "rev-parse", "main"), reverted);
+      assert.equal(result.status, "review-failed");
+      if (offload) assert.equal(result.reason, "review already used on main");
+    },
+  );
+}
 
 test("AB#12200: a commit main already holds is named as main's own copy, and nothing else is", () => {
   const { root, git, clone } = setup();
