@@ -96,6 +96,9 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
               onOpen={openThread}
             />
           ))}
+          {undelivered?.heldNote === undefined ? null : (
+            <Text className="pt-3.5 text-sm text-foreground">{undelivered.heldNote}</Text>
+          )}
           {undelivered?.items.map((item) => (
             <UndeliveredResultRow key={item.taskId} item={item} onOpen={openThread} />
           ))}

@@ -818,6 +818,8 @@ export interface UndeliveredResultPresentationItem {
 
 export interface UndeliveredResultsPresentation {
   readonly title: string;
+  /** Why the thread cannot continue yet, once its server keeps refusing the results. */
+  readonly heldNote?: string;
   readonly count: number;
   readonly items: ReadonlyArray<UndeliveredResultPresentationItem>;
 }
@@ -913,6 +915,45 @@ export function presentPendingBackgroundWork(
   };
 }
 
+function undeliveredResultsTitle(
+  summary: OrchestrationV2UndeliveredResultSummary,
+  items: ReadonlyArray<UndeliveredResultPresentationItem>,
+  resolve: typeof t,
+): string {
+  const [only] = items;
+  if (summary.count === 1 && only !== undefined) {
+    const named = only.label !== resolve(BACKGROUND_WORK_KINDS[only.kind].singular);
+    return named
+      ? resolve(msg("Waiting to continue · {label}"), { label: only.label })
+      : resolve(msg("Waiting to continue"));
+  }
+  if (summary.counts !== undefined) {
+    const groups: Array<string> = [];
+    if (summary.counts.subagent > 0) {
+      groups.push(backgroundWorkCount("subagent", summary.counts.subagent));
+    }
+    if (summary.counts.command > 0) {
+      groups.push(backgroundWorkCount("command", summary.counts.command));
+    }
+    if (groups.length > 0) {
+      return resolve(msg("Waiting to continue · {groups}"), {
+        groups: joinWithAnd(groups, resolve),
+      });
+    }
+  }
+  if (summary.count > items.length) {
+    return tn(
+      summary.count,
+      "Waiting to continue · {count} task",
+      "Waiting to continue · {count} tasks",
+    );
+  }
+  const counts = new Map<OrchestrationV2UndeliveredResultKind, number>();
+  for (const item of items) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1);
+  const groups = Array.from(counts, ([kind, count]) => backgroundWorkCount(kind, count));
+  return resolve(msg("Waiting to continue · {groups}"), { groups: joinWithAnd(groups, resolve) });
+}
+
 /** Finished delegated tasks and commands whose results are still waiting to wake this thread. */
 export function presentUndeliveredResults(
   summary: OrchestrationV2UndeliveredResultSummary | null | undefined,
@@ -943,52 +984,24 @@ export function presentUndeliveredResults(
       (left, right) =>
         BACKGROUND_WORK_KINDS[left.kind].order - BACKGROUND_WORK_KINDS[right.kind].order,
     );
-  const [only] = items;
-  if (summary.count === 1 && only !== undefined) {
-    const named = only.label !== resolve(BACKGROUND_WORK_KINDS[only.kind].singular);
-    return {
-      title: named
-        ? resolve(msg("Waiting to continue · {label}"), { label: only.label })
-        : resolve(msg("Waiting to continue")),
-      count: 1,
-      items,
-    };
-  }
-  if (summary.counts !== undefined) {
-    const groups: Array<string> = [];
-    if (summary.counts.subagent > 0) {
-      groups.push(backgroundWorkCount("subagent", summary.counts.subagent));
-    }
-    if (summary.counts.command > 0) {
-      groups.push(backgroundWorkCount("command", summary.counts.command));
-    }
-    if (groups.length > 0) {
-      return {
-        title: resolve(msg("Waiting to continue · {groups}"), {
-          groups: joinWithAnd(groups, resolve),
-        }),
-        count: summary.count,
-        items,
-      };
-    }
-  }
-  if (summary.count > items.length) {
-    return {
-      title: tn(
-        summary.count,
-        "Waiting to continue · {count} task",
-        "Waiting to continue · {count} tasks",
-      ),
-      count: summary.count,
-      items,
-    };
-  }
-  const counts = new Map<OrchestrationV2UndeliveredResultKind, number>();
-  for (const item of items) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1);
-  const groups = Array.from(counts, ([kind, count]) => backgroundWorkCount(kind, count));
-  const joined = joinWithAnd(groups, resolve);
+  const { held } = summary;
   return {
-    title: resolve(msg("Waiting to continue · {groups}"), { groups: joined }),
+    title: undeliveredResultsTitle(summary, items, resolve),
+    ...(held !== undefined && {
+      heldNote:
+        held.reason === null
+          ? resolve(
+              msg(
+                "This chat could not continue yet. It tries again every few minutes and when you send a message or change its model.",
+              ),
+            )
+          : resolve(
+              msg(
+                "{reason} This chat tries again every few minutes and when you send a message or change its model.",
+              ),
+              { reason: held.reason },
+            ),
+    }),
     count: summary.count,
     items,
   };
