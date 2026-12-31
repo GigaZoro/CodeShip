@@ -1,3 +1,5 @@
+// Recompiling the optimized useAtom dependency can skip a hook when the dialog rerenders.
+// @test-input ../../../vite/browserTestCache.ts
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { EnvironmentId, PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
