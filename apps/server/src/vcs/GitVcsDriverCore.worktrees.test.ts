@@ -14,6 +14,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
+import * as Logger from "effect/Logger";
 
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
@@ -24,7 +25,12 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Redacted from "effect/Redacted";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
+  GIT_CHECKOUT_FORMATS,
+  GIT_CHECKOUT_MESSAGES_WITHOUT_FORMAT,
+} from "./gitCheckoutMessages.testkit.ts";
+import {
   gitErrorLines,
+  gitErrorShapes,
   gitFailureFacts,
   makeGitVcsDriverCore,
   parseGitCheckoutProgressLine,
@@ -64,6 +70,17 @@ import {
 } from "./GitVcsDriverCore.testkit.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
+
+function collectWarnings() {
+  const warnings: Array<unknown> = [];
+  const logger = Logger.make<unknown, void>(({ logLevel, message }) => {
+    if (logLevel === "Warn") warnings.push(message);
+  });
+  return { logger, warnings };
+}
+
+const traceErrorEvent = (msg: string, fmt: string, file = "usage.c") =>
+  `${JSON.stringify({ event: "error", sid: "1/2", thread: "main", file, line: 92, msg, fmt })}\n`;
 
 const listedWorktreePaths = (stdout: string) =>
   stdout
@@ -909,35 +926,47 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     "Preparing worktree (checking out 'feature/racing')\n" +
     `fatal: failed to read ${commonDir}: Undefined error: 0`;
 
-  // Raced adds on one repository fail at random; each case fails one attempt on purpose.
-  const raceOnce = (
+  const isWorktreeAdd = (args: ReadonlyArray<string>) =>
+    args.includes("worktree") && args.includes("add") && !args.includes("-h");
+
+  // Raced adds on one repository fail at random; each case fails its first attempts on purpose.
+  const failFirst = (
+    failures: number,
     matches: (args: ReadonlyArray<string>) => boolean,
     stderr: string,
     beforeFailing: Effect.Effect<void> = Effect.void,
   ) =>
     Effect.gen(function* () {
       const spawned = yield* Ref.make(0);
+      const commands: Array<ReadonlyArray<string>> = [];
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const spawner = ChildProcessSpawner.make((command) =>
-        ChildProcess.isStandardCommand(command) &&
-        matches(command.args.map((arg) => (typeof arg === "string" ? arg : Redacted.value(arg))))
-          ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
-              Effect.flatMap((count) =>
-                count === 1
-                  ? beforeFailing.pipe(Effect.as(makeFailedGitHandle(stderr)))
-                  : delegate.spawn(command),
-              ),
-            )
-          : delegate.spawn(command),
-      );
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
+        const args = command.args.map((arg) =>
+          typeof arg === "string" ? arg : Redacted.value(arg),
+        );
+        commands.push(args);
+        if (!matches(args)) return delegate.spawn(command);
+        return Ref.updateAndGet(spawned, (count) => count + 1).pipe(
+          Effect.flatMap((count) =>
+            count <= failures
+              ? beforeFailing.pipe(Effect.as(makeFailedGitHandle(stderr)))
+              : delegate.spawn(command),
+          ),
+        );
+      });
       const driver = yield* makeGitVcsDriverCore().pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provide(layerServerConfig),
       );
-      return { driver, spawned };
+      const worktreeAdds = () => commands.filter(isWorktreeAdd);
+      return { driver, spawned, worktreeAdds };
     });
-  const isWorktreeAdd = (args: ReadonlyArray<string>) =>
-    args.includes("worktree") && args.includes("add");
+  const raceOnce = (
+    matches: (args: ReadonlyArray<string>) => boolean,
+    stderr: string,
+    beforeFailing?: Effect.Effect<void>,
+  ) => failFirst(1, matches, stderr, beforeFailing);
 
   it.effect.each(["No space left on device", "There is not enough space on the disk.", "ENOSPC"])(
     "reports a full volume when git worktree add fails with %s",
@@ -946,7 +975,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
         const { driver, spawned } = yield* raceOnce(
-          (args) => isWorktreeAdd(args) && !args.includes("-h"),
+          isWorktreeAdd,
           `error: unable to write file private-name: ${reason}\nfatal: Could not reset index file to revision 'HEAD'.`,
         );
         const error = yield* driver
@@ -988,7 +1017,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
             "could not create leading directories of '.git\\worktrees\\private-name'",
         }[failure];
         const { driver } = yield* raceOnce(
-          (args) => isWorktreeAdd(args) && !args.includes("-h"),
+          isWorktreeAdd,
           "x".repeat(1_000_100) + `\nfatal: ${diagnostic}: No space left on device\n`,
         );
         const error = yield* driver
@@ -1009,6 +1038,210 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         assert.notInclude(error.message, "message withheld");
         assert.notInclude(yield* encodeGitCommandError(error), "private-name");
       }),
+  );
+
+  const failedReset = "fatal: Could not reset index file to revision 'HEAD'.";
+
+  it.effect.each(["a new branch", "an existing branch"] as const)(
+    "repeats a worktree add of %s once when it failed for an unknown reason and left nothing",
+    (branch) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        if (branch === "an existing branch") yield* git(cwd, ["branch", "feature/one-off"]);
+        const { driver, worktreeAdds } = yield* raceOnce(isWorktreeAdd, failedReset);
+        const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "one-off");
+        const { logger, warnings } = collectWarnings();
+
+        yield* driver
+          .createWorktree({
+            cwd,
+            path: worktreePath,
+            ...(branch === "a new branch"
+              ? { refName: initialBranch, newRefName: "feature/one-off" }
+              : { refName: "feature/one-off" }),
+          })
+          .pipe(Effect.provide(Logger.layer([logger])));
+
+        assert.equal(yield* git(worktreePath, ["branch", "--show-current"]), "feature/one-off");
+        assert.deepEqual(
+          worktreeAdds().map((args) => args.slice(0, 2)),
+          [
+            ["-c", "checkout.workers=0"],
+            ["-c", "checkout.workers=1"],
+          ],
+        );
+        // The repeat hides the failure from everyone, so the log is the only place that counts it.
+        assert.equal(warnings.length, 1);
+        const logged = JSON.stringify(warnings);
+        assert.include(logged, "fatal: Could not reset index file to revision '…'.");
+        assert.include(logged, `"stderrLength":${failedReset.length}`);
+        for (const value of [cwd, worktreePath, "one-off"]) assert.notInclude(logged, value);
+      }),
+  );
+
+  it.effect("reports a worktree add that fails for an unknown reason twice", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const { driver, worktreeAdds } = yield* failFirst(2, isWorktreeAdd, failedReset);
+
+      const error = yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/broken" })
+        .pipe(Effect.flip);
+
+      assert.equal(worktreeAdds().length, 2);
+      assert.deepInclude(error, {
+        operation: "GitVcsDriver.createWorktree",
+        detail: "git worktree add failed",
+        exitCode: 128,
+      });
+      assert.notInclude(yield* git(cwd, ["branch", "--list"]), "feature/broken");
+    }),
+  );
+
+  it.effect.each([
+    ["the failed add left its folder", "folder"],
+    ["the new branch could not be deleted", "branch"],
+    ["Git gave a known reason", "reason"],
+    ["the add worked and its sparse checkout failed", "sparse"],
+    ["Git could not be started", "spawn"],
+  ] as const)("does not repeat a worktree add when %s", ([, left]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      if (left === "sparse") {
+        yield* writeTextFile(cwd, "patterns.txt", "/*\n");
+        yield* writeTextFile(cwd, "t3.json", `{ "worktreeSparsePatternsPath": "patterns.txt" }`);
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "sparse patterns"]);
+      }
+      const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "kept");
+      const { driver, worktreeAdds } = yield* failFirst(
+        // The first failure is the add's own; the second is the branch delete that follows it.
+        left === "branch" ? 2 : 1,
+        (args) =>
+          left === "sparse"
+            ? args[0] === "sparse-checkout"
+            : isWorktreeAdd(args) || (left === "branch" && args[1] === "-D"),
+        left === "reason"
+          ? "fatal: 'feature/kept' is already checked out at '/elsewhere'"
+          : failedReset,
+        left === "folder"
+          ? Effect.sync(() => NodeFS.mkdirSync(worktreePath))
+          : left === "spawn"
+            ? Effect.die(new Error("spawn E2BIG"))
+            : Effect.void,
+      );
+
+      const error = yield* driver
+        .createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/kept",
+        })
+        .pipe(Effect.flip);
+
+      assert.equal(worktreeAdds().length, 1);
+      if (left === "sparse")
+        assert.include(error.message, "fatal: Could not reset index file to revision '…'.");
+    }),
+  );
+
+  it.effect("does not repeat a worktree add whose post-checkout hook failed", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      yield* writeTextFile(cwd, ".git/hooks/post-checkout", "#!/bin/sh\nexit 1\n");
+      NodeFS.chmodSync(NodePath.join(cwd, ".git/hooks/post-checkout"), 0o755);
+      const { driver, worktreeAdds } = yield* failFirst(0, isWorktreeAdd, "");
+      const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "hook");
+
+      yield* driver
+        .createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/hook",
+        })
+        .pipe(Effect.flip);
+
+      assert.equal(worktreeAdds().length, 1);
+      assert.isTrue(NodeFS.existsSync(worktreePath));
+    }),
+  );
+
+  // Root writes into a read-only folder, so the failure only exists for other users.
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+    "names the file failure and the failed reset when a folder turns read-only mid-checkout",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* git(cwd, [
+          "config",
+          "filter.lock.smudge",
+          "mkdir -p private-folder && chmod 555 private-folder; cat",
+        ]);
+        yield* git(cwd, ["config", "checkout.workers", "2"]);
+        yield* git(cwd, ["config", "checkout.thresholdForParallelism", "1"]);
+        yield* writeTextFile(cwd, ".gitattributes", "a/file-1 filter=lock\n");
+        for (let index = 1; index <= 20; index += 1)
+          yield* writeTextFile(cwd, `a/file-${index}`, `${index}\n`);
+        yield* writeTextFile(cwd, "private-folder/private-name", "secret\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "a folder that turns read-only"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "private-checkout");
+
+        const { logger, warnings } = collectWarnings();
+
+        const error = yield* driver
+          .createWorktree(
+            { cwd, path: worktreePath, refName: initialBranch, newRefName: "private-branch" },
+            // Progress is what ends Git's lines in a carriage return.
+            { progress: { onCheckoutProgress: () => Effect.void } },
+          )
+          .pipe(Effect.flip, Effect.provide(Logger.layer([logger])));
+
+        assert.include(
+          error.message,
+          "error: unable to create file …: Permission denied | fatal: Could not reset index file to revision '…'.",
+        );
+        assert.include(error.message, `Error output: ${error.stderrLength} characters.`);
+        assert.notInclude(error.message, "private-");
+        assert.notInclude(yield* encodeGitCommandError(error), "private-");
+        // The first try, in Git's helper processes, words the same failure in its own way.
+        const logged = JSON.stringify(warnings);
+        assert.include(
+          logged,
+          "error: failed to open file '…': Permission denied | fatal: Could not reset index file to revision '…'.",
+        );
+        assert.notInclude(logged, "private-");
+      }),
+  );
+
+  it.effect("names a failure of git worktree add that is in no listed shape", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const worktrees = yield* makeTmpDir("git-worktrees-");
+      yield* writeTextFile(worktrees, "private-file", "in the way\n");
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      const error = yield* driver
+        .createWorktree({
+          cwd,
+          path: NodePath.join(worktrees, "private-file", "checkout"),
+          refName: initialBranch,
+          newRefName: "private-branch",
+        })
+        .pipe(Effect.flip);
+
+      assert.include(error.message, "fatal: could not create leading directories of '…': ");
+      assert.notInclude(error.message, "private-");
+    }),
   );
 
   it.effect.each(["repository", "worktree"] as const)(
@@ -1367,6 +1600,78 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       assert.equal(gitErrorLines(stderr), shape);
     }),
   );
+
+  it("reads each line Git printed after a progress update", () => {
+    const progress = "Updating files:  50% (1/2)\r";
+
+    assert.equal(
+      gitErrorLines(`${progress}error: failed to delete '/w/secret': Permission denied\n`),
+      "error: failed to delete '…': …",
+    );
+    assert.equal(
+      gitFailureFacts({
+        exitCode: 128,
+        stdout: "",
+        stderr: `${progress}error: unable to write file secret: No space left on device\n${failedReset}\n`,
+      }).reason,
+      "disk_full",
+    );
+  });
+
+  it("shows an unlisted message in Git's own words, never in another program's", () => {
+    const facts = (trace: string) =>
+      gitFailureFacts(
+        {
+          exitCode: 128,
+          stdout: "",
+          stderr: "fatal: the gremlins ate secret-name (100% of it)\n",
+          errorShapes: gitErrorShapes(trace),
+        },
+        { quoteGitLines: true },
+      ).diagnostics;
+    const message = "the gremlins ate secret-name (100% of it)";
+
+    assert.equal(
+      facts(traceErrorEvent(message, "the gremlins ate %s (%d%% of it)")),
+      "Exit code 128. Git said: fatal: the gremlins ate … (…% of it)",
+    );
+    // Git Credential Manager writes to the same trace, and its `fmt` can hold the message itself.
+    assert.equal(
+      facts(traceErrorEvent(message, message, "C:\\src\\Trace2.cs")),
+      "Exit code 128. Git said: fatal: (message withheld)",
+    );
+    assert.equal(
+      facts(traceErrorEvent(message, "%s: %s")),
+      "Exit code 128. Git said: fatal: (message withheld)",
+    );
+  });
+
+  it("names every failure Git can print while it adds and checks out a worktree", () => {
+    const placeholder = /%(?:\.4)?[ds]/g;
+    const diagnosed = (message: string, format: string) =>
+      gitErrorLines(
+        `Updating files:  50% (1/2)\rerror: ${message}\n`,
+        gitErrorShapes(traceErrorEvent(message, format)),
+      );
+
+    assert.deepEqual(
+      GIT_CHECKOUT_FORMATS.map((format) =>
+        diagnosed(
+          format.replace(placeholder, (value) => (value === "%d" ? "128" : "/w/secret")),
+          format,
+        ),
+      ),
+      GIT_CHECKOUT_FORMATS.map(
+        (format) => `error: ${format.split("\n")[0]?.replace(placeholder, "…")}`,
+      ),
+    );
+    assert.deepEqual(
+      GIT_CHECKOUT_MESSAGES_WITHOUT_FORMAT.map((message) => diagnosed(message, "%s")).filter(
+        (line) => /withheld|secret/.test(line),
+      ),
+      [],
+    );
+  });
 
   it.effect("creates worktrees under the configured worktrees directory", () =>
     Effect.gen(function* () {

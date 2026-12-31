@@ -48,6 +48,22 @@ describe("GitCommandError", () => {
       "Git command failed in GitVcsDriver.createWorktree (/repo): git worktree add failed",
     );
   });
+
+  it("says how much error output is withheld", () => {
+    const error = decodeGitCommandError({
+      _tag: "GitCommandError",
+      operation: "GitVcsDriver.createWorktree",
+      command: "git",
+      cwd: "/repo",
+      detail: "git worktree add failed",
+      diagnostics: "Exit code 128.",
+      stderrLength: 875,
+    });
+
+    expect(error.message).toBe(
+      "Git command failed in GitVcsDriver.createWorktree (/repo): git worktree add failed Exit code 128. Error output: 875 characters.",
+    );
+  });
 });
 
 describe("GitPreparePullRequestThreadResult", () => {
