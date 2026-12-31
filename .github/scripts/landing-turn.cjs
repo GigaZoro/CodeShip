@@ -59,14 +59,15 @@ const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
 const { GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
 const {
+  PASS_TTL_MS,
   REMOTE_FALLBACKS,
   checkFailureOf,
   failedChecksOf,
-  landingPassed,
-  recordLandingPass,
+  recordWindowsPass,
   startLandingRecord,
+  windowsPassed,
 } = require("./landing-record.cjs");
-const { passEpoch } = require("./check-changed-receipt.cjs");
+const { standingPasses } = require("./check-changed-receipt.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
 const { checkReleaseNotes, readNotesAt } = require("./release-notes.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
@@ -5017,7 +5018,7 @@ async function runLanding(
   const gitDir = () => commonGitDir(cwd);
   // Windows is asked once per tree and base too, so a landing tried again after a failure keeps that pass.
   const planWindowsOnce = (tree, commit, base) => {
-    if (windowsCheck !== false && landingPassed(gitDir, tree, base, "windows")) {
+    if (windowsCheck !== false && windowsPassed(gitDir, tree, base)) {
       noteReuse("windows");
       report(`landing: Windows already passed for this code against ${base.slice(0, 12)}`);
       return { run: false, result: WINDOWS_ALREADY_PASSED };
@@ -5038,24 +5039,30 @@ async function runLanding(
       plan,
       report,
     });
-    if (result.status === "passed") {
-      recordLandingPass(gitDir, tree, base, { check: "windows", epoch: null });
-    }
+    if (result.status === "passed") recordWindowsPass(gitDir, tree, base);
     return result;
   };
+  // Whether a landing's check passed for `tree` against `base` within the last day, by a pass the push gate takes too.
+  // One that a worktree's own `vp run check:changed` recorded read files a chat can edit, so it does not count here.
+  const landingPassed = (tree, base) =>
+    standingPasses(cwd, tree).some(
+      (pass) =>
+        pass.base === base &&
+        landingCheckout(pass.checkout) &&
+        // oxlint-disable-next-line t3code/no-wall-clock-duration -- recordedAt is the receipt's file time, which another process wrote.
+        Date.now() - pass.recordedAt <= PASS_TTL_MS,
+    );
   // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
-  // checked again at any stage; the pass check:changed recorded for the push gate then still covers it.
+  // checked again at any stage.
   const checkOnce = async (stage, tree, base, run) => {
-    if (landingPassed(gitDir, tree, base)) {
+    if (landingPassed(tree, base)) {
       noteReuse(stage);
       report(
         `landing: check:changed already passed for this code against ${base.slice(0, 12)}, so it does not run again`,
       );
       return true;
     }
-    const passed = await run();
-    if (passed) recordLandingPass(gitDir, tree, base, { epoch: passEpoch(cwd, tree, base) });
-    return passed;
+    return run();
   };
   if (rebased && tip !== rebased.head) return { status: "head-moved" };
   const preflightIssue = checkLocalWorktree(cwd);

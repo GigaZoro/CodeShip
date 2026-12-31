@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const { auditDirectory, newAudit, writeCacheAudit } = require("../../scripts/lib/cache-audit.ts");
-const { recordPass } = require("./check-changed-receipt.cjs");
+const { recordPass, requirePass } = require("./check-changed-receipt.cjs");
 const { land } = require("./landing-turn.api.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -199,6 +199,58 @@ test("AB#9668: a changed candidate and a failed check are checked again", async 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("AB#22785: a check a worktree ran of its own accord saves no landing its check", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    commit(lander, "lander.txt");
+    const base = git(origin, "rev-parse", "main");
+    recordPass(lander, git(lander, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
+    const { check, checked } = listingCheck(git);
+
+    const landed = await landAfterLocalCheck({ cwd: lander, remote: "origin" }, check, PASSED);
+    assert.equal(landed.status, "landed");
+    assert.equal(checked.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The worktree's own check of the same code records its pass after the landing's, as a reviewer or the author may run it.
+for (const [title, epochs, rerun] of [
+  ["an uncached landing pass outlives a replayed one of the worktree", [null, "one"], false],
+  ["a retired landing pass is checked again beside an uncached one", ["one", null], true],
+]) {
+  test(`AB#22785: ${title}, once a comparison found wrong cached passes`, async () => {
+    const { root, git, clone, commit } = setup();
+    try {
+      const lander = clone("lander");
+      commit(lander, "lander.txt");
+      const directory = auditDirectory(path.join(lander, ".git"));
+      const audit = newAudit("2026-12-31T12:00:00.000Z");
+      writeCacheAudit(directory, { ...audit, epoch: "one" });
+      const [landing, worktree] = epochs;
+      const first = listingCheck(git, undefined, landing);
+      const land = (check, windows) =>
+        landAfterLocalCheck({ cwd: lander, remote: "origin" }, check, windows);
+
+      assert.equal((await land(first.check, REJECTED)).status, "windows-check-failed");
+      const [tree, base] = first.checked[0].split(" ");
+      recordPass(lander, tree, base, { epoch: worktree });
+      writeCacheAudit(directory, { ...audit, epoch: "two" });
+      const again = listingCheck(git, undefined, "two");
+      assert.equal((await land(again.check, REJECTED)).status, "windows-check-failed");
+      assert.equal(again.checked.length, rerun ? 1 : 0);
+      // The push gate asks for no check that the landing skipped, and the next landing has nothing left to check.
+      requirePass(lander, "HEAD", base);
+      assert.equal((await land(again.check, PASSED)).status, "landed");
+      assert.equal(again.checked.length, rerun ? 1 : 0);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 for (const [found, epoch, rerun] of [
   ["wrong cached passes", "one", true],

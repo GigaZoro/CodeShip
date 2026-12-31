@@ -19,8 +19,13 @@ export function recordPass(
   base: string,
   run: PassEpoch | (PassEpoch & CheckedRun),
 ): void;
-/** The epoch of the recorded pass that counts, or undefined without one. */
-export function passEpoch(cwd: string, tree: string, base: string): string | null | undefined;
+/** A recorded pass that counts, the commit it was compared with and the checkout that ran it. */
+export interface StandingPass extends PassEpoch, Partial<CheckedRun> {
+  readonly base: string;
+  readonly checkout: string;
+  readonly recordedAt: number;
+}
+export function standingPasses(cwd: string, tree: string): ReadonlyArray<StandingPass>;
 /** What failed on a kept tree: the commit HEAD was at, and each failed step with the tests it names. */
 export interface FailedCheck {
   readonly commit: string;

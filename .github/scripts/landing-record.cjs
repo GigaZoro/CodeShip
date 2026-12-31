@@ -4,7 +4,6 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { auditDirectory, passCounts } = require("../../scripts/lib/cache-audit.ts");
 
 // 2: every failed landing names `failedStep`, and a gate wait that took no time records 0 instead of nothing.
 const SCHEMA = 2;
@@ -482,22 +481,16 @@ function failedChecksOf(gitDir, tree, base) {
   return failures;
 }
 
-const passFile = (gitDir, tree, base, check) =>
-  path.join(
-    gitDir,
-    RECORDS_FOLDER,
-    PASSES_FOLDER,
-    [tree, base, ...(check ? [check] : [])].join("."),
-  );
+const windowsPassFile = (gitDir, tree, base) =>
+  path.join(gitDir, RECORDS_FOLDER, PASSES_FOLDER, `${tree}.${base}.windows`);
 
 /**
- * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. Only landings write these,
- * since they check a private checkout. `check` names one other than check:changed, and `epoch` the cache audit's one
- * whose passes it may have replayed, or null. It never throws: without the note the next landing checks again.
+ * Notes that Windows passed for `tree` against `base`, and drops expired notes. A pass of check:changed has its own
+ * record (check-changed-receipt.cjs). It never throws: without the note the next landing asks Windows again.
  */
-function recordLandingPass(gitDir, tree, base, { check, epoch }) {
+function recordWindowsPass(gitDir, tree, base) {
   try {
-    const file = passFile(gitDir(), tree, base, check);
+    const file = windowsPassFile(gitDir(), tree, base);
     const folder = path.dirname(file);
     fs.mkdirSync(folder, { recursive: true });
     for (const name of fs.readdirSync(folder)) {
@@ -505,41 +498,32 @@ function recordLandingPass(gitDir, tree, base, { check, epoch }) {
       const stat = fs.statSync(old, { throwIfNoEntry: false });
       if (stat && Date.now() - stat.mtimeMs > PASS_TTL_MS) fs.rmSync(old, { force: true });
     }
-    // Written then renamed, so a reader never finds half of it.
-    const temp = `${file}.${process.pid}`;
-    fs.writeFileSync(temp, JSON.stringify({ epoch }));
-    fs.renameSync(temp, file);
+    fs.writeFileSync(file, "");
   } catch (error) {
-    warn("note the check's pass", error);
+    warn("note the Windows pass", error);
   }
 }
 
-/**
- * Whether a landing's check passed for `tree` against `base` within the last day, on cached passes no comparison has
- * found wrong since.
- */
-function landingPassed(gitDir, tree, base, check) {
+/** Whether Windows passed for `tree` against `base` within the last day. */
+function windowsPassed(gitDir, tree, base) {
   try {
-    const file = passFile(gitDir(), tree, base, check);
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
-    if (stat === undefined || Date.now() - stat.mtimeMs > PASS_TTL_MS) return false;
-    const text = fs.readFileSync(file, "utf8");
-    // An empty note names no epoch.
-    return text !== "" && passCounts(auditDirectory(gitDir()), JSON.parse(text).epoch);
+    const stat = fs.statSync(windowsPassFile(gitDir(), tree, base), { throwIfNoEntry: false });
+    return stat !== undefined && Date.now() - stat.mtimeMs <= PASS_TTL_MS;
   } catch (error) {
-    warn("read the earlier passes", error);
+    warn("read the earlier Windows passes", error);
     return false;
   }
 }
 
 module.exports = {
   FAILED_STEPS,
+  PASS_TTL_MS,
   REMOTE_FALLBACKS,
   STATUS_STEPS,
   checkFailureOf,
   checkStepKind,
   failedChecksOf,
-  landingPassed,
-  recordLandingPass,
+  recordWindowsPass,
   startLandingRecord,
+  windowsPassed,
 };

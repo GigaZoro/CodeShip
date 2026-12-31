@@ -33,6 +33,7 @@ import {
   writeReleaseNote,
 } from "./upstream-sync.ts";
 import { discoverPackageConfiguredTests } from "./upstream-sync-suites.ts";
+import { auditDirectory, auditFile, newAudit, writeCacheAudit } from "./cache-audit.ts";
 
 const START = new Date("2026-11-16T07:00:00Z");
 /** Release notes with one bullet per `YYYY-MM-DD — Title` entry. */
@@ -181,24 +182,32 @@ function fixture(
   };
 }
 
-/** The receipt check:changed records when it passes for `covers`. */
+/** The receipt check:changed records when it passes for `covers`, by default without a cached pass it replayed. */
 function recordReceipt(
   worktree: string,
   covers: ReturnType<typeof checkCommand>["covers"],
   tests?: CheckedTests,
+  epoch: string | null = null,
 ) {
   recordPass(worktree, git(worktree, "rev-parse", `${covers.commit}^{tree}`), covers.base, {
-    epoch: null,
+    epoch,
     ...(tests && { commit: covers.commit, ...tests }),
   });
 }
 
 /** Step 7a passes for the checkout as it is. */
-function passCheck(worktree: string, tests?: CheckedTests) {
+function passCheck(worktree: string, tests?: CheckedTests, epoch: string | null = null) {
   const { covers } = checkCommand(worktree, {});
-  recordReceipt(worktree, covers, tests);
+  recordReceipt(worktree, covers, tests, epoch);
   recordCheck(worktree, covers);
 }
+
+const cacheAudit = (worktree: string) =>
+  auditDirectory(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"));
+
+/** The clone's cache audit starts this epoch, as it does when a comparison finds wrong cached passes. */
+const enterEpoch = (worktree: string, epoch: string) =>
+  writeCacheAudit(cacheAudit(worktree), { ...newAudit(START.toISOString()), epoch });
 
 /** Step 8's answer to `verify`: the sync branch fast-forwards to the merge `land` made. */
 function fastForward(worktree: string, result: Awaited<ReturnType<typeof land>>): string {
@@ -1531,26 +1540,28 @@ describe("upstream sync suites (AB#18874)", () => {
       { discoverConfiguredTests: discover },
     );
     expect(withoutTests.recordValid).toBe(false);
-    expect(withoutTests.invalidReason).toMatch(/lists no test files/);
+    expect(withoutTests.invalidReason).toMatch(/No step 7a pass that still counts lists test/);
     expect(withoutTests.toRun).toEqual(["apps/server"]);
 
-    // 4. Replacing recorded step 7a coverage during discovery at the same commit and base must
-    // classify against the final snapshot rather than reusing pre-discovery coverage.
-    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
-    const replacedDuringDiscovery = await planSuites(
+    // 4. Cached passes retired during discovery take the coverage with them: it is classified against the final
+    // snapshot, not against what counted before discovery.
+    enterEpoch(repo.sync, "one");
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] }, "one");
+    const retiredDuringDiscovery = await planSuites(
       repo.sync,
       ["apps/server"],
       {},
       {
         discoverConfiguredTests: async () => {
-          passCheck(repo.sync, { passed: [], skipped: [] });
+          enterEpoch(repo.sync, "two");
           return ["apps/server/src/a.test.ts"];
         },
       },
     );
-    expect(replacedDuringDiscovery.recordValid).toBe(true);
-    expect(replacedDuringDiscovery.toRun).toEqual(["apps/server"]);
-    expect(replacedDuringDiscovery.packages).toEqual([
+    expect(retiredDuringDiscovery.recordValid).toBe(false);
+    expect(retiredDuringDiscovery.invalidReason).toMatch(/comparison found wrong since/);
+    expect(retiredDuringDiscovery.toRun).toEqual(["apps/server"]);
+    expect(retiredDuringDiscovery.packages).toEqual([
       {
         directory: "apps/server",
         covered: false,
@@ -1596,7 +1607,7 @@ describe("upstream sync suites (AB#18874)", () => {
     ]);
   });
 
-  it("keeps step 7a's coverage when another commit with the same tree and base passes with other test files", async () => {
+  it("keeps step 7a's coverage apart when another commit with the same tree and base passes with other test files", async () => {
     const repo = fixture({
       seed: {
         "apps/server/package.json": JSON.stringify({
@@ -1626,19 +1637,72 @@ describe("upstream sync suites (AB#18874)", () => {
       return { valid: plan.recordValid, uncovered: plan.packages[0]?.uncovered };
     };
 
-    // Between the check's pass and the sync's record of it: the sync's own test files are unknown.
+    // Between the check's pass and the sync's record of it, and after that.
     recordReceipt(repo.sync, covers, { passed: [a], skipped: [] });
     passElsewhere({ passed: [a, b], skipped: [] });
     recordCheck(repo.sync, covers);
-    expect(await uncovered()).toEqual({ valid: false, uncovered: [a, b] });
-
-    // After it, in both directions.
-    passCheck(repo.sync, { passed: [a], skipped: [] });
+    expect(await uncovered()).toEqual({ valid: true, uncovered: [b] });
     passElsewhere({ passed: [a, b], skipped: [] });
     expect(await uncovered()).toEqual({ valid: true, uncovered: [b] });
-    passCheck(repo.sync, { passed: [a, b], skipped: [] });
+    // The sync's own commit passes again with the rest.
+    passCheck(repo.sync, { passed: [b], skipped: [] });
     passElsewhere({ passed: [], skipped: [] });
     expect(await uncovered()).toEqual({ valid: true, uncovered: [] });
+  });
+
+  it.each([
+    ["found wrong cached passes", (worktree: string) => enterEpoch(worktree, "two")],
+    [
+      "left an audit nobody can read",
+      (worktree: string) => NodeFS.writeFileSync(auditFile(cacheAudit(worktree)), "{"),
+    ],
+  ])("takes no pass that replayed the cache after a comparison %s", async (_, retire) => {
+    const test = "apps/server/src/a.test.ts";
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        [test]: "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    const main = repo.originMain();
+    const checked = repo.head();
+    const suites = async () =>
+      (await planSuites(repo.sync, ["apps/server"], {}, { discoverConfiguredTests: () => [test] }))
+        .toRun;
+    enterEpoch(repo.sync, "one");
+    passCheck(repo.sync, { passed: [test], skipped: [] }, "one");
+    expect(status(repo.sync, later(1)).checked).toBe(checked);
+    expect(await suites()).toEqual([]);
+
+    retire(repo.sync);
+    expect(status(repo.sync, later(2)).checked).toBeNull();
+    expect(await suites()).toEqual(["apps/server"]);
+    expect(await land(repo.sync, later(3))).toEqual({
+      status: "unchecked",
+      head: checked,
+      checked: null,
+    });
+    expect(repo.originMain()).toBe(main);
+
+    // A pass that replayed nothing brings all of it back.
+    passCheck(repo.sync, { passed: [test], skipped: [] });
+    expect(status(repo.sync, later(4)).checked).toBe(checked);
+    expect(await suites()).toEqual([]);
+    expect(await land(repo.sync, later(5))).toEqual({ status: "landed", commit: checked });
+  });
+
+  it("reports a landed sync as landed after the passes it rested on were retired", async () => {
+    const repo = fixture();
+    begin(repo.sync, START);
+    enterEpoch(repo.sync, "one");
+    passCheck(repo.sync, undefined, "one");
+    git(repo.sync, "push", "-q", "origin", "HEAD:main");
+    enterEpoch(repo.sync, "two");
+    expect(await land(repo.sync, later(60))).toEqual({ status: "landed", commit: repo.head() });
   });
 
   it("skips spawning vp via the CLI when all requested packages are covered", () => {
@@ -1794,23 +1858,7 @@ describe("upstream sync suites (AB#18874)", () => {
     delete baseEnv.CHECK_CHANGED_TIMEOUT;
     delete baseEnv.CHECK_CHANGED_SLOT_PRIORITY;
 
-    // 1. Covered-only path (>100 KiB JSON stdout piped directly).
-    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
-    const coveredRun = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
-      cwd: repo.sync,
-      encoding: "utf8",
-      env: baseEnv,
-    });
-    expect(coveredRun.status, coveredRun.stderr).toBe(0);
-    expect(Buffer.byteLength(coveredRun.stdout, "utf8")).toBeGreaterThan(100_000);
-    const coveredJson = JSON.parse(coveredRun.stdout.trim()) as {
-      readonly ran: ReadonlyArray<string>;
-      readonly packages: ReadonlyArray<{ readonly excluded: ReadonlyArray<string> }>;
-    };
-    expect(coveredJson.ran).toEqual([]);
-    expect(coveredJson.packages[0]?.excluded).toHaveLength(2000);
-
-    // 2. Uncovered path (>100 KiB JSON stdout after child suite finishes).
+    // 1. Uncovered path (>100 KiB JSON stdout after child suite finishes): the pass ran no test of the package.
     passCheck(repo.sync, { passed: [], skipped: [] });
     const uncoveredRun = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
       cwd: repo.sync,
@@ -1828,6 +1876,22 @@ describe("upstream sync suites (AB#18874)", () => {
     expect(uncoveredJson.ran).toEqual(["apps/pkg"]);
     expect(uncoveredJson.exitCode).toBe(0);
     expect(uncoveredJson.packages[0]?.excluded).toHaveLength(2000);
+
+    // 2. Covered-only path (>100 KiB JSON stdout piped directly).
+    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
+    const coveredRun = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    expect(coveredRun.status, coveredRun.stderr).toBe(0);
+    expect(Buffer.byteLength(coveredRun.stdout, "utf8")).toBeGreaterThan(100_000);
+    const coveredJson = JSON.parse(coveredRun.stdout.trim()) as {
+      readonly ran: ReadonlyArray<string>;
+      readonly packages: ReadonlyArray<{ readonly excluded: ReadonlyArray<string> }>;
+    };
+    expect(coveredJson.ran).toEqual([]);
+    expect(coveredJson.packages[0]?.excluded).toHaveLength(2000);
   });
 
   it("discovers real Vitest package configs including root-config packages and server excludes", async () => {

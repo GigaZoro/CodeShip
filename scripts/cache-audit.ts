@@ -6,11 +6,12 @@ import * as NodeChildProcess from "node:child_process";
 
 import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
 import {
+  auditAlerts,
   auditDirectory,
   auditDue,
-  cacheTrust,
   readCacheAudit,
   startCacheAudit,
+  whyUncached,
 } from "./lib/cache-audit.ts";
 import { parseCommandLine } from "./lib/command-line.ts";
 
@@ -51,7 +52,10 @@ function due() {
 function status() {
   const recorded = readCacheAudit(directory());
   console.log(JSON.stringify(recorded.audit ?? {}, undefined, 2));
-  for (const line of cacheTrust(recorded, Date.now()).lines) console.log(line);
+  const now = Date.now();
+  const uncached = whyUncached(recorded, now);
+  if (uncached !== undefined) console.log(uncached);
+  for (const alert of auditAlerts(recorded, now)) console.log(alert);
 }
 
 // Loaded on demand, so that the other commands answer without an install.

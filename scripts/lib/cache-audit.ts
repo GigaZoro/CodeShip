@@ -216,16 +216,16 @@ export function auditDue({ audit }: RecordedAudit, now: number) {
   return age === undefined || age > DUE_MS || audit?.distrusted !== undefined;
 }
 
-/** Whether a run may replay cached passes at all, and the lines it prints when it may not or soon may not. */
-export function cacheTrust({ audit, unreadable }: RecordedAudit, now: number) {
+/** How the last comparison ended where it was not clean, to follow what that costs. */
+const lastEnding = (last: AuditRun | undefined) =>
+  last === undefined || last.outcome === "clean"
+    ? ""
+    : ` The last one, at ${last.commit.slice(0, 12)}, ended ${last.outcome}: ${last.notes[0] ?? "no reason recorded"}`;
+
+/** Why a run may replay no cached pass, as the line it prints; undefined while it may. */
+export function whyUncached({ audit, unreadable }: RecordedAudit, now: number) {
   const age = ageOf(audit?.cleanAt, now);
-  const lines: Array<string> = [];
-  const last = audit?.lastRun;
-  const ended =
-    last === undefined || last.outcome === "clean"
-      ? ""
-      : ` The last one, at ${last.commit.slice(0, 12)}, ended ${last.outcome}: ${last.notes[0] ?? "no reason recorded"}`;
-  const untrusted =
+  const reason =
     unreadable !== undefined
       ? `the cache audit cannot be read (${unreadable})`
       : audit?.distrusted !== undefined
@@ -235,29 +235,37 @@ export function cacheTrust({ audit, unreadable }: RecordedAudit, now: number) {
           : age > FRESH_MS
             ? `the last clean uncached comparison is ${hours(age)} old (limit ${hours(FRESH_MS)})`
             : undefined;
-  if (untrusted !== undefined) {
-    lines.push(
-      `check:changed: running every check uncached: ${untrusted}. Run \`${AUDIT_COMMAND}\`.${ended}`,
+  return reason === undefined
+    ? undefined
+    : `check:changed: running every check uncached: ${reason}. Run \`${AUDIT_COMMAND}\`.${lastEnding(audit?.lastRun)}`;
+}
+
+/** What someone has to act on, whatever the run that prints it goes on to do. */
+export function auditAlerts({ audit, unreadable }: RecordedAudit, now: number) {
+  if (unreadable !== undefined) {
+    return [
+      `ALERT: the cache audit cannot be read (${unreadable}), so nothing tells when a comparison last succeeded. ` +
+        "`node scripts/cache-audit.ts recover` replaces it.",
+    ];
+  }
+  if (audit === undefined) return [];
+  const alerts: Array<string> = [];
+  // A clone that never had a clean comparison has been waiting for one since it started to expect them.
+  const silence = ageOf(audit.cleanAt, now) ?? ageOf(audit.since, now);
+  if (silence === undefined || silence > SILENT_MS) {
+    const lasted = silence === undefined ? "an unknown time" : hours(silence);
+    alerts.push(
+      `ALERT: no uncached comparison of the check cache has succeeded for ${lasted} (limit ${hours(SILENT_MS)}). ` +
+        `Its scheduled task on this machine is off or failing.${lastEnding(audit.lastRun)}`,
     );
   }
-  if (audit !== undefined) {
-    // A clone that never had a clean comparison has been waiting for one since it started to expect them.
-    const silence = age ?? ageOf(audit.since, now);
-    if (silence === undefined || silence > SILENT_MS) {
-      const lasted = silence === undefined ? "an unknown time" : hours(silence);
-      lines.push(
-        `ALERT: no uncached comparison of the check cache has succeeded for ${lasted} (limit ${hours(SILENT_MS)}). ` +
-          `Its scheduled task on this machine is off or failing.${ended}`,
-      );
-    }
-    const suspended = Object.keys(audit.suspended).sort();
-    if (suspended.length > 0) {
-      lines.push(
-        `ALERT: an uncached run contradicted the cached pass of ${suspended.join(", ")}, so no run replays it.`,
-      );
-    }
+  const suspended = Object.keys(audit.suspended).sort();
+  if (suspended.length > 0) {
+    alerts.push(
+      `ALERT: an uncached run contradicted the cached pass of ${suspended.join(", ")}, so no run replays it.`,
+    );
   }
-  return { trusted: untrusted === undefined, lines };
+  return alerts;
 }
 
 /** A cached pass that this commit's inputs would replay now. */

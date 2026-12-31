@@ -158,8 +158,8 @@ also stops it.
 
 The checks select their files from the tree a commit of the checkout would get under Git's own
 settings: tracked changes and untracked files that are not ignored. Each pass, a cached one
-included, records that tree. The receipt lives in the repository's git
-directory, so every worktree shares it. The tracked pre-push hook
+included, leaves a receipt that names that tree. No later pass replaces it. Receipts live in the repository's git
+directory, so every worktree shares them. The tracked pre-push hook
 ([.vite-hooks/pre-push](../../.vite-hooks/pre-push), through
 [check-changed-receipt.cjs](../../.github/scripts/check-changed-receipt.cjs)) refuses a push to
 `main` unless a pass covers the pushed commit's tree and compared it against the commit the remote's
@@ -255,16 +255,18 @@ So each machine compares its cached passes with uncached runs every day: the sch
 The comparison runs every check uncached, and again as recorded where a cached pass that still matches did not hold.
 It also edits a file a cached test reads, itself and through a child process, and expects the test to rerun each time.
 
-- A check that fails twice against its cached pass is suspended for that clone: later runs print an `ALERT:` line and run it uncached.
+- A check that fails twice against its cached pass is suspended for that clone: every later run first prints an `ALERT:` line, then runs it uncached.
+  Only a check that ran to its end counts. One that was stopped leaves the comparison incomplete, whatever failures it had printed.
   Once its fix is on main, `node scripts/cache-audit.ts resume <check>` lets runs cache it again.
 - The same finding retires every pass the clone recorded, since what hid one failure may hide others.
-  The cached passes, the push gate's receipts and the landing notes all name the audit's epoch, and a wrong pass starts a new one, so the next run in each checkout starts cold.
-  A pass that replayed no cached one rests on no epoch and keeps counting.
+  Each cached pass and each receipt names the audit's epoch, and a wrong pass starts a new one, so the next run in each checkout starts cold.
+  The push gate, reviews, landings and the upstream sync all read the receipts, each time they need one, so none of them counts a retired pass.
+  A receipt of a run that replayed no cached pass names no epoch and keeps counting.
 - An edit that the cache misses retires them too, and runs neither replay nor share passes until a comparison is clean again.
 - A run that was under way when a comparison found a wrong pass fails and asks to be repeated, since it may rest on that pass.
 - Cached passes count for 48 hours after the last clean comparison started.
   Past that, or in a clone that never had one, `check:changed` runs every check uncached and says why. It still shares its test passes for later runs.
-- After 36 hours without a clean comparison, counted from a clone's first check if it never had one, every run prints an `ALERT:` line, since the task is then off or failing.
+- After 36 hours without a clean comparison, counted from a clone's first check if it never had one, every run first prints an `ALERT:` line, since the task is then off or failing.
 
 `node scripts/cache-audit.ts status` shows the last comparison and the suspended checks, which live in `t3-check-changed/cache-audit.json` in the clone's common Git folder.
 Do not move or delete that file: a file that cannot be read stops all replay, because it may name wrong passes.
@@ -358,11 +360,11 @@ Once a waiting lander takes a slot, it re-checks its worktree and rebases onto f
 Only the turn holder (`turn !== null`, for `finalize` or an under-turn re-check) falls back to a transient overflow checkout when all warm slots are busy,
 stopping any active child tree before removing it after the run or on stop, so it never stalls behind pre-turn landers.
 Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a turn lasts for the push alone unless main moved during the wait; then the lander rebases and checks again under the turn.
-A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
-and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
-a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
-Only a landing's own passes count because they read a private checkout. A `vp run check:changed` in a worktree is not reused.
-A Windows pass is noted and reused the same way (`windows` in `reusedChecks`); a run that was skipped, stopped or unreadable never counts as one.
+The receipt of a `check:changed` that a landing ran saves every landing of that clone the same check for a day:
+none checks that tree against that base again, before the wait, in speculation or under the turn.
+So a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
+Only a landing's own passes count because they read a private checkout, which the receipt names. A `vp run check:changed` in a worktree is not reused.
+A Windows pass is noted in `t3-landing/passed/` in the clone's common Git folder and reused the same way (`windows` in `reusedChecks`); a run that was skipped, stopped or unreadable never counts as one.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,

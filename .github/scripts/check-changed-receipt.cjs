@@ -3,6 +3,7 @@
 // it with the commit main is at. `covers` answers a review's admission the same way, against the
 // commit's own base. Plain Node with no dependencies, so the hook needs no install.
 const { execFileSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -140,8 +141,10 @@ function readWorkingTree(cwd, objects) {
   }
 }
 
-// `run` holds the `epoch` whose cached passes the check may have replayed, null when it replayed none, and with a test
-// step the test files it ran and the commit it ran them at, which an upstream sync's `suites` need not run again.
+// Each pass is a record of its own that no later one replaces: another check of the same tree, against the same base, can
+// rest on passes that the cache audit retires, or run other test files. `run` holds the `epoch` whose cached passes the
+// check may have replayed, null when it replayed none, and with a test step the test files it ran and the commit it ran
+// them at, which an upstream sync's `suites` need not run again.
 function recordPass(cwd, tree, base, run) {
   if (!OBJECT_ID.test(tree) || !OBJECT_ID.test(base)) {
     throw new Error(`check-changed-receipt: not object ids: ${tree} ${base}`);
@@ -154,29 +157,38 @@ function recordPass(cwd, tree, base, run) {
     const stat = fs.statSync(file, { throwIfNoEntry: false });
     if (stat && now - stat.mtimeMs > RECEIPT_DAYS * DAY_MS) fs.rmSync(file, { force: true });
   }
+  const name = `${tree}.${base}.${randomUUID()}`;
   // Written then renamed, so a reader never finds half of it.
-  const temp = path.join(directory, `writing-${process.pid}-${tree}.${base}`);
-  fs.writeFileSync(temp, JSON.stringify(run));
-  fs.renameSync(temp, path.join(directory, `${tree}.${base}`));
+  const temp = path.join(directory, `writing-${name}`);
+  fs.writeFileSync(temp, JSON.stringify({ ...run, checkout: path.resolve(cwd) }));
+  fs.renameSync(temp, path.join(directory, name));
 }
 
-// The pass a receipt records, or undefined when it does not count: an unreadable one, one that names no epoch, or one
-// that replayed passes the cache audit has retired since. Every reader asks here, since nothing removes such a receipt.
-function standingPass(directory, name) {
-  let run;
+// What a receipt says, or undefined for one that is gone, cut short, or from before each pass named its checkout.
+function readPass(file) {
   try {
-    run = JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
+    const run = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (typeof run?.checkout !== "string") return undefined;
+    return { ...run, recordedAt: fs.statSync(file).mtimeMs };
   } catch (error) {
     if (error instanceof SyntaxError || error.code === "ENOENT") return undefined;
     throw error;
   }
-  return passCounts(path.dirname(directory), run?.epoch) ? run : undefined;
 }
 
-// The epoch of the pass that counts for `tree` against `base`, which is null for one that replayed nothing, or
-// undefined without such a pass.
-const passEpoch = (cwd, tree, base) =>
-  standingPass(receiptDirectory(cwd), `${tree}.${base}`)?.epoch;
+// Every pass of `tree` that counts now, with the base it was compared with. A pass that replayed cached ones stops
+// counting once the cache audit retires those, and nothing removes its receipt, so whatever rests on a pass asks here
+// each time and keeps no copy of the answer.
+function standingPasses(cwd, tree) {
+  const directory = receiptDirectory(cwd);
+  return (fs.existsSync(directory) ? fs.readdirSync(directory) : [])
+    .filter((name) => name.startsWith(`${tree}.`))
+    .flatMap((name) => {
+      const run = readPass(path.join(directory, name));
+      if (run === undefined || !passCounts(path.dirname(directory), run.epoch)) return [];
+      return [{ ...run, base: name.split(".")[1] }];
+    });
+}
 
 // Keeps the tree a failed check ran on, whose new objects are in `objects`, as a commit on `base` whose message is
 // what failed, and answers the ref. Git's default refspecs push none of refs/t3.
@@ -243,23 +255,23 @@ function expireFailedTrees(cwd, now = Date.now()) {
   }
 }
 
-// The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that counts and
-// recorded them: one with no test step did not, and a pass of another commit with the same tree replaces this one's.
+// The test files the passes of `commit` against `base` ran, or undefined without one that recorded any: one with no test
+// step did not, and one of another commit with the same tree says nothing about this commit's.
 function checkedTests(cwd, commit, base) {
   const tree = rerunAfterTimeout(() =>
     git(cwd, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`]),
   );
-  const run = standingPass(receiptDirectory(cwd), `${tree}.${base}`);
-  return run?.commit === commit ? { passed: run.passed, skipped: run.skipped } : undefined;
+  const runs = standingPasses(cwd, tree).filter(
+    (pass) => pass.commit === commit && pass.base === base,
+  );
+  if (runs.length === 0) return undefined;
+  const passed = new Set(runs.flatMap((run) => run.passed));
+  const skipped = new Set(runs.flatMap((run) => run.skipped).filter((file) => !passed.has(file)));
+  return { passed: [...passed], skipped: [...skipped] };
 }
 
-// The commits each pass of `tree` that counts was compared against.
-function passedBases(cwd, tree) {
-  const directory = receiptDirectory(cwd);
-  return (fs.existsSync(directory) ? fs.readdirSync(directory) : [])
-    .filter((name) => name.startsWith(`${tree}.`) && standingPass(directory, name))
-    .map((name) => name.slice(tree.length + 1));
-}
+// The commits that the passes of `tree` that count were compared with.
+const passedBases = (cwd, tree) => [...new Set(standingPasses(cwd, tree).map(({ base }) => base))];
 
 // Why a check that did pass may be missing.
 const RETIRED = ", or replayed cached passes that a comparison found wrong since";
@@ -355,11 +367,11 @@ module.exports = {
   alternateObjectDirectory,
   checkedTests,
   expireFailedTrees,
-  passEpoch,
   recordPass,
   requirePass,
   retainFailedTree,
   reviewCoverage,
+  standingPasses,
   sweepStaleTempDirs,
   workingTree,
 };

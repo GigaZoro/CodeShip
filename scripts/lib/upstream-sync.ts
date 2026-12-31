@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import {
   checkedTests,
   requirePass,
+  standingPasses,
   type CheckedTests,
 } from "../../.github/scripts/check-changed-receipt.cjs";
 import { markedFiles } from "../../.github/scripts/git-history.cjs";
@@ -63,14 +64,6 @@ interface CheckedCommit {
   readonly base: string;
 }
 
-/**
- * With the test files the pass ran, absent when it recorded none. Kept here because every worktree shares the pass's
- * receipt: a check of another commit with the same tree and base replaces it.
- */
-interface CheckedPass extends CheckedCommit {
-  readonly tests?: CheckedTests | undefined;
-}
-
 export interface SuitePlan {
   readonly commit: string;
   readonly base: string;
@@ -91,8 +84,11 @@ interface SyncState {
   readonly base: string;
   readonly upstream: string;
   readonly attempts: ReadonlyArray<MergeAttempt>;
-  /** Step 7a's last pass. `land` pushes that commit alone, and only while its base is still the run's. */
-  readonly checked?: CheckedPass;
+  /**
+   * What step 7a last passed for. `land` pushes that commit alone, and only while its base is still the run's. Whether
+   * the pass still counts and which tests it ran is asked of its own record each time, which can stop counting.
+   */
+  readonly checked?: CheckedCommit;
   /** What the run's sync lease keeps other pushes to main off: absent without one, and once released. */
   readonly leased?: ReadonlyArray<string>;
   /** Conflicted files with more importers than SYNC_LEASE_IMPORTER_CAP, whose importers the lease leaves out. */
@@ -210,9 +206,16 @@ function allConflicts(state: SyncState): ReadonlyArray<string> {
   return [...new Set(state.attempts.flatMap((attempt) => attempt.conflicts))];
 }
 
-/** The commit `land` may push: a pass against an older base does not cover main's merged commits. */
-function checkedCommit(state: SyncState): string | null {
-  return state.checked?.base === state.base ? state.checked.commit : null;
+/** The commit step 7a last passed for: a pass against an older base does not cover main's merged commits. */
+const recordedCommit = (state: SyncState): string | null =>
+  state.checked?.base === state.base ? state.checked.commit : null;
+
+/** The commit `land` may push: the recorded one while the push gate still takes a pass of it. */
+function checkedCommit(worktree: string, state: SyncState): string | null {
+  const commit = recordedCommit(state);
+  if (commit === null) return null;
+  const tree = gitOrThrow(worktree, "rev-parse", `${commit}^{tree}`);
+  return standingPasses(worktree, tree).some(({ base }) => base === state.base) ? commit : null;
 }
 
 /** HEAD, when the worktree holds nothing else: check:changed reads uncommitted, untracked and marked files too. */
@@ -600,7 +603,7 @@ export function status(worktree: string, now: Date): SyncStatus {
   const left = Date.parse(state.startedAt) + RUN_LIMIT_MS - now.getTime();
   return {
     base: state.base,
-    checked: checkedCommit(state),
+    checked: checkedCommit(worktree, state),
     mergesLeft: Math.max(0, MAX_MERGES - state.attempts.length),
     minutesLeft: Math.max(0, Math.floor(left / 60_000)),
     attempts: state.attempts,
@@ -708,24 +711,35 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
       { cause: error },
     );
   }
-  const tests = checkedTests(worktree, covers.commit, covers.base);
-  writeState(worktree, { ...readState(worktree), checked: { ...covers, tests } });
+  writeState(worktree, { ...readState(worktree), checked: covers });
 }
 
-function checkedCoverageInvalidReason(state: SyncState, commit: string): string | undefined {
+/** The test files step 7a ran for `commit`, or why none of its passes covers them. */
+function checkedCoverage(
+  worktree: string,
+  state: SyncState,
+  commit: string,
+): { readonly tests: CheckedTests } | { readonly invalidReason: string } {
   if (state.checked === undefined) {
-    return "No recorded step 7a check pass.";
+    return { invalidReason: "No recorded step 7a check pass." };
   }
   if (state.checked.base !== state.base) {
-    return `Recorded step 7a pass covered base ${state.checked.base.slice(0, 12)}, not current base ${state.base.slice(0, 12)}.`;
+    return {
+      invalidReason: `Recorded step 7a pass covered base ${state.checked.base.slice(0, 12)}, not current base ${state.base.slice(0, 12)}.`,
+    };
   }
   if (state.checked.commit !== commit) {
-    return `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
+    return {
+      invalidReason: `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`,
+    };
   }
-  if (state.checked.tests === undefined) {
-    return "The recorded step 7a pass lists no test files.";
-  }
-  return undefined;
+  const tests = checkedTests(worktree, commit, state.base);
+  return tests === undefined
+    ? {
+        invalidReason:
+          "No step 7a pass that still counts lists test files: it ran none, or it replayed cached passes that a comparison found wrong since.",
+      }
+    : { tests };
 }
 
 /**
@@ -766,16 +780,18 @@ export async function planSuites(
   // and classify all coverage fields against this single final validated snapshot.
   const stateAfter = readState(worktree);
   const commitAfter = cleanHead(worktree);
-  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter);
+  let coverage = checkedCoverage(worktree, stateAfter, commitAfter);
   if (
-    invalidReason === undefined &&
+    "tests" in coverage &&
     (commitAfter !== commitBefore || stateAfter.base !== stateBefore.base)
   ) {
-    invalidReason = `Checkout or sync base changed during suite discovery (${commitBefore.slice(0, 12)} -> ${commitAfter.slice(0, 12)}).`;
+    coverage = {
+      invalidReason: `Checkout or sync base changed during suite discovery (${commitBefore.slice(0, 12)} -> ${commitAfter.slice(0, 12)}).`,
+    };
   }
-  const recordValid = invalidReason === undefined;
+  const recordValid = "tests" in coverage;
   const packages = classifyPackageSuiteCoverage(discovered, {
-    checkedTests: stateAfter.checked?.tests,
+    checkedTests: "tests" in coverage ? coverage.tests : undefined,
     recordValid,
   });
 
@@ -787,7 +803,7 @@ export async function planSuites(
     commit: commitAfter,
     base: stateAfter.base,
     recordValid,
-    ...(invalidReason === undefined ? {} : { invalidReason }),
+    ...("invalidReason" in coverage ? { invalidReason: coverage.invalidReason } : {}),
     packages,
     toRun,
     args:
@@ -979,11 +995,11 @@ export async function land(
   const state = readState(worktree);
   const hold = (reason: "conflicts" | "merge-limit" | "time-limit", from = state): SyncResult =>
     releasing(worktree, { status: "hold", reason, conflicts: allConflicts(from) });
-  const checked = checkedCommit(state);
+  const recorded = recordedCommit(state);
   gitOrThrow(worktree, "fetch", "-q", "origin");
-  // A push whose reply was lost, or one cut by the time limit, may have landed.
-  if (checked !== null && holdsCandidate(worktree, checked)) {
-    return releasing(worktree, { status: "landed", commit: checked });
+  // A push whose reply was lost, or one cut by the time limit, may have landed, whatever its pass counts for now.
+  if (recorded !== null && holdsCandidate(worktree, recorded)) {
+    return releasing(worktree, { status: "landed", commit: recorded });
   }
   if (outOfTime(state, now)) return hold("time-limit");
   // The push below waits for main's turn, so the lease starts its whole TTL again first.
@@ -993,6 +1009,7 @@ export async function land(
   }
   // As `check` required: a change beside the commit would not land with it.
   let head = cleanHead(worktree);
+  const checked = checkedCommit(worktree, state);
   if (checked === null || head !== checked) return { status: "unchecked", head, checked };
   const landed = { status: "landed", commit: checked } as const;
   let main = gitOrThrow(worktree, "rev-parse", "origin/main");

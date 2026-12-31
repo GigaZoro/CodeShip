@@ -6,12 +6,12 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  auditAlerts,
   auditDue,
   auditFile,
   type AuditRun,
   type CacheAudit,
   type CachedClaim,
-  cacheTrust,
   DUE_MS,
   disjointRuns,
   type Found,
@@ -26,6 +26,7 @@ import {
   type UncachedResult,
   type UncachedRun,
   unsettledChecks,
+  whyUncached,
   writeCacheAudit,
 } from "./cache-audit.ts";
 
@@ -54,12 +55,12 @@ const tempDirectory = () => {
   };
 };
 
-describe("cacheTrust", () => {
+describe("whyUncached", () => {
   it.each([
     ["a minute old", MINUTE],
     ["exactly 48 hours old", FRESH_MS],
   ])("replays cached passes while the last clean comparison is %s", (_, age) => {
-    expect(cacheTrust({ audit: cleanAgo(age) }, NOW).trusted).toBe(true);
+    expect(whyUncached({ audit: cleanAgo(age) }, NOW)).toBeUndefined();
   });
 
   it.each([
@@ -86,41 +87,56 @@ describe("cacheTrust", () => {
       "the cache audit cannot be read (it holds no audit)",
     ],
   ])("replays none when %s, and says why", (_, recorded, why) => {
-    const { trusted, lines } = cacheTrust(recorded, NOW);
-    expect(trusted).toBe(false);
-    expect(lines[0]).toContain(`running every check uncached: ${why}`);
-    expect(lines[0]).toContain("Run `vp run cache:audit`.");
+    const line = whyUncached(recorded, NOW);
+    expect(line).toContain(`running every check uncached: ${why}`);
+    expect(line).toContain("Run `vp run cache:audit`.");
   });
 
-  it("alerts after 36 hours without a clean comparison, while passes still count", () => {
-    expect(cacheTrust({ audit: cleanAgo(SILENT_MS) }, NOW)).toEqual({ trusted: true, lines: [] });
+  it("tells how the last comparison ended when that was not clean", () => {
     const lastRun = run("incomplete", ["the comparison stopped: no space left"]);
-    const { trusted, lines } = cacheTrust(
-      { audit: { ...cleanAgo(SILENT_MS + MINUTE), lastRun } },
-      NOW,
+    expect(whyUncached({ audit: { ...base, lastRun } }, NOW)).toContain(
+      "at 0123456789ab, ended incomplete: the comparison stopped: no space left",
     );
-    expect(trusted).toBe(true);
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(/^ALERT: no uncached comparison .* for 36h \(limit 36h\)/);
-    expect(lines[0]).toContain(
+  });
+
+  it("does not depend on suspended checks, which stay out of the cache by themselves", () => {
+    const suspended = { "a#t": suspension };
+    expect(whyUncached({ audit: { ...cleanAgo(MINUTE), suspended } }, NOW)).toBeUndefined();
+  });
+});
+
+describe("auditAlerts", () => {
+  it("alerts after 36 hours without a clean comparison, while passes still count", () => {
+    expect(auditAlerts({ audit: cleanAgo(SILENT_MS) }, NOW)).toEqual([]);
+    const lastRun = run("incomplete", ["the comparison stopped: no space left"]);
+    const silent = { audit: { ...cleanAgo(SILENT_MS + MINUTE), lastRun } };
+    expect(whyUncached(silent, NOW)).toBeUndefined();
+    const alerts = auditAlerts(silent, NOW);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatch(/^ALERT: no uncached comparison .* for 36h \(limit 36h\)/);
+    expect(alerts[0]).toContain(
       "at 0123456789ab, ended incomplete: the comparison stopped: no space left",
     );
   });
 
   it("alerts in a clone that waited 36 hours for its first comparison, and not before", () => {
-    const alerts = (waited: number) =>
-      cacheTrust({ audit: { ...base, since: ago(waited) } }, NOW).lines.filter((line) =>
-        line.startsWith("ALERT: no uncached comparison"),
-      );
+    const alerts = (waited: number) => auditAlerts({ audit: { ...base, since: ago(waited) } }, NOW);
     expect(alerts(SILENT_MS)).toEqual([]);
     expect(alerts(SILENT_MS + MINUTE)).toEqual([expect.stringContaining("for 36h (limit 36h)")]);
   });
 
-  it("names each suspended check, and keeps the others replaying", () => {
+  it("names each suspended check", () => {
     const suspended = { "b.test.ts": suspension, "a#t": suspension };
-    const { trusted, lines } = cacheTrust({ audit: { ...cleanAgo(MINUTE), suspended } }, NOW);
-    expect(trusted).toBe(true);
-    expect(lines).toEqual([expect.stringMatching(/^ALERT: .* cached pass of a#t, b\.test\.ts,/)]);
+    expect(auditAlerts({ audit: { ...cleanAgo(MINUTE), suspended } }, NOW)).toEqual([
+      expect.stringMatching(/^ALERT: .* cached pass of a#t, b\.test\.ts,/),
+    ]);
+  });
+
+  it("says nothing in a clone where no check has run, and alerts where the audit cannot tell", () => {
+    expect(auditAlerts({}, NOW)).toEqual([]);
+    expect(auditAlerts({ unreadable: "it holds no audit" }, NOW)).toEqual([
+      expect.stringMatching(/^ALERT: the cache audit cannot be read \(it holds no audit\)/),
+    ]);
   });
 });
 
@@ -176,7 +192,7 @@ describe("the recorded audit", () => {
     const recorded = readCacheAudit(directory.path);
     expect(recorded.audit).toBeUndefined();
     expect(recorded.unreadable).toContain("cache-audit.json holds no audit");
-    expect(cacheTrust(recorded, NOW).trusted).toBe(false);
+    expect(whyUncached(recorded, NOW)).toContain("the cache audit cannot be read");
   });
 
   it("trusts no file cut short", () => {
@@ -393,13 +409,13 @@ describe("recordComparison", () => {
 
   it("ends trust when the cache missed an edit, until a comparison is clean again", () => {
     const broken = recordComparison(before, run("contradiction"), found({ trackerBroken: true }));
-    expect(cacheTrust({ audit: broken }, NOW).trusted).toBe(false);
+    expect(whyUncached({ audit: broken }, NOW)).toContain("the cache misses edits");
     expect(broken.epoch).not.toBe("one");
     const { epoch } = broken;
     const still = recordComparison(broken, run("incomplete"), found({ epoch }));
-    expect(cacheTrust({ audit: still }, NOW).trusted).toBe(false);
+    expect(whyUncached({ audit: still }, NOW)).toContain("the cache misses edits");
     const clean = recordComparison(still, run("clean"), found({ epoch }));
-    expect(cacheTrust({ audit: clean }, NOW)).toEqual({ trusted: true, lines: [] });
+    expect(whyUncached({ audit: clean }, NOW)).toBeUndefined();
   });
 
   it("suspends each contradicted check, and a later clean comparison lifts none", () => {

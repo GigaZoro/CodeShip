@@ -9,10 +9,10 @@ const {
   alternateObjectDirectory,
   checkedTests,
   expireFailedTrees,
-  passEpoch,
   recordPass,
   requirePass,
   retainFailedTree,
+  standingPasses,
   sweepStaleTempDirs,
   workingTree,
 } = require("./check-changed-receipt.cjs");
@@ -320,37 +320,39 @@ test("a pass covers the push only when it compared against the commit main is at
     requirePass(work, head, main);
   }));
 
-test("a pass keeps the test files it ran for its own commit and base, the latest pass replacing them, beside the push gate's answer", () =>
+test("the passes of a commit and base together tell the test files they ran, beside the push gate's answer", () =>
   withRoot((root) => {
     const { work, git, write, commit, base } = fixture(root);
     write("app.txt", "two\n");
     const head = commit("app.txt");
     const tree = git("rev-parse", "HEAD^{tree}");
-    const first = { passed: ["a.test.ts"], skipped: ["b.test.ts"] };
-    const second = { passed: ["研究.test.ts"], skipped: [] };
+    const first = { passed: ["a.test.ts"], skipped: ["b.test.ts", "c.test.ts"] };
+    const second = { passed: ["研究.test.ts", "b.test.ts"], skipped: [] };
 
+    assert.equal(checkedTests(work, head, base), undefined);
+    // One with no test step.
+    recordPass(work, tree, base, UNCACHED);
     assert.equal(checkedTests(work, head, base), undefined);
     recordPass(work, tree, base, { ...UNCACHED, commit: head, ...first });
     assert.deepEqual(checkedTests(work, head, base), first);
     assert.equal(checkedTests(work, head, head), undefined);
     assert.equal(checkedTests(work, base, base), undefined);
-    recordPass(work, tree, base, { ...UNCACHED, commit: head, ...second });
-    assert.deepEqual(checkedTests(work, head, base), second);
     requirePass(work, head, base);
     // Another commit with the same files: one push gate answer for both, and only its own test files.
     git("-c", "core.hooksPath=", "commit", "-q", "--allow-empty", "-m", "same tree");
     const twin = git("rev-parse", "HEAD");
     assert.equal(git("rev-parse", "HEAD^{tree}"), tree);
     assert.equal(checkedTests(work, twin, base), undefined);
-    recordPass(work, tree, base, { ...UNCACHED, commit: twin, ...first });
-    assert.deepEqual(checkedTests(work, twin, base), first);
-    assert.equal(checkedTests(work, head, base), undefined);
+    recordPass(work, tree, base, { ...UNCACHED, commit: twin, passed: ["d.test.ts"], skipped: [] });
+    recordPass(work, tree, base, UNCACHED);
+    assert.deepEqual(checkedTests(work, head, base), first);
+    // A test one pass skipped and another ran has run.
+    recordPass(work, tree, base, { ...UNCACHED, commit: head, ...second });
+    const both = checkedTests(work, head, base);
+    assert.deepEqual(both.passed.toSorted(), ["a.test.ts", "b.test.ts", "研究.test.ts"].toSorted());
+    assert.deepEqual(both.skipped, ["c.test.ts"]);
     requirePass(work, head, base);
     requirePass(work, twin, base);
-    // One with no test step.
-    recordPass(work, tree, base, UNCACHED);
-    assert.equal(checkedTests(work, head, base), undefined);
-    requirePass(work, head, base);
   }));
 
 test("covers refuses a commit no pass of its tree against its own base covers, naming check:changed and no push", () =>
@@ -532,59 +534,126 @@ test("a failed tree goes after 14 days, and the oldest go beyond 200", () =>
     assert.ok(!refs().includes(recent));
   }));
 
-test("AB#22785: every reader takes a pass that replayed cached ones only while the cache audit is in its epoch", () =>
-  withRoot((root) => {
-    const { work, base, git, write, commit, pushGivingBack } = fixture(root);
-    write("docs/release-notes.d/2026-11-15-second.md", SECOND_NOTE);
-    const head = commit("docs/release-notes.d");
-    const tree = git("rev-parse", "HEAD^{tree}");
-    const audit = auditDirectory(path.join(work, ".git"));
-    const enter = (epoch) =>
-      writeCacheAudit(audit, { epoch, since: "2026-12-31T00:00:00.000Z", suspended: {} });
-    const tests = { passed: ["a.test.ts"], skipped: [] };
-    const record = (epoch) => recordPass(work, tree, base, { epoch, commit: head, ...tests });
-    const answers = () => ({
-      epoch: passEpoch(work, tree, base),
-      tests: checkedTests(work, head, base),
+// A commit to push, the epoch its clone's cache audit is in, and what each reader of its recorded passes answers.
+const auditedFixture = (root) => {
+  const { work, base, git, write, commit, pushGivingBack } = fixture(root);
+  write("docs/release-notes.d/2026-11-15-second.md", SECOND_NOTE);
+  const head = commit("docs/release-notes.d");
+  const tree = git("rev-parse", "HEAD^{tree}");
+  const audit = auditDirectory(path.join(work, ".git"));
+  const gate = () => {
+    try {
+      requirePass(work, head, base);
+      return "open";
+    } catch (error) {
+      return error.message;
+    }
+  };
+  return {
+    audit,
+    tree,
+    base,
+    head,
+    pushGivingBack,
+    enter: (epoch) =>
+      writeCacheAudit(audit, { epoch, since: "2026-12-31T00:00:00.000Z", suspended: {} }),
+    record: (epoch, passed = ["a.test.ts"]) =>
+      recordPass(work, tree, base, { epoch, commit: head, passed, skipped: [] }),
+    answers: () => ({
+      epochs: standingPasses(work, tree)
+        .map(({ epoch }) => epoch)
+        .toSorted(),
+      passed: checkedTests(work, head, base)?.passed.toSorted(),
       covers: covers(work, head).status,
-      gate: (() => {
-        try {
-          requirePass(work, head, base);
-          return "open";
-        } catch (error) {
-          return error.message;
-        }
-      })(),
-    });
-    const refused = {
-      epoch: undefined,
-      tests: undefined,
+      gate: gate(),
+    }),
+    refused: {
+      epochs: [],
+      passed: undefined,
       covers: 1,
       gate: `Push to main refused: \`vp run check:changed\` has not passed for ${head.slice(0, 12)}'s tree, or replayed cached passes that a comparison found wrong since. Run it in this checkout with that commit checked out and nothing else uncommitted or untracked, then push again.`,
-    };
+    },
+  };
+};
+
+test("AB#22785: every reader takes a pass that replayed cached ones only while the cache audit is in its epoch", () =>
+  withRoot((root) => {
+    const { audit, tree, base, head, pushGivingBack, enter, record, answers, refused } =
+      auditedFixture(root);
+    const passed = ["a.test.ts"];
 
     // A clone without an audit vouches for no replayed pass.
     record("one");
     assert.deepEqual(answers(), refused);
     enter("one");
-    assert.deepEqual(answers(), { epoch: "one", tests, covers: 0, gate: "open" });
+    assert.deepEqual(answers(), { epochs: ["one"], passed, covers: 0, gate: "open" });
     enter("two");
     assert.deepEqual(answers(), refused);
     assert.match(pushGivingBack().stderr, /found wrong since/);
     // A check that started before the comparison and records its pass after it.
     record("one");
     assert.deepEqual(answers(), refused);
-    fs.writeFileSync(path.join(audit, "cache-audit.json"), "{");
     record("two");
+    assert.deepEqual(answers(), { epochs: ["two"], passed, covers: 0, gate: "open" });
+    fs.writeFileSync(path.join(audit, "cache-audit.json"), "{");
     assert.deepEqual(answers(), refused);
-    // One that replayed nothing owes nothing to the audit.
-    record(null);
-    assert.deepEqual(answers(), { epoch: null, tests, covers: 0, gate: "open" });
-    // One without an epoch is by a check:changed from before there was any, and half a file proves nothing.
-    for (const text of ["", JSON.stringify({ commit: head, ...tests }), "{"]) {
-      fs.writeFileSync(path.join(audit, "passed", `${tree}.${base}`), text);
+    // One without an epoch or its checkout is by a check:changed from before there was any, and half a file proves
+    // nothing.
+    const run = { commit: head, passed, skipped: [] };
+    for (const [name, text] of [
+      [`${tree}.${base}`, ""],
+      [`${tree}.${base}`, JSON.stringify(run)],
+      [`${tree}.${base}`, JSON.stringify({ epoch: null, ...run })],
+      [`${tree}.${base}.id`, JSON.stringify({ checkout: "/work", ...run })],
+      [`${tree}.${base}.id`, "{"],
+    ]) {
+      fs.writeFileSync(path.join(audit, "passed", name), text);
       assert.deepEqual(answers(), refused, text);
     }
+    // One that replayed nothing owes nothing to the audit.
+    record(null);
+    assert.deepEqual(answers(), { epochs: [null], passed, covers: 0, gate: "open" });
+  }));
+
+for (const order of [
+  ["uncached", "replayed"],
+  ["replayed", "uncached"],
+  ["replayed", "uncached", "replayed", "replayed"],
+]) {
+  test(`AB#22785: a retired pass takes no other one with it, recorded in the order ${order.join(", ")}`, () =>
+    withRoot((root) => {
+      const { enter, record, answers } = auditedFixture(root);
+      enter("one");
+      for (const kind of order) {
+        if (kind === "uncached") record(null, ["uncached.test.ts"]);
+        else record("one", ["replayed.test.ts"]);
+      }
+      assert.deepEqual(answers().passed, ["replayed.test.ts", "uncached.test.ts"]);
+      enter("two");
+      assert.deepEqual(answers(), {
+        epochs: [null],
+        passed: ["uncached.test.ts"],
+        covers: 0,
+        gate: "open",
+      });
+    }));
+}
+
+test("a pass is kept for 30 days, and one that a run is writing is not read", () =>
+  withRoot((root) => {
+    const { audit, tree, base, record, answers, refused } = auditedFixture(root);
+    const passes = path.join(audit, "passed");
+    record(null);
+    const [name] = fs.readdirSync(passes);
+    assert.ok(name.startsWith(`${tree}.${base}.`));
+    fs.renameSync(path.join(passes, name), path.join(passes, `writing-${name}`));
+    assert.deepEqual(answers(), refused);
+    // oxlint-disable-next-line t3code/no-wall-clock-in-tests -- recordPass ages files on the real clock; nothing times anything.
+    const old = Date.now() / 1000 - 31 * 24 * 60 * 60;
+    fs.utimesSync(path.join(passes, `writing-${name}`), old, old);
+    record(null);
+    assert.deepEqual(fs.readdirSync(passes).length, 1);
+    assert.deepEqual(answers().epochs, [null]);
   }));
 
 test("expired trees go without a new failure, and one that failed again meanwhile stays", (t) =>
