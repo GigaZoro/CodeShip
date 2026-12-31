@@ -80,7 +80,8 @@ export interface ExecuteGitInput {
   readonly pushes?: boolean;
   /**
    * Whether a failed run left nothing behind. A command that died on a config another Git was
-   * replacing is repeated when it did so before anything else; later on, only when this is true.
+   * replacing is repeated when it did so before anything else; later on, only when this is true
+   * and Git's trace shows that no hook ran.
    */
   readonly leftNothing?: Effect.Effect<boolean>;
 }
@@ -102,14 +103,16 @@ export interface ExecuteGitResult {
   readonly stderr: string;
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
-  /** Set when stdout was cut off: its whole size, the dropped part counted in bytes. */
+  /** Set when stdout was cut off: the characters of all of it. */
   readonly stdoutLength?: number;
-  /** Set when stderr was cut off: its whole size, the dropped part counted in bytes. */
+  /** Set when stderr was cut off: the characters of all of it. */
   readonly stderrLength?: number;
   /** Set when stderr was cut off and its lines were still read: the last ones of Git's own. */
   readonly lastGitLines?: ReadonlyArray<string>;
   /** Set on a failure: the shape of each message in Git's own trace, by the message it printed. */
   readonly errorShapes?: ReadonlyMap<string, string>;
+  /** Set on a failure whose trace tells: whether Git started a hook. */
+  readonly ranHook?: boolean;
 }
 
 export class GitNothingToCommitError extends Schema.TaggedError<GitNothingToCommitError>()(

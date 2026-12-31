@@ -68,6 +68,7 @@ import {
   withGitFileProtocol,
   makeFailedHandle,
   unreadableConfigMessage,
+  writeTraceWithoutHook,
 } from "./GitVcsDriverCore.testkit.ts";
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
@@ -949,11 +950,11 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         commands.push(args);
         if (!matches(args)) return delegate.spawn(command);
         return Ref.updateAndGet(spawned, (count) => count + 1).pipe(
-          Effect.flatMap((count) =>
-            count <= failures
-              ? beforeFailing.pipe(Effect.as(makeFailedGitHandle(stderr)))
-              : delegate.spawn(command),
-          ),
+          Effect.flatMap((count) => {
+            if (count > failures) return delegate.spawn(command);
+            writeTraceWithoutHook(command);
+            return beforeFailing.pipe(Effect.as(makeFailedGitHandle(stderr)));
+          }),
         );
       });
       const driver = yield* makeGitVcsDriverCore().pipe(
@@ -1060,7 +1061,8 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       const { initialBranch } = yield* initRepoWithCommit(cwd);
-      const stderr = `${"x".repeat(1_000_100)}\r${printed}\n`;
+      // Two and four bytes a character, one of them cut in two by the 1,000,000 byte limit.
+      const stderr = `x${"é".repeat(400_000)}${"😀".repeat(60_000)}\r${printed}\n`;
       const { driver, worktreeAdds } = yield* failFirst(2, isWorktreeAdd, stderr);
       const { logger, warnings } = collectWarnings();
 
@@ -1273,6 +1275,39 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         Result.isFailure(outcome) ? outcome.failure.reason : "created",
         leavesFolder ? "config_unreadable" : "created",
       );
+    }),
+  );
+
+  it.effect("does not repeat a worktree add Git took back after its hook died on the config", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const ran = NodePath.join(cwd, "ran");
+      const hook = NodePath.join(cwd, ".git", "hooks", "reference-transaction");
+      NodeFS.mkdirSync(NodePath.dirname(hook), { recursive: true });
+      // Lets the new branch through and refuses the HEAD of the new worktree.
+      NodeFS.writeFileSync(
+        hook,
+        `#!/bin/sh\n[ "$1" = prepared ] && grep -q ' HEAD$' || exit 0\n` +
+          `echo ran >> '${ran}'\necho '${unreadableConfigMessage}' >&2\nexit 128\n`,
+        { mode: 0o755 },
+      );
+      const { driver, worktreeAdds } = yield* failFirst(0, isWorktreeAdd, "");
+      const worktreePath = NodePath.join(yield* makeTmpDir("git-worktrees-"), "refused");
+
+      const error = yield* driver
+        .createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/refused",
+        })
+        .pipe(Effect.flip);
+
+      assert.equal(error.reason, "config_unreadable");
+      assert.isFalse(NodeFS.existsSync(worktreePath));
+      assert.equal(worktreeAdds().length, 1);
+      assert.equal(NodeFS.readFileSync(ran, "utf8"), "ran\n");
     }),
   );
 

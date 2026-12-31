@@ -57,6 +57,7 @@ import {
   gitHasReftable,
   withGitFileProtocol,
   commitInitialRepo,
+  makeUnreadableConfigHandle,
 } from "./GitVcsDriverCore.testkit.ts";
 
 import * as NodePath from "node:path";
@@ -5660,8 +5661,39 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           digest: approved!.digest,
         }),
       );
-      return { ...repo, push };
+      return { ...repo, approve: driver.pushHooks(repo.cwd), push };
     });
+
+    it.effect.each([
+      ["the hooks directory", "--git-path"],
+      ["the configured hooks", "--get-regexp"],
+    ] as const)(
+      "reads %s again when another git was replacing the config, before a push and an approval",
+      ([, read]) =>
+        Effect.gen(function* () {
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const clash = { next: false, count: 0 };
+          const repo = yield* hookedRepoToPush({
+            fileSystem: yield* FileSystem.FileSystem,
+            spawner: ChildProcessSpawner.make((command) => {
+              if (!clash.next || !ChildProcess.isStandardCommand(command))
+                return delegate.spawn(command);
+              if (!command.args.includes(read)) return delegate.spawn(command);
+              clash.next = false;
+              clash.count += 1;
+              return Effect.succeed(makeUnreadableConfigHandle());
+            }),
+          });
+
+          clash.next = true;
+          assert.isNotNull(yield* repo.approve);
+          clash.next = true;
+          assert.deepInclude(yield* repo.push, { status: "pushed" });
+
+          assert.equal(clash.count, 2);
+          assert.equal(repo.hooksRun(), "pre-push\n");
+        }),
+    );
 
     /** What is left of the per-push hook directories once a push has ended. */
     const pushHookDirectories = Effect.gen(function* () {

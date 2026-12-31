@@ -755,6 +755,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
   it.effect.each([
     [
       "repeats a command that Windows warned before it died reading the config",
+      "commit",
       makeFailedGitHandle(
         `warning: unable to access '.git/config': Permission denied\n${unreadableConfigMessage}`,
       ),
@@ -762,15 +763,23 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     ],
     [
       "does not repeat a command whose hook printed the same after a progress update",
+      "commit",
       makeFailedGitHandle(`Hook progress 25%\r${unreadableConfigMessage}`),
       1,
     ],
     [
       "does not repeat a command that ended with its hook's own exit code",
+      "commit",
       makeFailedHandle(unreadableConfigMessage),
       1,
     ],
-  ] as const)("%s", ([, failed, attempts]) =>
+    [
+      "does not repeat a restore that left no trace to tell its hook's death from Git's",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+    ],
+  ] as const)("%s", ([, subcommand, failed, attempts]) =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       yield* initRepoWithCommit(cwd);
@@ -789,10 +798,90 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       );
 
       yield* driver
-        .execute({ operation: "test.command", cwd, args: ["commit", "-m", "t3.test"] })
+        .execute({ operation: "test.command", cwd, args: [subcommand, "t3.test"] })
         .pipe(Effect.ignore);
 
       assert.equal(yield* Ref.get(spawned), attempts);
+    }),
+  );
+
+  /** A driver over real Git that counts the starts of one command, and what each start finds. */
+  const countStarts = (args: ReadonlyArray<string>, afterFailure: () => void = () => {}) =>
+    Effect.gen(function* () {
+      let starts = 0;
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command) || command.args.join(" ") !== args.join(" "))
+          return delegate.spawn(command);
+        starts += 1;
+        return Effect.map(delegate.spawn(command), (handle) =>
+          ChildProcessSpawner.makeHandle({
+            ...handle,
+            exitCode: Effect.tap(handle.exitCode, (exitCode) =>
+              exitCode === 0 ? Effect.void : Effect.sync(afterFailure),
+            ),
+          }),
+        );
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      return { driver, starts: () => starts };
+    });
+
+  // Git ends the first five with their hook's own exit code and prints nothing itself.
+  it.effect.each([
+    ["git hook run", "post-checkout", ["hook", "run", "post-checkout"]],
+    ["a checkout of one file", "post-checkout", ["checkout", "--", "README.md"]],
+    ["git restore", "post-checkout", ["restore", "README.md"]],
+    ["a quiet clone", "post-checkout", ["clone", "--quiet", ".", "copy"]],
+    ["a quiet worktree add", "post-checkout", ["worktree", "add", "--quiet", "--detach", "copy"]],
+    ["a commit", "reference-transaction", ["commit", "--allow-empty", "-m", "more"]],
+  ] as const)("does not repeat %s whose hook died reading the config", ([, hook, command]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const hooks = yield* makeTmpDir("git-hooks-");
+      const ran = NodePath.join(hooks, "ran");
+      NodeFS.writeFileSync(
+        NodePath.join(hooks, hook),
+        `#!/bin/sh\n: > '${ran}'\necho '${unreadableConfigMessage}' >&2\nexit 128\n`,
+        { mode: 0o755 },
+      );
+      const args = ["-c", `core.hooksPath=${hooks}`, ...command];
+      const { driver, starts } = yield* countStarts(args);
+
+      const failed = yield* driver.execute({ operation: "test.hook", cwd, args }).pipe(Effect.flip);
+
+      assert.equal(failed.exitCode, 128);
+      assert.isTrue(NodeFS.existsSync(ran));
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  it.effect("repeats a hook run that itself died reading the config, before it ran the hook", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const ran = NodePath.join(cwd, "ran");
+      const hook = NodePath.join(cwd, ".git", "hooks", "post-checkout");
+      NodeFS.mkdirSync(NodePath.dirname(hook), { recursive: true });
+      NodeFS.writeFileSync(hook, `#!/bin/sh\necho ran >> '${ran}'\n`, { mode: 0o755 });
+      // Git cannot open a folder as its config, and dies as it does when the file is being replaced.
+      const config = NodePath.join(cwd, ".git", "config");
+      NodeFS.renameSync(config, `${config}.saved`);
+      NodeFS.mkdirSync(config);
+      const args = ["hook", "run", "post-checkout"];
+      const { driver, starts } = yield* countStarts(args, () => {
+        NodeFS.rmdirSync(config);
+        NodeFS.renameSync(`${config}.saved`, config);
+      });
+
+      yield* driver.execute({ operation: "test.hook", cwd, args });
+
+      assert.equal(starts(), 2);
+      assert.equal(NodeFS.readFileSync(ran, "utf8"), "ran\n");
     }),
   );
 
