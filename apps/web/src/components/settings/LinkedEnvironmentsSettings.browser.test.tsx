@@ -1,5 +1,5 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { EnvironmentId, type PeerLinkSummary } from "@t3tools/contracts";
+import { EnvironmentId, PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -11,7 +11,7 @@ import { connectPairing, reachesEnvironment } from "~/connection/onboarding";
 import { removeLocalStorageItem } from "~/hooks/useLocalStorage";
 import { peerLinkEnvironment } from "~/state/peerLinks";
 import { axeViolations } from "../../../test/axe";
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 import { SidebarMachineStrip } from "../sidebar/SidebarMachineStrip";
 import { SidebarNavRailFleetItem } from "../sidebar/SidebarNavRail";
 import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
@@ -44,6 +44,7 @@ const server = vi.hoisted(() => ({
   otherLinks: [] as Array<PeerLinkSummary>,
   offlineMachine: false,
   legacyNames: false,
+  namesFailure: null as Promise<void> | null,
   started: 0,
   interrupted: 0,
   answer: Promise.resolve(),
@@ -54,6 +55,7 @@ function setup() {
   server.otherLinks = [];
   server.offlineMachine = false;
   server.legacyNames = false;
+  server.namesFailure = null;
   server.started = 0;
   server.interrupted = 0;
   server.answer = Promise.resolve();
@@ -100,12 +102,19 @@ vi.mock(import("~/state/peerLinks"), async (original) => {
     ),
   ).pipe(AtomModule.swr({ staleTime: 10_000, revalidateOnMount: true }));
   const denied = AtomModule.make(false);
-  const names = AtomModule.make(() =>
-    AsyncResult.success({
-      links: server.links
-        .filter((link) => DateTime.isGreaterThan(link.expiresAt, DateTime.nowUnsafe()))
-        .map(({ environmentId, label }) => ({ environmentId, label })),
-      ...(server.legacyNames ? {} : { hasStoredLinks: server.links.length > 0 }),
+  const names = AtomModule.make(
+    EffectModule.gen(function* () {
+      const failure = server.namesFailure;
+      if (failure) {
+        yield* EffectModule.promise(() => failure);
+        return yield* new PeerLinkError({ reason: "incompatible", message: "Names unavailable" });
+      }
+      return {
+        links: server.links
+          .filter((link) => DateTime.isGreaterThan(link.expiresAt, DateTime.nowUnsafe()))
+          .map(({ environmentId, label }) => ({ environmentId, label })),
+        ...(server.legacyNames ? {} : { hasStoredLinks: server.links.length > 0 }),
+      };
     }),
   );
   const lists = AtomModule.make((get) => [
@@ -159,6 +168,7 @@ function pairing(allowed = true) {
     request,
     probe,
     save,
+    registry,
     settings: (
       <RegistryContext value={registry}>
         <AddLinkedMachineDialogHost />
@@ -176,9 +186,11 @@ function pairing(allowed = true) {
           <div className="fixed bottom-0 start-0 w-64">
             <SidebarMachineStrip />
           </div>
-          <SidebarMenu>
-            <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
-          </SidebarMenu>
+          <div className="fixed bottom-20 start-0">
+            <SidebarMenu>
+              <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+            </SidebarMenu>
+          </div>
         </SidebarProvider>
       </RegistryContext>
     ),
@@ -359,6 +371,55 @@ describe("LinkedEnvironmentsSettings", () => {
     expect(server.started).toBe(0);
   });
 
+  it("keeps the open list and its focus when a failed names read retries", async () => {
+    using flow = pairing();
+    server.namesFailure = Promise.resolve();
+    await using screen = await render(flow.strip);
+    await screen.getByRole("button", { name: /^Machines:/ }).click();
+    const list = page.getByRole("dialog", { name: "Machines" });
+    const add = list.getByRole("button", { name: "Add to this app" });
+    await expect.element(add).toBeVisible();
+    const button = add.element() as HTMLElement;
+    button.focus();
+    const retry = Promise.withResolvers<void>();
+    server.namesFailure = retry.promise;
+    const names = peerLinkEnvironment.names({ environmentId: pairingHostId, input: {} });
+    try {
+      await act(() => flow.registry.refresh(names));
+      expect(flow.registry.get(names).waiting).toBe(true);
+      expect(list.elements()).toHaveLength(1);
+      expect(document.activeElement === button).toBe(true);
+    } finally {
+      retry.resolve();
+    }
+    await expect.poll(() => flow.registry.get(names).waiting).toBe(false);
+    expect(document.activeElement === button).toBe(true);
+  });
+
+  it.each([/^Machines:/, /^Fleet$/])(
+    "tabs through linked and saved actions in visual order from %s",
+    async (trigger) => {
+      using flow = pairing();
+      server.offlineMachine = true;
+      await using screen = await render(flow.strip);
+      await screen.getByRole("button", { name: trigger }).click();
+      const list = page.getByRole("dialog", { name: "Machines" });
+      const add = list.getByRole("button", { name: "Add to this app" });
+      const dismiss = list.getByRole("button", { name: "Dismiss boat-task on this device" });
+      const reconnect = list.getByRole("button", { name: "Reconnect" });
+      await expect.element(add).toBeVisible();
+      const first = add.element() as HTMLElement;
+      expect(first.getBoundingClientRect().top).toBeLessThan(
+        reconnect.element().getBoundingClientRect().top,
+      );
+      first.focus();
+      await userEvent.keyboard("{Tab}");
+      expect(document.activeElement === dismiss.element()).toBe(true);
+      await userEvent.keyboard("{Tab}");
+      expect(document.activeElement === reconnect.element()).toBe(true);
+    },
+  );
+
   it.each([false, true])(
     "offers an expired link in the single-machine footer with legacy names %s",
     async (legacyNames) => {
@@ -418,16 +479,21 @@ describe("LinkedEnvironmentsSettings", () => {
     expect(flow.saved).toBe(false);
   });
 
-  it.each([0, 2])(
-    "keeps Reconnect still when loading resolves to %i suggestions",
-    async (count) => {
+  it.each([
+    { trigger: /^Machines:/, count: 0 },
+    { trigger: /^Machines:/, count: 2 },
+    { trigger: /^Fleet$/, count: 0 },
+    { trigger: /^Fleet$/, count: 2 },
+  ])(
+    "keeps Reconnect still in $trigger when loading resolves to $count suggestions",
+    async ({ count, trigger }) => {
       using flow = pairing();
       server.offlineMachine = true;
       server.links = [vmLink, secondLink].slice(0, count);
       const answer = Promise.withResolvers<void>();
       server.answer = answer.promise;
       await using screen = await render(flow.strip);
-      await screen.getByRole("button", { name: /^Machines:/ }).click();
+      await screen.getByRole("button", { name: trigger }).click();
       const list = page.getByRole("dialog", { name: "Machines" });
       const loading = list.getByText("Loading linked environments…");
       await expect.element(loading).toBeVisible();

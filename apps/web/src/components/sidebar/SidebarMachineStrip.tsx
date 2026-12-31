@@ -38,10 +38,8 @@ export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
     key: `sidebar-link-names:${hostId}`,
     enabled: hostId !== null && mayReadNames,
   });
-  if (
-    machines.length < 2 &&
-    (hostId === null || names.data?.hasStoredLinks === false || (names.isPending && !names.data))
-  )
+  const firstRead = names.isPending && names.data === null && names.error === null;
+  if (machines.length < 2 && (hostId === null || names.data?.hasStoredLinks === false || firstRead))
     return null;
   return <MachineStripPopover machines={machines} />;
 });
