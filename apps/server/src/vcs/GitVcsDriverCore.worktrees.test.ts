@@ -712,7 +712,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         assert.equal(yield* fs.readFileString(path.join(checkout, "hook-called")), "called");
       }),
   );
-  it.effect.each(["commit", "short-commit", "tag", "revision"] as const)(
+  it.effect.each(["commit", "short-commit", "tag", "revision", "merge-base"] as const)(
     "creates a worktree from a %s without recording it as a PR base",
     (kind) =>
       Effect.gen(function* () {
@@ -720,14 +720,17 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         yield* initRepoWithCommit(cwd);
         const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
         yield* git(cwd, ["tag", "v1"]);
+        const next = yield* git(cwd, ["commit-tree", "-m", "next", "-p", "HEAD", "HEAD^{tree}"]);
         const baseRef =
-          kind === "commit"
-            ? commit
-            : kind === "short-commit"
-              ? commit.slice(0, 12)
-              : kind === "tag"
-                ? "v1"
-                : "HEAD~0";
+          kind === "merge-base"
+            ? `${next}...`
+            : kind === "commit"
+              ? commit
+              : kind === "short-commit"
+                ? commit.slice(0, 12)
+                : kind === "tag"
+                  ? "v1"
+                  : "HEAD~0";
         const path = yield* Path.Path;
         const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "revision");
         const driver = yield* GitVcsDriver.GitVcsDriver;
@@ -1230,7 +1233,15 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       }),
   );
 
-  it.effect.each(["origin/feature/base", "feature/base", "-", "HEAD"])(
+  it.effect.each([
+    "origin/feature/base",
+    "feature/base",
+    "-",
+    "HEAD",
+    "HEAD...origin/feature/base",
+    "...origin/feature/base",
+    "elsewhere...",
+  ])(
     "leaves neither the new branch nor its upstream when a worktree from %s cannot be added",
     (refName) =>
       Effect.gen(function* () {
@@ -1261,6 +1272,139 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         assert.equal(yield* git(cwd, ["branch", "--list", "feature/tracked"]), "");
         assert.notInclude(yield* git(cwd, ["config", "--list"]), "branch.feature/tracked");
       }),
+  );
+
+  it.effect.each([
+    {
+      name: "puts back the settings its new branch had before",
+      before: ["remote=fork", "merge=refs/heads/old", "rebase=false", "description=mine"],
+      meanwhile: [],
+      after: ["remote=fork", "merge=refs/heads/old", "rebase=false", "description=mine"],
+    },
+    {
+      name: "keeps a setting its new branch was given meanwhile",
+      before: [],
+      meanwhile: ["pushRemote=fork", "description=theirs", "rebase=merges"],
+      after: ["pushremote=fork", "description=theirs", "rebase=merges"],
+    },
+    {
+      name: "keeps another upstream its new branch was given meanwhile",
+      before: [],
+      meanwhile: ["remote=fork", "merge=refs/heads/theirs"],
+      after: ["remote=fork", "merge=refs/heads/theirs", "rebase=true"],
+    },
+  ])("a worktree that cannot be added $name", ({ before, meanwhile, after }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const branch = "feature/set+up";
+      const setAll = (settings: ReadonlyArray<string>) =>
+        settings.map((setting) => {
+          const [name = "", value = ""] = setting.split("=");
+          return ["config", `branch.${branch}.${name}`, value];
+        });
+      yield* git(cwd, ["remote", "add", "origin", cwd]);
+      yield* git(cwd, ["remote", "add", "fork", cwd]);
+      yield* git(cwd, ["config", "branch.autoSetupRebase", "always"]);
+      yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/c++", "HEAD"]);
+      for (const command of setAll(before)) yield* git(cwd, command);
+      const { driver, worktreeAdds } = yield* failFirst(
+        2,
+        isWorktreeAdd,
+        failedReset,
+        yield* someoneRuns(cwd, ...setAll(meanwhile)),
+      );
+
+      yield* driver
+        .createWorktree({
+          cwd,
+          path: null,
+          refName: "origin/feature/c++",
+          newRefName: branch,
+        })
+        .pipe(Effect.flip);
+
+      assert.equal(worktreeAdds().length, 2);
+      assert.equal(yield* git(cwd, ["branch", "--list", branch]), "");
+      const settings = (yield* git(cwd, ["config", "--local", "--list"])).split("\n");
+      assert.sameMembers(
+        settings.flatMap((line) =>
+          line.startsWith(`branch.${branch}.`) ? [line.slice(`branch.${branch}.`.length)] : [],
+        ),
+        after,
+      );
+    }),
+  );
+
+  it.effect("shows the checkout of a new worktree the upstream of its branch", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["remote", "add", "origin", cwd]);
+      yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/base", "HEAD"]);
+      const seen = NodePath.join(yield* makeTmpDir("git-hooks-"), "seen");
+      yield* writeTextFile(
+        cwd,
+        ".git/hooks/post-checkout",
+        `#!/bin/sh\ngit config branch.feature/lfs.remote > '${seen.replaceAll("\\", "/")}'\n`,
+      );
+      NodeFS.chmodSync(NodePath.join(cwd, ".git/hooks/post-checkout"), 0o755);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      yield* driver.createWorktree({
+        cwd,
+        path: null,
+        refName: "origin/feature/base",
+        newRefName: "feature/lfs",
+      });
+
+      assert.equal(NodeFS.readFileSync(seen, "utf8").trim(), "origin");
+    }),
+  );
+
+  it.effect("makes no branch when the start point cannot be looked up", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const { driver, spawned, worktreeAdds } = yield* raceOnce(
+        (args) => args[0] === "merge-base",
+        failedReset,
+      );
+
+      const error = yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/unread" })
+        .pipe(Effect.flip);
+
+      assert.equal(yield* Ref.get(spawned), 1);
+      assert.equal(worktreeAdds().length, 0);
+      assert.include(error.message, "fatal: Could not reset index file to revision '…'.");
+      assert.equal(yield* git(cwd, ["branch", "--list", "feature/unread"]), "");
+    }),
+  );
+
+  it.effect("makes no branch from two commits that have two merge bases", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const commit = (message: string, ...parents: Array<string>) =>
+        git(cwd, [
+          "commit-tree",
+          "-m",
+          message,
+          ...parents.flatMap((parent) => ["-p", parent]),
+          "HEAD^{tree}",
+        ]);
+      const [left, right] = [yield* commit("left", "HEAD"), yield* commit("right", "HEAD")];
+      const refName = `${yield* commit("one", left, right)}...${yield* commit("two", right, left)}`;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      const error = yield* driver
+        .createWorktree({ cwd, path: null, refName, newRefName: "feature/two-bases" })
+        .pipe(Effect.flip);
+
+      assert.equal(error.reason, "ref_not_found");
+      assert.equal(yield* git(cwd, ["branch", "--list", "feature/two-bases"]), "");
+    }),
   );
 
   it.effect.each([
@@ -1389,6 +1533,27 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       }),
   );
 
+  it.effect("says that a hook refused the new branch, however much the hook printed", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      yield* writeTextFile(
+        cwd,
+        ".git/hooks/reference-transaction",
+        "#!/bin/sh\nhead -c 1200000 /dev/zero | tr '\\0' x >&2\necho >&2\nexit 1\n",
+      );
+      NodeFS.chmodSync(NodePath.join(cwd, ".git/hooks/reference-transaction"), 0o755);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      const error = yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/refused" })
+        .pipe(Effect.flip);
+
+      assert.equal(error.operation, "GitVcsDriver.createWorktree.createBranch");
+      assert.match(error.message, /Git said: fatal: .*hook/);
+    }),
+  );
+
   it.effect.skipIf(isWindowsHost)(
     "removes a new branch that Git had written when it was killed",
     () =>
@@ -1416,63 +1581,120 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       }),
   );
 
-  it.effect.each([
-    ["was there before Git could not be started to make it", true],
-    ["someone else made just before", false],
-  ] as const)("keeps a branch that %s", ([, existed]) =>
+  it.effect("keeps a branch that was there before the Git that was to make it was killed", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       const { initialBranch } = yield* initRepoWithCommit(cwd);
-      const makeBranch = ["branch", "feature/mine"];
-      if (existed) yield* git(cwd, makeBranch);
-      const { driver, spawned } = yield* raceOnce(
-        (args) => args[0] === "branch" && args.includes("--no-track"),
-        "fatal: a branch named 'feature/mine' already exists",
-        existed ? Effect.die(new Error("spawn E2BIG")) : yield* someoneRuns(cwd, makeBranch),
+      yield* git(cwd, ["branch", "feature/mine"]);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      let killed = 0;
+      const spawner = ChildProcessSpawner.make((command) =>
+        ChildProcess.isStandardCommand(command) && command.args.includes("--no-track")
+          ? Effect.sync(() => {
+              killed += 1;
+              return ChildProcessSpawner.makeHandle({
+                ...makeFailedGitHandle(""),
+                exitCode: Effect.die(new Error("killed")),
+              });
+            })
+          : delegate.spawn(command),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
       );
 
       yield* driver
         .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/mine" })
         .pipe(Effect.exit);
 
-      assert.equal(yield* Ref.get(spawned), 1);
+      assert.equal(killed, 1);
+      assert.include(yield* git(cwd, ["branch", "--list"]), "feature/mine");
+    }),
+  );
+
+  it.effect.each([
+    { name: "was there before Git could not be started to make it", made: 0, startFails: 1 },
+    { name: "someone else made just before", made: 1, startFails: 0 },
+    { name: "someone else made just before Git could not be started", made: 1, startFails: 1 },
+    { name: "someone else made before Git could not be started again", made: 2, startFails: 2 },
+  ])("keeps a branch that $name", ({ made, startFails }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const makeBranch = ["branch", "feature/mine"];
+      if (made === 0) yield* git(cwd, makeBranch);
+      const someoneMakesBranch = yield* someoneRuns(cwd, makeBranch);
+      let starts = 0;
+      const { driver, spawned } = yield* failFirst(
+        Math.max(made, startFails),
+        (args) => args[0] === "branch" && args.includes("--no-track"),
+        // The first start dies in a clash that is repeated, unless it is the only one.
+        startFails === 2
+          ? `${unreadableConfigMessage}\n`
+          : "fatal: a branch named 'feature/mine' already exists",
+        Effect.suspend(() => {
+          starts += 1;
+          return Effect.andThen(
+            starts === made ? someoneMakesBranch : Effect.void,
+            starts === startFails ? Effect.die(new Error("spawn E2BIG")) : Effect.void,
+          );
+        }),
+      );
+
+      yield* driver
+        .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/mine" })
+        .pipe(Effect.exit);
+
+      assert.equal(yield* Ref.get(spawned), Math.max(made, startFails));
       assert.include(yield* git(cwd, ["branch", "--list"]), "feature/mine");
     }),
   );
 
   it.effect.each([
     {
-      name: "the first try reads the start point",
+      name: "the start point is read",
       failures: 0,
       nth: 1,
-      command: (branch: string) => `rev-parse --symbolic-full-name ${branch}`,
+      pauseAt: "rev-parse --verify --quiet --symbolic-full-name origin/feature/base",
     },
     {
-      name: "the first try reads the base",
+      name: "the base is read",
       failures: 0,
       nth: 1,
-      command: (branch: string) =>
-        `rev-parse --symbolic-full-name --verify --end-of-options ${branch}`,
+      pauseAt: "rev-parse --symbolic-full-name --verify --end-of-options feature/base",
     },
     {
-      name: "the repeat reads the start point",
+      name: "the first try sets its upstream",
+      failures: 0,
+      nth: 1,
+      pauseAt: "config --local --null --list",
+    },
+    {
+      name: "the repeat sets its upstream",
       failures: 1,
       nth: 2,
-      command: (branch: string) => `rev-parse --symbolic-full-name ${branch}`,
+      pauseAt: "config --local --null --list",
     },
-  ])("leaves no new branch when cancelled while $name", ({ failures, nth, command }) =>
+  ])("leaves no new branch when cancelled while $name", ({ failures, nth, pauseAt }) =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
-      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["branch", "feature/base"]);
+      yield* git(cwd, ["remote", "add", "origin", cwd]);
+      yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/base", "HEAD"]);
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
       const reached = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
       let seen = 0;
       const pausing = ChildProcessSpawner.make((spawned) => {
         const isPauseCommand =
-          ChildProcess.isStandardCommand(spawned) &&
-          spawned.args.map(String).join(" ") === command(initialBranch);
+          ChildProcess.isStandardCommand(spawned) && spawned.args.map(String).join(" ") === pauseAt;
         if (!isPauseCommand || ++seen !== nth) return delegate.spawn(spawned);
-        return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never));
+        return Deferred.succeed(reached, undefined).pipe(
+          Effect.andThen(Deferred.await(resume)),
+          Effect.andThen(delegate.spawn(spawned)),
+        );
       });
       const { driver, worktreeAdds } = yield* failFirst(failures, isWorktreeAdd, failedReset).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, pausing),
@@ -1482,16 +1704,21 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         .createWorktree({
           cwd,
           path: null,
-          refName: initialBranch,
+          refName: "origin/feature/base",
           newRefName: "feature/cancelled",
-          baseRefName: initialBranch,
+          baseRefName: "feature/base",
         })
         .pipe(Effect.forkChild);
       yield* Deferred.await(reached);
-      yield* Fiber.interrupt(creation);
+      const cancel = yield* Fiber.interrupt(creation).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(cancel);
 
       assert.equal(worktreeAdds().length, failures);
       assert.notInclude(yield* git(cwd, ["branch", "--list"]), "feature/cancelled");
+      assert.notInclude(yield* git(cwd, ["config", "--list"]), "branch.feature/cancelled");
     }),
   );
 
@@ -1931,10 +2158,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         exitCode: 128,
       });
       assert.notProperty(error, "reason");
-      assert.include(
-        error.message,
-        "Exit code 128. Git said: fatal: not a valid branch point: '…'",
-      );
+      assert.include(error.message, "Exit code 128. Git said: fatal: Not a valid commit name …");
       assert.notInclude(error.message, missingCommit);
       assert.notProperty(error, "stderr");
     }),

@@ -84,6 +84,11 @@ export interface ExecuteGitInput {
    * that was still being registered. It never does once a program of the user's ran.
    */
   readonly leftNothing?: Effect.Effect<boolean>;
+  /**
+   * Runs when Git started but ended without an exit code, as when it was killed, with what its trace
+   * has by then. Git may have done its work; a Git that never started reports nothing here.
+   */
+  readonly onCutOff?: (failure: TracedGitFailure) => Effect.Effect<void>;
 }
 
 export interface ExecuteRemoteGitInput {
@@ -96,6 +101,8 @@ export interface ExecuteRemoteGitInput {
   /** The failure's detail when Git's output names no known cause. */
   readonly fallbackErrorDetail: string;
 }
+
+export type TracedGitFailure = Pick<ExecuteGitResult, "errorShapes" | "ranUserProgram">;
 
 export interface ExecuteGitResult {
   readonly exitCode: ChildProcessSpawner.ExitCode;

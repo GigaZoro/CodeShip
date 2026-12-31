@@ -368,6 +368,7 @@ interface ExecuteGitOptions {
   quoteGitLines?: boolean | undefined;
   pushes?: boolean | undefined;
   leftNothing?: Effect.Effect<boolean> | undefined;
+  onCutOff?: GitVcsDriver.ExecuteGitInput["onCutOff"] | undefined;
 }
 
 function parseBranchAb(value: string): { ahead: number; behind: number } {
@@ -1245,13 +1246,11 @@ function isRefLockFailure(stderr: string): boolean {
     );
 }
 
-type TracedFailure = Pick<GitVcsDriver.ExecuteGitResult, "errorShapes" | "ranUserProgram">;
-
 interface Trace2Monitor {
   readonly env: NodeJS.ProcessEnv;
   readonly flush: Effect.Effect<void, never>;
   /** What the trace adds to a failed result, read once Git has exited. */
-  readonly failure: Effect.Effect<TracedFailure>;
+  readonly failure: Effect.Effect<GitVcsDriver.TracedGitFailure>;
 }
 
 const nowUnixNano = DateTime.now.pipe(
@@ -1310,11 +1309,16 @@ const TRACE_TAIL_READ_BYTES = 1024 * 1024;
  * Whether a `child_start` event is Git starting more of itself or a connection. Hooks, filters,
  * merge drivers and file system monitors are the user's, and most carry no class of their own.
  */
-function startsOnlyGit({ child_class: childClass, argv }: Record<string, unknown>): boolean {
-  if (typeof childClass !== "string") return false;
-  if (childClass.startsWith("transport/")) return true;
+function startsOnlyGit(
+  { child_class: childClass, argv, use_shell: usesShell }: Record<string, unknown>,
+  startedByHttpHelper: boolean,
+): boolean {
+  // Before any name: a configured hook, or a filter, can be a `git` command too.
+  if (typeof childClass !== "string" || childClass === "hook") return false;
+  // Git's HTTP helper starts credential helpers and nothing else.
+  if (startedByHttpHelper || childClass.startsWith("transport/")) return true;
   const program: unknown = Array.isArray(argv) ? argv[0] : undefined;
-  if (typeof program !== "string") return false;
+  if (typeof program !== "string" || usesShell !== false) return false;
   return (
     program === "git" || (childClass === "dashed" && /^git-(?:submodule$|remote-)/.test(program))
   );
@@ -1338,9 +1342,8 @@ function traceRanUserProgram(trace: string, cutOff: boolean): boolean | undefine
       continue;
     }
     const { event, sid, name } = decoded.success;
-    // Git's HTTP helper starts credential helpers and nothing else.
     if (event === "cmd_name" && name === "remote-curl") httpSessions.add(sid);
-    if (event === "child_start" && !httpSessions.has(sid) && !startsOnlyGit(decoded.success))
+    if (event === "child_start" && !startsOnlyGit(decoded.success, httpSessions.has(sid)))
       return true;
     seen.add(sid);
     // The id of a Git starts with that of the Git that started it.
@@ -1374,7 +1377,7 @@ const makeTrace2File = Effect.gen(function* () {
     return {
       errorShapes: gitErrorShapes(trace),
       ...(ranUserProgram === undefined ? {} : { ranUserProgram }),
-    } satisfies TracedFailure;
+    } satisfies GitVcsDriver.TracedGitFailure;
   });
   return {
     traceFilePath,
@@ -2277,7 +2280,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             { concurrency: "unbounded" },
           ).pipe(Effect.map(([stdout, stderr, exitCode]) => [stdout, stderr, exitCode] as const));
         });
-        const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
+        const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit()).pipe(
+          Effect.onError(() =>
+            input.onCutOff ? Effect.flatMap(trace2Monitor.failure, input.onCutOff) : Effect.void,
+          ),
+        );
         yield* trace2Monitor.flush;
 
         return {
@@ -2378,7 +2385,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ): Effect.fn.Return<GitVcsDriver.ExecuteGitResult, GitCommandError> {
     // Checkout filters can fill the stderr buffer before Git reports the failing write.
     let fullVolume: "repository" | "worktree" | "unknown" | undefined;
-    const progress = options.keepLineCallbacksAfterTruncation
+    // Git says last why it stopped, so output that is cut off keeps the lines a failure quotes.
+    const keepsLastLines =
+      options.keepLineCallbacksAfterTruncation ||
+      (options.quoteGitLines && options.appendTruncationMarker);
+    const progress = keepsLastLines
       ? {
           ...options.progress,
           onStderrLine: (line: string) => {
@@ -2406,14 +2417,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...(options.appendTruncationMarker !== undefined
         ? { appendTruncationMarker: options.appendTruncationMarker }
         : {}),
-      ...(options.keepLineCallbacksAfterTruncation
-        ? { keepLineCallbacksAfterTruncation: true }
-        : {}),
+      ...(keepsLastLines ? { keepLineCallbacksAfterTruncation: true } : {}),
       ...(progress ? { progress } : {}),
       ...(options.quoteGitLines ? { tracesErrors: true } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       ...(options.pushes ? { pushes: true } : {}),
       ...(options.leftNothing ? { leftNothing: options.leftNothing } : {}),
+      ...(options.onCutOff ? { onCutOff: options.onCutOff } : {}),
     });
     if (options.allowNonZeroExit || result.exitCode === 0) return result;
     const facts = gitFailureFacts(result, {
@@ -6858,30 +6868,40 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     operation: string,
     input: GitVcsDriver.GitCreateBranchInput,
     fallbackErrorDetail: string,
+    onCutOff?: ExecuteGitOptions["onCutOff"],
   ) =>
     executeGitWithStableDiagnostics(
       operation,
       input.cwd,
       ["branch", "--no-track", "--", input.branch, branchStartPoint(input.startPoint)],
       // A hook that prints without bound must not fail a branch that Git has already written.
-      { fallbackErrorDetail, quoteGitLines: true, appendTruncationMarker: true },
+      { fallbackErrorDetail, quoteGitLines: true, appendTruncationMarker: true, onCutOff },
     );
 
-  const trackStartPoint = Effect.fn("trackStartPoint")(function* (
-    operation: string,
-    input: GitVcsDriver.GitCreateBranchInput,
-  ) {
-    const startRef = yield* executeGit(
+  // The remote ref that `git branch` tracks for a start point; null for any other start point.
+  const findUpstream = (operation: string, cwd: string, startPoint: string) =>
+    executeGitWithStableDiagnostics(
       `${operation}.resolveStartPoint`,
-      input.cwd,
-      ["rev-parse", "--symbolic-full-name", branchStartPoint(input.startPoint)],
-      { allowNonZeroExit: true },
-    ).pipe(Effect.map((result) => (result.exitCode === 0 ? gitOutputLine(result.stdout) : "")));
-    if (!startRef.startsWith("refs/remotes/")) return;
-    yield* executeGitWithStableDiagnostics(
+      cwd,
+      ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", branchStartPoint(startPoint)],
+      { quoteGitLines: true },
+    ).pipe(
+      Effect.map(({ stdout }) => {
+        const ref = gitOutputLine(stdout);
+        return ref.startsWith("refs/remotes/") ? ref : null;
+      }),
+      // Git's answer for a start point that is no single commit.
+      Effect.catchIf(
+        (error) => error.exitCode === 1,
+        () => Effect.succeed(null),
+      ),
+    );
+
+  const trackUpstream = (operation: string, cwd: string, branch: string, upstream: string) =>
+    executeGitWithStableDiagnostics(
       `${operation}.track`,
-      input.cwd,
-      ["branch", `--set-upstream-to=${startRef}`, "--", input.branch],
+      cwd,
+      ["branch", `--set-upstream-to=${upstream}`, "--", branch],
       { writesSharedConfig: true },
     ).pipe(
       retryWhileConfigLocked,
@@ -6889,16 +6909,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         Effect.logWarning("created the branch without tracking its start point", { cause }),
       ),
     );
-  });
 
-  const createBranchAt = (
+  const createBranchAt = Effect.fnUntraced(function* (
     operation: string,
     input: GitVcsDriver.GitCreateBranchInput,
     fallbackErrorDetail: string,
-  ) =>
-    createUntrackedBranch(operation, input, fallbackErrorDetail).pipe(
-      Effect.andThen(trackStartPoint(operation, input)),
-    );
+  ) {
+    const upstream = yield* findUpstream(operation, input.cwd, input.startPoint);
+    yield* createUntrackedBranch(operation, input, fallbackErrorDetail);
+    if (upstream !== null) yield* trackUpstream(operation, input.cwd, input.branch, upstream);
+  });
 
   const createBranch: GitVcsDriver.GitVcsDriver["Service"]["createBranch"] = Effect.fn(
     "createBranch",
@@ -7552,32 +7572,114 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
+  const createWorktreeBranchOperation = "GitVcsDriver.createWorktree.createBranch";
+  const createWorktreeBranchFailed = "git branch failed";
+
+  // Read as `git branch` reads it: `A...B` is the merge base of the two, and must be the only one.
+  // The merge base of a commit and itself is that commit, so one lookup serves every start point.
+  const readStartCommit = Effect.fnUntraced(function* (cwd: string, startPoint: string) {
+    const name = branchStartPoint(startPoint);
+    const [, from = name, to = name] = /^(.*?)\.\.\.(.*)$/s.exec(name) ?? [];
+    const args = ["merge-base", "--all", "--end-of-options", from || "HEAD", to || "HEAD"];
+    const commits = yield* executeGitWithStableDiagnostics(
+      createWorktreeBranchOperation,
+      cwd,
+      args,
+      { fallbackErrorDetail: createWorktreeBranchFailed, quoteGitLines: true },
+    ).pipe(
+      Effect.map(({ stdout }) => stdout.trimEnd().split("\n")),
+      // Git says nothing when the two share no commit.
+      Effect.catchIf(
+        (error) => error.exitCode === 1,
+        () => Effect.succeed([]),
+      ),
+    );
+    const [commit] = commits;
+    if (commit && commits.length === 1) return commit;
+    return yield* new GitCommandError({
+      ...gitCommandContext({ operation: createWorktreeBranchOperation, cwd, args }),
+      reason: "ref_not_found",
+      detail: createWorktreeBranchFailed,
+    });
+  });
+
   // `git worktree add <path> <branch>` finds a branch that exists only on the remote, but
-  // `git branch <new> <start>` does not, so a remote-only start point is named in full. `commit`
-  // is null when the start point names none; Git then says why as it creates the branch.
+  // `git branch <new> <start>` does not, so a remote-only start point is named in full.
   const resolveWorktreeStartPoint = Effect.fn("resolveWorktreeStartPoint")(function* (
     cwd: string,
     refName: string,
   ) {
-    const readCommit = (startPoint: string) =>
-      executeGit(
-        "GitVcsDriver.resolveWorktreeStartPoint",
-        cwd,
-        ["rev-parse", "--verify", "--quiet", `${branchStartPoint(startPoint)}^{commit}`],
-        { allowNonZeroExit: true },
-      ).pipe(Effect.map((result) => (result.exitCode === 0 ? gitOutputLine(result.stdout) : null)));
-    const commit = yield* readCommit(refName);
-    if (commit !== null || refName === "HEAD") return { startPoint: refName, commit };
-    const remoteName = yield* findPrimaryRemoteName(cwd);
-    if (remoteName === null || !(yield* remoteBranchExists({ cwd, remoteName, refName })))
-      return { startPoint: refName, commit };
-    const startPoint = `${remoteName}/${refName}`;
-    return { startPoint, commit: yield* readCommit(startPoint) };
+    const { startPoint, commit } = yield* readStartCommit(cwd, refName).pipe(
+      Effect.map((commit) => ({ startPoint: refName, commit })),
+      Effect.catchIf(
+        (error) => error.reason === "ref_not_found" && refName !== "HEAD",
+        (error) =>
+          Effect.gen(function* () {
+            const remoteName = yield* findPrimaryRemoteName(cwd);
+            if (remoteName === null || !(yield* remoteBranchExists({ cwd, remoteName, refName })))
+              return yield* error;
+            const startPoint = `${remoteName}/${refName}`;
+            return { startPoint, commit: yield* readStartCommit(cwd, startPoint) };
+          }),
+      ),
+    );
+    const upstream = yield* findUpstream(createWorktreeBranchOperation, cwd, startPoint);
+    return { commit, upstream };
   });
+
+  // The settings that `git branch --set-upstream-to` writes.
+  const readUpstreamSettings = (cwd: string, branch: string) =>
+    executeGitWithStableDiagnostics(
+      `${createWorktreeBranchOperation}.readSettings`,
+      cwd,
+      ["config", "--local", "--null", "--list"],
+      { maxOutputBytes: 16 * 1024 * 1024, quoteGitLines: true },
+    ).pipe(
+      Effect.map(({ stdout }) => {
+        const entries = stdout.split("\0");
+        const valuesOf = (name: string) => {
+          const start = `branch.${branch}.${name}\n`;
+          return entries.flatMap((entry) =>
+            entry.startsWith(start) ? [entry.slice(start.length)] : [],
+          );
+        };
+        return { remote: valuesOf("remote"), merge: valuesOf("merge"), rebase: valuesOf("rebase") };
+      }),
+    );
+
+  type UpstreamSettings = Effect.Success<ReturnType<typeof readUpstreamSettings>>;
+
+  // Undoes one value of such a setting and puts back what it replaced. Git compares and removes in
+  // one step, so a value that someone else wrote since stays.
+  const undoSetting = Effect.fnUntraced(function* (
+    operation: string,
+    cwd: string,
+    key: string,
+    written: string,
+    before: ReadonlyArray<string>,
+  ) {
+    const edit = (args: ReadonlyArray<string>) =>
+      probeGit(operation, cwd, ["config", "--local", ...args], 5, {
+        env: { LANGUAGE: "C" },
+      }).pipe(retryWhileConfigLocked);
+    const pattern = `^${written.replace(/[.+(){}|$]/g, "[$&]")}$`;
+    if (yield* edit(["--unset-all", key, pattern]))
+      yield* Effect.forEach(before, (value) => edit(["--add", key, value]), { discard: true });
+  });
+
+  interface CreatedBranch {
+    readonly cwd: string;
+    readonly branch: string;
+    readonly commit: string;
+    readonly upstream: string | null;
+  }
 
   // Someone else can have moved, replaced or checked out the branch since it was created. It is
   // theirs then, so Git deletes it only where nobody has it checked out and at the same commit.
-  const removeCreatedBranch = (cwd: string, branch: string, commit: string) => {
+  const removeCreatedBranch = (
+    { cwd, branch, commit, upstream }: CreatedBranch,
+    settingsBefore: UpstreamSettings | undefined,
+  ) => {
     const operation = "GitVcsDriver.createWorktree.removeBranch";
     const ref = `refs/heads/${branch}`;
     return withSharedConfigLock(
@@ -7588,22 +7690,32 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         });
         // Also a checkout on a drive that is not there now, which Git lists as prunable.
         if (listing.stdout.split("\0").includes(`branch ${ref}`)) return;
-        yield* executeGit(operation, cwd, ["update-ref", "--no-deref", "-d", ref, commit], {
-          fallbackErrorDetail: "git branch delete failed",
-          appendTruncationMarker: true,
-        });
-        yield* executeGitWithStableDiagnostics(operation, cwd, [
-          "config",
-          "--remove-section",
-          `branch.${branch}`,
-        ]).pipe(
-          retryWhileConfigLocked,
-          // The branch had no upstream yet, so there is no such section.
-          Effect.catchIf(
-            (error) => error.exitCode === 128,
-            () => Effect.void,
-          ),
+        const [tracked, remote = "", merge = ""] = gitOutputLine(
+          yield* runGitStdout(operation, cwd, [
+            "for-each-ref",
+            "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            ref,
+          ]),
+        ).split("\0");
+        yield* executeGitWithStableDiagnostics(
+          operation,
+          cwd,
+          ["update-ref", "--no-deref", "-d", ref, commit],
+          {
+            fallbackErrorDetail: "git branch delete failed",
+            quoteGitLines: true,
+            appendTruncationMarker: true,
+          },
         );
+        // Another upstream than the one it was given is someone else's.
+        if (settingsBefore === undefined || tracked !== upstream) return;
+        const undo = (name: keyof UpstreamSettings, written: string) =>
+          undoSetting(operation, cwd, `branch.${branch}.${name}`, written, settingsBefore[name]);
+        yield* undo("remote", remote);
+        yield* undo("merge", merge);
+        const autoSetupRebase = yield* readConfigValue(cwd, "branch.autoSetupRebase");
+        if (autoSetupRebase === "always" || autoSetupRebase === "remote")
+          yield* undo("rebase", "true");
       }),
     );
   };
@@ -7648,7 +7760,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       { concurrency: "unbounded" },
     );
-    const newBranch = newRefName && start ? { cwd: input.cwd, branch: newRefName, ...start } : null;
+    const newBranch: CreatedBranch | null =
+      newRefName && start ? { cwd: input.cwd, branch: newRefName, ...start } : null;
     const checkoutVolumes = { repository: commonDir ?? input.cwd, worktree: worktreePath };
     const progress = options?.progress;
     const onCheckoutProgress = progress?.onCheckoutProgress;
@@ -7824,20 +7937,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Set inside the claim's uninterruptible region: a pending cancel still surfaces as it ends.
     let claimed = false;
     const onWorktreeClaimed = progress?.onWorktreeClaimed;
-    const removeNewBranch = newBranch?.commit
-      ? removeCreatedBranch(newBranch.cwd, newBranch.branch, newBranch.commit)
-      : Effect.void;
+    let settingsBefore: UpstreamSettings | undefined;
+    // Before the checkout, whose filters can read it: Git LFS downloads from the branch's remote.
+    const trackNewBranch = Effect.gen(function* () {
+      if (!newBranch || newBranch.upstream === null) return;
+      const { cwd, branch, upstream } = newBranch;
+      settingsBefore = yield* readUpstreamSettings(cwd, branch);
+      yield* trackUpstream(createWorktreeBranchOperation, cwd, branch, upstream);
+    });
+    const removeNewBranch = Effect.suspend(() =>
+      newBranch ? removeCreatedBranch(newBranch, settingsBefore) : Effect.void,
+    );
     const logFailedCleanup = <E>(cleanup: Effect.Effect<void, E>) =>
       cleanup.pipe(
         Effect.catch((cause) =>
           Effect.logWarning("could not clean up a failed worktree or its branch", { cause }),
         ),
       );
-    const branchOperation = "GitVcsDriver.createWorktree.createBranch";
     const materialize = (checkout: Effect.Effect<unknown, GitCommandError>) =>
-      // Kept apart from the checkout so the shared-config lock only covers the tracking write.
-      (newBranch ? trackStartPoint(branchOperation, newBranch) : Effect.void).pipe(
-        Effect.andThen(checkout),
+      checkout.pipe(
         Effect.andThen(options?.releasedFamily ? releasedFamilyCheckout : sparseCheckout),
         Effect.andThen(
           fastCheckout ? checkoutCache.schedule(worktreePath, cacheGeneration) : Effect.void,
@@ -7859,25 +7977,31 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // One try at the whole worktree. It deletes only a branch it created itself, and an
     // interruption cannot come between creating the branch and the cleanup that deletes it.
     const tryWorktree = (checkout: Effect.Effect<unknown, GitCommandError>) =>
-      Effect.uninterruptibleMask((restore) =>
-        (newBranch
-          ? createUntrackedBranch(
-              branchOperation,
-              { ...newBranch, startPoint: newBranch.commit ?? newBranch.startPoint },
-              "git branch failed",
-            ).pipe(
-              // Without an exit code Git may have been killed after it wrote the branch.
-              Effect.onError((cause) =>
-                branchBefore === false &&
-                Option.getOrUndefined(Cause.findErrorOption(cause))?.exitCode === undefined
-                  ? removeNewBranch.pipe(logFailedCleanup)
-                  : Effect.void,
-              ),
-            )
-          : Effect.void
+      Effect.uninterruptibleMask((restore) => {
+        let creationCutOff = false;
+        return (
+          newBranch
+            ? createUntrackedBranch(
+                createWorktreeBranchOperation,
+                { cwd: newBranch.cwd, branch: newBranch.branch, startPoint: newBranch.commit },
+                createWorktreeBranchFailed,
+                () =>
+                  Effect.sync(() => {
+                    creationCutOff = true;
+                  }),
+              ).pipe(
+                // Git can have been killed after it wrote the branch.
+                Effect.onError(() =>
+                  creationCutOff && branchBefore === false
+                    ? removeNewBranch.pipe(logFailedCleanup)
+                    : Effect.void,
+                ),
+              )
+            : Effect.void
         ).pipe(
           Effect.andThen(
-            restore(materialize(checkout)).pipe(
+            trackNewBranch.pipe(
+              Effect.andThen(restore(materialize(checkout))),
               Effect.onError((cause) =>
                 newBranch && !claimed
                   ? // A failed hook keeps its worktree, as Git does; only a cancel abandons it.
@@ -7898,8 +8022,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               ),
             ),
           ),
-        ),
-      );
+        );
+      });
 
     yield* tryWorktree(
       fastCheckout

@@ -379,6 +379,7 @@ export const make = Effect.gen(function* () {
       cwd: path.dirname(destinationPath),
     };
     const cloneArgs = ["--progress", "--", normalizedCloneUrl, path.basename(destinationPath)];
+    let cutOffShapes: ReadonlyMap<string, string> | undefined;
     // The tail becomes user-facing text, and Git echoes the remote with its credentials.
     const cloneFailed = (cause: GitCommandError, errorShapes?: ReadonlyMap<string, string>) =>
       new SourceControlRepositoryError({
@@ -405,9 +406,13 @@ export const make = Effect.gen(function* () {
         keepLineCallbacksAfterTruncation: true,
         env: CLONE_ENV,
         progress: { onStderrLine },
+        onCutOff: ({ errorShapes }) =>
+          Effect.sync(() => {
+            cutOffShapes = errorShapes;
+          }),
       })
       .pipe(
-        Effect.mapError((cause) => cloneFailed(cause)),
+        Effect.mapError((cause) => cloneFailed(cause, cutOffShapes)),
         Effect.filterOrFail(
           (result) => result.exitCode === 0,
           (result) =>

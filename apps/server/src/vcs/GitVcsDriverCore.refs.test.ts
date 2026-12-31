@@ -769,6 +769,8 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     monitor: { child_class: "?", use_shell: true, argv: [".git/hooks/monitor", "2", "token"] },
     filter: { child_class: "?", use_shell: true, argv: ["git show HEAD:large get"] },
     process: { child_class: "subprocess", use_shell: true, argv: ["git-lfs filter-process"] },
+    "git-hook": { child_class: "hook", use_shell: false, argv: ["git", "gc"] },
+    "git-in-a-shell": { child_class: "?", use_shell: true, argv: ["git"] },
   };
   const emptyAtexit = '{"event":"atexit","sid":"own","child_class":""}\n';
   it.effect.each([
@@ -865,7 +867,19 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         "atexit own",
       ],
     ],
-    ...["hook", "monitor", "filter", "process", "helper"].map(
+    [
+      "does not repeat a submodule update whose HTTP helper ran a hook",
+      "submodule",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      1,
+      [
+        "cmd_name own/http remote-curl",
+        "child_start own/http git-hook",
+        "atexit own/http",
+        "atexit own",
+      ],
+    ],
+    ...["hook", "monitor", "filter", "process", "helper", "git-hook", "git-in-a-shell"].map(
       (program) =>
         [
           `does not repeat a pull that also ran a program of the user's: ${program}`,
@@ -959,6 +973,50 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         assert.equal(starts, 2);
         assert.equal(yield* git(cwd, ["branch", "--list", name]), name);
       }),
+  );
+
+  it.effect.each([
+    { ending: "was killed", started: true, reports: 1 },
+    { ending: "could not be started", started: false, reports: 0 },
+  ])("tells what the trace has of a Git that $ending", ({ started, reports }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!started || !ChildProcess.isStandardCommand(command))
+          return Effect.die(new Error("spawn E2BIG"));
+        writeTrace(
+          command,
+          `${JSON.stringify({ event: "error", sid: "own", file: "usage.c", msg: "odd: a", fmt: "odd: %s" })}\n`,
+        );
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            ...makeFailedGitHandle("fatal: odd: a\n"),
+            exitCode: Effect.die(new Error("killed")),
+          }),
+        );
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      const shapes: Array<ReadonlyArray<string>> = [];
+
+      yield* driver
+        .execute({
+          operation: "test.cutOff",
+          cwd,
+          args: ["status"],
+          tracesErrors: true,
+          onCutOff: ({ errorShapes }) =>
+            Effect.sync(() => void shapes.push([...(errorShapes?.values() ?? [])])),
+        })
+        .pipe(Effect.exit);
+
+      assert.deepEqual(
+        shapes,
+        Array.from({ length: reports }, () => ["odd: …"]),
+      );
+    }),
   );
 
   /** A driver over real Git that counts the starts of one command, and what each start finds. */

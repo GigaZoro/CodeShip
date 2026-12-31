@@ -1978,6 +1978,7 @@ it.layer(layerTest)("Git command errors", (it) => {
             ChildProcess.isStandardCommand(command) &&
             !command.args.includes("-h") &&
             (command.args.includes("worktree") ||
+              command.args[0] === "merge-base" ||
               command.args[0] === "branch" ||
               command.args[0] === "checkout")
           ) {

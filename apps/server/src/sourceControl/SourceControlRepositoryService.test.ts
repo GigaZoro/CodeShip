@@ -398,6 +398,43 @@ it.effect("says why a clone failed when git's words are in no listed shape", () 
   ),
 );
 
+it.effect("says why a clone was cut off when git's words are in no listed shape", () =>
+  Effect.gen(function* () {
+    const parent = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "t3-clone-killed-",
+    });
+    const error = yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      return yield* service
+        .cloneRepository({ remoteUrl: parent, destinationPath: `${parent}/checkout` })
+        .pipe(Effect.flip);
+    }).pipe(
+      Effect.provide(
+        layer({
+          git: {
+            execute: (input) =>
+              Effect.gen(function* () {
+                yield* input.progress?.onStderrLine?.("fatal: odd: private") ?? Effect.void;
+                yield* (
+                  input.onCutOff?.({ errorShapes: new Map([["odd: private", "odd: …"]]) }) ??
+                  Effect.void
+                );
+                return yield* new GitCommandError({
+                  operation: input.operation,
+                  command: "git clone",
+                  cwd: input.cwd,
+                  detail: "Failed to read Git process exit code.",
+                });
+              }),
+          },
+        }),
+      ),
+    );
+
+    assert.strictEqual(error.detail, "fatal: odd: …");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("reports a Git LFS download as progress only while its partial files change", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
