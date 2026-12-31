@@ -19,6 +19,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { catchSpawnLoopDefect, hasErrnoCode, requireSpawnDirectory } from "@t3tools/shared/shell";
 import { createProviderVersionAdvisory } from "./maintenanceResolver.ts";
 import { collectUint8StreamText } from "./collectStreamText.ts";
 
@@ -123,9 +124,63 @@ export function nonEmptyTrimmed(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+const MAX_CAUSE_CHAIN_DEPTH = 8;
+
+function hasWrappedErrnoCode(error: unknown, codes: ReadonlyArray<string>): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < MAX_CAUSE_CHAIN_DEPTH && typeof current === "object" && current !== null;
+    depth++
+  ) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    if (codes.some((code) => hasErrnoCode(current, code))) return true;
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
+}
+
 export function isCommandMissingCause(error: unknown): boolean {
-  if (isProviderCommandNotFoundError(error)) return true;
-  return error instanceof PlatformError.PlatformError && error.reason._tag === "NotFound";
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < MAX_CAUSE_CHAIN_DEPTH && current !== undefined && current !== null;
+    depth++
+  ) {
+    if (typeof current === "object") {
+      if (seen.has(current)) return false;
+      seen.add(current);
+    }
+    if (isProviderCommandNotFoundError(current)) return true;
+    if (current instanceof PlatformError.PlatformError) {
+      // The spawner also opens the working directory, and reports that failure as FileSystem.
+      if (current.reason.module !== "ChildProcess") return false;
+      if (current.reason._tag === "NotFound") return true;
+      // Node reports circular symlinks (ELOOP) and non-directory path components (ENOTDIR)
+      // through @effect/platform as BadResource.
+      return (
+        current.reason._tag === "BadResource" &&
+        (hasWrappedErrnoCode(current.reason.cause, ["ELOOP", "ENOTDIR"]) ||
+          hasWrappedErrnoCode(current.cause, ["ELOOP", "ENOTDIR"]))
+      );
+    }
+    if (
+      hasErrnoCode(current, "ENOENT") ||
+      hasErrnoCode(current, "ELOOP") ||
+      hasErrnoCode(current, "ENOTDIR")
+    ) {
+      return true;
+    }
+    if (typeof current === "object" && "cause" in current) {
+      current = current.cause;
+    } else {
+      return false;
+    }
+  }
+  return false;
 }
 
 /**
@@ -159,7 +214,13 @@ export const spawnAndCollect = Effect.fn("snapshotProbe.spawnAndCollect")(functi
 ) {
   const maxStdoutBytes = options?.maxStdoutBytes ?? MAX_PROBE_OUTPUT_BYTES;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const child = yield* spawner.spawn(withProbeForceKill(command));
+  const cwd = ChildProcess.isStandardCommand(command) ? command.options.cwd : undefined;
+  const child = yield* spawner.spawn(withProbeForceKill(command)).pipe(
+    catchSpawnLoopDefect(binaryPath),
+    Effect.tapError((error) =>
+      cwd !== undefined && isCommandMissingCause(error) ? requireSpawnDirectory(cwd) : Effect.void,
+    ),
+  );
   const [stdout, stderr, exitCode] = yield* Effect.all(
     [
       collectUint8StreamText({ stream: child.stdout, maxBytes: maxStdoutBytes }),

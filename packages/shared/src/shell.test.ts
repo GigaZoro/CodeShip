@@ -6,10 +6,13 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -19,6 +22,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   applyShellEnvironment,
+  catchSpawnLoopDefect,
+  explicitCommandPathExists,
+  findBrokenCommandSymlink,
+  hasErrnoCode,
   pathSetup,
   pathSetupCommand,
   CommandAvailability,
@@ -29,6 +36,7 @@ import {
   invalidateCommandResolutions,
   gitForWindowsBash,
   isCommandAvailable,
+  isCommandPath,
   listLoginShellCandidates,
   makeResolvedCommand,
   mergePathEntries,
@@ -38,6 +46,7 @@ import {
   preferGitForWindowsBinary,
   readEnvironmentFromLoginShell,
   readEnvironmentFromWindowsShell,
+  requireSpawnDirectory,
   resolveCommandPath,
   resolveMatchingLauncher,
   resolveSpawnCommand,
@@ -2172,4 +2181,861 @@ describe("pathSetupCommand", () => {
       pathSetup({ ...setup, platform: "linux", configHome: "/home/theo/my cfg" }),
     ).toBeUndefined();
   });
+});
+
+describe("catchSpawnLoopDefect", () => {
+  effectIt.effect(
+    "normalizes ELOOP and ENOTDIR defects to BadResource PlatformError while rethrowing others",
+    () =>
+      Effect.gen(function* () {
+        const eloopDefect = Object.assign(new Error("spawn ELOOP"), { code: "ELOOP" });
+        const enotdirDefect = Object.assign(new Error("spawn ENOTDIR"), { code: "ENOTDIR" });
+        const otherDefect = Object.assign(new Error("spawn EISDIR"), { code: "EISDIR" });
+
+        expect(hasErrnoCode(eloopDefect, "ELOOP")).toBe(true);
+        expect(hasErrnoCode(eloopDefect, "ENOTDIR")).toBe(false);
+        expect(hasErrnoCode(null, "ELOOP")).toBe(false);
+
+        const eloopResult = yield* Effect.die(eloopDefect).pipe(
+          catchSpawnLoopDefect("claude"),
+          Effect.result,
+        );
+        expect(Result.isFailure(eloopResult)).toBe(true);
+        if (Result.isFailure(eloopResult)) {
+          expect(eloopResult.failure).toBeInstanceOf(PlatformError.PlatformError);
+          expect(eloopResult.failure.reason).toMatchObject({
+            _tag: "BadResource",
+            pathOrDescriptor: "claude",
+            cause: eloopDefect,
+          });
+        }
+
+        const enotdirResult = yield* Effect.die(enotdirDefect).pipe(
+          catchSpawnLoopDefect("/dev/null/cli"),
+          Effect.result,
+        );
+        expect(Result.isFailure(enotdirResult)).toBe(true);
+        if (Result.isFailure(enotdirResult)) {
+          expect(enotdirResult.failure).toBeInstanceOf(PlatformError.PlatformError);
+          expect(enotdirResult.failure.reason).toMatchObject({
+            _tag: "BadResource",
+            pathOrDescriptor: "/dev/null/cli",
+            cause: enotdirDefect,
+          });
+        }
+
+        const otherExit = yield* Effect.die(otherDefect).pipe(
+          catchSpawnLoopDefect("/tmp"),
+          Effect.exit,
+        );
+        expect(Exit.isFailure(otherExit)).toBe(true);
+        if (Exit.isFailure(otherExit)) {
+          expect(otherExit.cause.reasons[0]?._tag).toBe("Die");
+        }
+      }),
+  );
+});
+
+effectIt.layer(NodeServices.layer)("findBrokenCommandSymlink", (it) => {
+  it.effect.skipIf(isWindowsHost)(
+    "finds dangling symlinks on PATH and explicit paths with POSIX .., ., and trailing / semantics",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs
+            .makeTempDirectoryScoped({ prefix: "t3-broken-symlink-" })
+            .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+          const binDir = path.join(root, ".local", "bin");
+          yield* fs.makeDirectory(binDir, { recursive: true });
+
+          const missingAbsolute = path.join(
+            root,
+            ".local",
+            "share",
+            "claude",
+            "versions",
+            "2.1.358",
+          );
+          const claudeLink = path.join(binDir, "claude");
+          yield* fs.symlink(missingAbsolute, claudeLink);
+
+          const codexLink = path.join(binDir, "codex");
+          yield* fs.symlink("../lib/node_modules/@openai/codex/bin/codex.js", codexLink);
+
+          const hopLink = path.join(root, "hop-target");
+          const missingLeaf = path.join(root, "leaf-missing");
+          const chainedLink = path.join(binDir, "chained");
+          yield* fs.symlink(missingLeaf, hopLink);
+          yield* fs.symlink(hopLink, chainedLink);
+
+          const realToolsBin = path.join(root, "tools", "v1", "bin");
+          const symlinkedBin = path.join(root, "bin");
+          yield* fs.makeDirectory(realToolsBin, { recursive: true });
+          yield* fs.symlink(realToolsBin, symlinkedBin);
+          yield* fs.symlink("../lib/cli.js", path.join(realToolsBin, "rel-cli"));
+
+          const env = { PATH: binDir };
+
+          expect(yield* findBrokenCommandSymlink("claude", { env })).toEqual({
+            linkPath: claudeLink,
+            targetPath: missingAbsolute,
+            reason: "missing_target",
+          });
+          expect(yield* findBrokenCommandSymlink("codex", { env })).toEqual({
+            linkPath: codexLink,
+            targetPath: path.join(
+              root,
+              ".local",
+              "lib",
+              "node_modules",
+              "@openai",
+              "codex",
+              "bin",
+              "codex.js",
+            ),
+            reason: "missing_target",
+          });
+          expect(yield* findBrokenCommandSymlink("chained", { env })).toEqual({
+            linkPath: chainedLink,
+            targetPath: missingLeaf,
+            reason: "missing_target",
+          });
+          expect(
+            yield* findBrokenCommandSymlink("rel-cli", { env: { PATH: symlinkedBin } }),
+          ).toEqual({
+            linkPath: path.join(symlinkedBin, "rel-cli"),
+            targetPath: path.join(root, "tools", "v1", "lib", "cli.js"),
+            reason: "missing_target",
+          });
+
+          // POSIX traversal: `..` after symlink dir follows the symlink before moving up.
+          const nestedDeep = path.join(root, "nested", "deep");
+          yield* fs.makeDirectory(nestedDeep, { recursive: true });
+          yield* fs.writeFileString(path.join(binDir, "existing-file"), "#!/bin/sh\n", {
+            mode: 0o755,
+          });
+          yield* fs.symlink(nestedDeep, path.join(binDir, "sub"));
+          const dotdotLink = path.join(binDir, "dotdot-cli");
+          yield* fs.symlink("sub/../existing-file", dotdotLink);
+          expect(yield* findBrokenCommandSymlink("dotdot-cli", { env })).toEqual({
+            linkPath: dotdotLink,
+            targetPath: path.join(root, "nested", "existing-file"),
+            reason: "missing_target",
+          });
+
+          // Missing directory before `..` is not lexically collapsed into an existing sibling.
+          const missingParentDotDot = path.join(binDir, "missing-dotdot");
+          yield* fs.symlink("missing-dir/../existing-file", missingParentDotDot);
+          expect(yield* findBrokenCommandSymlink("missing-dotdot", { env })).toEqual({
+            linkPath: missingParentDotDot,
+            targetPath: `${binDir}/missing-dir/../existing-file`,
+            reason: "missing_target",
+          });
+
+          // Regular file before `..`, `/.`, or trailing `/` fails with ENOTDIR and is not collapsed.
+          const nonDirDotDot = path.join(binDir, "nondir-dotdot");
+          yield* fs.symlink("existing-file/../existing-file", nonDirDotDot);
+          expect(yield* findBrokenCommandSymlink("nondir-dotdot", { env })).toEqual({
+            linkPath: nonDirDotDot,
+            targetPath: `${binDir}/existing-file/../existing-file`,
+            reason: "missing_target",
+          });
+          const nonDirDot = path.join(binDir, "nondir-dot");
+          yield* fs.symlink("existing-file/.", nonDirDot);
+          expect(yield* findBrokenCommandSymlink("nondir-dot", { env })).toEqual({
+            linkPath: nonDirDot,
+            targetPath: `${binDir}/existing-file/.`,
+            reason: "missing_target",
+          });
+          const trailingSlashLink = path.join(binDir, "trailing-slash-cli");
+          yield* fs.symlink("existing-file/", trailingSlashLink);
+          expect(yield* findBrokenCommandSymlink("trailing-slash-cli", { env })).toEqual({
+            linkPath: trailingSlashLink,
+            targetPath: `${path.join(binDir, "existing-file")}/`,
+            reason: "missing_target",
+          });
+
+          // Bounded existence check returns "unknown" instead of "missing" when timeout expires.
+          expect(
+            yield* explicitCommandPathExists(path.join(binDir, "existing-file"), { timeoutMs: 0 }),
+          ).toBe("unknown");
+          expect(yield* explicitCommandPathExists(path.join(binDir, "existing-file"))).toBe(
+            "exists",
+          );
+          expect(yield* explicitCommandPathExists(path.join(binDir, "absent-file"))).toBe(
+            "missing",
+          );
+
+          expect(yield* findBrokenCommandSymlink(claudeLink, { env: { PATH: "" } })).toEqual({
+            linkPath: claudeLink,
+            targetPath: missingAbsolute,
+            reason: "missing_target",
+          });
+        }),
+      ),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "distinguishes cycles from acyclic over-deep directory chains and preserves kernel ELOOP",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs
+            .makeTempDirectoryScoped({ prefix: "t3-loop-symlink-" })
+            .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+          const binDir = path.join(root, "bin");
+          yield* fs.makeDirectory(binDir, { recursive: true });
+
+          const loopA = path.join(binDir, "loop-cli");
+          const loopB = path.join(binDir, "loop-other");
+          yield* fs.symlink(loopB, loopA);
+          yield* fs.symlink(loopA, loopB);
+
+          // Directory-component loop: bin/dir-loop-cli -> ../lib/current/tool with current -> current.
+          const loopParent = path.join(root, "lib");
+          yield* fs.makeDirectory(loopParent, { recursive: true });
+          yield* fs.symlink("current", path.join(loopParent, "current"));
+          const dirLoopLink = path.join(binDir, "dir-loop-cli");
+          yield* fs.symlink("../lib/current/tool", dirLoopLink);
+
+          // Acyclic 64-dir symlink chain ending at a real executable must report too_many_hops, not loop.
+          const chain64Dir = path.join(root, "chain-64");
+          const real64Dir = path.join(chain64Dir, "real");
+          yield* fs.makeDirectory(real64Dir, { recursive: true });
+          yield* fs.writeFileString(path.join(real64Dir, "tool"), "#!/bin/sh\n", { mode: 0o755 });
+          let nextDir64 = "real";
+          for (let index = 64; index >= 1; index--) {
+            const hopName = `d-${index}`;
+            yield* fs.symlink(nextDir64, path.join(chain64Dir, hopName));
+            nextDir64 = hopName;
+          }
+          const chain64Link = path.join(binDir, "chain64-cli");
+          yield* fs.symlink(path.join(chain64Dir, "d-1", "tool"), chain64Link);
+
+          // Kernel-boundary acyclic dir chain + executable symlink: stat(link) hits ELOOP while
+          // lstat(next) succeeds (32 dirs on macOS, 40 on Linux). Must preserve too_many_hops.
+          const platform = yield* HostProcess.Platform;
+          const kernelDirCount = platform === "darwin" ? 32 : 40;
+          const boundaryDir = path.join(root, "chain-boundary");
+          const realBoundaryDir = path.join(boundaryDir, "real");
+          yield* fs.makeDirectory(realBoundaryDir, { recursive: true });
+          yield* fs.writeFileString(path.join(realBoundaryDir, "tool"), "#!/bin/sh\n", {
+            mode: 0o755,
+          });
+          let nextBoundaryDir = "real";
+          for (let index = kernelDirCount; index >= 1; index--) {
+            const hopName = `d-${index}`;
+            yield* fs.symlink(nextBoundaryDir, path.join(boundaryDir, hopName));
+            nextBoundaryDir = hopName;
+          }
+          const boundaryNextTarget = path.join(boundaryDir, "d-1", "tool");
+          const boundaryLink = path.join(binDir, "boundary-cli");
+          yield* fs.symlink(boundaryNextTarget, boundaryLink);
+
+          // Verify kernel boundary precondition: stat(boundaryLink) hits ELOOP, lstat(next) succeeds.
+          const boundaryStatCode = yield* Effect.promise(() =>
+            NodeFS.promises
+              .stat(boundaryLink)
+              .then(() => undefined)
+              .catch((error: NodeJS.ErrnoException) => error.code),
+          );
+          expect(boundaryStatCode).toBe("ELOOP");
+          const boundaryNextStat = yield* Effect.promise(() =>
+            NodeFS.promises.lstat(boundaryNextTarget),
+          );
+          expect(boundaryNextStat.isFile()).toBe(true);
+
+          // Deep acyclic symlink chain exceeding the traversal hop cap.
+          const chainDir = path.join(root, "chain");
+          yield* fs.makeDirectory(chainDir, { recursive: true });
+          let prev = path.join(chainDir, "missing-leaf");
+          for (let index = 49; index >= 1; index--) {
+            const hop = path.join(chainDir, `hop-${index}`);
+            yield* fs.symlink(prev, hop);
+            prev = hop;
+          }
+          const deepLink = path.join(binDir, "deep-cli");
+          yield* fs.symlink(prev, deepLink);
+
+          const realTarget = path.join(root, "real-cli");
+          const healthyLink = path.join(binDir, "healthy-cli");
+          yield* fs.writeFileString(realTarget, "#!/bin/sh\n", { mode: 0o755 });
+          yield* fs.symlink(realTarget, healthyLink);
+
+          const nonExecutableTarget = path.join(root, "non-exec-cli");
+          const nonExecutableLink = path.join(binDir, "non-exec-cli");
+          yield* fs.writeFileString(nonExecutableTarget, "#!/bin/sh\n", { mode: 0o644 });
+          yield* fs.symlink(nonExecutableTarget, nonExecutableLink);
+
+          const env = { PATH: binDir };
+
+          expect(yield* findBrokenCommandSymlink("loop-cli", { env })).toEqual({
+            linkPath: loopA,
+            targetPath: loopA,
+            reason: "loop",
+          });
+          expect(yield* findBrokenCommandSymlink("dir-loop-cli", { env })).toMatchObject({
+            linkPath: dirLoopLink,
+            reason: "loop",
+          });
+          expect(yield* findBrokenCommandSymlink("chain64-cli", { env })).toMatchObject({
+            linkPath: chain64Link,
+            reason: "too_many_hops",
+          });
+          expect(
+            yield* findBrokenCommandSymlink(path.join(chain64Dir, "d-1", "tool"), {
+              env: { PATH: "" },
+            }),
+          ).toMatchObject({
+            linkPath: path.join(chain64Dir, "d-1", "tool"),
+            reason: "too_many_hops",
+          });
+          expect(yield* findBrokenCommandSymlink("boundary-cli", { env })).toMatchObject({
+            linkPath: boundaryLink,
+            reason: "too_many_hops",
+          });
+          expect(yield* findBrokenCommandSymlink("deep-cli", { env })).toMatchObject({
+            linkPath: deepLink,
+            reason: "too_many_hops",
+          });
+          expect(yield* findBrokenCommandSymlink("healthy-cli", { env })).toBeNull();
+          expect(yield* findBrokenCommandSymlink("non-exec-cli", { env })).toBeNull();
+        }),
+      ),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "still names the dangling link it found when a later PATH folder never answers",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stalled-path-" });
+          const staleLink = path.join(root, "stale", "cli");
+          const stalledCandidate = path.join(root, "stalled", "cli");
+          yield* fs.makeDirectory(path.dirname(staleLink));
+          yield* fs.symlink("gone", staleLink);
+          const realLstat = NodeFS.promises.lstat.bind(NodeFS.promises);
+          let markStalled: (() => void) | undefined;
+          const stalled = new Promise<void>((resolve) => {
+            markStalled = resolve;
+          });
+          const lstatSpy = vi.spyOn(NodeFS.promises, "lstat").mockImplementation(((
+            target,
+            options,
+          ) => {
+            if (String(target) !== stalledCandidate) {
+              return realLstat(target, options as Parameters<typeof realLstat>[1]);
+            }
+            markStalled?.();
+            return new Promise<NodeFS.Stats>(() => undefined);
+          }) as typeof NodeFS.promises.lstat);
+
+          try {
+            const fiber = yield* findBrokenCommandSymlink("cli", {
+              env: { PATH: [staleLink, stalledCandidate].map(path.dirname).join(":") },
+              timeoutMs: 1_500,
+            }).pipe(Effect.forkChild);
+            yield* Effect.promise(() => stalled);
+            yield* Effect.yieldNow;
+            yield* TestClock.adjust("2 seconds");
+
+            expect(yield* Fiber.join(fiber)).toMatchObject({
+              linkPath: staleLink,
+              reason: "missing_target",
+            });
+          } finally {
+            lstatSpy.mockRestore();
+          }
+        }),
+      ),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "stops scheduling segment traversal fs calls immediately after timeout cancellation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs
+            .makeTempDirectoryScoped({ prefix: "t3-segment-timeout-" })
+            .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+          const binDir = path.join(root, "bin");
+          const subDir = path.join(binDir, "sub");
+          yield* fs.makeDirectory(subDir, { recursive: true });
+
+          // 128 redundant `./` segments do not trigger 128 stat calls once the parent is verified.
+          const dotLink = path.join(binDir, "dot-128");
+          yield* fs.symlink(`${"./".repeat(128)}missing-target`, dotLink);
+          const statSpy = vi.spyOn(NodeFS.promises, "stat");
+          try {
+            const dotResult = yield* findBrokenCommandSymlink("dot-128", {
+              env: { PATH: binDir },
+            });
+            expect(dotResult).toEqual({
+              linkPath: dotLink,
+              targetPath: path.join(binDir, "missing-target"),
+              reason: "missing_target",
+            });
+            expect(statSpy).toHaveBeenCalledTimes(1);
+          } finally {
+            statSpy.mockRestore();
+          }
+
+          // Multi-segment traversal (`sub/../` x 64) stalled on segment 1 schedules zero further
+          // fs calls once timeout cancellation fires.
+          const segLink = path.join(binDir, "seg-128");
+          yield* fs.symlink(`${"sub/../".repeat(64)}missing-target`, segLink);
+
+          const realLstat = NodeFS.promises.lstat.bind(NodeFS.promises);
+          let markStalledEntered: (() => void) | undefined;
+          const stalledEntered = new Promise<void>((resolve) => {
+            markStalledEntered = resolve;
+          });
+          let releaseStalledLstat: ((value: NodeFS.Stats) => void) | undefined;
+          let subLstatCalls = 0;
+          const lstatSpy = vi.spyOn(NodeFS.promises, "lstat").mockImplementation(((
+            target,
+            options,
+          ) => {
+            if (String(target) === subDir) {
+              subLstatCalls += 1;
+              if (subLstatCalls === 1) {
+                markStalledEntered?.();
+                return new Promise<NodeFS.Stats>((resolve) => {
+                  releaseStalledLstat = resolve;
+                });
+              }
+            }
+            return realLstat(target, options as Parameters<typeof realLstat>[1]);
+          }) as typeof NodeFS.promises.lstat);
+          const readlinkSpy = vi.spyOn(NodeFS.promises, "readlink");
+          const realpathSpy = vi.spyOn(NodeFS.promises, "realpath");
+          const subStat = yield* Effect.promise(() => realLstat(subDir));
+
+          try {
+            const fiber = yield* findBrokenCommandSymlink("seg-128", {
+              env: { PATH: binDir },
+              timeoutMs: 1_500,
+            }).pipe(Effect.forkChild);
+            yield* Effect.promise(() => stalledEntered);
+            yield* Effect.yieldNow;
+            yield* TestClock.adjust("2 seconds");
+            const result = yield* Fiber.join(fiber);
+            expect(result).toBeNull();
+
+            const lstatCountAtCancel = lstatSpy.mock.calls.length;
+            const readlinkCountAtCancel = readlinkSpy.mock.calls.length;
+            const realpathCountAtCancel = realpathSpy.mock.calls.length;
+
+            releaseStalledLstat?.(subStat);
+            // Flush promise microtasks so any unguarded continuation would run now.
+            yield* Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  queueMicrotask(() => queueMicrotask(resolve));
+                }),
+            );
+
+            expect(subLstatCalls).toBe(1);
+            expect(lstatSpy.mock.calls.length).toBe(lstatCountAtCancel);
+            expect(readlinkSpy.mock.calls.length).toBe(readlinkCountAtCancel);
+            expect(realpathSpy.mock.calls.length).toBe(realpathCountAtCancel);
+          } finally {
+            lstatSpy.mockRestore();
+            readlinkSpy.mockRestore();
+            realpathSpy.mockRestore();
+            releaseStalledLstat?.(subStat);
+          }
+        }),
+      ),
+  );
+
+  describe.skipIf(isWindowsHost)("with POSIX links", () => {
+    // execvp skips a dangling link and a file it may not run but stops at ELOOP, so a link that
+    // answers ELOOP is what kept the CLI from starting, whatever follows it.
+    it.effect.each([
+      { folders: ["working", "stale"], launch: undefined, reason: undefined },
+      { folders: ["stale", "working"], launch: undefined, reason: undefined },
+      { folders: ["stale"], launch: "ENOENT", reason: "missing_target" },
+      { folders: ["stale", "loop"], launch: "ELOOP", reason: "loop" },
+      { folders: ["loop", "working"], launch: "ELOOP", reason: "loop" },
+      { folders: ["forbidden", "loop"], launch: "ELOOP", reason: "loop" },
+      { folders: ["deep", "working"], launch: "ELOOP", reason: "too_many_hops" },
+      { folders: ["stale", "deep"], launch: "ELOOP", reason: "too_many_hops" },
+    ])("blames the link that stops a launch from PATH $folders", ({ folders, launch, reason }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-path-order-" });
+          for (const folder of ["working", "forbidden", "stale", "loop", "deep"]) {
+            yield* fs.makeDirectory(path.join(root, folder));
+          }
+          const script = "#!/bin/sh\n";
+          yield* fs.writeFileString(path.join(root, "working", "cli"), script, { mode: 0o755 });
+          // Others may run it but its owner may not; root would run any file with an execute bit.
+          yield* fs.writeFileString(path.join(root, "forbidden", "cli"), script, {
+            mode: process.getuid?.() === 0 ? 0o644 : 0o655,
+          });
+          yield* fs.symlink("gone", path.join(root, "stale", "cli"));
+          yield* fs.symlink("cli", path.join(root, "loop", "cli"));
+          // More links than Linux (40) and macOS (32) follow, with nothing at the end.
+          for (let index = 1; index <= 44; index++) {
+            const name = index === 1 ? "cli" : `d-${index}`;
+            yield* fs.symlink(`d-${index + 1}`, path.join(root, "deep", name));
+          }
+          const env = { PATH: folders.map((folder) => path.join(root, folder)).join(":") };
+
+          const launched = NodeChildProcess.spawnSync("cli", [], { env });
+          const found = yield* findBrokenCommandSymlink("cli", { env });
+
+          expect({
+            launch: launched.error && "code" in launched.error ? launched.error.code : undefined,
+            reason: found?.reason,
+          }).toEqual({ launch, reason });
+        }),
+      ),
+    );
+
+    it.effect(
+      "preserves kernel ELOOP as too_many_hops when the link walk times out on a stalled chain",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const root = yield* fs
+              .makeTempDirectoryScoped({ prefix: "t3-eloop-walk-timeout-" })
+              .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+            const staleDir = path.join(root, "stale");
+            const loopDir = path.join(root, "loop");
+            yield* fs.makeDirectory(staleDir);
+            yield* fs.makeDirectory(loopDir);
+            yield* fs.symlink("gone", path.join(staleDir, "cli"));
+            const loopLink = path.join(loopDir, "cli");
+            yield* fs.symlink("cli", loopLink);
+
+            const realReadlink = NodeFS.promises.readlink.bind(NodeFS.promises);
+            let markReadlinkEntered: (() => void) | undefined;
+            const readlinkEntered = new Promise<void>((resolve) => {
+              markReadlinkEntered = resolve;
+            });
+            let releaseReadlink: ((value: string) => void) | undefined;
+            const readlinkSpy = vi.spyOn(NodeFS.promises, "readlink").mockImplementation(((
+              target,
+              options,
+            ) => {
+              if (String(target) === loopLink) {
+                markReadlinkEntered?.();
+                return new Promise<string>((resolve) => {
+                  releaseReadlink = resolve;
+                });
+              }
+              return realReadlink(target, options as Parameters<typeof realReadlink>[1]);
+            }) as typeof NodeFS.promises.readlink);
+
+            try {
+              const fiber = yield* findBrokenCommandSymlink("cli", {
+                env: { PATH: [staleDir, loopDir].join(":") },
+                timeoutMs: 1_500,
+              }).pipe(Effect.forkChild);
+              yield* Effect.promise(() => readlinkEntered);
+              yield* Effect.yieldNow;
+              yield* TestClock.adjust("2 seconds");
+
+              expect(yield* Fiber.join(fiber)).toEqual({
+                linkPath: loopLink,
+                targetPath: loopLink,
+                reason: "too_many_hops",
+              });
+
+              const callsAtCancel = readlinkSpy.mock.calls.length;
+              releaseReadlink?.("cli");
+              yield* Effect.promise(
+                () =>
+                  new Promise<void>((resolve) => {
+                    queueMicrotask(() => queueMicrotask(resolve));
+                  }),
+              );
+              expect(readlinkSpy.mock.calls.length).toBe(callsAtCancel);
+            } finally {
+              readlinkSpy.mockRestore();
+              releaseReadlink?.("cli");
+            }
+          }),
+        ),
+    );
+  });
+
+  describe("requireSpawnDirectory", () => {
+    it.effect("succeeds for an existing directory and rejects a regular file as BadResource", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-require-cwd-" });
+          const filePath = path.join(root, "plain-file");
+          yield* fs.writeFileString(filePath, "");
+
+          yield* requireSpawnDirectory(root);
+
+          const fileError = yield* requireSpawnDirectory(filePath).pipe(Effect.flip);
+          expect(fileError.reason).toMatchObject({
+            _tag: "BadResource",
+            module: "FileSystem",
+            method: "stat",
+            pathOrDescriptor: filePath,
+          });
+        }),
+      ),
+    );
+
+    it.effect(
+      "preserves the underlying stat cause when the working directory cannot be opened",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-require-cwd-err-" });
+            const missingDir = path.join(root, "does-not-exist");
+
+            const missingError = yield* requireSpawnDirectory(missingDir).pipe(Effect.flip);
+            expect(missingError.reason).toMatchObject({
+              _tag: "NotFound",
+              module: "FileSystem",
+              method: "stat",
+              pathOrDescriptor: missingDir,
+            });
+            expect(hasErrnoCode(missingError.reason.cause, "ENOENT")).toBe(true);
+          }),
+        ),
+    );
+
+    it.effect.skipIf(isWindowsHost)(
+      "preserves ENOTDIR and ELOOP causes when opening the working directory fails",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-require-cwd-posix-" });
+            const filePath = path.join(root, "file");
+            yield* fs.writeFileString(filePath, "");
+            const loopDir = path.join(root, "loop");
+            yield* fs.symlink("loop", loopDir);
+
+            const notDirPath = path.join(filePath, "child");
+            const notDirError = yield* requireSpawnDirectory(notDirPath).pipe(Effect.flip);
+            expect(notDirError.reason).toMatchObject({
+              _tag: "BadResource",
+              module: "FileSystem",
+              method: "stat",
+              pathOrDescriptor: notDirPath,
+            });
+            expect(hasErrnoCode(notDirError.reason.cause, "ENOTDIR")).toBe(true);
+
+            const loopError = yield* requireSpawnDirectory(loopDir).pipe(Effect.flip);
+            expect(loopError.reason).toMatchObject({
+              _tag: "BadResource",
+              module: "FileSystem",
+              method: "stat",
+              pathOrDescriptor: loopDir,
+            });
+            expect(hasErrnoCode(loopError.reason.cause, "ELOOP")).toBe(true);
+          }),
+        ),
+    );
+  });
+
+  describe.runIf(isWindowsHost)("on Windows", () => {
+    const link = (target: string, linkPath: string, type: "file" | "dir" | "junction") =>
+      Effect.promise(() => NodeFS.promises.symlink(target, linkPath, type));
+
+    const makeRoot = Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs
+        .makeTempDirectoryScoped({ prefix: "t3-windows-links-" })
+        .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+      for (const folder of ["bin", "lib"]) yield* fs.makeDirectory(path.join(root, folder));
+      return { fs, path, root, tool: path.join(root, "bin", "tool.exe") };
+    });
+
+    it.effect("names the missing target a file link points to", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path, root, tool } = yield* makeRoot;
+          yield* link("..\\lib\\gone.exe", tool, "file");
+
+          expect(yield* findBrokenCommandSymlink(tool)).toEqual({
+            linkPath: tool,
+            targetPath: path.join(root, "lib", "gone.exe"),
+            reason: "missing_target",
+          });
+        }),
+      ),
+    );
+
+    it.effect("names the folder a dangling junction points to", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path, root, tool } = yield* makeRoot;
+          yield* link(path.join(root, "gone"), path.join(root, "lib", "current"), "junction");
+          yield* link("..\\lib\\current\\tool.exe", tool, "file");
+
+          expect(yield* findBrokenCommandSymlink(tool)).toEqual({
+            linkPath: tool,
+            targetPath: path.join(root, "gone", "tool.exe"),
+            reason: "missing_target",
+          });
+        }),
+      ),
+    );
+
+    it.effect("reports file links that point at each other as a loop", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path, root, tool } = yield* makeRoot;
+          yield* link("other.exe", tool, "file");
+          yield* link("TOOL.exe", path.join(root, "bin", "other.exe"), "file");
+
+          expect(yield* findBrokenCommandSymlink(tool)).toMatchObject({ reason: "loop" });
+        }),
+      ),
+    );
+
+    it.effect("reports a folder link that points at itself as a loop", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path, root, tool } = yield* makeRoot;
+          const current = path.join(root, "lib", "current");
+          yield* link("current", current, "dir");
+          yield* link("..\\lib\\current\\tool.exe", tool, "file");
+
+          expect(yield* findBrokenCommandSymlink(tool)).toMatchObject({
+            linkPath: tool,
+            reason: "loop",
+          });
+          expect(yield* findBrokenCommandSymlink(path.join(current, "tool.exe"))).toMatchObject({
+            reason: "loop",
+          });
+        }),
+      ),
+    );
+
+    it.effect("does not call a configured path that is simply absent a broken link", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path, root } = yield* makeRoot;
+
+          expect(yield* findBrokenCommandSymlink(path.join(root, "bin", "absent.exe"))).toBeNull();
+        }),
+      ),
+    );
+
+    it.effect("reports a chain of folder links Windows gives up on as too many hops", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { fs, path, root, tool } = yield* makeRoot;
+          yield* fs.makeDirectory(path.join(root, "lib", "real"));
+          yield* fs.writeFileString(path.join(root, "lib", "real", "tool.exe"), "");
+          let next = "real";
+          for (let index = 64; index >= 1; index--) {
+            yield* link(next, path.join(root, "lib", `d-${index}`), "dir");
+            next = `d-${index}`;
+          }
+          yield* link("..\\lib\\d-1\\tool.exe", tool, "file");
+
+          expect(yield* findBrokenCommandSymlink(tool)).toMatchObject({ reason: "too_many_hops" });
+        }),
+      ),
+    );
+
+    it.effect("follows a chain as far as Windows does before calling it too deep", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path, root, tool } = yield* makeRoot;
+          for (let index = 1; index <= 60; index++) {
+            const linkPath = index === 1 ? tool : path.join(root, "bin", `d-${index}.exe`);
+            yield* link(`d-${index + 1}.exe`, linkPath, "file");
+          }
+
+          expect(yield* findBrokenCommandSymlink(tool)).toMatchObject({ reason: "missing_target" });
+        }),
+      ),
+    );
+
+    it.effect("collapses .. before it follows a folder link, as Windows does", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { fs, path, root, tool } = yield* makeRoot;
+          yield* fs.makeDirectory(path.join(root, "lib", "deep"));
+          yield* link(path.join(root, "lib", "deep"), path.join(root, "bin", "sub"), "junction");
+          yield* fs.writeFileString(path.join(root, "bin", "real.exe"), "");
+          yield* link("sub\\..\\real.exe", tool, "file");
+          const gone = path.join(root, "bin", "gone-tool.exe");
+          yield* link("sub\\..\\gone.exe", gone, "file");
+
+          expect(yield* findBrokenCommandSymlink(tool)).toBeNull();
+          expect(yield* findBrokenCommandSymlink(gone)).toMatchObject({
+            targetPath: path.join(root, "bin", "gone.exe"),
+            reason: "missing_target",
+          });
+        }),
+      ),
+    );
+  });
+
+  it.effect("uses directory listings on win32 so absent CLIs skip per-extension lstat calls", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-win-lstat-budget-" });
+        const dirs: Array<string> = [];
+        for (let index = 0; index < 40; index++) {
+          const dir = path.join(root, `dir-${index}`);
+          yield* fs.makeDirectory(dir, { recursive: true });
+          dirs.push(dir);
+        }
+        const lstatSpy = vi.spyOn(NodeFS.promises, "lstat");
+        try {
+          const result = yield* findBrokenCommandSymlink("absent-cli", {
+            env: {
+              PATH: dirs.join(";"),
+              PATHEXT: ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC",
+            },
+          }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+          expect(result).toBeNull();
+          expect(lstatSpy).toHaveBeenCalledTimes(0);
+        } finally {
+          lstatSpy.mockRestore();
+        }
+      }),
+    ),
+  );
+
+  it.effect("returns null for absent commands and empty input on every platform", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const emptyDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-empty-path-" });
+        expect(
+          yield* findBrokenCommandSymlink("definitely-not-installed", { env: { PATH: emptyDir } }),
+        ).toBeNull();
+        expect(yield* findBrokenCommandSymlink("   ", { env: { PATH: emptyDir } })).toBeNull();
+        expect(isCommandPath("claude", "darwin")).toBe(false);
+        expect(isCommandPath("/usr/local/bin/claude", "darwin")).toBe(true);
+        expect(isCommandPath("C:\\tools\\claude.exe", "win32")).toBe(true);
+      }),
+    ),
+  );
 });

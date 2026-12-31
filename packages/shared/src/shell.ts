@@ -11,6 +11,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as ChildProcess from "effect/process/ChildProcess";
 
 import type { ShellEnvironmentPatch } from "@t3tools/contracts/resourceTelemetry";
@@ -99,6 +100,115 @@ export type SpawnExecutableResolver = (
   windowsLookup?: "launch" | "probe",
 ) => string | undefined | Promise<string | undefined>;
 
+const TRAVERSAL_TIMED_OUT = Symbol("TRAVERSAL_TIMED_OUT");
+type TraversalTimedOut = typeof TRAVERSAL_TIMED_OUT;
+
+interface TraversalBudget {
+  readonly isExpired: () => boolean;
+}
+
+function createTraversalBudget(
+  timeoutMs: number | undefined,
+  signal: AbortSignal | undefined,
+): TraversalBudget {
+  const deadlineMs = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+  return {
+    isExpired: () =>
+      signal?.aborted === true || (deadlineMs !== undefined && performance.now() >= deadlineMs),
+  };
+}
+
+type CandidateSearchResult<T> =
+  | { readonly status: "matched"; readonly value: T }
+  | { readonly status: "not_found" }
+  | { readonly status: "timed_out" };
+
+async function findFirstCommandCandidate<T>(input: {
+  readonly command: string;
+  readonly candidates: ReadonlyArray<string>;
+  readonly env: NodeJS.ProcessEnv;
+  readonly cwd: string | undefined;
+  readonly platform: NodeJS.Platform;
+  readonly path: typeof NodePath.posix | typeof NodePath.win32;
+  readonly useWindowsDirectoryListing: boolean;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly match: (
+    candidatePath: string,
+    budget: TraversalBudget,
+  ) => Promise<T | null | TraversalTimedOut>;
+}): Promise<CandidateSearchResult<T>> {
+  const {
+    command,
+    candidates,
+    env,
+    cwd,
+    platform,
+    path,
+    useWindowsDirectoryListing,
+    timeoutMs,
+    signal,
+    match,
+  } = input;
+  const budget = createTraversalBudget(timeoutMs, signal);
+  if (isCommandPath(command, platform)) {
+    for (const candidate of candidates) {
+      if (budget.isExpired()) return { status: "timed_out" };
+      const matched = await match(childPath(cwd, candidate, platform, path), budget);
+      if (matched === TRAVERSAL_TIMED_OUT) return { status: "timed_out" };
+      if (matched !== null) return { status: "matched", value: matched };
+      if (budget.isExpired()) return { status: "timed_out" };
+    }
+    return { status: "not_found" };
+  }
+
+  const pathValue = commandSearchPath(env, platform, cwd);
+  const searchCwd = cwd === undefined ? pathSearchCwd(pathValue, platform) : undefined;
+  const directories =
+    cwd === undefined
+      ? pathEntriesForPlatform(pathValue, platform)
+      : commandSearchDirectories(pathValue, platform, cwd, path);
+  const anchorsCwd = emptyPathAnchorsCwd(pathValue, platform, searchCwd);
+  for (const directory of directories) {
+    if (budget.isExpired()) return { status: "timed_out" };
+    const names =
+      useWindowsDirectoryListing && platform === "win32"
+        ? await listResolverPathDirectory(directory, path.isAbsolute)
+        : undefined;
+    if (budget.isExpired()) return { status: "timed_out" };
+    for (const candidate of candidates) {
+      if (budget.isExpired()) return { status: "timed_out" };
+      if (isAbsentFromListing(names, candidate)) continue;
+      const candidatePath =
+        anchorsCwd && directory === "." && typeof searchCwd === "string"
+          ? appendCommandName(searchCwd, candidate, platform, path)
+          : directory === "." && cwd === undefined
+            ? path.join(directory, candidate)
+            : appendCommandName(directory, candidate, platform, path);
+      const matched = await match(candidatePath, budget);
+      if (matched === TRAVERSAL_TIMED_OUT) return { status: "timed_out" };
+      if (matched !== null) return { status: "matched", value: matched };
+      if (budget.isExpired()) return { status: "timed_out" };
+    }
+  }
+  return { status: "not_found" };
+}
+
+// Rejects when this account may not execute the file: execute bits alone do not say who may.
+async function isLaunchableFile(
+  filePath: string,
+  stat: NodeFS.Stats,
+  platform: NodeJS.Platform,
+  windowsPathExtensions: ReadonlyArray<string>,
+): Promise<boolean> {
+  if (!stat.isFile()) return false;
+  if (platform === "win32") {
+    return windowsPathExtensions.includes(NodePath.win32.extname(filePath).toUpperCase());
+  }
+  await NodeFS.promises.access(filePath, NodeFS.constants.X_OK);
+  return true;
+}
+
 export async function resolveSpawnExecutableWithNode(
   command: string,
   platform: NodeJS.Platform,
@@ -116,12 +226,8 @@ export async function resolveSpawnExecutableWithNode(
   );
   const isExecutable = async (candidate: string) => {
     try {
-      if (!(await NodeFS.promises.stat(candidate)).isFile()) return false;
-      if (platform === "win32") {
-        return windowsPathExtensions.includes(path.extname(candidate).toUpperCase());
-      }
-      await NodeFS.promises.access(candidate, NodeFS.constants.X_OK);
-      return true;
+      const stat = await NodeFS.promises.stat(candidate);
+      return await isLaunchableFile(candidate, stat, platform, windowsPathExtensions);
     } catch (error) {
       // Windows can launch a Store alias even when stat cannot follow it. A probe must
       // try that entry before it can vouch for a command further down PATH.
@@ -131,38 +237,17 @@ export async function resolveSpawnExecutableWithNode(
     }
   };
 
-  if (isCommandPath(command, platform)) {
-    for (const candidate of candidates) {
-      const file = childPath(cwd, candidate, platform, path);
-      if (await isExecutable(file)) return file;
-    }
-    return undefined;
-  }
-
-  const pathValue = commandSearchPath(env, platform, cwd);
-  const searchCwd = cwd === undefined ? pathSearchCwd(pathValue, platform) : undefined;
-  const directories =
-    cwd === undefined
-      ? pathEntriesForPlatform(pathValue, platform)
-      : commandSearchDirectories(pathValue, platform, cwd, path);
-  const anchorsCwd = emptyPathAnchorsCwd(pathValue, platform, searchCwd);
-  for (const directory of directories) {
-    const names =
-      platform === "win32"
-        ? await listResolverPathDirectory(directory, path.isAbsolute)
-        : undefined;
-    for (const candidate of candidates) {
-      if (isAbsentFromListing(names, candidate)) continue;
-      const candidatePath =
-        anchorsCwd && directory === "." && typeof searchCwd === "string"
-          ? appendCommandName(searchCwd, candidate, platform, path)
-          : directory === "." && cwd === undefined
-            ? path.join(directory, candidate)
-            : appendCommandName(directory, candidate, platform, path);
-      if (await isExecutable(candidatePath)) return candidatePath;
-    }
-  }
-  return undefined;
+  const result = await findFirstCommandCandidate({
+    command,
+    candidates,
+    env,
+    cwd,
+    platform,
+    path,
+    useWindowsDirectoryListing: true,
+    match: async (candidatePath) => ((await isExecutable(candidatePath)) ? candidatePath : null),
+  });
+  return result.status === "matched" ? result.value : undefined;
 }
 
 export const SpawnExecutableResolution = Context.Reference<SpawnExecutableResolver>(
@@ -564,7 +649,7 @@ function readEnvPath(env: NodeJS.ProcessEnv): string | undefined {
   return env.PATH ?? env.Path ?? env.path;
 }
 
-function isCommandPath(command: string, platform: NodeJS.Platform): boolean {
+export function isCommandPath(command: string, platform: NodeJS.Platform): boolean {
   return command.includes("/") || (platform === "win32" && command.includes("\\"));
 }
 
@@ -1055,6 +1140,428 @@ export const resolveCommandPaths = Effect.fn("shell.resolveCommandPaths", {
     options.cwd,
     options.cwd ?? pathSearchCwd(pathValue, platform),
   );
+});
+
+export function hasErrnoCode(cause: unknown, code: string): boolean {
+  return typeof cause === "object" && cause !== null && "code" in cause && cause.code === code;
+}
+
+/**
+ * Node's `child_process.spawn` throws `ELOOP` (circular symlinks) and `ENOTDIR` (non-directory
+ * path component) synchronously, which `@effect/platform-node-shared` surfaces as a defect
+ * instead of a typed `PlatformError`.
+ */
+export function catchSpawnLoopDefect(pathOrDescriptor: string) {
+  return <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E | PlatformError.PlatformError, R> =>
+    effect.pipe(
+      Effect.catchDefect((defect) =>
+        hasErrnoCode(defect, "ELOOP") || hasErrnoCode(defect, "ENOTDIR")
+          ? Effect.fail(
+              PlatformError.systemError({
+                _tag: "BadResource",
+                module: "ChildProcess",
+                method: "spawn",
+                pathOrDescriptor,
+                description:
+                  defect instanceof Error
+                    ? defect.message
+                    : hasErrnoCode(defect, "ENOTDIR")
+                      ? "ENOTDIR"
+                      : "ELOOP",
+                cause: defect,
+              }),
+            )
+          : Effect.die(defect),
+      ),
+    );
+}
+
+/**
+ * Fails when a command's working directory is not a folder. The spawner only checks that it can be
+ * opened, so a file passes and the launch then fails just as it does for a missing command.
+ */
+export const requireSpawnDirectory = Effect.fn("shell.requireSpawnDirectory")(function* (
+  cwd: string,
+): Effect.fn.Return<void, PlatformError.PlatformError> {
+  // The spawner collapses `..` before it launches, unlike the check it makes first.
+  const stat = yield* Effect.tryPromise({
+    try: () => NodeFS.promises.stat(NodePath.resolve(cwd)),
+    catch: (cause) =>
+      PlatformError.systemError({
+        _tag: hasErrnoCode(cause, "ENOENT")
+          ? "NotFound"
+          : hasErrnoCode(cause, "EACCES") || hasErrnoCode(cause, "EPERM")
+            ? "PermissionDenied"
+            : "BadResource",
+        module: "FileSystem",
+        method: "stat",
+        pathOrDescriptor: cwd,
+        description:
+          cause instanceof Error ? cause.message : "The working directory could not be opened",
+        cause,
+      }),
+  });
+  if (stat.isDirectory()) return;
+  return yield* PlatformError.systemError({
+    _tag: "BadResource",
+    module: "FileSystem",
+    method: "stat",
+    pathOrDescriptor: cwd,
+    description: "The working directory is not a folder",
+  });
+});
+
+export interface BrokenCommandSymlink {
+  readonly linkPath: string;
+  readonly targetPath: string;
+  readonly reason: "missing_target" | "loop" | "too_many_hops";
+}
+
+export interface CommandDiagnosticOptions extends CommandAvailabilityOptions {
+  readonly timeoutMs?: number | undefined;
+}
+
+// The most links Windows follows in one path. Linux (40) and macOS (32) stop sooner and answer ELOOP.
+const MAX_BROKEN_SYMLINK_HOPS = 63;
+
+type PendingPathStep =
+  | { readonly kind: "segment"; readonly value: string }
+  | { readonly kind: "require_directory" }
+  | { readonly kind: "exit_symlink"; readonly linkPath: string };
+
+// Queues the steps of a path opened from `directory` and returns where they start. Windows collapses
+// `.`, `..` and a trailing separator before it opens a path; POSIX applies them to whatever each
+// link resolved to, so they stay steps there.
+function pushPathSteps(
+  pending: PendingPathStep[],
+  directory: string,
+  rawPath: string,
+  platform: NodeJS.Platform,
+): string {
+  const isWindows = platform === "win32";
+  const openedPath = isWindows ? NodePath.win32.resolve(directory, rawPath) : rawPath;
+  const { root } = (isWindows ? NodePath.win32 : NodePath.posix).parse(openedPath);
+  if (openedPath.length > root.length && openedPath.endsWith("/")) {
+    pending.push({ kind: "require_directory" });
+  }
+  const segments = openedPath.slice(root.length).split(isWindows ? "\\" : "/");
+  for (let index = segments.length - 1; index >= 0; index--) {
+    const segment = segments[index]!;
+    if (segment.length > 0) {
+      pending.push({ kind: "segment", value: segment });
+    }
+  }
+  return root.length > 0 ? root : directory;
+}
+
+// Walks a path one component at a time so cycles are proven via an active symlink stack rather than
+// inferred from OS ELOOP, and POSIX `.`, `..`, and trailing `/` never collapse over symlinks,
+// missing directories, or regular files. Null means the walk found nothing broken.
+async function walkSymlinkTarget(
+  candidatePath: string,
+  platform: NodeJS.Platform,
+  budget: TraversalBudget,
+): Promise<Pick<BrokenCommandSymlink, "targetPath" | "reason"> | null | TraversalTimedOut> {
+  if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+  const path = platform === "win32" ? NodePath.win32 : NodePath.posix;
+  const pending: PendingPathStep[] = [];
+  let resolved: string;
+  try {
+    const start = path.isAbsolute(candidatePath) ? path.parse(candidatePath).root : process.cwd();
+    resolved = pushPathSteps(pending, start, candidatePath, platform);
+  } catch {
+    // The working directory was deleted, so a relative path leads nowhere that can be named.
+    return null;
+  }
+
+  const unresolvedPath = (directory: string, segment: string): string => {
+    let result = appendCommandName(directory, segment, platform, path);
+    for (let index = pending.length - 1; index >= 0; index--) {
+      const step = pending[index]!;
+      if (step.kind === "segment") {
+        result = appendCommandName(result, step.value, platform, path);
+      } else if (step.kind === "require_directory" && !result.endsWith("/")) {
+        result = `${result}/`;
+      }
+    }
+    return result;
+  };
+  const missingTarget = async (segment: string) => {
+    // Windows also opens a folder by its 8.3 short name, which home redaction would not recognise, so
+    // a folder whose real name cannot be confirmed gives no answer.
+    const directory = await NodeFS.promises.realpath(resolved).catch(() => null);
+    if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+    if (directory === null) return null;
+    return { targetPath: unresolvedPath(directory, segment), reason: "missing_target" } as const;
+  };
+  const tooManyHops = (segment: string) =>
+    ({ targetPath: unresolvedPath(resolved, segment), reason: "too_many_hops" }) as const;
+
+  const activeLinks = new Set<string>();
+  let hops = 0;
+
+  while (pending.length > 0) {
+    if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+    const step = pending.pop()!;
+
+    if (step.kind === "exit_symlink") {
+      activeLinks.delete(step.linkPath);
+      continue;
+    }
+
+    if (step.kind === "require_directory") {
+      continue;
+    }
+
+    const segment = step.value;
+    if (segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      resolved = path.dirname(resolved);
+      continue;
+    }
+
+    const currentPath = appendCommandName(resolved, segment, platform, path);
+    let currentStat: NodeFS.Stats;
+    try {
+      currentStat = await NodeFS.promises.lstat(currentPath);
+    } catch (error) {
+      if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return await missingTarget(segment);
+      return code === "ELOOP" ? tooManyHops(segment) : null;
+    }
+    if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+
+    if (currentStat.isSymbolicLink()) {
+      const linkPath = platform === "win32" ? currentPath.toLowerCase() : currentPath;
+      if (activeLinks.has(linkPath)) {
+        return { targetPath: currentPath, reason: "loop" };
+      }
+      if (hops >= MAX_BROKEN_SYMLINK_HOPS) return tooManyHops(segment);
+      let rawTarget: string;
+      try {
+        rawTarget = await NodeFS.promises.readlink(currentPath);
+      } catch (error) {
+        if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        return code === "ENOENT" ? await missingTarget(segment) : null;
+      }
+      if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+      if (rawTarget.length === 0) return await missingTarget(segment);
+      hops += 1;
+      activeLinks.add(linkPath);
+      pending.push({ kind: "exit_symlink", linkPath });
+      resolved = pushPathSteps(pending, resolved, rawTarget, platform);
+      continue;
+    }
+
+    if (currentStat.isDirectory()) {
+      resolved = currentPath;
+      continue;
+    }
+
+    return pending.some((remaining) => remaining.kind !== "exit_symlink")
+      ? await missingTarget(segment)
+      : null;
+  }
+
+  return null;
+}
+
+async function inspectCommandCandidate(
+  candidatePath: string,
+  search: { readonly platform: NodeJS.Platform; readonly windowsPathExtensions: readonly string[] },
+  budget: TraversalBudget,
+  onObservedEloop?: (fallback: BrokenCommandSymlink) => void,
+): Promise<BrokenCommandSymlink | "runnable" | null | TraversalTimedOut> {
+  if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+  const { platform, windowsPathExtensions } = search;
+  let isLink = false;
+  let statCode: string | undefined;
+  try {
+    let stat = await NodeFS.promises.lstat(candidatePath);
+    if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+    isLink = stat.isSymbolicLink();
+    if (isLink) stat = await NodeFS.promises.stat(candidatePath);
+    if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+    const launchable = await isLaunchableFile(candidatePath, stat, platform, windowsPathExtensions);
+    if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+    return launchable ? "runnable" : null;
+  } catch (error) {
+    statCode = (error as NodeJS.ErrnoException | null)?.code;
+  }
+  // Below a folder that links to itself `lstat` answers ELOOP on POSIX but ENOENT on Windows, where
+  // only the walk tells it from a file that is simply absent.
+  const mayBeAbsent = !isLink && platform === "win32" && statCode === "ENOENT";
+  const isBrokenLink = isLink && (statCode === "ENOENT" || statCode === "ENOTDIR");
+  if (statCode !== "ELOOP" && !isBrokenLink && !mayBeAbsent) {
+    return budget.isExpired() ? TRAVERSAL_TIMED_OUT : null;
+  }
+  const eloopFallback: BrokenCommandSymlink | null =
+    statCode === "ELOOP"
+      ? { linkPath: candidatePath, targetPath: candidatePath, reason: "too_many_hops" }
+      : null;
+  if (eloopFallback !== null) {
+    onObservedEloop?.(eloopFallback);
+  }
+  if (budget.isExpired()) return eloopFallback ?? TRAVERSAL_TIMED_OUT;
+  const target = await walkSymlinkTarget(candidatePath, platform, budget);
+  if (target === TRAVERSAL_TIMED_OUT) return eloopFallback ?? TRAVERSAL_TIMED_OUT;
+  if (eloopFallback !== null) {
+    // The launch gave up here whatever lies at the end of the chain; the walk only tells why.
+    return {
+      linkPath: candidatePath,
+      targetPath: target?.targetPath ?? candidatePath,
+      reason: target?.reason === "loop" ? "loop" : "too_many_hops",
+    };
+  }
+  if (target === null || (mayBeAbsent && target.reason === "missing_target")) return null;
+  return { linkPath: candidatePath, ...target };
+}
+
+// Shared setup for command diagnostic probes; shares the enclosing Effect.fn span.
+const prepareCommandCandidateSearch = Effect.fnUntraced(function* (
+  command: string,
+  options: CommandDiagnosticOptions,
+) {
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return null;
+  const platform = yield* HostProcess.Platform;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const env =
+    options.env === undefined
+      ? hostEnvironment
+      : options.extendEnv
+        ? { ...hostEnvironment, ...options.env }
+        : options.env;
+  const path = platform === "win32" ? NodePath.win32 : NodePath.posix;
+  const windowsPathExtensions = platform === "win32" ? resolveWindowsPathExtensions(env) : [];
+  const baseCandidates = resolveCommandCandidates(
+    trimmed,
+    platform,
+    windowsPathExtensions,
+    path.extname,
+  );
+  const candidates =
+    platform === "win32" && !baseCandidates.includes(trimmed)
+      ? [trimmed, ...baseCandidates]
+      : baseCandidates;
+  return { trimmed, platform, env, path, candidates, windowsPathExtensions } as const;
+});
+
+/**
+ * Inspects an explicit command path or `PATH` after a missing-executable error to distinguish a
+ * dangling, circular, or over-deep symlink chain from a genuinely absent command.
+ */
+export const findBrokenCommandSymlink = Effect.fn("shell.findBrokenCommandSymlink")(function* (
+  command: string,
+  options: CommandDiagnosticOptions = {},
+): Effect.fn.Return<BrokenCommandSymlink | null> {
+  const search = yield* prepareCommandCandidateSearch(command, options);
+  if (search === null) return null;
+
+  let skipped: BrokenCommandSymlink | null = null;
+  let observedEloop: BrokenCommandSymlink | null = null;
+  const lookup = Effect.promise(async (signal) => {
+    const result = await findFirstCommandCandidate({
+      command: search.trimmed,
+      candidates: search.candidates,
+      env: search.env,
+      cwd: options.cwd,
+      platform: search.platform,
+      path: search.path,
+      useWindowsDirectoryListing: true,
+      timeoutMs: options.timeoutMs,
+      signal,
+      match: async (candidatePath, budget) => {
+        let candidateEloop: BrokenCommandSymlink | null = null;
+        const found = await inspectCommandCandidate(candidatePath, search, budget, (fallback) => {
+          candidateEloop = fallback;
+          if (search.platform !== "win32") {
+            observedEloop = fallback;
+          } else {
+            skipped ??= fallback;
+          }
+        });
+        if (found === null || found === TRAVERSAL_TIMED_OUT || found === "runnable") return found;
+        // A launch moves on from a dangling link, and on Windows from any broken one, but POSIX
+        // gives up at ELOOP: only then is this link the one that stopped the command.
+        if (search.platform !== "win32" && found.reason !== "missing_target") return found;
+        if (skipped === null || skipped === candidateEloop) {
+          skipped = found;
+        }
+        return null;
+      },
+    });
+    if (result.status !== "matched") return observedEloop ?? skipped;
+    return result.value === "runnable" ? null : result.value;
+  });
+
+  if (options.timeoutMs === undefined) {
+    return yield* lookup;
+  }
+  const timed = yield* lookup.pipe(
+    Effect.timeoutOption(Duration.millis(Math.max(0, options.timeoutMs))),
+  );
+  return Option.isSome(timed) ? timed.value : (observedEloop ?? skipped);
+});
+
+export type ExplicitCommandPathExistence = "exists" | "missing" | "unknown";
+
+/**
+ * Checks via `stat` whether any candidate for an explicit command path exists on disk
+ * (even if non-executable or a directory), treating `ENOENT`, `ENOTDIR`, and `ELOOP` as absent,
+ * and returning `"unknown"` when bounded traversal times out before checking every candidate.
+ */
+export const explicitCommandPathExists = Effect.fn("shell.explicitCommandPathExists")(function* (
+  command: string,
+  options: CommandDiagnosticOptions = {},
+): Effect.fn.Return<ExplicitCommandPathExistence> {
+  const search = yield* prepareCommandCandidateSearch(command, options);
+  if (search === null || !isCommandPath(search.trimmed, search.platform)) return "missing";
+
+  const lookup = Effect.promise(async (signal) => {
+    const result = await findFirstCommandCandidate({
+      command: search.trimmed,
+      candidates: search.candidates,
+      env: search.env,
+      cwd: options.cwd,
+      platform: search.platform,
+      path: search.path,
+      useWindowsDirectoryListing: false,
+      timeoutMs: options.timeoutMs,
+      signal,
+      match: async (candidatePath, budget) => {
+        if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+        try {
+          await NodeFS.promises.stat(candidatePath);
+          return true;
+        } catch (error) {
+          if (budget.isExpired()) return TRAVERSAL_TIMED_OUT;
+          const code = (error as NodeJS.ErrnoException | null)?.code;
+          if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+            return null;
+          }
+          return true;
+        }
+      },
+    });
+    if (result.status === "matched") return "exists" as const;
+    if (result.status === "timed_out") return "unknown" as const;
+    return "missing" as const;
+  });
+
+  if (options.timeoutMs === undefined) {
+    return yield* lookup;
+  }
+  const timed = yield* lookup.pipe(
+    Effect.timeoutOption(Duration.millis(Math.max(0, options.timeoutMs))),
+  );
+  return Option.isSome(timed) ? timed.value : "unknown";
 });
 
 /** Resolve directories natively while retaining the account launcher's final name for argv[0]. */

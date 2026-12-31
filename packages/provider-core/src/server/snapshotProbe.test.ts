@@ -3,8 +3,12 @@ import { describe, expect, it } from "@effect/vitest";
 import type { ModelCapabilities } from "@t3tools/contracts/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import { hasErrnoCode } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -161,6 +165,83 @@ describe("ProviderCommandNotFoundError", () => {
       expect(error.message).not.toContain("secret-token-value");
     });
   });
+
+  it("treats BadResource caused by ELOOP or ENOTDIR (including wrapped causes) as command-missing without matching EISDIR", () => {
+    const eloop = PlatformError.systemError({
+      _tag: "BadResource",
+      module: "ChildProcess",
+      method: "spawn",
+      pathOrDescriptor: "claude",
+      cause: Object.assign(new Error("ELOOP: too many symbolic links"), { code: "ELOOP" }),
+    });
+    const wrappedEloop = PlatformError.systemError({
+      _tag: "BadResource",
+      module: "ChildProcess",
+      method: "spawn",
+      pathOrDescriptor: "claude",
+      cause: new Error("wrapped spawn failure", {
+        cause: Object.assign(new Error("ELOOP: too many symbolic links"), { code: "ELOOP" }),
+      }),
+    });
+    const enotdir = PlatformError.systemError({
+      _tag: "BadResource",
+      module: "ChildProcess",
+      method: "spawn",
+      pathOrDescriptor: "/dev/null/cli",
+      cause: Object.assign(new Error("ENOTDIR: not a directory"), { code: "ENOTDIR" }),
+    });
+    const wrappedNotFound = new Error("probe launch failed", {
+      cause: PlatformError.systemError({
+        _tag: "NotFound",
+        module: "ChildProcess",
+        method: "spawn",
+        pathOrDescriptor: "claude",
+      }),
+    });
+    const eisdir = PlatformError.systemError({
+      _tag: "BadResource",
+      module: "ChildProcess",
+      method: "spawn",
+      pathOrDescriptor: "/tmp",
+      cause: Object.assign(new Error("EISDIR: illegal operation on a directory"), {
+        code: "EISDIR",
+      }),
+    });
+
+    expect(isCommandMissingCause(eloop)).toBe(true);
+    expect(isCommandMissingCause(wrappedEloop)).toBe(true);
+    expect(isCommandMissingCause(enotdir)).toBe(true);
+    expect(isCommandMissingCause(wrappedNotFound)).toBe(true);
+    expect(isCommandMissingCause(eisdir)).toBe(false);
+  });
+
+  it.each([
+    { code: "ENOENT", missing: true },
+    { code: "ELOOP", missing: true },
+    { code: "ENOTDIR", missing: true },
+    { code: "EACCES", missing: false },
+  ])("reads a bare $code error as command-missing: $missing", ({ code, missing }) => {
+    const spawnError = Object.assign(new Error(`spawn claude ${code}`), { code });
+
+    expect(isCommandMissingCause(new Error("probe failed", { cause: spawnError }))).toBe(missing);
+  });
+
+  it.each([
+    { cwd: "missing", _tag: "NotFound", code: "ENOENT" },
+    { cwd: "non-directory", _tag: "BadResource", code: "ENOTDIR" },
+    { cwd: "circular", _tag: "BadResource", code: "ELOOP" },
+  ] as const)("does not blame the command for a $cwd working directory", ({ _tag, code }) => {
+    const unusableCwd = PlatformError.systemError({
+      _tag,
+      module: "FileSystem",
+      method: "stat",
+      pathOrDescriptor: "/work/project",
+      cause: Object.assign(new Error(`${code}: stat '/work/project'`), { code }),
+    });
+
+    expect(isCommandMissingCause(unusableCwd)).toBe(false);
+    expect(isCommandMissingCause(new Error("probe failed", { cause: unusableCwd }))).toBe(false);
+  });
 });
 
 describe("resolveProviderProbeTimeoutMs", () => {
@@ -256,5 +337,82 @@ describe("spawnAndCollect", () => {
         ).pipe(Effect.timeoutOption("200 millis"));
         expect(Option.isNone(result)).toBe(true);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "normalizes synchronous ELOOP and ENOTDIR spawn defects to command-missing PlatformError",
+    () =>
+      Effect.gen(function* () {
+        for (const code of ["ELOOP", "ENOTDIR"] as const) {
+          const spawner = ChildProcessSpawner.make(() =>
+            Effect.die(Object.assign(new Error(`spawn ${code}`), { code })),
+          );
+          const result = yield* spawnAndCollect(
+            "broken-cli",
+            ChildProcess.make("broken-cli", ["--version"]),
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.result,
+          );
+          expect(Result.isFailure(result)).toBe(true);
+          if (Result.isFailure(result)) {
+            expect(isCommandMissingCause(result.failure)).toBe(true);
+          }
+        }
+      }),
+  );
+});
+
+describe("spawnAndCollect with the real spawner", () => {
+  it.effect.each([
+    {
+      fault: "a file as working directory",
+      command: process.execPath,
+      cwd: "file",
+      missing: false,
+      expectedModule: "FileSystem",
+      expectedCode: undefined,
+    },
+    {
+      fault: "a missing working directory",
+      command: process.execPath,
+      cwd: "gone",
+      missing: false,
+      expectedModule: "FileSystem",
+      expectedCode: "ENOENT",
+    },
+    {
+      fault: "a missing command",
+      command: "t3-no-such-cli",
+      cwd: ".",
+      missing: true,
+      expectedModule: "ChildProcess",
+      expectedCode: undefined,
+    },
+  ])(
+    "reads $fault as a missing command: $missing",
+    ({ command, cwd, missing, expectedModule, expectedCode }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-spawn-cwd-" });
+          yield* fs.writeFileString(path.join(root, "file"), "");
+
+          const error = yield* spawnAndCollect(
+            command,
+            ChildProcess.make(command, ["--version"], { cwd: path.join(root, cwd) }),
+          ).pipe(Effect.flip);
+
+          expect(isCommandMissingCause(error)).toBe(missing);
+          expect(error).toBeInstanceOf(PlatformError.PlatformError);
+          if (error instanceof PlatformError.PlatformError) {
+            expect(error.reason.module).toBe(expectedModule);
+            if (expectedCode !== undefined) {
+              expect(hasErrnoCode(error.reason.cause, expectedCode)).toBe(true);
+            }
+          }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });
