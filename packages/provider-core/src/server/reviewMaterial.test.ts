@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
-import { bindReviewMaterial } from "./reviewMaterial.ts";
+import { bindReviewMaterial, READ_MATERIAL_MAX_RESULT_CHARS } from "./reviewMaterial.ts";
 
 it("serves and records only the evaluator's exact material requests", async () => {
   const packet = { handle: "synthetic-packet" };
@@ -32,4 +32,24 @@ it("serves and records only the evaluator's exact material requests", async () =
   }
   record.mockRejectedValueOnce(new Error("private evaluator detail"));
   await expect(read_material(packet)).rejects.toThrow(/^Material read unavailable\.$/);
+});
+
+it("refuses material whose JSON-encoded read_material result exceeds 500,000 characters without recording", async () => {
+  const packet = { handle: "synthetic-limit" };
+  const wrapperChars = JSON.stringify({ text: "" }).length;
+  const atLimit = "a".repeat(READ_MATERIAL_MAX_RESULT_CHARS - wrapperChars);
+  const escapedOverLimit = '"'.repeat(
+    Math.ceil((READ_MATERIAL_MAX_RESULT_CHARS - wrapperChars) / 2) + 1,
+  );
+  let payload = atLimit;
+  const read = vi.fn(async () => new TextEncoder().encode(payload));
+  const record = vi.fn(async () => {});
+  const { read_material } = bindReviewMaterial({ allowedReads: [packet], read, record });
+
+  await expect(read_material(packet)).resolves.toBe(atLimit);
+  expect(record).toHaveBeenCalledTimes(1);
+
+  payload = escapedOverLimit;
+  await expect(read_material(packet)).rejects.toThrow(/^Material read unavailable\.$/);
+  expect(record).toHaveBeenCalledTimes(1);
 });

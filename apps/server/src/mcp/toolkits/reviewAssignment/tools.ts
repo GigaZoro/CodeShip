@@ -1,5 +1,6 @@
 import { OrchestratorMcpFailure, ReviewMaterialRead } from "@t3tools/contracts/orchestratorMcp";
 import { REVIEW_ASSIGNMENT_TOOL } from "@t3tools/provider-core/server/mcpSession";
+import { READ_MATERIAL_MAX_RESULT_CHARS } from "@t3tools/provider-core/server/reviewMaterial";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -23,6 +24,7 @@ const ReadMaterialTool = Tool.make(REVIEW_ASSIGNMENT_TOOL, {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.OpenWorld, false)
+  .annotate(Tool.Meta, { "anthropic/maxResultSizeChars": READ_MATERIAL_MAX_RESULT_CHARS })
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 /** The only toolkit `/mcp/review-assignment` serves. */

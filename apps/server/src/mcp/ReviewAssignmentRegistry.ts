@@ -7,7 +7,12 @@ import {
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
-import { bindReviewMaterial } from "@t3tools/provider-core/server/reviewMaterial";
+import {
+  bindReviewMaterial,
+  MAX_READ_MATERIAL_UTF8_BYTES,
+  READ_MATERIAL_MAX_RESULT_CHARS,
+  readMaterialResultChars,
+} from "@t3tools/provider-core/server/reviewMaterial";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- a synchronous, filename-safe name for a thread's workspace.
 import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
@@ -99,12 +104,11 @@ const sameList = (left: ReadonlyArray<string>, right: ReadonlyArray<string>) =>
 const pinKey = (pin: { readonly side?: string; readonly path?: string }) =>
   JSON.stringify([pin.side ?? null, pin.path ?? null]);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const isUtf8 = (bytes: Uint8Array) => {
+const decodeUtf8 = (bytes: Uint8Array): string | undefined => {
   try {
-    utf8.decode(bytes);
-    return true;
+    return utf8.decode(bytes);
   } catch {
-    return false;
+    return undefined;
   }
 };
 
@@ -317,15 +321,29 @@ const make = Effect.gen(function* () {
         "too_large",
         `an assignment holds at most ${MAX_ASSIGNMENT_BYTES} bytes`,
       );
+      const fileLabel = entry.path === undefined ? entry.file : `${entry.path} (${entry.file})`;
+      const fileTooLarge = (resultChars?: number) =>
+        refuse(
+          "too_large",
+          resultChars === undefined
+            ? `${fileLabel} exceeds the ${READ_MATERIAL_MAX_RESULT_CHARS}-character read_material result limit`
+            : `${fileLabel} encodes to ${resultChars} characters, above the ${READ_MATERIAL_MAX_RESULT_CHARS}-character read_material result limit`,
+        );
+      if (Number(info.size) > MAX_READ_MATERIAL_UTF8_BYTES) return yield* fileTooLarge();
       if (total + Number(info.size) > MAX_ASSIGNMENT_BYTES) return yield* tooLarge;
       // One byte past the room left, so a file that grew since stat, or one whose size stat does
       // not report, refuses without being read whole.
+      const maxReadBytes = Math.min(MAX_ASSIGNMENT_BYTES - total, MAX_READ_MATERIAL_UTF8_BYTES);
       const bytes = yield* Stream.mkUint8Array(
-        fileSystem.stream(entry.file, { bytesToRead: MAX_ASSIGNMENT_BYTES - total + 1 }),
+        fileSystem.stream(entry.file, { bytesToRead: maxReadBytes + 1 }),
       ).pipe(Effect.mapError(unreadable));
+      if (bytes.byteLength > MAX_READ_MATERIAL_UTF8_BYTES) return yield* fileTooLarge();
       total += bytes.byteLength;
       if (total > MAX_ASSIGNMENT_BYTES) return yield* tooLarge;
-      if (!isUtf8(bytes)) return yield* refuse("unreadable_material", "file is not UTF-8 text");
+      const text = decodeUtf8(bytes);
+      if (text === undefined) return yield* refuse("unreadable_material", "file is not UTF-8 text");
+      const resultChars = readMaterialResultChars(text);
+      if (resultChars > READ_MATERIAL_MAX_RESULT_CHARS) return yield* fileTooLarge(resultChars);
       contents.set(pinKey(pin), bytes);
       pins.push(pin);
       snapshots.push({

@@ -3,6 +3,18 @@ import * as Schema from "effect/Schema";
 
 const decodeRead = Schema.decodeUnknownSync(ReviewMaterialRead, { onExcessProperty: "error" });
 
+// Claude Code caps MCP tool results at 50,000 characters unless the tool declares
+// `_meta["anthropic/maxResultSizeChars"]`, whose documented ceiling is 500,000.
+export const READ_MATERIAL_MAX_RESULT_CHARS = 500_000;
+const READ_MATERIAL_JSON_WRAPPER_CHARS = JSON.stringify({ text: "" }).length;
+// Valid UTF-8 uses at most 3 bytes per UTF-16 code unit, so larger files can never fit the ceiling.
+export const MAX_READ_MATERIAL_UTF8_BYTES =
+  (READ_MATERIAL_MAX_RESULT_CHARS - READ_MATERIAL_JSON_WRAPPER_CHARS) * 3;
+
+export function readMaterialResultChars(text: string): number {
+  return JSON.stringify({ text }).length;
+}
+
 interface AssignmentReadBroker {
   readonly allowedReads: ReadonlyArray<ReviewMaterialRead>;
   readonly read: (request: ReviewMaterialRead) => Promise<Uint8Array>;
@@ -26,6 +38,9 @@ export function bindReviewMaterial({ allowedReads, read, record }: AssignmentRea
         if (!allowed) throw new Error("Read outside assignment.");
         const bytes = Buffer.from(await read(request));
         const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        if (readMaterialResultChars(text) > READ_MATERIAL_MAX_RESULT_CHARS) {
+          throw new Error("Material exceeds read_material result ceiling.");
+        }
         await record(request, {
           byteLength: bytes.length,
           sha256: Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex"),
