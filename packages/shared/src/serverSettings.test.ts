@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -1426,21 +1429,31 @@ describe("quotaAwareAutoProfiles", () => {
   ] as const;
 
   it.each(nativeFamilies)(
-    "pins the newest supported %s native profile at xhigh",
+    "picks the newest supported %s native profile at the tier's effort",
     (driver, id, older, newer) => {
-      const options = [select(id, ["medium", "xhigh"])];
+      const options = [select(id, ["low", "medium", "high", "xhigh", "max"])];
       const destination = account(driver, [model(older, options), model(newer, options)]);
+      const profile = (model: string, value: string) => ({
+        instanceId: destination.instanceId,
+        model,
+        options: [{ id, value }],
+      });
 
-      expect(resolveQuotaAwareAutoProfile(destination)).toEqual({
-        instanceId: destination.instanceId,
-        model: newer,
-        options: [{ id, value: "xhigh" }],
-      });
-      expect(resolveQuotaAwareAutoProfile(destination, (slug) => slug !== newer)).toEqual({
-        instanceId: destination.instanceId,
-        model: older,
-        options: [{ id, value: "xhigh" }],
-      });
+      for (const [tier, effort] of [
+        ["fast", "low"],
+        ["standard", "medium"],
+        ["deep", "high"],
+        ["frontier", "xhigh"],
+      ] as const) {
+        expect
+          .soft(resolveQuotaAwareAutoProfile(destination, undefined, undefined, tier), tier)
+          .toEqual(profile(newer, effort));
+      }
+      // Work nobody rated takes the higher of the two middle tiers.
+      expect(resolveQuotaAwareAutoProfile(destination)).toEqual(profile(newer, "high"));
+      expect(resolveQuotaAwareAutoProfile(destination, (slug) => slug !== newer)).toEqual(
+        profile(older, "high"),
+      );
       expect(
         resolveQuotaAwareAutoProfile(destination, () => true, [{ id, value: "medium" }]),
       ).toEqual({
@@ -1465,9 +1478,54 @@ describe("quotaAwareAutoProfiles", () => {
         model(newer, [select(id, ["high", "max"]), lookalike]),
       ];
 
-      expect(resolveQuotaAwareAutoProfile(account(driver, models))).toBeNull();
+      expect(
+        resolveQuotaAwareAutoProfile(account(driver, models), undefined, undefined, "frontier"),
+      ).toBeNull();
     },
   );
+
+  it.each([
+    ["antigravity", "thought_level", ["gemini-4-neon", "gemini-4-argon", "gemini-4-carbon"]],
+    ["claudeAgent", "effort", ["claude-opus-5-5", "claude-sonnet-5-5"]],
+    ["codex", "reasoningEffort", ["gpt-6.3-astra", "gpt-6.2-terra"]],
+  ] as const)("gives every model %s offers a tier the same effort", (driver, id, slugs) => {
+    const options = [select(id, ["low", "medium", "high", "xhigh"])];
+    const destination = account(
+      driver,
+      slugs.map((slug) => model(slug, options)),
+    );
+    const efforts = (required: NonNullable<ModelSelection["options"]>) =>
+      resolveQuotaAwareAutoProfiles(destination, undefined, required, true, "standard").map(
+        ({ model, options }) => [model, options],
+      );
+
+    expect(efforts([])).toEqual(slugs.map((slug) => [slug, [{ id, value: "medium" }]]));
+    expect(efforts([{ id, value: "xhigh" }])).toEqual(
+      slugs.map((slug) => [slug, [{ id, value: "xhigh" }]]),
+    );
+  });
+
+  it("runs hard work at a lighter model's highest effort, never at its provider's default", () => {
+    const destination = account("antigravity", [
+      model("gemini-4-carbon", [select("thought_level", ["low", "medium", "high"])]),
+    ]);
+    expect(resolveQuotaAwareAutoProfiles(destination, undefined, [], true, "frontier")).toEqual([
+      {
+        instanceId: destination.instanceId,
+        model: "gemini-4-carbon",
+        options: [{ id: "thought_level", value: "high" }],
+      },
+    ]);
+  });
+
+  it("names an effort only in the tier table, never in a profile", () => {
+    const source = NodeFS.readFileSync(new URL("./serverSettings.ts", import.meta.url), "utf8");
+    const table = /const TIER_EFFORT = \{[^}]*\}/;
+    expect(source).toMatch(table);
+    expect(source.replace(table, "").match(/["'`](?:low|medium|high|xhigh|max|ultra)["'`]/g)).toBe(
+      null,
+    );
+  });
 
   it("skips a newer model whose xhigh choice is prompt-injected", () => {
     const descriptor = select("effort", ["xhigh"]);
@@ -1477,6 +1535,32 @@ describe("quotaAwareAutoProfiles", () => {
     ]);
 
     expect(resolveQuotaAwareAutoProfile(destination)?.model).toBe("claude-opus-5-9");
+  });
+
+  it("never synthesizes missing or prompt-injected Codex effort", () => {
+    const descriptor = select("reasoningEffort", ["medium", "xhigh"]);
+    const destination = account("codex", [
+      model("gpt-6.3-astra", [{ ...descriptor, promptInjectedValues: ["medium"] }]),
+    ]);
+    for (const tier of ["fast", "standard"] as const) {
+      expect(
+        resolveQuotaAwareAutoProfiles(destination, undefined, [], true, tier)[0]?.options,
+      ).toEqual([{ id: "reasoningEffort", value: "xhigh" }]);
+    }
+  });
+
+  it("uses the requested native Astra effort even without a native xhigh option", () => {
+    const destination = account("codex", [
+      model("gpt-6.3-astra", [select("reasoningEffort", ["low", "medium", "high"])]),
+    ]);
+    expect(resolveQuotaAwareAutoProfiles(destination, undefined, [], true, "deep")).toEqual([
+      {
+        instanceId: destination.instanceId,
+        model: "gpt-6.3-astra",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    ]);
+    expect(resolveQuotaAwareAutoProfiles(destination, undefined, [], true, "frontier")).toEqual([]);
   });
 
   it("dispatches opaque Neon IDs only when the provider identifies their family", () => {
@@ -1520,7 +1604,7 @@ describe("quotaAwareAutoProfiles", () => {
     expect(resolveQuotaAwareAutoProfile(account("custom_adapter", []))).toBeNull();
   });
 
-  it("falls back from Antigravity's Neon to Claude Opus, at xhigh only where offered", () => {
+  it("falls back from Antigravity's Neon to Claude Opus, at its highest effort without xhigh", () => {
     const thinking = (values: ReadonlyArray<string>) => [select("thinking_level", values)];
     const models = [
       model("gemini-4-neon", thinking(["high", "xhigh"])),
@@ -1530,16 +1614,20 @@ describe("quotaAwareAutoProfiles", () => {
     ];
     const destination = account("antigravity", models);
     const noNeon = (slug: string) => slug !== "gemini-4-neon";
+    const frontier = (accepts?: (slug: string) => boolean) =>
+      resolveQuotaAwareAutoProfile(destination, accepts, undefined, "frontier");
 
-    expect(resolveQuotaAwareAutoProfile(destination)?.model).toBe("gemini-4-neon");
-    expect(resolveQuotaAwareAutoProfile(destination, noNeon)).toEqual({
+    expect(frontier()?.model).toBe("gemini-4-neon");
+    expect(frontier(noNeon)).toEqual({
       instanceId: destination.instanceId,
       model: "agy-opus",
       options: [{ id: "thinking_level", value: "xhigh" }],
     });
-    expect(
-      resolveQuotaAwareAutoProfile(destination, (slug) => noNeon(slug) && slug !== "agy-opus"),
-    ).toEqual({ instanceId: destination.instanceId, model: "claude-opus-5-10" });
+    expect(frontier((slug) => noNeon(slug) && slug !== "agy-opus")).toEqual({
+      instanceId: destination.instanceId,
+      model: "claude-opus-5-10",
+      options: [{ id: "thinking_level", value: "high" }],
+    });
   });
 
   it("never offers an orchestrator model as an Antigravity profile or tier alternative", () => {
