@@ -364,7 +364,7 @@ interface ExecuteGitOptions {
   keepLineCallbacksAfterTruncation?: boolean | undefined;
   progress?: GitVcsDriver.ExecuteGitProgress | undefined;
   writesSharedConfig?: boolean | undefined;
-  /** A failure then carries the shapes of Git's own lines, their values removed. */
+  /** A failure then carries the shapes of Git's own lines, their values removed, in English. */
   quoteGitLines?: boolean | undefined;
   pushes?: boolean | undefined;
   leftNothing?: Effect.Effect<boolean> | undefined;
@@ -736,6 +736,9 @@ const GIT_DIAGNOSTIC_LINE_PATTERN = /^(?:fatal|error):|^!\s|^\s+!\s/;
 // SSH credential refusals are unprefixed; Git's later generic error would otherwise misclassify them as unreachable.
 const SSH_TRANSPORT_REFUSAL_PATTERN =
   /Permission denied \((?:publickey|password|keyboard-interactive)|Permission denied, please try again|Host key verification failed/i;
+
+// English diagnostics without overriding LC_CTYPE, which hooks inherit.
+const ENGLISH_DIAGNOSTICS = { LANGUAGE: "C" };
 
 function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
   const diagnostics = stderr
@@ -2422,12 +2425,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           },
         }
       : options.progress;
+    const env = options.quoteGitLines ? { ...options.env, ...ENGLISH_DIAGNOSTICS } : options.env;
     const result = yield* execute({
       operation,
       cwd,
       args,
       ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(env !== undefined ? { env } : {}),
       allowNonZeroExit: true,
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
@@ -2483,11 +2487,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ): Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError> =>
     executeGit(operation, cwd, args, {
       ...options,
-      env: {
-        ...options.env,
-        // English diagnostics without overriding LC_CTYPE, which hooks inherit.
-        LANGUAGE: "C",
-      },
+      env: { ...options.env, ...ENGLISH_DIAGNOSTICS },
     });
 
   // Untraced: execute already spans each command.
@@ -7945,7 +7945,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             timeoutMs: null,
             ...(onSubmoduleLine
               ? {
-                  env: { LANGUAGE: "C" },
+                  env: ENGLISH_DIAGNOSTICS,
                   progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine },
                   // Progress for many submodules can pass the output cap; truncate instead of failing.
                   appendTruncationMarker: true,
