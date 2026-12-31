@@ -93,7 +93,7 @@ import {
   Background,
   DEFAULT_MAX_OUTPUT_BYTES,
   gitConfigEnv,
-  isHostExhaustedGitStderr,
+  isHostExhaustedGitExit,
   isNonRepositoryGitStderr,
   serverGitConfigEnv,
   unsetInheritedRepositoryEnv,
@@ -760,8 +760,6 @@ function classifyGitFailure(
   stderr: string,
   lastGitLines: ReadonlyArray<string> = [],
 ): GitCommandFailureReason | null {
-  // First: an exhausted computer also makes Git claim there is no repository or ref.
-  if (isHostExhaustedGitStderr(stderr)) return "host_exhausted";
   const diagnostics = gitDiagnostics([...stderr.split(OUTPUT_LINE_SEPARATOR), ...lastGitLines]);
   // Right behind a progress update they are the words of a hook or a filter, and a clash is
   // repeated: that would run it again.
@@ -1146,12 +1144,14 @@ export function gitFailureFacts(
     readonly lastGitLines?: ReadonlyArray<string>;
     readonly errorShapes?: ReadonlyMap<string, string>;
   },
-  options: { readonly quoteGitLines?: boolean | undefined; readonly diskFull?: boolean } = {},
+  options: {
+    readonly quoteGitLines?: boolean | undefined;
+    /** What the caller already knows stopped Git; its output can claim something else. */
+    readonly shortage?: "disk_full" | "host_exhausted" | undefined;
+  } = {},
 ) {
   // Git says last why it stopped, and stderr can be cut off before that.
-  const reason = options.diskFull
-    ? "disk_full"
-    : classifyGitFailure(result.stderr, result.lastGitLines);
+  const reason = options.shortage ?? classifyGitFailure(result.stderr, result.lastGitLines);
   const lines =
     reason === null && options.quoteGitLines
       ? gitErrorLines(result.lastGitLines?.join("\n") ?? result.stderr, result.errorShapes)
@@ -2252,8 +2252,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
 
-        if (exitCode !== 0 && isHostExhaustedGitStderr(stderr.text)) {
-          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderr.text });
+        if (isHostExhaustedGitExit(input, { code: exitCode, stderr: stderr.text })) {
+          const facts = gitFailureFacts(
+            { exitCode, stdout: stdout.text, stderr: stderr.text },
+            { shortage: "host_exhausted" },
+          );
           return yield* new GitCommandError({
             ...gitCommandContext(commandInput),
             ...facts,
@@ -2396,7 +2399,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (options.allowNonZeroExit || result.exitCode === 0) return result;
     const facts = gitFailureFacts(result, {
       quoteGitLines: options.quoteGitLines,
-      diskFull: fullVolume !== undefined,
+      shortage: fullVolume === undefined ? undefined : "disk_full",
     });
     return yield* new GitCommandError({
       ...gitCommandContext({ operation, cwd, args }),
@@ -9507,7 +9510,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               input.cwd,
               ["update-ref", "-d", `refs/heads/${newTrackingBranch}`, startRef],
               { allowNonZeroExit: true },
-            ),
+            ).pipe(Effect.ignore({ log: true })),
           ),
         );
       }

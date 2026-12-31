@@ -756,6 +756,74 @@ it.effect.each([
     }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
+// "runs" does the real work first, "dies" does none of it, and "answers" returns Git's exit code.
+it.effect.each([
+  { stop: "git clean had no room to run", how: "dies", fails: ["clean"], index: "head" },
+  { stop: "git clean refused", how: "answers", fails: ["clean"], index: "head" },
+  { stop: "a hook failed after git restore", how: "runs", fails: ["restore"], index: "head" },
+  { stop: "git restore died first", how: "dies", fails: ["restore"], index: "staged" },
+  {
+    stop: "the index reset failed too",
+    how: "answers",
+    fails: ["clean", "reset"],
+    index: "checkpoint",
+  },
+] as const)("a failed checkpoint restore where $stop leaves the $index index", (testCase) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const liveProcess = yield* VcsProcess.VcsProcess;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-restore-failure-" });
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+    yield* fs.writeFileString(path.join(cwd, "file.txt"), "later\n");
+    yield* git(["add", "file.txt"]);
+    const trees = {
+      head: (yield* git(["rev-parse", "HEAD^{tree}"])).stdout,
+      staged: (yield* git(["write-tree"])).stdout,
+      checkpoint: (yield* git(["rev-parse", `${checkpointRef}^{tree}`])).stdout,
+    };
+    const failingDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: (input) => {
+          const failing = testCase.fails.find((name) => input.args.includes(name));
+          if (input.operation !== "GitVcsDriver.checkpoints.restoreCheckpoint" || !failing)
+            return liveProcess.run(input);
+          if (testCase.how === "answers" && input.allowNonZeroExit)
+            return Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(1),
+              stdout: "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          const failure = new VcsProcessExitError({
+            operation: input.operation,
+            command: `git ${failing}`,
+            cwd,
+            exitCode: 128,
+            detail: "failed",
+          });
+          return testCase.how === "runs"
+            ? liveProcess.run(input).pipe(Effect.andThen(failure))
+            : Effect.sync(() => input.onSpawn?.()).pipe(Effect.andThen(failure));
+        },
+      }),
+    );
+
+    const error = yield* failingDriver.checkpoints
+      .restoreCheckpoint({ cwd, checkpointRef })
+      .pipe(Effect.flip);
+
+    assert.deepInclude(error, {
+      _tag: "VcsProcessExitError",
+      command: `git ${testCase.fails[0]}`,
+    });
+    assert.strictEqual((yield* git(["write-tree"])).stdout, trees[testCase.index]);
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
+);
+
 it.effect("checkpoint publication falls back to rename where hardlinks are unavailable", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

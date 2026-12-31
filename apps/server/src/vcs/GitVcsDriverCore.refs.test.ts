@@ -27,6 +27,7 @@ import {
   git,
   initRepoWithCommit,
   gitWithStdin,
+  makeFailedHandle,
   makeSuccessfulHandle,
 } from "./GitVcsDriverCore.testkit.ts";
 
@@ -814,6 +815,42 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         yield* git(cwd, ["rev-parse", "--abbrev-ref", "feature@{upstream}"]),
         "upstream/feature",
       );
+    }),
+  );
+
+  it.effect("keeps why tracking failed when the branch cannot be removed again either", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const remote = yield* makeTmpDir("git-remote-");
+      yield* git(remote, ["init", "--bare"]);
+      yield* git(cwd, ["remote", "add", "upstream", remote]);
+      yield* git(cwd, ["push", "upstream", `${initialBranch}:refs/heads/feature`]);
+      yield* git(cwd, ["fetch", "upstream"]);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const removals = yield* Ref.make(0);
+      const spawner = ChildProcessSpawner.make((command) => {
+        const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+        if (args.some((arg) => arg.startsWith("--set-upstream-to")))
+          return Effect.succeed(makeFailedHandle("fatal: no tracking today"));
+        if (args.includes("update-ref"))
+          return Ref.update(removals, (count) => count + 1).pipe(
+            Effect.as(
+              makeFailedHandle("error: cannot fork() for hook: Resource temporarily unavailable"),
+            ),
+          );
+        return delegate.spawn(command);
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+
+      const error = yield* driver.switchRef({ cwd, refName: "upstream/feature" }).pipe(Effect.flip);
+
+      assert.equal(yield* Ref.get(removals), 1);
+      assert.equal(error.operation, "GitVcsDriver.switchRef.trackRemote");
+      assert.equal(error.reason, undefined);
     }),
   );
 

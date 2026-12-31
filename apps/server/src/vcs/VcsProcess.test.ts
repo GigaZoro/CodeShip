@@ -706,44 +706,58 @@ describe("VcsProcess.run", () => {
       fails: false,
     },
     {
+      name: "a name the caller sent",
+      command: "git",
+      args: ["for-each-ref", "--contains", "foo: Cannot allocate memory"],
+      stderr: "error: malformed object name foo: Cannot allocate memory",
+      fails: false,
+    },
+    {
       name: "another program's output",
       command: "gh",
       stderr: "error: open: Too many open files",
       fails: false,
     },
-  ])("fails a caller that accepts a non-zero exit only for $name", ({ command, stderr, fails }) =>
-    Effect.gen(function* () {
-      const process = yield* VcsProcess.make.pipe(
-        Effect.provideService(
-          ProcessRunner.ProcessRunner,
-          ProcessRunner.ProcessRunner.of({
-            run: () =>
-              Effect.succeed({
-                stdout: "",
-                stderr,
-                code: ChildProcessSpawner.ExitCode(128),
-                timedOut: false,
-                stdoutTruncated: false,
-                stderrTruncated: false,
-                stdoutInvalidUtf8: false,
-                stderrInvalidUtf8: false,
-              }),
-          }),
-        ),
-      );
-      const accepting = process.run({ ...baseInput, command, allowNonZeroExit: true });
-      if (!fails) {
-        assert.strictEqual((yield* accepting).exitCode, 128);
-        return;
-      }
-      const error = yield* Effect.flip(accepting);
-      assert.deepInclude(error, {
-        _tag: "VcsProcessExitError",
-        exitCode: 128,
-        hostExhausted: true,
-        detail: "This computer is out of processes, open files or memory.",
-      });
-    }),
+  ])(
+    "fails a caller that accepts a non-zero exit only for $name",
+    ({ command, args, stderr, fails }) =>
+      Effect.gen(function* () {
+        const process = yield* VcsProcess.make.pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            ProcessRunner.ProcessRunner.of({
+              run: () =>
+                Effect.succeed({
+                  stdout: "",
+                  stderr,
+                  code: ChildProcessSpawner.ExitCode(128),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+            }),
+          ),
+        );
+        const accepting = process.run({
+          ...baseInput,
+          command,
+          args: args ?? baseInput.args,
+          allowNonZeroExit: true,
+        });
+        if (!fails) {
+          assert.strictEqual((yield* accepting).exitCode, 128);
+          return;
+        }
+        const error = yield* Effect.flip(accepting);
+        assert.deepInclude(error, {
+          _tag: "VcsProcessExitError",
+          exitCode: 128,
+          hostExhausted: true,
+          detail: "This computer is out of processes, open files or memory.",
+        });
+      }),
   );
 
   it.effect("classifies authentication failures without retaining stderr", () =>

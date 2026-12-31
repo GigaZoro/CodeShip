@@ -406,15 +406,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
     command: "git",
     cwd: "/repo",
   };
-  const spawnError = (code: string, pathOrDescriptor = "git") =>
+  const spawnError = (code: string) =>
     new VcsProcessSpawnError({
       ...detectionContext,
       cause: PlatformError.systemError({
         _tag: code === "ENOENT" ? "NotFound" : "Unknown",
         module: "ChildProcess",
         method: "spawn",
-        pathOrDescriptor,
+        pathOrDescriptor: "git",
         cause: Object.assign(new Error(`spawn git ${code}`), { code }),
+      }),
+    });
+  // What the check of the working folder before a start reports.
+  const missingPathError = (pathOrDescriptor: string) =>
+    new VcsProcessSpawnError({
+      ...detectionContext,
+      cause: PlatformError.systemError({
+        _tag: "NotFound",
+        module: "FileSystem",
+        method: "access",
+        pathOrDescriptor,
       }),
     });
   const readFailure = new Error("read EIO");
@@ -460,8 +471,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       }),
       reason: "host_exhausted",
     },
+    {
+      name: "something else missing",
+      cause: missingPathError("/repo/.git/hooks"),
+      reason: "no_answer",
+    },
     // These say something about the folder, so they are answers.
-    { name: "a missing folder", cause: spawnError("ENOENT", "/repo"), reason: undefined },
+    { name: "a missing folder", cause: missingPathError("/repo"), reason: undefined },
     { name: "a missing Git", cause: spawnError("ENOENT"), reason: undefined },
     {
       name: "a Git error",

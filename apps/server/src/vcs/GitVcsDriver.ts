@@ -2546,13 +2546,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           args: [...longPaths, "reset", "--quiet", "--", ...scope],
         });
       });
-      let mutationStarted = false;
+      let indexMayHoldCheckpoint = false;
       const onSpawn = () => {
-        mutationStarted = true;
+        indexMayHoldCheckpoint = true;
       };
-      // Queued commands preserve user staging; spawned children stop before this scope resets it.
+      // However the restore stops, the checkpoint must not stay staged. Queued commands preserve
+      // user staging; spawned children stop before this scope resets it.
       yield* Effect.addFinalizer((exit) =>
-        mutationStarted && Exit.hasInterrupts(exit) ? resetIndex.pipe(Effect.ignore) : Effect.void,
+        indexMayHoldCheckpoint && Exit.isFailure(exit)
+          ? resetIndex.pipe(Effect.ignore({ log: true }))
+          : Effect.void,
       );
       // An empty index and checkpoint have nothing for git restore's pathspec to match.
       if (tracked.stdout.length > 0) {
@@ -2569,7 +2572,24 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ...scope,
           ],
           onSpawn,
-        });
+        }).pipe(
+          // The exit code cannot tell a Git that died before it wrote the index, which leaves the
+          // user's staging, from a post-checkout hook that failed after it.
+          Effect.tapError(() =>
+            execute({
+              operation,
+              cwd: input.cwd,
+              args: ["diff-index", "--cached", "--quiet", commitOid, "--", ...scope],
+              allowNonZeroExit: true,
+            }).pipe(
+              Effect.map((difference) => difference.exitCode === 0),
+              Effect.orElseSucceed(() => false),
+              Effect.map((holdsCheckpoint) => {
+                indexMayHoldCheckpoint = holdsCheckpoint;
+              }),
+            ),
+          ),
+        );
         if (sparseCheckout) {
           // Sparse exclusions stay excluded; only skip-worktree paths the rules select are manual.
           const manual = yield* Effect.gen(function* () {
@@ -2658,7 +2678,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           env: { LC_ALL: "C" },
         });
         if (/^Would remove /m.test(remaining.stdout)) {
-          yield* resetIndex;
           return yield* new VcsProcessExitError({
             operation,
             command: "git clean",
@@ -2678,7 +2697,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             Effect.orElseSucceed(() => false),
           ));
         if (!emptiedWorkspace) {
-          yield* resetIndex;
           return yield* new VcsProcessExitError({
             operation,
             command: "git clean",
@@ -2689,6 +2707,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         }
       }
       yield* resetIndex;
+      indexMayHoldCheckpoint = false;
 
       // A submodule without this ref was not captured, and restoring it to HEAD would lose edits.
       // The root is already restored, so a failing submodule must not hide that from the caller.

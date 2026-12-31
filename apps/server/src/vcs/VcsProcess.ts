@@ -241,20 +241,26 @@ export function isNonRepositoryGitStderr(stderr: string): boolean {
   );
 }
 
-const HOST_EXHAUSTED_STDERR =
-  /^(?:error|fatal|warning): (?!remote error: |(?:not a valid object name|invalid reference:|couldn't find remote ref) )(?:(?:cannot fork\(\)|cannot create async thread|unable to create thread)[^\r\n]*: Resource temporarily unavailable|out of memory\b[^\r\n]*|[^\r\n]*: (?:Too many open files(?: in system)?|Cannot allocate memory))$/im;
+const HOST_EXHAUSTED_LINE =
+  /^(?:error|fatal|warning): (?!remote )(?:[^\r\n]*(?:fork\(\)|fork failed|(?:start|create) (?:\w+ )?thread)[^\r\n]*: (Resource temporarily unavailable)|(?:[^\r\n]*: )?(out of memory)\b[^\r\n]*|[^\r\n]*: (Too many open files(?: in system)?|Cannot allocate memory))$/gim;
 
-// The system refused Git a process, file or memory; the cause can sit in a warning above the fatal
-// line. Left out: a bare "Resource temporarily unavailable" (a network read), "cannot fork to run"
-// (also a missing filter program), remote errors and unquoted ref names (someone else's text).
-export const isHostExhaustedGitStderr = (stderr: string): boolean =>
-  HOST_EXHAUSTED_STDERR.test(stderr);
-
-const isHostExhaustedExit = (
-  input: VcsProcessInput,
-  result: Pick<ProcessRunner.ProcessRunOutput, "code" | "stderr">,
-): boolean =>
-  input.command === "git" && result.code !== 0 && isHostExhaustedGitStderr(result.stderr);
+/**
+ * The system refused Git a process, file or memory; the cause can sit in a warning above the fatal
+ * line. Left out: a bare "Resource temporarily unavailable" (a network read), "cannot fork to run"
+ * (also a missing filter program), remote errors, and words the caller sent, which Git repeats.
+ */
+export function isHostExhaustedGitExit(
+  input: Pick<VcsProcessInput, "args" | "stdin">,
+  result: { readonly code: number | null; readonly stderr: string },
+): boolean {
+  if (result.code === 0) return false;
+  return [...result.stderr.matchAll(HOST_EXHAUSTED_LINE)].some((line) => {
+    const shortage = (line[1] ?? line[2] ?? line[3] ?? "").toLowerCase();
+    return ![...input.args, input.stdin ?? ""].some((text) =>
+      text.toLowerCase().includes(shortage),
+    );
+  });
+}
 
 // Classify before discarding stderr; keep paths and process output out of errors.
 const isTransientGitExit = (stderr: string) =>
@@ -337,7 +343,7 @@ export const make = Effect.gen(function* () {
           failedExit =
             result.code === null ||
             (!input.allowNonZeroExit && result.code !== 0) ||
-            isHostExhaustedExit(input, result);
+            (input.command === "git" && isHostExhaustedGitExit(input, result));
           return Effect.void;
         }),
         Effect.mapError(
@@ -414,7 +420,7 @@ export const make = Effect.gen(function* () {
       return yield* new VcsProcessMissingExitCodeError(baseError);
     }
 
-    const hostExhausted = isHostExhaustedExit(input, result);
+    const hostExhausted = input.command === "git" && isHostExhaustedGitExit(input, result);
     if (hostExhausted || (!input.allowNonZeroExit && result.code !== 0)) {
       const failureKind = classifyNonZeroExit(result.stderr, input.classifyFailure);
       const error = VcsProcessExitError.fromProcessExit(

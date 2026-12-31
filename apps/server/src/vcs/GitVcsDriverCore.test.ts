@@ -424,6 +424,24 @@ it.effect.each([
     stderr: "fatal: unable to create threaded lstat: Resource temporarily unavailable",
     reason: "host_exhausted",
   },
+  {
+    stderr:
+      "fatal: unable to create load_cache_entries thread: Resource temporarily unavailable\nfatal: not a git repository",
+    reason: "host_exhausted",
+  },
+  {
+    stderr: "fatal: grep: failed to create thread: Resource temporarily unavailable",
+    reason: "host_exhausted",
+  },
+  {
+    stderr: "error: can't start thread for copying data: Resource temporarily unavailable",
+    reason: "host_exhausted",
+  },
+  {
+    stderr: "fatal: fork failed: Resource temporarily unavailable",
+    reason: "host_exhausted",
+  },
+  { stderr: "fatal: inflate: out of memory", reason: "host_exhausted" },
   { stderr: "fatal: cannot open '.git/HEAD': Too many open files", reason: "host_exhausted" },
   {
     stderr: "fatal: cannot open '.git/HEAD': Too many open files in system",
@@ -448,21 +466,40 @@ it.effect.each([
   // The network, not the host: Git could run.
   { stderr: "fatal: read error: Resource temporarily unavailable", reason: undefined },
   { stderr: "fatal: cannot open 'Too many open files.txt': Permission denied", reason: undefined },
-  // Another computer's memory, and names the caller typed.
+  // Another computer's memory.
   { stderr: "fatal: remote error: upload-pack: Cannot allocate memory", reason: undefined },
+  { stderr: "error: remote unpack failed: Cannot allocate memory", reason: undefined },
   { stderr: "remote: fatal: mmap failed: Cannot allocate memory", reason: undefined },
+  // Text the caller sent, which Git repeats.
   {
     stderr: "fatal: Not a valid object name foo: Cannot allocate memory",
+    args: ["cat-file", "-e", "foo: Cannot allocate memory"],
     reason: "ref_not_found",
   },
-  { stderr: "fatal: invalid reference: foo: Cannot allocate memory", reason: "ref_not_found" },
+  {
+    stderr: "fatal: unknown command: foo: Cannot allocate memory",
+    args: ["update-ref", "--stdin"],
+    stdin: "foo: Cannot allocate memory\n",
+    reason: undefined,
+  },
+  // The caller's text names a shortage, but another one stopped Git.
+  {
+    stderr: "error: cannot fork() for hook: Resource temporarily unavailable",
+    args: ["commit", "--message", "fix: Cannot allocate memory"],
+    reason: "host_exhausted",
+  },
   // Git prints this for a filter program that is not installed, too.
   {
     stderr:
       "error: cannot run no-such-filter: No such file or directory\nerror: cannot fork to run external filter 'no-such-filter'",
     reason: undefined,
   },
-])("reads Git's own failed fork as an exhausted host: $stderr", ({ stderr, reason }) =>
+] satisfies ReadonlyArray<{
+  stderr: string;
+  args?: ReadonlyArray<string>;
+  stdin?: string;
+  reason: GitCommandError["reason"];
+}>)("reads Git's own failed fork as an exhausted host: $stderr", ({ stderr, reason, ...sent }) =>
   Effect.gen(function* () {
     const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeFailedHandle(stderr)));
     const driver = yield* makeGitVcsDriverCore().pipe(
@@ -472,6 +509,7 @@ it.effect.each([
       operation: "GitVcsDriver.test.failedFork",
       cwd: yield* makeTmpDir(),
       args: ["worktree", "add", "x"],
+      ...sent,
     };
     const error = yield* driver.execute(command).pipe(Effect.flip);
 
@@ -496,6 +534,48 @@ it.effect.each([
       ),
     ),
   ),
+);
+
+it.effect("a name Git repeats never reads as an exhausted host", () =>
+  Effect.gen(function* () {
+    const cwd = yield* makeTmpDir();
+    yield* initRepoWithCommit(cwd);
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const name = "foo: Cannot allocate memory";
+    const commands: ReadonlyArray<{ args: ReadonlyArray<string>; stdin?: string }> = [
+      { args: ["cat-file", "-e", name] },
+      { args: ["for-each-ref", "--contains", name] },
+      { args: ["branch", "--contains", name] },
+      { args: ["restore", "--source", name, "--", "."] },
+      { args: ["restore", `--source=${name}`, "--", "."] },
+      { args: ["archive", name] },
+      { args: ["reflog", "exists", name] },
+      { args: ["config", name] },
+      { args: ["worktree", "add", "--detach", "copy", name] },
+      { args: ["fetch", ".", name] },
+      { args: ["update-ref", "--stdin"], stdin: `${name}\n` },
+    ];
+    const results = yield* Effect.forEach(commands, (command) =>
+      driver
+        .execute({ operation: "GitVcsDriver.test.echo", cwd, ...command, allowNonZeroExit: true })
+        .pipe(Effect.result),
+    );
+
+    assert.deepEqual(
+      results.map((result, index) => ({
+        args: commands[index]?.args,
+        answered: Result.isSuccess(result) && result.success.exitCode !== 0,
+      })),
+      commands.map(({ args }) => ({ args, answered: true })),
+    );
+    // At least one of them really ends a line of Git's with the phrase.
+    assert.isTrue(
+      results.some(
+        (result) =>
+          Result.isSuccess(result) && /: Cannot allocate memory$/m.test(result.success.stderr),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 
 it.effect.each([
