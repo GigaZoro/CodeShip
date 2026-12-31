@@ -891,6 +891,7 @@ export interface AutoQuotaCandidateRequest {
   readonly cwd: string | null;
   readonly registered: ReadonlySet<ProviderInstanceId>;
   readonly acceptsAccount?: (provider: ServerProvider) => boolean;
+  readonly acceptsModel?: (provider: ServerProvider, model: string) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly includeTierAlternatives?: boolean;
@@ -1198,23 +1199,40 @@ function driverFailoverModels(
       if (!byInstance) {
         byInstance = new Map();
         byModel.set(choice.model, byInstance);
-        // A tiered model meets the requested tier through effort. Accounts can offer different efforts.
-        candidates.push(
-          prefersTieredAutoModel(driver, choice.model)
-            ? { model: choice.model, profiles: byInstance, tierDistance: 0 }
-            : {
-                model: choice.model,
-                ...(choice.options?.length ? { options: choice.options } : {}),
-                tierDistance,
-              },
-        );
+        // Every Auto profile keeps per-account options, since sibling accounts can offer different efforts.
+        candidates.push({
+          model: choice.model,
+          profiles: byInstance,
+          tierDistance: prefersTieredAutoModel(driver, choice.model) ? 0 : tierDistance,
+        });
       }
+      if (!byInstance.has(account.instanceId)) byInstance.set(account.instanceId, choice);
+    }
+  }
+  // An account whose top rank picked a newer sibling may still offer this model with its own effort.
+  for (const [slug, byInstance] of byModel) {
+    for (const { account } of profileLists) {
+      if (byInstance.has(account.instanceId)) continue;
+      const choice = resolveQuotaAwareAutoProfiles(
+        account,
+        (candidate) => candidate === slug,
+        [],
+        tiered,
+        effort,
+      )[0];
+      if (!choice) continue;
+      const model = account.models.find((entry) => entry.slug === choice.model);
+      if (quotaAwareAutoTierDistance(model ?? { slug: choice.model }, constraints) === null)
+        continue;
       byInstance.set(account.instanceId, choice);
     }
   }
   if (candidates.length > 0) {
     return candidates.sort(
-      (a, b) => a.tierDistance - b.tierDistance || Number(!!b.profiles) - Number(!!a.profiles),
+      (a, b) =>
+        a.tierDistance - b.tierDistance ||
+        Number(prefersTieredAutoModel(driver, b.model)) -
+          Number(prefersTieredAutoModel(driver, a.model)),
     );
   }
   const seen = new Set<string>();
@@ -3872,10 +3890,11 @@ export const layer = Layer.effect(
           const addProfiles = (
             options: ModelSelection["options"],
             accepts?: typeof input.acceptsSelection,
+            acceptsModel?: typeof input.acceptsModel,
           ) => {
             const profiles = resolveQuotaAwareAutoProfiles(
               provider,
-              allowed,
+              acceptsModel ? (slug) => allowed(slug) && acceptsModel(provider, slug) : allowed,
               options,
               input.includeTierAlternatives,
               input.effortTier,
@@ -3884,7 +3903,11 @@ export const layer = Layer.effect(
             for (const profile of profiles) models.add(profile.model);
             return profiles[0];
           };
-          const required = addProfiles(input.requiredOptions, input.acceptsSelection);
+          const required = addProfiles(
+            input.requiredOptions,
+            input.acceptsSelection,
+            input.acceptsModel,
+          );
           const standard = input.seats.length ? addProfiles([]) : undefined;
           const base = standard ?? required;
           const named = new Set<string>();

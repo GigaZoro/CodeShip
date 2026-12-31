@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   NodeId,
   ProviderThreadId,
@@ -37,14 +38,19 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AccountRouting from "./AccountRouting.ts";
@@ -2619,9 +2625,9 @@ describe("a person's message in an Auto chat", () => {
       asked: [undefined],
     },
     {
-      name: "the chat when only a queue is left, as nothing in it has started",
+      name: "the last executed turn when only a queue is left, as nothing in it has started",
       idle: true,
-      readFor: [undefined],
+      readFor: [ownerRunId],
       asked: [undefined],
     },
     {
@@ -2749,6 +2755,541 @@ describe("a person's message in an Auto chat", () => {
       });
       expect(result.required).toEqual([kept ? picked : undefined]);
     }),
+  );
+
+  it.effect.each(["same_provider", "reroute"] as const)(
+    "preserves a compatible saved effort on same-provider frontier %s with the real catalog resolver",
+    (mode) =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse("2026-11-03T12:00:00Z");
+        const nowIso = "2026-11-03T12:00:00.000Z";
+        const resetIso = "2026-11-05T00:00:00.000Z";
+        yield* TestClock.setTime(nowMs);
+        yield* runMigrations();
+        const claudeLimited = ProviderInstanceId.make("claude_limited");
+        const claudeSpare = ProviderInstanceId.make("claude_spare");
+        const claudeModel = (slug: string, efforts: ReadonlyArray<string>) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select" as const,
+                options: efforts.map((id) => ({ id, label: id })),
+              },
+            ],
+          },
+        });
+        const priorModel = mode === "same_provider" ? "claude-opus-5-4" : "claude-opus-5-3";
+        const providers: ReadonlyArray<ServerProvider> = [
+          {
+            driver: claudeDriver,
+            instanceId: claudeLimited,
+            installed: true,
+            enabled: true,
+            status: "ready",
+            version: null,
+            checkedAt: nowIso,
+            auth: { status: "authenticated", funding: "included" },
+            slashCommands: [],
+            skills: [],
+            models: [claudeModel(priorModel, ["medium", "high", "xhigh"])],
+            usageLimits: {
+              checkedAt: nowIso,
+              accountKey: "claude-a",
+              windows: [
+                {
+                  id: "weekly",
+                  kind: "weekly",
+                  label: "Weekly",
+                  scope: "account",
+                  windowDurationMins: 10_080,
+                  usedPercent: 100,
+                  resetsAt: resetIso,
+                },
+              ],
+            },
+          },
+          {
+            driver: claudeDriver,
+            instanceId: claudeSpare,
+            installed: true,
+            enabled: true,
+            status: "ready",
+            version: null,
+            checkedAt: nowIso,
+            auth: { status: "authenticated", funding: "included" },
+            slashCommands: [],
+            skills: [],
+            models: [
+              claudeModel("claude-opus-5-5", ["medium", "high"]),
+              claudeModel("claude-opus-5-4", ["medium", "high", "xhigh"]),
+            ],
+            usageLimits: {
+              checkedAt: nowIso,
+              accountKey: "claude-b",
+              windows: [
+                {
+                  id: "weekly",
+                  kind: "weekly",
+                  label: "Weekly",
+                  scope: "account",
+                  windowDurationMins: 10_080,
+                  usedPercent: 10,
+                  resetsAt: resetIso,
+                },
+              ],
+            },
+          },
+        ];
+        const sql = yield* SqlClient.SqlClient;
+        const sqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
+        const testSettings = ServerSettings.layerTest({
+          providerInstances: {
+            [claudeLimited]: { driver: "claudeAgent", enabled: true },
+            [claudeSpare]: { driver: "claudeAgent", enabled: true },
+          },
+          providerInstanceFailoverOrder: [claudeLimited, claudeSpare],
+        });
+        const realAccountRouting = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              testSettings,
+              Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getAutoRoutingConstraints: () =>
+                  Effect.succeed({ capabilityTier: "frontier" as const }),
+                getRunsUnderwayOn: () => Effect.succeed([]),
+              }),
+              Layer.succeed(ProviderRegistry.ProviderRegistry, {
+                getProviders: Effect.succeed(providers),
+                streamChanges: Stream.empty,
+                refreshUsageIfStale: () => Effect.succeed(providers),
+              } as unknown as ProviderRegistry.ProviderRegistry["Service"]),
+            ),
+          ),
+          Layer.orDie,
+        );
+        const realQuotaRouting = AutoQuotaRouting.layer.pipe(
+          Layer.provide(sqlLayer),
+          Layer.provide(realAccountRouting),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedNone,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderInstanceRegistry)({
+              listInstances: Effect.succeed(
+                providers.map((p) => ({
+                  instanceId: p.instanceId,
+                  driver: p.driver,
+                  enabled: true,
+                })) as never,
+              ),
+            }),
+          ),
+        );
+        const savedPick = [{ id: "effort", value: "medium" }];
+        const current = {
+          instanceId: claudeLimited,
+          model: priorModel,
+          options: savedPick,
+        };
+        const dispatched: OrchestrationV2ServerCommand[] = [];
+        const layerTest = layerDispatchChokepointTest(testSettings, {
+          started: true,
+          worktreePath: "/workspace",
+          autoRouteOwnerRunId: ownerRunId,
+          modelSelection: { ...current, quotaAwareAuto: true },
+          latestRunModelSelection: current,
+          runs: () => [
+            {
+              id: ownerRunId,
+              ordinal: 1,
+              status: "completed",
+              modelSelection: current,
+              autoRoute: {
+                version: 1,
+                selection: current,
+                driver: claudeDriver,
+                entitlement: "claude-a",
+                decidedAt: nowIso,
+                workClass: "interactive",
+                reason: "upcoming_reset",
+                alternative: null,
+                observedAt: nowIso,
+                resetsAt: resetIso,
+                inventory: "measured",
+                requiredOptions: savedPick,
+                routingConstraints: { capabilityTier: "frontier" },
+              },
+            },
+          ],
+          accountRouting: realAccountRouting,
+          quotaRouting: realQuotaRouting,
+        })(dispatched);
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* threads.dispatch(message(`saved-effort-${mode}`, plain));
+        }).pipe(Effect.provide(layerTest));
+        expect(dispatched).toMatchObject([
+          {
+            type: "message.dispatch",
+            modelSelection: {
+              instanceId: claudeSpare,
+              model: "claude-opus-5-4",
+              options: savedPick,
+            },
+            autoRoute: {
+              selection: {
+                instanceId: claudeSpare,
+                model: "claude-opus-5-4",
+                options: savedPick,
+              },
+              requiredOptions: savedPick,
+            },
+          },
+        ]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "keeps review high effort when a delegated queue resume needs a fresh Auto decision",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse("2026-11-03T12:00:00Z");
+        const nowIso = "2026-11-03T12:00:00.000Z";
+        const resetIso = "2026-11-05T00:00:00.000Z";
+        yield* TestClock.setTime(nowMs);
+        yield* runMigrations();
+        const codexAccount = ProviderInstanceId.make("codex_review");
+        const providers: ReadonlyArray<ServerProvider> = [
+          {
+            driver: ProviderDriverKind.make("codex"),
+            instanceId: codexAccount,
+            installed: true,
+            enabled: true,
+            status: "ready",
+            version: null,
+            checkedAt: nowIso,
+            auth: { status: "authenticated", funding: "included" },
+            slashCommands: [],
+            skills: [],
+            models: [
+              {
+                slug: "gpt-6.3-astra",
+                name: "GPT-6.3 Astra",
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "reasoningEffort",
+                      label: "Reasoning effort",
+                      type: "select",
+                      options: ["low", "medium", "high", "xhigh"].map((id) => ({ id, label: id })),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageLimits: {
+              checkedAt: nowIso,
+              accountKey: "codex-review",
+              windows: [
+                {
+                  id: "weekly",
+                  kind: "weekly",
+                  label: "Weekly",
+                  scope: "account",
+                  windowDurationMins: 10_080,
+                  usedPercent: 10,
+                  resetsAt: resetIso,
+                },
+              ],
+            },
+          },
+        ];
+        const sql = yield* SqlClient.SqlClient;
+        const sqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
+        const testSettings = ServerSettings.layerTest({
+          providerInstances: { [codexAccount]: { driver: "codex", enabled: true } },
+        });
+        const realAccountRouting = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              testSettings,
+              Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getAutoRoutingConstraints: () =>
+                  Effect.succeed({ role: "review" as const, capabilityTier: "fast" as const }),
+                getRunsUnderwayOn: () => Effect.succeed([]),
+              }),
+              Layer.succeed(ProviderRegistry.ProviderRegistry, {
+                getProviders: Effect.succeed(providers),
+                streamChanges: Stream.empty,
+                refreshUsageIfStale: () => Effect.succeed(providers),
+              } as unknown as ProviderRegistry.ProviderRegistry["Service"]),
+            ),
+          ),
+          Layer.orDie,
+        );
+        const realQuotaRouting = AutoQuotaRouting.layer.pipe(
+          Layer.provide(sqlLayer),
+          Layer.provide(realAccountRouting),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedNone,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderInstanceRegistry)({
+              listInstances: Effect.succeed([
+                {
+                  instanceId: codexAccount,
+                  driver: ProviderDriverKind.make("codex"),
+                  enabled: true,
+                },
+              ] as never),
+            }),
+          ),
+        );
+        const queuedMessageId = MessageId.make("message:delegated-review-resume");
+        const delegatedRunId = RunId.make("run:delegated-review-resume");
+        const dispatched: OrchestrationV2ServerCommand[] = [];
+        const layerTest = layerDispatchChokepointTest(testSettings, {
+          started: true,
+          worktreePath: "/workspace",
+          modelSelection: {
+            instanceId: codexAccount,
+            model: "gpt-6.3-astra",
+            quotaAwareAuto: true,
+          },
+          runs: () => [
+            {
+              id: delegatedRunId,
+              ordinal: 2,
+              status: "queued",
+              queueHeld: true,
+              queueNeedsAutoRoute: true,
+              delegatedTaskId: NodeId.make("task:delegated-review"),
+              userMessageId: queuedMessageId,
+              modelSelection: {
+                instanceId: codexAccount,
+                model: "gpt-6.3-astra",
+                quotaAwareAuto: true,
+              },
+            },
+          ],
+          queuedMessages: [{ id: queuedMessageId, createdBy: "agent", creationSource: "mcp" }],
+          accountRouting: realAccountRouting,
+          quotaRouting: realQuotaRouting,
+        })(dispatched);
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* threads.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("command:delegated-review-resume"),
+            threadId: ThreadId.make("thread:thread-management:chokepoint"),
+          });
+        }).pipe(Effect.provide(layerTest));
+        expect(dispatched).toMatchObject([
+          {
+            type: "queue.resume",
+            queuedAutoRoute: {
+              runId: delegatedRunId,
+              decision: {
+                role: "review",
+                selection: {
+                  instanceId: codexAccount,
+                  model: "gpt-6.3-astra",
+                  options: [{ id: "reasoningEffort", value: "high" }],
+                },
+              },
+            },
+          },
+        ]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "ignores a queued raise cancelled after the earlier turn ended when inheriting constraints",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:cancelled-raise-after-end");
+        const projectId = ProjectId.make("project:cancelled-raise-after-end");
+        const now = DateTime.makeUnsafe("2026-11-03T12:00:00.000Z");
+        const later = DateTime.makeUnsafe("2026-11-03T12:05:00.000Z");
+        const run1Id = RunId.make("run:cancelled-raise:1");
+        const run2Id = RunId.make("run:cancelled-raise:2");
+        const msg1Id = MessageId.make("msg:cancelled-raise:1");
+        const msg2Id = MessageId.make("msg:cancelled-raise:2");
+        const baseSelection = { ...opus, options: [{ id: "effort", value: "high" }] };
+        const baseDecision = {
+          version: 1 as const,
+          selection: baseSelection,
+          driver: claudeDriver,
+          entitlement: "claude-plan",
+          decidedAt: DateTime.formatIso(now),
+          workClass: "interactive" as const,
+          reason: "upcoming_reset" as const,
+          alternative: null,
+          observedAt: DateTime.formatIso(now),
+          resetsAt: null,
+          inventory: "measured" as const,
+        };
+        yield* store.apply({
+          id: EventId.make("ev:cr:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: threadId,
+            projectId,
+            title: "Cancelled raise",
+            providerInstanceId: opus.instanceId,
+            modelSelection: { ...baseSelection, quotaAwareAuto: true },
+            autoRouteOwnerRunId: run1Id,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: "/workspace",
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            activeProviderThreadId: ProviderThreadId.make("pt:cancelled-raise"),
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        const run1: OrchestrationV2Run = {
+          id: run1Id,
+          threadId,
+          ordinal: 1,
+          providerInstanceId: opus.instanceId,
+          modelSelection: baseSelection,
+          autoRoute: baseDecision,
+          userMessageId: msg1Id,
+          providerThreadId: ProviderThreadId.make("pt:cancelled-raise"),
+          rootNodeId: NodeId.make("node:cr:1"),
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+        };
+        const run2: OrchestrationV2Run = {
+          ...run1,
+          id: run2Id,
+          ordinal: 2,
+          userMessageId: msg2Id,
+          rootNodeId: NodeId.make("node:cr:2"),
+          autoRoute: { ...baseDecision, routingConstraints: { turnTier: "frontier" } },
+          status: "cancelled",
+          requestedAt: later,
+          startedAt: null,
+          completedAt: later,
+        };
+        yield* store.apply({
+          id: EventId.make("ev:cr:run1"),
+          type: "run.created",
+          threadId,
+          runId: run1Id,
+          occurredAt: now,
+          payload: run1,
+        });
+        yield* store.apply({
+          id: EventId.make("ev:cr:run2"),
+          type: "run.created",
+          threadId,
+          runId: run2Id,
+          occurredAt: later,
+          payload: run2,
+        });
+        const shell = yield* store.getThreadShell(threadId);
+        // Confirm the SQL projection exhibits the exact precondition: cancelled run2 is latestRunId.
+        expect(shell?.latestRunId).toBe(run2Id);
+        expect(shell?.hasQueuedRuns).toBeUndefined();
+        expect(shell?.status).toBe("cancelled");
+
+        const seenConstraints: Array<AutoRouteConstraints | undefined> = [];
+        const dispatched: OrchestrationV2ServerCommand[] = [];
+        const serviceLayer = ThreadManagementService.layer.pipe(
+          Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadShell: (id) => store.getThreadShell(id).pipe(Effect.orDie),
+              getThreadRecords: (id, fields, filter) =>
+                store.getThreadRecords(id, fields, filter).pipe(Effect.orDie),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(AccountRouting.AccountRouting)({
+              getAutoRoutingConstraints: (id, runId) => store.getAutoRoutingConstraints(id, runId),
+              routeStartedAuto: () => Effect.succeed({ kind: "same_provider", selection: onSpare }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+              withAdmission: (effect) => effect,
+              select: (request) => {
+                seenConstraints.push(request.routingConstraints);
+                return Effect.succeed({
+                  ...baseDecision,
+                  selection: onSpare,
+                  ...(request.routingConstraints
+                    ? { routingConstraints: request.routingConstraints }
+                    : {}),
+                });
+              },
+            }),
+          ),
+          Layer.provide(settings),
+          Layer.provideMerge(layerReceiptsTest),
+        );
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* threads.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("command:cr:handoff"),
+            threadId,
+            worktreePath: "/next",
+            continuation: { messageId: MessageId.make("msg:cr:handoff"), text: "Continue" },
+          });
+          yield* threads.dispatch({
+            ...message("cr-followup", plain),
+            threadId,
+          });
+        }).pipe(Effect.provide(serviceLayer));
+        expect(seenConstraints).toEqual([undefined, undefined]);
+        expect(dispatched).toHaveLength(2);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(
+            Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
+          ),
+        ),
+      ),
   );
 });
 

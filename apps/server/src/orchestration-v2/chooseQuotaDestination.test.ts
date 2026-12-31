@@ -1291,6 +1291,39 @@ it.effect("matches Astra effort to the request without overriding explicit selec
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("keeps a saved review role's high effort on delegated continuations", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = codexCatalog();
+    const chosen = yield* chooseQuotaDestination(
+      {
+        ...context,
+        providers: [account],
+        executableInstanceIds: new Set([account.instanceId]),
+        selections: [{ instanceId: account.instanceId, model: "gpt-6.3-astra" }],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [account.instanceId]: { driver: account.driver, enabled: true } },
+        },
+      },
+      "delegated",
+      { routingConstraints: { role: "review", capabilityTier: "fast" } },
+    );
+    expect(chosen).toMatchObject({
+      kind: "selected",
+      decision: {
+        role: "review",
+        selection: {
+          instanceId: account.instanceId,
+          model: "gpt-6.3-astra",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      },
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect.each([
   {
     driver: "claudeAgent",

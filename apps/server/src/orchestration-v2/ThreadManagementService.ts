@@ -171,15 +171,6 @@ function autoProfileRequirements(
   };
 }
 
-/**
- * The run whose Auto constraints a new message inherits. With a queue, the latest run can be one
- * that has not started, and nothing it asked for applies yet.
- */
-const followedRunId = (
-  thread: Pick<OrchestrationV2ThreadShell, "activeRunId" | "hasQueuedRuns" | "latestRunId">,
-): RunId | undefined =>
-  thread.activeRunId ?? (thread.hasQueuedRuns ? undefined : (thread.latestRunId ?? undefined));
-
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
 /** A fresh send never joins a running turn, so steer/restart degrades to queue. */
@@ -1391,6 +1382,32 @@ const make = Effect.gen(function* () {
     return binding ? { ...autoRoute, linkedBinding: binding } : autoRoute;
   });
 
+  /**
+   * The executed run whose Auto constraints ordinary inheritance follows. Never returns a queued
+   * or never-started cancelled run, even when it is `latestRunId`.
+   */
+  const followedRunId = Effect.fn("ThreadManagementService.followedRunId")(function* (
+    thread: Pick<
+      OrchestrationV2ThreadShell,
+      "id" | "activeRunId" | "hasQueuedRuns" | "latestRunId" | "latestRunStartedAt" | "status"
+    >,
+  ) {
+    if (thread.activeRunId !== null) return thread.activeRunId;
+    if (
+      thread.latestRunId === null ||
+      (!thread.hasQueuedRuns &&
+        thread.status !== "queued" &&
+        !(thread.status === "cancelled" && thread.latestRunStartedAt == null))
+    ) {
+      return thread.latestRunId ?? undefined;
+    }
+    const { runs } = yield* orchestrator.getThreadRecords(thread.id, ["runs"], {
+      runStatuses: [],
+      includeLatestExecutedRun: true,
+    });
+    return latestExecutedRun(runs)?.id;
+  });
+
   /** The last queued run whose pick a new message waits behind. */
   const queuedPickAhead = Effect.fn("ThreadManagementService.queuedPickAhead")(function* (
     thread: Pick<OrchestrationV2ThreadShell, "id" | "hasQueuedRuns">,
@@ -1618,6 +1635,7 @@ const make = Effect.gen(function* () {
     command: OrchestrationV2ServerCommand,
     requestedAtMs: number,
     observe?: AccountRouting.ObserveAccount,
+    options?: { readonly assumeOwnTurn?: true },
   ): Effect.Effect<OrchestrationV2ServerCommand, Orchestrator.OrchestratorV2Error> => {
     if (Option.isNone(accountRouting)) return Effect.succeed(command);
     const routing = accountRouting.value;
@@ -1646,7 +1664,7 @@ const make = Effect.gen(function* () {
             routingConstraints: yield* readRoutingConstraints(
               command.commandId,
               thread.id,
-              followedRunId(thread),
+              yield* followedRunId(thread),
             ),
             workClass: binding || thread.delegatedFrom ? "delegated" : "interactive",
             ...(cwd ? { cwd } : {}),
@@ -1771,10 +1789,15 @@ const make = Effect.gen(function* () {
         if (started && !restricted) {
           // A steer joins the running turn, whose effort is already set. Only a message that starts
           // its own turn can raise the chat or run on the pick queued before it.
+          const mayNeedOwnTurn =
+            command.type === "message.dispatch" && (hardWork || thread.hasQueuedRuns === true);
           const ownTurn =
-            command.type === "message.dispatch" &&
-            (hardWork || thread.hasQueuedRuns === true) &&
-            (yield* startsOwnTurn(command, thread));
+            mayNeedOwnTurn &&
+            (options?.assumeOwnTurn === true || (yield* startsOwnTurn(command, thread)));
+          const assumedSteerRunId =
+            mayNeedOwnTurn && !ownTurn && thread.activeRunId !== null
+              ? thread.activeRunId
+              : undefined;
           const ahead = ownTurn ? yield* queuedPickAhead(thread) : undefined;
           // The decision this message runs on when it waits for the running turn. With no turn
           // running it can start first, and admission refuses a decision that is not the chat's yet.
@@ -1795,6 +1818,9 @@ const make = Effect.gen(function* () {
             ...command,
             modelSelection: pinnedModelSelection(kept),
             requestedModelSelection: autoRequest,
+            ...(assumedSteerRunId === undefined
+              ? {}
+              : { autoRouteAssumedSteerRunId: assumedSteerRunId }),
           });
           // Admission refuses an Auto message with neither a matching route nor a new decision.
           if (proven && (yield* waitsForLimitedTurn(command, thread))) return stayOn(owner);
@@ -1874,15 +1900,26 @@ const make = Effect.gen(function* () {
               requestedOptions ?? (checked.kind === "reroute" ? undefined : picks);
             const select = (
               constraints: AutoRouteConstraints | undefined,
-              acceptsProfile: (profile: ModelSelection) => boolean = () => true,
+              target?: Pick<ModelSelection, "instanceId"> & { readonly model?: string },
               requiredOptions: ModelSelection["options"] = requestedOptions,
             ) =>
               quotaRouting
                 .select({
                   ...baseDestination,
                   ...(constraints === undefined ? {} : { routingConstraints: constraints }),
+                  ...(target === undefined
+                    ? {}
+                    : {
+                        acceptsAccount: (provider) => provider.instanceId === target.instanceId,
+                        acceptsModel: (provider, model) =>
+                          provider.instanceId === target.instanceId &&
+                          (target.model === undefined || model === target.model),
+                      }),
                   accepts: (provider, profile) =>
-                    baseDestination.accepts(provider, profile) && acceptsProfile(profile),
+                    baseDestination.accepts(provider, profile) &&
+                    (target === undefined ||
+                      (profile.instanceId === target.instanceId &&
+                        (target.model === undefined || profile.model === target.model))),
                   ...(requiredOptions === undefined ? {} : { requiredOptions }),
                 })
                 .pipe(
@@ -1900,10 +1937,7 @@ const make = Effect.gen(function* () {
               recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
             let routingConstraints = raised;
             let rerouted = raised
-              ? yield* select(
-                  raised,
-                  (profile) => !proposed || profile.instanceId === proposed.instanceId,
-                )
+              ? yield* select(raised, proposed ? { instanceId: proposed.instanceId } : undefined)
               : Option.none<AutoRouteDecision>();
             if (Option.isNone(rerouted)) {
               if (stays) return stays;
@@ -1918,12 +1952,9 @@ const make = Effect.gen(function* () {
                       input.threadId,
                       (command.type === "message.dispatch"
                         ? command.automaticContinuationOfRunId
-                        : undefined) ?? followedRunId(thread),
+                        : undefined) ?? (yield* followedRunId(thread)),
                     ));
-              const onProfile = (target: ModelSelection | undefined) => (profile: ModelSelection) =>
-                !target ||
-                (profile.instanceId === target.instanceId && profile.model === target.model);
-              rerouted = yield* select(routingConstraints, onProfile(proposed), keptOptions);
+              rerouted = yield* select(routingConstraints, proposed, keptOptions);
               // Only the choice itself shows whether Auto stays with the provider of the picks.
               if (
                 checked.kind === "reroute" &&
@@ -1933,7 +1964,7 @@ const make = Effect.gen(function* () {
                 rerouted.value.driver === (route?.driver ?? checked.driver)
               ) {
                 const { selection: chosen } = rerouted.value;
-                const kept = yield* select(routingConstraints, onProfile(chosen), picks);
+                const kept = yield* select(routingConstraints, chosen, picks);
                 if (Option.isSome(kept)) rerouted = kept;
               }
             }
@@ -1952,6 +1983,9 @@ const make = Effect.gen(function* () {
                   : {}),
                 autoRoute,
                 ...(previousRunId === null ? {} : { autoRoutePreviousRunId: previousRunId }),
+                ...(assumedSteerRunId === undefined
+                  ? {}
+                  : { autoRouteAssumedSteerRunId: assumedSteerRunId }),
               };
             }
           }
@@ -2150,33 +2184,44 @@ const make = Effect.gen(function* () {
     recorder: Parameters<ThreadManagementServiceShape["dispatch"]>[1],
     requestedAtMs: number,
   ) {
-    const observations: Parameters<typeof boundedCandidates>[0] = [];
-    const observe: AccountRouting.ObserveAccount = (instance, reason) => {
-      observations.push({ id: evidenceKey(instance), reason });
-    };
-    const command = yield* routeDispatchAccount(
-      yield* withSenderDemand(sent),
-      requestedAtMs,
-      recorder ? observe : undefined,
-    );
-    if (recorder) {
-      const instance =
-        command.type === "message.dispatch" ? command.modelSelection?.instanceId : undefined;
-      const selected = instance ? evidenceKey(instance) : null;
-      yield* recorder.route(selected, boundedCandidates(observations, selected));
+    const withDemand = yield* withSenderDemand(sent);
+    for (let retry = 0; ; retry += 1) {
+      const observations: Parameters<typeof boundedCandidates>[0] = [];
+      const observe: AccountRouting.ObserveAccount = (instance, reason) => {
+        observations.push({ id: evidenceKey(instance), reason });
+      };
+      const command = yield* routeDispatchAccount(
+        withDemand,
+        requestedAtMs,
+        recorder ? observe : undefined,
+        retry >= 2 ? { assumeOwnTurn: true } : undefined,
+      );
+      if (recorder) {
+        const instance =
+          command.type === "message.dispatch" ? command.modelSelection?.instanceId : undefined;
+        const selected = instance ? evidenceKey(instance) : null;
+        yield* recorder.route(selected, boundedCandidates(observations, selected));
+      }
+      if (
+        (command.type === "message.dispatch" || command.type === "delegated_task.request") &&
+        command.modelSelection?.quotaAwareAuto &&
+        (yield* hasReceipt(command.commandId))
+      ) {
+        return yield* orchestrator.dispatch(command);
+      }
+      yield* ensureCommandTranscripts(command);
+      yield* assertDispatchTargetEnabled(command);
+      const outcome = yield* Effect.result(orchestrator.dispatch(command));
+      if (Result.isFailure(outcome)) {
+        if (outcome.failure._tag === "OrchestratorAutoRouteDeliveryChangedError" && retry < 2) {
+          continue;
+        }
+        return yield* outcome.failure;
+      }
+      const result = outcome.success;
+      if (recorder && result.replayed !== true) yield* recorder.committed(result.storedEvents);
+      return result;
     }
-    if (
-      (command.type === "message.dispatch" || command.type === "delegated_task.request") &&
-      command.modelSelection?.quotaAwareAuto &&
-      (yield* hasReceipt(command.commandId))
-    ) {
-      return yield* orchestrator.dispatch(command);
-    }
-    yield* ensureCommandTranscripts(command);
-    yield* assertDispatchTargetEnabled(command);
-    const result = yield* orchestrator.dispatch(command);
-    if (recorder && result.replayed !== true) yield* recorder.committed(result.storedEvents);
-    return result;
   });
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = Effect.fn(

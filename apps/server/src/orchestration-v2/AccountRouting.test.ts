@@ -3177,6 +3177,150 @@ describe("cross-provider launch routing", () => {
     });
   });
 
+  it.each([
+    [primary, second],
+    [second, primary],
+  ] as const)(
+    "uses each Claude account's own frontier effort on cross-provider failover regardless of order (%s, %s)",
+    (firstId, secondId) => {
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const claudeAccount = (
+        id: ProviderInstanceId,
+        efforts: ReadonlyArray<string>,
+        usedPercent: number,
+      ): ServerProvider => {
+        const base = fallbackProvider(id, claudeDriver, ["claude-opus-5-5"], claudeReset);
+        return {
+          ...base,
+          auth: { status: "authenticated", funding: "included" },
+          models: base.models.map((entry) => ({
+            ...entry,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select",
+                  options: efforts.map((value) => ({ id: value, label: value })),
+                },
+              ],
+            },
+          })),
+          usageLimits: {
+            ...base.usageLimits!,
+            windows: [{ ...base.usageLimits!.windows[0]!, usedPercent }],
+          },
+        };
+      };
+      const base = input([codexMain, primary]);
+      const route = failoverLimitedLaunch({
+        ...base,
+        selection: { instanceId: codexMain, model: "gpt-6.3-astra" },
+        recheck,
+        routingConstraints: { capabilityTier: "frontier" },
+        providers: [
+          astraAccount(codexMain, true),
+          claudeAccount(primary, ["high"], 100),
+          claudeAccount(second, ["high", "xhigh"], 20),
+        ],
+        settings: {
+          ...base.settings,
+          providerInstanceFailoverOrder: [codexMain, firstId, secondId],
+        },
+      });
+      assert.deepEqual(route.selection, {
+        instanceId: second,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "xhigh" }],
+      });
+    },
+  );
+
+  it("keeps a sibling account eligible with its own effort when its higher-ranked model is limited", () => {
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const modelWithEfforts = (slug: string, efforts: ReadonlyArray<string>) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Effort",
+            type: "select" as const,
+            options: efforts.map((value) => ({ id: value, label: value })),
+          },
+        ],
+      },
+    });
+    const claudeA: ServerProvider = {
+      ...fallbackProvider(primary, claudeDriver, ["claude-opus-5-5"], claudeReset),
+      auth: { status: "authenticated", funding: "included" },
+      models: [modelWithEfforts("claude-opus-5-5", ["medium"])],
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            resetsAt: claudeReset,
+          },
+        ],
+      },
+    };
+    const claudeB: ServerProvider = {
+      ...fallbackProvider(
+        second,
+        claudeDriver,
+        ["claude-opus-5-6", "claude-opus-5-5"],
+        claudeReset,
+      ),
+      auth: { status: "authenticated", funding: "included" },
+      models: [
+        modelWithEfforts("claude-opus-5-6", ["high"]),
+        modelWithEfforts("claude-opus-5-5", ["high"]),
+      ],
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 20,
+            resetsAt: claudeReset,
+          },
+          {
+            id: "opus-5-6",
+            kind: "other",
+            label: "Opus 5.6",
+            scope: { models: ["claude-opus-5-6"] },
+            usedPercent: 100,
+            resetsAt: claudeReset,
+          },
+        ],
+      },
+    };
+    const base = input([codexMain, primary]);
+    const route = failoverLimitedLaunch({
+      ...base,
+      selection: { instanceId: codexMain, model: "gpt-6.3-astra" },
+      recheck,
+      providers: [astraAccount(codexMain, true), claudeA, claudeB],
+      settings: {
+        ...base.settings,
+        providerInstanceFailoverOrder: [codexMain, primary, second],
+      },
+    });
+    assert.deepEqual(route.selection, {
+      instanceId: second,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "high" }],
+    });
+  });
+
   it("keeps all limited accounts in the wait when they advertise different model IDs", () => {
     const base = input([primary, second, codexMain, codexSpare, museMain]);
     const block = usageBlock({

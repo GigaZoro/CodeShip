@@ -98,6 +98,7 @@ interface DestinationOptions {
   readonly declarationTaskId?: NodeId;
   readonly role?: DelegatedTaskRole;
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
+  readonly acceptsModel?: (provider: ServerProvider, model: string) => boolean;
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   readonly routingConstraints?: AutoRouteConstraints | undefined;
@@ -227,6 +228,7 @@ function selectionsForSeat(
   required: NonNullable<ModelSelection["options"]> = [],
   includeTierAlternatives = false,
   effortTier = autoEffortTier(undefined, seat?.role),
+  acceptsModel?: DestinationOptions["acceptsModel"],
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -238,6 +240,7 @@ function selectionsForSeat(
     const base = context.selections.find((s) => s.instanceId === account.instanceId);
     const models = new Map(account.models.map((model) => [model.slug, model]));
     const funded = (slug: string) => {
+      if (acceptsModel && !acceptsModel(account, slug)) return false;
       const model = models.get(slug);
       if (!model) return false;
       if (account.auth.fundingScope !== "workspace")
@@ -658,6 +661,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     options.role ??
     options.linkedSeat?.participant.role ??
     demand.seat?.role ??
+    options.routingConstraints?.role ??
     (workClass === "delegated" ? "general" : undefined);
   const defaults = context.settings.delegatedTaskModelSelections;
   const applyRolePin = (member: ProviderWorkflowParticipant): ProviderWorkflowParticipant => {
@@ -706,6 +710,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     options.requiredOptions,
     statesAutoTier(options.routingConstraints),
     autoEffortTier(options.routingConstraints, role),
+    options.acceptsModel,
   ).filter((selection) => {
     const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
     if (options.accepts && !options.accepts(provider, selection)) return false;

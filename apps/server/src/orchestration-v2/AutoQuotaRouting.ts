@@ -121,6 +121,8 @@ export interface QuotaDestinationRequest {
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
   readonly workflow?: ProviderWorkflowParticipation;
   readonly declarationTaskId?: NodeId;
+  readonly acceptsAccount?: (provider: ServerProvider) => boolean;
+  readonly acceptsModel?: (provider: ServerProvider, model: string) => boolean;
   readonly accepts: (provider: ServerProvider, selection: ModelSelection) => boolean;
 }
 
@@ -245,6 +247,10 @@ export const layer = Layer.effect(
           cwd,
           registered,
           refreshUnavailable: restricted,
+          ...(!seats.length && !input.linkedSeat && input.acceptsAccount
+            ? { acceptsAccount: input.acceptsAccount }
+            : {}),
+          ...(input.acceptsModel ? { acceptsModel: input.acceptsModel } : {}),
           acceptsSelection: restricted
             ? (provider, selection) =>
                 !excludesQuotaVendor(input.routingConstraints, provider.driver, selection.model) &&
