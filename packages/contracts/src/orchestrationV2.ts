@@ -994,10 +994,20 @@ export function isDecidedDelegatedTaskDelivery(
   );
 }
 
+/** Why a finished task's chat could not take its result yet, recorded once refusals last. */
+export const OrchestrationV2CompletionDeliveryHold = Schema.Struct({
+  since: IsoDateTime,
+  /** `null` when the refusal has no reason written for people. */
+  reason: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type OrchestrationV2CompletionDeliveryHold =
+  typeof OrchestrationV2CompletionDeliveryHold.Type;
+
 export const OrchestrationV2DelegatedCompletionDelivery = Schema.Struct({
   generation: PositiveInt,
   messageId: MessageId,
   taskIds: Schema.Array(NodeId),
+  held: Schema.optionalKey(OrchestrationV2CompletionDeliveryHold),
 });
 export type OrchestrationV2DelegatedCompletionDelivery =
   typeof OrchestrationV2DelegatedCompletionDelivery.Type;
@@ -2069,6 +2079,8 @@ export const OrchestrationV2UndeliveredResultSummary = Schema.Struct({
     }),
   ),
   oldestCompletedAt: Schema.optional(Schema.DateTimeUtc),
+  /** Set while the thread keeps refusing to continue with these results. */
+  held: Schema.optional(OrchestrationV2CompletionDeliveryHold),
   items: Schema.Array(OrchestrationV2UndeliveredResultItem),
 });
 export type OrchestrationV2UndeliveredResultSummary =
@@ -5089,6 +5101,16 @@ const OrchestrationV2InternalCommand = Schema.Union([
     observedByRunId: RunId,
     providerInstanceId: ProviderInstanceId,
     resultFingerprint: Schema.String,
+  }),
+  /** Records why a wake keeps being refused, so clients show it and a restart keeps its back-off. */
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.completion-delivery.hold"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    parentRunId: RunId,
+    generation: PositiveInt,
+    messageId: MessageId,
+    ...OrchestrationV2CompletionDeliveryHold.fields,
   }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({

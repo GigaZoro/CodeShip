@@ -1,0 +1,4 @@
+## 2026-12-31 — A chat that cannot take a finished result now says why
+
+- When a chat keeps refusing the result of a finished subagent or command, for example because Auto finds no account for its model, it shows the reason after about half a minute: at the end of the chat, in the sidebar's hover card and in **Background work** on mobile.
+- Such a chat now waits up to five minutes between tries instead of trying every five seconds, and keeps that wait when the server restarts. Changing the chat's model makes it try again at once.
