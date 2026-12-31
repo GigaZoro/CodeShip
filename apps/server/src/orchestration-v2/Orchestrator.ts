@@ -1399,6 +1399,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "run.repo-cap-admit":
     case "delegated_task.completion-delivery.observe":
     case "delegated_task.completion-delivery.observe-disposed":
+    case "delegated_task.completion-delivery.hold":
     case "message.dispatch":
     case "notification.delivery.accept":
     case "prepared-run.release":
@@ -6848,6 +6849,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return observer === null
         ? undefined
         : { runId: observer, at: now, resultFingerprint: fingerprint };
+    },
+  );
+
+  const dispatchCompletionDeliveryHold = Effect.fn("Orchestrator.dispatchCompletionDeliveryHold")(
+    function* (
+      command: Extract<
+        OrchestrationV2InternalCommand,
+        { readonly type: "delegated_task.completion-delivery.hold" }
+      >,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+        runIds: [command.parentRunId],
+      });
+      const parentRun = runs.find((run) => run.id === command.parentRunId);
+      const cohort = parentRun?.delegatedCompletion;
+      const delivery = cohort?.delivery;
+      if (
+        parentRun === undefined ||
+        cohort?.disposition !== "open" ||
+        delivery == null ||
+        delivery.generation !== command.generation ||
+        delivery.messageId !== command.messageId ||
+        delivery.held?.reason === command.reason
+      ) {
+        return;
+      }
+      yield* emit(
+        events,
+        command,
+      )(
+        delegatedCompletionUpdated(
+          parentRun,
+          {
+            ...cohort,
+            delivery: {
+              ...delivery,
+              held: { since: delivery.held?.since ?? command.since, reason: command.reason },
+            },
+          },
+          yield* DateTime.now,
+        ),
+      );
     },
   );
 
@@ -12812,6 +12856,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: "Delegated completion delivery is no longer dispatchable.",
         });
+      }
+      if (delivery.held !== undefined) {
+        const { generation, messageId, taskIds } = delivery;
+        const released = yield* emit(
+          events,
+          command,
+        )(
+          delegatedCompletionUpdated(
+            parentRun,
+            { ...parentRun.delegatedCompletion, delivery: { generation, messageId, taskIds } },
+            yield* DateTime.now,
+          ),
+        );
+        projection = applyToProjection(projection, released);
       }
       const owners = new Map(projection.subagents.map((task) => [task.id, task.demandId]));
       incomingDemand = commonSource(delivery.taskIds.map((id) => owners.get(id))) ?? null;
@@ -24946,6 +25004,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "delegated_task.completion-delivery.observe-disposed":
         yield* dispatchTaskResultObservation(command, events);
         break;
+      case "delegated_task.completion-delivery.hold":
+        yield* dispatchCompletionDeliveryHold(command, events);
+        break;
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
@@ -25200,6 +25261,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // Another reader or a run settlement can overtake a result observation.
               command.type === "delegated_task.completion-delivery.observe" ||
               command.type === "delegated_task.completion-delivery.observe-disposed" ||
+              // The wake was delivered or replaced, or its reason is recorded already.
+              command.type === "delegated_task.completion-delivery.hold" ||
               // Closing a share again, or after it ended, is not an error.
               command.type === "thread.guest-share.close" ||
               command.type === "provider-session.detach-idle" ||
@@ -25529,6 +25592,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    // A refused wake backs off for minutes; a new model or an accepted message can end the refusal.
+    const unblockedThreadIds = new Set(
+      committed.storedEvents.flatMap(({ event }) =>
+        event.type === "thread.model-selection-updated" ||
+        event.type === "thread.provider-switched" ||
+        (event.type === "run.created" &&
+          command.type === "message.dispatch" &&
+          command.delegatedCompletion === undefined)
+          ? [event.threadId]
+          : [],
+      ),
+    );
+    yield* Effect.forEach(unblockedThreadIds, offerDelegatedCompletionDeliveries, {
+      discard: true,
+    }).pipe(mapDispatchError(command));
     if (
       command.type === "notification.delivery.accept" ||
       // A steer restart that settled a wake can reserve the next one for its siblings.

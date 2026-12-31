@@ -389,6 +389,9 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
             {tn(overflow, "+{count} more", "+{count} more")}
           </div>
         ) : null}
+        {undelivered?.heldNote === undefined ? null : (
+          <div className="text-foreground/75">{undelivered.heldNote}</div>
+        )}
       </div>
     </div>
   );

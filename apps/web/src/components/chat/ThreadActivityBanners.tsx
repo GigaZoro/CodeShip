@@ -418,6 +418,7 @@ export function undeliveredResultsNowItem(
     id: `undelivered-results:${input.threadId}`,
     icon: allCommands ? <TerminalIcon /> : <CircleDashedIcon />,
     title: presentation.title,
+    description: presentation.heldNote,
     rows: only
       ? undefined
       : presentation.items.map((item) => (
