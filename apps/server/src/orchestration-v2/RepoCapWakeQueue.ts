@@ -33,6 +33,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   intendedQueuedRun,
   isSupersededResume,
+  oldestQueuedResult,
   pendingWorkspacePreparation,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
@@ -66,11 +67,14 @@ const isHeldByRepoCap = (run: OrchestrationV2Run) => run.queueHeldByRepoCap === 
 
 type HeldMessages = ReadonlyMap<MessageId, OrchestrationV2ConversationMessage>;
 
-// A change to the held line, or one that can free a slot while the line is waiting.
+// A change to the held line, or one that can free a slot or clear an off-cap hold while waiting.
 const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
   if (event.type === "run.created" || event.type === "run.updated") {
     return (
-      isHeldByRepoCap(event.payload) || (waiting && !unfinishedStatuses.has(event.payload.status))
+      isHeldByRepoCap(event.payload) ||
+      (waiting &&
+        (!unfinishedStatuses.has(event.payload.status) ||
+          (event.payload.status === "queued" && event.payload.queueHeld !== true)))
     );
   }
   return (
@@ -129,6 +133,14 @@ export const make = Effect.gen(function* () {
         runId: run.id,
       });
       const runsAfter = yield* threadRuns(run.threadId);
+      const latestAfter = latestExecutedRun(runsAfter);
+      const staleOrder =
+        run.deliversResult === true &&
+        runsAfter.some(
+          (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
+        ) &&
+        oldestQueuedResult(runsAfter, latestAfter)?.id !== run.id;
+      if (staleOrder) yield* due.invalidate;
       const lifted =
         dispatched.repoCapAdmitted === true ||
         runsAfter.some(isActiveRun) ||
@@ -354,7 +366,16 @@ export const make = Effect.gen(function* () {
             !isSupersededResume(candidate, latest),
         )
       ) {
+        stillWaiting = true;
         return true;
+      }
+      const oldestResult = oldestQueuedResult(opened.runs, latest);
+      if (oldestResult !== undefined && oldestResult.id !== result.id) {
+        // An older result on the same chat became eligible after held results were read;
+        // reject this stale selection and immediately reconsider the queue in arrival order.
+        stillWaiting = true;
+        yield* due.invalidate;
+        return false;
       }
       const { projectId } = opened.thread;
       if (isBackingOff(result)) {

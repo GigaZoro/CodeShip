@@ -21,6 +21,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -35,12 +36,15 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
+import { supersededRun } from "./RestartBackgroundNote.ts";
 import { isActiveRun } from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -1259,4 +1263,333 @@ it.effect(
         queued.every((run) => run.queueHeld === true && run.queueHeldByFailure === activeRun.id),
       );
     }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect.each([
+  { label: "after reading held results", hook: "afterResultsRead" as const },
+  { label: "right before admitting the later result", hook: "beforeJudging" as const },
+])(
+  "releasing an older held result $label does not let a later result on the same chat start first",
+  ({ hook }) => {
+    const machine: Machine = {};
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const context = yield* Effect.context<Orchestrator.OrchestratorV2>();
+      const chat = yield* chatWaitingForCommand("release-order");
+      // Older result R2 starts behind a restart hold; newer result R3 sits on the repo-cap line.
+      yield* endCommand(chat);
+      const r2 = yield* runOf(chat);
+      const { queueHeldByRepoCap: _drop, ...r2Base } = r2;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:restart-hold:${r2.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: r2.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...r2Base, queueHeld: true, queueHeldByRestart: true },
+          },
+        ],
+      });
+      yield* TestClock.adjust("1 millis");
+      yield* offerProviderResult(chat);
+      const r3 = yield* runOf(chat);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:cap-hold:${r3.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: r3.id,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...r3,
+              queueHeld: true,
+              queueHeldByRepoCap: true,
+              queueHeldByRestart: undefined,
+            },
+          },
+        ],
+      });
+
+      const releaseOlder = orchestrator.resumeQueuedRuns.pipe(
+        Effect.provideContext(context),
+        Effect.orDie,
+      );
+      if (hook === "afterResultsRead") {
+        machine.afterResultsRead = releaseOlder;
+      } else {
+        machine.beforeJudging = { threadId: chat, run: releaseOlder };
+      }
+
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      const afterFirstSweep = (yield* orchestrator.getThreadProjection(chat)).runs;
+      assert.equal(afterFirstSweep.find((run) => run.id === r3.id)?.status, "queued");
+      // Even a direct run.repo-cap-admit for R3 under the dispatch lock must reject the stale
+      // selection while older eligible R2 is queued ahead of it.
+      if (afterFirstSweep.find((run) => run.id === r2.id)?.status === "queued") {
+        yield* orchestrator.dispatch({
+          type: "run.repo-cap-admit",
+          commandId: CommandId.make(`command:direct-stale-admit:${r3.id}`),
+          threadId: chat,
+          runId: r3.id,
+        });
+        const afterDirectAdmit = (yield* orchestrator.getThreadProjection(chat)).runs;
+        assert.equal(afterDirectAdmit.find((run) => run.id === r3.id)?.status, "queued");
+        // For afterResultsRead, the invalidated queue re-sweeps on sweep() without manual
+        // invalidation. For beforeJudging, resumeQueuedRuns ran after openThread read runs, so
+        // its run.updated event triggers queueChanged in live runtime.
+        if (hook === "afterResultsRead") {
+          yield* queue.sweep;
+        } else {
+          yield* queue.queueChanged;
+        }
+      }
+      const runs = (yield* orchestrator.getThreadProjection(chat)).runs;
+      assert.equal(runs.find((run) => run.id === r2.id)?.status, "starting");
+      assert.equal(runs.find((run) => run.id === r3.id)?.status, "queued");
+    }).pipe(Effect.provide(layerMachine(1, machine)), withIsolatedMachineChecks);
+  },
+);
+
+it.effect(
+  "an unattended wake waits behind a pending restart continuation instead of superseding it",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const now = yield* DateTime.now;
+      const chat = yield* runningChat("pending-restart-continuation");
+      const cutRun = yield* runOf(chat);
+
+      // Cut the running turn as a server restart does, leaving a real pending continuation effect
+      // in the outbox and no queued off-repo-cap result yet.
+      yield* sink.writeWithEffects({
+        commandId: CommandId.make(`command:cut:${cutRun.id}`),
+        events: [
+          {
+            id: EventId.make(`event:cut:${cutRun.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: cutRun.id,
+            occurredAt: now,
+            payload: { ...cutRun, status: "cancelled", startedAt: now, completedAt: now },
+          },
+        ],
+        effects: [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:restart-continue:${cutRun.id}`),
+            threadId: chat,
+            sourceRunId: cutRun.id,
+          }),
+        ],
+      });
+      assert.isTrue(
+        Option.isSome(yield* outbox.get(EffectOutbox.restartContinuationEffectId(cutRun.id))),
+      );
+
+      // Unattended non-person wakes must hold behind the pending continuation instead of starting
+      // and causing supersededRun(cutRun, runs) to abandon it.
+      yield* send(chat, "unattended-server-wake", "server wake");
+      yield* send(chat, "unattended-mcp-wake", "agent queued");
+      const afterDispatch = (yield* orchestrator.getThreadProjection(chat)).runs;
+      assert.isFalse(supersededRun(cutRun, afterDispatch));
+      assert.deepEqual(
+        afterDispatch.slice(1).map((run) => [run.status, run.queueHeld, run.queueHeldByRestart]),
+        [
+          ["queued", true, true],
+          ["queued", true, true],
+        ],
+      );
+
+      // A repo-cap-held unattended send admitted directly under the dispatch lock must also stay
+      // queued rather than overtaking the pending continuation.
+      yield* send(chat, "unattended-cap-wake", "agent at a full machine");
+      const capRun = yield* runOf(chat);
+      assert.equal(capRun.queueHeldByRepoCap, true);
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:cap-admit-pending-restart:${capRun.id}`),
+        threadId: chat,
+        runId: capRun.id,
+      });
+      const afterCapAdmit = (yield* orchestrator.getThreadProjection(chat)).runs;
+      assert.isFalse(supersededRun(cutRun, afterCapAdmit));
+      assert.equal(afterCapAdmit.find((run) => run.id === capRun.id)?.status, "queued");
+
+      // Even if an unheld unattended run is already queued, dequeue (resumeQueuedRuns) must also
+      // place it behind a restart hold instead of starting it ahead of the pending continuation.
+      const unheldRun = afterDispatch[1]!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:unhold-for-dequeue:${unheldRun.id}`),
+            type: "run.updated",
+            threadId: chat,
+            runId: unheldRun.id,
+            occurredAt: now,
+            payload: { ...unheldRun, queueHeld: undefined, queueHeldByRestart: undefined },
+          },
+        ],
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const afterDequeue = (yield* orchestrator.getThreadProjection(chat)).runs;
+      assert.isFalse(supersededRun(cutRun, afterDequeue));
+      assert.equal(afterDequeue.find((run) => run.id === unheldRun.id)?.status, "queued");
+      assert.isTrue(afterDequeue.find((run) => run.id === unheldRun.id)?.queueHeldByRestart);
+
+      // The actual restart continuation is still allowed to start.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:actual-restart-continuation"),
+        threadId: chat,
+        messageId: MessageId.make("message:actual-restart-continuation"),
+        text: "Continue after restart.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        modelSelection,
+        createdBy: "agent",
+        creationSource: "server",
+        restartContinuationOfRunId: cutRun.id,
+      });
+      const afterContinuation = (yield* orchestrator.getThreadProjection(chat)).runs;
+      assert.equal(afterContinuation.at(-1)?.status, "starting");
+      assert.equal(afterContinuation.at(-1)?.restartContinuationOfRunId, cutRun.id);
+
+      // An explicit person message is also still allowed to start ahead of a pending continuation.
+      const personChat = yield* runningChat("person-overrides-pending-restart");
+      const personCut = yield* runOf(personChat);
+      yield* sink.writeWithEffects({
+        commandId: CommandId.make(`command:cut:${personCut.id}`),
+        events: [
+          {
+            id: EventId.make(`event:cut:${personCut.id}`),
+            type: "run.updated",
+            threadId: personChat,
+            runId: personCut.id,
+            occurredAt: now,
+            payload: { ...personCut, status: "cancelled", startedAt: now, completedAt: now },
+          },
+        ],
+        effects: [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:restart-continue:${personCut.id}`),
+            threadId: personChat,
+            sourceRunId: personCut.id,
+          }),
+        ],
+      });
+      yield* send(personChat, "person-starts-now", "person");
+      assert.equal((yield* runOf(personChat)).status, "starting");
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "cancelling an older off-repo-cap hold wakes the remaining repo-cap-held result without manual invalidation",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const chat = yield* runningChat("off-cap-cancel-wake");
+        yield* endTurn(chat);
+        yield* offerProviderResult(chat);
+        const r2 = yield* runOf(chat);
+        const { queueHeldByRepoCap: _drop, ...r2Base } = r2;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:off-cap-barrier:${r2.id}`),
+              type: "run.updated",
+              threadId: chat,
+              runId: r2.id,
+              occurredAt: now,
+              payload: { ...r2Base, queueHeld: true, queueHeldByRestart: true },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 millis");
+        yield* offerProviderResult(chat);
+        const r3 = yield* runOf(chat);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:cap-waiter:${r3.id}`),
+              type: "run.updated",
+              threadId: chat,
+              runId: r3.id,
+              occurredAt: now,
+              payload: {
+                ...r3,
+                queueHeld: true,
+                queueHeldByRepoCap: true,
+                queueHeldByRestart: undefined,
+              },
+            },
+          ],
+        });
+
+        let registeredSweep: Effect.Effect<void> = Effect.void;
+        yield* Layer.build(RepoCapWakeQueue.layer).pipe(
+          Effect.provideService(Scheduler.Scheduler, {
+            register: <E, R>(_name: string, sweep: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const context = yield* Effect.context<R>();
+                registeredSweep = sweep.pipe(Effect.provideContext(context), Effect.orDie);
+              }),
+          }),
+        );
+        // Initial sweep sees only R2 (off-cap barrier) ahead of R3 (repo-cap-held result).
+        yield* registeredSweep;
+        const directQueue = yield* RepoCapWakeQueue.make;
+        yield* directQueue.queueChanged;
+        assert.isTrue(yield* directQueue.isWaiting);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(chat)).runs.find((run) => run.id === r3.id)
+            ?.status,
+          "queued",
+        );
+
+        const afterSequence = yield* sink.latestSequence();
+        // Cancel the older off-cap hold with no manual queueChanged call; the live event stream
+        // must wake the queue and admit R3 automatically.
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:cancel-off-cap:${r2.id}`),
+              type: "run.updated",
+              threadId: chat,
+              runId: r2.id,
+              occurredAt: now,
+              payload: { ...r2Base, status: "cancelled", completedAt: now },
+            },
+          ],
+        });
+
+        const startedR3 = Option.flatten(
+          yield* TestClock.withLive(
+            sink.stream({ afterSequence, threadId: chat, eventType: "run.updated" }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === r3.id &&
+                  event.payload.status === "starting",
+              ),
+              Stream.take(1),
+              Stream.runHead,
+              Effect.timeoutOption("5 seconds"),
+            ),
+          ),
+        );
+        assert.equal(startedR3._tag, "Some");
+        yield* directQueue.queueChanged;
+        assert.isFalse(yield* directQueue.isWaiting);
+      }),
+    ).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
 );
