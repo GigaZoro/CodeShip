@@ -1,8 +1,10 @@
-import { CommandId, type ProjectId, type RunId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2Run,
-  OrchestrationV2ServerCommand,
+import { CommandId, type ProjectId, type RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
+import {
+  isOrchestrationV2TerminalRunStatus,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
@@ -30,9 +32,13 @@ type QueueCommand = Extract<
 
 // Every run the queue holds carries its admission record on each of its own updates, so the one
 // that ends its start (running, waiting, failed, cancelled or cut by a restart) sweeps it too.
+// Terminal runs without `memoryAdmission` also wake the queue so a queued repair can claim the
+// repair slot immediately when a prior repair finishes while memory stays in the reserve.
 const affectsQueue = (event: OrchestrationV2DomainEvent) =>
-  (event.type === "run.created" || event.type === "run.updated") &&
-  event.payload.memoryAdmission !== undefined;
+  (event.type === "run.created" && event.payload.memoryAdmission !== undefined) ||
+  (event.type === "run.updated" &&
+    (event.payload.memoryAdmission !== undefined ||
+      isOrchestrationV2TerminalRunStatus(event.payload.status)));
 
 /**
  * Starts the automatic starts the orchestrator held back (restart, network and usage-limit
@@ -49,8 +55,8 @@ export const make = Effect.gen(function* () {
   // Runs this server already told they wait for memory; a run that stops waiting is told again.
   const told = new Set<RunId>();
   const currentShortage = MemoryAdmission.holdShortage(memory.shortage);
-  /** Whether the command committed; a failure is logged and the next sweep tries again. */
-  const dispatch = (command: QueueCommand) =>
+  /** Whether the wait notification committed; a failure is logged and retried on the next sweep. */
+  const dispatchWait = (command: Extract<QueueCommand, { readonly type: "run.memory-wait" }>) =>
     orchestrator.dispatch(command).pipe(
       Effect.as(true),
       Effect.catchCause((cause) =>
@@ -62,6 +68,58 @@ export const make = Effect.gen(function* () {
         }).pipe(Effect.as(false)),
       ),
     );
+  /** Whether run.memory-admit actually stored an admission update rather than returning empty. */
+  const dispatchAdmit = (command: Extract<QueueCommand, { readonly type: "run.memory-admit" }>) =>
+    orchestrator.dispatch(command).pipe(
+      Effect.map((result) =>
+        result.storedEvents.some(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.runId === command.runId &&
+            event.payload.memoryAdmission?.admittedAt !== undefined,
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("orchestration-v2.memory-admission.dispatch-failed", {
+          threadId: command.threadId,
+          runId: command.runId,
+          commandType: command.type,
+          cause,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+  const repairStillActive = (id: string) =>
+    MemoryAdmission.isActiveRepairThread(
+      (threadId) => projections.getThreadShell(threadId).pipe(NodeSqliteClient.inBackground),
+      ThreadId.make(id),
+    );
+  const admitQueuedRun = Effect.fn("MemoryAdmissionQueue.admitQueuedRun")(function* (
+    run: OrchestrationV2Run,
+    liveShortage: MemoryShortage | null,
+    nowMs: number,
+  ) {
+    const decision = yield* MemoryAdmission.admitRepairMemoryStart({
+      admission: memory,
+      capExemption: run.memoryAdmission?.repair === true ? "incident" : undefined,
+      liveShortage,
+      isStillActive: repairStillActive,
+    });
+    if (!decision.admitted) return false;
+    const { claim } = decision;
+    return yield* Effect.gen(function* () {
+      const committed = yield* dispatchAdmit({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:memory-admit:${run.id}:${nowMs}`),
+        threadId: run.threadId,
+        runId: run.id,
+      });
+      if (claim !== null) {
+        if (committed) yield* claim.bind(run.threadId);
+        else yield* claim.release;
+      }
+      return committed;
+    }).pipe(Effect.onInterrupt(() => (claim === null ? Effect.void : claim.release)));
+  });
   const diskWait = Effect.fn("MemoryAdmissionQueue.diskWait")(function* (
     run: OrchestrationV2Run,
     blocked: Map<ProjectId, string>,
@@ -96,6 +154,17 @@ export const make = Effect.gen(function* () {
     blocked.set(thread.projectId, message);
     return message;
   });
+  const markDiskWait = (run: OrchestrationV2Run, reason: string, nowMs: number) =>
+    run.memoryAdmission?.diskFull
+      ? Effect.void
+      : dispatchWait({
+          type: "run.memory-wait",
+          disk: "wait",
+          commandId: CommandId.make(`command:disk-wait:${run.id}:${nowMs}`),
+          threadId: run.threadId,
+          runId: run.id,
+          shortage: reason,
+        }).pipe(Effect.asVoid);
   const readPage = (offset = 0) =>
     projections.getMemoryAdmissionQueue(offset).pipe(NodeSqliteClient.inBackground);
   const sweepDue = Effect.fn("MemoryAdmissionQueue.sweep")(function* () {
@@ -103,12 +172,15 @@ export const make = Effect.gen(function* () {
     if (yield* due.isIdle(nowMs)) return;
     const readVersion = yield* due.version;
     const first = yield* readPage();
-    const { waiting, admittedStarting } = first;
+    const { waiting, nextRepair = null, admittedStarting } = first;
+    const repairRun =
+      nextRepair ?? waiting.find((run) => run.memoryAdmission?.repair === true) ?? null;
     const waitingIds = new Set(waiting.map((run) => run.id));
+    if (repairRun !== null) waitingIds.add(repairRun.id);
     for (const runId of told) if (!waitingIds.has(runId)) told.delete(runId);
     // A start holds the queue until an update of its own ends it. Setup scripts and resumes can
     // outlast any fixed limit; the provider's start limits, Stop or a restart end one that hangs.
-    if (waiting.length === 0 || admittedStarting) {
+    if ((waiting.length === 0 && repairRun === null) || admittedStarting) {
       yield* due.record(readVersion, Infinity, nowMs);
       return;
     }
@@ -121,26 +193,17 @@ export const make = Effect.gen(function* () {
       const blocked = new Map<ProjectId, string>();
       let page = first;
       while (true) {
-        for (const next of page.waiting) {
+        const candidates =
+          page === first && page.waiting.length === 0 && repairRun !== null
+            ? [repairRun]
+            : page.waiting;
+        for (const next of candidates) {
           const reason = yield* diskWait(next, blocked);
           if (!reason) {
-            yield* dispatch({
-              type: "run.memory-admit",
-              commandId: CommandId.make(`command:memory-admit:${next.id}:${nowMs}`),
-              threadId: next.threadId,
-              runId: next.id,
-            });
+            yield* admitQueuedRun(next, null, nowMs);
             return;
           }
-          if (next.memoryAdmission?.diskFull) continue;
-          yield* dispatch({
-            type: "run.memory-wait",
-            disk: "wait",
-            commandId: CommandId.make(`command:disk-wait:${next.id}:${nowMs}`),
-            threadId: next.threadId,
-            runId: next.id,
-            shortage: reason,
-          });
+          yield* markDiskWait(next, reason, nowMs);
         }
         if (page.nextOffset === undefined) break;
         page = yield* readPage(page.nextOffset);
@@ -149,18 +212,63 @@ export const make = Effect.gen(function* () {
       yield* due.record(readVersion, nowMs + MemoryAdmission.SHORTAGE_RECHECK_MS, nowMs);
       return;
     }
-    for (const run of waiting) {
-      if (told.has(run.id) || run.memoryAdmission?.diskFull) continue;
-      const committed = yield* dispatch({
+    let admittedRepairRunId: RunId | undefined;
+    let effectiveShortage = shortage.shortage;
+    const diskBlockedIds = new Set<RunId>();
+    const waitingRepairs = waiting.filter((run) => run.memoryAdmission?.repair === true);
+    const repairCandidates =
+      waitingRepairs.length > 0 ? waitingRepairs : repairRun !== null ? [repairRun] : [];
+    if (repairCandidates.length > 0) {
+      const blocked = new Map<ProjectId, string>();
+      let eligibleRepair: OrchestrationV2Run | undefined;
+      for (const candidate of repairCandidates) {
+        const reason = yield* diskWait(candidate, blocked);
+        if (!reason) {
+          eligibleRepair = candidate;
+          break;
+        }
+        diskBlockedIds.add(candidate.id);
+        yield* markDiskWait(candidate, reason, nowMs);
+      }
+      if (eligibleRepair !== undefined) {
+        // Never judge a queued repair start against a cached shortage reading: sample memory fresh
+        // so a drop below the hard floor immediately blocks admission.
+        const liveShortage = yield* memory.shortage;
+        if (liveShortage !== null) effectiveShortage = liveShortage;
+        if (yield* admitQueuedRun(eligibleRepair, liveShortage, nowMs)) {
+          if (liveShortage === null) return;
+          admittedRepairRunId = eligibleRepair.id;
+        }
+      }
+    }
+    const toNotify =
+      repairRun !== null && !waiting.some((run) => run.id === repairRun.id)
+        ? [...waiting, repairRun]
+        : waiting;
+    for (const run of toNotify) {
+      if (
+        run.id === admittedRepairRunId ||
+        diskBlockedIds.has(run.id) ||
+        told.has(run.id) ||
+        run.memoryAdmission?.diskFull
+      )
+        continue;
+      const committed = yield* dispatchWait({
         type: "run.memory-wait",
         commandId: CommandId.make(`command:memory-wait:${run.id}:${nowMs}`),
         threadId: run.threadId,
         runId: run.id,
-        shortage: MemoryAdmission.describeMemoryShortage(shortage.shortage),
+        shortage: MemoryAdmission.describeMemoryShortage(effectiveShortage),
       });
       if (committed) told.add(run.id);
     }
-    yield* due.record(readVersion, shortage.readAtMs + MemoryAdmission.SHORTAGE_RECHECK_MS, nowMs);
+    if (admittedRepairRunId === undefined) {
+      yield* due.record(
+        readVersion,
+        shortage.readAtMs + MemoryAdmission.SHORTAGE_RECHECK_MS,
+        nowMs,
+      );
+    }
   });
   // A change during an older read must get its own sweep, even before the next scheduler tick.
   const sweep = permit.withPermit(sweepDue());

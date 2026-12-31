@@ -1,10 +1,12 @@
 import * as NodeOS from "node:os";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   AutomatedStartMemoryGuard,
   MemoryHolder,
   MemoryPressureLevel,
   MemoryShortage,
 } from "@t3tools/contracts/hostMemory";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import * as Context from "effect/Context";
@@ -13,13 +15,20 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { parseVmStat } from "./HostResources.ts";
 
+const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
+// Fixed hard floor below which no automated start may run (not even bounded repair or no-model
+// checks), regardless of adjustable reserve settings.
+const HARD_FLOOR_COMPRESSOR_SHARE = 0.5;
+const HARD_FLOOR_AVAILABLE_BYTES = 512 * MIB;
 
 /** One look at a machine's memory, as raw as its probes gave it; a failed probe leaves its part out. */
 export const MemorySample = Schema.Struct({
@@ -78,12 +87,13 @@ export function memoryShortage(
       return pressing === null ? null : { kind: "pressure", totalBytes, pressure: pressing };
     }
     const compressorBytes = pages.occupiedByCompressor * pages.pageSize;
-    if (compressorBytes / totalBytes < guard.compressorShare && pressing === null) return null;
+    const effectiveShareLimit = Math.min(guard.compressorShare, HARD_FLOOR_COMPRESSOR_SHARE);
+    if (compressorBytes / totalBytes < effectiveShareLimit && pressing === null) return null;
     return {
       kind: "compressor",
       totalBytes,
       compressorBytes,
-      compressorShareLimit: guard.compressorShare,
+      compressorShareLimit: effectiveShareLimit,
       pressure,
     };
   }
@@ -96,10 +106,55 @@ export function memoryShortage(
   }
   if (!Number.isFinite(available) || available < 0) return null;
   const availableBytes = Math.round(available);
-  const reserveBytes = Math.round(guard.reserveGiB * GIB);
-  if (availableBytes >= reserveBytes) return null;
-  return { kind: "available", totalBytes, availableBytes, reserveBytes };
+  const effectiveReserveBytes = Math.max(
+    Math.round(guard.reserveGiB * GIB),
+    HARD_FLOOR_AVAILABLE_BYTES,
+  );
+  if (availableBytes >= effectiveReserveBytes) return null;
+  return { kind: "available", totalBytes, availableBytes, reserveBytes: effectiveReserveBytes };
 }
+
+/**
+ * True when memory has crossed the fixed hard floor below which no automated start may run, not
+ * even repair tasks or run-condition checks. Between the reserve and this floor, bounded repair
+ * work may start while ordinary work waits.
+ */
+export function isBelowMemoryHardFloor(shortage: MemoryShortage): boolean {
+  if (shortage.kind === "pressure") return shortage.pressure === "critical";
+  if (shortage.kind === "compressor") {
+    if (shortage.pressure === "critical") return true;
+    if (!(shortage.totalBytes > 0)) return false;
+    return shortage.compressorBytes / shortage.totalBytes >= HARD_FLOOR_COMPRESSOR_SHARE;
+  }
+  return shortage.availableBytes < HARD_FLOOR_AVAILABLE_BYTES;
+}
+
+/** Canonical classification for bounded repair exemptions (`broken_main` and `incident`). */
+export function isRepairCapExemption(
+  exemption: string | null | undefined,
+): exemption is "broken_main" | "incident" {
+  return exemption === "broken_main" || exemption === "incident";
+}
+
+/** Fail-closed liveness check for a repair thread backed by its shell projection. */
+export const isActiveRepairThread = <E>(
+  getThreadShell: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null, E>,
+  threadId: ThreadId,
+): Effect.Effect<boolean> =>
+  getThreadShell(threadId).pipe(
+    Effect.map(
+      (shell) =>
+        shell !== null &&
+        (shell.activeRunId !== null ||
+          shell.status === "queued" ||
+          shell.status === "preparing" ||
+          shell.status === "starting" ||
+          shell.status === "running" ||
+          shell.status === "waiting"),
+    ),
+    // Fail-closed: retain the repair reservation when thread liveness cannot be proven inactive.
+    Effect.catchCause(() => Effect.succeed(true)),
+  );
 
 const gib = (bytes: number) => `${Number((bytes / GIB).toFixed(1))} GiB`;
 
@@ -188,6 +243,202 @@ export function parseProcessListLargestHolder(
   );
 }
 
+export interface RepairMemoryStartClaim {
+  readonly admitted: boolean;
+  /** Upgrades a healthy-memory start tracker into the exclusive low-memory slot if no other repair is busy. */
+  readonly upgrade?: () => Effect.Effect<boolean>;
+  /** True when another machine-wide repair (excluding this reservation) is starting or active. */
+  readonly isOtherRepairBusy?: Effect.Effect<boolean>;
+  /** Binds this in-flight reservation to a live resource and its liveness check. */
+  readonly bind: <E = never>(
+    resourceId: string,
+    isStillActive?: (resourceId: string) => Effect.Effect<boolean, E>,
+  ) => Effect.Effect<void>;
+  /** Releases an unbound reservation on launch failure or abort (no-op after `bind`). */
+  readonly release: Effect.Effect<void>;
+}
+
+interface RepairMemoryGateState {
+  readonly starting: symbol | null;
+  readonly healthyStarting: ReadonlySet<symbol>;
+  readonly active: ReadonlyMap<string, () => Effect.Effect<boolean>>;
+}
+
+export const makeRepairStartGate = Effect.gen(function* () {
+  const lock = yield* Semaphore.make(1);
+  const stateRef = yield* Ref.make<RepairMemoryGateState>({
+    starting: null,
+    healthyStarting: new Set(),
+    active: new Map(),
+  });
+  const wrapCheck = <E>(
+    resourceId: string,
+    check?: (id: string) => Effect.Effect<boolean, E>,
+  ): (() => Effect.Effect<boolean>) =>
+    check === undefined
+      ? () => Effect.succeed(false)
+      : () =>
+          // Fail-closed: retain the holder when its liveness cannot be proven inactive.
+          check(resourceId).pipe(Effect.catchCause(() => Effect.succeed(true)));
+
+  // Untraced internal helpers: share the enclosing gate operation's span.
+  const pruneActive = Effect.fnUntraced(function* (stopAtFirstActive: boolean) {
+    const entries = [...(yield* Ref.get(stateRef)).active.entries()];
+    if (entries.length === 0) return false;
+    const inactive: Array<readonly [string, () => Effect.Effect<boolean>]> = [];
+    let busy = false;
+    for (const [resourceId, isStillActive] of entries) {
+      const active = yield* isStillActive().pipe(Effect.catchCause(() => Effect.succeed(true)));
+      if (active) {
+        busy = true;
+        if (stopAtFirstActive) break;
+      } else {
+        inactive.push([resourceId, isStillActive]);
+      }
+    }
+    if (inactive.length > 0) {
+      yield* Ref.update(stateRef, (state) => {
+        const next = new Map(state.active);
+        for (const [resourceId, check] of inactive) {
+          if (next.get(resourceId) === check) next.delete(resourceId);
+        }
+        return { ...state, active: next };
+      });
+    }
+    return busy;
+  });
+
+  const holderIsBusy = Effect.fnUntraced(function* (ignoreToken?: symbol) {
+    const state = yield* Ref.get(stateRef);
+    if (state.starting !== null && state.starting !== ignoreToken) return true;
+    for (const token of state.healthyStarting) {
+      if (token !== ignoreToken) return true;
+    }
+    return yield* pruneActive(true);
+  });
+
+  const isRepairBusy = lock.withPermits(1)(holderIsBusy());
+
+  const withoutToken = (tokens: ReadonlySet<symbol>, token: symbol): ReadonlySet<symbol> => {
+    if (!tokens.has(token)) return tokens;
+    const next = new Set(tokens);
+    next.delete(token);
+    return next;
+  };
+
+  const makeClaim = <E>(
+    token: symbol,
+    defaultCheck?: (resourceId: string) => Effect.Effect<boolean, E>,
+  ): RepairMemoryStartClaim => ({
+    admitted: true,
+    upgrade: Effect.fnUntraced(function* () {
+      return yield* lock.withPermits(1)(
+        Effect.gen(function* () {
+          const state = yield* Ref.get(stateRef);
+          if (state.starting === token) return true;
+          if (!state.healthyStarting.has(token)) return false;
+          if (yield* holderIsBusy(token)) return false;
+          yield* Ref.update(stateRef, (current) => {
+            if (current.starting !== null || !current.healthyStarting.has(token)) return current;
+            return {
+              ...current,
+              starting: token,
+              healthyStarting: withoutToken(current.healthyStarting, token),
+            };
+          });
+          return (yield* Ref.get(stateRef)).starting === token;
+        }),
+      );
+    }),
+    isOtherRepairBusy: lock.withPermits(1)(holderIsBusy(token)),
+    bind: <BE = never>(
+      resourceId: string,
+      boundCheck?: (id: string) => Effect.Effect<boolean, BE>,
+    ) => {
+      const wrapped =
+        boundCheck !== undefined
+          ? wrapCheck(resourceId, boundCheck)
+          : wrapCheck(resourceId, defaultCheck);
+      return lock.withPermits(1)(
+        Effect.gen(function* () {
+          yield* pruneActive(false);
+          yield* Ref.update(stateRef, (state) => {
+            const holdsStarting = state.starting === token;
+            const holdsHealthy = state.healthyStarting.has(token);
+            if (!holdsStarting && !holdsHealthy) return state;
+            const nextActive = new Map(state.active);
+            nextActive.set(resourceId, wrapped);
+            return {
+              starting: holdsStarting ? null : state.starting,
+              healthyStarting: withoutToken(state.healthyStarting, token),
+              active: nextActive,
+            };
+          });
+        }),
+      );
+    },
+    release: Ref.update(stateRef, (state) => {
+      const holdsStarting = state.starting === token;
+      const holdsHealthy = state.healthyStarting.has(token);
+      if (!holdsStarting && !holdsHealthy) return state;
+      return {
+        ...state,
+        starting: holdsStarting ? null : state.starting,
+        healthyStarting: withoutToken(state.healthyStarting, token),
+      };
+    }),
+  });
+
+  const trackActiveRepair = Effect.fn("MemoryAdmission.trackActiveRepair")(function* <E = never>(
+    resourceId: string,
+    isStillActive: (id: string) => Effect.Effect<boolean, E>,
+  ) {
+    yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        yield* pruneActive(false);
+        const wrapped = wrapCheck(resourceId, isStillActive);
+        yield* Ref.update(stateRef, (state) => {
+          const next = new Map(state.active);
+          next.set(resourceId, wrapped);
+          return { ...state, active: next };
+        });
+      }),
+    );
+  });
+
+  const trackRepairStart = Effect.fn("MemoryAdmission.trackRepairStart")(function* <
+    E = never,
+  >(input?: { readonly isStillActive?: (resourceId: string) => Effect.Effect<boolean, E> }) {
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const token = Symbol("repair-healthy-start");
+        yield* Ref.update(stateRef, (state) => {
+          const nextHealthy = new Set(state.healthyStarting);
+          nextHealthy.add(token);
+          return { ...state, healthyStarting: nextHealthy };
+        });
+        return makeClaim(token, input?.isStillActive);
+      }),
+    );
+  });
+
+  const claimRepairStart = Effect.fn("MemoryAdmission.claimRepairStart")(function* <
+    E = never,
+  >(input?: { readonly isStillActive?: (resourceId: string) => Effect.Effect<boolean, E> }) {
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        if (yield* holderIsBusy()) {
+          return { admitted: false, bind: () => Effect.void, release: Effect.void };
+        }
+        const token = Symbol("repair-memory-start");
+        yield* Ref.update(stateRef, (state) => ({ ...state, starting: token }));
+        return makeClaim(token, input?.isStillActive);
+      }),
+    );
+  });
+  return { claimRepairStart, trackRepairStart, trackActiveRepair, isRepairBusy };
+});
+
 export class MemoryAdmission extends Context.Service<
   MemoryAdmission,
   {
@@ -204,8 +455,97 @@ export class MemoryAdmission extends Context.Service<
      * be read. Reading it starts a process that takes a second or more on macOS.
      */
     readonly largestHolder: Effect.Effect<MemoryHolder | null>;
+    /**
+     * Claims the single machine-wide concurrent repair slot permitted between the memory reserve
+     * and the hard floor across scheduled, local MCP, and remote MCP starts.
+     */
+    readonly claimRepairStart?: <E = never>(input?: {
+      readonly isStillActive?: (resourceId: string) => Effect.Effect<boolean, E>;
+    }) => Effect.Effect<RepairMemoryStartClaim>;
+    /** Tracks an in-flight repair started under healthy memory so a mid-launch drop into reserve counts it. */
+    readonly trackRepairStart?: <E = never>(input?: {
+      readonly isStillActive?: (resourceId: string) => Effect.Effect<boolean, E>;
+    }) => Effect.Effect<RepairMemoryStartClaim>;
+    /** Registers a repair started under healthy memory so a later drop into reserve counts it. */
+    readonly trackActiveRepair?: <E = never>(
+      resourceId: string,
+      isStillActive: (resourceId: string) => Effect.Effect<boolean, E>,
+    ) => Effect.Effect<void>;
+    /** True while any machine-wide repair reservation is starting or bound to an active resource. */
+    readonly isRepairBusy?: Effect.Effect<boolean>;
   }
 >()("t3/resourceTelemetry/MemoryAdmission") {}
+
+export type RepairMemoryAdmissionDecision =
+  | {
+      readonly admitted: true;
+      readonly claim: RepairMemoryStartClaim | null;
+      readonly shortage: MemoryShortage | null;
+    }
+  | { readonly admitted: false; readonly shortage: MemoryShortage };
+
+/**
+ * Single memory-admission policy across scheduled runs, MCP launches/delegations, and queued
+ * memory admission: tracks healthy repair starts, admits one concurrent repair between reserve
+ * and hard floor, and refuses below the hard floor or when another repair is busy.
+ */
+export const admitRepairMemoryStart = Effect.fn("MemoryAdmission.admitRepairMemoryStart")(
+  function* <E = never>(input: {
+    readonly admission: MemoryAdmission["Service"];
+    readonly capExemption?: string | null | undefined;
+    readonly liveShortage?: MemoryShortage | null | undefined;
+    readonly existingClaim?: RepairMemoryStartClaim | null | undefined;
+    readonly isOtherBusy?: Effect.Effect<boolean> | undefined;
+    readonly isStillActive?: ((resourceId: string) => Effect.Effect<boolean, E>) | undefined;
+  }) {
+    const admitted = (
+      claim: RepairMemoryStartClaim | null,
+      shortage: MemoryShortage | null,
+    ): RepairMemoryAdmissionDecision => ({ admitted: true, claim, shortage });
+    const refused = (shortage: MemoryShortage): RepairMemoryAdmissionDecision => ({
+      admitted: false,
+      shortage,
+    });
+    const shortage =
+      input.liveShortage === undefined ? yield* input.admission.shortage : input.liveShortage;
+    const isRepair = isRepairCapExemption(input.capExemption);
+    if (shortage === null) {
+      if (input.existingClaim?.admitted === true) {
+        return admitted(input.existingClaim, null);
+      }
+      if (isRepair && input.admission.trackRepairStart !== undefined) {
+        const claim = yield* input.admission.trackRepairStart(
+          input.isStillActive === undefined ? undefined : { isStillActive: input.isStillActive },
+        );
+        return admitted(claim, null);
+      }
+      return admitted(null, null);
+    }
+    if (!isRepair || isBelowMemoryHardFloor(shortage)) {
+      return refused(shortage);
+    }
+    if (input.existingClaim?.admitted === true) {
+      if (input.existingClaim.upgrade === undefined) {
+        return admitted(input.existingClaim, shortage);
+      }
+      const otherBusy = input.isOtherBusy === undefined ? false : yield* input.isOtherBusy;
+      if (!otherBusy && (yield* input.existingClaim.upgrade())) {
+        return admitted(input.existingClaim, shortage);
+      }
+      return refused(shortage);
+    }
+    if (input.isOtherBusy !== undefined && (yield* input.isOtherBusy)) {
+      return refused(shortage);
+    }
+    if (input.admission.claimRepairStart === undefined) {
+      return admitted(null, shortage);
+    }
+    const claim = yield* input.admission.claimRepairStart(
+      input.isStillActive === undefined ? undefined : { isStillActive: input.isStillActive },
+    );
+    return claim.admitted ? admitted(claim, shortage) : refused(shortage);
+  },
+);
 
 const make = Effect.fn("makeMemoryAdmission")(function* (
   sampleHere: Effect.Effect<MemorySample>,
@@ -226,6 +566,8 @@ const make = Effect.fn("makeMemoryAdmission")(function* (
     const taken = yield* sample;
     return taken === null ? null : memoryShortage(taken, current.value);
   });
+  const { claimRepairStart, trackRepairStart, trackActiveRepair, isRepairBusy } =
+    yield* makeRepairStartGate;
   return MemoryAdmission.of({
     shortage: judge(sampleHere).pipe(Effect.withSpan("MemoryAdmission.shortage")),
     shortageOn: Effect.fn("MemoryAdmission.shortageOn")(function* (runNode) {
@@ -243,6 +585,10 @@ const make = Effect.fn("makeMemoryAdmission")(function* (
       );
     }),
     largestHolder: largestHolderHere.pipe(Effect.withSpan("MemoryAdmission.largestHolder")),
+    claimRepairStart,
+    trackRepairStart,
+    trackActiveRepair,
+    isRepairBusy,
   });
 });
 
@@ -348,13 +694,19 @@ export const layerTest = (
   shortage: MemoryShortage | null = null,
   holder: MemoryHolder | null = null,
 ) =>
-  Layer.succeed(
+  Layer.effect(
     MemoryAdmission,
-    MemoryAdmission.of({
-      shortage: Effect.succeed(shortage),
-      shortageOn: Effect.fn("MemoryAdmission.shortageOn")(function* () {
-        return shortage;
-      }),
-      largestHolder: Effect.succeed(holder),
+    Effect.gen(function* () {
+      const { claimRepairStart, trackRepairStart, trackActiveRepair, isRepairBusy } =
+        yield* makeRepairStartGate;
+      return MemoryAdmission.of({
+        shortage: Effect.succeed(shortage),
+        shortageOn: Effect.fn("MemoryAdmission.shortageOn")(() => Effect.succeed(shortage)),
+        largestHolder: Effect.succeed(holder),
+        claimRepairStart,
+        trackRepairStart,
+        trackActiveRepair,
+        isRepairBusy,
+      });
     }),
   );

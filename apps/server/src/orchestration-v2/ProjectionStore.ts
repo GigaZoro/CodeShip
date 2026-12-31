@@ -1544,6 +1544,7 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<
     {
       readonly waiting: ReadonlyArray<OrchestrationV2Run>;
+      readonly nextRepair?: OrchestrationV2Run | null;
       readonly admittedStarting: boolean;
       readonly nextOffset?: number | undefined;
     },
@@ -9690,6 +9691,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ORDER BY json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
           LIMIT ${limit} OFFSET ${offset}
         `;
+        const waiting = yield* Effect.forEach(waitingRows, (row) =>
+          decodeRunPayload(row.payload_json),
+        );
+        let nextRepair = waiting.find((run) => run.memoryAdmission?.repair === true) ?? null;
+        // Only query past the page cap when the first page filled without surfacing a queued repair.
+        if (offset === 0 && nextRepair === null && limit > 0 && waitingRows.length >= limit) {
+          const nextRepairRows = yield* sql<PayloadRow>`
+            SELECT payload_json FROM orchestration_v2_projection_runs
+            WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+              AND status IN ('preparing', 'starting')
+              AND json_extract(payload_json, '$.memoryAdmission.waitingSince') IS NOT NULL
+              AND json_extract(payload_json, '$.memoryAdmission.admittedAt') IS NULL
+              AND json_extract(payload_json, '$.memoryAdmission.repair') IN (1, 'true')
+            ORDER BY json_extract(payload_json, '$.memoryAdmission.waitingSince'), requested_at, run_id
+            LIMIT 1
+          `;
+          nextRepair =
+            nextRepairRows[0] === undefined
+              ? null
+              : yield* decodeRunPayload(nextRepairRows[0].payload_json);
+        }
         const admittedRows = yield* sql<{ readonly admitted: number }>`
           SELECT 1 AS admitted FROM orchestration_v2_projection_runs
           WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
@@ -9698,7 +9720,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           LIMIT 1
         `;
         return {
-          waiting: yield* Effect.forEach(waitingRows, (row) => decodeRunPayload(row.payload_json)),
+          waiting,
+          nextRepair,
           admittedStarting: admittedRows.length > 0,
           nextOffset: waitingRows.length === limit ? offset + limit : undefined,
         };

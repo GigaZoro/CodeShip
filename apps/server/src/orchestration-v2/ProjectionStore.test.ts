@@ -3369,10 +3369,71 @@ it.effect("reads the memory admission queue through the recovery index", () =>
       queue.waiting.map((queued) => queued.id),
       [waiting.id],
     );
+    assert.isNull(queue.nextRepair);
     assert.isTrue(queue.admittedStarting);
     const queueStatements = statements.filter((statement) => statement.includes("memoryAdmission"));
     assert.lengthOf(queueStatements, 2);
     for (const statement of queueStatements) {
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${statement}`,
+      );
+      assert.isTrue(
+        plan.some((row) => row.detail.includes("orchestration_v2_projection_runs_recovery_idx")),
+        plan.map((row) => row.detail).join("; "),
+      );
+    }
+
+    // Past the 200-row queue cap, an indexed overflow query surfaces the oldest queued repair.
+    const baseMs = DateTime.toEpochMillis(now);
+    const templateRow = (yield* sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ${waiting.id}
+    `)[0]!;
+    const templatePayload = JSON.parse(templateRow.payload_json) as Record<string, unknown>;
+    for (let i = 0; i < 200; i++) {
+      const waitingSince = DateTime.formatIso(DateTime.makeUnsafe(baseMs + (i + 1) * 10));
+      const overflowRunId = `run:memory-queue:overflow-${i}`;
+      const overflowPayload = JSON.stringify({
+        ...templatePayload,
+        id: overflowRunId,
+        ordinal: i + 3,
+        requestedAt: waitingSince,
+        memoryAdmission: { waitingSince },
+      });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+        VALUES
+          (${overflowRunId}, ${threadId}, ${i + 3}, 'codex', 'preparing', ${waitingSince}, NULL, ${overflowPayload})
+      `;
+    }
+    const repairWaitingSince = DateTime.makeUnsafe(baseMs + 10_000);
+    const repairRun = {
+      ...waiting,
+      id: RunId.make("run:memory-queue:repair-overflow"),
+      ordinal: 205,
+      requestedAt: repairWaitingSince,
+      memoryAdmission: { waitingSince: repairWaitingSince, repair: true as const },
+    };
+    yield* store.apply({
+      id: EventId.make(`memory-queue:${repairRun.id}`),
+      type: "run.updated",
+      threadId,
+      occurredAt: repairWaitingSince,
+      payload: repairRun,
+    });
+
+    const overflowTrace = traceSqlStatements();
+    const overflowQueue = yield* store
+      .getMemoryAdmissionQueue()
+      .pipe(Effect.withTracer(overflowTrace.tracer));
+    assert.lengthOf(overflowQueue.waiting, 200);
+    assert.isFalse(overflowQueue.waiting.some((queued) => queued.id === repairRun.id));
+    assert.equal(overflowQueue.nextRepair?.id, repairRun.id);
+    const overflowStatements = overflowTrace.statements.filter((statement) =>
+      statement.includes("memoryAdmission"),
+    );
+    assert.lengthOf(overflowStatements, 3);
+    for (const statement of overflowStatements) {
       const plan = yield* sql.unsafe<{ readonly detail: string }>(
         `EXPLAIN QUERY PLAN ${statement}`,
       );

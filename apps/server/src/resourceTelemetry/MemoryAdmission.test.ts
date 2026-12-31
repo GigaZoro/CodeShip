@@ -1,17 +1,25 @@
 import * as NodeOS from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { AutomatedStartMemoryGuard } from "@t3tools/contracts/hostMemory";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { parseVmStat } from "./HostResources.ts";
 import {
+  admitRepairMemoryStart,
   describeMemoryShortage,
+  isActiveRepairThread,
+  isBelowMemoryHardFloor,
+  isRepairCapExemption,
+  makeRepairStartGate,
   MemoryAdmission,
   type MemorySample,
   MemorySample as MemorySampleSchema,
@@ -184,6 +192,100 @@ describe("describeMemoryShortage", () => {
       ],
     );
   });
+
+  it("separates the ordinary reserve from the hard floor that blocks even repair work", () => {
+    const panic = memoryShortage(panicSample, defaultGuard)!;
+    const warn = memoryShortage({ ...normalDaySample, pressureLevel: "2" }, defaultGuard)!;
+    const critical = memoryShortage({ ...normalDaySample, pressureLevel: "4" }, defaultGuard)!;
+    const moderateCompressor = {
+      kind: "compressor" as const,
+      totalBytes: TOTAL_24_GIB,
+      compressorBytes: 10 * GIB,
+      compressorShareLimit: 0.35,
+      pressure: "normal" as const,
+    };
+    const atCompressorFloor = {
+      kind: "compressor" as const,
+      totalBytes: TOTAL_24_GIB,
+      compressorBytes: 12 * GIB,
+      compressorShareLimit: 0.35,
+      pressure: "normal" as const,
+    };
+    const pressureWarnOnly = memoryShortage(
+      { ...normalDaySample, vmStat: undefined, pressureLevel: "2" },
+      defaultGuard,
+    )!;
+    const pressureCriticalOnly = memoryShortage(
+      { ...normalDaySample, vmStat: undefined, pressureLevel: "4" },
+      defaultGuard,
+    )!;
+    const linuxBetween = memoryShortage(linuxSample(1024 * 1024), defaultGuard)!;
+    const linuxAtFloor = memoryShortage(linuxSample(512 * 1024), defaultGuard)!;
+    const linuxBelowFloor = memoryShortage(linuxSample(256 * 1024), defaultGuard)!;
+
+    assert.strictEqual(isBelowMemoryHardFloor(warn), false);
+    assert.strictEqual(isBelowMemoryHardFloor(moderateCompressor), false);
+    assert.strictEqual(isBelowMemoryHardFloor(pressureWarnOnly), false);
+    assert.strictEqual(isBelowMemoryHardFloor(linuxBetween), false);
+    assert.strictEqual(isBelowMemoryHardFloor(linuxAtFloor), false);
+
+    assert.strictEqual(isBelowMemoryHardFloor(panic), true);
+    assert.strictEqual(isBelowMemoryHardFloor(atCompressorFloor), true);
+    assert.strictEqual(isBelowMemoryHardFloor(critical), true);
+    assert.strictEqual(isBelowMemoryHardFloor(pressureCriticalOnly), true);
+    assert.strictEqual(isBelowMemoryHardFloor(linuxBelowFloor), true);
+  });
+
+  it("enforces fixed hard-floor thresholds regardless of adjustable reserve settings", () => {
+    const linux384MiB = linuxSample(384 * 1024);
+    for (const reserveGiB of [0.5, 0.25, 0] as const) {
+      const shortage = memoryShortage(linux384MiB, { ...defaultGuard, reserveGiB });
+      assert.strictEqual(shortage?.kind, "available");
+      assert.strictEqual(shortage !== null && isBelowMemoryHardFloor(shortage), true);
+    }
+
+    // 52% of 24 GiB = 817,889 16 KiB pages.
+    const mac52Percent: MemorySample = {
+      ...normalDaySample,
+      vmStat: vmStat({
+        free: 20000,
+        active: 300000,
+        inactive: 280000,
+        speculative: 2000,
+        wired: 235930,
+        fileBacked: 120000,
+        anonymous: 465306,
+        compressor: 817889,
+      }),
+    };
+    for (const compressorShare of [0.4, 0.6, 0.8] as const) {
+      const shortage = memoryShortage(mac52Percent, { ...defaultGuard, compressorShare });
+      assert.strictEqual(shortage?.kind, "compressor");
+      assert.strictEqual(shortage !== null && isBelowMemoryHardFloor(shortage), true);
+    }
+
+    // Adjustable compressor share still works below the fixed 50% hard floor (42% < 45%).
+    const mac42Percent: MemorySample = {
+      ...normalDaySample,
+      vmStat: vmStat({
+        free: 20000,
+        active: 300000,
+        inactive: 280000,
+        speculative: 2000,
+        wired: 235930,
+        fileBacked: 120000,
+        anonymous: 465306,
+        compressor: 660603,
+      }),
+    };
+    assert.strictEqual(
+      memoryShortage(mac42Percent, { ...defaultGuard, compressorShare: 0.45 }),
+      null,
+    );
+    const mac42AtDefault = memoryShortage(mac42Percent, defaultGuard);
+    assert.strictEqual(mac42AtDefault?.kind, "compressor");
+    assert.strictEqual(mac42AtDefault !== null && isBelowMemoryHardFloor(mac42AtDefault), false);
+  });
 });
 
 describe("largest memory holder", () => {
@@ -234,20 +336,45 @@ PID    MEM    COMMAND
 describe("MemoryAdmission", () => {
   it.effect("judges by the machine's own setting", () =>
     Effect.gen(function* () {
-      const shortage = (overrides: Parameters<typeof ServerSettings.layerTest>[0]) =>
+      const moderateSample: MemorySample = {
+        ...normalDaySample,
+        vmStat: vmStat({
+          free: 20000,
+          active: 300000,
+          inactive: 280000,
+          speculative: 2000,
+          wired: 235930,
+          fileBacked: 120000,
+          anonymous: 465306,
+          compressor: 660603, // 42% of 24 GiB: above default 35%, below fixed 50% hard floor.
+        }),
+      };
+      const shortage = (
+        sample: MemorySample,
+        overrides: Parameters<typeof ServerSettings.layerTest>[0],
+      ) =>
         Effect.gen(function* () {
           return yield* (yield* MemoryAdmission).shortage;
         }).pipe(
           Effect.provide(
-            layerFromSample(panicSample).pipe(Layer.provide(ServerSettings.layerTest(overrides))),
+            layerFromSample(sample).pipe(Layer.provide(ServerSettings.layerTest(overrides))),
           ),
         );
-      assert.strictEqual((yield* shortage({}))?.kind, "compressor");
+      assert.strictEqual((yield* shortage(moderateSample, {}))?.kind, "compressor");
       assert.strictEqual(
-        yield* shortage({ automatedStartMemoryGuard: { compressorShare: 0.6 } }),
+        yield* shortage(moderateSample, { automatedStartMemoryGuard: { compressorShare: 0.45 } }),
         null,
       );
-      assert.strictEqual(yield* shortage({ automatedStartMemoryGuard: { enabled: false } }), null);
+      // Fixed 50% hard floor cannot be raised away by a higher compressorShare setting.
+      assert.strictEqual(
+        (yield* shortage(panicSample, { automatedStartMemoryGuard: { compressorShare: 0.6 } }))
+          ?.kind,
+        "compressor",
+      );
+      assert.strictEqual(
+        yield* shortage(panicSample, { automatedStartMemoryGuard: { enabled: false } }),
+        null,
+      );
     }),
   );
 
@@ -266,6 +393,189 @@ describe("MemoryAdmission", () => {
         layerFromSample(normalDaySample).pipe(Layer.provide(ServerSettings.layerTest())),
       ),
     ),
+  );
+
+  it.effect(
+    "repair start gate retains bound holders fail-closed on lookup failures and tracks healthy-memory repairs",
+    () =>
+      Effect.gen(function* () {
+        const gate = yield* makeRepairStartGate;
+        const mode = yield* Ref.make<"active" | "fail" | "die" | "inactive">("active");
+        const check = () =>
+          Ref.get(mode).pipe(
+            Effect.flatMap((state) =>
+              state === "fail"
+                ? Effect.fail("projection offline")
+                : state === "die"
+                  ? Effect.die(new Error("unexpected projection defect"))
+                  : Effect.succeed(state === "active"),
+            ),
+          );
+
+        const claim1 = yield* gate.claimRepairStart({ isStillActive: check });
+        assert.strictEqual(claim1.admitted, true);
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        yield* claim1.bind("thread:repair-1");
+
+        // Typed error on liveness lookup must retain the holder fail-closed.
+        yield* Ref.set(mode, "fail");
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+
+        // Untyped defect on liveness lookup must also retain the holder fail-closed.
+        yield* Ref.set(mode, "die");
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+
+        // Once lookup confirms inactivity, the slot opens again.
+        yield* Ref.set(mode, "inactive");
+        assert.strictEqual(yield* gate.isRepairBusy, false);
+        const claim2 = yield* gate.claimRepairStart();
+        assert.strictEqual(claim2.admitted, true);
+        yield* claim2.release;
+
+        // Healthy-memory repairs tracked via trackActiveRepair keep busy until every tracked repair finishes.
+        const activeA = yield* Ref.make(true);
+        const activeB = yield* Ref.make(true);
+        yield* gate.trackActiveRepair("thread:healthy-a", () => Ref.get(activeA));
+        yield* gate.trackActiveRepair("thread:healthy-b", () => Ref.get(activeB));
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        yield* Ref.set(activeA, false);
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+        yield* Ref.set(activeB, false);
+        assert.strictEqual(yield* gate.isRepairBusy, false);
+        const claim3 = yield* gate.claimRepairStart();
+        assert.strictEqual(claim3.admitted, true);
+        yield* claim3.release;
+
+        // Healthy-memory in-flight start blocks concurrent low-memory claims, excludes only itself in
+        // isOtherRepairBusy, upgrades when solo, and refuses upgrade when another repair is in flight.
+        const healthy1 = yield* gate.trackRepairStart();
+        assert.strictEqual(yield* gate.isRepairBusy, true);
+        assert.strictEqual(yield* healthy1.isOtherRepairBusy!, false);
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+
+        const healthy2 = yield* gate.trackRepairStart();
+        assert.strictEqual(yield* healthy1.isOtherRepairBusy!, true);
+        assert.strictEqual(yield* healthy1.upgrade!(), false);
+        yield* healthy2.release;
+        assert.strictEqual(yield* healthy1.isOtherRepairBusy!, false);
+        assert.strictEqual(yield* healthy1.upgrade!(), true);
+        // Once upgraded to exclusive, another claim is still refused until released.
+        assert.strictEqual((yield* gate.claimRepairStart()).admitted, false);
+        yield* healthy1.release;
+        assert.strictEqual(yield* gate.isRepairBusy, false);
+      }),
+  );
+
+  it.effect(
+    "classifies repair exemptions, checks thread liveness fail-closed, and enforces centralized repair memory admission",
+    () =>
+      Effect.gen(function* () {
+        assert.strictEqual(isRepairCapExemption("broken_main"), true);
+        assert.strictEqual(isRepairCapExemption("incident"), true);
+        assert.strictEqual(isRepairCapExemption("drain"), false);
+        assert.strictEqual(isRepairCapExemption("user_requested"), false);
+        assert.strictEqual(isRepairCapExemption(null), false);
+        assert.strictEqual(isRepairCapExemption(undefined), false);
+
+        const threadId = ThreadId.make("thread:repair-liveness");
+        const shellOf = (
+          status: OrchestrationV2ThreadShell["status"],
+          activeRunId: string | null,
+        ) => ({ status, activeRunId }) as unknown as OrchestrationV2ThreadShell;
+        assert.strictEqual(
+          yield* isActiveRepairThread(() => Effect.succeed(shellOf("running", "run:1")), threadId),
+          true,
+        );
+        assert.strictEqual(
+          yield* isActiveRepairThread(() => Effect.succeed(shellOf("queued", null)), threadId),
+          true,
+        );
+        assert.strictEqual(
+          yield* isActiveRepairThread(() => Effect.succeed(shellOf("completed", null)), threadId),
+          false,
+        );
+        assert.strictEqual(
+          yield* isActiveRepairThread(() => Effect.succeed(null), threadId),
+          false,
+        );
+        assert.strictEqual(
+          yield* isActiveRepairThread(() => Effect.fail("db busy"), threadId),
+          true,
+        );
+        assert.strictEqual(
+          yield* isActiveRepairThread(() => Effect.die(new Error("defect")), threadId),
+          true,
+        );
+
+        const gate = yield* makeRepairStartGate;
+        const reserveShortage = memoryShortage(linuxSample(1024 * 1024), defaultGuard)!;
+        const hardFloorShortage = memoryShortage(linuxSample(256 * 1024), defaultGuard)!;
+        const admission = MemoryAdmission.of({
+          shortage: Effect.succeed(reserveShortage),
+          shortageOn: () => Effect.succeed(reserveShortage),
+          largestHolder: Effect.succeed(null),
+          ...gate,
+        });
+
+        // Ordinary work is admitted when healthy (with no repair claim) and refused in reserve.
+        const healthyOrdinary = yield* admitRepairMemoryStart({
+          admission,
+          liveShortage: null,
+        });
+        if (!healthyOrdinary.admitted) return assert.fail("expected healthy ordinary admission");
+        assert.strictEqual(healthyOrdinary.claim, null);
+        const reserveOrdinary = yield* admitRepairMemoryStart({
+          admission,
+          capExemption: "drain",
+          liveShortage: reserveShortage,
+        });
+        assert.strictEqual(reserveOrdinary.admitted, false);
+
+        // Repair work is refused below the hard floor, admitted once in reserve, and blocks a second.
+        const floorRepair = yield* admitRepairMemoryStart({
+          admission,
+          capExemption: "broken_main",
+          liveShortage: hardFloorShortage,
+        });
+        assert.strictEqual(floorRepair.admitted, false);
+
+        const firstRepair = yield* admitRepairMemoryStart({
+          admission,
+          capExemption: "incident",
+          liveShortage: reserveShortage,
+        });
+        if (!firstRepair.admitted || firstRepair.claim === null) {
+          return assert.fail("expected first reserve repair admission with claim");
+        }
+        const secondRepair = yield* admitRepairMemoryStart({
+          admission,
+          capExemption: "broken_main",
+          liveShortage: reserveShortage,
+        });
+        assert.strictEqual(secondRepair.admitted, false);
+        yield* firstRepair.claim.release;
+
+        // A healthy-tracked repair upgrades cleanly when memory drops into reserve while solo.
+        const healthyRepair = yield* admitRepairMemoryStart({
+          admission,
+          capExemption: "incident",
+          liveShortage: null,
+        });
+        if (!healthyRepair.admitted || healthyRepair.claim === null) {
+          return assert.fail("expected healthy repair admission with claim");
+        }
+        const upgraded = yield* admitRepairMemoryStart({
+          admission,
+          capExemption: "incident",
+          liveShortage: reserveShortage,
+          existingClaim: healthyRepair.claim,
+        });
+        assert.strictEqual(upgraded.admitted, true);
+        yield* healthyRepair.claim.release;
+      }),
   );
 
   it.live("the device host script prints a sample of the machine it runs on", () =>
