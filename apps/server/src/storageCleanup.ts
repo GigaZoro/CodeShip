@@ -488,20 +488,36 @@ interface TaskResultCandidate {
   readonly hasRecordedRead: number;
 }
 
-// A cancel, Stop, archive, deleted thread, removed wake or answered launch failure disposes a
-// delivery by decision, and a Stop or archive also ends a wake already delivered, so those results
-// need no reader. Only a result whose spawning run is gone was dropped undecided; it stays held
-// until a completed parent run reads it.
+// A delivery decided by a cancel, Stop, archive or delete needs no reader, even when its wake was sent.
+// One whose spawning run is gone was dropped undecided, so a completed parent run must still read it.
+// Settling a chat closes the results it already had: it never runs again to finish a read that was
+// cut off, and a reopened chat still has the text. A parked chat does run again, so its results wait.
 const taskRequiresResultCheck = (sql: SqlClient.SqlClient) => sql`
   NOT (
     t.status IN ('completed','failed','cancelled','interrupted')
-    AND EXISTS (
+    AND (EXISTS (
       SELECT 1 FROM orchestration_v2_projection_runs spawner
       WHERE spawner.run_id = t.run_id AND spawner.thread_id = t.thread_id
         AND ((t.completion_delivery_state = 'disposed'
             AND json_extract(t.payload_json, '$.completionDelivery.state') IS 'disposed')
           OR json_extract(spawner.payload_json, '$.delegatedCompletion.disposition') IN ('stopped','disposed'))
-    )
+    ) OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_threads holder
+      WHERE holder.thread_id = t.thread_id
+        AND t.completion_delivery_state IN ('acknowledged','delivered','disposed')
+        AND json_extract(holder.payload_json, '$.settledOverride') = 'settled'
+        AND json_extract(holder.payload_json, '$.settledReason') IS NOT 'parked'
+        AND julianday(json_extract(holder.payload_json, '$.settledAt')) >= julianday(t.completed_at)
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs active
+          WHERE active.thread_id = holder.thread_id
+            AND active.status IN ('preparing','queued','starting','running','waiting')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_effect_outbox effect
+          WHERE effect.thread_id = holder.thread_id AND effect.status IN ('pending','running')
+        )
+    ))
   )
 `;
 

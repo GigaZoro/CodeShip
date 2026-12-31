@@ -5601,6 +5601,147 @@ it.effect.each(
     ),
 );
 
+it.effect.each(["helper", "own command", "command of another chat"] as const)(
+  "a result whose holding chat settled after it finished no longer holds the checkout (%s)",
+  (kind) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerId = ThreadId.make("thread-1");
+        const holderId = kind === "own command" ? ownerId : ThreadId.make("holder");
+        const ownerRun = RunId.make("owner-run");
+        const taskId = NodeId.make("node:delegated-task:settled-holder");
+        const beforeResult = DateTime.formatIso(at(-4 * DAY_MS));
+        const reportedAt = DateTime.formatIso(at(-3 * DAY_MS));
+        const cutAt = DateTime.formatIso(at(-2 * DAY_MS));
+        const settledAt = DateTime.formatIso(at(-DAY_MS));
+        const command = {
+          command: "echo result",
+          cwd: fixture.worktree,
+          logPath: "command.log",
+          timeoutMinutes: 1,
+        };
+        fixture.setThreads([
+          shell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            status: "completed",
+            latestRunId: ownerRun,
+            latestRunCompletedAt: at(-3 * DAY_MS),
+            ...(kind === "helper" && {
+              forkedFrom: { type: "node" as const, nodeId: taskId },
+              lineage: {
+                rootThreadId: holderId,
+                parentThreadId: holderId,
+                relationshipToParent: "subagent" as const,
+              },
+            }),
+          }),
+        ]);
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES ('spawner', ${holderId}, 1, 'test', 'completed', ${beforeResult}, ${reportedAt}, '{}'),
+            ('cut-reader', ${holderId}, 2, 'test', 'interrupted', ${reportedAt}, ${cutAt}, '{}'),
+            (${ownerRun}, ${ownerId}, 3, 'test', 'completed', ${beforeResult}, ${reportedAt},
+              ${JSON.stringify(kind === "helper" ? { delegatedTaskId: taskId } : {})})`;
+        if (kind === "helper") {
+          yield* sql`INSERT INTO orchestration_v2_projection_context_transfers
+            (context_transfer_id, source_thread_id, target_thread_id, target_run_id, type, status, updated_at, payload_json)
+            VALUES ('transfer', ${ownerId}, ${holderId}, 'spawner', 'subagent_result', 'consumed', ${reportedAt},
+              ${JSON.stringify({ sourcePoint: { runId: ownerRun } })})`;
+        }
+        // The checkout is created at the real time, and only later work can concern it.
+        const updatedAt = "2999-01-01T00:00:00.000Z";
+        const result = "Final task result";
+        yield* sql`INSERT INTO orchestration_v2_projection_subagents
+          (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin, status,
+           completed_at, updated_at, payload_json, completion_delivery_state)
+          VALUES (${taskId}, ${holderId}, 'spawner', 'root', 'test', ${kind === "helper" ? ownerId : null},
+            'app_owned', 'completed', ${reportedAt}, ${updatedAt},
+            ${JSON.stringify({
+              result,
+              ...(kind === "helper" ? {} : { command }),
+              completionDelivery: {
+                state: "acknowledged",
+                observedByRunId: "cut-reader",
+                observedAt: cutAt,
+                resultFingerprint: resultFingerprint(result),
+              },
+            })}, 'acknowledged')`;
+        const taskRow = sql`SELECT * FROM orchestration_v2_projection_subagents WHERE subagent_id = ${taskId}`;
+        const recorded = yield* taskRow;
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: ownerId,
+          runId: ownerRun,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const release = fixture.service.runNow.pipe(
+          Effect.map((report) => report.entries.find((row) => row.threadId === ownerId)),
+        );
+        const expectKept = (holder: string) =>
+          Effect.gen(function* () {
+            const entry = yield* release;
+            expect(entry?.outcome, `${holder}: ${entry?.reason}`).toBe("kept");
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+          });
+        const settled = { settledOverride: "settled", settledReason: "agent", settledAt };
+        const recordHolder = (thread: object) => sql`
+          INSERT OR REPLACE INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${holderId}, 'project-1', 'Holder', 'test', 'full-access', 'default', ${beforeResult}, ${settledAt},
+            ${JSON.stringify(thread)})`;
+
+        yield* expectKept("no record of the holder");
+        yield* recordHolder({ settledOverride: null, settledAt: null });
+        yield* expectKept("open");
+        yield* recordHolder({ ...settled, settledOverride: "active" });
+        yield* expectKept("reopened");
+        yield* recordHolder({ ...settled, settledReason: "parked" });
+        yield* expectKept("parked, so it resumes");
+        yield* recordHolder({ ...settled, settledAt: beforeResult });
+        yield* expectKept("settled before the result finished");
+        yield* recordHolder({ ...settled, settledAt: null });
+        yield* expectKept("settled at an unknown time");
+
+        yield* recordHolder(settled);
+        for (const state of ["pending", "claimed", null]) {
+          yield* sql`UPDATE orchestration_v2_projection_subagents
+            SET completion_delivery_state = ${state} WHERE subagent_id = ${taskId}`;
+          yield* expectKept(`settled with a delivery that is ${state}`);
+        }
+        yield* sql`UPDATE orchestration_v2_projection_subagents
+          SET completion_delivery_state = 'acknowledged' WHERE subagent_id = ${taskId}`;
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'queued' WHERE run_id = 'cut-reader'`;
+        yield* expectKept("settled with a queued run");
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'interrupted' WHERE run_id = 'cut-reader'`;
+        yield* sql`INSERT INTO orchestration_v2_effect_outbox ${sql.insert({
+          effect_id: "resume",
+          command_id: "resume",
+          thread_id: holderId,
+          effect_type: "provider-runtime.continue",
+          payload_json: "{}",
+          status: "pending",
+          available_at: cutAt,
+          created_at: cutAt,
+          updated_at: cutAt,
+        })}`;
+        yield* expectKept("settled with a pending effect");
+        yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE effect_id = 'resume'`;
+
+        const entry = yield* release;
+        expect(entry?.outcome, entry?.reason).toBe("removed");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        // A chat that reopens still finds the result and who read it.
+        expect(yield* taskRow).toEqual(recorded);
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
 it.live("releases the bound family only after every member settles and delivers", () =>
   runCleanupTest(
     Effect.gen(function* () {
