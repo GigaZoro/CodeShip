@@ -19,10 +19,11 @@ process.env.T3CODE_MACHINE_IMPLEMENTATION_SLOTS = TEST_MACHINE_SEATS;
 silenceFileWatches();
 beforeEach(({ signal }) => {
   takeSilentWatches();
-  // Vitest aborts it when the test's time is up.
+  // Vitest aborts it when the test's time is up, and also when it stops the whole run.
   signal.addEventListener(
     "abort",
     () => {
+      if (!/TimeoutError$/.test(signal.reason?.name)) return;
       const paths = takeSilentWatches();
       if (paths.length === 0) return;
       // @effect-diagnostics-next-line globalConsole:off -- runs outside any Effect runtime.

@@ -45,9 +45,9 @@ class SilentWatcher extends NodeEvents.EventEmitter {
 }
 
 /**
- * Makes every `node:fs` watch of this process open and report nothing. The OS promises no time for
- * a report, and macOS never reports a change made before its stream has started, so a test that
- * waits for one hangs on a busy machine. This way it hangs on its author's machine too.
+ * Makes every `node:fs` and `node:fs/promises` watch of this process open and report nothing. The OS
+ * promises no time for a report, and macOS never reports a change made before its stream has started,
+ * so a test that waits for one hangs on a busy machine. This way it hangs on its author's machine too.
  */
 export const silenceFileWatches = () => {
   const watch = (path: NodeFS.PathLike) => {
@@ -55,8 +55,20 @@ export const silenceFileWatches = () => {
     NodeFS.statSync(path);
     return new SilentWatcher(String(path));
   };
+  async function* watchPromised(
+    path: NodeFS.PathLike,
+    options?: { readonly signal?: AbortSignal },
+  ) {
+    const watcher = watch(path);
+    try {
+      await NodeEvents.EventEmitter.once(watcher, "close", { signal: options?.signal });
+    } finally {
+      watcher.close();
+    }
+  }
   // An import is read-only; the module object behind it is not.
   Object.assign(process.getBuiltinModule("node:fs"), { watch });
+  Object.assign(process.getBuiltinModule("node:fs/promises"), { watch: watchPromised });
   NodeModule.syncBuiltinESMExports();
 };
 
@@ -87,11 +99,10 @@ export const makeReportedChanges = () => {
           Effect.map(directoryIdentity(fs, directory), (identity) => {
             const watching = { directory: identity, events };
             watches.add(watching);
-            options?.onReady?.();
             return watching;
           }),
           (watching) => Effect.sync(() => watches.delete(watching)),
-        ),
+        ).pipe(Effect.tap(() => Effect.sync(() => options?.onReady?.()))),
       );
   const report = Effect.fnUntraced(function* (event: FileSystem.WatchEvent) {
     const fs = yield* FileSystem.FileSystem;
