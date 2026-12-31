@@ -43,6 +43,7 @@ import {
   automaticAccountEligibility,
   type AutoQuotaCandidateContext,
   listedModel,
+  usageStanding,
 } from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
@@ -604,6 +605,17 @@ type RunsOn = (
   supposedlyFunded?: ReadonlySet<string>,
 ) => readonly ModelSelection[];
 
+/** Why this account cannot take `model` now. Funding counts only when nothing else stops it too. */
+function exclusionReason(
+  context: AutoQuotaCandidateContext,
+  provider: ServerProvider,
+  model: string,
+): AutoRouteExclusion["reason"] {
+  const { kind } = automaticAccountEligibility(provider, { ...context, model });
+  if (kind === "eligible" || kind === "account_unavailable") return "not_eligible";
+  return usageStanding(provider, context, model).limited ? "usage_limited" : kind;
+}
+
 /**
  * The model this request would run on an account it left out: one it could already pay for, else
  * one that only its own funding rules out. Another model's funding would mislead.
@@ -617,7 +629,7 @@ function excludedModel(
   if (funded) return funded.model;
   const blocked = Map.groupBy(
     provider.models.map(({ slug }) => slug),
-    (model) => automaticAccountEligibility(provider, { ...context, model }).kind,
+    (model) => exclusionReason(context, provider, model),
   );
   for (const models of new Set([
     blocked.get("funding_unverified"),
@@ -644,10 +656,14 @@ function routeExclusions(
   for (const provider of context.providers) {
     const drop = drops.get(provider.instanceId);
     if (drop) {
-      const couldRun =
+      const onlyFunding =
         drop.reason !== "metered" ||
-        runsOn(provider, new Set(provider.models.map(({ slug }) => slug))).length > 0;
-      exclusions.push(couldRun ? drop : { ...drop, reason: "not_eligible", fundingSource: "none" });
+        runsOn(provider, new Set(provider.models.map(({ slug }) => slug))).some(
+          ({ model }) => exclusionReason(context, provider, model) === "metered",
+        );
+      exclusions.push(
+        onlyFunding ? drop : { ...drop, reason: "not_eligible", fundingSource: "none" },
+      );
       continue;
     }
     const admitted = routes.get(provider.instanceId);
@@ -659,9 +675,7 @@ function routeExclusions(
     if (limited) {
       reason = "usage_limited";
     } else if (context.executableInstanceIds.has(provider.instanceId) && model !== null) {
-      const admission = automaticAccountEligibility(provider, { ...context, model });
-      if (admission.kind === "funding_unverified" || admission.kind === "metered")
-        reason = admission.kind;
+      reason = exclusionReason(context, provider, model);
     }
     const issue = reason === "funding_unverified" ? fundingIssue(provider.auth, source) : undefined;
     exclusions.push({

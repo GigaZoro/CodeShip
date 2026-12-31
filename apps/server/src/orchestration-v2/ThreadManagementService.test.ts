@@ -454,6 +454,7 @@ it.effect.each([
 /** Rules nothing out, as for an account whose models are unknown. */
 const autoContinuation: AccountRouting.AccountRouting["Service"]["autoContinuation"] = ({
   selection,
+  cachedOnly: _,
   ...ask
 }) => Effect.succeed(AccountRouting.judgeAutoContinuation(undefined, selection, ask));
 
@@ -542,7 +543,7 @@ function claudeAccounts() {
     providers: ReadonlyArray<ServerProvider>,
     fundingForWorkspace?: ProviderRegistry.ProviderRegistry["Service"]["fundingForWorkspace"],
     recordedLimits: AccountRouting.AccountRoutingContext["recordedLimits"] = new Map(),
-    constraints?: AutoRoutingConstraints,
+    constraints?: AutoRoutingConstraints | "unreadable",
     autoWorkspaceModels: NonNullable<
       ProviderRegistry.ProviderRegistry["Service"]["autoWorkspaceModels"]
     > = () => Effect.undefined,
@@ -555,7 +556,10 @@ function claudeAccounts() {
           Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
-            getAutoRoutingConstraints: () => Effect.succeed(constraints),
+            getAutoRoutingConstraints: (threadId) =>
+              constraints === "unreadable"
+                ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+                : Effect.succeed(constraints),
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
@@ -578,9 +582,11 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
   const sonnet = "claude-sonnet-5-5";
   /** A name only its owner should see, as a custom model's can be. */
   const privateModel = "example@example.test";
-  const listed = (model: string | { readonly slug: string; readonly efforts: string[] }) => {
-    const { slug, efforts } =
-      typeof model === "string" ? { slug: model, efforts: ["high", "xhigh"] } : model;
+  const listed = (
+    model: string | { readonly slug: string; readonly efforts: string[]; readonly fast?: boolean },
+  ) => {
+    const { slug, efforts, fast } =
+      typeof model === "string" ? { slug: model, efforts: ["high", "xhigh"], fast: false } : model;
     return {
       slug,
       name: slug,
@@ -593,6 +599,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
             type: "select" as const,
             options: efforts.map((id) => ({ id, label: id })),
           },
+          ...(fast ? [{ id: "fastMode", label: "Fast mode", type: "boolean" as const }] : []),
         ],
       },
     };
@@ -610,10 +617,10 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     readonly usedPercent?: number;
     /** Whether each workspace proves its own funding, which nothing has done yet. */
     readonly unprovenWorkspace?: boolean;
-    readonly constraints?: AutoRoutingConstraints;
+    readonly constraints?: AutoRoutingConstraints | "unreadable";
     /** What the router excluded when it finds no route. */
     readonly exclusions?: ReadonlyArray<AutoRouteExclusion>;
-    /** Whether the chat's folder has a catalog of its own, which only the router reads. */
+    /** Whether the chat's folder has a catalog of its own, which nothing has read yet. */
     readonly unreadFolder?: boolean;
   }) => {
     const { accounts, first, named, settingsLayer, routing } = claudeAccounts();
@@ -639,8 +646,14 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       ...(input.options ? { options: input.options } : {}),
     };
     const asked: Array<AutoQuotaRouting.QuotaDestinationRequest["requestId"]> = [];
-    const folderModels = () =>
-      Effect.sync(() => (asked.length === 0 ? null : input.models.map(listed)));
+    const read = new Set<ProviderInstanceId>();
+    const folderModels: NonNullable<
+      ProviderRegistry.ProviderRegistry["Service"]["autoWorkspaceModels"]
+    > = ({ provider, cachedOnly }) =>
+      Effect.sync(() => {
+        if (cachedOnly !== true) read.add(provider.instanceId);
+        return read.has(provider.instanceId) ? provider.models : null;
+      });
     const offer = (
       request: Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "requiredOptions">,
     ) =>
@@ -1036,31 +1049,68 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     );
   });
 
-  it.effect("a chat whose folder was not read yet sends on the first attempt", () => {
-    const chat = setup({
-      saved: older,
-      options: [...high, { id: "fastMode", value: false }],
-      models: [{ slug: newer, efforts: ["high"] }],
-      proven: true,
-      unreadFolder: true,
+  describe.each([
+    { sender: "a person's message", recovery: false },
+    { sender: "a recovery", recovery: true },
+  ])("$sender to a chat whose folder was not read yet", ({ recovery }) => {
+    const options = [...high, { id: "fastMode", value: false }];
+    const sent = Effect.fnUntraced(function* () {
+      const chat = setup({
+        saved: older,
+        options,
+        models: [{ slug: newer, efforts: ["high"] }],
+        proven: true,
+        unreadFolder: true,
+      });
+      yield* chat.run(
+        send(
+          recovery
+            ? {
+                createdBy: "agent",
+                creationSource: "server",
+                automaticContinuationOfRunId: ownerRunId,
+                modelSelection: {
+                  instanceId: chat.named,
+                  model: older,
+                  options,
+                  quotaAwareAuto: true,
+                },
+              }
+            : byPerson,
+        ),
+      );
+      return chat;
     });
-    return chat.run(
+
+    it.effect("is sent on the first attempt", () =>
       Effect.gen(function* () {
-        yield* send();
+        const chat = yield* sent();
         expect(chat.dispatched).toMatchObject([
           { modelSelection: { instanceId: chat.named, model: newer, options: high } },
         ]);
       }),
     );
+
+    it.effect("asks for one route, whose evidence is the one Auto keeps", () =>
+      Effect.gen(function* () {
+        const chat = yield* sent();
+        expect(chat.asked).toEqual(["command:newer-version"]);
+      }),
+    );
   });
 
   describe("every small catalog, against the one rule Auto follows", () => {
+    /** The efforts of each model; `fast` stands for a fast mode it has too. */
     type Catalog = Readonly<Record<string, ReadonlyArray<string>>>;
     const catalogs: Readonly<Record<string, Catalog>> = {
       "the saved version without the effort": { [older]: ["low"] },
       "a new version on the effort": { [newest]: ["high"] },
       "the saved version without the effort and a new one on it": {
         [older]: ["low"],
+        [newest]: ["high"],
+      },
+      "the saved version with only its fast mode and a new one on the effort": {
+        [older]: ["xhigh", "fast"],
         [newest]: ["high"],
       },
       "a new version on Auto's own effort": { [newer]: ["xhigh"] },
@@ -1099,7 +1149,8 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     const expected = (own: Catalog, peer: Catalog, chat: Chat) => {
       const onPeer = goesOn(peer, chat);
       if (chat.sender === "recovery") return onPeer ? `claude_first ${onPeer}` : "refused";
-      if (chat.proven && own[older]) return `claude_named ${older}${chat.keeps ? " high" : ""}`;
+      if (chat.proven && own[older])
+        return `claude_named ${older}${chat.keeps ? " high false" : ""}`;
       const onOwn = goesOn(own, chat);
       if (onOwn) return `claude_named ${onOwn}`;
       if (onPeer) return `claude_first ${onPeer}`;
@@ -1116,12 +1167,14 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         const models = (name: string) =>
           Object.entries(catalogs[name]!).map(([slug, efforts]) => ({
             slug,
-            efforts: [...efforts],
+            efforts: efforts.filter((effort) => effort !== "fast"),
+            fast: efforts.includes("fast"),
           }));
+        const kept = [...high, { id: "fastMode", value: false }];
         const outcome = (chat: Chat) => {
           const test = setup({
             saved: older,
-            ...(chat.keeps && { options: high }),
+            ...(chat.keeps && { options: kept }),
             models: models(own),
             peerModels: models(peer),
             proven: chat.proven,
@@ -1142,7 +1195,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
             wake,
             agent: asks(test.named, high),
             recovery: {
-              ...asks(test.first, chat.keeps ? high : undefined),
+              ...asks(test.first, chat.keeps ? kept : undefined),
               automaticContinuationOfRunId: ownerRunId,
             },
           }[chat.sender];
@@ -1284,6 +1337,26 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       Effect.gen(function* () {
         yield* pick(modelSelection);
         expect(chat.dispatched).toMatchObject([{ modelSelection }]);
+      }),
+    );
+  });
+
+  it.effect("refuses a pick while the rules of the chat's work cannot be read", () => {
+    const chat = setup({ saved: newer, models: [newer, older], constraints: "unreadable" });
+    return chat.run(
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const error = yield* Effect.flip(
+          threads.checkAutoPick({
+            commandId: CommandId.make("command:pick"),
+            threadId,
+            modelSelection: { instanceId: chat.named, model: older, quotaAwareAuto: true },
+          }),
+        );
+        expect(error).toMatchObject({
+          _tag: "OrchestratorAutoRouteUnavailableError",
+          detail: "Auto could not verify this task's routing requirements. Try again.",
+        });
       }),
     );
   });

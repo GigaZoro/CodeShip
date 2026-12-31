@@ -82,7 +82,6 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -1401,27 +1400,18 @@ const make = Effect.gen(function* () {
     if (thread === null || (thread.activeProviderThreadId === null && thread.latestRunId === null))
       return;
     if (Orchestrator.keepsAutoRoute(thread, pick)) return;
-    const constraints = yield* readRoutingConstraints(
+    const routingConstraints = yield* readRoutingConstraints(
       commandId,
       threadId,
       thread.latestRunId ?? undefined,
-    ).pipe(
-      Effect.tapError((cause) =>
-        Effect.logWarning("Could not check whether Auto can route a picked model", {
-          threadId,
-          cause,
-        }),
-      ),
-      Effect.option,
     );
-    // What cannot be read now refuses nothing: the next message reads it again and says why.
-    if (Option.isNone(constraints)) return;
     const continuation = yield* accountRouting.value.autoContinuation({
       selection: pick,
       projectId: thread.projectId,
       requesterThreadId: threadId,
       cwd: thread.worktreePath,
-      routingConstraints: constraints.value,
+      routingConstraints,
+      cachedOnly: true,
     });
     if (continuation.kind === "refused")
       return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
@@ -1865,14 +1855,16 @@ const make = Effect.gen(function* () {
                 : checked.selection);
           const judge =
             proposed &&
-            routing.autoContinuation({
-              selection: proposed,
-              projectId,
-              cwd,
-              requesterThreadId: input.threadId,
-              ...ask,
-              routingConstraints,
-            });
+            ((cachedOnly: boolean) =>
+              routing.autoContinuation({
+                selection: proposed,
+                projectId,
+                cwd,
+                requesterThreadId: input.threadId,
+                ...ask,
+                routingConstraints,
+                cachedOnly,
+              }));
           const logRefusal = (reason: string, detail: string) =>
             Effect.logWarning("Auto could not continue a started conversation", {
               threadId: input.threadId,
@@ -1881,7 +1873,8 @@ const make = Effect.gen(function* () {
               reason,
               detail,
             });
-          const continuation = judge && (yield* judge);
+          // Only a recovery names its account before anything read what that lists in this folder.
+          const continuation = judge && (yield* judge(recoveryTarget === undefined));
           if (continuation?.kind === "refused") {
             const { reason, detail } = continuation;
             yield* logRefusal(reason, detail);
@@ -1890,44 +1883,34 @@ const make = Effect.gen(function* () {
               detail,
             });
           }
-          const routeWith = (requiredOptions: ModelSelection["options"]) =>
-            selectQuotaRoute(
-              {
-                ...baseDestination,
-                ...(routingConstraints === undefined ? {} : { routingConstraints }),
-                ...(proposed && {
-                  accepts: (provider, profile) =>
-                    baseDestination.accepts(provider, profile) &&
-                    AccountRouting.continuesAutoSelection(provider, proposed, profile, {
-                      requiredOptions,
-                      routingConstraints,
-                    }),
-                }),
-                ...(requiredOptions === undefined ? {} : { requiredOptions }),
-              },
-              (cause) =>
-                proposed && judge
-                  ? // The router can have read a catalog that was unknown before.
-                    Effect.map(judge, (again) =>
-                      again.kind === "refused"
-                        ? again.detail
-                        : ownAccountRefusal(proposed.instanceId, cause),
-                    )
-                  : Effect.succeed(cause.message),
-            );
-          const askedOptions = continuation ? continuation.requiredOptions : requestedOptions;
-          const autoRoute = yield* routeWith(askedOptions).pipe(
-            Effect.catch((error) =>
-              judge === undefined
-                ? Effect.fail(error)
-                : Effect.flatMap(judge, (again) =>
-                    again.kind === "allowed" && !Equal.equals(again.requiredOptions, askedOptions)
-                      ? routeWith(again.requiredOptions)
-                      : Effect.fail(error),
-                  ),
-            ),
-            Effect.tapError(({ detail }) => logRefusal("no_route", detail)),
-          );
+          const requiredOptions = continuation ? continuation.requiredOptions : requestedOptions;
+          const continues =
+            proposed &&
+            AccountRouting.continuesAutoSelection(proposed, {
+              requiredOptions,
+              routingConstraints,
+            });
+          // One selection per command: the first one recorded under its id is the evidence kept.
+          const autoRoute = yield* selectQuotaRoute(
+            {
+              ...baseDestination,
+              ...(routingConstraints === undefined ? {} : { routingConstraints }),
+              ...(continues && {
+                accepts: (provider, profile) =>
+                  baseDestination.accepts(provider, profile) && continues(provider, profile),
+              }),
+              ...(requiredOptions === undefined ? {} : { requiredOptions }),
+            },
+            (cause) =>
+              proposed && judge
+                ? // The router can have read a catalog that was unknown before.
+                  Effect.map(judge(true), (again) =>
+                    again.kind === "refused"
+                      ? again.detail
+                      : ownAccountRefusal(proposed.instanceId, cause),
+                  )
+                : Effect.succeed(cause.message),
+          ).pipe(Effect.tapError(({ detail }) => logRefusal("no_route", detail)));
           return {
             ...command,
             modelSelection: autoRoute.selection,
