@@ -21,6 +21,44 @@ export function isAutomaticCompletionRun(
   );
 }
 
+/**
+ * True for a result wake run, including pre-upgrade completion runs persisted before
+ * `deliversResult` existed when `classifyAutomaticCompletions` is enabled.
+ */
+export function isResultDeliveryRun(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  run: OrchestrationV2Run,
+  classifyAutomaticCompletions = false,
+): boolean {
+  return (
+    run.deliversResult === true ||
+    (classifyAutomaticCompletions && isAutomaticCompletionRun(projection, run))
+  );
+}
+
+/**
+ * True while this chat has an open claimed delegated completion whose wake run has not been
+ * created yet. Pass `ignoreMessageId` when dispatching that delivery's own wake run.
+ */
+export function hasEligiblePendingResultClaim(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  ignoreMessageId?: OrchestrationV2Run["userMessageId"],
+): boolean {
+  return runs.some((run) => {
+    const delivery = run.delegatedCompletion?.delivery;
+    if (
+      run.delegatedCompletion?.disposition !== "open" ||
+      delivery === null ||
+      delivery === undefined ||
+      run.providerThreadId === null ||
+      (ignoreMessageId !== undefined && delivery.messageId === ignoreMessageId)
+    ) {
+      return false;
+    }
+    return !runs.some((wake) => wake.userMessageId === delivery.messageId);
+  });
+}
+
 export function isSupersededResume(run: OrchestrationV2Run, latest: OrchestrationV2Run | null) {
   return (
     run.manualContinuationOfRunId !== undefined && run.manualContinuationOfRunId !== latest?.id
@@ -28,25 +66,40 @@ export function isSupersededResume(run: OrchestrationV2Run, latest: Orchestratio
 }
 
 /**
- * The oldest eligible queued result on a chat in persisted arrival order (`ordinal`, matching
- * SQLite insertion `rowid` on one thread), skipping superseded resumes.
+ * The oldest eligible queued result on a chat in persisted arrival order (`resultArrivalOrder`,
+ * falling back to `ordinal` / `requestedAt` / `id`), skipping superseded resumes.
  */
 export function oldestQueuedResult(
   runs: ReadonlyArray<OrchestrationV2Run>,
   latest: OrchestrationV2Run | null,
+  options?: {
+    readonly messages?: OrchestrationV2ThreadProjection["messages"];
+    readonly classifyAutomaticCompletions?: boolean;
+  },
 ): OrchestrationV2Run | undefined {
   let oldest: OrchestrationV2Run | undefined;
+  const projection =
+    options?.messages === undefined ? undefined : { runs, messages: options.messages };
   for (const run of runs) {
-    if (run.status !== "queued" || run.deliversResult !== true || isSupersededResume(run, latest)) {
+    const isResult =
+      projection === undefined
+        ? run.deliversResult === true
+        : isResultDeliveryRun(projection, run, options?.classifyAutomaticCompletions === true);
+    if (run.status !== "queued" || !isResult || isSupersededResume(run, latest)) {
       continue;
     }
+    const runOrder = run.resultArrivalOrder ?? 0;
+    const oldestOrder = oldest?.resultArrivalOrder ?? 0;
     if (
       oldest === undefined ||
-      run.ordinal < oldest.ordinal ||
-      (run.ordinal === oldest.ordinal &&
-        (DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(oldest.requestedAt) ||
-          (DateTime.toEpochMillis(run.requestedAt) === DateTime.toEpochMillis(oldest.requestedAt) &&
-            run.id < oldest.id)))
+      runOrder < oldestOrder ||
+      (runOrder === oldestOrder &&
+        (run.ordinal < oldest.ordinal ||
+          (run.ordinal === oldest.ordinal &&
+            (DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(oldest.requestedAt) ||
+              (DateTime.toEpochMillis(run.requestedAt) ===
+                DateTime.toEpochMillis(oldest.requestedAt) &&
+                run.id < oldest.id)))))
     ) {
       oldest = run;
     }

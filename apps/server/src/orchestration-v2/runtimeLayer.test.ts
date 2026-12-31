@@ -17658,9 +17658,28 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
           });
         yield* send(0, "Active");
+        const initialRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
         yield* send(1, "Queued before the restart");
         yield* recovery.reconcile("startup");
-        yield* send(2, "First background task completed.", "provider");
+        if (continues) {
+          // With continuation on, the pending restart continuation itself starts the next turn
+          // (an unattended provider wake must not supersede it).
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "server",
+            commandId: CommandId.make(`${threadId}:message:2`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:message:2`),
+            text: "Continue after restart.",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+            restartContinuationOfRunId: initialRun.id,
+          });
+        } else {
+          yield* send(2, "First background task completed.", "provider");
+        }
         yield* send(3, "Background task completed.", "provider");
         yield* send(4, "Continue after the command completed.", "server");
         const queued = yield* orchestrator.getThreadProjection(threadId);

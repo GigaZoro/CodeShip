@@ -9309,7 +9309,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
         AND run.status = 'queued'
         AND json_extract(run.payload_json, '$.queueHeldByRepoCap') IS 1
-        AND json_extract(run.payload_json, '$.deliversResult') IS 1
+        AND (
+          json_extract(run.payload_json, '$.deliversResult') IS 1
+          OR EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_messages AS msg
+            WHERE msg.message_id = json_extract(run.payload_json, '$.userMessageId')
+              AND msg.thread_id = run.thread_id
+              AND json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+          )
+        )
         AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_v2_projection_runs AS active
@@ -9317,18 +9325,84 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND active.status IN ('preparing', 'starting', 'running', 'waiting')
         )`;
 
-    // Results that arrive together share a request time. A row keeps the rowid of its insert, so
-    // only that says which was first.
-    const arrivalOf = (runId: RunId) =>
-      sql`(SELECT rowid FROM orchestration_v2_projection_runs WHERE run_id = ${runId})`;
+    const activeOffRepoCapHoldSql = (threadCol: "run.thread_id" | "claim.thread_id") => {
+      const col = sql.literal(threadCol);
+      return sql`
+      EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs AS barrier
+        WHERE barrier.thread_id = ${col}
+          AND barrier.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          AND barrier.status = 'queued'
+          AND json_extract(barrier.payload_json, '$.queueHeld') IS 1
+          AND COALESCE(json_extract(barrier.payload_json, '$.queueHeldByRepoCap'), 0) IS NOT 1
+          AND (
+            json_extract(barrier.payload_json, '$.manualContinuationOfRunId') IS NULL
+            OR json_extract(barrier.payload_json, '$.manualContinuationOfRunId') = (
+              SELECT latest.run_id FROM orchestration_v2_projection_runs AS latest
+              WHERE latest.thread_id = ${col}
+                AND latest.status IN (
+                  'preparing',
+                  'starting',
+                  'running',
+                  'waiting',
+                  'completed',
+                  'interrupted',
+                  'failed',
+                  'cancelled',
+                  'rolled_back'
+                )
+              ORDER BY latest.ordinal DESC
+              LIMIT 1
+            )
+          )
+      )`;
+    };
+
+    const implementationSeatEligibleSql = (threadCol: "run.thread_id" | "claim.thread_id") => {
+      const col = sql.literal(threadCol);
+      return sql`
+      json_extract(thread.payload_json, '$.interactionMode') IS NOT 'plan'
+      AND COALESCE(json_type(thread.payload_json, '$.reviewAssignment'), 'null') != 'object'
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(thread.payload_json, '$.tags') AS tag
+        WHERE json_type(thread.payload_json, '$.tags') = 'array'
+          AND typeof(tag.value) = 'text'
+          AND lower(trim(tag.value, ${JAVASCRIPT_TRIM_WHITESPACE})) IN ${sql.in(NON_IMPLEMENTATION_TAGS)}
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs AS picked
+        WHERE picked.thread_id = ${col}
+          AND picked.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          AND picked.status = 'queued'
+          AND json_extract(picked.payload_json, '$.repoCapStartedByPerson') IS 1
+      )
+      AND NOT ${activeOffRepoCapHoldSql(threadCol)}`;
+    };
+
+    // Claimed results persist their arrival order when claimed; legacy rows without one sort first
+    // by their SQLite insertion rowid.
+    const resultArrivalOrderOf = (runId: RunId) =>
+      sql`(SELECT COALESCE(json_extract(target.payload_json, '$.resultArrivalOrder'), 0) FROM orchestration_v2_projection_runs AS target WHERE target.run_id = ${runId})`;
+    const arrivalRowidOf = (runId: RunId) =>
+      sql`(SELECT target.rowid FROM orchestration_v2_projection_runs AS target WHERE target.run_id = ${runId})`;
 
     const getHeldResultRuns = Effect.fn("ProjectionStore.getHeldResultRuns")(
       function* (options?: { readonly after?: RunId | undefined; readonly limit?: number }) {
         const after = options?.after;
         const rows = yield* sql<PayloadRow>`
           SELECT run.payload_json ${heldResults}
-            AND run.rowid > ${after === undefined ? sql`0` : arrivalOf(after)}
-          ORDER BY run.rowid
+            ${
+              after === undefined
+                ? sql``
+                : sql`AND (
+                    COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) > ${resultArrivalOrderOf(after)}
+                    OR (
+                      COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) = ${resultArrivalOrderOf(after)}
+                      AND run.rowid > ${arrivalRowidOf(after)}
+                    )
+                  )`
+            }
+          ORDER BY COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0), run.rowid
           LIMIT ${options?.limit ?? REPO_CAP_HELD_RUNS_LIMIT}
         `;
         return yield* Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json));
@@ -9343,25 +9417,59 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly limit: number;
       }) {
         const { before } = options;
+        const excludedJson = encodeIdList(options.excluding);
         const rows = yield* sql<{ readonly threads: number }>`
           SELECT COUNT(*) AS threads FROM (
-            SELECT DISTINCT run.thread_id ${heldResults}
-              AND run.thread_id NOT IN (SELECT value FROM json_each(${encodeIdList(options.excluding)}))
-              ${before === undefined ? sql`` : sql`AND run.rowid < ${arrivalOf(before)}`}
-              AND json_extract(thread.payload_json, '$.interactionMode') IS NOT 'plan'
-              AND COALESCE(json_type(thread.payload_json, '$.reviewAssignment'), 'null') != 'object'
-              AND NOT EXISTS (
-                SELECT 1 FROM json_each(thread.payload_json, '$.tags') AS tag
-                WHERE json_type(thread.payload_json, '$.tags') = 'array'
-                  AND typeof(tag.value) = 'text'
-                  AND lower(trim(tag.value, ${JAVASCRIPT_TRIM_WHITESPACE})) IN ${sql.in(NON_IMPLEMENTATION_TAGS)}
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_runs AS picked
-                WHERE picked.thread_id = run.thread_id
-                  AND picked.status = 'queued'
-                  AND json_extract(picked.payload_json, '$.repoCapStartedByPerson') IS 1
-              )
+            SELECT thread_id FROM (
+              SELECT run.thread_id ${heldResults}
+                AND run.thread_id NOT IN (SELECT value FROM json_each(${excludedJson}))
+                ${
+                  before === undefined
+                    ? sql``
+                    : sql`AND (
+                        COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) < ${resultArrivalOrderOf(before)}
+                        OR (
+                          COALESCE(json_extract(run.payload_json, '$.resultArrivalOrder'), 0) = ${resultArrivalOrderOf(before)}
+                          AND run.rowid < ${arrivalRowidOf(before)}
+                        )
+                      )`
+                }
+                AND ${implementationSeatEligibleSql("run.thread_id")}
+              UNION
+              SELECT claim.thread_id
+              FROM orchestration_v2_projection_runs AS claim
+              JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = claim.thread_id
+              WHERE CASE WHEN json_valid(claim.payload_json)
+                  THEN json_type(claim.payload_json, '$.delegatedCompletion.delivery') = 'object'
+                  ELSE 0 END
+                AND json_extract(claim.payload_json, '$.delegatedCompletion.disposition') = 'open'
+                AND claim.provider_thread_id IS NOT NULL
+                AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+                AND claim.thread_id NOT IN (SELECT value FROM json_each(${excludedJson}))
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS wake
+                  WHERE wake.thread_id = claim.thread_id
+                    AND json_extract(wake.payload_json, '$.userMessageId') =
+                        json_extract(claim.payload_json, '$.delegatedCompletion.delivery.messageId')
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS active
+                  WHERE active.thread_id = claim.thread_id
+                    AND active.status IN ('preparing', 'starting', 'running', 'waiting')
+                )
+                ${
+                  before === undefined
+                    ? sql``
+                    : sql`AND (
+                        COALESCE(json_extract(claim.payload_json, '$.delegatedCompletion.delivery.claimedOrder'), 0) < ${resultArrivalOrderOf(before)}
+                        OR (
+                          COALESCE(json_extract(claim.payload_json, '$.delegatedCompletion.delivery.claimedOrder'), 0) = ${resultArrivalOrderOf(before)}
+                          AND claim.rowid < ${arrivalRowidOf(before)}
+                        )
+                      )`
+                }
+                AND ${implementationSeatEligibleSql("claim.thread_id")}
+            )
             LIMIT ${options.limit}
           )
         `;

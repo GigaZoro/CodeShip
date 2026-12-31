@@ -63,7 +63,12 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
-import { hasConfirmedProviderStart, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  hasConfirmedProviderStart,
+  isResultDeliveryRun,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -508,6 +513,9 @@ export const make = Effect.gen(function* () {
     ProviderTurnStartService.ProviderTurnStartServiceV2,
   );
   const mcpRegistryOption = yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry);
+  const enforcesSeatAdmission = Option.isSome(
+    yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
+  );
   /**
    * Hands a host reattached after a planned update to every run its process is still working on.
    * `preserved` are the threads whose runs were taken over. Any failure ends the process the way a
@@ -1088,21 +1096,30 @@ export const make = Effect.gen(function* () {
         runs.every((run) => run.status === "queued") &&
         heldRuns.some((run) => run.queueWaitingForQuota && !run.queueHeld);
       const turnCut = runs.some((run) => run.status !== "queued");
+      const isResultRun = (run: (typeof heldRuns)[number]) =>
+        isResultDeliveryRun(
+          { runs: projection.runs, messages: queuedMessages },
+          run,
+          enforcesSeatAdmission,
+        );
       const resultBehindCutTurn =
-        (turnCut || requeued) &&
-        heldRuns.some((run) => run.deliversResult === true && run.queueHeld === true);
+        (turnCut || requeued) && heldRuns.some((run) => isResultRun(run) && run.queueHeld === true);
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
+        const runIsResult = isResultRun(run);
         if (!requeued) {
           // Existing holds keep their owner across a restart, minus any obsolete update-drain flag.
           // A result in line for its seat (and any send held alongside it) waits for a cut turn's
           // continuation like an unheld run.
           const inLineBehindCutTurn = resultBehindCutTurn && run.queueHeldByRepoCap === true;
           if ((run.queueHeld === true && !inLineBehindCutTurn) || idleQuotaWait) {
-            if (run.queueHeldByUpdateDrain === true) {
+            if (
+              run.queueHeldByUpdateDrain === true ||
+              (runIsResult && run.deliversResult !== true)
+            ) {
               const { queueHeldByUpdateDrain: _staleDrain, ...withoutDrain } = run;
               events.push({
                 id: yield* allocateEventId(),
@@ -1111,9 +1128,37 @@ export const make = Effect.gen(function* () {
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
-                payload: withoutDrain,
+                payload:
+                  runIsResult && withoutDrain.deliversResult !== true
+                    ? { ...withoutDrain, deliversResult: true as const }
+                    : withoutDrain,
               });
             }
+            continue;
+          }
+          // Pre-upgrade completion runs persisted before `deliversResult` existed still need a
+          // machine seat when no active run was cut, rather than starting outside the seat limit.
+          if (
+            enforcesSeatAdmission &&
+            runIsResult &&
+            run.repoCapStartedByPerson !== true &&
+            runs.every((cut) => cut.status === "queued")
+          ) {
+            const { queueHeldByUpdateDrain: _staleDrain, ...withoutDrain } = run;
+            events.push({
+              id: yield* allocateEventId(),
+              type: "run.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                ...withoutDrain,
+                deliversResult: true as const,
+                queueHeld: true,
+                queueHeldByRepoCap: true,
+              },
+            });
             continue;
           }
           // A run queued solely for update drain when no active run was cut starts right after restart.
@@ -1141,10 +1186,14 @@ export const make = Effect.gen(function* () {
             continue;
         }
         const { queueHeldByRepoCap, queueHeldByUpdateDrain: _staleDrain, ...unowned } = run;
+        const normalized =
+          runIsResult && unowned.deliversResult !== true
+            ? { ...unowned, deliversResult: true as const }
+            : unowned;
         const withoutDrain =
           queueHeldByRepoCap === undefined || resultBehindCutTurn
-            ? unowned
-            : { ...unowned, queueHeldByRepoCap };
+            ? normalized
+            : { ...normalized, queueHeldByRepoCap };
         const {
           queueHeldByRestart: _byRestart,
           queueHeldByFailure: _byFailure,

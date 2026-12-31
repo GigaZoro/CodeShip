@@ -12,6 +12,7 @@ import {
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
 import type {
+  OrchestrationV2AppThread,
   OrchestrationV2LinkedSender,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
@@ -650,6 +651,64 @@ const fallbackOnNonInterrupt = <A, E, R>(
   );
 
 /**
+ * Persisted state captured when the wake queue skipped a thread's held result for a non-barrier
+ * runtime reason (usage limit, mode ceiling, failed setup). Admission re-validates each snapshot
+ * under the machine lock and keeps the thread unexcluded if anything changed or cannot be read.
+ */
+export interface BlockedResultSnapshot {
+  readonly runId: RunId;
+  readonly updatedAt: DateTime.Utc;
+  readonly runtimeMode: OrchestrationV2AppThread["runtimeMode"];
+  readonly worktreePath: string | null;
+  readonly limitRecoveryRunId: RunId | null;
+  readonly queuedSignature: string;
+}
+
+export function blockedResultSnapshotOf(
+  thread: Pick<
+    OrchestrationV2AppThread,
+    "updatedAt" | "runtimeMode" | "worktreePath" | "limitRecovery"
+  >,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  runId: RunId,
+): BlockedResultSnapshot {
+  const queuedSignature = runs
+    .filter((run) => run.status === "queued")
+    .map(
+      (run) =>
+        `${run.id}:${run.queueHeld === true ? 1 : 0}:${run.queueHeldByRepoCap === true ? 1 : 0}:${run.repoCapStartedByPerson === true ? 1 : 0}`,
+    )
+    .join(",");
+  return {
+    runId,
+    updatedAt: thread.updatedAt,
+    runtimeMode: thread.runtimeMode,
+    worktreePath: thread.worktreePath,
+    limitRecoveryRunId: thread.limitRecovery?.runId ?? null,
+    queuedSignature,
+  };
+}
+
+function blockedResultSnapshotMatches(
+  snapshot: BlockedResultSnapshot,
+  thread: Pick<
+    OrchestrationV2AppThread,
+    "updatedAt" | "runtimeMode" | "worktreePath" | "limitRecovery"
+  >,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): boolean {
+  if (runs.some(isActiveRun)) return false;
+  const current = blockedResultSnapshotOf(thread, runs, snapshot.runId);
+  return (
+    DateTime.toEpochMillis(current.updatedAt) === DateTime.toEpochMillis(snapshot.updatedAt) &&
+    current.runtimeMode === snapshot.runtimeMode &&
+    current.worktreePath === snapshot.worktreePath &&
+    current.limitRecoveryRunId === snapshot.limitRecoveryRunId &&
+    current.queuedSignature === snapshot.queuedSignature
+  );
+}
+
+/**
  * Counts local and linked implementation work against the repository cap. A missed
  * probe reuses a peer's last answer only while it is less than ten minutes old.
  */
@@ -660,8 +719,10 @@ export class RepoConcurrencyAdmission extends Context.Service<
     readonly beginDrainRetry?: (taskId: ScheduledTaskId) => Effect.Effect<void>;
     /** Release a precheck that ended without a launch, leaving a capacity retry in place. */
     readonly finishDrainCheck?: (taskId: ScheduledTaskId) => Effect.Effect<void>;
-    /** Threads whose held result cannot start now, so no seat is left for it. Replaces the last set. */
-    readonly setBlockedResults?: (threadIds: ReadonlySet<ThreadId>) => Effect.Effect<void>;
+    /** Threads whose held result cannot start now, validated live under admission. Replaces the last map. */
+    readonly setBlockedResults?: (
+      blocked: ReadonlyMap<ThreadId, BlockedResultSnapshot>,
+    ) => Effect.Effect<void>;
     readonly lastObservedFleetSeats?: Effect.Effect<number | undefined>;
     readonly parkedImplementationSlots?: Effect.Effect<
       NonNullable<OrchestratorMcpMachineCapacity["parkedImplementationSlots"]>
@@ -948,11 +1009,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     pruneDrains(yield* Clock.monotonicTimeNanos);
     if (waitingDrains.has(taskId)) waitingDrains.set(taskId, null);
   });
-  let blockedResults: ReadonlySet<ThreadId> = new Set();
+  let blockedResults: ReadonlyMap<ThreadId, BlockedResultSnapshot> = new Map();
   const setBlockedResults = Effect.fn("RepoConcurrencyAdmission.setBlockedResults")(function* (
-    threadIds: ReadonlySet<ThreadId>,
+    blocked: ReadonlyMap<ThreadId, BlockedResultSnapshot>,
   ) {
-    yield* Effect.sync(() => void (blockedResults = threadIds));
+    yield* Effect.sync(() => void (blockedResults = blocked));
   });
   let machineReservations = 0;
   let lastFleetSeats: number | undefined;
@@ -1692,18 +1753,34 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
   /**
    * The held results a start leaves seats for: all of them, or for a result those that came before
-   * it. Counted under the machine lock, so one that can start only since the queue read its line
-   * still goes first.
+   * it. Counted under the machine lock, re-validating every cached runtime exclusion and failing
+   * closed on read errors so order is never reversed.
    */
   const readResultsAhead = Effect.fnUntraced(function* (
     wakeThreadId: ThreadId | undefined,
     result: RunId | undefined,
   ) {
     if (Option.isNone(projections)) return 0;
+    const store = projections.value;
+    const validatedExclusions: Array<ThreadId> = [];
+    for (const [threadId, snapshot] of blockedResults) {
+      const stillBlocked = yield* fallbackOnNonInterrupt(
+        store
+          .getThreadRecords(threadId, ["runs"])
+          .pipe(
+            Effect.map(({ thread, runs }) => blockedResultSnapshotMatches(snapshot, thread, runs)),
+          ),
+        () => false,
+      );
+      if (stillBlocked) validatedExclusions.push(threadId);
+    }
+    if (result !== undefined && wakeThreadId !== undefined) {
+      validatedExclusions.push(wakeThreadId);
+    }
     return yield* fallbackOnNonInterrupt(
-      projections.value
+      store
         .countThreadsWithHeldResults({
-          excluding: [...blockedResults, ...(wakeThreadId === undefined ? [] : [wakeThreadId])],
+          excluding: validatedExclusions,
           before: result,
           limit: budget.limit,
         })
@@ -1712,7 +1789,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             Effect.logWarning("repo-capacity.held-results-read-failed", { cause }),
           ),
         ),
-      () => 0,
+      // Fail-closed: an unreadable result line preserves order rather than admitting out of turn.
+      () => Math.max(1, budget.limit),
     );
   });
 

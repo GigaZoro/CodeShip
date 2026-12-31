@@ -43,6 +43,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import { supersededRun } from "./RestartBackgroundNote.ts";
 import { isActiveRun } from "./ThreadManagementService.ts";
@@ -100,11 +101,17 @@ interface Machine {
   afterResultsRead?: Effect.Effect<void>;
   /** Runs once, after this chat's line was read and right before it asks for a seat. */
   beforeJudging?: { readonly threadId: ThreadId; readonly run: Effect.Effect<void> };
+  /** Disable the automatic continuation worker to observe claims before wake-run creation. */
+  runContinuationWorker?: boolean;
+  /** Fail `countThreadsWithHeldResults` to verify fail-closed ordering. */
+  failHeldResultsRead?: boolean;
+  /** Reuse a shared database layer to verify persisted order across server restarts. */
+  databaseLayer?: Layer.Layer<SqlClient.SqlClient>;
 }
 
 /** The store, the result worker, the wake queue and the seat count of one machine, all real. */
 const layerMachine = (seats: number, machine: Machine = {}) => {
-  const layerDatabase = SqlitePersistence.layerMemory;
+  const layerDatabase = machine.databaseLayer ?? SqlitePersistence.layerMemory;
   const layerProjections = Layer.effect(
     ProjectionStore.ProjectionStoreV2,
     Effect.map(ProjectionStore.ProjectionStoreV2, (store) => ({
@@ -115,6 +122,12 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
         delete machine.afterResultsRead;
         return store.getHeldResultRuns(options).pipe(Effect.tap(() => afterResultsRead));
       },
+      countThreadsWithHeldResults: (options) =>
+        machine.failHeldResultsRead === true
+          ? Effect.fail(
+              new ProjectionStore.ProjectionStoreSetupError({ cause: "injected read error" }),
+            )
+          : store.countThreadsWithHeldResults(options),
       getMessagesById: (threadId, messageIds) => {
         const { beforeJudging } = machine;
         const messages = store.getMessagesById(threadId, messageIds);
@@ -168,7 +181,11 @@ const layerMachine = (seats: number, machine: Machine = {}) => {
     ProviderReplayHarness.layerWithRegistry(
       { name: "result-wake-admission" },
       ProviderAdapterRegistry.layerFromAdapters([adapter, otherAdapter]),
-      { databaseLayer: layerDatabase, runEffectWorker: false, runContinuationWorker: true },
+      {
+        databaseLayer: layerDatabase,
+        runEffectWorker: false,
+        runContinuationWorker: machine.runContinuationWorker ?? true,
+      },
     ),
     layerProjections,
   ).pipe(Layer.provideMerge(layerAdmission), Layer.provideMerge(UpdateDrain.layer));
@@ -1572,24 +1589,595 @@ it.effect(
           ],
         });
 
-        const startedR3 = Option.flatten(
-          yield* TestClock.withLive(
-            sink.stream({ afterSequence, threadId: chat, eventType: "run.updated" }).pipe(
-              Stream.filter(
-                ({ event }) =>
-                  event.type === "run.updated" &&
-                  event.payload.id === r3.id &&
-                  event.payload.status === "starting",
-              ),
-              Stream.take(1),
-              Stream.runHead,
-              Effect.timeoutOption("5 seconds"),
+        const startedR3 = yield* sink
+          .stream({ afterSequence, threadId: chat, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === r3.id &&
+                event.payload.status === "starting",
             ),
-          ),
-        );
+            Stream.take(1),
+            Stream.runHead,
+          );
         assert.equal(startedR3._tag, "Some");
         yield* directQueue.queueChanged;
         assert.isFalse(yield* directQueue.isWaiting);
       }),
     ).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "cancelling an off-cap result wakes a cap-held ordinary message on the same chat automatically",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const chat = yield* runningChat("off-cap-result-strands-ordinary");
+        yield* endTurn(chat);
+        yield* offerProviderResult(chat);
+        const offCapResult = yield* runOf(chat);
+        const { queueHeldByRepoCap: _drop, ...resultBase } = offCapResult;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:off-cap-result:${offCapResult.id}`),
+              type: "run.updated",
+              threadId: chat,
+              runId: offCapResult.id,
+              occurredAt: now,
+              payload: { ...resultBase, queueHeld: true, queueHeldByRestart: true },
+            },
+          ],
+        });
+        yield* send(chat, "ordinary-behind-off-cap-result", "agent at a full machine");
+        const ordinary = yield* runOf(chat);
+        const { queueHeldByRestart: _clearRestart, ...ordinaryBase } = ordinary;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:cap-ordinary:${ordinary.id}`),
+              type: "run.updated",
+              threadId: chat,
+              runId: ordinary.id,
+              occurredAt: now,
+              payload: { ...ordinaryBase, queueHeld: true, queueHeldByRepoCap: true },
+            },
+          ],
+        });
+
+        let registeredSweep: Effect.Effect<void> = Effect.void;
+        yield* Layer.build(RepoCapWakeQueue.layer).pipe(
+          Effect.provideService(Scheduler.Scheduler, {
+            register: <E, R>(_name: string, sweep: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const context = yield* Effect.context<R>();
+                registeredSweep = sweep.pipe(Effect.provideContext(context), Effect.orDie);
+              }),
+          }),
+        );
+        yield* registeredSweep;
+        const directQueue = yield* RepoCapWakeQueue.make;
+        yield* directQueue.queueChanged;
+        assert.isTrue(yield* directQueue.isWaiting);
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(chat)).runs.find((run) => run.id === ordinary.id)
+            ?.status,
+          "queued",
+        );
+
+        const afterSequence = yield* sink.latestSequence();
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:cancel-off-cap-result:${offCapResult.id}`),
+              type: "run.updated",
+              threadId: chat,
+              runId: offCapResult.id,
+              occurredAt: now,
+              payload: { ...resultBase, status: "cancelled", completedAt: now },
+            },
+          ],
+        });
+        const startedOrdinary = yield* sink
+          .stream({ afterSequence, threadId: chat, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === ordinary.id &&
+                event.payload.status === "starting",
+            ),
+            Stream.take(1),
+            Stream.runHead,
+          );
+        assert.equal(startedOrdinary._tag, "Some");
+      }),
+    ).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "counts claimed results before wake-run creation and preserves claim arrival order across reversed creation and restarts",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const dbContext = yield* Layer.build(SqlitePersistence.layerMemory);
+        const sharedDatabase: Layer.Layer<SqlClient.SqlClient> = Layer.succeedContext(dbContext);
+        const runWithPausedWorker = Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const queue = yield* RepoCapWakeQueue.make;
+
+          const chatA = yield* chatWaitingForCommand("claim-order-a");
+          const chatB = yield* chatWaitingForCommand("claim-order-b");
+          const chatC = yield* chatWaitingForCommand("claim-order-c");
+          // Ordinary held message on chatA before its result arrives.
+          yield* send(chatA, "ordinary-on-chat-a", "agent at a full machine");
+          const ordinaryA = yield* runOf(chatA);
+
+          const completeCommandOnly = (threadId: ThreadId) =>
+            Effect.gen(function* () {
+              const projection = yield* orchestrator.getThreadProjection(threadId);
+              const task = projection.subagents[0]!;
+              yield* orchestrator.dispatch({
+                type: "delegated_task.command.complete",
+                commandId: CommandId.make(`command:complete-paused:${task.id}`),
+                parentThreadId: threadId,
+                taskId: task.id,
+                status: "completed",
+                result: "exit code 0",
+              });
+            });
+
+          // Claim chatA first, then chatB, with the continuation worker paused (no wake runs yet).
+          yield* completeCommandOnly(chatA);
+          yield* completeCommandOnly(chatB);
+
+          const claimA = (yield* orchestrator.getThreadProjection(chatA)).runs[0]
+            ?.delegatedCompletion?.delivery;
+          const claimB = (yield* orchestrator.getThreadProjection(chatB)).runs[0]
+            ?.delegatedCompletion?.delivery;
+          assert.isDefined(claimA?.claimedOrder);
+          assert.isDefined(claimB?.claimedOrder);
+          assert.isBelow(claimA!.claimedOrder!, claimB!.claimedOrder!);
+
+          // Admission must count pending claims before any wake run exists and hold ordinaryA.
+          const decision = yield* admission.check({ projectId, wakeThreadId: chatA });
+          assert.isFalse(decision.allowed);
+          assert.equal(decision.gateFailure, "machine_full");
+          assert.equal(decision.resultsAhead, 1);
+
+          yield* queue.queueChanged;
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(chatA)).runs.find(
+              (run) => run.id === ordinaryA.id,
+            )?.status,
+            "queued",
+          );
+
+          // Create chatB's wake run BEFORE chatA's wake run (reversed creation order).
+          const dispatchWake = (threadId: ThreadId) =>
+            Effect.gen(function* () {
+              const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+              const delivery = parentRun.delegatedCompletion!.delivery!;
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`wake:${delivery.messageId}`),
+                threadId,
+                messageId: delivery.messageId,
+                text: "Command completed.",
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                createdBy: "agent",
+                creationSource: "server",
+                deliversResult: true,
+                delegatedCompletion: {
+                  parentRunId: parentRun.id,
+                  generation: delivery.generation,
+                  taskIds: [...delivery.taskIds],
+                },
+              });
+            });
+
+          yield* dispatchWake(chatB);
+          const wakeB = yield* runOf(chatB);
+          // Chat A's claim still has no wake run, yet chat B must wait behind chat A's older claim.
+          assert.equal(
+            yield* projections.countThreadsWithHeldResults({
+              excluding: [chatB],
+              before: wakeB.id,
+              limit: 4,
+            }),
+            1,
+          );
+          yield* queue.queueChanged;
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(chatB)).runs.find((run) => run.id === wakeB.id)
+              ?.status,
+            "queued",
+          );
+
+          // Now create chatA's wake run (higher rowid than wakeB, lower resultArrivalOrder).
+          yield* dispatchWake(chatA);
+          const wakeA = yield* runOf(chatA);
+          assert.equal(wakeA.resultArrivalOrder, claimA!.claimedOrder);
+          assert.equal(wakeB.resultArrivalOrder, claimB!.claimedOrder);
+          return {
+            chatA,
+            chatB,
+            chatC,
+            wakeAId: wakeA.id,
+            wakeBId: wakeB.id,
+            claimBOrder: claimB!.claimedOrder!,
+          };
+        }).pipe(
+          Effect.provide(
+            layerMachine(1, { runContinuationWorker: false, databaseLayer: sharedDatabase }),
+          ),
+        );
+
+        // Reopen a fresh Orchestrator + RepoCapWakeQueue on the same database (simulated restart):
+        // a new claim on chatC gets a strictly higher claimedOrder, and chatA's older claim still
+        // starts ahead of chatB despite wakeB's smaller rowid.
+        const { chatA, chatB, chatC, wakeAId, wakeBId, claimBOrder } = yield* runWithPausedWorker;
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const queue = yield* RepoCapWakeQueue.make;
+          const taskC = (yield* orchestrator.getThreadProjection(chatC)).subagents[0]!;
+          yield* orchestrator.dispatch({
+            type: "delegated_task.command.complete",
+            commandId: CommandId.make(`command:complete-post-restart:${taskC.id}`),
+            parentThreadId: chatC,
+            taskId: taskC.id,
+            status: "completed",
+            result: "exit code 0",
+          });
+          const claimC = (yield* orchestrator.getThreadProjection(chatC)).runs[0]
+            ?.delegatedCompletion?.delivery;
+          assert.isDefined(claimC?.claimedOrder);
+          assert.isAbove(claimC!.claimedOrder!, claimBOrder);
+
+          const ordered = yield* projections.getHeldResultRuns({ limit: 10 });
+          assert.deepEqual(
+            ordered.map((run) => run.id),
+            [wakeAId, wakeBId],
+          );
+          yield* queue.queueChanged;
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(chatA)).runs.find((run) => run.id === wakeAId)
+              ?.status,
+            "starting",
+          );
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(chatB)).runs.find((run) => run.id === wakeBId)
+              ?.status,
+            "queued",
+          );
+        }).pipe(
+          Effect.provide(
+            layerMachine(1, { runContinuationWorker: false, databaseLayer: sharedDatabase }),
+          ),
+        );
+      }),
+    ).pipe(withIsolatedMachineChecks),
+);
+
+it.effect(
+  "re-validates blocked-chat exclusions live on cross-chat barrier cancellation and fails closed when held-result reads error",
+  () =>
+    Effect.gen(function* () {
+      const machine: Machine = {};
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const sink = yield* EventSink.EventSinkV2;
+        const queue = yield* RepoCapWakeQueue.make;
+        const now = yield* DateTime.now;
+
+        const chatA = yield* runningChat("cross-cancel-a");
+        yield* endTurn(chatA);
+        const chatB = yield* runningChat("cross-cancel-b");
+        yield* endTurn(chatB);
+
+        // Chat A has an off-cap barrier ahead of its older result; Chat B has a newer result.
+        yield* send(chatA, "barrier-a", "person queued");
+        const barrierA = yield* runOf(chatA);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:barrier-a:${barrierA.id}`),
+              type: "run.updated",
+              threadId: chatA,
+              runId: barrierA.id,
+              occurredAt: now,
+              payload: { ...barrierA, queueHeld: true, queueHeldByRestart: true },
+            },
+          ],
+        });
+        yield* offerProviderResult(chatA);
+        const resultA = yield* runOf(chatA);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:cap-a:${resultA.id}`),
+              type: "run.updated",
+              threadId: chatA,
+              runId: resultA.id,
+              occurredAt: now,
+              payload: {
+                ...resultA,
+                queueHeld: true,
+                queueHeldByRepoCap: true,
+                queueHeldByRestart: undefined,
+              },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 millis");
+        yield* offerProviderResult(chatB);
+        const resultB = yield* runOf(chatB);
+
+        // Cancel Chat A's barrier right after Chat A was skipped and right before Chat B asks
+        // for the only machine seat: Chat B must see Chat A unblocked live and yield the seat.
+        machine.beforeJudging = {
+          threadId: chatB,
+          run: sink
+            .write({
+              events: [
+                {
+                  id: EventId.make(`event:cancel-barrier-a:${barrierA.id}`),
+                  type: "run.updated",
+                  threadId: chatA,
+                  runId: barrierA.id,
+                  occurredAt: now,
+                  payload: { ...barrierA, status: "cancelled", completedAt: now },
+                },
+              ],
+            })
+            .pipe(Effect.asVoid, Effect.orDie),
+        };
+        yield* queue.queueChanged;
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(chatB)).runs.find((run) => run.id === resultB.id)
+            ?.status,
+          "queued",
+        );
+
+        // A failing held-results read must fail closed rather than admitting out of turn.
+        machine.failHeldResultsRead = true;
+        const failedRead = yield* admission.check({
+          projectId,
+          wakeThreadId: chatB,
+          resumesResult: resultB.id,
+        });
+        assert.isFalse(failedRead.allowed);
+        assert.equal(failedRead.gateFailure, "machine_full");
+        machine.failHeldResultsRead = false;
+
+        // Next sweep admits Chat A's older result first.
+        yield* queue.queueChanged;
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(chatA)).runs.find((run) => run.id === resultA.id)
+            ?.status,
+          "starting",
+        );
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(chatB)).runs.find((run) => run.id === resultB.id)
+            ?.status,
+          "queued",
+        );
+      }).pipe(Effect.provide(layerMachine(1, machine)));
+    }).pipe(withIsolatedMachineChecks),
+);
+
+it.effect(
+  "protects pending continuations against MCP queue.resume (and replay), first-run routing retries, and buffered provider notifications",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+
+      // Case 1: MCP queue.resume with respectRepoCapHold: true (and its receipt replay) must not
+      // supersede a pending restart continuation.
+      const chatMcp = yield* runningChat("mcp-resume-pending-cont");
+      const r1Mcp = yield* runOf(chatMcp);
+      yield* send(chatMcp, "queued-for-mcp-resume", "agent queued");
+      const qMcp = yield* runOf(chatMcp);
+      yield* sink.writeWithEffects({
+        events: [
+          {
+            id: EventId.make(`event:cut-mcp:${r1Mcp.id}`),
+            type: "run.updated",
+            threadId: chatMcp,
+            runId: r1Mcp.id,
+            occurredAt: now,
+            payload: { ...r1Mcp, status: "cancelled", startedAt: now, completedAt: now },
+          },
+          {
+            id: EventId.make(`event:hold-mcp:${qMcp.id}`),
+            type: "run.updated",
+            threadId: chatMcp,
+            runId: qMcp.id,
+            occurredAt: now,
+            payload: { ...qMcp, queueHeld: true, queueHeldByRestart: true },
+          },
+        ],
+        effects: [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:cont-mcp:${r1Mcp.id}`),
+            threadId: chatMcp,
+            sourceRunId: r1Mcp.id,
+          }),
+        ],
+      });
+      const mcpResumeCommand = {
+        type: "queue.resume" as const,
+        commandId: CommandId.make("command:mcp-resume-pending-cont"),
+        threadId: chatMcp,
+        respectRepoCapHold: true as const,
+      };
+      yield* orchestrator.dispatch(mcpResumeCommand);
+      // Replay the same receipt too.
+      yield* orchestrator.dispatch(mcpResumeCommand);
+      const afterMcp = (yield* orchestrator.getThreadProjection(chatMcp)).runs;
+      assert.equal(afterMcp.find((run) => run.id === qMcp.id)?.status, "queued");
+      assert.isFalse(supersededRun(r1Mcp, afterMcp));
+
+      // Case 2: First failed run (no restartContinuationOfRunId) with a pending workspace routing
+      // retry holds unattended starts until the retry runs.
+      const chatRetry = yield* runningChat("first-failed-routing-retry");
+      const r1Retry = yield* runOf(chatRetry);
+      yield* sink.writeWithEffects({
+        events: [
+          {
+            id: EventId.make(`event:fail-retry:${r1Retry.id}`),
+            type: "run.updated",
+            threadId: chatRetry,
+            runId: r1Retry.id,
+            occurredAt: now,
+            payload: { ...r1Retry, status: "failed", startedAt: now, completedAt: now },
+          },
+        ],
+        effects: [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:routing-retry:${r1Retry.id}`),
+            threadId: chatRetry,
+            sourceRunId: r1Retry.id,
+            processLossCount: 0,
+          }),
+        ],
+      });
+      yield* send(chatRetry, "unattended-behind-routing-retry", "server wake");
+      const afterRetry = (yield* orchestrator.getThreadProjection(chatRetry)).runs;
+      const queuedBehindRetry = afterRetry.at(-1)!;
+      assert.equal(queuedBehindRetry.status, "queued");
+      assert.isTrue(queuedBehindRetry.queueHeldByRestart);
+      assert.isFalse(supersededRun(r1Retry, afterRetry));
+
+      // Case 3: A buffered provider notification waits behind a pending restart continuation,
+      // while a person's start still goes through.
+      const chatNotif = yield* runningChat("buffered-notif-pending-cont");
+      const r1Notif = yield* runOf(chatNotif);
+      yield* sink.writeWithEffects({
+        events: [
+          {
+            id: EventId.make(`event:cut-notif:${r1Notif.id}`),
+            type: "run.updated",
+            threadId: chatNotif,
+            runId: r1Notif.id,
+            occurredAt: now,
+            payload: { ...r1Notif, status: "cancelled", startedAt: now, completedAt: now },
+          },
+        ],
+        effects: [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:cont-notif:${r1Notif.id}`),
+            threadId: chatNotif,
+            sourceRunId: r1Notif.id,
+          }),
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:buffered-notif-behind-cont"),
+        threadId: chatNotif,
+        messageId: MessageId.make("message:buffered-notif-behind-cont"),
+        text: "Background activity updated",
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "updated",
+          summary: "Background activity updated",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "provider",
+      });
+      const afterNotif = (yield* orchestrator.getThreadProjection(chatNotif)).runs;
+      assert.equal(afterNotif.at(-1)?.status, "queued");
+      assert.isTrue(afterNotif.at(-1)?.queueHeldByRestart);
+      assert.isFalse(supersededRun(r1Notif, afterNotif));
+
+      // A person's message still goes through.
+      yield* send(chatNotif, "person-overrides-cont", "person");
+      assert.isTrue((yield* orchestrator.getThreadProjection(chatNotif)).runs.some(isActiveRun));
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
+);
+
+it.effect(
+  "reclassifies pre-upgrade drain-held completion runs before recovery and resumeQueuedRuns so they respect the seat limit",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+
+      // Seat 1 is occupied by an active chat.
+      const occupant = yield* runningChat("seat-occupant");
+
+      // Chat B has a pre-upgrade completion run: message carries delegatedCompletion, run has
+      // queueHeldByUpdateDrain: true, and neither deliversResult nor queueHeldByRepoCap is set.
+      const legacyChat = yield* chatWaitingForCommand("legacy-pre-upgrade-completion");
+      yield* endCommand(legacyChat);
+      const legacyRun = yield* runOf(legacyChat);
+      const {
+        deliversResult: _dropDelivers,
+        queueHeld: _dropHeld,
+        queueHeldByRepoCap: _dropCap,
+        resultArrivalOrder: _dropOrder,
+        ...legacyBase
+      } = legacyRun;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:legacy-drain:${legacyRun.id}`),
+            type: "run.updated",
+            threadId: legacyChat,
+            runId: legacyRun.id,
+            occurredAt: now,
+            payload: { ...legacyBase, status: "queued", queueHeldByUpdateDrain: true },
+          },
+        ],
+      });
+
+      // Run resumeQueuedRuns directly (and startup reconcile): the pre-upgrade completion must be
+      // reclassified into the repo-cap seat line rather than creating a second active chat.
+      yield* orchestrator.resumeQueuedRuns;
+      const afterResume = (yield* orchestrator.getThreadProjection(legacyChat)).runs.find(
+        (run) => run.id === legacyRun.id,
+      )!;
+      assert.equal(afterResume.status, "queued");
+      assert.isTrue(afterResume.deliversResult);
+      assert.isTrue(afterResume.queueHeldByRepoCap);
+
+      // Re-seed in pre-upgrade drain-held shape and verify startup recovery also reclassifies it.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:legacy-drain-recovery:${legacyRun.id}`),
+            type: "run.updated",
+            threadId: legacyChat,
+            runId: legacyRun.id,
+            occurredAt: now,
+            payload: { ...legacyBase, status: "queued", queueHeldByUpdateDrain: true },
+          },
+        ],
+      });
+      // Finish occupant so recovery only touches legacyChat as idle, then verify reclassification.
+      yield* endTurn(occupant);
+      yield* recovery.reconcile("startup");
+      const afterRecovery = (yield* orchestrator.getThreadProjection(legacyChat)).runs.find(
+        (run) => run.id === legacyRun.id,
+      )!;
+      assert.equal(afterRecovery.status, "queued");
+      assert.isTrue(afterRecovery.deliversResult);
+      assert.isTrue(afterRecovery.queueHeldByRepoCap);
+    }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
 );

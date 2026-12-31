@@ -1002,6 +1002,8 @@ export const OrchestrationV2DelegatedCompletionDelivery = Schema.Struct({
   generation: PositiveInt,
   messageId: MessageId,
   taskIds: Schema.Array(NodeId),
+  /** Persisted arrival order assigned when this delivery was first claimed, carried onto its wake run. */
+  claimedOrder: Schema.optional(PositiveInt),
 });
 export type OrchestrationV2DelegatedCompletionDelivery =
   typeof OrchestrationV2DelegatedCompletionDelivery.Type;
@@ -1376,6 +1378,11 @@ export const OrchestrationV2Run = Schema.Struct({
    * the repo-cap queue starts it, once a seat is free, or a person does.
    */
   deliversResult: Schema.optional(Schema.Literal(true)),
+  /**
+   * Persisted arrival order for a result wake run, carried from its delegated completion claim
+   * so delayed or reversed wake-run creation preserves the order in which results arrived.
+   */
+  resultArrivalOrder: Schema.optional(PositiveInt),
   /**
    * True while this run's current `cancelled` state came from server-restart recovery and has not
    * yet been consumed by requeue or revival; false once requeued or revived so a later explicit

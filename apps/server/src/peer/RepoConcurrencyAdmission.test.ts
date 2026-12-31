@@ -301,6 +301,12 @@ function makeAdmissionDependencies(input: {
           ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
           : Effect.succeed(found);
       },
+      getThreadRecords: ((threadId: ThreadId) => {
+        const found = threads.get(threadId);
+        return found === undefined
+          ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
+          : Effect.succeed({ thread: found, runs: [] });
+      }) as ProjectionStoreV2["Service"]["getThreadRecords"],
       isBlockedOnThreadWait: (threadId) => Effect.succeed(input.blocked?.has(threadId) === true),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
@@ -821,6 +827,9 @@ describe("RepoConcurrencyAdmission.check", () => {
   const gateThread = {
     projectId: TARGET_PROJECT_ID,
     interactionMode: "default",
+    runtimeMode: "full-access",
+    worktreePath: null,
+    updatedAt: DateTime.makeUnsafe("2026-11-28T00:00:00Z"),
     archivedAt: null,
   } as unknown as OrchestrationV2AppThread;
   const turnIn = (threadId: ThreadId) => ({
@@ -1211,7 +1220,18 @@ describe("RepoConcurrencyAdmission.check", () => {
         const newWork = { projectId: OTHER_PROJECT_ID };
         const seen = [];
         for (const blocked of [["stuck"], ["stuck", "next"], []]) {
-          yield* admission.setBlockedResults!(new Set(blocked.map(named)));
+          yield* admission.setBlockedResults!(
+            new Map(
+              blocked.map((name) => [
+                named(name),
+                RepoConcurrencyAdmission.blockedResultSnapshotOf(
+                  gateThread,
+                  [],
+                  runOf(named(name)),
+                ),
+              ]),
+            ),
+          );
           const { allowed, resultsAhead } = yield* admission.check(newWork);
           seen.push([allowed, resultsAhead ?? 0]);
         }
