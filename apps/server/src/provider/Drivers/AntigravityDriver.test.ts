@@ -366,6 +366,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     return yield* Effect.forEach(readFinishedLines(requestLog), (line) => decodeRequest(line));
   });
   const assertClosed = Effect.gen(function* () {
+    // A usage read runs in the background and removes its temp folder after its process has ended.
+    if (launches.some((launch) => launch.args[0] === "usage"))
+      yield* instance.snapshot.refreshUsage!;
     for (const launch of launches) {
       yield* launch.handle.exitCode.pipe(Effect.ignore);
       expect(yield* launch.handle.isRunning).toBe(false);
