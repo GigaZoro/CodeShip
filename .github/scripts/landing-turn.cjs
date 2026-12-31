@@ -8808,6 +8808,8 @@ module.exports = {
   testing: {
     reviewLocator,
     proposedCarryFile,
+    remoteRefsAsync,
+    readHolderAsync,
     readPastFailures,
     RemoteFailure,
     conflictsWith,
