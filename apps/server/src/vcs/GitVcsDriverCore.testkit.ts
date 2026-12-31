@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - the Git version probe runs synchronously at load.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -168,8 +169,23 @@ export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
 
+/** For a fake that stands in for Git: its trace, or else that of a run that started no hook. */
+export const writeTrace = (
+  command: ChildProcess.StandardCommand,
+  events = '{"event":"atexit","sid":"own","code":128}\n',
+) => {
+  const file = command.options.env?.GIT_TRACE2_EVENT;
+  if (typeof file === "string") NodeFS.writeFileSync(file, events);
+};
+
 export const unreadableConfigMessage =
   "fatal: unknown error occurred while reading the configuration files";
+
+/** Writes a hook that ends as Git does when it cannot read its config, words and exit code alike. */
+export const writeHookDyingLikeGit = (file: string) =>
+  NodeFS.writeFileSync(file, `#!/bin/sh\necho '${unreadableConfigMessage}' >&2\nexit 128\n`, {
+    mode: 0o755,
+  });
 
 export const makeUnreadableConfigHandle = () => makeFailedGitHandle(`${unreadableConfigMessage}\n`);
 
