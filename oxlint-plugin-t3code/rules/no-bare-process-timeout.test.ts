@@ -4,7 +4,7 @@ import { createOxlintRuleHarness } from "../test/utils.ts";
 
 const rule = createOxlintRuleHarness("t3code/no-bare-process-timeout");
 
-const MESSAGE = /process\/processDeadline\.ts/;
+const MESSAGE = /@t3tools\/shared\/processDeadline/;
 
 describe("t3code/no-bare-process-timeout", () => {
   rule.valid(
