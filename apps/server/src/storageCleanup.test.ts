@@ -56,6 +56,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -105,6 +106,7 @@ import { encodeSetupProcessProof } from "./workspace/setupClaimProof.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import { gitHasReftable } from "./vcs/GitVcsDriverCore.testkit.ts";
 import { DeletionFiles, prepareUnattendedRemoval } from "./vcs/worktreeDeletion.ts";
 import { DEFAULT_MAX_OUTPUT_BYTES } from "./vcs/VcsProcess.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
@@ -429,7 +431,7 @@ const underWorktrees = (
 ) => NodePath.resolve(fixture.config.worktreesDir, relative);
 
 const cleanupTemplateRepos = new Map<
-  boolean,
+  string,
   { readonly root: string; readonly repo: string; readonly worktree: string }
 >();
 
@@ -450,9 +452,11 @@ const getCleanupTemplateRepo = (
     env?: Record<string, string>,
   ) => Effect.Effect<{ readonly stdout: string }, GitCommandError>,
   managedLayout: boolean,
+  objectFormat: "sha1" | "sha256",
 ) =>
   Effect.gen(function* () {
-    const existing = cleanupTemplateRepos.get(managedLayout);
+    const key = `${objectFormat}/${managedLayout}`;
+    const existing = cleanupTemplateRepos.get(key);
     if (
       existing !== undefined &&
       (yield* fs.exists(existing.repo)) &&
@@ -467,7 +471,9 @@ const getCleanupTemplateRepo = (
     const templateWorktree = NodePath.join(root, "feature");
     yield* fs.makeDirectory(templateRepo, { recursive: true });
     // The oversized checkpoint fixture writes packed-refs directly.
-    yield* command(templateRepo, ["init", "-b", "main"], { GIT_DEFAULT_REF_FORMAT: "files" });
+    yield* command(templateRepo, ["init", "-b", "main", `--object-format=${objectFormat}`], {
+      GIT_DEFAULT_REF_FORMAT: "files",
+    });
     yield* command(templateRepo, ["config", "user.email", "cleanup@example.test"]);
     yield* command(templateRepo, ["config", "user.name", "Cleanup test"]);
     yield* fs.writeFileString(`${templateRepo}/tracked.txt`, "original\n");
@@ -486,7 +492,7 @@ const getCleanupTemplateRepo = (
     }
     yield* command(templateRepo, ["worktree", "add", "-b", "feature", templateWorktree]);
     const template = { root, repo: templateRepo, worktree: templateWorktree };
-    cleanupTemplateRepos.set(managedLayout, template);
+    cleanupTemplateRepos.set(key, template);
     return template;
   });
 
@@ -498,6 +504,7 @@ const cleanupFixture = (
   },
   managedLayout = false,
   sqlOverride?: SqlClient.SqlClient,
+  objectFormat: "sha1" | "sha256" = "sha1",
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -507,7 +514,7 @@ const cleanupFixture = (
     const repo = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-repo-" }));
     const command = (cwd: string, args: string[], env?: Record<string, string>) =>
       git.execute({ operation: "cleanup-test", cwd, args, ...(env === undefined ? {} : { env }) });
-    const template = yield* getCleanupTemplateRepo(fs, command, managedLayout);
+    const template = yield* getCleanupTemplateRepo(fs, command, managedLayout, objectFormat);
     yield* fs.copy(template.repo, repo, { overwrite: true });
     yield* fs.makeDirectory(config.worktreesDir, { recursive: true });
     const worktree = NodePath.resolve(
@@ -7981,9 +7988,9 @@ it.live("keeps a worktree whose gitfile target exists only with its trailing spa
   ),
 );
 
-const submoduleCleanupFixture = () =>
+const submoduleCleanupFixture = (objectFormat: "sha1" | "sha256" = "sha1") =>
   Effect.gen(function* () {
-    const fixture = yield* cleanupFixture();
+    const fixture = yield* cleanupFixture(undefined, false, undefined, objectFormat);
     const { repo, worktree } = fixture;
     // Not in the settings of a submodule, where it would be the user's own.
     const command = (cwd: string, args: string[]) =>
@@ -8452,6 +8459,167 @@ it.live("keeps a submodule repository with a tag, ref or setting that no clone w
     }),
   ),
 );
+
+describe("proving what a fresh submodule clone would restore", () => {
+  type Fixture = Effect.Success<ReturnType<typeof submoduleCleanupFixture>>;
+  const inSubmodule =
+    (...args: string[]) =>
+    ({ command, submodule }: Fixture) =>
+      command(submodule, args);
+  const adminOf = ({ command, submodule }: Fixture) =>
+    Effect.map(command(submodule, ["rev-parse", "--absolute-git-dir"]), ({ stdout }) =>
+      stdout.trim(),
+    );
+  /** A second submodule of the same worktree, cloned from another URL or with other settings. */
+  const addSubmodule = Effect.fnUntraced(function* (
+    { command, worktree }: Fixture,
+    url: string,
+    name: string,
+    ...options: string[]
+  ) {
+    const allowed = ["-c", "protocol.file.allow=always", ...options];
+    yield* command(worktree, [...allowed, "submodule", "add", url, name]);
+    yield* command(worktree, ["commit", "-m", `record ${name}`]);
+    return `${worktree}/${name}`;
+  });
+  const outcomeOf = ({ service, worktree }: Fixture) =>
+    Effect.map(service.runNow, ({ entries }) => {
+      const entry = entries.find(({ path }) => path === worktree);
+      return entry?.outcome === "kept" ? `kept: ${entry.reason}` : entry?.outcome;
+    });
+
+  it.live.each(["sha1", "sha256"] as const)(
+    "removes a checkout whose submodules are plain %s clones",
+    (objectFormat) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* submoduleCleanupFixture(objectFormat);
+          expect(
+            (yield* inSubmodule("rev-parse", "--show-object-format")(fixture)).stdout.trim(),
+          ).toBe(objectFormat);
+          yield* addSubmodule(fixture, fixture.repo, "second");
+          expect(yield* outcomeOf(fixture)).toBe("removed");
+        }),
+      ),
+  );
+
+  const onlyCopies: ReadonlyArray<
+    readonly [
+      string,
+      (fixture: Fixture) => Effect.Effect<unknown, GitCommandError | PlatformError, Scope.Scope>,
+    ]
+  > = [
+    ["core.logallrefupdates=always", inSubmodule("config", "core.logallrefupdates", "always")],
+    [
+      "a changed filemode setting",
+      Effect.fnUntraced(function* (fixture: Fixture) {
+        // The test runner overrides core.filemode for every command. Inspect the clone's own file.
+        const read = inSubmodule("config", "--local", "--bool", "core.filemode")(fixture);
+        const original = (yield* read).stdout.trim();
+        const changed = original === "true" ? "false" : "true";
+        yield* inSubmodule("config", "--local", "core.filemode", changed)(fixture);
+        expect((yield* read).stdout.trim()).toBe(changed);
+      }),
+    ],
+    [
+      "a repeated origin URL",
+      (fixture) => inSubmodule("config", "--add", "remote.origin.url", fixture.repo)(fixture),
+    ],
+    ["a local nested update strategy", inSubmodule("config", "submodule.child.update", "rebase")],
+    [
+      "a remote URL that only a sibling submodule declares",
+      Effect.fnUntraced(function* (fixture: Fixture) {
+        const other = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "sibling-" });
+        yield* fixture.command(fixture.repo, ["clone", "--bare", "--quiet", ".", other]);
+        yield* addSubmodule(fixture, other, "second");
+        yield* inSubmodule("remote", "set-url", "origin", other)(fixture);
+      }),
+    ],
+    [
+      "a draft blob under refs/remotes/origin",
+      Effect.fnUntraced(function* (fixture: Fixture) {
+        const draft = `${fixture.submodule}/draft.txt`;
+        yield* fixture.fs.writeFileString(draft, "only copy\n");
+        const { stdout } = yield* inSubmodule("hash-object", "-w", "draft.txt")(fixture);
+        yield* fixture.fs.remove(draft);
+        yield* inSubmodule("update-ref", "refs/remotes/origin/draft", stdout.trim())(fixture);
+      }),
+    ],
+    [
+      "a note in the fsmonitor folder",
+      Effect.fnUntraced(function* (fixture: Fixture) {
+        const folder = `${yield* adminOf(fixture)}/fsmonitor--daemon`;
+        yield* fixture.fs.makeDirectory(folder);
+        yield* fixture.fs.writeFileString(`${folder}/notes.txt`, "only copy\n");
+      }),
+    ],
+  ];
+  it.live.each(onlyCopies)("keeps a submodule repository with %s", ([, arrange]) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* submoduleCleanupFixture();
+        yield* arrange(fixture);
+        expect(yield* outcomeOf(fixture)).toMatch(/^kept: Submodule repository has local /);
+      }),
+    ),
+  );
+
+  it.live("removes a nested submodule whose .gitmodules sets update = checkout", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* submoduleCleanupFixture();
+        const { command, submodule, recordSubmodules } = fixture;
+        yield* command(submodule, [
+          "config",
+          "--file",
+          ".gitmodules",
+          "submodule.child.update",
+          "checkout",
+        ]);
+        yield* recordSubmodules();
+        yield* command(submodule, ["submodule", "deinit", "--force", "child"]);
+        yield* command(submodule, [
+          "-c",
+          "protocol.file.allow=always",
+          "submodule",
+          "update",
+          "--init",
+        ]);
+        expect(
+          (yield* command(submodule, ["config", "submodule.child.update"])).stdout.trim(),
+        ).toBe("checkout");
+        expect(yield* outcomeOf(fixture)).toBe("removed");
+      }),
+    ),
+  );
+
+  it.live.skipIf(!gitHasReftable)(
+    "checks private refs before removing a submodule with refs in a table",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* submoduleCleanupFixture();
+          const table = yield* addSubmodule(
+            fixture,
+            fixture.repo,
+            "table",
+            "-c",
+            "init.defaultRefFormat=reftable",
+          );
+          expect(
+            (yield* fixture.command(table, ["rev-parse", "--show-ref-format"])).stdout.trim(),
+          ).toBe("reftable");
+          yield* fixture.command(table, ["update-ref", "refs/worktree/draft", "HEAD"]);
+          expect(yield* outcomeOf(fixture)).toContain("refs/worktree/draft");
+          yield* fixture.command(table, ["update-ref", "-d", "refs/worktree/draft"]);
+          yield* fixture.command(table, ["update-ref", "MERGE_AUTOSTASH", "HEAD"]);
+          expect(yield* outcomeOf(fixture)).toContain("unfinished merge");
+          yield* fixture.command(table, ["update-ref", "-d", "MERGE_AUTOSTASH"]);
+          expect(yield* outcomeOf(fixture)).toBe("removed");
+        }),
+      ),
+  );
+});
 
 it.live("keeps a task folder's checkout with Git data that only it holds", () =>
   runCleanupTest(

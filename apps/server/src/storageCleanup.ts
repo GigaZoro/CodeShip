@@ -97,11 +97,10 @@ import {
   type WorktreeDeletionError,
 } from "./vcs/worktreeDeletion.ts";
 import {
+  declaredSubmodules,
   isRemadeByGit,
+  isRemadeInWorktree,
   privateSubmoduleSetting,
-  remoteUrls,
-  resolveSubmoduleUrl,
-  submoduleUrls,
   unfinishedOperationReason,
 } from "./vcs/gitAdministration.ts";
 import {
@@ -142,6 +141,7 @@ import {
   savedWorkRef,
   WorktreeOwnershipStore,
   directoryEntryExists,
+  gitObjectIdPattern,
   makeWorktreeOwnershipStore,
   releaseDigest,
   type PendingReleasesCursor,
@@ -1525,7 +1525,6 @@ const make = Effect.gen(function* () {
   const REPOSITORY_ENTRIES = new Set([
     "config",
     "description",
-    "fsmonitor--daemon",
     "hooks",
     "info",
     "objects",
@@ -1541,21 +1540,38 @@ const make = Effect.gen(function* () {
     function* (
       directory: string,
       settings: ReturnType<typeof parseConfigList>,
-      declaredUrls: ReadonlySet<string>,
+      expected: Parameters<typeof privateSubmoduleSetting>[1],
     ) {
       const reason = (what: string) => `submodule repository has local ${what}`;
       const names = new Set(yield* fs.readDirectory(directory));
       const operation = unfinishedOperationReason(names);
       if (operation !== null) return `submodule repository ${operation}`;
-      for (const name of names)
-        if (!REPOSITORY_ENTRIES.has(name) && !isRemadeByGit(name)) return reason(`file (${name})`);
+      for (const name of names) {
+        if (name === "fsmonitor--daemon" || (name === "reftable" && expected.table)) {
+          const folders = [name];
+          for (const folder of folders) {
+            const full = path.join(directory, folder);
+            if ((yield* fs.lstat(full)).type !== "Directory") return reason(`file (${folder})`);
+            for (const item of yield* fs.readDirectory(full)) {
+              const relative = `${folder}/${item}`;
+              if (relative === "fsmonitor--daemon/cookies") folders.push(relative);
+              else if (
+                !isRemadeInWorktree(relative) ||
+                (yield* fs.lstat(path.join(full, item))).type !== "File"
+              )
+                return reason(`file (${relative})`);
+            }
+          }
+        } else if (!REPOSITORY_ENTRIES.has(name) && !isRemadeByGit(name))
+          return reason(`file (${name})`);
+      }
       // Another folder can be a worktree of this repository, and its index and commits are in here.
       if (
         names.has("worktrees") &&
         (yield* fs.readDirectory(path.join(directory, "worktrees"))).length > 0
       )
         return "submodule repository is in use by another worktree";
-      const key = privateSubmoduleSetting(settings, declaredUrls);
+      const key = privateSubmoduleSetting(settings, expected);
       if (key !== undefined) return reason(`configuration (${key})`);
       const info = path.join(directory, "info");
       if (yield* fs.exists(info)) {
@@ -1579,7 +1595,8 @@ const make = Effect.gen(function* () {
   const privateRefReason = Effect.fn("StorageCleanup.privateRefReason")(function* (
     cwd: string,
     directory: string,
-    remotes: ReadonlyArray<string>,
+    remote: string,
+    table: boolean,
   ) {
     const reason = (what: string) => `submodule repository has local ${what}`;
     const listed = yield* git.execute({
@@ -1591,38 +1608,47 @@ const make = Effect.gen(function* () {
         "--work-tree",
         cwd,
         "for-each-ref",
-        "--format=%(objectname)%09%(refname)",
+        ...(table ? ["--include-root-refs"] : []),
+        "--format=%(objecttype)%09%(objectname)%09%(refname)",
       ],
       maxOutputBytes: SUBMODULE_OUTPUT_BYTES,
     });
-    if (listed.stdoutTruncated) return "submodule inspection exceeded the limit";
-    const nameOf = (ref: string) => ref.slice(ref.indexOf("\t") + 1);
-    // The commits of the others were checked, and a branch is only a name for one: `git branch -d`
-    // deletes it too.
-    const refs = listed.stdout
-      .split("\n")
-      .filter((ref) => ref !== "" && !/^refs\/(heads|remotes|t3)\//.test(nameOf(ref)));
-    const other = refs.find((ref) => !nameOf(ref).startsWith("refs/tags/"));
-    if (other !== undefined) return reason(`ref (${nameOf(other)})`);
-    if (refs.length === 0) return null;
-    // Nothing in a repository tells a fetched tag from one that was made in it.
-    const published = new Set<string>();
-    for (const remote of remotes) {
-      const tags = yield* Effect.result(
-        git.executeRemote({
-          operation: "StorageCleanup.submoduleTags",
-          cwd,
-          args: ["ls-remote", "--tags", "--refs", "--", remote],
-          timeoutMs: 20_000,
-          fallbackErrorDetail: "Git could not read the remote's tags.",
-        }),
-      );
-      if (Result.isFailure(tags) || tags.success.stdoutTruncated)
-        return "submodule tags could not be compared with the remote";
-      for (const tag of tags.success.stdout.split(/\r?\n/)) published.add(tag);
+    if (listed.stdoutTruncated || listed.stderrTruncated || listed.stderr.trim())
+      return "submodule refs could not be inspected";
+    const refs = new Map<string, string>();
+    for (const line of listed.stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      const [type, oid, name, extra] = line.split("\t");
+      if (!type || !oid || !gitObjectIdPattern.test(oid) || !name || extra !== undefined)
+        return "submodule refs could not be inspected";
+      // rev-list accounts only for commits. Even a remote-tracking ref can name a private blob.
+      if (type === "commit" && /^refs\/(heads|remotes|t3)\//.test(name)) continue;
+      if (table && !name.startsWith("refs/")) {
+        const operation = unfinishedOperationReason(new Set([name]));
+        if (operation) return `submodule repository ${operation}`;
+        if (type === "commit" && isRemadeByGit(name)) continue;
+      }
+      if (!name.startsWith("refs/tags/")) return reason(`ref (${name})`);
+      refs.set(name, oid);
     }
-    const unpublished = refs.find((ref) => !published.has(ref));
-    return unpublished === undefined ? null : reason(`tag (${nameOf(unpublished)})`);
+    if (refs.size === 0) return null;
+    // Nothing in a repository tells a fetched tag from one that was made in it.
+    const tags = yield* Effect.result(
+      git.executeRemote({
+        operation: "StorageCleanup.submoduleTags",
+        cwd,
+        args: ["ls-remote", "--tags", "--refs", "--", remote],
+        timeoutMs: 20_000,
+        fallbackErrorDetail: "Git could not read the remote's tags.",
+      }),
+    );
+    if (Result.isFailure(tags) || tags.success.stdoutTruncated)
+      return "submodule tags could not be compared with the remote";
+    const published = new Set(tags.success.stdout.split(/\r?\n/));
+    for (const [name, oid] of refs) {
+      if (!published.has(`${oid}\t${name}`)) return reason(`tag (${name})`);
+    }
+    return null;
   });
 
   const submoduleRemoval = Effect.fn("StorageCleanup.submoduleRemoval")(
@@ -1711,37 +1737,84 @@ const make = Effect.gen(function* () {
             pending.push(path.join(directory, name));
         }
       }
-      const shared = yield* readSettings(["config"]);
+      const shared = yield* readSettings(["config", "--local"]);
       if (shared === null) return { reason: "submodule inspection exceeded the limit" };
-      const checks = [{ directory: adminDirectory, settings: shared }];
-      for (const directory of repositories) {
-        const settings = yield* readSettings(["config", "--file", path.join(directory, "config")]);
-        if (settings === null) return { reason: "submodule inspection exceeded the limit" };
-        checks.push({ directory, settings });
-      }
-      const declaredUrls = new Set(submoduleUrls(shared));
-      for (const { directory, settings } of checks) {
-        const modulesFile = yield* readSettings(
-          ["--git-dir", directory, "--work-tree", cwd, "config", "--blob", "HEAD:.gitmodules"],
+      const local = new Map(shared);
+      const root = yield* fs.realPath(cwd);
+      const pendingRepos = new Map(repositories.map((dir) => [pathKey(dir), dir]));
+      const checks = [
+        {
+          directory: adminDirectory,
+          checkout: root,
+          url: local.get("remote.origin.url") ?? root,
+        },
+      ];
+      // Match each stored repository to its immediate parent's declaration, even after deinit.
+      // A submodule's name selects the Git directory, its path selects the checkout.
+      for (const { directory, checkout, url } of checks) {
+        const args = ["--git-dir", directory, "--work-tree", cwd];
+        const declarations = yield* readSettings(
+          [...args, "config", "--blob", "HEAD:.gitmodules"],
           true,
         );
-        for (const url of submoduleUrls(modulesFile ?? []))
-          for (const remote of ["", ...remoteUrls(settings)])
-            declaredUrls.add(resolveSubmoduleUrl(url, remote));
+        const children = declarations && declaredSubmodules(declarations, url);
+        if (children === null) return { reason: "submodule declarations could not be verified" };
+        if (directory !== adminDirectory) {
+          const settings = yield* readSettings([
+            "config",
+            "--file",
+            path.join(directory, "config"),
+          ]);
+          if (settings === null) return { reason: "submodule inspection exceeded the limit" };
+          const table = yield* fs.exists(path.join(directory, "reftable"));
+          const format = yield* inspect([
+            ...args,
+            "rev-parse",
+            "--show-object-format",
+            ...(table ? ["--show-ref-format"] : []),
+          ]);
+          const [hash, backend] = format.stdout.trim().split(/\r?\n/);
+          if (
+            format.stdoutTruncated ||
+            format.stderrTruncated ||
+            (hash !== "sha1" && hash !== "sha256") ||
+            (table && backend !== "reftable")
+          )
+            return { reason: "submodule storage format could not be verified" };
+          const reason =
+            (yield* localAdministrationReason(directory, settings, {
+              url,
+              children,
+              local,
+              table,
+              sha256: hash === "sha256",
+              matchesWorktree: (value) =>
+                pathKey(path.resolve(directory, value)) === pathKey(checkout),
+            })) ?? (yield* privateRefReason(cwd, directory, url, table));
+          if (reason !== null) return { reason };
+        }
+        const modulesRoot = path.join(directory, "modules");
+        for (const [name, child] of children) {
+          const target = path.resolve(checkout, child.path);
+          const storedAt = path.resolve(modulesRoot, name);
+          if (!inside(checkout, target) || !inside(modulesRoot, storedAt))
+            return { reason: "submodule declaration points outside its parent" };
+          for (const candidate of [storedAt, path.join(target, ".git")]) {
+            const key = pathKey(candidate);
+            const found = pendingRepos.get(key);
+            if (!found) continue;
+            pendingRepos.delete(key);
+            checks.push({ directory: found, checkout: target, url: child.url });
+          }
+        }
       }
-      for (const { directory, settings } of checks.slice(1)) {
-        const local =
-          (yield* localAdministrationReason(directory, settings, declaredUrls)) ??
-          (yield* privateRefReason(cwd, directory, remoteUrls(settings)));
-        if (local !== null) return { reason: local };
-      }
+      if (pendingRepos.size) return { reason: "submodule repository has no matching declaration" };
       // Check files after walking stored history to shorten the gap before forced removal.
       for (const submodule of paths) {
         const changes = yield* localChangesReason(submodule);
         if (changes !== null) return { reason: `submodule ${changes}` };
       }
       if (stored || paths.length > 0) {
-        const root = yield* fs.realPath(cwd);
         // Git status and foreach omit files inside deinitialized gitlink directories.
         const populatedPaths = new Set(paths.map(pathKey));
         const unchecked: string[] = [];
