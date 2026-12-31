@@ -41,7 +41,6 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 import {
   acceptedOptionSelections,
   antigravityModelFamily,
-  modelsBySlug,
   resolveSelectableModel,
   withModelSelectionOptions,
 } from "./model.ts";
@@ -196,10 +195,9 @@ const usesCursorAutoPool = (model: string) => /^(auto|default|grok|composer)/.te
 function antigravityQuotaFamily(models: ServerProvider["models"], model: string): string {
   const canonical = antigravityModelFamily(model);
   if (canonical !== undefined) return canonical;
-  const entry =
-    model === ANTIGRAVITY_DEFAULT_MODEL
-      ? models.find(({ isDefault }) => isDefault)
-      : modelsBySlug(models).get(model);
+  const entry = models.find((entry) =>
+    model === ANTIGRAVITY_DEFAULT_MODEL ? entry.isDefault : entry.slug === model,
+  );
   return entry && !entry.isCustom
     ? (antigravityModelFamily(entry.slug) ?? entry.nativeModelFamily ?? model)
     : model;

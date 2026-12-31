@@ -20,7 +20,6 @@ import {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   modelSelectionsEqual,
-  modelsBySlug,
   withLegacyOptionSelections,
   withLegacyThinkingLevelOption,
 } from "@t3tools/shared/model";
@@ -37,23 +36,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import {
-  allowsProfile,
-  asksForTier,
-  type AutoContinuationWay,
   autoDiagnosticModel,
   autoFundingEvidence,
   automaticAccountEligibility,
   type AutoQuotaCandidateContext,
-  listedModel,
-  usageStanding,
 } from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
   manualQuotaBinding,
   autoQuotaCapacities,
-  autoQuotaEntitlementKey,
   earliestAutoQuotaRecovery,
-  fundedUsage,
   type AutoQuotaEntitlement,
   type AutoQuotaRoute,
 } from "./autoQuotaCapacity.ts";
@@ -106,8 +98,6 @@ interface DestinationOptions {
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
-  /** The ways to go on with a started chat, best first, instead of `requiredOptions`. */
-  readonly continuation?: (provider: ServerProvider) => ReadonlyArray<AutoContinuationWay>;
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
 }
 
@@ -234,8 +224,6 @@ function selectionsForSeat(
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
   includeTierAlternatives = false,
-  /** Models to find the choices of as if their funding were proven. */
-  supposedlyFunded?: ReadonlySet<string>,
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -245,11 +233,10 @@ function selectionsForSeat(
   for (const account of context.providers) {
     if (!context.executableInstanceIds.has(account.instanceId)) continue;
     const base = context.selections.find((s) => s.instanceId === account.instanceId);
-    const models = modelsBySlug(account.models);
+    const models = new Map(account.models.map((model) => [model.slug, model]));
     const funded = (slug: string) => {
       const model = models.get(slug);
       if (!model) return false;
-      if (supposedlyFunded?.has(slug)) return true;
       if (account.auth.fundingScope !== "workspace")
         return (model.funding ?? account.auth.funding) === "included";
       if (model.funding === "unknown" || model.funding === "metered") return false;
@@ -276,7 +263,7 @@ function selectionsForSeat(
           continue;
         const requested = new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o]));
         const options = [...requested.values()];
-        if (!base && !options.length && supposedlyFunded === undefined) continue;
+        if (!base && !options.length) continue;
         for (const profile of resolveQuotaAwareAutoProfiles(
           account,
           funded,
@@ -553,10 +540,10 @@ export function excludesQuotaVendor(
  * Only a scheduled task must wait for an allowed vendor. Interactive and delegated requests
  * can fall back to the excluded family when no other family has room.
  */
-const chooseWithVendorRules = Effect.fn("AutoQuota.chooseWithVendorRules")(function* (
+export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions,
+  options: DestinationOptions = {},
 ) {
   const { routingConstraints } = options;
   if (excludedVendorFamilies(routingConstraints).size > 0) {
@@ -569,33 +556,6 @@ const chooseWithVendorRules = Effect.fn("AutoQuota.chooseWithVendorRules")(funct
     if (workClass === "scheduled" || dissimilar.kind === "selected") return dissimilar;
   }
   return yield* chooseRoute(context, workClass, options);
-});
-
-/** A catalog without a way to go on still gets a verdict, which names what each account lacks. */
-const NO_WAY: AutoContinuationWay = { requiredOptions: undefined, continues: () => false };
-
-export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
-  context: AutoQuotaCandidateContext,
-  workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions = {},
-) {
-  const { continuation, ...request } = options;
-  if (continuation === undefined) return yield* chooseWithVendorRules(context, workClass, options);
-  const choose = ({ requiredOptions, continues }: AutoContinuationWay) =>
-    chooseWithVendorRules(context, workClass, {
-      ...request,
-      requiredOptions,
-      accepts: (provider, selection) =>
-        (request.accepts?.(provider, selection) ?? true) && continues(provider, selection),
-    });
-  const [best = NO_WAY, ...others] = context.providers.flatMap(continuation);
-  const first = yield* choose(best);
-  if (first.kind === "selected") return first;
-  for (const way of others) {
-    const next = yield* choose(way);
-    if (next.kind === "selected") return next;
-  }
-  return first;
 });
 
 function fundingIssue(auth: ServerProvider["auth"], source: AutoRouteExclusion["fundingSource"]) {
@@ -614,101 +574,48 @@ function fundingIssue(auth: ServerProvider["auth"], source: AutoRouteExclusion["
   return undefined;
 }
 
-/** What `seat` and the request's own rules let this destination run. */
-function requestSelections(
-  context: AutoQuotaCandidateContext,
-  seat: ProviderWorkflowParticipant | undefined,
-  options: DestinationOptions,
-  supposedlyFunded?: ReadonlySet<string>,
-) {
-  const providers = new Map(context.providers.map((p) => [p.instanceId, p]));
-  return selectionsForSeat(
-    context,
-    seat,
-    options.requiredOptions,
-    asksForTier(options.routingConstraints),
-    supposedlyFunded,
-  ).filter((selection) => allowsProfile(options, providers.get(selection.instanceId)!, selection));
-}
-
-/** What the request could run on one account, also as if some models' funding were proven. */
-type RunsOn = (
-  provider: ServerProvider,
-  supposedlyFunded?: ReadonlySet<string>,
-) => readonly ModelSelection[];
-
-/** Why an account cannot take `model` now. Funding counts only when nothing else stops it too. */
-function exclusionReasons(context: AutoQuotaCandidateContext) {
-  const usageOf = fundedUsage(context);
-  return (provider: ServerProvider, model: string): AutoRouteExclusion["reason"] => {
-    const { kind } = automaticAccountEligibility(provider, { ...context, model });
-    if (kind === "eligible" || kind === "account_unavailable") return "not_eligible";
-    const { observed, context: known } = usageOf(provider, model);
-    return usageStanding(observed, known, model).limited ? "usage_limited" : kind;
-  };
-}
-
-/**
- * The model this request would run on an account it left out: one it could already pay for, else
- * one that only its own funding rules out. Another model's funding would mislead.
- */
-function excludedModel(
-  provider: ServerProvider,
-  runsOn: RunsOn,
-  reasonFor: ReturnType<typeof exclusionReasons>,
-): string | null {
-  const [funded] = runsOn(provider);
-  if (funded) return funded.model;
-  const blocked = Map.groupBy(
-    provider.models.map(({ slug }) => slug),
-    (model) => reasonFor(provider, model),
-  );
-  for (const models of new Set([
-    blocked.get("funding_unverified"),
-    blocked.get("metered"),
-    ...blocked.values(),
-  ])) {
-    const [choice] = models ? runsOn(provider, new Set(models)) : [];
-    if (choice) return choice.model;
-  }
-  return null;
-}
-
 function routeExclusions(
   context: AutoQuotaCandidateContext,
-  eligibleAccounts: readonly AutoQuotaEntitlement[],
-  runsOn: RunsOn,
+  seat: ProviderWorkflowParticipant | undefined,
+  required: ModelSelection["options"],
+  eligibleAccounts: readonly AutoQuotaEntitlement[] | undefined,
 ): AutoRouteExclusion[] {
   const routes = Map.groupBy(
-    eligibleAccounts.flatMap((account) => account.routes),
+    eligibleAccounts?.flatMap((account) => account.routes) ?? [],
     (route) => route.selection.instanceId,
   );
-  const reasonFor = exclusionReasons(context);
   const drops = new Map(context.dropped?.map((entry) => [entry.instanceId, entry]));
   const exclusions: AutoRouteExclusion[] = [];
   for (const provider of context.providers) {
     const drop = drops.get(provider.instanceId);
     if (drop) {
-      const onlyFunding =
-        drop.reason !== "metered" ||
-        runsOn(provider, new Set(provider.models.map(({ slug }) => slug))).some(
-          ({ model }) => reasonFor(provider, model) === "metered",
-        );
-      exclusions.push(
-        onlyFunding ? drop : { ...drop, reason: "not_eligible", fundingSource: "none" },
-      );
+      exclusions.push(drop);
       continue;
     }
     const admitted = routes.get(provider.instanceId);
     if (admitted?.some((route) => route.recovery.kind === "ready")) continue;
     const limited = admitted?.[0];
-    const model = limited?.selection.model ?? excludedModel(provider, runsOn, reasonFor);
+    const targeted = seat?.targets?.find(
+      (target) =>
+        !target.environmentId &&
+        (!target.driverKind || target.driverKind === provider.driver) &&
+        (!target.providerInstanceId || target.providerInstanceId === provider.instanceId),
+    );
+    const profile = resolveQuotaAwareAutoProfiles(provider, () => true, required)[0];
+    const model = limited?.selection.model ?? targeted?.model ?? profile?.model ?? null;
     const { source } = autoFundingEvidence(provider, model, context);
     let reason: AutoRouteExclusion["reason"] = "not_eligible";
     if (limited) {
       reason = "usage_limited";
-    } else if (context.executableInstanceIds.has(provider.instanceId) && model !== null) {
-      reason = reasonFor(provider, model);
+    } else if (
+      eligibleAccounts !== undefined &&
+      context.executableInstanceIds.has(provider.instanceId) &&
+      (!seat?.targets || targeted) &&
+      model !== null
+    ) {
+      const admission = automaticAccountEligibility(provider, { ...context, model });
+      if (admission.kind === "funding_unverified" || admission.kind === "metered")
+        reason = admission.kind;
     }
     const issue = reason === "funding_unverified" ? fundingIssue(provider.auth, source) : undefined;
     exclusions.push({
@@ -733,8 +640,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       kind: "unavailable" as const,
       recovery: { kind: "unknown" as const, selection: null },
       limited: undefined,
-      // No account could take a request whose workflow is refused.
-      exclusions: routeExclusions(context, [], () => []),
+      exclusions: routeExclusions(context, undefined, options.requiredOptions, undefined),
       workflowRefusal: demand?.refusal,
     };
   const { plans, plan, claim } = demand;
@@ -774,16 +680,27 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
-  const accountOf = ({ instanceId }: ModelSelection) =>
-    context.providers.find((p) => p.instanceId === instanceId);
-  const modelStanding = ({ route: { selection } }: AutoQuotaCandidate): AutoModelStanding => {
-    const model = listedModel(accountOf(selection), selection.model);
-    return {
-      tierDistance: quotaAwareAutoTierDistance(model, options.routingConstraints) ?? Infinity,
-      version: quotaAwareAutoModelVersion(model),
-    };
-  };
-  const currentSelections = requestSelections(context, seat, options);
+  const { capabilityTier, minTier } = options.routingConstraints ?? {};
+  const catalogModel = (selection: ModelSelection) =>
+    context.providers
+      .find((p) => p.instanceId === selection.instanceId)
+      ?.models.find((m) => m.slug === selection.model) ?? { slug: selection.model };
+  const tierDistance = (selection: ModelSelection) =>
+    quotaAwareAutoTierDistance(catalogModel(selection), options.routingConstraints);
+  const modelStanding = ({ route }: AutoQuotaCandidate): AutoModelStanding => ({
+    tierDistance: tierDistance(route.selection) ?? Infinity,
+    version: quotaAwareAutoModelVersion(catalogModel(route.selection)),
+  });
+  const currentSelections = selectionsForSeat(
+    context,
+    seat,
+    options.requiredOptions,
+    capabilityTier !== undefined || minTier !== undefined,
+  ).filter((selection) => {
+    const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
+    if (options.accepts && !options.accepts(provider, selection)) return false;
+    return tierDistance(selection) !== null;
+  });
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
     : [{ id: "prospective" }];
@@ -1012,18 +929,15 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   };
   const linked = options.linkedSeat;
   const assigned = linked ? new Map(linked.assignments) : plan?.assignments;
-  const seatRank = (
-    { driver, key }: Pick<AutoQuotaEntitlement, "driver" | "key">,
-    selection: ModelSelection,
-  ) =>
-    (linked && (key === null || linked.excludedDrivers.includes(driver))) ||
-    (demand.allowedDriver && !demand.allowedDriver(driver))
+  const rank = (a: AutoQuotaEntitlement, r: AutoQuotaRoute) =>
+    (linked && (a.key === null || linked.excludedDrivers.includes(a.driver))) ||
+    (demand.allowedDriver && !demand.allowedDriver(a.driver))
       ? null
       : seat && assigned
-        ? workflowTargetRank(seat, driver, selection, assigned)
+        ? workflowTargetRank(seat, a.driver, r.selection, assigned)
         : 0;
   const admitted = prepare(currentSelections, workSeries(workClass, role)).flatMap((c) => {
-    const score = seatRank(c.entitlement, c.route.selection);
+    const score = rank(c.entitlement, c.route);
     return score === null ? [] : [{ c, score }];
   });
   const best = Math.min(...admitted.filter((a) => canStartNow(a.c)).map((a) => a.score));
@@ -1066,24 +980,10 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     ...a,
     routes: a.routes.filter(
       (r) =>
-        currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) &&
-        seatRank(a, r.selection) !== null,
+        currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) && rank(a, r) !== null,
     ),
   }));
-  const executable = context.providers.filter((p) =>
-    context.executableInstanceIds.has(p.instanceId),
-  );
-  const runsOn: RunsOn = (provider, supposedlyFunded) => {
-    const { driver, instanceId } = provider;
-    const entitlement = { driver, key: autoQuotaEntitlementKey(provider, executable) };
-    return requestSelections(
-      { ...context, providers: [provider], executableInstanceIds: new Set([instanceId]) },
-      seat,
-      options,
-      supposedlyFunded,
-    ).filter((selection) => seatRank(entitlement, selection) !== null);
-  };
-  const exclusions = routeExclusions(context, eligibleAccounts, runsOn);
+  const exclusions = routeExclusions(context, seat, options.requiredOptions, eligibleAccounts);
   if (!result) {
     const recovery = earliestAutoQuotaRecovery(eligibleAccounts);
     const limitedEntries =
@@ -1129,7 +1029,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         a.budget.remaining - a.budget.reserved - (b.budget.remaining - b.budget.reserved),
     )[0];
   const winnerProvider = current.get(winner.route.selection.instanceId);
-  const model = modelsBySlug(winnerProvider?.models ?? []).get(winner.route.selection.model);
+  const model = winnerProvider?.models.find((m) => m.slug === winner.route.selection.model);
   const effortOption = model?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
   const selectedEffort = winner.route.selection.options?.find(
     (o) => o.id === effortOption?.id,
@@ -1179,7 +1079,6 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   return {
     kind: "selected" as const,
     decision,
-    requiredOptions: options.requiredOptions,
     exclusions,
     fundingEvidence:
       winnerProvider &&
