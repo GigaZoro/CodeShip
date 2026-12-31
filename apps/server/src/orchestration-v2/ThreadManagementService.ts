@@ -82,6 +82,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -1840,6 +1841,7 @@ const make = Effect.gen(function* () {
                   ...(acceptsRecovery && { acceptsRecovery }),
                   ask,
                   autoRunId,
+                  unproven: !proven,
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
@@ -1885,31 +1887,44 @@ const make = Effect.gen(function* () {
               detail,
             });
           }
-          const requiredOptions = continuation ? continuation.requiredOptions : requestedOptions;
-          const autoRoute = yield* selectQuotaRoute(
-            {
-              ...baseDestination,
-              ...(routingConstraints === undefined ? {} : { routingConstraints }),
-              ...(proposed && {
-                accepts: (provider, profile) =>
-                  baseDestination.accepts(provider, profile) &&
-                  AccountRouting.continuesAutoSelection(provider, proposed, profile, {
-                    requiredOptions,
-                    routingConstraints,
-                  }),
-              }),
-              ...(requiredOptions === undefined ? {} : { requiredOptions }),
-            },
-            (cause) =>
-              proposed && judge
-                ? // The router can have read a catalog that was unknown before.
-                  Effect.map(judge, (again) =>
-                    again.kind === "refused"
-                      ? again.detail
-                      : ownAccountRefusal(proposed.instanceId, cause),
-                  )
-                : Effect.succeed(cause.message),
-          ).pipe(Effect.tapError(({ detail }) => logRefusal("no_route", detail)));
+          const routeWith = (requiredOptions: ModelSelection["options"]) =>
+            selectQuotaRoute(
+              {
+                ...baseDestination,
+                ...(routingConstraints === undefined ? {} : { routingConstraints }),
+                ...(proposed && {
+                  accepts: (provider, profile) =>
+                    baseDestination.accepts(provider, profile) &&
+                    AccountRouting.continuesAutoSelection(provider, proposed, profile, {
+                      requiredOptions,
+                      routingConstraints,
+                    }),
+                }),
+                ...(requiredOptions === undefined ? {} : { requiredOptions }),
+              },
+              (cause) =>
+                proposed && judge
+                  ? // The router can have read a catalog that was unknown before.
+                    Effect.map(judge, (again) =>
+                      again.kind === "refused"
+                        ? again.detail
+                        : ownAccountRefusal(proposed.instanceId, cause),
+                    )
+                  : Effect.succeed(cause.message),
+            );
+          const askedOptions = continuation ? continuation.requiredOptions : requestedOptions;
+          const autoRoute = yield* routeWith(askedOptions).pipe(
+            Effect.catch((error) =>
+              judge === undefined
+                ? Effect.fail(error)
+                : Effect.flatMap(judge, (again) =>
+                    again.kind === "allowed" && !Equal.equals(again.requiredOptions, askedOptions)
+                      ? routeWith(again.requiredOptions)
+                      : Effect.fail(error),
+                  ),
+            ),
+            Effect.tapError(({ detail }) => logRefusal("no_route", detail)),
+          );
           return {
             ...command,
             modelSelection: autoRoute.selection,

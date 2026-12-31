@@ -223,6 +223,33 @@ it.effect.each([
     options: {},
     excluded: { model: "claude-opus-5-5", reason: "funding_unverified" },
   },
+  {
+    what: "no model when its workflow wants another provider than the author's",
+    models: { "claude-opus-5-6": "unknown" },
+    options: {
+      linkedSeat: {
+        participant: {
+          id: "critic",
+          targets: [{ model: "claude-opus-5-6", differentDriverFrom: ["author"] }],
+        },
+        assignments: [["author", ProviderDriverKind.make("claudeAgent")]],
+        excludedDrivers: [],
+      },
+    },
+    excluded: { model: null, reason: "not_eligible" },
+  },
+  {
+    what: "no model when its workflow excludes the provider",
+    models: { "claude-opus-5-6": "unknown" },
+    options: {
+      linkedSeat: {
+        participant: { id: "critic", targets: [{ model: "claude-opus-5-6" }] },
+        assignments: [],
+        excludedDrivers: [ProviderDriverKind.make("claudeAgent")],
+      },
+    },
+    excluded: { model: null, reason: "not_eligible" },
+  },
 ] satisfies ReadonlyArray<{
   readonly what: string;
   readonly models: Record<string, ServerProviderFunding>;
@@ -262,6 +289,75 @@ it.effect.each([
       options,
     );
     expect(result).toMatchObject({ kind: "unavailable", exclusions: [excluded] });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each([
+  { wants: "any provider", excludedDrivers: [], reason: "metered" },
+  { wants: "another provider", excludedDrivers: [a], reason: "not_eligible" },
+] as const)(
+  "a pay-per-use account is left out as $reason when the workflow wants $wants",
+  ({ excludedDrivers, reason }) =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const [paid] = providers as [ServerProvider];
+      const result = yield* chooseQuotaDestination(
+        {
+          ...context,
+          providers: [paid],
+          selections: [],
+          executableInstanceIds: new Set(),
+          dropped: [
+            {
+              instanceId: paid.instanceId,
+              model: null,
+              reason: "metered",
+              fundingSource: "snapshot",
+            },
+          ],
+        },
+        "delegated",
+        {
+          linkedSeat: {
+            participant: { id: "critic", targets: [{ model: "main" }] },
+            assignments: [],
+            excludedDrivers,
+          },
+        },
+      );
+      expect(result.exclusions.map((entry) => entry.reason)).toEqual([reason]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("explaining an account reads each of its models a fixed number of times", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const readsPerModel = (count: number) => {
+      let reads = 0;
+      const account: ServerProvider = {
+        ...provider("claudeAgent"),
+        auth: { status: "authenticated", funding: "unknown" },
+        models: Array.from({ length: count }, (_, minor) => ({
+          slug: `claude-opus-5-${minor}`,
+          name: `claude-opus-5-${minor}`,
+          isCustom: false,
+          get capabilities() {
+            reads += 1;
+            return null;
+          },
+        })),
+      };
+      return chooseQuotaDestination(
+        {
+          ...context,
+          providers: [account],
+          selections: [],
+          executableInstanceIds: new Set([account.instanceId]),
+        },
+        "interactive",
+      ).pipe(Effect.map(() => reads / count));
+    };
+    expect(yield* readsPerModel(80)).toBeCloseTo(yield* readsPerModel(10), 5);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
