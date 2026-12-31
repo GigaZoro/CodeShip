@@ -59,6 +59,12 @@ const DELEGATED_ROLE_TAGS: ReadonlyArray<string> = DelegatedTaskRole.literals.fl
     : [delegatedRoleTag(role)],
 );
 
+/** Normalized tags that keep a thread off implementation seats and repository slots. */
+export const NON_IMPLEMENTATION_TAGS: ReadonlyArray<string> = [
+  ...PASSIVE_THREAD_INTENTS,
+  ...DELEGATED_ROLE_TAGS,
+];
+
 /** A tag that keeps its thread off the repository slots: a passive intent or a delegate's role. */
 export const isNonImplementationTag = (tag: string): boolean =>
-  passiveIntentOfTag(tag) !== undefined || DELEGATED_ROLE_TAGS.includes(tag.trim().toLowerCase());
+  NON_IMPLEMENTATION_TAGS.includes(tag.trim().toLowerCase());

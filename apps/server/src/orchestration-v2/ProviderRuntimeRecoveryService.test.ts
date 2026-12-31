@@ -3028,6 +3028,280 @@ it.effect("does not hold an update for a wait on another chat or a delegated tas
 });
 
 it.effect.each([
+  // A continuation takes the cut turn's place first, so its end lets the result back in line.
+  { turnCut: true, continues: true, hold: { queueHeld: true, queueHeldByRestart: true } },
+  { turnCut: true, continues: false, hold: { queueHeld: true } },
+  { turnCut: false, continues: true, hold: "untouched" },
+] as const)(
+  "a result in line for a seat after a restart (turn cut: $turnCut, continues: $continues)",
+  ({ turnCut, continues, hold }) => {
+    const threadId = ThreadId.make("thread_result_restart");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const driver = "codex";
+    const resultRunId = RunId.make("run_result");
+    const sendRunId = RunId.make("run_sibling_send");
+    const cutAttemptId = RunAttemptId.make("attempt_cut");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId, providerInstanceId, archivedAt: null, deletedAt: null },
+      runtimeRequests: [],
+      providerSessions: [{ id: "session_cut", providerInstanceId, driver, status: "ready" }],
+      providerThreads: [
+        {
+          id: "provider_thread_cut",
+          appThreadId: threadId,
+          ownerNodeId: null,
+          providerInstanceId,
+          providerSessionId: "session_cut",
+          driver,
+          nativeThreadRef: { nativeId: "native_cut", strength: "strong", driver },
+          status: "active",
+        },
+      ],
+      providerTurns: turnCut
+        ? [
+            {
+              id: "provider_turn_cut",
+              providerThreadId: "provider_thread_cut",
+              runAttemptId: cutAttemptId,
+              status: "running",
+            },
+          ]
+        : [],
+      runs: [
+        ...(turnCut
+          ? [
+              {
+                id: RunId.make("run_cut"),
+                ordinal: 1,
+                status: "running",
+                activeAttemptId: cutAttemptId,
+                providerThreadId: "provider_thread_cut",
+                startedAt: DateTime.makeUnsafe("2026-12-28T10:00:00.000Z"),
+                userMessageId: "message_cut",
+                providerInstanceId,
+              },
+            ]
+          : []),
+        {
+          id: resultRunId,
+          ordinal: 2,
+          status: "queued",
+          queuePosition: 1,
+          queueHeld: true,
+          queueHeldByRepoCap: true,
+          deliversResult: true,
+          userMessageId: "message_result",
+          providerInstanceId,
+        },
+        {
+          id: sendRunId,
+          ordinal: 3,
+          status: "queued",
+          queuePosition: 2,
+          queueHeld: true,
+          queueHeldByRepoCap: true,
+          userMessageId: "message_send",
+          providerInstanceId,
+        },
+      ],
+      attempts: [],
+      nodes: [],
+      subagents: [],
+      messages: [
+        { id: "message_cut", createdBy: "user" },
+        { id: "message_result", createdBy: "agent" },
+        { id: "message_send", createdBy: "agent" },
+      ],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: continues })),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getMessagesById: messagesById(projection),
+            getThreadRecords: () => Effect.succeed(projection),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            lastCommittedAt: Effect.succeed(null),
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            cancelUnsettled: () => Effect.succeed([]),
+            signalCancellations: () => Effect.void,
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+
+      for (const runId of [resultRunId, sendRunId]) {
+        const recovered = committedInput?.events.flatMap((event) =>
+          event.type === "run.updated" && event.payload.id === runId
+            ? [
+                {
+                  queueHeld: event.payload.queueHeld,
+                  queueHeldByRestart: event.payload.queueHeldByRestart,
+                  queueHeldByRepoCap: event.payload.queueHeldByRepoCap,
+                },
+              ]
+            : [],
+        );
+        assert.deepEqual(
+          recovered ?? [],
+          hold === "untouched"
+            ? []
+            : [{ queueHeldByRestart: undefined, queueHeldByRepoCap: undefined, ...hold }],
+        );
+      }
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "strips queueHeldByRepoCap from a sibling send on a repeated restart behind an already restart-held result",
+  () => {
+    const threadId = ThreadId.make("thread_result_second_restart");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const driver = "codex";
+    const resultRunId = RunId.make("run_result_already_restart_held");
+    const sendRunId = RunId.make("run_send_still_cap_held");
+    const cutAttemptId = RunAttemptId.make("attempt_cut_2");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId, providerInstanceId, archivedAt: null, deletedAt: null },
+      runtimeRequests: [],
+      providerSessions: [{ id: "session_cut", providerInstanceId, driver, status: "ready" }],
+      providerThreads: [
+        {
+          id: "provider_thread_cut",
+          appThreadId: threadId,
+          ownerNodeId: null,
+          providerInstanceId,
+          providerSessionId: "session_cut",
+          driver,
+          nativeThreadRef: { nativeId: "native_cut", strength: "strong", driver },
+          status: "active",
+        },
+      ],
+      providerTurns: [
+        {
+          id: "provider_turn_cut",
+          providerThreadId: "provider_thread_cut",
+          runAttemptId: cutAttemptId,
+          status: "running",
+        },
+      ],
+      runs: [
+        {
+          id: RunId.make("run_cut_2"),
+          ordinal: 1,
+          status: "running",
+          activeAttemptId: cutAttemptId,
+          providerThreadId: "provider_thread_cut",
+          startedAt: DateTime.makeUnsafe("2026-12-28T10:00:00.000Z"),
+          userMessageId: "message_cut",
+          providerInstanceId,
+        },
+        {
+          id: resultRunId,
+          ordinal: 2,
+          status: "queued",
+          queuePosition: 1,
+          queueHeld: true,
+          queueHeldByRestart: true,
+          deliversResult: true,
+          userMessageId: "message_result",
+          providerInstanceId,
+        },
+        {
+          id: sendRunId,
+          ordinal: 3,
+          status: "queued",
+          queuePosition: 2,
+          queueHeld: true,
+          queueHeldByRepoCap: true,
+          userMessageId: "message_send",
+          providerInstanceId,
+        },
+      ],
+      attempts: [],
+      nodes: [],
+      subagents: [],
+      messages: [
+        { id: "message_cut", createdBy: "user" },
+        { id: "message_result", createdBy: "agent" },
+        { id: "message_send", createdBy: "agent" },
+      ],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: false })),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getMessagesById: messagesById(projection),
+            getThreadRecords: () => Effect.succeed(projection),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            lastCommittedAt: Effect.succeed(null),
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            cancelUnsettled: () => Effect.succeed([]),
+            signalCancellations: () => Effect.void,
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+
+      const recoveredSend = committedInput?.events.flatMap((event) =>
+        event.type === "run.updated" && event.payload.id === sendRunId
+          ? [
+              {
+                queueHeld: event.payload.queueHeld,
+                queueHeldByRestart: event.payload.queueHeldByRestart,
+                queueHeldByRepoCap: event.payload.queueHeldByRepoCap,
+              },
+            ]
+          : [],
+      );
+      assert.deepEqual(recoveredSend ?? [], [
+        { queueHeld: true, queueHeldByRestart: undefined, queueHeldByRepoCap: undefined },
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect.each([
   ["queued", true, "user"],
   ["queued", true, "agent"],
   ["queued", false, "user"],

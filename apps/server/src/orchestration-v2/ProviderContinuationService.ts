@@ -13,6 +13,7 @@ import * as Stream from "effect/Stream";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -82,6 +83,12 @@ export const layer = Layer.effectDiscard(
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    // A chat gives its machine seat back while it waits, so its result waits in line for one.
+    // Without admission nothing counts seats or runs the line, so every result just starts.
+    const waitsForSeat = Option.isSome(
+      yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
+    );
+    const deliversResult = waitsForSeat ? { deliversResult: true as const } : {};
     const retryAttempts = yield* Ref.make(new Map<string, RefusedCompletion>());
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
@@ -267,6 +274,7 @@ export const layer = Layer.effectDiscard(
                 generation: delivery.generation,
                 taskIds: delivery.taskIds,
               },
+              ...deliversResult,
             })
             .pipe(
               Effect.catchTags({
@@ -361,6 +369,7 @@ export const layer = Layer.effectDiscard(
             createdBy: "agent",
             // Only buffered wakes use creationSource "provider"; Claude would drain an empty buffer instead of prompting message_text.
             creationSource: request.delivery === "message_text" ? "server" : "provider",
+            ...(request.delivery === "message_text" ? deliversResult : {}),
           })
           .pipe(Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)));
         // Refused, a buffered wake's turn would keep working with no run; it ends with the session

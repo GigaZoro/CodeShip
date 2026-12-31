@@ -64,15 +64,21 @@ kill -USR2 "$pid"
 
 Automated heavy starts pass one gate,
 [`MemoryAdmission`](../../apps/server/src/resourceTelemetry/MemoryAdmission.ts). These are
-scheduled occurrences, `delegate_task` children (including another machine's child) and an
-agent's emulator boot. A new automated start path must call it too. Nothing else bounds how
-much starts at once across tasks, and the 24 GB Mac panicked with each task within its own
-limit. Chats the user starts are never gated.
+scheduled occurrences, `delegate_task` children (including another machine's child), an
+agent's emulator boot, and the implementation work an agent starts with a thread launch, a batch
+of threads or a message to an idle chat. A new automated start path must call it too. Nothing
+else bounds how much starts at once across tasks, and the 24 GB Mac panicked with each task
+within its own limit. Chats the user starts are never gated, nor is the result of a command or
+delegate, which continues work that already runs.
 
 - macOS judges the compressor's share of physical memory plus the kernel pressure level.
   Compressed memory is not used memory: a normal day reads about 0.31 and must keep
   starting work. The pressure level alone reads normal between warn readings, even at the
   panic, so only the share holds the gate shut.
+- Repository admission asks this gate last for an agent's implementation start, so a full
+  machine or red main is the reason reported first. A refused start is held in the queue of
+  messages waiting for a repository slot and starts once memory frees. `delegate_task` children
+  wait in a queue of their own instead, and a scheduled occurrence is skipped.
 - A probe that fails or times out admits the start. Linux without `MemAvailable` admits
   too, because free memory leaves out the reclaimable page cache.
 - A run condition is one short process and may be what frees the machine, as Machine
