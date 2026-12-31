@@ -1907,6 +1907,20 @@ it.live("holds a commit message no commit kept and refs only this checkout has",
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+it.live.skipIf(isWindowsHost)("releases a checkout whose index Git split", () =>
+  Effect.gen(function* () {
+    const { git, checkout, project, request } = yield* queuedCheckout();
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* git(checkout, "update-index", "--split-index");
+    expect(yield* releaseHold(request, project)).toBeNull();
+    const fs = yield* FileSystem.FileSystem;
+    const admin = (yield* git(checkout, "rev-parse", "--absolute-git-dir")).trim();
+    const fake = "sharedindex." + "a".repeat(40);
+    yield* fs.writeFileString(`${admin}/${fake}`, "only copy");
+    expect(yield* releaseHold(request, project)).toContain(fake);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
 it.live("lists each release's backup with its owner and an unowned folder without one", () =>
   Effect.gen(function* () {
     const fixture = yield* checkoutWithBuildFiles();
