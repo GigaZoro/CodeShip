@@ -12506,6 +12506,10 @@ it.live(
           "trace-settled",
           "trace-orphan-expired",
         ] as const;
+        // The recorder probes real shells, and refuses a run when the developer's startup files
+        // reorder PATH.
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-shell-home-" });
+        const shellEnv = { ...process.env, HOME: home };
         for (const id of ids) {
           const { eventsDir } = threadGitTracePaths(config.stateDir, id);
           yield* fs.makeDirectory(eventsDir, { recursive: true });
@@ -12514,7 +12518,7 @@ it.live(
               stateDir: config.stateDir,
               threadId: id,
               runId: "run-1",
-              environment: withThreadGitTraceEnvironment(process.env, eventsDir),
+              environment: withThreadGitTraceEnvironment(shellEnv, eventsDir),
               shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
             }),
           ).toBe(true);
@@ -12544,7 +12548,7 @@ it.live(
               stateDir: config.stateDir,
               threadId: resumableId,
               runId: "run-2",
-              environment: withThreadGitTraceEnvironment(process.env, resumablePaths.eventsDir),
+              environment: withThreadGitTraceEnvironment(shellEnv, resumablePaths.eventsDir),
               shellLaunch: GENERIC_GIT_TRACE_SHELL_LAUNCH,
             }),
           ).toBe(true);
