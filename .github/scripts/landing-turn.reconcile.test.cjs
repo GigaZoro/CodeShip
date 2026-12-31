@@ -25,6 +25,7 @@ const { recordPass } = require("./check-changed-receipt.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const {
   copyLanderScripts,
+  foreignGit,
   setup,
   setupReviewedStack,
   simulatedRemoteHost,
@@ -239,24 +240,70 @@ for (const [history, expected] of [
   );
 }
 
-test("AB#23400: a pruned unpublished copy leaves the review usable", POSIX_ONLY, async (t) => {
-  const { cwd, git, head, base, readMainPushes } = await setupReviewedStack(t);
-  const file = proposedCarryFile(cwd, head);
-  const tree = git(cwd, "rev-parse", "HEAD^{tree}");
-  const proposed = git(cwd, "commit-tree", tree, "-p", base, "-m", "Unpublished copy");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, "invalid");
-  const invalid = await land({ cwd, remote: "origin", check: () => assert.fail("invalid marker") });
-  assert.equal(invalid.status, "review-failed");
-  assert.deepEqual(readMainPushes(), []);
-  fs.writeFileSync(file, proposed);
-  git(cwd, "prune", "--expire=now");
-  assert.throws(() => git(cwd, "rev-parse", "--verify", "--quiet", proposed + "^{commit}"));
-  recordPass(cwd, tree, base);
-  const retry = await land({ cwd, remote: "origin", check: () => true });
-  assert.equal(retry.status, "landed");
-  assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
-});
+for (const partial of [false, true]) {
+  test(
+    `AB#23400: a pruned unpublished copy leaves the review usable (partial: ${partial})`,
+    POSIX_ONLY,
+    async (t) => {
+      const { cwd, git, head, base, readMainPushes } = await setupReviewedStack(
+        t,
+        partial ? "partial clone" : undefined,
+      );
+      if (partial)
+        assert.equal(git(cwd, "config", "remote.origin.partialclonefilter"), "blob:none");
+      const file = proposedCarryFile(cwd, head);
+      const tree = git(cwd, "rev-parse", "HEAD^{tree}");
+      const proposed = git(cwd, "commit-tree", tree, "-p", base, "-m", "Unpublished copy");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "invalid");
+      const invalid = await land({
+        cwd,
+        remote: "origin",
+        check: () => assert.fail("invalid marker"),
+      });
+      assert.equal(invalid.status, "review-failed");
+      assert.deepEqual(readMainPushes(), []);
+      fs.writeFileSync(file, proposed);
+      git(cwd, "prune", "--expire=now");
+      const missing = foreignGit(
+        cwd,
+        ["rev-parse", "--verify", "--quiet", proposed + "^{commit}"],
+        {
+          GIT_NO_LAZY_FETCH: "1",
+        },
+      );
+      assert.equal(missing.status, 1);
+      assert.equal(missing.stderr, "");
+      recordPass(cwd, tree, base);
+      const retry = await land({ cwd, remote: "origin", check: () => true });
+      assert.equal(retry.status, "landed");
+      assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);
+    },
+  );
+}
+
+test(
+  "AB#23400: an empty rebase after a later edit names the possible prior landing",
+  POSIX_ONLY,
+  async (t) => {
+    const { cwd, git, head, mover, readMainPushes } = await unconfirmedCopy(t);
+    fs.writeFileSync(path.join(mover, "first.txt"), "A later edit\n");
+    git(mover, "commit", "-qam", "Edit the landed file");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    const before = readMainPushes();
+    const messages = [];
+    const result = await land({
+      cwd,
+      remote: "origin",
+      check: () => assert.fail("empty rebase"),
+      report: (line) => messages.push(line),
+    });
+    assert.deepEqual(readMainPushes(), before);
+    assert.equal(git(cwd, "rev-parse", "HEAD"), head);
+    assert.equal(result.status, "review-failed");
+    assert.match(messages.join("\n"), /already landed/);
+  },
+);
 
 for (const offload of [true, false]) {
   test(
