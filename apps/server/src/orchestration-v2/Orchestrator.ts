@@ -6740,9 +6740,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 !restartLeavesThreadAsIs(thread, yield* DateTime.now))
             )
               yield* releaseUnattendedHolds(threadId, latest.id);
-            if (runs.some((run) => run.status === "queued" && run.queueHeldByRestart === true)) {
-              yield* releaseRestartHoldsAfterContinuation(threadId);
-            }
+            else if (
+              latest?.status === "failed" &&
+              runs.some((run) => run.status === "queued" && run.queueHeldByRestart === true) &&
+              (yield* hasSettledRestartContinuation(latest))
+            )
+              yield* releaseRestartHoldsAfterContinuation(threadId, latest.id);
             if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
             yield* startNextQueuedRun(threadId);
             return true;
@@ -22943,6 +22946,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(
         Effect.map(
           Option.exists((effect) => effect.status === "pending" || effect.status === "running"),
+        ),
+      );
+
+  const hasSettledRestartContinuation = (run: OrchestrationV2Run) =>
+    effectOutbox
+      .get(EffectOutbox.restartContinuationEffectId(run.id))
+      .pipe(
+        Effect.map(
+          Option.exists((effect) => effect.status !== "pending" && effect.status !== "running"),
         ),
       );
 
