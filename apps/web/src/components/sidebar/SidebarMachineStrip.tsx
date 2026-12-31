@@ -1,7 +1,11 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
-import { usePeerLinkHosts } from "../../state/peerLinks";
+import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { useLiveRefresh } from "../../hooks/useLiveRefresh";
+import { peerLinkEnvironment, usePeerLinkHosts } from "../../state/peerLinks";
+import { useEnvironmentQuery } from "../../state/query";
+import { useEnvironmentScope } from "../../state/session";
 import { MachineBadge } from "../MachineBadge";
 import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
@@ -14,13 +18,30 @@ import { t, tn } from "~/i18n";
 const FLEET_DESTINATION: SidebarNavDestination = "fleet";
 
 /**
- * The first machine may link to others. Only the open popover asks for those links and
- * loads resources, thread counts and usage limits.
+ * The names query probes no machines. Only the open popover loads live links and resources.
+ * If names are unavailable, leave the list accessible to clients that can read access settings.
  */
 export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
   const machines = useSidebarMachines();
   const hosts = usePeerLinkHosts();
-  if (machines.length < 2 && hosts.length === 0) return null;
+  const hostId =
+    machines.length === 1
+      ? (hosts.find((host) => host.environmentId === machines[0]?.environmentId)?.environmentId ??
+        null)
+      : null;
+  const mayReadNames = useEnvironmentScope(hostId, AuthOrchestrationReadScope);
+  const names = useEnvironmentQuery(
+    hostId && mayReadNames ? peerLinkEnvironment.names({ environmentId: hostId, input: {} }) : null,
+  );
+  useLiveRefresh(names.isPending ? null : names.refresh, {
+    key: `sidebar-link-names:${hostId}`,
+    enabled: hostId !== null && mayReadNames,
+  });
+  if (
+    machines.length < 2 &&
+    (hostId === null || (mayReadNames && names.error === null && !names.data?.links.length))
+  )
+    return null;
   return <MachineStripPopover machines={machines} />;
 });
 

@@ -358,7 +358,7 @@ export function MachineRows(props: {
         {rows.map(({ health: _health, tightest: _tightest, ...row }) => (
           <MachineRow key={row.machine.environmentId} {...row} onLeave={props.onLeave} />
         ))}
-        <LinkedMachineSuggestions machines={props.machines} />
+        <LinkedMachineSuggestions machines={props.machines} onLeave={props.onLeave} />
       </ul>
     </div>
   );

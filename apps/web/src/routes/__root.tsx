@@ -23,6 +23,7 @@ import { ThreadFolderNameDialogHost } from "../components/ThreadFolderNameDialog
 import { GuestShareDialogHost } from "../components/chat/GuestShareControls";
 import { UseInAnotherAppDialogHost } from "../components/mcp/UseInAnotherAppDialog";
 import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
+import { AddLinkedMachineDialogHost } from "../components/settings/AddLinkedMachineAction";
 import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
 import { WorktreeLayoutApprovalDialogHost } from "../components/WorktreeLayoutApprovalDialogHost";
 import { DevReplayHost } from "../components/DevReplayHost";
@@ -220,6 +221,7 @@ function RootRouteBranch() {
       <ConnectDeviceApprovalCoordinator />
       <ProofKeyRecoveryCoordinator />
       <AddProjectToMachineDialogHost />
+      <AddLinkedMachineDialogHost />
       <UseInAnotherAppDialogHost />
       {import.meta.env.DEV && primaryEnvironmentAuthenticated ? <DevReplayHost /> : null}
     </>

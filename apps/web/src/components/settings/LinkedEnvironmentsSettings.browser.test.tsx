@@ -13,7 +13,9 @@ import { peerLinkEnvironment } from "~/state/peerLinks";
 import { axeViolations } from "../../../test/axe";
 import { render } from "../../../test/render";
 import { SidebarMachineStrip } from "../sidebar/SidebarMachineStrip";
-import { SidebarProvider } from "../ui/sidebar";
+import { SidebarNavRailFleetItem } from "../sidebar/SidebarNavRail";
+import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
+import { AddLinkedMachineDialogHost } from "./AddLinkedMachineAction";
 import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
 
 const hostId = EnvironmentId.make("mac");
@@ -33,6 +35,7 @@ const vmLink: PeerLinkSummary = {
 // What the host's `peerLinks.list` answers. The CLI and agents link machines without this client.
 const server = vi.hoisted(() => ({
   links: [] as Array<PeerLinkSummary>,
+  otherLinks: [] as Array<PeerLinkSummary>,
   started: 0,
   interrupted: 0,
   answer: Promise.resolve(),
@@ -40,6 +43,7 @@ const server = vi.hoisted(() => ({
 
 function setup() {
   server.links = [];
+  server.otherLinks = [];
   server.started = 0;
   server.interrupted = 0;
   server.answer = Promise.resolve();
@@ -84,19 +88,34 @@ vi.mock(import("~/state/peerLinks"), async (original) => {
     ),
   ).pipe(AtomModule.swr({ staleTime: 10_000, revalidateOnMount: true }));
   const denied = AtomModule.make(false);
-  const lists = AtomModule.make((get) => [get(list)]);
+  const names = AtomModule.make(() => AsyncResult.success({ links: server.links }));
+  const lists = AtomModule.make((get) => [
+    ...(server.otherLinks.length ? [AsyncResult.success({ links: server.otherLinks })] : []),
+    get(list),
+  ]);
   return {
     ...actual,
-    usePeerLinkHosts: () => [{ environmentId: pairingHostId, label: "Desk" }] as never,
+    usePeerLinkHosts: () =>
+      [
+        ...(server.otherLinks.length ? [{ environmentId: hostId, label: "Other" }] : []),
+        { environmentId: pairingHostId, label: "Desk" },
+      ] as never,
     peerLinkListsAtom: () => lists,
     peerLinkEnvironment: {
       ...actual.peerLinkEnvironment,
       list: (() => list) as never,
+      names: (() => names) as never,
       link: { ...actual.peerLinkEnvironment.link, permissionAtom: () => denied },
       unlink: { ...actual.peerLinkEnvironment.unlink, permissionAtom: () => denied },
     },
   };
 });
+
+vi.mock(import("~/state/session"), async (original) => ({
+  ...(await original()),
+  useEnvironmentsWithScope: () => new Set([pairingHostId]),
+  useEnvironmentScope: () => true,
+}));
 
 function pairing(allowed = true) {
   setup();
@@ -123,6 +142,7 @@ function pairing(allowed = true) {
     save,
     settings: (
       <RegistryContext value={registry}>
+        <AddLinkedMachineDialogHost />
         <LinkedEnvironmentsSettings
           environmentId={pairingHostId}
           environmentLabel={null}
@@ -132,8 +152,14 @@ function pairing(allowed = true) {
     ),
     strip: (
       <RegistryContext value={registry}>
+        <AddLinkedMachineDialogHost />
         <SidebarProvider>
-          <SidebarMachineStrip />
+          <div className="fixed bottom-0 start-0 w-64">
+            <SidebarMachineStrip />
+          </div>
+          <SidebarMenu>
+            <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+          </SidebarMenu>
         </SidebarProvider>
       </RegistryContext>
     ),
@@ -209,21 +235,48 @@ describe("LinkedEnvironmentsSettings", () => {
     expect(flow.save).toHaveBeenCalledTimes(reason === "pairing failed" ? 1 : 0);
   });
 
-  it("returns keyboard focus to the sidebar suggestion after canceling manual pairing", async () => {
-    using flow = pairing(false);
-    await using screen = await render(flow.strip);
-    await screen.getByRole("button", { name: /^Machines:/ }).click();
-    const list = page.getByRole("dialog", { name: "Machines" });
-    const add = list.getByRole("button", { name: "Add to this app" });
-    await expect.element(add).toHaveAccessibleDescription(vmLink.label);
-    (add.element() as HTMLElement).focus();
-    await userEvent.keyboard("{Enter}");
-    const dialog = page.getByRole("dialog", { name: "Add boat-task to this app" });
-    await expect.element(dialog.getByRole("textbox", { name: "Pairing code" })).toHaveFocus();
-    await userEvent.keyboard("{Escape}");
-    await expect.element(add).toHaveFocus();
-    expect(flow.request).not.toHaveBeenCalled();
-  });
+  it.each([
+    { width: 390, trigger: /^Machines:/ },
+    { width: 1024, trigger: /^Fleet$/ },
+  ])(
+    "keeps the manual form above the machine list at $width px and restores focus",
+    async ({ width, trigger }) => {
+      await page.viewport(width, 780);
+      using flow = pairing(false);
+      server.links.push(
+        ...Array.from({ length: 5 }, (_, i) => ({
+          ...vmLink,
+          label: `Guest ${i}`,
+          environmentId: EnvironmentId.make(`guest-${i}`),
+        })),
+      );
+      await using screen = await render(flow.strip);
+      const opener = screen.getByRole("button", { name: trigger });
+      await opener.click();
+      const list = page.getByRole("dialog", { name: "Machines" });
+      const add = list.getByRole("button", { name: "Add to this app" }).first();
+      await expect.element(add).toHaveAccessibleDescription(vmLink.label);
+      (add.element() as HTMLElement).focus();
+      await userEvent.keyboard("{Enter}");
+      const dialog = page.getByRole("dialog", { name: "Add boat-task to this app" });
+      const field = dialog.getByRole("textbox", { name: "Pairing code" });
+      await expect.element(field).toHaveFocus();
+      await expect.poll(() => document.querySelector('[data-slot="popover-popup"]')).toBeNull();
+      for (const control of [
+        field,
+        dialog.getByRole("button", { name: "Cancel" }),
+        dialog.getByRole("button", { name: "Add to this app" }),
+      ]) {
+        const { x, y, width, height } = control.element().getBoundingClientRect();
+        expect(
+          dialog.element().contains(document.elementFromPoint(x + width / 2, y + height / 2)),
+        ).toBe(true);
+      }
+      await userEvent.keyboard("{Escape}");
+      await expect.element(opener).toHaveFocus();
+      expect(flow.request).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps the sidebar action in place while checking an unreachable address", async () => {
     using flow = pairing();
@@ -240,6 +293,8 @@ describe("LinkedEnvironmentsSettings", () => {
     const adding = list.getByRole("button", { name: "Adding…" });
     await expect.element(adding).toBeDisabled();
     expect((adding.element() as HTMLElement).offsetWidth).toBe(width);
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => document.querySelector('[data-slot="popover-popup"]')).toBeNull();
     probe.resolve(false);
 
     const dialog = page.getByRole("dialog", { name: "Add boat-task to this app" });
@@ -247,6 +302,42 @@ describe("LinkedEnvironmentsSettings", () => {
       .element(dialog.getByRole("textbox", { name: "Address" }))
       .toHaveValue(vmLink.urls[0]!);
     expect(flow.save).not.toHaveBeenCalled();
+  });
+
+  it("offers one action via the eligible host when two hosts link to the same machine", async () => {
+    using flow = pairing();
+    server.otherLinks = [{ ...vmLink, access: "auto" }];
+    await using screen = await render(flow.strip);
+    await screen.getByRole("button", { name: /^Machines:/ }).click();
+    const list = page.getByRole("dialog", { name: "Machines" });
+    await expect.element(list.getByText("Linked via Desk")).toBeVisible();
+    expect(list.getByRole("button", { name: "Add to this app" }).elements()).toHaveLength(1);
+    await list.getByRole("button", { name: "Add to this app" }).click();
+    await expect.poll(() => flow.saved).toBe(true);
+    expect(flow.request.mock.calls.map(([, input]) => input.environmentId)).toEqual([
+      pairingHostId,
+    ]);
+  });
+
+  it("shows a progress row while the linked machine list is loading", async () => {
+    using flow = pairing();
+    const answer = Promise.withResolvers<void>();
+    server.answer = answer.promise;
+    await using screen = await render(flow.strip);
+    await screen.getByRole("button", { name: /^Machines:/ }).click();
+    const list = page.getByRole("dialog", { name: "Machines" });
+    await expect.element(list).toBeVisible();
+    expect(list.getByText("Loading linked environments…").elements()).toHaveLength(1);
+    answer.resolve();
+    await expect.element(list.getByText(vmLink.label)).toBeVisible();
+  });
+
+  it("keeps the single-machine footer clear when the host has no links", async () => {
+    using flow = pairing();
+    server.links = [];
+    await using screen = await render(flow.strip);
+    expect(screen.getByRole("button", { name: /^Machines:/ }).elements()).toHaveLength(0);
+    expect(server.started).toBe(0);
   });
 
   it("remembers a dismissal after reopening the list but still allows adding in Settings", async () => {

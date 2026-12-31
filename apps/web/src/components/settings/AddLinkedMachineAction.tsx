@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtom, useAtomSet, useAtomValue } from "@effect/atom-react";
 import type { AddLinkedMachineRoute } from "@t3tools/client-runtime/link-request";
 import {
   RelayConnectionRegistration,
@@ -11,11 +11,13 @@ import {
 import { pairsThroughLink } from "@t3tools/client-runtime/state/peerLinks";
 import type { EnvironmentId, PeerLinkSummary } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
 import { useId, useState } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
 import { connectPairing as connectPairingAtom } from "~/connection/onboarding";
 import { t } from "~/i18n";
+import type { AddEnvironmentPrefill } from "~/state/linkedThreadView";
 import { peerLinkEnvironment } from "~/state/peerLinks";
 import { usePairThroughLink } from "~/state/proofKeyRecovery";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -49,26 +51,27 @@ const addedToast = (name: string) =>
     description: t("It now shows in the machine list and reconnects on app startup."),
   });
 
+// A probe can finish after the popover that started it has closed.
+const manualPairing = Atom.make<AddEnvironmentPrefill | null>(null).pipe(
+  Atom.withLabel("linked-machine:manual-pairing"),
+);
+
 export function AddLinkedMachineAction({
   viaEnvironmentId,
   link,
   route,
+  onLeave,
 }: {
   readonly viaEnvironmentId: EnvironmentId;
   readonly link: PeerLinkSummary;
   readonly route: Exclude<AddLinkedMachineRoute, { readonly kind: "in-app" }>;
+  readonly onLeave?: (() => void) | undefined;
 }) {
   const register = useAtomCommand(environmentCatalog.register, { reportFailure: false });
   const mayPair = useAtomValue(peerLinkEnvironment.pairClient.permissionAtom(viaEnvironmentId));
   const pairThroughLink = usePairThroughLink();
-  const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
-  const [open, setOpen] = useState(false);
-  const [host, setHost] = useState("");
-  const [pairingCode, setPairingCode] = useState("");
+  const openManual = useAtomSet(manualPairing);
   const [busy, setBusy] = useState(false);
-  const formId = useId();
-  const codeId = useId();
-  const hintId = useId();
 
   const add = async () => {
     if (busy) return;
@@ -89,8 +92,11 @@ export function AddLinkedMachineAction({
         }
         if (outcome.type === "manual") address = outcome.host ?? address;
       }
-      setHost(address ?? "");
-      setOpen(true);
+      onLeave?.();
+      openManual(
+        (current) =>
+          current ?? { environmentId: link.environmentId, label: link.label, host: address },
+      );
       return;
     }
     setBusy(true);
@@ -108,6 +114,48 @@ export function AddLinkedMachineAction({
       failureToast(String(squashAtomCommandFailure(result)));
     }
   };
+
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      aria-description={link.label}
+      aria-disabled={busy}
+      aria-busy={busy}
+      onClick={() => void add()}
+    >
+      <span className="grid">
+        <span className={busy ? "invisible col-start-1 row-start-1" : "col-start-1 row-start-1"}>
+          {t("Add to this app")}
+        </span>
+        {busy ? <span className="col-start-1 row-start-1">{t("Adding…")}</span> : null}
+      </span>
+    </Button>
+  );
+}
+
+export function AddLinkedMachineDialogHost() {
+  const [request, setRequest] = useAtom(manualPairing);
+  return request === null ? null : (
+    <ManualPairingDialog link={request} onClose={() => setRequest(null)} />
+  );
+}
+
+function ManualPairingDialog({
+  link,
+  onClose,
+}: {
+  link: AddEnvironmentPrefill;
+  onClose: () => void;
+}) {
+  const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
+  const [open, setOpen] = useState(true);
+  const [host, setHost] = useState(link.host ?? "");
+  const [pairingCode, setPairingCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const formId = useId();
+  const codeId = useId();
+  const hintId = useId();
 
   const addWithCode = async () => {
     if (busy || host.trim() === "" || pairingCode.trim() === "") return;
@@ -130,27 +178,15 @@ export function AddLinkedMachineAction({
   return (
     <Dialog
       open={open}
+      onOpenChangeComplete={(next) => {
+        if (!next) onClose();
+      }}
       onOpenChange={(next) => {
         if (!next && busy) return;
         if (!next) setPairingCode("");
         setOpen(next);
       }}
     >
-      <Button
-        size="xs"
-        variant="outline"
-        aria-description={link.label}
-        aria-disabled={busy}
-        aria-busy={busy}
-        onClick={() => void add()}
-      >
-        <span className="grid">
-          <span className={busy ? "invisible col-start-1 row-start-1" : "col-start-1 row-start-1"}>
-            {t("Add to this app")}
-          </span>
-          {busy ? <span className="col-start-1 row-start-1">{t("Adding…")}</span> : null}
-        </span>
-      </Button>
       <DialogPopup className="max-w-md">
         <DialogHeader>
           <DialogTitle>{t("Add {name} to this app", { name: link.label })}</DialogTitle>

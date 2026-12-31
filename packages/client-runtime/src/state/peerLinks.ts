@@ -224,11 +224,12 @@ export interface LinkThroughRoute {
 
 /**
  * The machines `sourceEnvironmentId` can link to without a pasted code: those another of the
- * client's environments reaches over a full-access link that answers. `hosts` are environments
+ * client's environments reaches over a full-access link that answers. For this client
+ * itself there is no source environment to exclude. `hosts` are environments
  * the client is connected to and manages access on, the only ones it may ask.
  */
 export function linkThroughRoutes(input: {
-  readonly sourceEnvironmentId: EnvironmentId;
+  readonly sourceEnvironmentId: EnvironmentId | null;
   readonly hosts: ReadonlyArray<LinkHost>;
   readonly now: DateTime.Utc;
 }): ReadonlyMap<EnvironmentId, LinkThroughRoute> {

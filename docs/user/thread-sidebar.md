@@ -646,7 +646,7 @@ pop-up say the same instead of one per thread. Click it to open Machines, Usage 
 goes away by itself when the cause clears, and **Background notices** notes **Recovered**.
 
 The bottom of the web and desktop sidebar lists machines by initial when you have more than one
-or can view linked environments. Open the list to [add a linked machine](./machines.md) or see
+or your machine links to another. Open the list to [add a linked machine](./machines.md) or see
 each machine's connection, when it was last seen, how many threads are working or need
 you, its tightest usage limit, and **Reconnect**. On mobile, the title at the top names a machine
 you cannot reach; pull down on the thread list to reconnect. Notifications name the project and the
