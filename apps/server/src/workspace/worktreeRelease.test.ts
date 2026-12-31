@@ -1531,6 +1531,7 @@ const checkoutFamilyDatabase = (fixture: { root: string; checkout: string }) =>
         CREATE TABLE orchestration_v2_projection_threads (
           thread_id TEXT PRIMARY KEY,
           project_id TEXT NOT NULL,
+          provider_instance_id TEXT,
           deleted_at TEXT,
           payload_json TEXT NOT NULL
         );
@@ -1539,7 +1540,34 @@ const checkoutFamilyDatabase = (fixture: { root: string; checkout: string }) =>
           thread_id TEXT NOT NULL,
           ordinal INTEGER NOT NULL,
           status TEXT NOT NULL,
-          completed_at TEXT
+          completed_at TEXT,
+          payload_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE orchestration_v2_projection_messages (
+          message_id TEXT PRIMARY KEY,
+          role TEXT NOT NULL,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_turn_items (
+          turn_item_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          run_id TEXT,
+          node_id TEXT,
+          ordinal INTEGER NOT NULL,
+          type TEXT NOT NULL,
+          status TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_provider_sessions (
+          provider_session_id TEXT PRIMARY KEY,
+          provider_instance_id TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_provider_session_bindings (
+          provider_session_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL
         );
         CREATE TABLE orchestration_v2_projection_subagents (
           subagent_id TEXT PRIMARY KEY,
@@ -1604,12 +1632,12 @@ const checkoutFamilyDatabase = (fixture: { root: string; checkout: string }) =>
             `UPDATE orchestration_v2_projection_subagents SET status = ?, completed_at = ? WHERE subagent_id = ?`,
           )
           .run(status, completedAt, subagentId);
-      const queue = () =>
+      const queue = (runId = familyOwnerRunId) =>
         queueWorktreeRelease({
           stateDir: NodePath.join(fixture.root, "state"),
           dbPath,
           threadId: familyOwnerId,
-          runId: familyOwnerRunId,
+          runId,
           worktreePath: fixture.checkout,
           durableRef: "refs/heads/main",
         });
@@ -1769,12 +1797,61 @@ it.live.each(["alone", "with a helper", "of a helper"] as const)(
         }
         record({ ...settled, delegatedFrom: { environmentId: "launcher", threadId: "launcher" } });
         expect(yield* refusal).toContain(
-          `The last run of thread ${cutId} ended ${status}, and the environment that started the thread confirms only a completed run. Continue the thread until a run completes, then release the checkout again.`,
+          `The last run of thread ${cutId} ended ${status}, and the environment that started the thread confirms only a completed run. Send a follow-up from the thread that started it, let that run complete, then release the checkout again.`,
         );
         expect((yield* store.getWorkspace(fixture.checkout))?.requestJson ?? null).toBeNull();
         record({ ...settled, delegatedFrom: null });
         yield* family.queue();
         expect((yield* readQueuedRequest(fixture.checkout)).runId).toBe(familyOwnerRunId);
+        yield* store.withdrawRelease({ worktreePath: fixture.checkout });
+      }
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each(["alone", "with a helper", "of a helper"] as const)(
+  "releases the run a chat shows as its latest when a later message never started (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const family = yield* checkoutFamilyDatabase(fixture);
+      if (kind !== "alone") {
+        family.addThread("helper", familyOwnerId);
+        family.addRun("run:helper:1", "helper");
+      }
+      const [chatId, ranRunId] =
+        kind === "of a helper" ? ["helper", "run:helper:1"] : [familyOwnerId, familyOwnerRunId];
+      const endedAt = "2026-12-08T19:00:00.000Z";
+      family.db
+        .prepare(`UPDATE orchestration_v2_projection_runs SET completed_at = ? WHERE run_id = ?`)
+        .run(endedAt, ranRunId);
+      family.db
+        .prepare(
+          `UPDATE orchestration_v2_projection_threads SET payload_json = json_patch(payload_json, ?) WHERE thread_id = ?`,
+        )
+        .run(
+          JSON.stringify({ settledOverride: "settled", settledAt: "2026-12-08T20:00:00.000Z" }),
+          chatId,
+        );
+      const steeredRunId = "run:steered";
+      family.db
+        .prepare(
+          `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES (?, ?, 2, 'cancelled')`,
+        )
+        .run(steeredRunId, chatId);
+      const store = yield* WorktreeOwnershipStore;
+      for (const [cancelledAt, latest] of [
+        ["2026-12-08T18:59:59.999Z", ranRunId],
+        [endedAt, ranRunId],
+        ["2026-12-08T19:00:00.001Z", steeredRunId],
+      ] as const) {
+        family.db
+          .prepare(`UPDATE orchestration_v2_projection_runs SET completed_at = ? WHERE run_id = ?`)
+          .run(cancelledAt, steeredRunId);
+        yield* family.queue(kind === "of a helper" ? familyOwnerRunId : latest);
+        const request = yield* readQueuedRequest(fixture.checkout);
+        expect(
+          request.family?.find((member) => member.threadId === chatId)?.runId ?? request.runId,
+        ).toBe(latest);
         yield* store.withdrawRelease({ worktreePath: fixture.checkout });
       }
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),

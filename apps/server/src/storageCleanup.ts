@@ -1985,16 +1985,6 @@ const make = Effect.gen(function* () {
       return "requested run has unfinished work or was superseded";
     if (!latestRunFinished(shell))
       return `last run ended ${shell.status} and its thread was not settled as finished after it`;
-    if (request.family) {
-      const changed = yield* sql`
-        SELECT 1 WHERE NOT EXISTS (
-          SELECT 1 FROM (SELECT run_id, status FROM orchestration_v2_projection_runs
-            WHERE thread_id = ${shell.id} ORDER BY ordinal DESC LIMIT 1)
-          WHERE run_id = ${request.runId} AND status IN ('completed','failed','cancelled','interrupted')
-        )
-      `.pipe(NodeSqliteClient.readOnly);
-      if (changed.length) return "latest family run changed or did not finish";
-    }
     if (shell.delegatedFrom && !(yield* peerReceivedResult(sql, shell, request.runId)))
       return peerResultHold;
     if (yield* engine.delegatedTaskResultPending(shell.id))

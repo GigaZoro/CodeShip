@@ -71,6 +71,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { identifyFailureCause } from "../failures/causeKey.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { shellLatestRunIdSql } from "./shellLatestRun.ts";
 import { isLiveCallerShell } from "../mcp/threadAccess.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
@@ -134,6 +135,16 @@ const traceSqlStatements = () => {
 };
 
 /** The shell index flags every live shell and matches its shells on the fields subscriber trims read. */
+/** The latest run as the release command reads it, without a server. */
+const latestRunIdForRelease = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly run_id: string | null }>`
+    SELECT ${sql.literal(shellLatestRunIdSql("t"))} AS run_id
+    FROM orchestration_v2_projection_threads t WHERE t.thread_id = ${threadId}
+  `;
+  return rows[0]!.run_id;
+});
+
 const assertShellIndexCoversShells = Effect.fnUntraced(function* () {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const snapshot = yield* store.getShellSnapshot();
@@ -11879,6 +11890,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           const memoryShell = ProjectionStore.threadShellFromProjection(
             yield* projectionStore.getThreadProjection(threadId),
           );
+          assert.equal(yield* latestRunIdForRelease(threadId), sqlShell?.latestRunId ?? null);
           return [sqlShell, memoryShell].map((shell) => ({
             latestRunId: shell?.latestRunId ?? null,
             activityRunStatus: shell?.activityRunStatus ?? null,
@@ -12160,6 +12172,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             (row) => row.id === threadId,
           )!;
           const memoryShell = ProjectionStore.threadShellFromProjection(projection);
+          assert.equal(yield* latestRunIdForRelease(threadId), sqlShell.latestRunId);
           const expected = activityStatus === "completed" ? null : DateTime.toEpochMillis(now);
           const timestamp = (value: DateTime.Utc | null | undefined) =>
             value == null ? null : DateTime.toEpochMillis(value);
@@ -12195,6 +12208,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         assert.equal(shell.latestRunId, "run:clock:newer");
       }
+      assert.equal(yield* latestRunIdForRelease(threadId), "run:clock:newer");
 
       yield* projectionStore.apply({
         id: EventId.make("event:clock:newer:held"),
@@ -12225,6 +12239,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.equal(heldShell.queueHeld, true);
         assert.equal(heldShell.hasQueuedRuns, true);
       }
+      assert.equal(yield* latestRunIdForRelease(threadId), runId);
 
       yield* projectionStore.apply({
         id: EventId.make("event:projection-shell-interruptible:held-first"),
@@ -13825,6 +13840,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const memoryShell = ProjectionStore.threadShellFromProjection(projection);
         const shells = yield* store.getShellSnapshot();
         const sqlShell = shells.threads.find((row) => row.id === threadId)!;
+        assert.equal(yield* latestRunIdForRelease(threadId), sqlShell.latestRunId);
         for (const shell of [memoryShell, sqlShell]) {
           assert.equal(shell.lastError, lastError);
           assert.equal(shell.lastErrorClass, lastErrorClass);

@@ -845,12 +845,16 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
+The run to pass is the one the chat shows as its latest. A later message that was removed, or
+handed to the running turn, before it started leaves that run the latest.
+
 A run that failed, was cancelled or was interrupted may still be retried until its own chat
 is settled after it, so the command refuses to release its checkout and names the chat. Settle
 that chat first, also when it only shares the checkout. If it is parked or was settled before the
 run ended, un-settle it and settle it again. The run then counts as finished, and every other
 check still applies. A helper that another machine started needs a completed run, because that
-machine confirms nothing else.
+machine confirms nothing else: send it a follow-up from the chat that started it and let that
+run complete.
 
 Run `t3 thread release-queue` on the server machine to see pending requests and their last
 known hold reasons. Requests pending for at least 24 hours are marked stale. Use `--json`
@@ -872,7 +876,8 @@ the queued request.
 When a root chat shares the exact checkout and branch with its subagents or side chats, pass
 the root chat's IDs. The command records each member and its current run. The root must
 settle after the work finishes. A parent must receive each delegate's result in a
-completed run. An unfinished run or an outstanding delivery keeps the checkout.
+completed run, or be settled as finished after the result came in, with nothing left to
+deliver to it. An unfinished run or an outstanding delivery keeps the checkout.
 For an older acknowledgement, CodeShip can verify the full result in the original
 `delegate_task` response. If the available records cannot establish which result the
 parent received, read the delegate's final result again from an active parent run and

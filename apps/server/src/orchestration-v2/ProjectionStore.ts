@@ -34,7 +34,6 @@ import {
   AUTHENTICATION_FAILED_FAILURE_CODE,
   countOlderSettledFolders,
   currentParkedWork,
-  IDLE_COMPACTION_TEXT,
   idleCompactionOf,
   isQueuedProviderThreadPlaceholder,
   type OrchestrationV2AppThread,
@@ -119,6 +118,14 @@ import {
   TURN_ITEM_PAYLOAD_REMOVE_PATHS,
   turnItemPayloadSql,
 } from "./TurnItemPayloadColumns.ts";
+import {
+  idleCompactionMessageSql,
+  latestExecutedRunIdSql,
+  latestRootFailureItemIdSql,
+  PRESENTED_RUN_SQL,
+  silentRunSql,
+  threadLastErrorSql,
+} from "./shellLatestRun.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
@@ -3504,21 +3511,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     // query must filter on the same status list as the index of migration 060.
     const LIVE_NODES_INDEX = sql.literal("INDEXED BY orchestration_v2_projection_nodes_live_idx");
 
-    // Mirrors latestExecutedRun: excludes queued and never-started cancelled runs.
-    const latestExecutedRunIdSql = (threadIdExpr: string) => {
-      const thread = sql.literal(threadIdExpr);
-      return sql`SELECT latest.run_id FROM orchestration_v2_projection_runs latest
-        WHERE latest.thread_id = ${thread}
-          AND latest.status <> 'queued'
-          AND NOT (
-            latest.status = 'cancelled'
-            AND json_extract(latest.payload_json, '$.startedAt') IS NULL
-          )
-        ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
-          latest.ordinal DESC, latest.run_id DESC
-        LIMIT 1`;
-    };
-
     // An ended task whose completion was acknowledged, delivered or disposed, outside an active run.
     const settledSubagent = (row: Statement.Fragment) => sql`(
       ${row}.status IN ('completed', 'failed', 'cancelled', 'interrupted')
@@ -6645,28 +6637,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               )
               SELECT MAX(depth) FROM chain
             ) AS resume_depth,
-            (
-              SELECT json_extract(session.payload_json, '$.lastError')
-              -- Keep bindings outermost: one provider instance can hold every session.
-              FROM orchestration_v2_projection_provider_session_bindings binding
-              CROSS JOIN orchestration_v2_projection_provider_sessions session
-                ON session.provider_session_id = binding.provider_session_id
-              WHERE binding.thread_id = t.thread_id
-                AND session.provider_instance_id = t.provider_instance_id
-              ORDER BY session.updated_at DESC, session.provider_session_id DESC
-              LIMIT 1
-            ) AS last_error
+            ${sql.literal(threadLastErrorSql("t"))} AS last_error
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
-            ${latestExecutedRunIdSql("t.thread_id")}
+            ${sql.literal(latestExecutedRunIdSql("t.thread_id"))}
           ) AND r.status = 'failed'
           INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
-            SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
-            WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
-              AND error.type = 'error' AND error.status = 'failed'
-              AND error.node_id IS json_extract(r.payload_json, '$.rootNodeId')
-            ORDER BY error.updated_at DESC, error.ordinal DESC, error.turn_item_id DESC
-            LIMIT 1
+            ${sql.literal(latestRootFailureItemIdSql("r"))}
           )
           WHERE t.deleted_at IS NULL
             ${options.threadId === undefined ? sql.literal("") : sql`AND t.thread_id = ${options.threadId}`}
@@ -7377,15 +7354,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ) AS last_work_at
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
-            ${latestExecutedRunIdSql("t.thread_id")}
+            ${sql.literal(latestExecutedRunIdSql("t.thread_id"))}
           ) AND r.status = 'failed'
           INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
-            SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
-            WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
-              AND error.type = 'error' AND error.status = 'failed'
-              AND error.node_id IS json_extract(r.payload_json, '$.rootNodeId')
-            ORDER BY error.updated_at DESC, error.ordinal DESC, error.turn_item_id DESC
-            LIMIT 1
+            ${sql.literal(latestRootFailureItemIdSql("r"))}
           )
           WHERE t.deleted_at IS NULL
             ${options.threadId === undefined ? sql`` : sql`AND t.thread_id = ${options.threadId}`}
@@ -11238,25 +11210,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
         ELSE 0 END
     )`;
-    // Mirror idleCompactionOf, including JavaScript trim whitespace.
-    const isIdleCompactionMessage = (alias: string) => {
-      const payload = sql.literal(`${alias}.payload_json`);
-      return sql`(
-        ${sql.literal(`${alias}.role`)} = 'user'
-        AND lower(trim(json_extract(${payload}, '$.text'),
-          char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
-            8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)
-        )) = ${IDLE_COMPACTION_TEXT}
-        AND coalesce(json_array_length(${payload}, '$.attachments'), 0) = 0
-        AND (
-          json_extract(${payload}, '$.idleCompaction') IS NOT NULL
-          OR (
-            json_extract(${payload}, '$.createdBy') = 'agent'
-            AND json_extract(${payload}, '$.creationSource') = 'server'
-          )
-        )
-      )`;
-    };
+    const isIdleCompactionMessage = (alias: string) => sql.literal(idleCompactionMessageSql(alias));
 
     // The one rule for a thread's opening user message, shared by the shell, settlement and
     // getThreadOrigin. Fork migration 52's partial index serves the WHERE and ORDER BY exactly.
@@ -11270,51 +11224,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       LIMIT 1
     `;
     const SHELL_THREAD_ID = sql.literal("t.thread_id");
-    // Mirrors isSilentRunForShell.
-    const isSilentShellRun = (alias: string) => {
-      const run = sql.literal(alias);
-      return sql`(
-        ${run}.status <> 'failed'
-        AND EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_messages prompt
-          WHERE prompt.message_id = json_extract(${run}.payload_json, '$.userMessageId')
-            AND ${isIdleCompactionMessage("prompt")}
-        ) AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items compaction
-          WHERE compaction.thread_id = ${run}.thread_id AND compaction.run_id = ${run}.run_id
-            AND compaction.type = 'compaction'
-            AND compaction.status = 'failed'
-        )
-      )`;
-    };
-    // The newest run not held or outlived before it started, matching latestUnheldRun.
+    const isSilentShellRun = (alias: string) => sql.literal(silentRunSql(alias));
     const presentedShellRunId = (threadId: Statement.Fragment) => sql`(
-      SELECT candidate.run_id
-      FROM orchestration_v2_projection_runs candidate
-      WHERE candidate.thread_id = ${threadId}
-        AND NOT (
-          candidate.status = 'queued'
-          AND json_extract(candidate.payload_json, '$.queueHeld') IS 1
-        )
-        AND NOT (
-          candidate.status = 'cancelled'
-          AND json_extract(candidate.payload_json, '$.startedAt') IS NULL
-          AND candidate.completed_at IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_runs earlier
-            WHERE earlier.thread_id = candidate.thread_id
-              AND earlier.ordinal < candidate.ordinal
-              AND earlier.status <> 'queued'
-              AND NOT ${isSilentShellRun("earlier")}
-              AND (
-                earlier.completed_at IS NULL
-                OR julianday(earlier.completed_at) >= julianday(candidate.completed_at)
-              )
-          )
-        )
-        AND NOT ${isSilentShellRun("candidate")}
-      ORDER BY candidate.ordinal DESC, candidate.run_id DESC
-      LIMIT 1
+      SELECT candidate.run_id FROM orchestration_v2_projection_runs candidate
+      WHERE candidate.thread_id = ${threadId} AND ${sql.literal(PRESENTED_RUN_SQL)}
     )`;
 
     // Mirrors isBackgroundWakeRunForShell. Stored sources keep the legacy encoding, where a
@@ -11436,17 +11349,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ORDER BY r.ordinal DESC, r.run_id DESC
                 LIMIT 1
               ) AS activity_run_model_selection_json,
-              (
-                SELECT json_extract(session.payload_json, '$.lastError')
-                -- Keep bindings outermost: one provider instance can hold every session.
-                FROM orchestration_v2_projection_provider_session_bindings binding
-                CROSS JOIN orchestration_v2_projection_provider_sessions session
-                  ON session.provider_session_id = binding.provider_session_id
-                WHERE binding.thread_id = t.thread_id
-                  AND session.provider_instance_id = t.provider_instance_id
-                ORDER BY session.updated_at DESC, session.provider_session_id DESC
-                LIMIT 1
-              ) AS last_error,
+              ${sql.literal(threadLastErrorSql("t"))} AS last_error,
               (
                 SELECT ${sql.literal(turnItemPayloadSql("item"))}
                 FROM orchestration_v2_projection_turn_items item
@@ -11556,18 +11459,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             LEFT JOIN orchestration_v2_projection_runs presented
               ON presented.run_id = ${presentedShellRunId(sql.literal("t.thread_id"))}
             LEFT JOIN orchestration_v2_projection_runs executed ON executed.run_id = (
-              SELECT candidate.run_id
-              FROM orchestration_v2_projection_runs candidate
-              WHERE candidate.thread_id = t.thread_id
-                AND candidate.status <> 'queued'
-                AND NOT (
-                  candidate.status = 'cancelled'
-                  AND json_extract(candidate.payload_json, '$.startedAt') IS NULL
-                )
-              -- latestExecutedRun: the run that ended last (runRanAfter).
-              ORDER BY candidate.completed_at IS NULL DESC, candidate.completed_at DESC,
-                candidate.ordinal DESC, candidate.run_id DESC
-              LIMIT 1
+              ${sql.literal(latestExecutedRunIdSql("t.thread_id"))}
             )
             LEFT JOIN orchestration_v2_projection_runs blocked
               ON executed.status = 'failed' AND blocked.run_id = executed.run_id
@@ -12189,7 +12081,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               LIMIT 1
             )
             LEFT JOIN orchestration_v2_projection_runs latest_exec ON latest_exec.run_id = (
-              ${latestExecutedRunIdSql("t.thread_id")}
+              ${sql.literal(latestExecutedRunIdSql("t.thread_id"))}
             )
             -- The parent's latest task on this child. Started time, not updated: acknowledging an
             -- older task's delivery bumps its row.

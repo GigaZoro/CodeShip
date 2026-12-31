@@ -58,6 +58,7 @@ export {
   worktreeReleaseName,
   type ReleaseRequest,
 } from "./WorktreeOwnershipStore.ts";
+import { shellLatestRunIdSql } from "../orchestration-v2/shellLatestRun.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { matchesSavedCaches, savedCacheDigest } from "./setupCacheBackup.ts";
 import {
@@ -3002,7 +3003,7 @@ const cutOffHold = (row: Record<string, unknown>) => {
   if (row.cutOff === null || (row.settlement === "after" && !linked)) return null;
   const ended = `The last run of thread ${String(row.threadId)} ended ${String(row.cutOff)}, and the`;
   return linked
-    ? `${ended} environment that started the thread confirms only a completed run. Continue the thread until a run completes, then release the checkout again.`
+    ? `${ended} environment that started the thread confirms only a completed run. Send a follow-up from the thread that started it, let that run complete, then release the checkout again.`
     : `${ended} thread ${cutOffAdvice[String(row.settlement)]}, then release the checkout again.`;
 };
 
@@ -3073,9 +3074,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
             WHEN julianday(json_extract(t.payload_json, '$.settledAt')) >= julianday(latest.completed_at)
               THEN 'after' ELSE 'early' END AS settlement
         FROM orchestration_v2_projection_threads t
-        LEFT JOIN orchestration_v2_projection_runs latest ON latest.run_id = (
-          SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
-          ORDER BY ordinal DESC, run_id DESC LIMIT 1)
+        LEFT JOIN orchestration_v2_projection_runs latest ON latest.run_id = ${shellLatestRunIdSql("t")}
         WHERE t.deleted_at IS NULL
           AND json_extract(t.payload_json, '$.worktreePath') IN (SELECT value FROM json_each(?))
         ORDER BY t.thread_id
