@@ -79,9 +79,9 @@ export interface ExecuteGitInput {
   /** A push: the one command `RepositoryHooks` "approved-push" lets run the repository's hooks. */
   readonly pushes?: boolean;
   /**
-   * Whether a failed run left nothing behind. A command that died on a config another Git was
-   * replacing is repeated when it did so before anything else; later on, only when this is true
-   * and Git's trace shows that no hook ran.
+   * Whether a failed run left nothing behind. When given, a command that failed on what another Git
+   * was writing starts again only if this is true, and then also after it died on a sibling worktree
+   * that was still being registered. It never does once a hook ran.
    */
   readonly leftNothing?: Effect.Effect<boolean>;
 }
