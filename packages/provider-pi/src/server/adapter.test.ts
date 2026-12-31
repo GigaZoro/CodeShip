@@ -448,13 +448,19 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
     env: {},
   };
   const spawner = makePiProtocolSpawner((command) =>
-    Effect.sync(() => {
-      if (ChildProcess.isStandardCommand(command)) {
-        lastSpawn = {
-          args: command.args.map(String),
-          env: command.options.env ?? {},
-        };
+    Effect.gen(function* () {
+      if (!ChildProcess.isStandardCommand(command) || !command.args.includes("--mode")) {
+        const program = ChildProcess.isStandardCommand(command)
+          ? command.command.split(/[\\/]/).at(-1)
+          : "a pipeline";
+        // This fake never ends a process, so the caller would wait without a word. A defect, because a
+        // Git probe takes a failed start for an answer.
+        return yield* Effect.die(new Error(`The fake Pi was asked to run ${program}`));
       }
+      lastSpawn = {
+        args: command.args.map(String),
+        env: command.options.env ?? {},
+      };
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(FAKE_PID),
         exitCode: Effect.never,
@@ -7896,6 +7902,18 @@ describe("PiRpc early process exit", () => {
       getOutputFd: () => Stream.empty,
     });
 
+  it.effect("names a program that is not Pi instead of leaving its caller to wait", () =>
+    Effect.gen(function* () {
+      const { spawner } = yield* makeFakePi;
+      const exit = yield* spawner
+        .spawn(ChildProcess.make("C:\\Git\\bin\\bash.exe", ["-lc", "git --version"]))
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.hasDies(exit));
+      assert.include(String(exit), "The fake Pi was asked to run bash.exe");
+      assert.notInclude(String(exit), "git --version");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("reports a nonzero exit code instead of an unexplained stdout close", () =>
     Effect.gen(function* () {
       const secret = "API_KEY=super-secret\n";
@@ -7942,14 +7960,17 @@ describe("PiRpc early process exit", () => {
       () => import("@t3tools/provider-core/server/threadGitTrace"),
     );
     const processes = yield* ChildProcessSpawner.ChildProcessSpawner;
-    /** On Windows the Git probes start through Pi's spawner, and only real shells answer them. */
+    /**
+     * On Windows the Git probes start through Pi's spawner, and only real programs answer them. Each
+     * probe is told in its environment who starts it, which Pi never is. The arguments differ by probe.
+     */
     const withRealGitProbes = (fakePi: FakePi["spawner"]): FakePi["spawner"] => {
       if (!isWindowsHost) return fakePi;
       const probes = owningWindowsJobs(processes, "win32");
       return markWindowsJobSpawner(
         ChildProcessSpawner.make((command) =>
           command._tag === "StandardCommand" &&
-          command.args.some((arg) => String(arg).includes("advice.t3tracecanary"))
+          command.options.env?.T3_GIT_TRACE_CANARY_START !== undefined
             ? probes.spawn(command)
             : fakePi.spawn(command),
         ),
