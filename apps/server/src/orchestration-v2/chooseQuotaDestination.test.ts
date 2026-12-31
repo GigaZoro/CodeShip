@@ -667,6 +667,8 @@ it.effect("explains unverified managed Codex and Claude token logins even with q
     expect(message.match(/Codex's own login/g)).toHaveLength(1);
     expect(message).toContain("Claude setup token");
     expect(message).toContain("extra usage");
+    expect(message).toContain("Accounts Auto passed over: plan coverage not confirmed (");
+    expect(message).not.toMatch(/[a-z]_[a-z]+ (?:none|model|snapshot|workspace)/);
     const codex = accounts[0]!;
     const restored = yield* selectAccount({
       ...codex,
