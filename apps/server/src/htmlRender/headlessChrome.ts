@@ -1,4 +1,9 @@
 import type { ThemeAppearance } from "@t3tools/shared/themePalettes";
+import {
+  timeoutProcess,
+  timeoutProcessOption,
+  timeoutProcessOrElse,
+} from "@t3tools/shared/processDeadline";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -333,7 +338,7 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
 
   // Startup aborts close the pipe; let stderr drain to recover the reason.
   const disconnect = Effect.gen(function* () {
-    yield* Fiber.await(stderrReader).pipe(Effect.timeout("1 second"), Effect.ignore);
+    yield* Fiber.await(stderrReader).pipe(timeoutProcess("1 second"), Effect.ignore);
     const exit = yield* child.exitCode.pipe(
       Effect.map((code): { exitCode?: number; signal?: string; cause?: unknown } => ({
         exitCode: code,
@@ -342,7 +347,7 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
         const signal = EXIT_SIGNAL.exec(String(error.cause))?.[1];
         return Effect.succeed(signal === undefined ? { cause: error } : { signal, cause: error });
       }),
-      Effect.timeoutOption("1 second"),
+      timeoutProcessOption("1 second"),
     );
     const error = new HtmlRenderBrowserError({
       reason: "the browser exited unexpectedly",
@@ -388,7 +393,7 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
       ? Effect.void
       : post("Browser.close", {}).pipe(
           Effect.andThen(child.exitCode),
-          Effect.timeout("2 seconds"),
+          timeoutProcess("2 seconds"),
           Effect.ignore,
         ),
   );
@@ -597,7 +602,7 @@ export const captureHtmlScreenshot = Effect.fn("headlessChrome.captureHtmlScreen
     };
   },
   Effect.scoped,
-  Effect.timeoutOrElse({
+  timeoutProcessOrElse({
     duration: CAPTURE_TIMEOUT,
     orElse: () =>
       Effect.fail(

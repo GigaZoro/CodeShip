@@ -39,14 +39,14 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderTurnStart from "../orchestration-v2/ProviderTurnStartService.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { layerLiftedProcessRunner } from "../testUtils/liftedProcessDeadlines.ts";
 import type { DetachedStdioHandle } from "./DetachedStdioHandle.ts";
 import * as SessionHostService from "./SessionHostService.ts";
 
 const sessionHostLayer = SessionHostService.layer.pipe(
   Layer.provide(ServerSecretStore.layer),
-  Layer.provide(layerLiftedProcessRunner),
+  Layer.provide(ProcessRunner.layer),
   Layer.provide(NodeCrypto.layer),
 );
 

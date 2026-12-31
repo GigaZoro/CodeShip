@@ -16,6 +16,7 @@ import {
 import { splitProviderPluginId } from "@t3tools/contracts/providerPlugins";
 import type { ProviderMcpManagement } from "@t3tools/provider-core/server/driver";
 import { mcpCallbackUrl, mcpRedirect, type McpRedirect } from "@t3tools/shared/mcpAuthCallback";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import type * as CodexClient from "effect-codex-app-server/client";
 import type * as CodexErrors from "effect-codex-app-server/errors";
 import type * as CodexSchema from "effect-codex-app-server/schema";
@@ -407,7 +408,7 @@ export const makeCodexMcpManagement = Effect.fn("makeCodexMcpManagement")(functi
       ),
     signOut: (name) =>
       options.runCli(["mcp", "logout", name]).pipe(
-        Effect.timeout(CLI_TIMEOUT),
+        timeoutProcess(CLI_TIMEOUT),
         Effect.mapError(failed("signOut")),
         Effect.flatMap((result) =>
           result.code === 0

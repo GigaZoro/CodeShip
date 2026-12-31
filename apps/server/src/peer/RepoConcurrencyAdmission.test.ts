@@ -22,6 +22,7 @@ import type { ScheduledTaskCapExemption } from "@t3tools/contracts/scheduledTask
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { ProcessLimitsApply } from "@t3tools/shared/processDeadline";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -70,7 +71,6 @@ import { isNonImplementationThread } from "./ThreadIntent.ts";
 import * as RepoSlotReservations from "./RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
-import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import { TEST_MACHINE_SEATS } from "../testUtils/machineSeats.ts";
 
 const GIB = 1024 ** 3;
@@ -375,9 +375,7 @@ function makeAdmissionLayer(
   );
 }
 
-const layerLiveGit = VcsProcess.layer.pipe(
-  Layer.provideMerge(Layer.merge(NodeServices.layer, layerLiftedProcessDeadlines)),
-);
+const layerLiveGit = VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer));
 
 describe("RepoConcurrencyAdmission helpers", () => {
   it("takes per-machine max across alias keys without double-counting", () => {
@@ -2935,7 +2933,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
-  it.effect("measures the metadata volume after a slow lookup when a test lifts the deadline", () =>
+  it.effect("measures the metadata volume after a slow lookup when process limits are lifted", () =>
     Effect.gen(function* () {
       const looking = yield* Deferred.make<void>();
       const found = yield* Deferred.make<string>();
@@ -2949,7 +2947,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           bsize: 1,
           bavail: target === "/other/main/.git" ? GIB : 0,
         }),
-      }).pipe(Layer.provide(layerLiftedProcessDeadlines));
+      });
       yield* Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         const fiber = yield* admission
@@ -2959,14 +2957,17 @@ describe("RepoConcurrencyAdmission.check", () => {
         yield* TestClock.adjust("1 minute");
         yield* Deferred.succeed(found, "/other/main/.git");
         assert.isUndefined((yield* Fiber.join(fiber)).diskShortage);
-      }).pipe(Effect.provide(layer));
+      }).pipe(
+        Effect.provideService(ProcessLimitsApply, Effect.succeed(false)),
+        Effect.provide(layer),
+      );
     }),
   );
 
-  it.effect("stops the metadata command after a second unless a test lifts the deadline", () =>
+  it.effect("stops the metadata command after a second", () =>
     Effect.gen(function* () {
       const timeouts: Array<number | undefined> = [];
-      const locate = makeGitDiskDirectoryReader.pipe(
+      yield* makeGitDiskDirectoryReader.pipe(
         Effect.flatMap((read) => read("/checkout")),
         Effect.provide(
           Layer.merge(
@@ -2987,9 +2988,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           ),
         ),
       );
-      yield* locate;
-      yield* locate.pipe(Effect.provide(layerLiftedProcessDeadlines));
-      assert.deepEqual(timeouts, [1000, Infinity]);
+      assert.deepEqual(timeouts, [1000]);
     }),
   );
 

@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 import { YieldingNiceTimeUnreadable } from "./YieldingNiceTime.ts";
 
@@ -104,7 +105,7 @@ export const readDarwinProcesses = Effect.gen(function* () {
       }),
     )
     .pipe(
-      Effect.timeout("5 seconds"),
+      timeoutProcess("5 seconds"),
       Effect.mapError((cause) => new YieldingNiceTimeUnreadable({ cause })),
     );
 });

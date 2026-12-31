@@ -37,6 +37,7 @@ import * as SourceControlProvider from "@t3tools/source-control-core/server/Sour
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
@@ -429,7 +430,7 @@ export const make = Effect.gen(function* () {
     if (timeoutMs === null) return yield* watchedClone;
     // Interrupting the clone closes the scope that owns git, which kills it.
     return yield* watchedClone.pipe(
-      Effect.timeoutOrElse({
+      timeoutProcessOrElse({
         duration: timeoutMs,
         orElse: () =>
           Effect.fail(

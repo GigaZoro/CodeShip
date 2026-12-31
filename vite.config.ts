@@ -16,6 +16,12 @@ const TEST_EXCLUDE = [
   "**/.{idea,git,cache,output,temp}/**",
 ];
 
+/** What the lint rules about shipped code leave out. */
+const TEST_CODE = [
+  "**/*.{test,spec,testkit}.{ts,tsx}",
+  "**/{test,tests,testkit,testing,testUtils,fixtures}/**",
+];
+
 // Directories whose tests belong to a package's own test config. desktop also
 // owns the kde-snap-shot tests through its `include`.
 const TEST_CONFIG_PACKAGES = [
@@ -379,7 +385,6 @@ export default defineConfig({
       "t3code/require-centered-scroll-gutter": "error",
       "t3code/require-force-kill-under-deadline": "error",
       "t3code/require-json-wrapped-subquery": "error",
-      "t3code/require-lifted-process-limits-in-live-tests": "error",
       "t3code/require-suppression-reason": "error",
     },
     overrides: [
@@ -454,12 +459,20 @@ export default defineConfig({
         rules: { "t3code/no-worker-threads": "error" },
       },
       {
+        files: ["apps/server/src/**"],
+        excludeFiles: TEST_CODE,
+        rules: { "t3code/no-bare-process-timeout": "error" },
+      },
+      {
+        // Almost every wait here ends in a command, such as git, gh, az or a browser, that another file may start.
+        files: ["apps/server/src/{assets,environment,git,htmlRender,issue,sourceControl,vcs}/**"],
+        excludeFiles: TEST_CODE,
+        rules: { "t3code/no-bare-process-timeout": ["error", { everyTimeout: true }] },
+      },
+      {
         // This code ships in the installed single executable, where process.execPath is `t3`.
         files: ["apps/server/src/**", "packages/**/src/**"],
-        excludeFiles: [
-          "**/*.{test,spec,testkit}.{ts,tsx}",
-          "**/{test,tests,testkit,testing,testUtils,fixtures}/**",
-        ],
+        excludeFiles: TEST_CODE,
         rules: { "t3code/no-node-flags-for-exec-path": "error" },
       },
       {

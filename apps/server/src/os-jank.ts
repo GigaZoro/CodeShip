@@ -11,6 +11,7 @@ import {
   setWindowsPath,
   WindowsShellEnvironment,
 } from "@t3tools/shared/shell";
+import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -213,7 +214,7 @@ const readLoginShellOutput = Effect.fn("readLoginShellOutput")(
     return "";
   },
   Effect.scoped,
-  Effect.timeoutOption(LOGIN_SHELL_TIMEOUT),
+  timeoutProcessOption(LOGIN_SHELL_TIMEOUT),
 );
 
 // Runs even when the desktop prepared the environment: that capture was taken

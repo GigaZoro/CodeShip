@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 
 export class ClaudeWorkerError extends Schema.TaggedError<ClaudeWorkerError>()(
   "ClaudeWorkerError",
@@ -60,7 +61,7 @@ export const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
         },
       },
     ),
-  ).pipe(Effect.timeout("30 seconds"));
+  ).pipe(timeoutProcess("30 seconds"));
   if (result.code !== 0) {
     return yield* new ClaudeWorkerError({
       method: input.method,

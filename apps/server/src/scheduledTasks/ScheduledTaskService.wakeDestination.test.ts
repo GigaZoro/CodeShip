@@ -61,7 +61,6 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { makeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
-import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import { finishedRuns, layerSharedTaskIdentities } from "./sharedTaskTestLayers.ts";
 
@@ -308,7 +307,6 @@ const makeMachine = Effect.fnUntraced(function* (mode: Mode) {
         NodeCrypto.layer,
         MemoryAdmission.layerTest(),
         CpuAdmission.layerTest(),
-        layerLiftedProcessDeadlines,
       ),
     ),
   );

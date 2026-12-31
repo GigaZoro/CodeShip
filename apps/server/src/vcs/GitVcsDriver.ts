@@ -35,7 +35,6 @@ import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -47,6 +46,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import {
   gitErrorLines,
   makeGitVcsDriverCore,
@@ -489,18 +489,8 @@ export const repositoryHooksNow: Effect.Effect<RepositoryHooksPolicy> = Effect.g
   return policy._tag === "live" ? yield* policy.now : policy;
 });
 
-/** Commands with a deadline up to this long share the driver's process lanes. */
+/** The deadline of a command with none of its own. Commands up to this long share the driver's process lanes. */
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
-
-/**
- * The deadline of a Git command run through the driver core with none of its own, read when the
- * driver is built (VcsProcess keeps its own). Live tests over real Git lift it to
- * `Duration.infinity`, so a stalled runner cannot change their answer.
- */
-export const DefaultCommandTimeout = Context.Reference<Duration.Duration>(
-  "t3/vcs/DefaultCommandTimeout",
-  { defaultValue: () => Duration.millis(DEFAULT_COMMAND_TIMEOUT_MS) },
-);
 
 /**
  * Optional hook run before a Git command starts, outside spawn error conversion so test guards can
@@ -2014,7 +2004,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 }
                 return yield* stageFiles(exclusions, true);
               }).pipe(
-                Effect.timeoutOrElse({
+                timeoutProcessOrElse({
                   duration: CHECKPOINT_RECOVERY_TIMEOUT,
                   orElse: () => Effect.fail(error),
                 }),

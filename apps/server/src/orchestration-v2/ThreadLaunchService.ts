@@ -86,6 +86,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
+import { timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
@@ -878,7 +879,7 @@ const make = Effect.gen(function* () {
             })
             .pipe(
               Effect.provideService(TextGenerationAttribution, { threadId, demandId }),
-              Effect.timeoutOrElse({
+              timeoutProcessOrElse({
                 duration: BRANCH_NAME_TIMEOUT,
                 orElse: () =>
                   Effect.fail(

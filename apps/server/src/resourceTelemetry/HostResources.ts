@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import type { HostResourcesSnapshot, HostSpaceUsage } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -494,7 +495,7 @@ const make = Effect.fn("makeHostResources")(function* () {
         }),
       )
       .pipe(
-        Effect.timeout("1 second"),
+        timeoutProcess("1 second"),
         Effect.orElseSucceed(() => ""),
       );
 

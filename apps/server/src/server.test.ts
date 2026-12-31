@@ -28,7 +28,6 @@ import * as ServerConfig from "./config.ts";
 import * as MigrationProgress from "./persistence/MigrationProgress.ts";
 import * as ProviderProcesses from "./process/providerProcesses.ts";
 import { layerHttpServer, layerPlatformServices } from "./server.ts";
-import { layerLiftedProcessDeadlines } from "./testUtils/liftedProcessDeadlines.ts";
 
 // Holds a port on a second loopback address, which Linux routes to loopback like all of
 // 127.0.0.0/8, so a wildcard bind on that port fails with EADDRINUSE while 127.0.0.1 is free.
@@ -200,7 +199,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() === "darwin")(
         started.filter((line) => line.includes("off-thread")),
         [],
       );
-    }).pipe(Effect.scoped, Effect.provide([layerPlatformServices, layerLiftedProcessDeadlines]));
+    }).pipe(Effect.scoped, Effect.provide(layerPlatformServices));
     return inServer.pipe(Effect.provide(layerCliRuntime));
   },
 );
