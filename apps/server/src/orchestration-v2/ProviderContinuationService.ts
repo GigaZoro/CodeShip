@@ -1,21 +1,27 @@
 import { CommandId, type MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2TerminalRunStatus,
+  type OrchestrationV2CompletionDeliveryHold,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import type * as Orchestrator from "./Orchestrator.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { hashUnit } from "./NetworkRecoveryPlan.ts";
 import { isNoOpRun, isPollWake, noOpStreakRunIds } from "./NoOpTurns.ts";
 import {
   isUndeliveredMailboxSteer,
@@ -27,6 +33,10 @@ const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
 // A stuck ingestor delays a wake by this much at most, and never blocks it.
 export const EMITTED_EVENTS_STORE_TIMEOUT = "5 seconds";
 
+type DelegatedCompletion = NonNullable<
+  ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+>;
+
 function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   const taskList = taskIds.join(", ");
   return taskIds.length === 1
@@ -36,9 +46,7 @@ function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
 
 function currentDelegatedCompletionDelivery(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
-  completion: NonNullable<
-    ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
-  >,
+  completion: DelegatedCompletion,
 ) {
   const sourceRun = projection.runs.find((candidate) => candidate.id === completion.parentRunId);
   const delivery = sourceRun?.delegatedCompletion?.delivery;
@@ -59,19 +67,39 @@ function currentDelegatedCompletionDelivery(
 }
 
 /** A finished task's parent is waiting for it, so a refusal this old is a fault, not a race. */
-const UNDELIVERED_COMPLETION_REPORT_MS = 60_000;
+const COMPLETION_HOLD_AFTER_MS = 30_000;
+const FIRST_RETRY_MS = 100;
+/** Bounds how long a chat waits after its account, model or limit is fixed elsewhere. */
+const MAX_COMPLETION_RETRY_MS = 5 * 60_000;
+/** Keeps the wakes one outage refused from all retrying together. */
+const RETRY_JITTER = 0.2;
+const MAX_HOLD_REASON_CHARS = 500;
 
 interface RefusedCompletion {
-  readonly attempts: number;
+  /** Monotonic, so a clock change cannot shorten or stretch the wait. */
   readonly since: number;
-  readonly reported: boolean;
+  /** The recorded reason; `undefined` while no hold is recorded. */
+  readonly heldReason: string | null | undefined;
+}
+
+/** Waits as long again as the refusals have lasted, so a short race stays quick. */
+function completionRetryDelayMs(retryKey: string, refusedForMs: number): number {
+  const delay = Math.min(Math.max(refusedForMs, FIRST_RETRY_MS), MAX_COMPLETION_RETRY_MS);
+  return Math.round(delay * (1 - RETRY_JITTER * hashUnit(retryKey)));
+}
+
+const isAutoRouteUnavailable = Schema.is(Orchestrator.OrchestratorAutoRouteUnavailableError);
+
+/** Only text written for people; any other failure stays in the log. */
+function holdReason(cause: Cause.Cause<unknown>): string | null {
+  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
+  if (!isAutoRouteUnavailable(error)) return null;
+  return error.detail.trim().slice(0, MAX_HOLD_REASON_CHARS).trimEnd() || null;
 }
 
 function delegatedCompletionRetryKey(
   request: ProviderContinuationRequests.ProviderContinuationRequest,
-  completion: NonNullable<
-    ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
-  >,
+  completion: DelegatedCompletion,
 ): string {
   return `${request.threadId}:${completion.parentRunId}:${completion.generation}:${completion.messageId}`;
 }
@@ -82,39 +110,106 @@ export const layer = Layer.effectDiscard(
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
-    const retryAttempts = yield* Ref.make(new Map<string, RefusedCompletion>());
+    const refusals = yield* Ref.make<ReadonlyMap<string, RefusedCompletion>>(new Map());
+    const retries = yield* FiberMap.make<string>();
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
-    const clearRetryAttempt = (key: string) =>
-      Ref.update(retryAttempts, (current) => {
+    const monotonicMillis = Effect.map(Clock.monotonicTimeNanos, (nanos) =>
+      Number(nanos / 1_000_000n),
+    );
+
+    const forgetRefusals = (key: string) =>
+      Ref.update(refusals, (current) => {
         if (!current.has(key)) return current;
         const updated = new Map(current);
         updated.delete(key);
         return updated;
-      });
+      }).pipe(Effect.andThen(FiberMap.remove(retries, key)));
 
-    const nextRetry = Effect.fn("ProviderContinuationService.nextRetry")(function* (key: string) {
-      const now = Number((yield* Clock.monotonicTimeNanos) / 1_000_000n);
-      return yield* Ref.modify(retryAttempts, (current) => {
-        const { attempts, since, reported } = current.get(key) ?? {
-          attempts: 0,
-          since: now,
-          reported: false,
-        };
-        const report = !reported && now - since >= UNDELIVERED_COMPLETION_REPORT_MS;
-        const updated = new Map(current);
-        updated.set(key, { attempts: attempts + 1, since, reported: reported || report });
-        return [
-          {
-            delay: Math.min(100 * 2 ** Math.min(attempts, 6), 5_000),
-            attempts: attempts + 1,
-            refusedForMs: now - since,
-            report,
-          },
-          updated,
-        ] as const;
-      });
+    // A restart forgets the refusals but not the hold, so the wake tries once and backs off again.
+    const resumeHold = Effect.fn("ProviderContinuationService.resumeHold")(function* (
+      key: string,
+      hold: OrchestrationV2CompletionDeliveryHold,
+    ) {
+      const heldForMs = (yield* Clock.currentTimeMillis) - Date.parse(hold.since);
+      const since = (yield* monotonicMillis) - Math.max(0, heldForMs);
+      yield* Ref.update(refusals, (current) =>
+        current.has(key) ? current : new Map(current).set(key, { since, heldReason: hold.reason }),
+      );
     });
+
+    const recordHold = Effect.fn("ProviderContinuationService.recordHold")(function* (input: {
+      readonly request: ProviderContinuationRequests.ProviderContinuationRequest;
+      readonly completion: DelegatedCompletion;
+      readonly reason: string | null;
+      readonly refusedForMs: number;
+      readonly cause: Cause.Cause<unknown>;
+    }) {
+      const { completion, request } = input;
+      yield* Effect.logError("orchestration-v2.provider-continuation.completion-undelivered", {
+        threadId: request.threadId,
+        parentRunId: completion.parentRunId,
+        refusedForMs: input.refusedForMs,
+        cause: input.cause,
+      });
+      return yield* Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        yield* threads.dispatch({
+          type: "delegated_task.completion-delivery.hold",
+          commandId: yield* ids.allocate.command({
+            fixtureName: "delegated-completion",
+            commandName: "hold",
+          }),
+          threadId: request.threadId,
+          parentRunId: completion.parentRunId,
+          generation: completion.generation,
+          messageId: completion.messageId,
+          since: DateTime.formatIso(DateTime.subtract(now, { milliseconds: input.refusedForMs })),
+          reason: input.reason,
+        });
+        return true;
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("orchestration-v2.provider-continuation.hold-unrecorded", {
+            threadId: request.threadId,
+            parentRunId: completion.parentRunId,
+            cause,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+    });
+
+    const retryRefusedCompletion = Effect.fn("ProviderContinuationService.retryRefusedCompletion")(
+      function* (
+        request: ProviderContinuationRequests.ProviderContinuationRequest,
+        completion: DelegatedCompletion,
+        cause: Cause.Cause<unknown>,
+      ) {
+        const key = delegatedCompletionRetryKey(request, completion);
+        const now = yield* monotonicMillis;
+        const refusal = (yield* Ref.get(refusals)).get(key) ?? {
+          since: now,
+          heldReason: undefined,
+        };
+        const refusedForMs = now - refusal.since;
+        const reason = holdReason(cause);
+        const holds = refusedForMs >= COMPLETION_HOLD_AFTER_MS && refusal.heldReason !== reason;
+        const recorded = holds
+          ? yield* recordHold({ request, completion, reason, refusedForMs, cause })
+          : false;
+        yield* Ref.update(refusals, (current) =>
+          new Map(current).set(key, recorded ? { ...refusal, heldReason: reason } : refusal),
+        );
+        // A later offer of the same wake replaces this one, so a wake never has two retry loops.
+        yield* FiberMap.run(
+          retries,
+          key,
+          Effect.sleep(completionRetryDelayMs(key, refusedForMs)).pipe(
+            Effect.andThen(requests.offer(request)),
+          ),
+        );
+      },
+    );
 
     // Cancelling or stopping a queued continuation ends it unstarted; only the request can release the adapter's wake latch.
     const releaseIfNeverStarted = Effect.fn("ProviderContinuationService.releaseIfNeverStarted")(
@@ -226,7 +321,7 @@ export const layer = Layer.effectDiscard(
             providerThreadId: request.providerThreadId,
           });
           if (request.delegatedCompletion !== undefined) {
-            yield* clearRetryAttempt(
+            yield* forgetRefusals(
               delegatedCompletionRetryKey(request, request.delegatedCompletion),
             );
           }
@@ -244,9 +339,10 @@ export const layer = Layer.effectDiscard(
             request.delegatedCompletion,
           );
           if (delivery === undefined) {
-            yield* clearRetryAttempt(retryKey);
+            yield* forgetRefusals(retryKey);
             return;
           }
+          if (delivery.held !== undefined) yield* resumeHold(retryKey, delivery.held);
           const commandId = yield* ids.allocate.command({
             fixtureName: "delegated-completion",
             commandName: "dispatch",
@@ -311,7 +407,7 @@ export const layer = Layer.effectDiscard(
                   ),
               }),
             );
-          yield* clearRetryAttempt(retryKey);
+          yield* forgetRefusals(retryKey);
           return;
         }
         if (yield* isSuspendedForEvent(request, projection)) {
@@ -418,48 +514,7 @@ export const layer = Layer.effectDiscard(
                 cause,
               });
               if (request.delegatedCompletion !== undefined) {
-                const completion = request.delegatedCompletion;
-                const retryKey = delegatedCompletionRetryKey(request, completion);
-                const retry = yield* nextRetry(retryKey);
-                if (retry.report) {
-                  yield* Effect.logError(
-                    "orchestration-v2.provider-continuation.completion-undelivered",
-                    {
-                      threadId: request.threadId,
-                      parentRunId: completion.parentRunId,
-                      attempts: retry.attempts,
-                      refusedForMs: retry.refusedForMs,
-                      cause,
-                    },
-                  );
-                }
-                yield* Effect.gen(function* () {
-                  yield* Effect.sleep(`${retry.delay} millis`);
-                  const projection = yield* threads.getThreadRecords(
-                    request.threadId,
-                    ["messages", "runs", "providerTurns"],
-                    {
-                      messageIds:
-                        request.delegatedCompletion === undefined
-                          ? []
-                          : [request.delegatedCompletion.messageId],
-                    },
-                  );
-                  if (currentDelegatedCompletionDelivery(projection, completion) !== undefined) {
-                    yield* requests.offer(request);
-                  } else {
-                    yield* clearRetryAttempt(retryKey);
-                  }
-                }).pipe(
-                  Effect.catchCause((retryCause) =>
-                    Effect.logWarning("orchestration-v2.provider-continuation.retry-check-failed", {
-                      threadId: request.threadId,
-                      providerThreadId: request.providerThreadId,
-                      cause: retryCause,
-                    }).pipe(Effect.andThen(requests.offer(request))),
-                  ),
-                  Effect.forkScoped,
-                );
+                yield* retryRefusedCompletion(request, request.delegatedCompletion, cause);
               } else if (request.clearIfCurrent !== undefined) {
                 yield* request.clearIfCurrent();
               }

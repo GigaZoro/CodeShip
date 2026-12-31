@@ -17,6 +17,7 @@ T3.CodeShip supports running parallel agents—either spawned natively by a prov
 - **Side panel vs. main view**: On web and desktop, subagents open as a tab in the right panel by default (`Cmd`/`Ctrl`-click or middle-click opens in the main view). Change the default in **Settings → Chat → Open subagents and side chats in**.
 - **Stopping & archiving**: Pressing **Stop** on a parent thread also stops its delegated subagents. Wait for or cancel active delegated tasks before archiving the parent thread.
 - **No progress**: A subagent asked to implement or fix something that ends its turn with only a plan is asked once to carry it out. If it still changes nothing and names no blocker, its task is shown as stopped, and the parent thread learns which work items it left active.
+- **Finished, but the parent does not continue**: When the parent thread cannot take a finished result, for example because Auto finds no account for its model, the line at the end of the thread says why. The thread tries again every few minutes, and at once when you send a message or change its model.
 - **Permissions**: A delegated subagent can never exceed its parent thread's [permission mode](./permission-modes.md).
 - **PR watching**: Subagents cannot watch pull requests—the parent thread watches PRs instead.
 - **Linked machines**: Delegating to a linked machine runs a regular thread on that host and wakes the parent when done; you can watch it live (read-only) without pairing directly ([Read a linked machine's threads](./remote-access.md#read-a-linked-machines-threads)).

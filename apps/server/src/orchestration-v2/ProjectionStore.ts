@@ -51,6 +51,7 @@ import {
   type OrchestrationV2DomainEvent,
   OrchestrationV2PushWatch,
   type OrchestrationV2ExecutionNode,
+  OrchestrationV2CompletionDeliveryHold,
   OrchestrationV2ExecutionNodeJson as OrchestrationV2ExecutionNodeJsonSchema,
   type OrchestrationV2OlderSettledCount,
   type OrchestrationV2OlderSettledCursor,
@@ -158,6 +159,7 @@ import {
   deriveBlockedOnThreadWait,
   derivePendingBackgroundWork,
   deriveUndeliveredDelegatedResults,
+  earliestCompletionHold,
   executionTurnItemTypes,
   UNDELIVERED_RESULTS_SAMPLE_LIMIT,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -11656,8 +11658,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       readonly command_preview: string | null;
       readonly command_type: string | null;
       readonly remote_child_json: string | null;
+      readonly held_json: string | null;
     }
 
+    const decodeCompletionDeliveryHold = Schema.decodeUnknownOption(
+      Schema.fromJsonString(OrchestrationV2CompletionDeliveryHold),
+    );
     const decodeUndeliveredRemoteChild = Schema.decodeUnknownOption(
       Schema.fromJsonString(
         Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId, label: Schema.String }),
@@ -11682,7 +11688,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         CASE WHEN json_valid(s.payload_json)
           THEN json_type(s.payload_json, '$.command') END AS command_type,
         CASE WHEN json_valid(s.payload_json)
-          THEN json_extract(s.payload_json, '$.remoteChild') END AS remote_child_json
+          THEN json_extract(s.payload_json, '$.remoteChild') END AS remote_child_json,
+        CASE WHEN json_valid(r.payload_json)
+          THEN json_extract(r.payload_json, '$.delegatedCompletion.delivery.held') END AS held_json
       FROM orchestration_v2_projection_subagents s
       LEFT JOIN orchestration_v2_projection_runs r
         ON r.run_id = s.run_id
@@ -11736,6 +11744,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly items: Array<OrchestrationV2UndeliveredResultItem>;
           readonly seenChildThreadIds: Set<ThreadId>;
           oldestCompletedAt: DateTime.Utc | undefined;
+          held: OrchestrationV2CompletionDeliveryHold | undefined;
           subagentCount: number;
           commandCount: number;
         }
@@ -11748,10 +11757,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             items: [],
             seenChildThreadIds: new Set(),
             oldestCompletedAt: undefined,
+            held: undefined,
             subagentCount: 0,
             commandCount: 0,
           };
           grouped.set(threadId, entry);
+        }
+        if (row.held_json !== null) {
+          entry.held = earliestCompletionHold(
+            entry.held,
+            Option.getOrUndefined(decodeCompletionDeliveryHold(row.held_json)),
+          );
         }
         const kind =
           row.command_type !== null && row.command_type !== "null"
@@ -11808,6 +11824,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ...(entry.oldestCompletedAt === undefined
             ? {}
             : { oldestCompletedAt: entry.oldestCompletedAt }),
+          ...(entry.held === undefined ? {} : { held: entry.held }),
           items: entry.items.slice(0, UNDELIVERED_RESULTS_SAMPLE_LIMIT),
         });
       }

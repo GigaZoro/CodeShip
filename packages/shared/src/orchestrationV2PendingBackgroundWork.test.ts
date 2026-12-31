@@ -702,6 +702,25 @@ describe("derivePendingBackgroundWork kinds", () => {
       }),
     ).toBe(true);
 
+    const hold = { since: "2026-12-31T10:00:00.000Z", reason: "No account." };
+    const laterHold = { since: "2026-12-31T11:00:00.000Z", reason: null };
+    const heldOwner = (id: string, held: typeof hold | typeof laterHold) => ({
+      ...openOwner,
+      id: id as never,
+      delegatedCompletion: {
+        ...openOwner.delegatedCompletion,
+        delivery: { ...openOwner.delegatedCompletion.delivery, held },
+      },
+    });
+    expect(
+      deriveUndeliveredDelegatedResults({
+        runs: [heldOwner("run-1", laterHold), heldOwner("run-2", hold)],
+        subagents: subagents.map((task) =>
+          task.command === undefined ? task : { ...task, runId: "run-2" as never },
+        ),
+      }),
+    ).toEqual({ ...summary, held: hold });
+
     // Still retained when a later run is queued (update drain) or rolled back.
     for (const laterStatus of ["queued", "rolled_back"] as const) {
       expect(

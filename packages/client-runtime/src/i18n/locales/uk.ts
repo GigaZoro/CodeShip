@@ -2166,6 +2166,8 @@ const catalog: MessageCatalog = {
     "{reason} Щоб зберегти, переключіть завдання на таймер або вимкніть його.",
   "{reason} Switch this task to a time or an interval, or turn it off, to save it.":
     "{reason} Перемкніть це завдання на час чи інтервал або вимкніть його, щоб зберегти.",
+  "{reason} This chat tries again every few minutes and when you send a message or change its model.":
+    "{reason} Цей чат пробує знову кожні кілька хвилин і коли ви надсилаєте повідомлення або змінюєте його модель.",
   "{reason} This only saves the track.": "{reason} Це лише збереже канал.",
   "{reason} You can still use the streamed browser for this tab.":
     "{reason} Для цієї вкладки й далі можна використовувати трансльований браузер.",
@@ -17994,6 +17996,8 @@ const catalog: MessageCatalog = {
   "This change has no files to tour.": "У цій зміні немає файлів для туру.",
   "This change request has no file changes.": "У цьому запиті немає змін у файлах.",
   "This chat can run again {time}.": "Чат зможе продовжити роботу {time}.",
+  "This chat could not continue yet. It tries again every few minutes and when you send a message or change its model.":
+    "Цей чат поки не може продовжити роботу. Він пробує знову кожні кілька хвилин і коли ви надсилаєте повідомлення або змінюєте його модель.",
   "This chat has reached the limit of {limit} starred messages.":
     "У цьому чаті досягнуто ліміту позначених зірочкою повідомлень ({limit}).",
   "This chat is not settled, not analyzed, or no longer exists.":
