@@ -9,3 +9,4 @@ export {
 } from "./server/sdk.ts";
 export { parseMuseVersion } from "./server/maintenance.ts";
 export { makeMuseSignedOut } from "./server/signedOut.ts";
+export { checkMuseProviderStatus } from "./server/status.ts";

@@ -8,10 +8,12 @@ import { AntigravitySettings } from "@t3tools/contracts/settings";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -139,6 +141,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly safe?: boolean;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
     readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
+    readonly reloadModels?: Effect.Effect<void>;
   } = {},
 ) {
   const savedRuntimeModes = yield* Ref.make<ReadonlyArray<ReadonlyArray<RuntimeMode>>>([]);
@@ -159,6 +162,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
+      ...(options.reloadModels ? { reloadModels: options.reloadModels } : {}),
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
@@ -1293,6 +1297,56 @@ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
           );
           yield* harness.provider.snapshot.refresh;
           expect((yield* unsupported)?.usageLimits?.windows).toEqual([]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "a usage read that works reloads a signed-out account's models, at most every 15 minutes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const working: ServerProviderUsageLimits = {
+            checkedAt: "2026-10-09T12:00:00.000Z",
+            windows: [
+              { id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 10 },
+            ],
+          };
+          const failed: ServerProviderUsageLimits = {
+            checkedAt: "2026-10-09T12:00:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed" },
+          };
+          const usage = yield* Ref.make(working);
+          // Every read happens at its own minute, so the time of a reload names the read that caused it.
+          const startedAt = yield* Clock.currentTimeMillis;
+          const reloadedAt = yield* Queue.unbounded<number>();
+          const harness = yield* makeHarness({
+            probeUsage: Ref.get(usage),
+            reloadModels: Clock.currentTimeMillis.pipe(
+              Effect.flatMap((now) => Queue.offer(reloadedAt, (now - startedAt) / 60_000)),
+              Effect.asVoid,
+            ),
+          });
+          const read = harness.provider.snapshot.refreshUsage!;
+          yield* harness.initialize;
+          yield* harness.provider.onSessionStarted(started);
+          yield* read;
+
+          yield* TestClock.adjust("1 minute");
+          yield* harness.provider.onAuthRequired;
+          yield* Ref.set(usage, failed);
+          yield* read;
+          yield* TestClock.adjust("1 minute");
+          yield* Ref.set(usage, working);
+          yield* read;
+          expect(yield* Queue.take(reloadedAt)).toBe(2);
+
+          yield* TestClock.adjust("14 minutes");
+          yield* read;
+          yield* TestClock.adjust("1 minute");
+          yield* read;
+          expect(yield* Queue.take(reloadedAt)).toBe(17);
         }),
       ),
   );

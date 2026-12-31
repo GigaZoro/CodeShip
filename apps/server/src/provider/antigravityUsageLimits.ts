@@ -37,12 +37,14 @@ import {
 import {
   acquireAntigravityRuntimeTemp,
   antigravityAuthUsesBrowser,
-  antigravityTokenFileNames,
   antigravityUsageEnvironment,
+  decodeAntigravityTokenFile,
   encodeAntigravityCliToken,
+  readAntigravitySignIn,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
 import type { AntigravityInstallationError } from "./AntigravityInstallation.ts";
+import type { AntigravitySignInCheck } from "./antigravitySignInCheck.ts";
 
 /** The first release with `agy usage`. */
 const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
@@ -102,25 +104,6 @@ interface OwnerAccessToken {
   readonly accessToken: string;
   readonly validUntil?: number;
 }
-const decodeTokenFile = Schema.decodeEffect(
-  Schema.fromJsonString(
-    Schema.Struct({
-      auth_method: Schema.optional(Schema.String),
-      client_id: Schema.optional(Schema.NonEmptyString),
-      client_secret: Schema.optional(Schema.NonEmptyString),
-      refresh_token: Schema.optional(Schema.NonEmptyString),
-      project_id: Schema.optional(Schema.String),
-      token: Schema.optional(
-        Schema.Struct({
-          access_token: Schema.optional(Schema.String),
-          token_type: Schema.optional(Schema.String),
-          refresh_token: Schema.optional(Schema.NonEmptyString),
-          expiry: Schema.optional(Schema.String),
-        }),
-      ),
-    }),
-  ),
-);
 const decodeTokenResponse = Schema.decodeUnknownEffect(
   Schema.Struct({ access_token: Schema.NonEmptyString }),
 );
@@ -215,6 +198,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     Scope.Scope
   >;
   readonly withReadPermit: <A, E, R>(read: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+  /** Shared with the sessions, which use the same saved sign-in. */
+  readonly signInCheck: AntigravitySignInCheck;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -237,9 +222,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     | undefined;
   // The CLI caches the account's project beside its token, so another account starts afresh.
   let usageHomeCredential: string | undefined;
-  const tokenFiles = antigravityAuthUsesBrowser(input.authMethod)
-    ? antigravityTokenFileNames(input.authMethod)
-    : undefined;
+  const usesBrowser = antigravityAuthUsesBrowser(input.authMethod);
   const usageTokenPath = path.join(
     input.usageHome,
     ".gemini",
@@ -253,27 +236,22 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const readCredential = Effect.fn("AntigravityUsageProbe.readCredential")(function* (
     profileDirectory = input.profileDirectory,
   ) {
-    if (!tokenFiles) return undefined;
+    if (!usesBrowser) return undefined;
     const startedGeneration = generation;
-    let contents = "";
-    for (const tokenFile of tokenFiles) {
-      contents = yield* fs
-        .readFileString(path.join(profileDirectory, "antigravity-acp", tokenFile))
-        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
-      if (contents.trim()) break;
-    }
-    if (!contents.trim()) return undefined;
-    const token = yield* decodeTokenFile(contents).pipe(Effect.orElseSucceed(() => undefined));
+    const signIn = yield* readAntigravitySignIn(profileDirectory, input.authMethod).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+    if (!signIn) return undefined;
     // The access token in a 1.5.25 token rotates, so only the refresh token identifies it.
-    const refreshToken = token?.refresh_token ?? token?.token?.refresh_token;
+    const { contents, token, refreshToken } = signIn;
     const fingerprint = yield* hash(
       refreshToken !== undefined
         ? `${token?.client_id ?? ""}\0${refreshToken}\0${token?.project_id ?? ""}`
         : `native-credential\0${contents}`,
     );
     return {
-      contents,
-      token,
+      ...signIn,
       key: { profileDirectory, fingerprint, generation: startedGeneration },
     };
   });
@@ -300,8 +278,12 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     if (!stored) return false;
     // The CLI refreshes its copy independently of the profile. Never roll it back to an
     // expired access token, including the empty token converted from a legacy sign-in.
-    const copy = yield* decodeTokenFile(stored).pipe(Effect.orElseSucceed(() => undefined));
-    const source = yield* decodeTokenFile(contents).pipe(Effect.orElseSucceed(() => undefined));
+    const copy = yield* decodeAntigravityTokenFile(stored).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    const source = yield* decodeAntigravityTokenFile(contents).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
     if (
       !copy?.token?.access_token ||
       !source?.token?.refresh_token ||
@@ -364,6 +346,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     yield* prepareToken(credential);
     yield* fs.makeDirectory(input.runtimeTemp, { recursive: true, mode: 0o700 });
     const tempDirectory = yield* acquireAntigravityRuntimeTemp(input.runtimeTemp);
+    const signIn = yield* input.signInCheck.attempt;
     const child = yield* spawner.spawn(
       ChildProcess.make(executable.executablePath, ["usage", "--json"], {
         forceKillAfter: "1 second",
@@ -388,9 +371,14 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       ],
       { concurrency: "unbounded" },
     );
-    if (Number(exitCode) === 0) return antigravityUsageOutputToLimits(stdout.text, checkedAt);
+    if (Number(exitCode) === 0) {
+      yield* signIn.accepted;
+      return antigravityUsageOutputToLimits(stdout.text, checkedAt);
+    }
     if (/please sign in/i.test(stderr.text)) {
-      return unavailableAntigravityLimits(checkedAt, "unsupported", SIGN_IN_MESSAGE);
+      return (yield* signIn.refused(credential.refreshToken))
+        ? unavailableAntigravityLimits(checkedAt, "unsupported", SIGN_IN_MESSAGE)
+        : unavailableAntigravityLimits(checkedAt, "probeFailed", FAILED_MESSAGE);
     }
     if (/unexpected argument "usage"/.test(stderr.text)) {
       // A PATH or custom executable has no known version until it rejects the subcommand. A
@@ -451,7 +439,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     const usageCopy = yield* fs.readFileString(usageTokenPath).pipe(Effect.orElseSucceed(() => ""));
     const now = yield* Clock.currentTimeMillis;
     for (const candidate of [usageCopy, contents]) {
-      const stored = yield* decodeTokenFile(candidate).pipe(Effect.orElseSucceed(() => undefined));
+      const stored = yield* decodeAntigravityTokenFile(candidate).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
       const token = stored?.token;
       const validUntil = Date.parse(token?.expiry ?? "") - ACCESS_TOKEN_EXPIRY_MARGIN_MS;
       if (token?.refresh_token === refreshToken && token.access_token && validUntil > now) {
@@ -643,7 +633,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     }),
     probe: Effect.gen(function* () {
       // API-key and Agent Platform sign-ins have no account quota.
-      if (!tokenFiles) return yield* unavailable("unsupported");
+      if (!usesBrowser) return yield* unavailable("unsupported");
       // A sign-in that changes during the read is read again, so no account shows another's limits.
       for (let attempt = 0; attempt < 2; attempt++) {
         const reading = yield* readCurrent;

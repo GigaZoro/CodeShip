@@ -89,6 +89,25 @@ const encodeCliToken = Schema.encodeSync(
 const decodeLegacyToken = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Struct({ refresh_token: Schema.optional(Schema.NonEmptyString) })),
 );
+export const decodeAntigravityTokenFile = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      auth_method: Schema.optional(Schema.String),
+      client_id: Schema.optional(Schema.NonEmptyString),
+      client_secret: Schema.optional(Schema.NonEmptyString),
+      refresh_token: Schema.optional(Schema.NonEmptyString),
+      project_id: Schema.optional(Schema.String),
+      token: Schema.optional(
+        Schema.Struct({
+          access_token: Schema.optional(Schema.String),
+          token_type: Schema.optional(Schema.String),
+          refresh_token: Schema.optional(Schema.NonEmptyString),
+          expiry: Schema.optional(Schema.String),
+        }),
+      ),
+    }),
+  ),
+);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -172,6 +191,27 @@ export function antigravityTokenFileNames(
   ];
 }
 
+/** The saved Google sign-in, or undefined when there is none. Fails when it could not be read. */
+export const readAntigravitySignIn = Effect.fn("readAntigravitySignIn")(function* (
+  profileDirectory: string,
+  authMethod: AntigravityAuthMethod,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let contents = "";
+  for (const tokenFile of antigravityTokenFileNames(authMethod)) {
+    contents = yield* fs
+      .readFileString(path.join(profileDirectory, "antigravity-acp", tokenFile))
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
+    if (contents.trim()) break;
+  }
+  if (!contents.trim()) return undefined;
+  const token = yield* decodeAntigravityTokenFile(contents).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  return { contents, token, refreshToken: token?.refresh_token ?? token?.token?.refresh_token };
+});
+
 /**
  * The only token shape runtime 1.5.25 reads for a Google account. It is written already expired, so
  * the runtime refreshes it first.
@@ -246,13 +286,40 @@ function authSupportError(detail: string) {
 // The 1.5 CLI answers `authenticate` with this internal error when it has no sign-in and no display.
 const NATIVE_CLI_NO_BROWSER_PREFIX = "No browser is available here";
 
-export function isAntigravitySignInRequiredError(error: unknown): boolean {
+/**
+ * The runtime asked for a browser sign-in instead of using the saved one. It also does that when it
+ * could not renew the saved one in time, so with one saved this alone does not mean signed out.
+ */
+export function isAntigravityBrowserSignInRequest(error: unknown): boolean {
   return (
     (isAcpRequestError(error) &&
-      (error.code === -32000 ||
-        (error.code === -32603 && error.errorMessage.startsWith(NATIVE_CLI_NO_BROWSER_PREFIX)))) ||
+      error.code === -32603 &&
+      error.errorMessage.startsWith(NATIVE_CLI_NO_BROWSER_PREFIX)) ||
     (isAcpTransportError(error) && error.detail === ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE)
   );
+}
+
+export function isAntigravitySignInRequiredError(error: unknown): boolean {
+  return (
+    (isAcpRequestError(error) && error.code === -32000) || isAntigravityBrowserSignInRequest(error)
+  );
+}
+
+// Worded as a lost connection, so a turn that could not start is sent again by itself.
+const SIGN_IN_UNCONFIRMED_MESSAGE =
+  "Antigravity could not check its Google sign-in: the connection timed out or was interrupted. Your sign-in is kept, so try again.";
+
+/** The failure of a runtime that could not use a saved sign-in nobody has refused. */
+export function antigravitySignInUnconfirmedError(instanceId: ProviderInstanceId) {
+  return new AcpErrors.AcpTransportError({
+    detail: SIGN_IN_UNCONFIRMED_MESSAGE,
+    cause: new ProviderSetupError({
+      instanceId,
+      operation: "runtime",
+      detail: SIGN_IN_UNCONFIRMED_MESSAGE,
+      retryable: true,
+    }),
+  });
 }
 
 export interface AntigravityInstanceDirectories {

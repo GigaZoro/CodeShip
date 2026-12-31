@@ -16,6 +16,8 @@ import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
+import { DriverNetworkProbe } from "../orchestration-v2/NetworkProbe.ts";
+import { makeAntigravitySignInCheck } from "./antigravitySignInCheck.ts";
 import {
   antigravityUsageOutputToLimits,
   makeAntigravityUsageProbe,
@@ -136,6 +138,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
     tokenStatus?: number;
     afterUserInfo?: Effect.Effect<void>;
     afterRead?: Effect.Effect<void>;
+    googleAnswers?: boolean;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -228,6 +231,11 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
       Effect.sync(() => {
         permits++;
       }).pipe(Effect.andThen(read)),
+    signInCheck: yield* makeAntigravitySignInCheck.pipe(
+      Effect.provideService(DriverNetworkProbe, () =>
+        Effect.succeed(options.googleAnswers ?? true),
+      ),
+    ),
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
   return {
     ...usage,
@@ -619,12 +627,6 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
       spawns: 0,
     },
     {
-      name: "a sign-in the CLI rejects",
-      options: { respond: { stderr: "Error: Please sign in to view account usage.", exitCode: 1 } },
-      message: "Sign in with Google to see Antigravity limits.",
-      spawns: 1,
-    },
-    {
       name: "a runtime older than 1.5.22",
       options: { version: "1.5.21" },
       message: "Update Antigravity to 1.5.22 or newer to see limits.",
@@ -664,6 +666,32 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
       expect(reading.unavailable).toEqual({ reason: "unsupported", message });
       expect(yield* usage.spawns).toBe(spawns);
     }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  // The CLI also asks for a sign-in when it could not renew the saved one in time.
+  it.effect.each([
+    { name: "Google is unreachable", googleAnswers: false, second: "probeFailed" },
+    { name: "Google is reachable", googleAnswers: true, second: "unsupported" },
+  ])(
+    "reads a rejected sign-in as $second at the second read while $name",
+    ({ googleAnswers, second }) =>
+      Effect.gen(function* () {
+        const usage = yield* fixture({
+          googleAnswers,
+          respond: { stderr: "Error: Please sign in to view account usage.", exitCode: 1 },
+        });
+        expect((yield* usage.probe).unavailable).toEqual({
+          reason: "probeFailed",
+          message: FAILED,
+        });
+        yield* TestClock.adjust("3 minutes");
+        expect((yield* usage.probe).unavailable).toEqual({
+          reason: second,
+          message:
+            second === "unsupported" ? "Sign in with Google to see Antigravity limits." : FAILED,
+        });
+        expect(yield* usage.spawns).toBe(2);
+      }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 
   it.effect("reports an unexpected payload as a failed read", () =>

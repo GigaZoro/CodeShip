@@ -5,4 +5,6 @@ export {
   makeCursorAgentOptions,
   makeCursorAdapterV2,
 } from "./server/adapter.ts";
+export * as CursorSdkCatalog from "./server/CursorSdkCatalog.ts";
+export { checkCursorProviderStatus } from "./server/status.ts";
 export { makeCursorTextGeneration } from "./server/textGeneration.ts";

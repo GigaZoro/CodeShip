@@ -9,3 +9,4 @@ export {
   FX_SUPPORTED_RUNTIME_MODES,
   makeFxAcpRuntime,
 } from "./server/acpSupport.ts";
+export { checkFxProviderStatus } from "./server/status.ts";

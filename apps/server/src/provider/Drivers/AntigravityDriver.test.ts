@@ -16,7 +16,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import type { AntigravitySettings } from "@t3tools/contracts/settings";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { collectLimitAccounts } from "@t3tools/shared/usageLimits";
@@ -44,9 +44,11 @@ import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
+import { DriverNetworkProbe } from "../../orchestration-v2/NetworkProbe.ts";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  encodeAntigravityCliToken,
   makeAntigravityLoginProfiles,
   resolveAntigravityInstanceDirectories,
 } from "../antigravityAuthSupport.ts";
@@ -56,7 +58,10 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ModelManifest from "../ModelManifest.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
+import {
+  knownProviderFailureMessage,
+  providerErrorClass,
+} from "@t3tools/provider-core/server/failure";
 import { resolveProviderCompatibility } from "../providerCompatibility.ts";
 import { AntigravityDriver } from "./AntigravityDriver.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
@@ -155,6 +160,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     name: string,
     options: {
       readonly loginRequired?: boolean;
+      /** The agent answers `authenticate` as a runtime that could not use the saved sign-in. */
+      readonly asksForBrowser?: boolean;
       /** `data` of the agent's "Internal error" response to `session/new`. */
       readonly newSessionErrorData?: unknown;
       readonly initialMode?: string;
@@ -174,6 +181,11 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         `if [ "$1" = usage ]; then printf '%s\\n' ${shellQuote(USAGE_JSON)}; exit 0; fi`,
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
+          : []),
+        ...(options.asksForBrowser === true
+          ? [
+              `export T3_ACP_AUTHENTICATE_ERROR=${shellQuote("No browser is available here (no graphical display is available to open a browser).")}`,
+            ]
           : []),
         ...(options.newSessionErrorData === undefined
           ? []
@@ -206,7 +218,21 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     selected: AntigravityInstallation.AntigravityExecutable;
     failResolution: boolean;
     beforeAcquire: Effect.Effect<void>;
-  } = { selected: first, failResolution: false, beforeAcquire: Effect.void };
+    googleAnswers: boolean;
+  } = {
+    selected: first,
+    failResolution: false,
+    beforeAcquire: Effect.void,
+    googleAnswers: false,
+  };
+  const saveSignIn = Effect.fn("AntigravityDriverTest.saveSignIn")(function* (
+    contents = encodeAntigravityCliToken("saved-login"),
+    file = "antigravity-oauth-token",
+  ) {
+    const directory = path.join(activeProfile, "antigravity-acp");
+    yield* fs.makeDirectory(directory, { recursive: true });
+    yield* fs.writeFileString(path.join(directory, file), contents);
+  });
   const installedUpdates: string[] = [];
   const acquisitions: Array<{ binaryPath: string | undefined; path: string | undefined }> = [];
   const releases: Array<string | null> = [];
@@ -319,6 +345,10 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   }).pipe(
     Effect.provide(layerInstallation),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
+    Effect.provideService(DriverNetworkProbe, (hosts) => {
+      expect(hosts).toEqual(["oauth2.googleapis.com"]);
+      return Effect.sync(() => controls.googleAnswers);
+    }),
   );
   const refresh = instance.refreshModels;
   if (!refresh) return yield* Effect.die("Antigravity does not expose model refresh.");
@@ -352,6 +382,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     first,
     second,
     signedOut,
+    saveSignIn,
     controls,
     acquisitions,
     releases,
@@ -877,6 +908,103 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         yield* h.assertClosed;
       }),
   );
+
+  // The runtime asks for a browser both when Google refused the saved sign-in and when it could not
+  // renew it in time, such as offline or while the Mac slept.
+  it.effect.skipIf(windowsHost)(
+    "keeps the account and reports a lost connection when its sign-in could not be checked",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.saveSignIn();
+        yield* h.refresh();
+        const before = yield* h.instance.snapshot.getSnapshot;
+        expect(before.models.length).toBeGreaterThan(0);
+        h.controls.selected = yield* h.makeExecutable("runtime offline", { asksForBrowser: true });
+        for (let attempt = 0; attempt < 3; attempt++) {
+          expect((yield* h.refresh().pipe(Effect.flip)).detail).toContain(
+            "could not check its Google sign-in",
+          );
+        }
+        const threadId = ThreadId.make("thread-antigravity-unconfirmed");
+        const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+        const error = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-offline-" });
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: workspace,
+            });
+            const session = yield* h.instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-antigravity-offline"),
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+          }),
+        ).pipe(Effect.flip);
+        expect(error).not.toHaveProperty("requiresSignIn");
+        expect(providerErrorClass(knownProviderFailureMessage(error))).toBe("transport_error");
+        const after = yield* h.instance.snapshot.getSnapshot;
+        expect(after.auth).toEqual(before.auth);
+        expect(after.models).toEqual(before.models);
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "signs out once Google was reachable for two refusals, and a usage read that works signs in again",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.saveSignIn();
+        yield* h.refresh();
+        const before = yield* h.instance.snapshot.getSnapshot;
+        h.controls.googleAnswers = true;
+        h.controls.selected = yield* h.makeExecutable("runtime refused", { asksForBrowser: true });
+        yield* h.refresh().pipe(Effect.flip);
+        expect((yield* h.instance.snapshot.getSnapshot).auth).toEqual(before.auth);
+        expect((yield* h.refresh().pipe(Effect.flip)).detail).toContain("Sign in to Antigravity");
+        const signedOut = yield* h.instance.snapshot.getSnapshot;
+        expect(signedOut.auth.status).toBe("unauthenticated");
+        expect(signedOut.models).toEqual([]);
+
+        h.controls.selected = h.first;
+        const restored = yield* Stream.toPull(
+          h.instance.snapshot.streamChanges.pipe(
+            Stream.filter(
+              (snapshot) => snapshot.auth.status === "authenticated" && snapshot.models.length > 0,
+            ),
+          ),
+        );
+        yield* h.instance.snapshot.refreshUsage!;
+        // The first catalog comes before the thinking levels of the models that are not selected.
+        expect((yield* restored)[0].models.map((model) => model.slug)).toEqual(
+          before.models.map((model) => model.slug),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  describe.skipIf(windowsHost)("without a saved sign-in to renew", () => {
+    it.effect.each([
+      { name: "no saved sign-in", file: undefined },
+      { name: "an old token file without a refresh token", file: "acp_token.json" },
+    ])("signs out at once with $name", ({ file }) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        if (file !== undefined) yield* h.saveSignIn("{}", file);
+        yield* h.refresh();
+        h.controls.selected = yield* h.makeExecutable("runtime no login", { asksForBrowser: true });
+        expect((yield* h.refresh().pipe(Effect.flip)).detail).toContain("Sign in to Antigravity");
+        const snapshot = yield* h.instance.snapshot.getSnapshot;
+        expect(snapshot.auth.status).toBe("unauthenticated");
+        expect(snapshot.models).toEqual([]);
+        yield* h.assertClosed;
+      }),
+    );
+  });
 
   it.effect.skipIf(windowsHost)("keeps the previous catalog when executable resolution fails", () =>
     Effect.gen(function* () {

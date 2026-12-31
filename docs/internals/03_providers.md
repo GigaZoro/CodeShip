@@ -307,6 +307,22 @@ its user-global skill directories and global MCP config (`config/mcp_config.json
 profile, so the profile links those back to the user's real `~/.gemini`, giving every account the
 user's skills and MCP servers as Claude and Codex accounts get theirs. Hooks and rules there stay
 out of the profile.
+
+The runtime asks for a browser sign-in whenever it cannot renew the saved one within its own 15
+seconds, also when it was offline or the machine slept through them, as a Mac does during the
+seconds-long wakes of a closed lid. So with a sign-in saved, that request alone never signs the account
+out: the failure is reported as a lost connection, and the status and models stay. The account is signed
+out at the second such request that ran while the machine stayed awake and `oauth2.googleapis.com` was
+reachable, or at once when no sign-in is saved. A usage read that works for an account shown as signed
+out starts a session to load its models, which signs it in again without the user, at most every 15
+minutes.
+See [the sign-in check](../../apps/server/src/provider/antigravitySignInCheck.ts).
+
+No driver may report an account as signed out because its sign-in check got no answer: an unknown
+answer is `unknown`. A new driver needs a row in
+[unansweredSignInCheck.test.ts](../../apps/server/src/provider/unansweredSignInCheck.test.ts), which
+also names the drivers that still get this wrong.
+
 An authenticated Antigravity session can return zero model choices during a transient `loadCodeAssist`
 or DNS outage; that payload is degraded rather than an authoritative empty catalog, so the provider
 retains cached models, learned thinking levels, and runtime modes under `status: "warning"` across

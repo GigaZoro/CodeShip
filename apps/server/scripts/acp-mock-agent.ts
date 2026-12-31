@@ -127,6 +127,8 @@ const advertisedAuthMethodId = process.env.T3_ACP_AUTH_METHOD_ID?.trim();
 const initializeAuthMethodId =
   advertisedAuthMethodId ?? (supportsSessionLifecycle ? "test" : undefined);
 const requiresAuthentication = process.env.T3_ACP_REQUIRE_AUTH === "1";
+/** `authenticate` is answered with this internal error. */
+const authenticateError = process.env.T3_ACP_AUTHENTICATE_ERROR;
 const permissionOptionIds = {
   allowOnce: "allow-once",
   allowAlways: "allow-always",
@@ -659,6 +661,9 @@ const program = Effect.gen(function* () {
   // Each API login must receive its own credential from the driver.
   yield* agent.handleAuthenticate((request) =>
     Effect.gen(function* () {
+      if (authenticateError !== undefined) {
+        return yield* AcpError.AcpRequestError.internalError(authenticateError);
+      }
       if (antigravityProfile) {
         if (
           request.methodId !== "oauth-personal" &&

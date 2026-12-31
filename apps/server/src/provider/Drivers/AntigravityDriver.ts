@@ -82,6 +82,11 @@ import {
   buildAntigravityModelsFromSession,
   makeAntigravityProvider,
 } from "../AntigravityProvider.ts";
+import {
+  makeAntigravitySignInCheck,
+  resolveAntigravitySignInFailure,
+  type AntigravitySignInAttempt,
+} from "../antigravitySignInCheck.ts";
 import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
@@ -395,6 +400,26 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
+    const browserAuth = antigravityAuthUsesBrowser(auth.authMethod);
+    const signInCheck = yield* makeAntigravitySignInCheck;
+    const resolveSignInFailure = (
+      cause: AcpErrors.AcpError,
+      signIn: AntigravitySignInAttempt,
+      profileDirectory: string,
+    ) =>
+      browserAuth
+        ? resolveAntigravitySignInFailure({
+            cause,
+            signIn,
+            profileDirectory,
+            authMethod: auth.authMethod,
+            instanceId,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          )
+        : Effect.succeed(cause);
+
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
       input: AntigravityAdapterV2RuntimeInput,
       profileDirectory = profiles.active,
@@ -467,10 +492,27 @@ export const AntigravityDriver: ProviderDriver<
         }
         return yield* runtime.start();
       });
-      const notifyAuthRequired = (cause: unknown): Effect.Effect<void> =>
-        runtimeInput.onAuthorizationUrl === undefined && isAntigravitySignInRequiredError(cause)
-          ? provider.onAuthRequired
-          : Effect.void;
+      /** Reports a refused sign-in. A sign-in in progress waits for its own answer. */
+      const usingSavedSignIn = <A, E extends AcpErrors.AcpError>(
+        use: Effect.Effect<A, E>,
+      ): Effect.Effect<A, AcpErrors.AcpError> =>
+        runtimeInput.onAuthorizationUrl !== undefined
+          ? use
+          : Effect.gen(function* () {
+              const signIn = yield* signInCheck.attempt;
+              const result = yield* use.pipe(
+                Effect.catch((cause) =>
+                  resolveSignInFailure(cause, signIn, profileDirectory).pipe(
+                    Effect.flatMap(Effect.fail),
+                  ),
+                ),
+                Effect.tapError((cause) =>
+                  isAntigravitySignInRequiredError(cause) ? provider.onAuthRequired : Effect.void,
+                ),
+              );
+              yield* signIn.accepted;
+              return result;
+            }).pipe(Effect.scoped);
       return {
         ...runtime,
         toolFiles,
@@ -480,8 +522,8 @@ export const AntigravityDriver: ProviderDriver<
               runtime.setMode(antigravitySessionMode(modeId, modeState)),
             ),
           ),
-        start: () => startCompatible().pipe(Effect.tapError(notifyAuthRequired)),
-        prompt: (...args) => runtime.prompt(...args).pipe(Effect.tapError(notifyAuthRequired)),
+        start: () => usingSavedSignIn(startCompatible()),
+        prompt: (...args) => usingSavedSignIn(runtime.prompt(...args)),
       };
     });
 
@@ -650,7 +692,6 @@ export const AntigravityDriver: ProviderDriver<
       return sawModels;
     }, Effect.scoped);
 
-    const browserAuth = antigravityAuthUsesBrowser(auth.authMethod);
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
@@ -734,6 +775,7 @@ export const AntigravityDriver: ProviderDriver<
       executable: installation.acquire(settings.binaryPath, processEnvironment),
       // Reads share one permit across accounts; the timeout starts once a read holds it.
       withReadPermit: installation.withQuotaProbePermit,
+      signInCheck,
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -747,6 +789,16 @@ export const AntigravityDriver: ProviderDriver<
       probe,
       probeUsage: authFlow.awaitProfilePublication.pipe(Effect.andThen(usage.probe)),
       clearUsage: usage.clear,
+      reloadModels: Effect.suspend((): Effect.Effect<void, ProviderDriverError> =>
+        refreshModels(),
+      ).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Antigravity's sign-in could not be restored.", {
+            instanceId,
+            detail: error.detail,
+          }),
+        ),
+      ),
       resolveMaintenance,
       enrichVersionAdvisory: (snapshot, enableProviderUpdateChecks) =>
         resolveMaintenance().pipe(

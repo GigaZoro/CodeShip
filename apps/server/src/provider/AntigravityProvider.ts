@@ -8,6 +8,7 @@ import type { ServerProvider, ServerProviderSlashCommand } from "@t3tools/contra
 import type { AntigravitySettings } from "@t3tools/contracts/settings";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { antigravityModelFamily, createModelCapabilities } from "@t3tools/shared/model";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -203,6 +204,10 @@ interface AntigravityProviderState {
   readonly catalogDegraded: boolean;
 }
 
+// Each try unpacks and starts the whole runtime, so a sign-in only usage reads accept is not retried
+// at every read.
+const SIGN_IN_RECOVERY_INTERVAL_NANOS = 15n * 60_000_000_000n;
+
 interface AntigravityProviderOptions {
   readonly environment?: NodeJS.ProcessEnv;
   readonly stampIdentity: (snapshot: ServerProviderDraft) => Effect.Effect<ServerProvider>;
@@ -213,6 +218,8 @@ interface AntigravityProviderOptions {
   readonly supportsTextGeneration: Effect.Effect<boolean>;
   readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
   readonly clearUsage?: Effect.Effect<void>;
+  /** Starts a session with the saved sign-in to load the models, which also confirms the sign-in. */
+  readonly reloadModels?: Effect.Effect<void>;
   readonly resolveMaintenance?: ManagedServerProvider["resolveMaintenance"];
   readonly enrichVersionAdvisory?: (
     snapshot: ServerProvider,
@@ -333,9 +340,30 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const usageRead = yield* FiberHandle.make<unknown, never>();
   const republish = yield* Deferred.make<Effect.Effect<ServerProvider>>();
   const scope = yield* Effect.scope;
+  const signInRecovery = yield* FiberHandle.make<void, never>();
+  let signInRecoveryAt: bigint | undefined;
+  // Usage is read with the saved sign-in, so limits for an account shown as signed out mean that the
+  // sign-in works after all.
+  const recoverSignIn = Effect.fn("AntigravityProvider.recoverSignIn")(function* (
+    probed: ServerProviderUsageLimits,
+  ) {
+    if (!options.reloadModels || probed.unavailable || probed.windows.length === 0) return;
+    const { draft } = yield* SubscriptionRef.get(metadata);
+    if (draft.auth.status !== "unauthenticated") return;
+    const now = yield* Clock.monotonicTimeNanos;
+    if (
+      signInRecoveryAt !== undefined &&
+      now - signInRecoveryAt < SIGN_IN_RECOVERY_INTERVAL_NANOS
+    ) {
+      return;
+    }
+    signInRecoveryAt = now;
+    yield* FiberHandle.run(signInRecovery, options.reloadModels, { onlyIfMissing: true });
+  });
   const startUsageRead = Effect.fn("AntigravityProvider.startUsageRead")(function* () {
     if (!options.probeUsage || !settings.enabled) return;
     const probe = options.probeUsage.pipe(
+      Effect.tap(recoverSignIn),
       Effect.flatMap((probed) =>
         SubscriptionRef.update(metadata, (state) => ({
           ...state,
