@@ -429,12 +429,7 @@ it.effect.each([
           }),
         };
         return chooseQuotaDestination(
-          {
-            ...context,
-            providers: [account],
-            selections: [],
-            executableInstanceIds: new Set([account.instanceId]),
-          },
+          { ...configuredContext([account]), selections: [] },
           "interactive",
         ).pipe(Effect.map(() => reads / count));
       };
@@ -470,7 +465,7 @@ const claudeAccount = (
     })),
   };
 };
-const claudeContext = (accounts: ReadonlyArray<ServerProvider>) => ({
+const configuredContext = (accounts: ReadonlyArray<ServerProvider>) => ({
   ...context,
   providers: accounts,
   executableInstanceIds: new Set(accounts.map(({ instanceId }) => instanceId)),
@@ -502,7 +497,7 @@ it.effect.each(["unknown", "included"] as const)(
       })) as [ServerProvider, ServerProvider];
       const result = yield* chooseQuotaDestination(
         {
-          ...claudeContext([owner, peer]),
+          ...configuredContext([owner, peer]),
           selections: [owner, peer].map(({ instanceId }) => ({
             instanceId,
             model,
@@ -562,7 +557,7 @@ it.effect.each([
     const high = [{ id: "effort", value: "high" }];
     const result = yield* chooseQuotaDestination(
       {
-        ...claudeContext([account]),
+        ...configuredContext([account]),
         selections: [high, undefined].flatMap((options) =>
           resolveQuotaAwareAutoProfiles(account, undefined, options),
         ),

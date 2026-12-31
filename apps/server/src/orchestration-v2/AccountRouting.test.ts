@@ -8006,6 +8006,27 @@ describe("judgeAutoContinuation (AB#21592)", () => {
       },
     },
     {
+      what: "moves to a version on its effort, though that account lists one without its options",
+      saved: "claude-opus-5-4",
+      options: high,
+      accounts: [
+        listing([sonnet]),
+        peer([{ slug: opus, capabilities: effort("xhigh") }]),
+        peer(
+          [
+            { slug: older, capabilities: effort("high") },
+            { slug: "claude-opus-5-3", capabilities: null },
+          ],
+          third,
+        ),
+      ],
+      asks: { ask: { keepsOptions: true } },
+      route: {
+        kind: "same_provider",
+        selection: { instanceId: third, model: older, options: high },
+      },
+    },
+    {
       what: "takes its options along for the account it moves to to choose from",
       saved: older,
       options: fast,
