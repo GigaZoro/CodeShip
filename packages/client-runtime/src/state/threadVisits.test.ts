@@ -20,6 +20,7 @@ interface Shell {
   readonly id: ThreadId;
   readonly updatedAt: string;
   readonly lastVisitedAt?: string | null;
+  readonly unreadResultAt?: string | null;
   readonly latestRun: { readonly completedAt: string | null } | null;
   readonly wokeAt?: string | null;
 }
@@ -118,6 +119,17 @@ it("sends an unseen completion without waiting for the throttle", () => {
   });
   t.mount();
   t.update({ updatedAt: at(20), latestRun: { completedAt: at(20) } });
+  expect(t.visits.slice(1)).toEqual([{ threadId: t.ref.threadId, visitedAt: at(20) }]);
+});
+
+it("sends a result that arrived without a turn without waiting for the throttle", () => {
+  using t = setup("thread-late-result", {
+    updatedAt: at(10),
+    lastVisitedAt: at(0),
+    latestRun: { completedAt: at(0) },
+  });
+  t.mount();
+  t.update({ updatedAt: at(20), unreadResultAt: at(20), lastVisitedAt: at(10) });
   expect(t.visits.slice(1)).toEqual([{ threadId: t.ref.threadId, visitedAt: at(20) }]);
 });
 

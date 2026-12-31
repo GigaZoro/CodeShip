@@ -334,6 +334,8 @@ describe("resolveSidebarRowStatus", () => {
       };
       expect(hasUnseenCompletion(stopped)).toBe(false);
       expect(resolveThreadStatusPill({ thread: stopped })).toBeNull();
+      const lateResult = { ...stopped, unreadResultAt: "2026-03-09T10:02:00.000Z" };
+      expect(resolveThreadStatusPill({ thread: lateResult })).not.toBeNull();
     }
   });
 });

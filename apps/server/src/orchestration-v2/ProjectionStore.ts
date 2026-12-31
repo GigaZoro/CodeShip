@@ -3095,6 +3095,7 @@ export function threadShellFromProjection(
       ? {}
       : { folder: projection.thread.folder }),
     lastVisitedAt: projection.thread.lastVisitedAt,
+    unreadResultAt: projection.thread.unreadResultAt ?? null,
     opens: projection.thread.opens ?? null,
     titleRegeneration: projection.thread.titleRegeneration ?? null,
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
@@ -3437,6 +3438,7 @@ function shellFromState(input: {
       ? {}
       : { folder: input.state.thread.folder }),
     lastVisitedAt: input.state.thread.lastVisitedAt,
+    unreadResultAt: input.state.thread.unreadResultAt ?? null,
     opens: input.state.thread.opens ?? null,
     titleRegeneration: input.state.thread.titleRegeneration ?? null,
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,

@@ -5,6 +5,7 @@ import { isThreadWorking } from "./threadInbox.ts";
 import { threadRuntimeIsActive } from "./models.ts";
 import {
   failedHoldingWorkLabel,
+  hasUnseenCompletion,
   heldWorkItemState,
   heldWorkItemStateLabel,
   offlineWorkHeadline,
@@ -170,6 +171,25 @@ describe("resolveThreadStatus", () => {
     ).toBe(true);
     expect(threadWaitingOnCount({ undeliveredResults: { count: 2 } })).toBe(2);
   });
+});
+
+describe("hasUnseenCompletion", () => {
+  it.each(["completed", "failed", "interrupted", "cancelled"] as const)(
+    "shows a result that arrived after a %s run until the thread is visited",
+    (status) => {
+      const thread = {
+        latestRun: { status, completedAt: "2026-03-09T10:00:00.000Z" },
+        lastVisitedAt: "2026-03-09T10:30:00.000Z",
+      };
+      const withResult = { ...thread, unreadResultAt: "2026-03-09T11:00:00.000Z" };
+      expect(hasUnseenCompletion(thread)).toBe(false);
+      expect(hasUnseenCompletion(withResult)).toBe(true);
+      expect(hasUnseenCompletion({ ...withResult, lastVisitedAt: null })).toBe(true);
+      expect(hasUnseenCompletion({ ...withResult, lastVisitedAt: withResult.unreadResultAt })).toBe(
+        false,
+      );
+    },
+  );
 });
 
 describe("isThreadWaitingOnWork", () => {
