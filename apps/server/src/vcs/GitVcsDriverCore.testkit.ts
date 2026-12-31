@@ -169,16 +169,19 @@ export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
 
-/** For a fake that stands in for Git: the trace of a run that started no hook. */
-export const writeTraceWithoutHook = (command: ChildProcess.StandardCommand) => {
+/** For a fake that stands in for Git: its trace, or else that of a run that started no hook. */
+export const writeTrace = (
+  command: ChildProcess.StandardCommand,
+  events = '{"event":"atexit","sid":"own","code":128}\n',
+) => {
   const file = command.options.env?.GIT_TRACE2_EVENT;
-  if (typeof file === "string") NodeFS.writeFileSync(file, '{"event":"atexit","code":128}\n');
+  if (typeof file === "string") NodeFS.writeFileSync(file, events);
 };
 
 export const unreadableConfigMessage =
   "fatal: unknown error occurred while reading the configuration files";
 
-export const makeUnreadableConfigHandle = () => makeFailedGitHandle(unreadableConfigMessage);
+export const makeUnreadableConfigHandle = () => makeFailedGitHandle(`${unreadableConfigMessage}\n`);
 
 export const makeFailedHandle = (stderr: string) =>
   ChildProcessSpawner.makeHandle({

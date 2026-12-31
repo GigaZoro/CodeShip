@@ -6,6 +6,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -26,6 +27,7 @@ import {
   makeUnreadableConfigHandle,
   makeTmpDir,
   writeTextFile,
+  writeTrace,
   git,
   initRepoWithCommit,
   gitWithStdin,
@@ -757,20 +759,20 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       "repeats a command that Windows warned before it died reading the config",
       "commit",
       makeFailedGitHandle(
-        `warning: unable to access '.git/config': Permission denied\n${unreadableConfigMessage}`,
+        `warning: unable to access '.git/config': Permission denied\n${unreadableConfigMessage}\n`,
       ),
       2,
     ],
     [
       "does not repeat a command whose hook printed the same after a progress update",
       "commit",
-      makeFailedGitHandle(`Hook progress 25%\r${unreadableConfigMessage}`),
+      makeFailedGitHandle(`Hook progress 25%\r${unreadableConfigMessage}\n`),
       1,
     ],
     [
       "does not repeat a command that ended with its hook's own exit code",
       "commit",
-      makeFailedHandle(unreadableConfigMessage),
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
       1,
     ],
     [
@@ -779,7 +781,65 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       makeUnreadableConfigHandle(),
       1,
     ],
-  ] as const)("%s", ([, subcommand, failed, attempts]) =>
+    [
+      "repeats a restore whose whole trace holds no hook",
+      "restore",
+      makeUnreadableConfigHandle(),
+      2,
+      ["start own", "start own/nested", "atexit own/nested", "atexit own"],
+    ],
+    [
+      "does not repeat a restore whose own last event is missing",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own/nested", "atexit own/nested"],
+    ],
+    [
+      "does not repeat a restore that started a Git whose last event is missing",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own", "start own/nested", "atexit own"],
+    ],
+    [
+      "does not repeat a restore with an event nobody can read",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own", "", "atexit own"],
+    ],
+    // A pull ends with an exit code of its own when the Git it started died.
+    [
+      "repeats a pull whose fetch died reading the config",
+      "pull",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      2,
+      ["start own", "child_start own", "atexit own/nested", "atexit own"],
+    ],
+    [
+      "does not repeat a pull that also ran a hook",
+      "pull",
+      makeFailedHandle(`${unreadableConfigMessage}\n`),
+      1,
+      ["start own", "child_start own hook", "atexit own/nested", "atexit own"],
+    ],
+    [
+      "does not repeat a stash, which would save twice",
+      "stash",
+      makeUnreadableConfigHandle(),
+      1,
+      ["start own", "atexit own"],
+    ],
+  ] as ReadonlyArray<
+    readonly [
+      name: string,
+      subcommand: string,
+      failed: ChildProcessSpawner.ChildProcessHandle,
+      attempts: number,
+      trace?: ReadonlyArray<string>,
+    ]
+  >)("%s", ([, subcommand, failed, attempts, trace]) =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       yield* initRepoWithCommit(cwd);
@@ -788,6 +848,18 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       const spawner = ChildProcessSpawner.make((command) =>
         ChildProcess.isStandardCommand(command) && command.args.includes("t3.test")
           ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (trace === undefined) return;
+                  const events = trace.map((line) => {
+                    const [event, sid, childClass] = line.split(" ");
+                    return sid === undefined
+                      ? "{"
+                      : JSON.stringify({ event, sid, child_class: childClass });
+                  });
+                  writeTrace(command, `${events.join("\n")}\n`);
+                }),
+              ),
               Effect.map((count) => (count === 1 ? failed : makeSuccessfulHandle(""))),
             )
           : delegate.spawn(command),
@@ -830,7 +902,8 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       return { driver, starts: () => starts };
     });
 
-  // Git ends the first five with their hook's own exit code and prints nothing itself.
+  // Git ends the first five with their hook's own exit code and prints nothing itself. After any
+  // other hook it adds words of its own, on the hook's last line if the hook left that open.
   it.effect.each([
     ["git hook run", "post-checkout", ["hook", "run", "post-checkout"]],
     ["a checkout of one file", "post-checkout", ["checkout", "--", "README.md"]],
@@ -838,15 +911,20 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     ["a quiet clone", "post-checkout", ["clone", "--quiet", ".", "copy"]],
     ["a quiet worktree add", "post-checkout", ["worktree", "add", "--quiet", "--detach", "copy"]],
     ["a commit", "reference-transaction", ["commit", "--allow-empty", "-m", "more"]],
-  ] as const)("does not repeat %s whose hook died reading the config", ([, hook, command]) =>
+    ["a new branch with an open line", "reference-transaction", ["branch", "copy"], "%s"],
+    ["a tag with an open warning", "reference-transaction", ["tag", "copy"], "%s\\nwarning: "],
+  ] as ReadonlyArray<
+    readonly [name: string, hook: string, command: ReadonlyArray<string>, print?: string]
+  >)("does not repeat %s whose hook died reading the config", (testCase) =>
     Effect.gen(function* () {
+      const [, hook, command, print = "%s\\n"] = testCase;
       const cwd = yield* makeTmpDir();
       yield* initRepoWithCommit(cwd);
       const hooks = yield* makeTmpDir("git-hooks-");
       const ran = NodePath.join(hooks, "ran");
       NodeFS.writeFileSync(
         NodePath.join(hooks, hook),
-        `#!/bin/sh\n: > '${ran}'\necho '${unreadableConfigMessage}' >&2\nexit 128\n`,
+        `#!/bin/sh\n: > '${ran}'\nprintf '${print}' '${unreadableConfigMessage}' >&2\nexit 128\n`,
         { mode: 0o755 },
       );
       const args = ["-c", `core.hooksPath=${hooks}`, ...command];
@@ -860,6 +938,126 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     }),
   );
 
+  // Git cannot open a folder as its config, and dies as it does when the file is being replaced.
+  it.effect("does not repeat a pull whose merge died reading the config after a hook ran", () =>
+    Effect.gen(function* () {
+      const remote = yield* makeTmpDir("git-remote-");
+      yield* initRepoWithCommit(remote);
+      const cwd = NodePath.join(yield* makeTmpDir(), "clone");
+      yield* git(remote, ["clone", "--quiet", ".", cwd]);
+      yield* git(remote, ["commit", "--allow-empty", "-m", "more"]);
+      const config = NodePath.join(cwd, ".git", "config");
+      const ran = NodePath.join(cwd, "ran");
+      NodeFS.writeFileSync(
+        NodePath.join(cwd, ".git", "hooks", "reference-transaction"),
+        `#!/bin/sh\n[ "$1" = committed ] && [ ! -e '${ran}' ] || exit 0\n: > '${ran}'\n` +
+          `mv '${config}' '${config}.saved'\nmkdir '${config}'\n`,
+        { mode: 0o755 },
+      );
+      const args = ["pull", "--quiet", "--ff-only"];
+      const { driver, starts } = yield* countStarts(args);
+
+      const failed = yield* driver.execute({ operation: "test.pull", cwd, args }).pipe(Effect.flip);
+
+      assert.equal(failed.exitCode, 128);
+      assert.isTrue(NodeFS.existsSync(ran));
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  it.effect("does not repeat a restore whose trace arrives in short reads", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const hooks = yield* makeTmpDir("git-hooks-");
+      NodeFS.writeFileSync(
+        NodePath.join(hooks, "post-checkout"),
+        `#!/bin/sh\necho '${unreadableConfigMessage}' >&2\nexit 128\n`,
+        { mode: 0o755 },
+      );
+      yield* writeTextFile(cwd, ".gitattributes", "README.md filter=nested\n");
+      const args = ["-c", `core.hooksPath=${hooks}`, "-c", "filter.nested.smudge=git version"];
+      args.push("restore", "README.md");
+      NodeFS.rmSync(NodePath.join(cwd, "README.md"));
+      let shortReads = 0;
+      const fileSystem = yield* FileSystem.FileSystem;
+      // The first read ends right after the last event of the Git that the filter started.
+      const inShortReads = FileSystem.make({
+        ...fileSystem,
+        open: (file, options) =>
+          fileSystem.open(file, options).pipe(
+            Effect.map((opened): FileSystem.File => {
+              if (!file.includes("t3code-git-trace2-")) return opened;
+              let rest: Uint8Array | undefined;
+              return {
+                ...opened,
+                [FileSystem.FileTypeId]: FileSystem.FileTypeId,
+                stat: opened.stat,
+                seek: (offset, from) => opened.seek(offset, from),
+                readAlloc: (size) =>
+                  Effect.suspend(() => {
+                    if (rest !== undefined) {
+                      const bytes = rest;
+                      rest = undefined;
+                      return Effect.succeedSome(bytes);
+                    }
+                    return Effect.map(
+                      opened.readAlloc(size),
+                      Option.map((bytes) => {
+                        const text = Buffer.from(bytes);
+                        const end = text.indexOf("\n", text.indexOf('"event":"atexit"')) + 1;
+                        if (end === text.length) return bytes;
+                        shortReads += 1;
+                        rest = bytes.subarray(end);
+                        return bytes.subarray(0, end);
+                      }),
+                    );
+                  }),
+              };
+            }),
+          ),
+      });
+      const { driver, starts } = yield* countStarts(args).pipe(
+        Effect.provideService(FileSystem.FileSystem, inShortReads),
+      );
+
+      yield* driver.execute({ operation: "test.restore", cwd, args }).pipe(Effect.flip);
+
+      assert.equal(shortReads, 1);
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  it.effect.each([
+    ["Windows refuses to remove", () => Effect.die(new Error("EBUSY"))],
+    ["another process holds", (ended: Deferred.Deferred<void>) => Deferred.await(ended)],
+  ] as const)("ends a command as usual when its trace is a file %s", ([, remove]) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const ended = yield* Deferred.make<void>();
+      let traces = 0;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const args = ["checkout", "--quiet"];
+      const { driver } = yield* countStarts(args).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          makeTempFileScoped: (options) =>
+            Effect.tap(fileSystem.makeTempFileScoped(options), () => {
+              traces += 1;
+              return Effect.addFinalizer(() => remove(ended));
+            }),
+        }),
+      );
+
+      const result = yield* driver.execute({ operation: "test.checkout", cwd, args });
+      yield* Deferred.succeed(ended, undefined);
+
+      assert.equal(result.exitCode, 0);
+      assert.equal(traces, 1);
+    }),
+  );
+
   it.effect("repeats a hook run that itself died reading the config, before it ran the hook", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
@@ -868,7 +1066,6 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       const hook = NodePath.join(cwd, ".git", "hooks", "post-checkout");
       NodeFS.mkdirSync(NodePath.dirname(hook), { recursive: true });
       NodeFS.writeFileSync(hook, `#!/bin/sh\necho ran >> '${ran}'\n`, { mode: 0o755 });
-      // Git cannot open a folder as its config, and dies as it does when the file is being replaced.
       const config = NodePath.join(cwd, ".git", "config");
       NodeFS.renameSync(config, `${config}.saved`);
       NodeFS.mkdirSync(config);
@@ -878,7 +1075,9 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         NodeFS.renameSync(`${config}.saved`, config);
       });
 
-      yield* driver.execute({ operation: "test.hook", cwd, args });
+      // As inherited when a Git that is traced itself, such as one with a hook, started the server.
+      const env = { GIT_TRACE2_PARENT_SID: "outer" };
+      yield* driver.execute({ operation: "test.hook", cwd, args, env });
 
       assert.equal(starts(), 2);
       assert.equal(NodeFS.readFileSync(ran, "utf8"), "ran\n");
