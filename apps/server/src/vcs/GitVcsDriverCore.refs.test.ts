@@ -755,6 +755,21 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     }),
   );
 
+  // What Git's trace says about a program it starts, by a word for that program.
+  const tracedPrograms: Record<string, object> = {
+    git: { child_class: "?", use_shell: false, argv: ["git", "fetch"] },
+    submodule: { child_class: "dashed", use_shell: false, argv: ["git-submodule", "update"] },
+    ssh: {
+      child_class: "transport/ssh",
+      use_shell: false,
+      argv: ["ssh", "host", "git-upload-pack"],
+    },
+    helper: { child_class: "?", use_shell: true, argv: ["credential-helper get"] },
+    hook: { child_class: "hook", use_shell: false, argv: [".git/hooks/post-merge"] },
+    monitor: { child_class: "?", use_shell: true, argv: [".git/hooks/monitor", "2", "token"] },
+    filter: { child_class: "?", use_shell: true, argv: ["git show HEAD:large get"] },
+    process: { child_class: "subprocess", use_shell: true, argv: ["git-lfs filter-process"] },
+  };
   const emptyAtexit = '{"event":"atexit","sid":"own","child_class":""}\n';
   it.effect.each([
     [
@@ -833,15 +848,33 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       "pull",
       makeFailedHandle(`${unreadableConfigMessage}\n`),
       2,
-      ["start own", "child_start own", "atexit own/nested", "atexit own"],
+      ["start own", "child_start own git", "atexit own/nested", "atexit own"],
     ],
     [
-      "does not repeat a pull that also ran a hook",
-      "pull",
+      "repeats a submodule update that had only connected to its remotes",
+      "submodule",
       makeFailedHandle(`${unreadableConfigMessage}\n`),
-      1,
-      ["start own", "child_start own hook", "atexit own/nested", "atexit own"],
+      2,
+      [
+        "child_start own submodule",
+        "child_start own/ssh ssh",
+        "cmd_name own/http remote-curl",
+        "child_start own/http helper",
+        "atexit own/ssh",
+        "atexit own/http",
+        "atexit own",
+      ],
     ],
+    ...["hook", "monitor", "filter", "process", "helper"].map(
+      (program) =>
+        [
+          `does not repeat a pull that also ran a program of the user's: ${program}`,
+          "pull",
+          makeFailedHandle(`${unreadableConfigMessage}\n`),
+          1,
+          ["start own", `child_start own ${program}`, "atexit own/nested", "atexit own"],
+        ] as const,
+    ),
     [
       "does not repeat a stash, which would save twice",
       "stash",
@@ -870,10 +903,11 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
                 Effect.sync(() => {
                   if (trace === undefined) return;
                   const events = trace.map((line) => {
-                    const [event, sid, childClass] = line.split(" ");
-                    return sid === undefined
-                      ? "{"
-                      : JSON.stringify({ event, sid, child_class: childClass });
+                    const [event, sid, detail = ""] = line.split(" ");
+                    if (sid === undefined) return "{";
+                    if (event === "cmd_name") return JSON.stringify({ event, sid, name: detail });
+                    const program = tracedPrograms[detail] ?? { child_class: detail };
+                    return JSON.stringify({ event, sid, ...program });
                   });
                   writeTrace(command, `${events.join("\n")}\n`);
                 }),
@@ -893,6 +927,38 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
 
       assert.equal(yield* Ref.get(spawned), attempts);
     }),
+  );
+
+  it.effect.each(["stash", "restore", "worktree"])(
+    "repeats a new branch named %s that died reading the config",
+    (name) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        let starts = 0;
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command) || command.args[0] !== "branch")
+            return delegate.spawn(command);
+          starts += 1;
+          return starts === 1
+            ? Effect.succeed(makeUnreadableConfigHandle())
+            : delegate.spawn(command);
+        });
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+
+        yield* driver.execute({
+          operation: "test.branch",
+          cwd,
+          args: ["branch", "--no-track", "--", name, "HEAD"],
+        });
+
+        assert.equal(starts, 2);
+        assert.equal(yield* git(cwd, ["branch", "--list", name]), name);
+      }),
   );
 
   /** A driver over real Git that counts the starts of one command, and what each start finds. */
@@ -952,6 +1018,32 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
 
       assert.equal(failed.exitCode, 128);
       assert.isTrue(NodeFS.existsSync(ran));
+      assert.equal(starts(), 1);
+    }),
+  );
+
+  it.effect("does not repeat a restore that failed after a file system monitor printed that", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const scripts = yield* makeTmpDir("git-hooks-");
+      const monitor = NodePath.join(scripts, "monitor").replaceAll("\\", "/");
+      NodeFS.writeFileSync(
+        monitor,
+        `#!/bin/sh\necho '${unreadableConfigMessage}' >&2\nexit 128\n`,
+        {
+          mode: 0o755,
+        },
+      );
+      const args = ["-c", `core.fsmonitor=${monitor}`, "-c", "core.fsmonitorHookVersion=2"];
+      args.push("restore", "no-such-file");
+      const { driver, starts } = yield* countStarts(args);
+
+      const failed = yield* driver
+        .execute({ operation: "test.restore", cwd, args })
+        .pipe(Effect.flip);
+
+      assert.equal(failed.reason, "config_unreadable");
       assert.equal(starts(), 1);
     }),
   );
