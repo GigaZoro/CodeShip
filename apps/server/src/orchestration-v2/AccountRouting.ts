@@ -2625,6 +2625,7 @@ interface ScheduledContinuation {
 }
 
 interface ScheduledUsageRequest {
+  readonly planOnly?: true | undefined;
   readonly selection: ModelSelection | null;
   readonly projectId: ProjectId;
   readonly delegates: ReadonlyArray<ProviderDriverKind>;
@@ -3490,7 +3491,7 @@ export const layer = Layer.effect(
       input: ScheduledUsageRequest & { readonly background: true; readonly scheduled: true },
     ) {
       const now = yield* DateTime.now;
-      const providers = yield* providerRegistry.getProviders;
+      const providers = providersForBilling(yield* providerRegistry.getProviders, input.planOnly);
       const recordedLimits = yield* readLimits(now, providers);
       const settings = yield* serverSettings.getSettings;
       const context = {

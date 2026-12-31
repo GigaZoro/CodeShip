@@ -123,7 +123,6 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { RESTRICTED_REVIEW_DRIVERS } from "../mcp/ReviewAssignmentRegistry.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { turnItemDetailResult } from "./WireProjection.ts";
@@ -143,23 +142,23 @@ const isQuotaRouteUnavailable = Schema.is(AutoQuotaRouting.QuotaRouteUnavailable
 function autoProfileRequirements(
   requested: ModelSelection,
   runtimeMode: OrchestrationV2ThreadShell["runtimeMode"],
-  assignment?: OrchestrationV2AppThread["reviewAssignment"],
+  assignment: OrchestrationV2AppThread["reviewAssignment"],
 ): Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "linkedSeat" | "role" | "planOnly"> {
   const binding = requested.quotaBinding;
   return {
-    ...(assignment?.planOnly && { planOnly: true as const }),
     ...(binding
       ? {
           linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, requested),
           ...(binding.role ? { role: binding.role } : {}),
         }
       : {}),
-    accepts: (provider, profile) =>
-      (!binding ||
-        (provider.driver === binding.driver && modelSelectionsEqual(requested, profile))) &&
-      (!assignment || RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
-      (!provider.supportedRuntimeModes?.length ||
-        provider.supportedRuntimeModes.includes(runtimeMode)),
+    ...AutoQuotaRouting.assignmentQuotaRequirements(
+      assignment,
+      runtimeMode,
+      (provider, profile) =>
+        !binding ||
+        (provider.driver === binding.driver && modelSelectionsEqual(requested, profile)),
+    ),
   };
 }
 
@@ -1408,7 +1407,7 @@ const make = Effect.gen(function* () {
           : binding || command.delegatedFrom !== undefined
             ? "delegated"
             : "interactive",
-        ...autoProfileRequirements(selection, command.runtimeMode),
+        ...autoProfileRequirements(selection, command.runtimeMode, undefined),
       };
       const autoRoute = yield* selectAutoRoute(destination, command.threadId, selection);
       return {

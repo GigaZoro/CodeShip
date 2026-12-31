@@ -731,6 +731,7 @@ const launchThread =
           });
         const mode = input.runtimeMode ?? launchRuntimeMode;
         const ready = yield* preview({
+          planOnly: undefined,
           projectId,
           workClass: "delegated",
           runtimeMode: mode,

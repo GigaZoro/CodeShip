@@ -426,6 +426,10 @@ describe("pay-per-use account priority", () => {
       assert.isNull(yield* routing.launchLimit(launch));
       const limit = yield* routing.launchLimit({ ...launch, planOnly: true });
       assert.equal(limit?.limitedUntil, full.windows[0]!.resetsAt);
+      const scheduled = { ...launch, delegates: [], cachedOnly: true };
+      assert.isNull(yield* routing.scheduledRunBlock(scheduled));
+      const blocked = yield* routing.scheduledRunBlock({ ...scheduled, planOnly: true });
+      assert.equal(blocked?.until, full.windows[0]!.resetsAt);
       const context = yield* routing.quotaCandidateContext({
         projectId,
         cwd: "/workspace",

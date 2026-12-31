@@ -525,6 +525,7 @@ it.effect("persists a verified winner even when another account has no funding p
       const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
       yield* routes.select({
         requestId: CommandId.make("mixed-funding"),
+        planOnly: undefined,
         projectId,
         cwd: "/workspace",
         workClass: "interactive",
@@ -592,6 +593,7 @@ it.effect("a refused workflow participant is named instead of a funding shortfal
       const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
       return yield* routes.select({
         requestId: CommandId.make("finished-workflow"),
+        planOnly: undefined,
         projectId,
         cwd: "/workspace",
         workClass: "delegated",
@@ -659,7 +661,13 @@ it.effect("dates a request from before its delayed workspace lookup", () =>
     const waiting = yield* Effect.gen(function* () {
       const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
       yield* routes
-        .select({ requestId, projectId, workClass: "interactive", accepts: () => true })
+        .select({
+          requestId,
+          projectId,
+          planOnly: undefined,
+          workClass: "interactive",
+          accepts: () => true,
+        })
         .pipe(Effect.ignore);
     }).pipe(Effect.provide(routing), Effect.forkChild);
     yield* Deferred.await(readingWorkspace);

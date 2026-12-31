@@ -43,7 +43,7 @@ import {
   autoQuotaCapacities,
   autoQuotaEntitlementKey,
 } from "./autoQuotaCapacity.ts";
-import type { AutoQuotaRouting } from "./AutoQuotaRouting.ts";
+import { assignmentQuotaRequirements, type AutoQuotaRouting } from "./AutoQuotaRouting.ts";
 import type { EventSinkV2 } from "./EventSink.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 
@@ -317,12 +317,15 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
           ...(input.declarationTaskId === undefined
             ? {}
             : { declarationTaskId: input.declarationTaskId }),
-          accepts: (provider) =>
-            !excluded.has(provider.instanceId) &&
-            (!provider.supportedRuntimeModes?.length ||
-              (provider.supportedRuntimeModes.includes(input.runtimeMode) &&
-                (current.runtimeMode === undefined ||
-                  provider.supportedRuntimeModes.includes(current.runtimeMode)))),
+          ...assignmentQuotaRequirements(
+            thread.reviewAssignment,
+            input.runtimeMode,
+            (provider) =>
+              !excluded.has(provider.instanceId) &&
+              (current.runtimeMode === undefined ||
+                !provider.supportedRuntimeModes?.length ||
+                provider.supportedRuntimeModes.includes(current.runtimeMode)),
+          ),
         })
         .pipe(Effect.option);
       if (Option.isNone(replacement)) return false;

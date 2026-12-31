@@ -9,7 +9,10 @@ import {
   type ModelSelection,
   type QuotaProfileBinding,
 } from "@t3tools/contracts/modelSelection";
-import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
+import type {
+  AutoRouteDecision,
+  OrchestrationV2ReviewAssignment,
+} from "@t3tools/contracts/orchestrationV2";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type {
   LinkedWorkflowSeat,
@@ -25,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+import { RESTRICTED_REVIEW_DRIVERS } from "../mcp/ReviewAssignmentRegistry.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as AccountRouting from "./AccountRouting.ts";
@@ -96,7 +100,8 @@ type QuotaRouteError =
   | Schema.SchemaError;
 
 export interface QuotaDestinationRequest {
-  readonly planOnly?: true | undefined;
+  /** Every preview, start and retry must choose its billing scope. */
+  readonly planOnly: true | undefined;
   readonly retryOfRunId?: RunId;
   readonly retryWorkflowAssignment?: WorkflowAssignmentRetry;
   readonly linkedSeat?: LinkedWorkflowSeat;
@@ -115,6 +120,22 @@ export interface QuotaDestinationRequest {
   readonly workflow?: ProviderWorkflowParticipation;
   readonly declarationTaskId?: NodeId;
   readonly accepts: (provider: ServerProvider, selection: ModelSelection) => boolean;
+}
+
+/** A refused start can change accounts, but it cannot relax the assignment. */
+export function assignmentQuotaRequirements(
+  assignment: OrchestrationV2ReviewAssignment | undefined,
+  runtimeMode: RuntimeMode,
+  accepts?: QuotaDestinationRequest["accepts"],
+): Pick<QuotaDestinationRequest, "planOnly" | "accepts"> {
+  return {
+    planOnly: assignment?.planOnly,
+    accepts: (provider, selection) =>
+      (!assignment || RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
+      (!provider.supportedRuntimeModes?.length ||
+        provider.supportedRuntimeModes.includes(runtimeMode)) &&
+      (!accepts || accepts(provider, selection)),
+  };
 }
 
 export function describeAutoRouteExclusions(exclusions: readonly AutoRouteExclusion[] | undefined) {

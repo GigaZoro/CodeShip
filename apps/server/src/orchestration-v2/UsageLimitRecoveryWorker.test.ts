@@ -840,7 +840,7 @@ describe("limitRecoveryTarget", () => {
 
   const sweepLayer = (input: {
     readonly credit?: boolean;
-    readonly observeFunding?: (planOnly: boolean) => void;
+    readonly observeFunding?: (id: ThreadId, planOnly: boolean) => void;
     readonly candidate: ProjectionStore.ProjectionLimitRecoveryCandidate;
     readonly limits: () => ReadonlyMap<
       ProviderInstanceId,
@@ -940,7 +940,7 @@ describe("limitRecoveryTarget", () => {
           Layer.mock(AccountRouting.AccountRouting)({
             workspaceFundingForThreads: ({ threads }) =>
               Effect.sync(() => {
-                input.observeFunding?.(threads[0]?.planOnly === true);
+                for (const row of threads) input.observeFunding?.(row.id, row.planOnly === true);
                 return new Map();
               }),
             releaseAllowedHolds: Effect.succeed(false),
@@ -949,6 +949,30 @@ describe("limitRecoveryTarget", () => {
         ),
       ),
     );
+
+  it.effect.each([true, false])(
+    "preserves each signed-out and limited thread billing scope in one sweep (signed out planOnly=%s)",
+    (planOnly) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+        const signedOutId = ThreadId.make("thread:signed-out");
+        const scopes = new Map<ThreadId, boolean>();
+        const layer = sweepLayer({
+          settings: { failoverLimitedThreads: true },
+          observeFunding: (id, scope) => scopes.set(id, scope),
+          signedOut: [
+            { ...signedOutThread, id: signedOutId, ...(planOnly && { planOnly: true as const }) },
+          ],
+          candidate: { ...named, ...(!planOnly && { planOnly: true as const }) },
+          limits: () => new Map([[claudeAgent, [fableHold]]]),
+          dispatched,
+        });
+        yield* Queue.take(dispatched).pipe(Effect.provide(layer));
+        assert.equal(scopes.get(signedOutId), planOnly);
+        assert.equal(scopes.get(named.id), !planOnly);
+      }),
+  );
 
   it.effect.each([true, false])(
     "checks subscription room before recovery with plan-only research=%s",
@@ -960,7 +984,7 @@ describe("limitRecoveryTarget", () => {
         const scopes: boolean[] = [];
         const layer = sweepLayer({
           settings: { failoverLimitedThreads: true },
-          observeFunding: (scope) => scopes.push(scope),
+          observeFunding: (_, scope) => scopes.push(scope),
           candidate: {
             ...thread,
             restrictedReview: true,

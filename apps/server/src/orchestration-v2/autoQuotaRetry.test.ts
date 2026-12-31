@@ -24,6 +24,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { seedLiveParent } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { QuotaRouteUnavailable } from "./AutoQuotaRouting.ts";
 import { retryRefusedAutoRun } from "./autoQuotaRetry.ts";
 
 const driver = ProviderDriverKind.make("codex");
@@ -69,6 +70,8 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
     "starting",
     "running",
     "refusal-limit",
+    "isolated-review",
+    "isolated-research",
     "cancelled",
     "owner-cancelled",
     "pinned-accept-first",
@@ -76,7 +79,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
     "pinned-rebind-first",
     "linked-rebind-first",
   ] as const)(
-    "keeps the original %s run, preserves a newer thread edit, and enqueues one verified alternative across duplicate refusals",
+    "keeps the %s run and its restrictions, enqueuing at most one eligible alternative",
     (scenario) =>
       Effect.gen(function* () {
         const racesAcceptance = scenario.startsWith("pinned-") || scenario.startsWith("linked-");
@@ -88,18 +91,22 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
         const sql = yield* SqlClient.SqlClient;
         const at = yield* DateTime.now;
-        const requiredOptions = [{ id: "reasoningEffort", value: "max" }];
-        const routingConstraints = { excludeVendorFamily: "anthropic" };
-        const selection = { instanceId: first, model: "gpt-6.2-astra", options: requiredOptions };
+        const isolated = scenario === "isolated-review" || scenario === "isolated-research";
+        const requiredOptions = [{ id: isolated ? "effort" : "reasoningEffort", value: "max" }];
+        const role = scenario === "isolated-research" ? "research" : "review";
+        const routingConstraints = { excludeVendorFamily: isolated ? "google" : "anthropic" };
+        const selection = isolated
+          ? { instanceId: second, model: "claude-opus-4-8", options: requiredOptions }
+          : { instanceId: first, model: "gpt-6.2-astra", options: requiredOptions };
         const decision: AutoRouteDecision = {
           version: 1,
-          driver,
+          driver: isolated ? alternateDriver : driver,
           selection,
           entitlement: "first-account",
           workClass: "delegated",
-          role: "review",
+          role,
           runtimeMode: "approval-required",
-          reviewOfInstanceId: author,
+          ...(role === "review" && { reviewOfInstanceId: author }),
           requiredOptions,
           routingConstraints,
           decidedAt: DateTime.formatIso(at),
@@ -111,7 +118,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         };
         const parent = yield* seedLiveParent({
           name: `pre-prompt-refusal-${scenario}`,
-          driver,
+          driver: decision.driver,
           modelSelection: selection,
         });
         const delegate = {
@@ -123,7 +130,13 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
           parentNodeId: parent.rootNodeId,
           parentRunId: parent.runId,
           task: "Review the change",
-          role: "review",
+          role,
+          ...(isolated && {
+            reviewAssignment: {
+              handle: "assignment-1",
+              ...(role === "research" && { planOnly: true as const }),
+            },
+          }),
           modelSelection: selection,
           runtimeMode: "approval-required",
           interactionMode: "default",
@@ -216,6 +229,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             options: [...requiredOptions, { id: "speed", value: "fast" }],
           },
         };
+        let checkedAssignment = false;
         const retry = (route: AutoRouteDecision, retrySink = sink) =>
           retryRefusedAutoRun({
             run: { ...run, autoRoute: route },
@@ -224,7 +238,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             ...(parentTask.workflowParticipation
               ? { workflow: parentTask.workflowParticipation, declarationTaskId: parentTask.id }
               : {}),
-            role: "review",
+            role,
             root,
             thread: projection.thread,
             previousThread,
@@ -243,8 +257,8 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
                   "must not restart a saturated refusal chain",
                 );
                 assert.deepEqual(request.requiredOptions, requiredOptions);
-                assert.equal(request.role, "review");
-                assert.equal(request.reviewOfInstanceId, author);
+                assert.equal(request.role, role);
+                assert.equal(request.reviewOfInstanceId, role === "review" ? author : undefined);
                 assert.equal(request.runtimeMode, "approval-required");
                 assert.deepEqual(request.routingConstraints, routingConstraints);
                 assert.isFalse(
@@ -256,6 +270,45 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
                     replacement.selection,
                   ),
                 );
+                if (isolated) {
+                  const offer = (instanceId: typeof first, candidateDriver = alternateDriver) =>
+                    request.accepts(
+                      { ...account(instanceId), driver: candidateDriver },
+                      { ...selection, instanceId },
+                    );
+                  assert.deepEqual(
+                    {
+                      planOnly: request.planOnly,
+                      refused: offer(second),
+                      codex: offer(first, driver),
+                      sibling: offer(first),
+                    },
+                    {
+                      planOnly: role === "research" ? true : undefined,
+                      refused: false,
+                      codex: false,
+                      sibling: true,
+                    },
+                  );
+                  // A replacement must support both the original and resolved modes.
+                  for (const mode of ["approval-required", "full-access"] as const) {
+                    assert.isFalse(
+                      request.accepts(
+                        {
+                          ...account(first),
+                          driver: alternateDriver,
+                          supportedRuntimeModes: [mode],
+                        },
+                        { ...selection, instanceId: first },
+                      ),
+                    );
+                  }
+                  checkedAssignment = true;
+                  return Effect.fail(
+                    new QuotaRouteUnavailable({ message: "No compatible plan has room." }),
+                  );
+                }
+                assert.isUndefined(request.planOnly);
                 const canUse = (instanceId: typeof first) =>
                   request.accepts(account(instanceId), {
                     model: selection.model,
@@ -276,6 +329,11 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         assert.isFalse(
           yield* retry({ ...decision, linkedBinding: { driver, proof: "0123456789abcdef" } }),
         );
+        if (isolated) {
+          assert.isFalse(yield* retry(decision));
+          assert.isTrue(checkedAssignment);
+          return;
+        }
         const latestParentTask = {
           ...parentTask,
           title: "Parent title edited during startup",

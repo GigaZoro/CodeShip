@@ -4474,6 +4474,7 @@ it.effect(
 it.effect.each([
   { name: "AB#12057 readmits a one-time task", scenario: "once" },
   { name: "AB#12057 checks the bound owner", scenario: "bound" },
+  { name: "keeps the assignment of a bound research thread", scenario: "research" },
   { name: "AB#12057 rejects excluded routes", scenario: "excluded" },
   { name: "AB#12057 refreshes stale inventory", scenario: "refresh" },
   { name: "keeps scheduled Auto routing quota-aware", scenario: "auto" },
@@ -4747,6 +4748,9 @@ it.effect.each([
                 ? ({
                     id: boundThreadId,
                     projectId,
+                    ...(scenario === "research" && {
+                      lineage: { relationshipToParent: "subagent" },
+                    }),
                     providerInstanceId: (compactedOn ?? selection).instanceId,
                     modelSelection: compactedOn
                       ? { ...compactedOn, quotaAwareAuto: true }
@@ -4764,7 +4768,12 @@ it.effect.each([
           ),
         getThreadRecords: () =>
           Effect.succeed({
-            thread: { deletedAt: null },
+            thread: {
+              deletedAt: null,
+              ...(scenario === "research" && {
+                reviewAssignment: { handle: "research-1", planOnly: true },
+              }),
+            },
             runs: [],
             subagents: [],
             providerThreads: [],
@@ -4787,6 +4796,7 @@ it.effect.each([
                     requestId: input.commandId,
                     projectId: input.projectId,
                     workClass: "scheduled",
+                    planOnly: undefined,
                     runtimeMode: input.runtimeMode,
                     ...(input.initialMessage?.routingConstraints === undefined
                       ? {}
@@ -4823,6 +4833,7 @@ it.effect.each([
 
       const fullLayer = Layer.mergeAll(
         projectionLayer,
+        accountRoutingLayer,
         autoQuotaLayer,
         ScheduledTaskService.layer.pipe(
           Layer.provide(
@@ -4866,14 +4877,17 @@ it.effect.each([
           scenario === "excluded" ||
           scenario === "refresh" ||
           scenario === "bound" ||
+          scenario === "research" ||
           scenario === "once"
         ) {
           yield* Ref.set(providersRef, [makeClaude(claudeB)]);
           const routing = yield* AutoQuotaRouting;
+          using previews = vi.spyOn(routing, "availability");
           const control = yield* routing.select({
             requestId: CommandId.make("ab12057-control"),
             projectId,
             workClass: "scheduled",
+            planOnly: undefined,
             routingConstraints: { capabilityTier: "standard" },
             accepts: () => true,
           });
@@ -4923,7 +4937,9 @@ it.effect.each([
                 scenario === "once"
                   ? { type: "once", runAt: "2026-11-10T12:10:00.000Z" }
                   : { type: "interval", everyMs: 10 * 60_000 },
-              ...(scenario === "bound" ? { threadId: boundThreadId, threadMode: "continue" } : {}),
+              ...(scenario === "bound" || scenario === "research"
+                ? { threadId: boundThreadId, threadMode: "continue" }
+                : {}),
               modelSelection: { ...autoSelection, model: "claude-sonnet-5-5" },
               routingConstraints: {
                 capabilityTier: "standard",
@@ -4949,7 +4965,41 @@ it.effect.each([
           });
           expect(yield* Ref.get(pickedRoutes)).toEqual([]);
           expect(yield* Ref.get(boundSends)).toEqual([]);
-          if (scenario === "bound") return;
+          if (scenario === "bound" || scenario === "research") {
+            const preview = previews.mock.calls.find(
+              ([input]) => input.requesterThreadId === boundThreadId,
+            )?.[0];
+            expect(preview).toBeDefined();
+            expect(preview?.planOnly).toBe(scenario === "research" ? true : undefined);
+            expect(
+              preview?.accepts(makeCodex(codex, terra), { instanceId: codex, model: terra }),
+            ).toBe(scenario === "bound");
+            expect(preview?.accepts(makeClaude(claudeA), autoSelection)).toBe(true);
+            // Without a vendor exclusion the scheduler checks the current owner before rerouting.
+            const accounts = yield* AccountRouting.AccountRouting;
+            using limits = vi.spyOn(accounts, "scheduledRunBlock");
+            using owners = vi.spyOn(accounts, "routeStartedAuto");
+            const { task: continued } = yield* service.upsert(
+              yield* historyTask("Check the current owner", {
+                schedule: { type: "interval", everyMs: 60_000 },
+                threadId: boundThreadId,
+                threadMode: "continue",
+                modelSelection: autoSelection,
+              }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
+            // Manual runs bypass the scheduled usage check. Fire before the guarded task recurs.
+            const occurrence = yield* waitRuns(continued.id, 1);
+            yield* TestClock.adjust("1 minute");
+            yield* Fiber.join(occurrence);
+            const scope = {
+              requesterThreadId: boundThreadId,
+              planOnly: scenario === "research" ? true : undefined,
+            };
+            expect(limits).toHaveBeenCalledWith(expect.objectContaining(scope));
+            expect(owners).toHaveBeenCalledWith(expect.objectContaining(scope));
+            return;
+          }
           if (scenario === "once") {
             const recovered = [makeClaude(claudeB), makeCodex(codex, terra)];
             expect((yield* service.list()).tasks[0]).toMatchObject({
@@ -5316,6 +5366,7 @@ it.effect.each([
             requestId,
             projectId,
             workClass: "scheduled",
+            planOnly: undefined,
             accepts: () => true,
           })
           .pipe(Effect.flip);

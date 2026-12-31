@@ -383,6 +383,7 @@ export const make = Effect.gen(function* () {
       if (Option.isNone(quota)) return undefined;
       const availability = yield* quota.value
         .availability({
+          planOnly: undefined,
           projectId: routingProject,
           cwd,
           workClass: "text",

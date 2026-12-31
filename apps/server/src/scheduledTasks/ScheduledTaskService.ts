@@ -140,6 +140,7 @@ import type * as Statement from "effect/sql/Statement";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import {
+  assignmentQuotaRequirements,
   AutoQuotaRouting,
   describeAutoRouteExclusions,
 } from "../orchestration-v2/AutoQuotaRouting.ts";
@@ -4743,8 +4744,13 @@ export const layer = Layer.effect(
           ? launchModelSelection(yield* readSettings, task)
           : (boundSelection ?? null);
       if (selection === null && boundAutoThread === null && delegates.length === 0) return null;
+      const assignment =
+        boundThread?.lineage?.relationshipToParent === "subagent"
+          ? (yield* threadManagement.getThreadRecords(boundThread.id, [])).thread.reviewAssignment
+          : undefined;
       const block = yield* accountRouting.value.scheduledRunBlock({
         selection,
+        planOnly: assignment?.planOnly,
         projectId: boundThread?.projectId ?? task.projectId,
         delegates,
         ...(task.threadId === null && task.fallbackModelSelections !== undefined
@@ -4769,6 +4775,7 @@ export const layer = Layer.effect(
             accountRouting.value.routeStartedAuto !== undefined
               ? yield* accountRouting.value.routeStartedAuto({
                   selection: owner,
+                  planOnly: assignment?.planOnly,
                   projectId: boundAutoThread.projectId,
                   scheduled: true,
                   background: true,
@@ -4793,9 +4800,10 @@ export const layer = Layer.effect(
             ? { cwd: task.workspaceStrategy.worktreePath }
             : {}),
         ...(autoRequiredOptions === undefined ? {} : { requiredOptions: autoRequiredOptions }),
-        accepts: (provider) =>
-          !provider.supportedRuntimeModes?.length ||
-          provider.supportedRuntimeModes.includes(boundAutoThread?.runtimeMode ?? task.runtimeMode),
+        ...assignmentQuotaRequirements(
+          assignment,
+          boundAutoThread?.runtimeMode ?? task.runtimeMode,
+        ),
         cachedOnly: options.cachedOnly,
       });
       const exclusions = recovery.kind === "ready" ? undefined : recovery.exclusions;

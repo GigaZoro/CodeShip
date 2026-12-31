@@ -11985,6 +11985,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         }> = [];
         const previewed: Array<{
           readonly runtimeMode?: unknown;
+          readonly role?: unknown;
           readonly codex: boolean;
           readonly planOnly: boolean;
         }> = [];
@@ -12039,6 +12040,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               Effect.sync(() => {
                 previewed.push({
                   runtimeMode: request.runtimeMode,
+                  role: request.role,
                   planOnly: request.planOnly === true,
                   codex: request.accepts(providers[0]!, {
                     instanceId: codexInstanceId,
@@ -12131,6 +12133,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               clientRequestId,
             });
           yield* review("restricted-ready");
+          assert.equal(previewed.at(-1)?.role, "review");
           const effort = [{ id: "effort", value: "high" }];
           yield* review("restricted-effort", effort);
           // Dispatch picks the account in its admission permit, among Claude ones only.
@@ -12172,6 +12175,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             });
           yield* research("research-auto");
           assert.isTrue(previewed.at(-1)?.planOnly);
+          assert.equal(previewed.at(-1)?.role, "research");
           const paid = yield* research("research-metered", { providerInstanceId: metered }).pipe(
             Effect.flip,
           );

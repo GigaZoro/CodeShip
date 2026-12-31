@@ -179,6 +179,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import {
   acceptedLinkedSeat,
+  assignmentQuotaRequirements,
   describeAutoRouteExclusions,
   linkedQuotaProof,
 } from "../orchestration-v2/AutoQuotaRouting.ts";
@@ -877,6 +878,7 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
       const requesterThreadId = input.threadId ?? input.requesterThreadId;
       const route = yield* previewQuotaRoute({
         projectId: input.projectId,
+        planOnly: input.planOnly,
         workClass: "delegated",
         ...(input.background ? { background: true } : {}),
         ...(requesterThreadId === undefined ? {} : { requesterThreadId }),
@@ -5666,17 +5668,13 @@ const make = Effect.gen(function* () {
                 const route = yield* preview({
                   projectId,
                   workClass: "delegated",
-                  role: "review",
-                  planOnly: reviewAssignment?.planOnly,
+                  role: input.role ?? "review",
                   background: true,
                   requesterThreadId: parent.thread.id,
                   runtimeMode: RESTRICTED_REVIEW_RUNTIME_MODE,
                   ...(requiredOptions === undefined ? {} : { requiredOptions }),
                   ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
-                  accepts: (provider) =>
-                    RESTRICTED_REVIEW_DRIVERS.has(provider.driver) &&
-                    (!provider.supportedRuntimeModes?.length ||
-                      provider.supportedRuntimeModes.includes(RESTRICTED_REVIEW_RUNTIME_MODE)),
+                  ...assignmentQuotaRequirements(reviewAssignment, RESTRICTED_REVIEW_RUNTIME_MODE),
                 }).pipe(
                   Effect.mapError(() =>
                     failure(
