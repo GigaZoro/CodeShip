@@ -1818,6 +1818,68 @@ function selectionForAccount(
   );
 }
 
+/** Accepts the models the account's plan covers; a workspace proves its own funding later. */
+function planIncludesModel(provider: ServerProvider): (slug: string) => boolean {
+  const bySlug = new Map(provider.models.map((model) => [model.slug, model]));
+  return (slug) => {
+    const model = bySlug.get(slug);
+    return (
+      model !== undefined &&
+      (provider.auth.fundingScope === "workspace"
+        ? model.funding !== "metered" && model.funding !== "unknown"
+        : (model.funding ?? provider.auth.funding) === "included")
+    );
+  };
+}
+
+/**
+ * Whether Auto's `offered` profile carries on a chat saved on `saved`: the same account and model,
+ * or another version of that model once Auto offers the saved one there no more. A name Auto cannot
+ * place in a family continues only as itself.
+ */
+export function continuesAutoSelection(
+  provider: ServerProvider,
+  saved: ModelSelection,
+  offered: ModelSelection,
+  required?: ModelSelection["options"],
+): boolean {
+  if (provider.instanceId !== saved.instanceId || offered.instanceId !== saved.instanceId)
+    return false;
+  const savedModel = canonicalModel(provider, saved.model);
+  if (offered.model === savedModel) return true;
+  const familyOf = (slug: string) =>
+    quotaAwareAutoModelVersion(provider.models.find((model) => model.slug === slug) ?? { slug })
+      ?.family;
+  const family = familyOf(savedModel);
+  return (
+    family !== undefined &&
+    family === familyOf(offered.model) &&
+    !resolveQuotaAwareAutoProfiles(provider, planIncludesModel(provider), required, true).some(
+      (profile) => profile.model === savedModel,
+    )
+  );
+}
+
+/** `saved`, or the version of its model that its account lists once it dropped the saved one. */
+function listedAutoSelection(
+  providers: ReadonlyArray<ServerProvider>,
+  saved: ModelSelection,
+): ModelSelection {
+  const provider = providers.find((candidate) => candidate.instanceId === saved.instanceId);
+  if (
+    provider === undefined ||
+    resolveSelectableModel(provider.driver, saved.model, provider.models) !== null
+  )
+    return saved;
+  const listed = resolveQuotaAwareAutoProfiles(
+    provider,
+    planIncludesModel(provider),
+    [],
+    true,
+  ).find((offered) => continuesAutoSelection(provider, saved, offered));
+  return listed === undefined ? saved : selectionForAccount(providers, listed, saved.options);
+}
+
 type LimitFailoverInput = AccountRoutingContext &
   McpSignIns &
   LaunchInput & {
@@ -2931,7 +2993,11 @@ export class AccountRouting extends Context.Service<
      * can move to another account of the same provider, or needs Auto to re-route it elsewhere.
      */
     readonly routeStartedAuto?: (
-      input: StartedAutoInput & CreditRequest,
+      input: StartedAutoInput &
+        CreditRequest & {
+          /** Judges from funding already proven, without starting providers. */
+          readonly cachedOnly?: true;
+        },
     ) => Effect.Effect<StartedAutoRoute>;
     /**
      * `usageBlock` for a scheduled occurrence. The usage of each account in the way is read again
@@ -3771,15 +3837,7 @@ export const layer = Layer.effect(
         });
         const catalog = (provider: ServerProvider) => {
           const bySlug = new Map(provider.models.map((model) => [model.slug, model]));
-          const allowed = (slug: string) => {
-            const model = bySlug.get(slug);
-            return (
-              !!model &&
-              (provider.auth.fundingScope === "workspace"
-                ? model.funding !== "metered" && model.funding !== "unknown"
-                : (model.funding ?? provider.auth.funding) === "included")
-            );
-          };
+          const allowed = planIncludesModel(provider);
           const models = new Set<string>();
           const groups: ModelSelection[][] = [];
           const addProfiles = (
@@ -4597,13 +4655,17 @@ export const layer = Layer.effect(
           ),
       ),
       routeStartedAuto: Effect.fn("AccountRouting.routeStartedAuto")(
-        function* (input) {
+        function* ({ cachedOnly, ...request }) {
           const settings = yield* serverSettings.getSettings;
           const now = yield* DateTime.now;
           const providers = providersForBilling(
             yield* providerRegistry.getProviders,
-            input.planOnly,
+            request.planOnly,
           );
+          const input = {
+            ...request,
+            selection: listedAutoSelection(providers, request.selection),
+          };
           const nowMs = DateTime.toEpochMillis(now);
           const recordedLimits = yield* readLimits(now, providers);
           const creditAccess = yield* readCreditAccess(
@@ -4637,7 +4699,7 @@ export const layer = Layer.effect(
                 background: input.background,
                 scheduled: input.scheduled,
               },
-              "probe",
+              cachedOnly ? "cached" : "probe",
             );
             return {
               ...input,

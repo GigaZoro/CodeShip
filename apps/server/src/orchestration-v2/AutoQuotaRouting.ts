@@ -353,7 +353,13 @@ export const layer = Layer.effect(
             ? `Auto has no eligible route now. The earliest ${recovery.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs))}.`
             : chosen.limited !== undefined
               ? "Auto has no eligible route now. Every eligible provider is currently usage-limited and the next available time is unknown."
-              : "Auto has no eligible provider with verified funding for this workspace. The next available time is unknown.";
+              : `Auto has no eligible provider${
+                  chosen.exclusions.some(
+                    ({ reason }) => reason === "funding_unverified" || reason === "metered",
+                  )
+                    ? " with verified funding"
+                    : ""
+                } for this workspace. The next available time is unknown.`;
         return yield* new QuotaRouteUnavailable({
           message:
             message +

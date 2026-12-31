@@ -21,14 +21,20 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { USER_STOP_REASON } from "./runInterruptResult.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  AutoRouteExclusion,
+  AutoRoutingConstraints,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { resolveQuotaAwareAutoProfiles } from "@t3tools/shared/serverSettings";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -542,6 +548,329 @@ function claudeAccounts() {
     );
   return { accounts, first, named, paid, settingsLayer, modelSelection, routing };
 }
+
+describe("a started Auto chat whose saved model Auto does not offer now (AB#21592)", () => {
+  const threadId = ThreadId.make("thread:thread-management:chokepoint");
+  const ownerRunId = RunId.make("run:thread-management:started");
+  const older = "claude-opus-5-4";
+  const newer = "claude-opus-5-5";
+  const sonnet = "claude-sonnet-5-5";
+  const listed = (slug: string) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select" as const,
+          options: ["high", "xhigh"].map((id) => ({ id, label: id })),
+        },
+      ],
+    },
+  });
+
+  /** The chat runs on `named`; Auto would rather use `first`, which lists the same models. */
+  const setup = (input: {
+    readonly saved: string;
+    readonly models: ReadonlyArray<string>;
+    readonly auto?: boolean;
+    readonly proven?: boolean;
+    readonly usedPercent?: number;
+    /** What the router excluded when it finds no route. */
+    readonly exclusions?: ReadonlyArray<AutoRouteExclusion>;
+  }) => {
+    const { accounts, first, named, settingsLayer, routing } = claudeAccounts();
+    const plan = accounts.find((account) => account.instanceId === named)!;
+    const reading = plan.usageLimits!;
+    const providers = [first, named].map((instanceId): ServerProvider => ({
+      ...plan,
+      instanceId,
+      auth: { status: "authenticated", funding: "included" },
+      models: input.models.map(listed),
+      usageLimits: {
+        ...reading,
+        windows: [{ ...reading.windows[0]!, usedPercent: input.usedPercent ?? 20 }],
+      },
+    }));
+    const saved = { instanceId: named, model: input.saved };
+    const asked: Array<AutoQuotaRouting.QuotaDestinationRequest["requestId"]> = [];
+    const offer = (
+      request: Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "requiredOptions">,
+    ) =>
+      input.exclusions
+        ? undefined
+        : providers
+            .flatMap((provider) =>
+              resolveQuotaAwareAutoProfiles(provider, undefined, request.requiredOptions).map(
+                (selection) => ({ provider, selection }),
+              ),
+            )
+            .find(({ provider, selection }) => request.accepts(provider, selection));
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const logs: Array<unknown> = [];
+    const layer = layerDispatchChokepointTest(settingsLayer, {
+      started: true,
+      modelSelection: { ...saved, ...(input.auto === false ? {} : { quotaAwareAuto: true }) },
+      ...(input.proven ? { autoRouteOwnerRunId: ownerRunId } : {}),
+      runs: () => [
+        {
+          id: ownerRunId,
+          ordinal: 1,
+          status: "completed",
+          modelSelection: saved,
+          providerInstanceId: named,
+          ...(input.proven ? { autoRoute: { selection: saved } as never } : {}),
+        },
+      ],
+      accountRouting: routing(providers),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        availability: (request) =>
+          Effect.sync(() => {
+            const chosen = offer(request);
+            return chosen === undefined
+              ? { kind: "unknown", exclusions: input.exclusions ?? [] }
+              : {
+                  kind: "ready",
+                  selection: chosen.selection,
+                  driver: chosen.provider.driver,
+                  entitlement: "claude-plan",
+                  onCredits: false,
+                };
+          }),
+        select: (request) =>
+          Effect.suspend(() => {
+            asked.push(request.requestId);
+            const chosen = offer(request);
+            return chosen === undefined
+              ? Effect.fail(
+                  new AutoQuotaRouting.QuotaRouteUnavailable({
+                    message: "Auto has no eligible route now.",
+                    ...(input.exclusions ? { exclusions: input.exclusions } : {}),
+                  }),
+                )
+              : Effect.succeed({
+                  version: 1 as const,
+                  selection: chosen.selection,
+                  driver: chosen.provider.driver,
+                  entitlement: "claude-plan",
+                  workClass: "interactive" as const,
+                  decidedAt: chosen.provider.checkedAt,
+                  reason: "only_available" as const,
+                  alternative: null,
+                  observedAt: null,
+                  resetsAt: null,
+                  inventory: "measured" as const,
+                });
+          }),
+      }),
+    })(dispatched).pipe(
+      Layer.provideMerge(
+        Logger.layer([Logger.make(({ message }) => logs.push(message))], {
+          mergeWithExisting: false,
+        }),
+      ),
+    );
+    const run = <A, E>(use: Effect.Effect<A, E, ThreadManagementService.ThreadManagementService>) =>
+      TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z")).pipe(
+        Effect.andThen(use),
+        Effect.provide(layer),
+      );
+    return { named, first, saved, asked, dispatched, logs, run };
+  };
+
+  const byPerson = { createdBy: "user", creationSource: "web" } as const;
+  const send = (
+    from: Pick<
+      Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>,
+      "createdBy" | "creationSource" | "delegatedCompletion"
+    > = byPerson,
+  ) =>
+    ThreadManagementService.ThreadManagementService.pipe(
+      Effect.flatMap((threads) =>
+        threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:newer-version"),
+          threadId,
+          messageId: MessageId.make("message:newer-version"),
+          text: "Go on.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          ...from,
+        }),
+      ),
+    );
+  const pick = (modelSelection: ModelSelection) =>
+    ThreadManagementService.ThreadManagementService.pipe(
+      Effect.flatMap((threads) =>
+        threads.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make("command:pick"),
+          threadId,
+          modelSelection,
+        }),
+      ),
+    );
+
+  it.effect.each([
+    { sender: "a person's message", from: byPerson },
+    {
+      sender: "a completion wake",
+      from: {
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: { parentRunId: ownerRunId, generation: 1, taskIds: [] },
+      },
+    },
+  ] as const)("$sender continues on the newer version, on the same account", ({ from }) => {
+    const chat = setup({ saved: older, models: [newer, older] });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send(from);
+        expect(chat.dispatched).toMatchObject([
+          {
+            type: "message.dispatch",
+            modelSelection: { instanceId: chat.named, model: newer },
+            requestedModelSelection: { quotaAwareAuto: true },
+            autoRoute: { selection: { instanceId: chat.named, model: newer } },
+          },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("a model Auto still offers stays on its account and model", () => {
+    const chat = setup({ saved: newer, models: [newer, older] });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send();
+        expect(chat.dispatched).toMatchObject([
+          { modelSelection: { instanceId: chat.named, model: newer } },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("a proven route keeps an older model its account still lists", () => {
+    const chat = setup({ saved: older, models: [newer, older], proven: true });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send();
+        expect(chat.asked).toEqual([]);
+        expect(chat.dispatched).toMatchObject([{ modelSelection: chat.saved }]);
+      }),
+    );
+  });
+
+  it.effect("a proven route gets a new one for the version that replaced its dropped model", () => {
+    const chat = setup({ saved: older, models: [newer], proven: true });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send();
+        expect(chat.dispatched).toMatchObject([
+          {
+            modelSelection: { instanceId: chat.named, model: newer },
+            autoRoute: { selection: { instanceId: chat.named, model: newer } },
+          },
+        ]);
+      }),
+    );
+  });
+
+  const excluded = (reason: AutoRouteExclusion["reason"]): ReadonlyArray<AutoRouteExclusion> => [
+    {
+      instanceId: ProviderInstanceId.make("claude_first"),
+      model: newer,
+      reason: "not_eligible",
+      fundingSource: "snapshot",
+    },
+    {
+      instanceId: ProviderInstanceId.make("claude_named"),
+      model: newer,
+      reason,
+      fundingSource: "snapshot",
+    },
+  ];
+  it.effect.each([
+    {
+      why: "another family is offered",
+      input: { saved: sonnet, models: [newer, sonnet] },
+      detail: `Auto offers ${newer} on claude_named, but not ${sonnet} or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+    },
+    {
+      why: "the saved name has no known family",
+      input: { saved: "opus-next", models: [newer, "opus-next"] },
+      detail: `Auto offers ${newer} on claude_named, but not opus-next or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+    },
+    {
+      why: "funding is unverified",
+      input: { saved: newer, models: [newer], exclusions: excluded("funding_unverified") },
+      detail: `Auto cannot continue this chat on claude_named now. Excluded accounts (claude_named ${newer} funding_unverified snapshot).`,
+    },
+    {
+      why: "the account is out of usage",
+      input: { saved: newer, models: [newer], exclusions: excluded("usage_limited") },
+      detail: "Auto has no eligible route now.",
+    },
+  ])("the refusal and its log say why when $why", ({ input, detail }) => {
+    const chat = setup(input);
+    return chat.run(
+      Effect.gen(function* () {
+        const error = yield* Effect.flip(send());
+        expect(error).toMatchObject({ _tag: "OrchestratorAutoRouteUnavailableError", detail });
+        expect(chat.dispatched).toEqual([]);
+        expect(chat.logs).toContainEqual([
+          "Auto could not continue a started conversation",
+          {
+            threadId,
+            commandId: "command:newer-version",
+            instanceId: chat.named,
+            model: input.saved,
+            reason: detail,
+          },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("refuses to save Auto on a model it offers no version of", () => {
+    const chat = setup({ saved: newer, models: [newer, sonnet] });
+    return chat.run(
+      Effect.gen(function* () {
+        const error = yield* Effect.flip(
+          pick({ instanceId: chat.named, model: sonnet, quotaAwareAuto: true }),
+        );
+        expect(error).toMatchObject({
+          _tag: "OrchestratorAutoRouteUnavailableError",
+          detail: `Auto offers ${newer} on claude_named, but not ${sonnet} or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+        });
+        expect(chat.dispatched).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect.each([
+    { what: "an older version Auto can continue", model: older, auto: true, usedPercent: 20 },
+    { what: "an exact pin", model: sonnet, auto: false, usedPercent: 20 },
+    // Auto moves such a chat to another provider, whatever its model.
+    { what: "a chat its account has no room for", model: sonnet, auto: true, usedPercent: 100 },
+  ])("saves $what as picked", ({ model, auto, usedPercent }) => {
+    const chat = setup({ saved: newer, models: [newer, older, sonnet], usedPercent });
+    const modelSelection = {
+      instanceId: chat.named,
+      model,
+      ...(auto ? { quotaAwareAuto: true } : {}),
+    };
+    return chat.run(
+      Effect.gen(function* () {
+        yield* pick(modelSelection);
+        expect(chat.dispatched).toMatchObject([{ modelSelection }]);
+      }),
+    );
+  });
+});
 
 describe("a message to a started chat whose named provider is out of usage", () => {
   const codex = ProviderInstanceId.make("codex_work");
