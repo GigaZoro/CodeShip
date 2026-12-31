@@ -101,6 +101,13 @@ test("a commit that edits no test file has nothing to run and passes", async (t)
   assert.deepEqual([code, line.status, line.tests, checks], [0, "none", [], []]);
 });
 
+test("refuses a commit main already holds, whose own edits it cannot see", async (t) => {
+  const { base, checks, run } = topic(t, { before: { "src/landed.test.ts": "1" } });
+  const { code, line } = await run([base]);
+  assert.deepEqual([code, line.status, line.tests, checks], [3, "unreadable", [], []]);
+  assert.match(line.reason, /already on origin\/main.*windows-check\.cjs.*--file/s);
+});
+
 test("a run that did not pass exits 3 with its failures", async (t) => {
   const { commit, run } = topic(t, { after: { "src/a.test.ts": "1" } });
   const failed = {

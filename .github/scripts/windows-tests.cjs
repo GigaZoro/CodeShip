@@ -60,6 +60,12 @@ async function main(argv, { cwd = process.cwd(), log = console.log, signal, wind
   try {
     commit = read("rev-parse", "--verify", `${commit}^{commit}`).trim();
     const base = read("merge-base", "origin/main", commit).trim();
+    // The base of a commit main already holds is the commit itself. That hides its edits, which is not having none.
+    if (base === commit && args.named.length === 0) {
+      throw new Error(
+        `${commit} is already on origin/main, so the test files it edits cannot be seen: read main's Windows run with windows-check.cjs ${commit}, or name test files with --file.`,
+      );
+    }
     tests = testsToRun(read, { base, commit, named: args.named });
     // GitHub runs the commit's own workflow, which before this command existed would refuse the test list.
     const workflow = git(cwd, "show", `${commit}:${WORKFLOW_PATH}`);
