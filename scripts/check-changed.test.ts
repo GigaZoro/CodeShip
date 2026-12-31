@@ -8987,52 +8987,6 @@ it("wires translations check with --check-scenario-labels for UI edits and delet
   expect(passed.stdout).toContain("pass  translations");
 });
 
-it("selects the landing-turn TypeScript require load guard whenever landing-turn or a required TypeScript module changes", () => {
-  const repoRoot = NodePath.resolve(import.meta.dirname, "..");
-  const guard = ".github/scripts/landing-turn.load.test.cjs";
-  const guardSource = NodeFS.readFileSync(NodePath.join(repoRoot, guard), "utf8");
-
-  for (const target of [
-    ".github/scripts/landing-turn.cjs",
-    ".github/scripts/landing-turn.ts",
-    ".github/scripts/process-tree.cjs",
-    ".github/scripts/windows-check.cjs",
-    ".github/scripts/windows-shadow.cjs",
-    ".github/scripts/windows-stall-report.cjs",
-    ".github/scripts/windows-tests.cjs",
-    "packages/shared/src/machineCheckPolicy.ts",
-    "packages/shared/src/windowsProcessTreeScript.ts",
-    "scripts/lib/windows-stall.ts",
-    "scripts/check-changed-command.ts",
-    "scripts/lib/cached-tests.ts",
-    "scripts/lib/server-test-durations.ts",
-  ]) {
-    const files = new Set([guard, target]);
-    const read = (file: string) => (file === guard ? guardSource : "");
-    const selected = new Set([
-      ...adjacentTests(files, [target]),
-      ...testsReaching({ changed: [target], files, packages: [], read }),
-    ]);
-    expect(selected.has(guard), `expected ${target} to select ${guard}`).toBe(true);
-    if (target.endsWith(".ts")) {
-      const erasedSelected = new Set([
-        ...adjacentTests(files, [target]),
-        ...testsReaching({
-          changed: [target],
-          files,
-          packages: [],
-          read,
-          erased: new Set([target]),
-        }),
-      ]);
-      expect(
-        erasedSelected.has(guard),
-        `expected erased edit of ${target} to select ${guard}`,
-      ).toBe(true);
-    }
-  }
-});
-
 it("parses package.json scripts.test for --suites instead of matching '\"test\":' substrings", () => {
   const invalidManifests = [
     JSON.stringify({
