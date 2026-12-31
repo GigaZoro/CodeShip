@@ -9693,7 +9693,9 @@ describe("AcpAdapterV2", () => {
 
   // Grok expands only a leading `/name`, so a picked leading `$name`
   // must reach it in that form; anything else keeps the user's text.
-  it.live.each([
+  // Keep the catalog deadline on the test clock. On a busy host the fixture
+  // process alone can take longer than Grok's four seconds to start.
+  it.effect.each([
     { text: "$deploy ship it", sent: "/deploy ship it", native: true },
     { text: "ship $deploy", sent: "ship $deploy", native: false },
     { text: "$other ship it", sent: "$other ship it", native: false },
