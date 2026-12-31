@@ -66,6 +66,7 @@ const {
   recordLandingPass,
   startLandingRecord,
 } = require("./landing-record.cjs");
+const { passEpoch } = require("./check-changed-receipt.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
 const { checkReleaseNotes, readNotesAt } = require("./release-notes.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
@@ -5037,7 +5038,9 @@ async function runLanding(
       plan,
       report,
     });
-    if (result.status === "passed") recordLandingPass(gitDir, tree, base, "windows");
+    if (result.status === "passed") {
+      recordLandingPass(gitDir, tree, base, { check: "windows", epoch: null });
+    }
     return result;
   };
   // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
@@ -5051,7 +5054,7 @@ async function runLanding(
       return true;
     }
     const passed = await run();
-    if (passed) recordLandingPass(gitDir, tree, base);
+    if (passed) recordLandingPass(gitDir, tree, base, { epoch: passEpoch(cwd, tree, base) });
     return passed;
   };
   if (rebased && tip !== rebased.head) return { status: "head-moved" };

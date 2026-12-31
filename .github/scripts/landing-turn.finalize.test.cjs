@@ -44,7 +44,7 @@ const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encodi
       return true;
     },
     check: (_turn, base, _budget, directory) => {
-      recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+      recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
       return true;
     },
   });
@@ -129,7 +129,7 @@ const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encodi
           speculativeCheckedTree = git(directory, "rev-parse", "HEAD^{tree}");
           speculativeCheckedBase = base;
         }
-        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
         if (phase === "speculative") specDone.resolve();
         return true;
       },
@@ -182,7 +182,7 @@ test("AB#7486: CLI `land --finalize` passes final commit/base metadata and fails
     const failedCode = await main(["land", "--finalize", "exit 1"], {
       cwd: dir,
       check: (_turn, base, _budget, directory) => {
-        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
         return true;
       },
     });
@@ -211,7 +211,7 @@ test("AB#7486: CLI `land --finalize` passes final commit/base metadata and fails
       okCode = await main(["land", "--finalize", recordCmd], {
         cwd: dir,
         check: (_turn, base, _budget, directory) => {
-          recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+          recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
           return true;
         },
       });

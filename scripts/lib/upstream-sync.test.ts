@@ -187,12 +187,10 @@ function recordReceipt(
   covers: ReturnType<typeof checkCommand>["covers"],
   tests?: CheckedTests,
 ) {
-  recordPass(
-    worktree,
-    git(worktree, "rev-parse", `${covers.commit}^{tree}`),
-    covers.base,
-    tests && { commit: covers.commit, ...tests },
-  );
+  recordPass(worktree, git(worktree, "rev-parse", `${covers.commit}^{tree}`), covers.base, {
+    epoch: null,
+    ...(tests && { commit: covers.commit, ...tests }),
+  });
 }
 
 /** Step 7a passes for the checkout as it is. */

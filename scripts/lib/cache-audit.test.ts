@@ -13,12 +13,16 @@ import {
   type CachedClaim,
   cacheTrust,
   DUE_MS,
+  disjointRuns,
   type Found,
   FRESH_MS,
   judgeClaim,
+  passCounts,
   readCacheAudit,
+  rebuildAudit,
   recordComparison,
   SILENT_MS,
+  startCacheAudit,
   type UncachedResult,
   type UncachedRun,
   unsettledChecks,
@@ -156,6 +160,9 @@ describe("the recorded audit", () => {
     ["whose start is no time", { ...base, since: "yesterday" }],
     ["whose clean time is a number", { ...base, cleanAt: 1 }],
     ["whose clean time is no time", { ...base, cleanAt: "yesterday" }],
+    ["whose clean time is on no calendar", { ...base, cleanAt: "2026-02-30T12:00:00.000Z" }],
+    ["whose clean time is written otherwise", { ...base, cleanAt: "2026-12-31T11:00:00Z" }],
+    ["whose epoch leads out of its folder", { ...base, epoch: "../one" }],
     ["without its suspensions", unsuspended],
     ["whose suspensions are a list", { ...base, suspended: [] }],
     ["with an empty suspension", { ...base, suspended: { "a.test.ts": null } }],
@@ -176,6 +183,67 @@ describe("the recorded audit", () => {
     using directory = tempDirectory();
     NodeFS.writeFileSync(auditFile(directory.path), JSON.stringify(base).slice(0, 20));
     expect(readCacheAudit(directory.path).unreadable).toContain("holds no audit");
+  });
+
+  it("is started once, and never in the place of another file", () => {
+    using directory = tempDirectory();
+    const clone = NodePath.join(directory.path, "t3-check-changed");
+    startCacheAudit(clone, ago(MINUTE));
+    const { audit } = readCacheAudit(clone);
+    expect(audit).toEqual({ epoch: expect.any(String), since: ago(MINUTE), suspended: {} });
+    startCacheAudit(clone, ago(0));
+    expect(readCacheAudit(clone)).toEqual({ audit });
+    NodeFS.writeFileSync(auditFile(clone), "{");
+    startCacheAudit(clone, ago(0));
+    expect(NodeFS.readFileSync(auditFile(clone), "utf8")).toBe("{");
+    expect(NodeFS.readdirSync(clone)).toEqual(["cache-audit.json"]);
+  });
+});
+
+describe("rebuildAudit", () => {
+  const unknown = (check: string) => ({ since: ago(0), commit: "unknown", record: check });
+
+  it.each<[string, string | undefined, ReadonlyArray<string> | undefined, object | undefined]>([
+    ["nothing from a file cut short", '{"suspended":{"a.test.ts":', undefined, undefined],
+    ["nothing from a file no one may read", undefined, undefined, undefined],
+    ["nothing from a file of another shape", '{"suspended":[]}', undefined, undefined],
+    [
+      "what the file still names, whatever else in it is broken",
+      JSON.stringify({ epoch: 1, suspended: { "a.test.ts": suspension, "p#t": null } }),
+      undefined,
+      { "a.test.ts": suspension, "p#t": unknown("p#t") },
+    ],
+    [
+      "what the caller names beside it, without replacing what the file knows",
+      JSON.stringify({ suspended: { "a.test.ts": suspension } }),
+      ["a.test.ts", "b.test.ts"],
+      { "a.test.ts": suspension, "b.test.ts": unknown("b.test.ts") },
+    ],
+    ["that nothing was suspended", "{", [], {}],
+  ])("keeps %s", (_, text, named, suspended) => {
+    expect(rebuildAudit(text, named, ago(0))).toEqual(
+      suspended && { epoch: expect.not.stringMatching(/^one$/), since: ago(0), suspended },
+    );
+  });
+});
+
+describe("passCounts", () => {
+  it("counts a pass only in the epoch it replayed others from", () => {
+    using directory = tempDirectory();
+    expect(passCounts(directory.path, "one")).toBe(false);
+    writeCacheAudit(directory.path, base);
+    expect(passCounts(directory.path, "one")).toBe(true);
+    expect(passCounts(directory.path, "two")).toBe(false);
+    expect(passCounts(directory.path, undefined)).toBe(false);
+    NodeFS.writeFileSync(auditFile(directory.path), "{");
+    expect(passCounts(directory.path, "one")).toBe(false);
+  });
+
+  it("counts one that replayed nothing, whatever the audit says", () => {
+    using directory = tempDirectory();
+    expect(passCounts(directory.path, null)).toBe(true);
+    NodeFS.writeFileSync(auditFile(directory.path), "{");
+    expect(passCounts(directory.path, null)).toBe(true);
   });
 });
 
@@ -282,6 +350,14 @@ describe("judgeClaim", () => {
     ],
   ])("%s", (_, claim, runs, verdict) => {
     expect(judgeClaim(claim, runs)).toEqual(verdict);
+  });
+});
+
+describe("disjointRuns", () => {
+  it("puts two passes that share a file in different runs, and all others together", () => {
+    const [ab, bc, c, d] = [group("a", "b"), group("b", "c"), group("c"), group("d")];
+    expect(disjointRuns([ab, bc, c, d, typecheck])).toEqual([[ab, c, d, typecheck], [bc]]);
+    expect(disjointRuns([])).toEqual([]);
   });
 });
 

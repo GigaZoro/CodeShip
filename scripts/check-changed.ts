@@ -51,6 +51,7 @@ import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -68,7 +69,6 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import {
   alternateObjectDirectory,
   expireFailedTrees,
-  forgetPasses,
   recordPass,
   retainFailedTree,
   sweepStaleTempDirs,
@@ -89,10 +89,11 @@ import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 import {
   AUDIT_COMMAND,
+  auditDirectory,
   type CachedClaim,
   cacheTrust,
   readCacheAudit,
-  type RecordedAudit,
+  startCacheAudit,
   type UncachedResult,
 } from "./lib/cache-audit.ts";
 import {
@@ -100,15 +101,13 @@ import {
   CANARY_TEST,
   compareCachedPasses,
   runCacheCanary,
-  updateCacheAudit,
 } from "./lib/compare-cached-passes.ts";
 import {
-  CHECKOUT_CACHE,
+  checkoutCache,
   copyCache,
   listedCheckouts,
   recordedGroups,
   replayedChecks,
-  wipeRecords,
 } from "./lib/cache-records.ts";
 import { changedWebScenarios, isComparedForScenarios } from "./lib/changed-scenarios.ts";
 import {
@@ -1230,27 +1229,59 @@ const TestRequest = Schema.Struct({
   groups: Schema.optional(Schema.Array(Schema.Array(Schema.String))),
 });
 const encodeTestRequest = Schema.encodeEffect(Schema.fromJsonString(TestRequest));
-const decodeTestSummary = Schema.decodeEffect(
-  Schema.fromJsonString(
+const RunSummary = Schema.Struct({
+  tasks: Schema.Array(
     Schema.Struct({
-      tasks: Schema.Array(
-        Schema.Struct({
-          task_name: Schema.String,
-          result: Schema.Struct({
-            CacheHit: Schema.optional(Schema.Struct({})),
-            Spawned: Schema.optional(
-              Schema.Struct({
-                outcome: Schema.Struct({
-                  Failed: Schema.optional(Schema.Struct({ exit_code: Schema.Number })),
-                }),
-              }),
-            ),
+      task_name: Schema.String,
+      /** The package's folder, and empty for a task of the repository root. */
+      cwd: Schema.optional(Schema.String),
+      result: Schema.Struct({
+        CacheHit: Schema.optional(Schema.Struct({})),
+        Spawned: Schema.optional(
+          Schema.Struct({
+            outcome: Schema.Struct({
+              Success: Schema.optional(Schema.Struct({})),
+              Failed: Schema.optional(Schema.Struct({ exit_code: Schema.Number })),
+            }),
           }),
-        }),
-      ),
+        ),
+      }),
     }),
   ),
-);
+});
+type RunTask = (typeof RunSummary.Type)["tasks"][number];
+const decodeRunSummary = Schema.decodeEffect(Schema.fromJsonString(RunSummary));
+
+/** Where Vite+ says what the last `vp run` on this cache came to. A run that never started a task leaves none. */
+const runSummaryFiles = Effect.fnUntraced(function* (cache: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const versions = (yield* fs.exists(cache)) ? yield* fs.readDirectory(cache) : [];
+  return yield* Effect.filter(
+    versions.map((version) => path.join(cache, version, "last-summary.json")),
+    fs.exists,
+  );
+});
+
+const readRunSummary = Effect.fnUntraced(function* (cache: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const [file] = yield* runSummaryFiles(cache);
+  if (file === undefined) return undefined;
+  return yield* fs.readFileString(file).pipe(Effect.flatMap(decodeRunSummary));
+});
+
+/**
+ * How Vite+ says a task ended. Undefined for one it could not start, which it records without a failure, and for
+ * any end this module does not know: neither says anything about what the task checks.
+ */
+const taskEnd = ({ CacheHit, Spawned }: RunTask["result"]) =>
+  CacheHit !== undefined
+    ? "replayed"
+    : Spawned?.outcome.Success !== undefined
+      ? "passed"
+      : Spawned?.outcome.Failed !== undefined
+        ? "failed"
+        : undefined;
 const decodePackageTestManifest = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -2062,10 +2093,33 @@ export const spawnVp = (
   collect: (chunk: string) => void,
 ) => spawnCommand(spawner, platform, vitePlusCommand(args, platform), cwd, extraEnv, collect);
 
-// A shell or runner reports a child that a signal ended from here up, as Windows does a crash.
-const KILLED_EXIT = 128;
+/**
+ * Whether a failed task came to a result of its own. A shell reports a command it could not start as 126 or 127, and
+ * one that a signal ended from 128 up. Windows reports a crash as a large number, which Vite+ writes as a negative one.
+ */
+const isResultExit = (exitCode: number) => exitCode > 0 && exitCode < 126;
 
-/** `finished` tells a tool that reported failures from one that never came to a result. */
+/**
+ * What one uncached run says of the task that `check` names in Vite+'s run plan, by the summary it left and only
+ * where its exit code agrees. The code alone also comes from a run that never reached the task.
+ */
+export const uncachedOutcome = (
+  check: string,
+  ok: boolean,
+  summary: typeof RunSummary.Type | undefined,
+): UncachedResult["outcome"] => {
+  const results = (summary?.tasks ?? [])
+    .filter(({ cwd, task_name }) => (cwd ? `${cwd}#${task_name}` : task_name) === check)
+    .map(({ result }) => result);
+  const failed = results.some(
+    ({ Spawned }) =>
+      Spawned?.outcome.Failed !== undefined && isResultExit(Spawned.outcome.Failed.exit_code),
+  );
+  const passed = results.length > 0 && results.every((result) => taskEnd(result) === "passed");
+  if (failed && !ok) return "failed";
+  return passed && ok ? "passed" : "unsettled";
+};
+
 const spawnCommand = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   platform: NodeJS.Platform,
@@ -2105,12 +2159,9 @@ const spawnCommand = (
         ],
         { concurrency: 2 },
       );
-      return { ok: exitCode === 0, output, finished: exitCode < KILLED_EXIT };
+      return { ok: exitCode === 0, output };
     }),
-  ).pipe(
-    // Not started, or ended by a signal.
-    Effect.catch((error) => Effect.succeed({ ok: false, output: error.message, finished: false })),
-  );
+  ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
 
 const TEMP_ENV_KEYS = new Set(["TMPDIR", "TEMP", "TMP"]);
 const IGNORED_TEMP_CLEANUP_CODES = new Set(["EBUSY", "ENOTEMPTY"]);
@@ -2323,17 +2374,13 @@ export const spawnVpIsolated = (
 // Every worktree of this repository shares its git directory: its test cache lives there.
 const budgetDirectory = Effect.fn("checkChanged.budgetDirectory")(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const gitDirectory = (yield* git(root, [
-    "rev-parse",
-    "--path-format=absolute",
-    "--git-common-dir",
-  ]))
-    .toString()
-    .trim();
-  const slotDirectory = path.join(gitDirectory, "t3-check-changed");
-  yield* fs.makeDirectory(slotDirectory, { recursive: true });
-  return slotDirectory;
+  const directory = auditDirectory(
+    (yield* git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+      .toString()
+      .trim(),
+  );
+  yield* fs.makeDirectory(directory, { recursive: true });
+  return directory;
 });
 
 // Worker slots and landing markers are one budget per machine and user, whatever clone or repository
@@ -2395,7 +2442,6 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   options: { readonly landing?: boolean; readonly failFast?: boolean } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
   const groups = new Map<string, readonly string[]>();
   cachedTestTasks(yield* encodeTestRequest(request), undefined, platform, (task, files) =>
@@ -2404,7 +2450,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const remaining = new Set(groups.keys());
   const completed: Array<string> = [];
   const reported = new Map<string, { readonly file: string; readonly name: string }>();
-  // What each group came to. One without an entry never ran to its end, and a fail-fast run settles only a pass.
+  // What each group came to, by Vite+'s summaries. One without an entry never ran to its end.
   const outcomes = new Map<string, Pick<UncachedResult, "outcome" | "failing">>();
   const passing = { outcome: "passed", failing: [] } as const;
   // Each group's latest result: replayed from the cache or run.
@@ -2421,27 +2467,15 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   let discarded = "";
   const discardedFiles = new Set<string>();
   const killedExit = platform === "win32" ? undefined : 137;
-  const summaries = Effect.gen(function* () {
-    const versions = (yield* fs.exists(cache)) ? yield* fs.readDirectory(cache) : [];
-    return yield* Effect.filter(
-      versions.map((version) => path.join(cache, version, "last-summary.json")),
-      fs.exists,
-    );
-  });
 
   let limit = concurrency;
   while (remaining.size > 0) {
-    for (const file of yield* summaries) yield* fs.remove(file);
+    for (const file of yield* runSummaryFiles(cache)) yield* fs.remove(file);
     yield* fs.writeFileString(requestFile, yield* encodeTestRequest({ ...request, completed }));
     const result = yield* run(limit);
     const retryAfterSleep = !result.ok && result.slept === true && !sleepRetried;
-    const summary = yield* summaries.pipe(
-      Effect.flatMap(([summaryFile]) =>
-        summaryFile === undefined
-          ? Effect.undefined
-          : fs.readFileString(summaryFile).pipe(Effect.flatMap(decodeTestSummary)),
-      ),
-      // A pass needs its summary only for the cache counts, which never fail a check.
+    const summary = yield* readRunSummary(cache).pipe(
+      // A pass needs its summary only for the cache counts and the audit, which never fail a check.
       Effect.catchIf(
         () => result.ok,
         () => Effect.undefined,
@@ -2454,24 +2488,26 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     const settled = new Set<string>();
     const passedFiles = new Set<string>();
     const failedFiles = new Set<string>();
-    const rejected = new Map<string, number>();
+    const rejected = new Set<string>();
+    const failedExits = new Map<string, number>();
     const resume = !result.ok && (!failFast || retryAfterSleep);
-    if (resume) {
-      for (const task of tasks) {
-        const failure = task.result.Spawned?.outcome.Failed;
-        if (
-          failure &&
-          (retryAfterSleep ||
-            (limit > 1 && (killedExit === undefined || failure.exit_code === killedExit)))
-        )
-          continue;
-        if (!remaining.delete(task.task_name)) continue;
-        settled.add(task.task_name);
-        if (failure) rejected.set(task.task_name, failure.exit_code);
-        else outcomes.set(task.task_name, passing);
-        const files = failure ? failedFiles : passedFiles;
-        for (const file of groups.get(task.task_name)!) files.add(file);
-      }
+    for (const { task_name: task, result: ended } of tasks) {
+      const files = groups.get(task);
+      const end = taskEnd(ended);
+      if (files === undefined || end === undefined) continue;
+      const failure = ended.Spawned?.outcome.Failed;
+      if (
+        failure &&
+        (retryAfterSleep ||
+          (limit > 1 && (killedExit === undefined || failure.exit_code === killedExit)))
+      )
+        continue;
+      if (failure) failedExits.set(task, failure.exit_code);
+      else outcomes.set(task, passing);
+      if (!resume || !remaining.delete(task)) continue;
+      settled.add(task);
+      if (failure) rejected.add(task);
+      for (const file of files) (failure ? failedFiles : passedFiles).add(file);
     }
     const retrySerially = limit > 1 && tasks.some((task) => remaining.has(task.task_name));
     const retrying =
@@ -2488,7 +2524,6 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       }
     }
     if (result.ok) {
-      for (const task of remaining) outcomes.set(task, passing);
       output += timings.cleanedOutput;
       break;
     }
@@ -2505,7 +2540,7 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
       decodeOutputMarker,
     );
     const named = failures.entries.flatMap((entry) => parseTestFailures([entry]));
-    const failed = tasks.filter((task) => task.result.Spawned?.outcome.Failed !== undefined);
+    const failed = tasks.filter(({ result }) => taskEnd(result) === "failed");
     // Fail-fast rejects no group: what fails in its last attempt is final.
     confirmed ||= rejected.size > 0 || (!resume && (failed.length > 0 || named.length > 0));
     if (retrying) {
@@ -2521,12 +2556,14 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     } else {
       output += failures.cleanedOutput;
     }
-    for (const [task, exitCode] of rejected) {
+    for (const [task, exitCode] of failedExits) {
       const files = groups.get(task)!;
       const failing = files.filter((file) => named.some((test) => test.file === file));
-      const finished = failing.length > 0 || exitCode < KILLED_EXIT;
-      outcomes.set(task, { outcome: finished ? "failed" : "unsettled", failing });
-      if (failing.length === 0) yield* Console.log(`FAIL: ${files.join(", ")}`);
+      const ended = failing.length > 0 || isResultExit(exitCode);
+      outcomes.set(task, { outcome: ended ? "failed" : "unsettled", failing });
+      if (rejected.has(task) && failing.length === 0) {
+        yield* Console.log(`FAIL: ${files.join(", ")}`);
+      }
     }
     for (const test of named) {
       const inRejected = failedFiles.has(test.file);
@@ -2579,10 +2616,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   };
 });
 
-/** Each install has its own module cache, and one from an earlier install is never read again. */
-export const keepModuleCache = Effect.fn("checkChanged.keepModuleCache")(function* (
-  current: string,
-) {
+/** Removes what stands beside `current`: the caches of earlier installs, or epochs, which no run opens again. */
+export const keepOnlyCache = Effect.fn("checkChanged.keepOnlyCache")(function* (current: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const parent = path.dirname(current);
@@ -2968,6 +3003,20 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const root = yield* path.fromFileUrl(new URL("..", import.meta.url));
   const inRoot = (file: string) => path.join(root, file);
+  // First of all, so that whatever stops this run or the comparison itself, the silence of the comparison counts.
+  yield* budgetDirectory(root).pipe(
+    Effect.flatMap((directory) =>
+      Effect.flatMap(DateTime.now, (now) =>
+        Effect.try({
+          try: () => startCacheAudit(directory, DateTime.formatIso(now)),
+          catch: String,
+        }),
+      ),
+    ),
+    Effect.catch((error) =>
+      Console.warn(`check:changed: could not start the cache audit: ${String(error)}`),
+    ),
+  );
   // Runtime selection can change without a source edit, so check before accepting cached results.
   const platform = yield* HostProcess.Platform;
   const probe = yield* prepare(
@@ -3169,9 +3218,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     yield* Console.log(changedWhileCheckingMessage(changedPaths(changes, new Map(), new Map())));
     return false;
   });
-  const recordCheckedPass = Effect.fnUntraced(function* (run?: CheckedRun) {
-    const receipt = yield* Effect.try({
-      try: () => recordPass(root, tree, base, run),
+  // `replayed` names the audit's epoch whose passes the run could replay, which the pass rests on.
+  const recordCheckedPass = Effect.fnUntraced(function* (
+    replayed: string | undefined,
+    run?: CheckedRun,
+  ) {
+    yield* Effect.try({
+      try: () => recordPass(root, tree, base, { epoch: replayed ?? null, ...run }),
       catch: (cause) =>
         `check:changed passed but cannot record it for the push gate: ${String(cause)}`,
     });
@@ -3181,11 +3234,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         ? "  push gate: recorded this pass for HEAD"
         : "  push gate: recorded this pass for the working tree, not HEAD: commit every change as it is, untracked files included, or main refuses the push",
     );
-    return receipt;
   });
   const recordPassWithoutTests = Effect.gen(function* () {
     if (!(yield* treeUnchanged)) return false;
-    yield* recordCheckedPass();
+    yield* recordCheckedPass(undefined);
     return true;
   });
 
@@ -3386,38 +3438,24 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   );
   const cacheDirectory = yield* budgetDirectory(root);
   // Decides whether anything below may answer with an earlier run's pass (scripts/lib/cache-audit.ts).
-  let recorded = readCacheAudit(cacheDirectory);
-  if (recorded.audit === undefined && recorded.unreadable === undefined) {
-    // From its first run on, a clone that no comparison reaches is one to warn about.
-    recorded = yield* updateCacheAudit(cacheDirectory).pipe(
-      Effect.map((audit): RecordedAudit => ({ audit })),
-      Effect.catch((error) =>
-        Console.warn(`check:changed: could not start the cache audit: ${error}`).pipe(
-          Effect.as<RecordedAudit>({}),
-        ),
-      ),
-    );
-  }
+  const recorded = readCacheAudit(cacheDirectory);
   const trust = cacheTrust(recorded, yield* Clock.currentTimeMillis);
   if (!input.audit) for (const line of trust.lines) yield* Console.log(line);
   const suspended = new Set(Object.keys(recorded.audit?.suspended ?? {}));
+  // Every pass this run replays or records for later ones belongs to one epoch of the audit, so a comparison that
+  // finds wrong passes retires all of them by changing it, whichever run still writes them.
   const epoch = recorded.audit?.epoch;
-  // This run may have replayed a pass that a comparison found wrong meanwhile. Without an epoch it replayed none.
-  const passesFoundWrong = Effect.sync(
-    () => epoch !== undefined && readCacheAudit(cacheDirectory).audit?.epoch !== epoch,
-  );
-  const passesFoundWrongMessage =
-    "  FAIL  an uncached comparison found wrong cached passes while this ran, and it may rest on one. Run again.";
-  // A comparison changes the epoch before it removes the push gate's passes. Looking at the epoch after recording
-  // leaves no moment in which a pass that rests on a wrong one is kept by both.
-  const endPassed = Effect.fnUntraced(function* (run?: CheckedRun) {
-    const receipt = yield* recordCheckedPass(run);
-    if (!(yield* passesFoundWrong)) return true;
-    yield* fs.remove(receipt, { force: true });
-    yield* Console.log(passesFoundWrongMessage);
-    return false;
-  });
-  // The epoch keeps a summary that rests on such a pass from answering any later run.
+  const replayed = trust.trusted ? epoch : undefined;
+  const staticPasses = replayed === undefined ? undefined : checkoutCache(root, replayed);
+  if (staticPasses !== undefined && !input.audit) {
+    yield* keepOnlyCache(staticPasses).pipe(
+      Effect.catch((error) =>
+        Console.warn(`check:changed: could not remove retired passes: ${error.message}`),
+      ),
+    );
+  }
+  const sharedPasses = (epoch: string, install: string) =>
+    testCachePartition(path.join(cacheDirectory, "tests"), `${epoch}-${install}`);
   const key = `${epoch ?? "none"}:${before.inputs}`;
   const cachePath = inRoot("node_modules/.cache/check-changed.json");
   // A missing or unreadable cache is a miss, never a failure.
@@ -3753,18 +3791,20 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     // Vite+ caches no package script unless asked to.
     cacheScripts: true,
   }));
-  // No comparison here covers a pass another machine recorded, so the remote cache stays off.
-  const cachedCommand = (
-    task: typeof licenses & { readonly cacheScripts?: boolean },
-    replay: boolean,
-  ) =>
-    command(task.name, [
-      "run",
-      ...(replay && !suspended.has(task.check)
-        ? [...(task.cacheScripts ? ["--cache"] : []), "--remote-cache", "off"]
-        : ["--no-cache"]),
-      ...task.args,
-    ]);
+  // No comparison here covers a pass another machine recorded, so the remote cache stays off, nor one that a
+  // `vp run` outside this check recorded in the checkout's own cache.
+  const cachedCommand = (task: typeof licenses & { readonly cacheScripts?: boolean }) => {
+    const { name, check, args, cacheScripts } = task;
+    if (staticPasses === undefined || suspended.has(check)) {
+      return command(name, ["run", "--no-cache", ...args]);
+    }
+    const cached = ["run", ...(cacheScripts ? ["--cache"] : []), "--remote-cache", "off", ...args];
+    return {
+      name,
+      run: (_slots: number, collect: (chunk: string) => void) =>
+        spawnVp(spawner, platform, cached, root, { VITE_CACHE_PATH: staticPasses }, collect),
+    };
+  };
   const isolatedCommand = (name: string, args: ReadonlyArray<string>) => ({
     name,
     run: (_slots: number, collect: (chunk: string) => void) =>
@@ -3802,11 +3842,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const testWorkers = nonServerTests + serverSlots;
 
   const slotDirectory = yield* hostBudgetDirectory();
-  // Everything one run of test groups needs: a private cache and the environment that keys its groups. `replay`
-  // starts from the shared passes, and `publish` sends the run's own there.
+  // Everything one run of test groups needs: a private cache and the environment that keys its groups. A run with
+  // `shared` sends its passes to those of that epoch, and `replay` starts from them.
   const openTests = Effect.fn("checkChanged.openTests")(function* (
     workers: number,
-    mode: { readonly replay: boolean; readonly publish: boolean },
+    shared?: { readonly epoch: string; readonly replay: boolean },
   ) {
     const temp = yield* makeScopedTempDir(fs, "t3-check-changed-tests-", platform);
     // Keep the step TMPDIR a short sibling (in /dev/shm on Linux when room allows, or /tmp
@@ -3821,12 +3861,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     const started = yield* testInputs(head, testGit);
     const { install, state } = started;
     const cache = path.join(temp, "cache");
-    const partition =
-      mode.replay || mode.publish
-        ? yield* testCachePartition(path.join(cacheDirectory, "tests"), install)
-        : undefined;
     const { finish } = yield* stageTestCache(
-      mode.publish ? partition : undefined,
+      shared === undefined ? undefined : yield* sharedPasses(shared.epoch, install),
       cache,
       Effect.gen(function* () {
         const current = yield* gitCommit(root, "HEAD");
@@ -3834,13 +3870,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           return [`HEAD, which moved from ${head.slice(0, 12)} to ${current.slice(0, 12)}`];
         }
         const git = yield* Effect.try({ try: () => gitEnvironment(), catch: String });
-        const changed = testInputChanges(started, yield* testInputs(head, git));
-        // Last, right before the passes are published.
-        return (yield* passesFoundWrong)
-          ? [...changed, "the cached passes to trust: an uncached comparison found some wrong"]
-          : changed;
+        return testInputChanges(started, yield* testInputs(head, git));
       }),
-      mode.replay,
+      shared?.replay ?? false,
     );
     const request = path.join(temp, "tests.json");
     const env = {
@@ -3848,7 +3880,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ...hostCapabilitiesEnv(hostCapabilities),
       ...tempDirEnv(stepTmp),
     };
-    yield* keepModuleCache(inRoot(`node_modules/.vitest-cache/check-changed/${install}`));
+    yield* keepOnlyCache(inRoot(`node_modules/.vitest-cache/check-changed/${install}`));
     const testCache = (args: ReadonlyArray<string>, collect: (chunk: string) => void) =>
       spawnVp(
         spawner,
@@ -3858,7 +3890,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         env,
         collect,
       );
-    return { head, cache, partition, request, testCache, finish };
+    return { head, cache, request, testCache, finish };
   });
   const runTests = (
     tests: Effect.Success<ReturnType<typeof openTests>>,
@@ -3895,11 +3927,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       provideTests(
         Effect.gen(function* () {
           const { serverChains, groupsAtOnce, workers } = shareTestSlots(slots, testGroups);
-          const tests = yield* openTests(workers, {
-            replay: trust.trusted,
-            // A pass whose edits the cache can miss is wrong for whoever replays it, and an unreadable audit may say so.
-            publish: recorded.unreadable === undefined && recorded.audit?.distrusted === undefined,
-          });
+          // A pass whose edits the cache can miss is wrong for whoever replays it, so then none is recorded either.
+          const shared =
+            epoch === undefined || recorded.audit?.distrusted !== undefined
+              ? undefined
+              : { epoch, replay: trust.trusted };
+          const tests = yield* openTests(workers, shared);
           const {
             results: _,
             failures: __,
@@ -3972,35 +4005,32 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       files: ReadonlyArray<string>,
       groups?: ReadonlyArray<ReadonlyArray<string>>,
     ) {
-      const finished = new Set<string>();
-      const steps = tasks.map((task) => {
-        const { name, run } = cachedCommand(task, false);
-        return {
-          name,
-          run: (slots: number, collect: (chunk: string) => void) =>
-            run(slots, collect).pipe(
-              Effect.tap((result) =>
-                Effect.sync(() => void (result.finished && finished.add(name))),
-              ),
-            ),
-        };
-      });
-      const ended = new Map(
-        (yield* runSteps(steps, stepOptions)).map(({ name, outcome }) => [name, outcome]),
-      );
-      const taskResults = tasks.map(({ name, check }): UncachedResult => {
-        const outcome = ended.get(name);
-        return {
-          checks: [check],
-          outcome:
-            outcome === "pass"
-              ? "passed"
-              : outcome === "FAIL" && finished.has(name)
-                ? "failed"
-                : "unsettled",
-          failing: [],
-        };
-      });
+      const ends = new Map<string, UncachedResult["outcome"]>();
+      const steps = tasks.map(({ check, name, args }): Step<never> => ({
+        name,
+        run: (_slots, collect) =>
+          provideTests(
+            Effect.gen(function* () {
+              const cache = yield* makeScopedTempDir(fs, "t3-check-changed-tests-", platform);
+              const result = yield* spawnVp(
+                spawner,
+                platform,
+                ["run", "--no-cache", ...args],
+                root,
+                { VITE_CACHE_PATH: cache },
+                collect,
+              );
+              ends.set(check, uncachedOutcome(check, result.ok, yield* readRunSummary(cache)));
+              return result;
+            }),
+          ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: String(error) }))),
+      }));
+      yield* runSteps(steps, stepOptions);
+      const taskResults = tasks.map(({ check }): UncachedResult => ({
+        checks: [check],
+        outcome: ends.get(check) ?? "unsettled",
+        failing: [],
+      }));
       if (files.length === 0) return taskResults;
       const request = {
         files,
@@ -4012,12 +4042,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       let groupResults: ReadonlyArray<UncachedResult> | undefined;
       let problem = "its tests ran into their time limit";
       const step: Step<never> = {
-        name: `uncached test (${files.length} files)`,
+        name: `test (${files.length} files, uncached)`,
         run: (slots, collect) =>
           provideTests(
             Effect.gen(function* () {
               const { serverChains, groupsAtOnce, workers } = shareTestSlots(slots, share);
-              const tests = yield* openTests(workers, { replay: false, publish: false });
+              const tests = yield* openTests(workers);
               const {
                 results,
                 failures: _,
@@ -4051,8 +4081,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ["--cache", ...affected.flatMap((name) => ["--filter", name]), "typecheck"],
       ...[licenses, ...knip].map(({ args }) => args),
     ];
-    const taskClaims = Effect.fn("checkChanged.taskClaims")(function* (checkout: string) {
-      const source = path.join(checkout, CHECKOUT_CACHE);
+    const taskClaims = Effect.fn("checkChanged.taskClaims")(function* (
+      checkout: string,
+      epoch: string,
+    ) {
+      const source = checkoutCache(checkout, epoch);
       if (!(yield* fs.exists(source))) return [];
       const temp = yield* makeScopedTempDir(fs, "t3-check-changed-tests-", platform);
       yield* copyCache(source, temp);
@@ -4071,52 +4104,49 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       );
       return replayed.flat();
     }, Effect.scoped);
-    const claims = provideTests(
-      Effect.gen(function* () {
-        const tests = yield* openTests(1, { replay: false, publish: false });
-        const partition = yield* testCachePartition(
-          path.join(cacheDirectory, "tests"),
-          before.install,
-        );
-        if (partition === undefined) return yield* Effect.fail("the shared test cache is locked");
-        yield* copyCache(partition, tests.cache);
-        const recorded = yield* Effect.try({
-          try: () => recordedGroups(tests.cache),
-          catch: String,
-        });
-        const groups = replayableGroups(recorded.groups, requestUncached, root, platform);
-        const byTask = new Map(groups.map((files) => [testGroupTask(files), files]));
-        yield* fs.writeFileString(
-          tests.request,
-          yield* encodeTestRequest({
-            files: [...new Set(groups.flat())],
-            groupSize: CHANGED_TEST_GROUP_SIZE,
-            uncached: requestUncached,
-            groups,
-          }),
-        );
-        const plan = yield* tests.testCache(["--dry-run", "--json"], () => {});
-        const testClaims = (yield* replayedChecks(plan.output)).flatMap(
-          (task): Array<CachedClaim> => {
-            const files = byTask.get(task);
-            return files === undefined ? [] : [{ kind: "tests", files }];
-          },
-        );
-        const checks = yield* Effect.forEach(checkouts, taskClaims, { concurrency: 3 });
-        return {
-          claims: [
-            ...testClaims,
-            ...[...new Set(checks.flat())]
-              .filter((check) => !suspended.has(check))
-              .map((check): CachedClaim => ({ kind: "task", check })),
-          ],
-          unreadable: recorded.unreadable,
-        };
-      }),
-    );
+    const claimed = Effect.fn("checkChanged.claims")(function* (epoch: string) {
+      const tests = yield* openTests(1);
+      const partition = yield* sharedPasses(epoch, before.install);
+      if (partition === undefined) return yield* Effect.fail("the shared test cache is locked");
+      yield* copyCache(partition, tests.cache);
+      const recorded = yield* Effect.try({
+        try: () => recordedGroups(tests.cache),
+        catch: String,
+      });
+      const groups = replayableGroups(recorded.groups, requestUncached, root, platform);
+      const byTask = new Map(groups.map((files) => [testGroupTask(files), files]));
+      yield* fs.writeFileString(
+        tests.request,
+        yield* encodeTestRequest({
+          files: [...new Set(groups.flat())],
+          groupSize: CHANGED_TEST_GROUP_SIZE,
+          uncached: requestUncached,
+          groups,
+        }),
+      );
+      const plan = yield* tests.testCache(["--dry-run", "--json"], () => {});
+      const testClaims = (yield* replayedChecks(plan.output)).flatMap(
+        (task): Array<CachedClaim> => {
+          const files = byTask.get(task);
+          return files === undefined ? [] : [{ kind: "tests", files }];
+        },
+      );
+      const checks = yield* Effect.forEach(checkouts, (checkout) => taskClaims(checkout, epoch), {
+        concurrency: 3,
+      });
+      return {
+        claims: [
+          ...testClaims,
+          ...[...new Set(checks.flat())]
+            .filter((check) => !suspended.has(check))
+            .map((check): CachedClaim => ({ kind: "task", check })),
+        ],
+        unreadable: recorded.unreadable,
+      };
+    });
     const canary = provideTests(
       Effect.gen(function* () {
-        const tests = yield* openTests(1, { replay: false, publish: false });
+        const tests = yield* openTests(1);
         const directory = inRoot(CANARY_DIRECTORY);
         // A folder left behind changes the listing the tests' cached passes were recorded with.
         const parent = path.dirname(directory);
@@ -4135,10 +4165,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           runTests(tests, { files: [CANARY_TEST], groupSize: 1, uncached: [] }, 1, () => {}, {
             failFast: true,
           }).pipe(
-            Effect.map(({ ok, cache, failures }) => ({
-              ok,
-              replayed: cache.hits > 0,
+            Effect.map(({ results: [group], cache, failures, output }) => ({
+              outcome:
+                group === undefined || group.outcome === "unsettled"
+                  ? undefined
+                  : group.outcome === "passed" && cache.hits > 0
+                    ? "replayed"
+                    : group.outcome,
               failed: failures.map(({ name }) => name),
+              output,
             })),
           ),
         );
@@ -4146,7 +4181,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
     return yield* compareCachedPasses(cacheDirectory, yield* gitCommit(root, "HEAD"), {
       canary,
-      claims,
+      claims: (epoch) => provideTests(claimed(epoch)),
       everything: uncached(cachedTasks, vitestTests),
       again: (unconfirmed) => {
         const groups = unconfirmed.flatMap((claim) =>
@@ -4165,17 +4200,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         const after = yield* fingerprints(base);
         return after.source === before.source && (yield* treeUnchanged);
       }),
-      // A pass recorded for the push gate does not say which cached ones it rests on, so all of those go too.
-      wipe: (checks) =>
-        Effect.all([
-          wipeRecords(cacheDirectory, checkouts, checks),
-          Effect.try({ try: () => forgetPasses(root), catch: String }).pipe(
-            Effect.as<ReadonlyArray<string>>([]),
-            Effect.catch((error) =>
-              Effect.succeed([`the push gate still accepts earlier passes: ${error}`]),
-            ),
-          ),
-        ]).pipe(Effect.map((kept) => kept.flat())),
     });
   }
 
@@ -4209,7 +4233,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     // The web and mobile builds stop on a shipped package without a license notice. Notices come
     // from installed packages and files the license config names anywhere, so this always runs, and
     // its task replays the last result while none of those changed.
-    cachedCommand(licenses, trust.trusted),
+    cachedCommand(licenses),
     ...batched(present, (batch, part) =>
       command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),
     ),
@@ -4224,7 +4248,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...(shouldCheckTranslations(files)
       ? [command("translations", translationsStepArgs(base))]
       : []),
-    ...(runKnip ? knip.map((task) => cachedCommand(task, trust.trusted)) : []),
+    ...(runKnip ? knip.map(cachedCommand) : []),
     ...graphql.map((dir) =>
       command(`graphql (${dir})`, ["run", "--filter", `./${dir}`, "generate", "--check"]),
     ),
@@ -4234,7 +4258,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       : []),
     // `effect-tsgo tsrs --noEmit` writes nothing another package reads, so each package checks
     // on its own and takes a budget slot as one frees, in this run or another.
-    ...typechecks.map((task) => cachedCommand(task, trust.trusted)),
+    ...typechecks.map(cachedCommand),
     ...nodeSteps,
     // Most changes select no scenario and none selects many, so a failure need not wait for the tests.
     ...scenarios.steps,
@@ -4329,7 +4353,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // A test run keeps the version of each file it loaded first, so its result
   // can mix two versions of the code, and a pass would not describe these files.
   const after = yield* fingerprints(base);
-  const outdated = yield* passesFoundWrong;
+  // This run may have replayed a pass that a comparison found wrong meanwhile.
+  const outdated =
+    replayed !== undefined && readCacheAudit(cacheDirectory).audit?.epoch !== replayed;
   if (
     shard === undefined &&
     Option.isSome(previousPass) &&
@@ -4343,7 +4369,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     // The tests ran again, and the previous run's summary cannot say what they reported now.
     if (reported.length > 0) yield* Console.log(["\nTests of this run", ...reported].join("\n"));
     if (slotWaitLine !== undefined) yield* Console.log(slotWaitLine);
-    return yield* endPassed(checkedRun);
+    yield* recordCheckedPass(replayed, checkedRun);
+    return true;
   }
   yield* Console.log(`\n${[...summary, ...(slotWaitLine ? [slotWaitLine] : [])].join("\n")}`);
   if (after.source !== before.source) {
@@ -4354,7 +4381,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return false;
   }
   if (outdated) {
-    yield* Console.log(passesFoundWrongMessage);
+    yield* Console.log(
+      "  FAIL  an uncached comparison found wrong cached passes while this ran, and it may rest on one. Run again.",
+    );
     return false;
   }
   if (results.some((result) => result.outcome !== "pass")) {
@@ -4399,7 +4428,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         ? ` (${changedIgnored.slice(0, CHANGED_PATHS_SHOWN).join(", ")}${changedIgnored.length > CHANGED_PATHS_SHOWN ? `, and ${changedIgnored.length - CHANGED_PATHS_SHOWN} more` : ""})`
         : "";
     yield* Console.log(`  pass not cached: generated files changed during the run${detail}`);
-    return yield* endPassed(checkedRun);
+    yield* recordCheckedPass(replayed, checkedRun);
+    return true;
   }
   // Write then rename, so a concurrent run never reads half a file.
   const temp = `${cachePath}.${process.pid}`;
@@ -4408,7 +4438,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     yield* fs.writeFileString(temp, yield* encodeCacheEntry({ key, summary }));
     yield* fs.rename(temp, cachePath);
   }).pipe(Effect.catch((error) => Console.warn(`  pass not cached: ${error.message}`)));
-  return yield* endPassed(checkedRun);
+  yield* recordCheckedPass(replayed, checkedRun);
+  return true;
 }, Effect.scoped);
 
 const checkChanged = Effect.fn("checkChanged")(function* (input: {

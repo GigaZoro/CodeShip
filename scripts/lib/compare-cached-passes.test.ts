@@ -13,6 +13,7 @@ import {
   type CacheAudit,
   type CachedClaim,
   readCacheAudit,
+  startCacheAudit,
   type UncachedResult,
   writeCacheAudit,
 } from "./cache-audit.ts";
@@ -23,9 +24,9 @@ import {
   canaryTitle,
   compareCachedPasses,
   type ComparisonRuns,
+  recoverCacheAudit,
   resumeCaching,
   runCacheCanary,
-  updateCacheAudit,
 } from "./compare-cached-passes.ts";
 
 const NOW = Date.UTC(2026, 11, 31, 12);
@@ -90,14 +91,14 @@ const compare = Effect.fn("test.compare")(function* (
       return effect;
     });
   const reruns: Array<ReadonlyArray<CachedClaim>> = [];
-  const wiped: Array<ReadonlyArray<string> | "all"> = [];
   const lines: Array<string> = [];
   const clean = yield* compareCachedPasses(directory, "0123456789abcdef", {
-    claims: step(
-      "claims",
-      runs.claims ??
-        Effect.succeed({ claims: [group("a", "b"), group("c"), typecheck], unreadable: 0 }),
-    ),
+    claims: (epoch) =>
+      step(
+        `claims of ${epoch}`,
+        runs.claims?.(epoch) ??
+          Effect.succeed({ claims: [group("a", "b"), group("c"), typecheck], unreadable: 0 }),
+      ),
     canary: step("canary", runs.canary ?? Effect.succeed({ missedEdits: [] })),
     everything: step(
       "everything",
@@ -109,24 +110,13 @@ const compare = Effect.fn("test.compare")(function* (
         Effect.sync(() => later[reruns.push(claims) - 1] ?? []),
       ),
     unchanged: runs.unchanged ?? Effect.succeed(true),
-    wipe: (checks) =>
-      step(
-        "wipe",
-        Effect.sync(() => {
-          // What a check that starts during the wipe reads.
-          const { suspended, distrusted } = auditIn(directory);
-          if (checks === "all") assert.isDefined(distrusted);
-          else assert.deepStrictEqual(Object.keys(suspended).sort(), checks);
-          wiped.push(checks);
-        }).pipe(Effect.andThen(runs.wipe?.(checks) ?? Effect.succeed([]))),
-      ),
   }).pipe(
     Effect.provideService(Console.Console, {
       ...globalThis.console,
       log: (line: string) => void lines.push(line),
     } as Console.Console),
   );
-  return { clean, audit: auditIn(directory), steps, reruns, wiped, output: lines.join("\n") };
+  return { clean, audit: auditIn(directory), steps, reruns, output: lines.join("\n") };
 }, Effect.scoped);
 
 describe("compareCachedPasses", () => {
@@ -137,13 +127,13 @@ describe("compareCachedPasses", () => {
       assert.strictEqual(audit.cleanAt, at(NOW));
       assert.strictEqual(audit.lastRun?.compared, 3);
       // The canary adds files to the checkout, which would leave no pass to compare.
-      assert.deepStrictEqual(steps, ["claims", "canary", "everything"]);
+      assert.deepStrictEqual(steps, ["claims of one", "canary", "everything"]);
     }),
   );
 
-  it.effect("suspends, wipes and reports a pass that fails twice uncached", () =>
+  it.effect("suspends and reports a pass that fails twice uncached, and retires every pass", () =>
     Effect.gen(function* () {
-      const { clean, audit, reruns, wiped, output } = yield* compare({
+      const { clean, audit, reruns, output } = yield* compare({
         everything: Effect.succeed([
           failed(["a", "b"], "b"),
           passed("c"),
@@ -153,13 +143,13 @@ describe("compareCachedPasses", () => {
       });
       assert.isFalse(clean);
       assert.deepStrictEqual(reruns, [[group("a", "b"), typecheck]]);
-      assert.deepStrictEqual(wiped, [["b", "packages/a#typecheck"]]);
+      assert.deepStrictEqual(Object.keys(audit.suspended), ["b", "packages/a#typecheck"]);
       assert.strictEqual(audit.suspended.b?.record, "a, b");
       assert.strictEqual(audit.lastRun?.outcome, "contradiction");
       assert.strictEqual(audit.cleanAt, YESTERDAY);
       assert.notStrictEqual(audit.epoch, "one");
       assert.include(output, "ALERT: b failed twice uncached, but its cached pass still matched");
-      assert.include(output, "removed every cached pass of b, packages/a#typecheck");
+      assert.include(output, "Every pass recorded so far is retired");
     }),
   );
 
@@ -174,24 +164,34 @@ describe("compareCachedPasses", () => {
     }),
   );
 
-  it.effect("says which passes it could not remove, which stay suspended", () =>
+  it.effect("charges no pass with the failure of another one that ran beside it", () =>
     Effect.gen(function* () {
-      const { audit, output } = yield* compare({
-        everything: Effect.succeed([passed("a", "b"), failed(["c"], "c"), TYPECHECKED]),
-        later: [[failed(["c"], "c")]],
-        wipe: () => Effect.succeed(["cache.db: database is locked"]),
+      const { audit, reruns } = yield* compare({
+        claims: () =>
+          Effect.succeed({
+            claims: [group("a", "b"), group("b", "c"), group("d"), typecheck],
+            unreadable: 0,
+          }),
+        everything: Effect.succeed([
+          passed("a"),
+          failed(["b"], "b"),
+          passed("c"),
+          failed(["d"], "d"),
+          TYPECHECKED,
+        ]),
+        later: [[failed(["a", "b"], "b"), passed("d")], [passed("b", "c")]],
       });
-      assert.deepStrictEqual(Object.keys(audit.suspended), ["c"]);
-      assert.include(
-        output,
-        "could not remove every cached pass of c, and no run replays those left: cache.db: database is locked",
-      );
+      assert.deepStrictEqual(reruns, [[group("a", "b"), group("d")], [group("b", "c")]]);
+      assert.deepStrictEqual(audit.suspended, {
+        b: { since: at(NOW), commit: "0123456789abcdef", record: "a, b" },
+      });
+      assert.include(audit.lastRun!.notes, "failed once and passed again, so flaky: b, c; d");
     }),
   );
 
   it.effect("stays clean when a failure does not repeat, or had no cached pass", () =>
     Effect.gen(function* () {
-      const { clean, audit, wiped } = yield* compare({
+      const { clean, audit } = yield* compare({
         everything: Effect.succeed([
           passed("a", "b"),
           failed(["c", "new"], "c", "new"),
@@ -200,7 +200,6 @@ describe("compareCachedPasses", () => {
         later: [[passed("c")]],
       });
       assert.isTrue(clean);
-      assert.deepStrictEqual(wiped, []);
       assert.strictEqual(audit.epoch, "one");
       assert.deepStrictEqual(audit.lastRun?.notes, [
         "failed once and passed again, so flaky: c",
@@ -222,7 +221,9 @@ describe("compareCachedPasses", () => {
 
   it.effect("says when it had no cached pass to compare", () =>
     Effect.gen(function* () {
-      const { audit } = yield* compare({ claims: Effect.succeed({ claims: [], unreadable: 0 }) });
+      const { audit } = yield* compare({
+        claims: () => Effect.succeed({ claims: [], unreadable: 0 }),
+      });
       assert.deepStrictEqual(audit.lastRun?.notes, [
         "no cached pass matches this commit, so only the canary vouches for the cache",
       ]);
@@ -231,43 +232,42 @@ describe("compareCachedPasses", () => {
 
   it.effect("ends trust in every pass when an edit did not rerun the canary test", () =>
     Effect.gen(function* () {
-      const { clean, audit, steps, wiped, output } = yield* compare({
+      const { clean, audit, steps, output } = yield* compare({
         canary: Effect.succeed({ missedEdits: ["child"] }),
       });
       assert.isFalse(clean);
       assert.deepStrictEqual(audit.distrusted, { since: at(NOW), commit: "0123456789abcdef" });
       assert.notStrictEqual(audit.epoch, "one");
-      assert.deepStrictEqual(steps, ["claims", "canary", "wipe"]);
-      assert.deepStrictEqual(wiped, ["all"]);
+      assert.deepStrictEqual(steps, ["claims of one", "canary"]);
       assert.include(output, "ALERT: editing an input the canary test reads (child)");
     }),
   );
 
-  const distrusted = { since: YESTERDAY, commit: "fedcba" };
-
-  it.effect("compares nothing recorded before a cache that missed edits was emptied", () =>
+  it.effect("trusts a cache that missed edits again once a comparison is clean", () =>
     Effect.gen(function* () {
-      const { clean, audit, steps, wiped } = yield* compare({}, { distrusted });
+      const { clean, audit } = yield* compare(
+        {},
+        { epoch: "two", distrusted: { since: YESTERDAY, commit: "fedcba" } },
+      );
       assert.isTrue(clean);
       assert.isUndefined(audit.distrusted);
-      assert.deepStrictEqual(steps, ["wipe", "claims", "canary", "everything"]);
-      assert.deepStrictEqual(wiped, ["all"]);
+      assert.strictEqual(audit.epoch, "two");
     }),
   );
 
-  it.effect("keeps a cache that missed edits untrusted while its passes cannot be removed", () =>
+  it.effect("starts to expect comparisons in a clone that has no audit", () =>
     Effect.gen(function* () {
-      const { clean, audit, steps } = yield* compare(
-        { wipe: () => Effect.succeed(["cache.db: database is locked"]) },
-        { distrusted },
-      );
-      assert.isFalse(clean);
-      assert.deepStrictEqual(audit.distrusted, distrusted);
-      assert.deepStrictEqual(audit.lastRun?.notes, [
-        "passes of a cache that missed edits are left",
-      ]);
-      assert.deepStrictEqual(steps, ["wipe"]);
-    }),
+      const directory = NodePath.join(yield* tempDirectory, "t3-check-changed");
+      yield* TestClock.setTime(NOW);
+      yield* compareCachedPasses(directory, "0123456789abcdef", {
+        claims: () => Effect.fail("stopped"),
+        canary: Effect.fail("stopped"),
+        everything: Effect.fail("stopped"),
+        again: () => Effect.fail("stopped"),
+        unchanged: Effect.succeed(true),
+      });
+      assert.strictEqual(auditIn(directory).since, at(NOW));
+    }).pipe(Effect.scoped),
   );
 
   it.effect("starts no run whose result an unreadable audit could not take", () =>
@@ -276,16 +276,15 @@ describe("compareCachedPasses", () => {
       NodeFS.writeFileSync(auditFile(directory), "{");
       const never = Effect.die("a run started");
       const error = yield* compareCachedPasses(directory, "0123456789abcdef", {
-        claims: never,
+        claims: () => never,
         canary: never,
         everything: never,
         again: () => never,
         unchanged: never,
-        wipe: () => never,
       }).pipe(Effect.flip);
-      assert.include(error, `move ${auditFile(directory)} away`);
+      assert.include(error, "`node scripts/cache-audit.ts recover` replaces it");
       assert.strictEqual(NodeFS.readFileSync(auditFile(directory), "utf8"), "{");
-    }),
+    }).pipe(Effect.scoped),
   );
 
   it.effect.each<[string, Partial<ComparisonRuns<string, never>>, string]>([
@@ -308,7 +307,7 @@ describe("compareCachedPasses", () => {
     ],
     [
       "a cached pass names no tests",
-      { claims: Effect.succeed({ claims: [group("c")], unreadable: 2 }) },
+      { claims: () => Effect.succeed({ claims: [group("c")], unreadable: 2 }) },
       "2 cached passes name no test group to compare",
     ],
     [
@@ -323,12 +322,12 @@ describe("compareCachedPasses", () => {
     ],
   ])("renews nothing when %s", ([, runs, note]) =>
     Effect.gen(function* () {
-      const { clean, audit, wiped } = yield* compare(runs);
+      const { clean, audit } = yield* compare(runs);
       assert.isFalse(clean);
       assert.strictEqual(audit.cleanAt, YESTERDAY);
       assert.strictEqual(audit.lastRun?.outcome, "incomplete");
       assert.deepStrictEqual(audit.lastRun?.notes, [note]);
-      assert.deepStrictEqual(wiped, []);
+      assert.strictEqual(audit.epoch, "one");
     }),
   );
 });
@@ -337,8 +336,8 @@ describe("runCacheCanary", () => {
   const failure = (channel: string) => `${CANARY_SUITE} > ${canaryTitle(channel)}`;
 
   /**
-   * A cache that keys a pass on the inputs `tracks` names, for a test that fails on an input reading "fail".
-   * `after` changes what a run came to.
+   * A cache that keys a pass on the inputs `tracks` names, for a test that fails on an input that starts with "fail"
+   * and prints it. `after` changes what a run came to.
    */
   const cacheThat = (
     tracks: ReadonlyArray<string>,
@@ -351,13 +350,14 @@ describe("runCacheCanary", () => {
       (input, content) => Effect.sync(() => void inputs.set(input, content)),
       Effect.sync((): CanaryRun => {
         const key = tracks.map((input) => inputs.get(input)).join();
-        const replayed = passes.has(key);
-        const failing = replayed
-          ? []
-          : CANARY_CHANNELS.filter((channel) => inputs.get(channel) === "fail").map(failure);
-        const ok = failing.length === 0;
-        if (ok) passes.add(key);
-        return after({ ok, replayed, failed: failing }, index++);
+        const failing = CANARY_CHANNELS.filter((channel) =>
+          inputs.get(channel)?.startsWith("fail"),
+        );
+        const outcome = passes.has(key) ? "replayed" : failing.length > 0 ? "failed" : "passed";
+        if (outcome === "passed") passes.add(key);
+        const failed = outcome === "failed" ? failing : [];
+        const output = failed.map((channel) => `expected '${inputs.get(channel)}'`).join();
+        return after({ outcome, failed: failed.map(failure), output }, index++);
       }),
     );
   };
@@ -382,25 +382,46 @@ describe("runCacheCanary", () => {
     }),
   );
 
+  const NOT_RUN: CanaryRun = { outcome: undefined, failed: [], output: "" };
   it.effect.each<[string, (run: CanaryRun, index: number) => CanaryRun, string]>([
     [
+      "does not run before any edit",
+      () => NOT_RUN,
+      "the canary test did not run to its end before any edit",
+    ],
+    [
       "fails before any edit",
-      () => ({ ok: false, replayed: false, failed: [] }),
-      "the canary test does not pass",
+      () => ({ ...NOT_RUN, outcome: "failed" }),
+      "the canary test failed before any edit",
     ],
     [
       "cannot start after an edit",
-      (run, index) => (index === 2 ? { ok: false, replayed: false, failed: [] } : run),
-      "after its direct input was edited, the canary test failed in no test",
+      (run, index) => (index === 2 ? NOT_RUN : run),
+      "after its direct input was edited, the canary test did not run to its end",
     ],
     [
-      "fails for another reason than the edit",
+      "names its failure without a record that it ran",
+      (run, index) => (index === 2 ? { ...run, outcome: undefined } : run),
+      "after its direct input was edited, the canary test did not run to its end",
+    ],
+    [
+      "fails without naming a test",
+      (run, index) => (index === 2 ? { ...run, failed: [] } : run),
+      "after its direct input was edited, the canary test failed without the edit in no test",
+    ],
+    [
+      "fails in the test of another input",
       (run, index) => (index === 3 ? { ...run, failed: [failure("direct")] } : run),
-      `after its child input was edited, the canary test failed in ${failure("direct")}`,
+      `after its child input was edited, the canary test failed without the edit in ${failure("direct")}`,
+    ],
+    [
+      "fails because it could not read the edited input",
+      (run, index) => (index === 3 ? { ...run, output: "Error: spawnSync node ENOENT" } : run),
+      `after its child input was edited, the canary test failed without the edit in ${failure("child")}`,
     ],
     [
       "passes in spite of an edit that reran it",
-      (run, index) => (index === 3 ? { ok: true, replayed: false, failed: [] } : run),
+      (run, index) => (index === 3 ? { ...NOT_RUN, outcome: "passed" } : run),
       "after its child input was edited, the canary test passed",
     ],
   ])("proves nothing with a test that %s", ([, after, reason]) =>
@@ -412,73 +433,86 @@ describe("runCacheCanary", () => {
   );
 });
 
-describe("updateCacheAudit", () => {
-  it.effect("starts an audit once, and keeps it as it is without a change", () =>
-    Effect.gen(function* () {
-      const directory = NodePath.join(yield* tempDirectory, "t3-check-changed");
-      yield* TestClock.setTime(NOW);
-      const started = yield* updateCacheAudit(directory);
-      assert.strictEqual(started.since, at(NOW));
-      yield* TestClock.setTime(NOW + 60_000);
-      assert.deepStrictEqual(yield* updateCacheAudit(directory), started);
-      assert.deepStrictEqual(auditIn(directory), started);
-    }).pipe(Effect.scoped),
-  );
+const found = (check: string) => ({ since: YESTERDAY, commit: "fedcba", record: check });
 
+describe("resumeCaching", () => {
   it.live("loses no change of updates that run at once", () =>
     Effect.gen(function* () {
       const directory = yield* tempDirectory;
       const checks = Array.from({ length: 8 }, (_, index) => `${index}.test.ts`);
-      yield* Effect.forEach(
-        checks,
-        (check) =>
-          updateCacheAudit(directory, (audit) => ({
-            ...audit,
-            suspended: {
-              ...audit.suspended,
-              [check]: { since: YESTERDAY, commit: "fedcba", record: check },
-            },
-          })),
-        { concurrency: "unbounded" },
-      );
-      assert.deepStrictEqual(Object.keys(auditIn(directory).suspended).sort(), checks);
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("replaces no audit it cannot read, and says how to recover", () =>
-    Effect.gen(function* () {
-      const directory = yield* tempDirectory;
-      NodeFS.writeFileSync(auditFile(directory), '{"suspended":{"a.test.ts":');
-      const error = yield* updateCacheAudit(directory).pipe(Effect.flip);
-      assert.include(error, "Note the suspended checks it names");
-      assert.include(error, `move ${auditFile(directory)} away`);
-      assert.strictEqual(
-        NodeFS.readFileSync(auditFile(directory), "utf8"),
-        '{"suspended":{"a.test.ts":',
-      );
+      const suspended = Object.fromEntries(checks.map((check) => [check, found(check)]));
+      writeCacheAudit(directory, { epoch: "one", since: YESTERDAY, suspended });
+      yield* Effect.forEach(checks.slice(1), (check) => resumeCaching(directory, [check]), {
+        concurrency: "unbounded",
+      });
+      assert.deepStrictEqual(Object.keys(auditIn(directory).suspended), ["0.test.ts"]);
     }).pipe(Effect.scoped),
   );
 });
 
-describe("resumeCaching", () => {
-  it.effect("lifts no suspension once a comparison found wrong passes during the wipe", () =>
+describe("recoverCacheAudit", () => {
+  const broken = '{"suspended":{"a.test.ts":';
+  const recover = Effect.fn("test.recover")(function* (
+    content: string | undefined,
+    named?: ReadonlyArray<string>,
+  ) {
+    const directory = yield* tempDirectory;
+    if (content !== undefined) NodeFS.writeFileSync(auditFile(directory), content);
+    yield* TestClock.setTime(NOW);
+    const result = yield* Effect.result(recoverCacheAudit(directory, named));
+    return { directory, result, file: auditFile(directory) };
+  });
+
+  it.effect("keeps what a broken file still names suspended, and trusts no earlier pass", () =>
+    Effect.gen(function* () {
+      const content = JSON.stringify({
+        epoch: "one",
+        since: "2026-02-30T00:00:00.000Z",
+        cleanAt: at(NOW),
+        suspended: { "a.test.ts": found("a.test.ts"), "p#typecheck": null },
+      });
+      const { directory, result } = yield* recover(content, ["c.test.ts"]);
+      const audit = auditIn(directory);
+      assert.isTrue(result._tag === "Success");
+      assert.deepStrictEqual(audit, {
+        epoch: audit.epoch,
+        since: at(NOW),
+        suspended: {
+          "a.test.ts": found("a.test.ts"),
+          "c.test.ts": { since: at(NOW), commit: "unknown", record: "c.test.ts" },
+          "p#typecheck": { since: at(NOW), commit: "unknown", record: "p#typecheck" },
+        },
+      });
+      assert.notStrictEqual(audit.epoch, "one");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("replaces a file that tells nothing only once someone names its suspended checks", () =>
+    Effect.gen(function* () {
+      const { file, result } = yield* recover(broken);
+      assert.isTrue(result._tag === "Failure");
+      assert.include(String(result), "does not tell which checks are suspended");
+      assert.strictEqual(NodeFS.readFileSync(file, "utf8"), broken);
+
+      const named = yield* recover(broken, ["a.test.ts"]);
+      assert.deepStrictEqual(Object.keys(auditIn(named.directory).suspended), ["a.test.ts"]);
+      assert.strictEqual(NodeFS.readFileSync(`${named.file}.unreadable`, "utf8"), broken);
+      const none = yield* recover(broken, []);
+      assert.deepStrictEqual(auditIn(none.directory).suspended, {});
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("replaces no audit it can read, nor one that is not there", () =>
     Effect.gen(function* () {
       const directory = yield* tempDirectory;
-      const suspended = {
-        "a.test.ts": { since: YESTERDAY, commit: "fedcba", record: "a.test.ts" },
-      };
-      const audit = { epoch: "one", since: YESTERDAY, suspended };
-      writeCacheAudit(directory, audit);
-      const comparison = Effect.sync(() => writeCacheAudit(directory, { ...audit, epoch: "two" }));
-      const error = yield* resumeCaching(
-        directory,
-        ["a.test.ts"],
-        comparison.pipe(Effect.as([])),
-      ).pipe(Effect.flip);
-      assert.include(error, "a comparison found wrong passes meanwhile");
-      assert.deepStrictEqual(auditIn(directory), { ...audit, epoch: "two" });
-      yield* resumeCaching(directory, ["a.test.ts"], Effect.succeed([]));
-      assert.deepStrictEqual(auditIn(directory).suspended, {});
+      startCacheAudit(directory, YESTERDAY);
+      const before = auditIn(directory);
+      const error = yield* recoverCacheAudit(directory, []).pipe(Effect.flip);
+      assert.include(error, "nothing to recover");
+      assert.deepStrictEqual(auditIn(directory), before);
+      const { result, file } = yield* recover(undefined, []);
+      assert.include(String(result), "nothing to recover");
+      assert.isFalse(NodeFS.existsSync(file));
     }).pipe(Effect.scoped),
   );
 });

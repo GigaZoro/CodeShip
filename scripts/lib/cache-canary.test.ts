@@ -30,6 +30,7 @@ const read = {
 describe(CANARY_SUITE, () => {
   it.each(CANARY_CHANNELS)(canaryTitle("%s"), (channel) => {
     const file = NodePath.join(import.meta.dirname, "../..", CANARY_DIRECTORY, `${channel}.txt`);
-    expect(read[channel](file)).not.toBe("fail");
+    // The comparison looks for what it wrote in this failure, which proves that the test read it.
+    expect(read[channel](file)).not.toMatch(/^fail/);
   });
 });

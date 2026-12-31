@@ -9,7 +9,7 @@ const {
   alternateObjectDirectory,
   checkedTests,
   expireFailedTrees,
-  forgetPasses,
+  passEpoch,
   recordPass,
   requirePass,
   retainFailedTree,
@@ -17,11 +17,14 @@ const {
   workingTree,
 } = require("./check-changed-receipt.cjs");
 const { LEASE_REF, TURN_ENV } = require("./landing-turn.cjs");
+const { auditDirectory, writeCacheAudit } = require("../../scripts/lib/cache-audit.ts");
 const { tryAcquire } = require("./landing-turn.api.testkit.cjs");
 
 const repoRoot = path.resolve(__dirname, "../..");
 const FIRST_NOTE = "## 2026-11-14 — First\n\n- First.\n";
 const SECOND_NOTE = "## 2026-11-15 — Second\n\n- Second.\n";
+// What a check that replayed no cached pass records.
+const UNCACHED = { epoch: null };
 
 // The receipt module and the hook run git themselves, apart from the caller's: a hook exports GIT_DIR and
 // GIT_INDEX_FILE, and a runner may have no identity. Git for Windows opens /dev/null, not os.devNull (\\.\nul).
@@ -68,6 +71,7 @@ const fixture = (root, separateHolder = false) => {
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/windows-check.cjs",
     "scripts/lib/windows-stall.ts",
+    "scripts/lib/cache-audit.ts",
     ".github/scripts/desktop-package-changes.cjs",
     ".github/scripts/lease-queue.cjs",
     ".github/scripts/bounded-git.cjs",
@@ -152,7 +156,7 @@ test("AB#18406: the real pre-push hook retries a failed lease listing and holder
     const { work, git, write, commit, base, objects } = fixture(root, true);
     write("docs/release-notes.d/2026-11-15-second.md", SECOND_NOTE);
     const head = commit("docs/release-notes.d");
-    recordPass(work, workingTree(work, objects), base);
+    recordPass(work, workingTree(work, objects), base, UNCACHED);
     const turn = git("ls-remote", "origin", LEASE_REF).split("\t")[0];
     const input = path.join(root, "updates");
     fs.writeFileSync(
@@ -198,7 +202,7 @@ test("main refuses a push until check:changed passed for the exact tree it pushe
     assert.match(spelled.stderr, /check:changed` has not passed/);
 
     // The pass covered helper.txt while it was untracked, so it does not describe a commit without it.
-    recordPass(work, workingTree(work, objects), base);
+    recordPass(work, workingTree(work, objects), base, UNCACHED);
     assert.notEqual(pushGivingBack().status, 0);
 
     commit("helper.txt");
@@ -307,12 +311,12 @@ test("a pass covers the push only when it compared against the commit main is at
     const tree = git("rev-parse", "HEAD^{tree}");
 
     // `vp run check:changed HEAD` on a clean tree sees no changes and still passes.
-    recordPass(work, tree, head);
+    recordPass(work, tree, head, UNCACHED);
     // Against an older main the diff misses app.txt: main changed it and this commit changes it back.
-    recordPass(work, tree, base);
+    recordPass(work, tree, base, UNCACHED);
     assert.throws(() => requirePass(work, head, main), /not main's current commit/);
 
-    recordPass(work, tree, main);
+    recordPass(work, tree, main, UNCACHED);
     requirePass(work, head, main);
   }));
 
@@ -326,11 +330,11 @@ test("a pass keeps the test files it ran for its own commit and base, the latest
     const second = { passed: ["研究.test.ts"], skipped: [] };
 
     assert.equal(checkedTests(work, head, base), undefined);
-    recordPass(work, tree, base, { commit: head, ...first });
+    recordPass(work, tree, base, { ...UNCACHED, commit: head, ...first });
     assert.deepEqual(checkedTests(work, head, base), first);
     assert.equal(checkedTests(work, head, head), undefined);
     assert.equal(checkedTests(work, base, base), undefined);
-    recordPass(work, tree, base, { commit: head, ...second });
+    recordPass(work, tree, base, { ...UNCACHED, commit: head, ...second });
     assert.deepEqual(checkedTests(work, head, base), second);
     requirePass(work, head, base);
     // Another commit with the same files: one push gate answer for both, and only its own test files.
@@ -338,13 +342,13 @@ test("a pass keeps the test files it ran for its own commit and base, the latest
     const twin = git("rev-parse", "HEAD");
     assert.equal(git("rev-parse", "HEAD^{tree}"), tree);
     assert.equal(checkedTests(work, twin, base), undefined);
-    recordPass(work, tree, base, { commit: twin, ...first });
+    recordPass(work, tree, base, { ...UNCACHED, commit: twin, ...first });
     assert.deepEqual(checkedTests(work, twin, base), first);
     assert.equal(checkedTests(work, head, base), undefined);
     requirePass(work, head, base);
     requirePass(work, twin, base);
-    // An older check:changed records its pass without them.
-    recordPass(work, tree, base);
+    // One with no test step.
+    recordPass(work, tree, base, UNCACHED);
     assert.equal(checkedTests(work, head, base), undefined);
     requirePass(work, head, base);
   }));
@@ -357,9 +361,9 @@ test("covers refuses a commit no pass of its tree against its own base covers, n
     const tree = git("rev-parse", "HEAD^{tree}");
     const unchecked = covers(work, head);
     // `vp run check:changed HEAD` on a clean tree compares the commit with itself, so it checks nothing.
-    recordPass(work, tree, head);
+    recordPass(work, tree, head, UNCACHED);
     const itself = covers(work, head);
-    recordPass(work, tree, base);
+    recordPass(work, tree, base, UNCACHED);
     write("app.txt", "three\n");
     const after = covers(work, commit("app.txt"));
 
@@ -369,7 +373,7 @@ test("covers refuses a commit no pass of its tree against its own base covers, n
     );
     assert.match(
       unchecked.stderr,
-      /^`vp run check:changed` has not passed for [0-9a-f]{12}'s tree\. Run `vp run check:changed`/,
+      /^`vp run check:changed` has not passed for [0-9a-f]{12}'s tree, or replayed cached passes that a comparison found wrong since\. Run `vp run check:changed`/,
     );
     assert.match(
       itself.stderr,
@@ -386,7 +390,7 @@ test("covers accepts a pass against the commit's merge-base with a remote's main
     const { work, git, write, commit, base } = fixture(root);
     write("app.txt", "two\n");
     const head = commit("app.txt");
-    recordPass(work, git("rev-parse", "HEAD^{tree}"), base);
+    recordPass(work, git("rev-parse", "HEAD^{tree}"), base, UNCACHED);
     const checked = covers(work, head);
     git(
       "update-ref",
@@ -528,15 +532,59 @@ test("a failed tree goes after 14 days, and the oldest go beyond 200", () =>
     assert.ok(!refs().includes(recent));
   }));
 
-test("main refuses every tree whose pass was forgotten", () =>
+test("AB#22785: every reader takes a pass that replayed cached ones only while the cache audit is in its epoch", () =>
   withRoot((root) => {
-    const { work, base, git, objects } = fixture(root);
-    forgetPasses(work);
-    recordPass(work, workingTree(work, objects), base);
-    const head = git("rev-parse", "HEAD");
-    requirePass(work, head, base);
-    forgetPasses(work);
-    assert.throws(() => requirePass(work, head, base), /has not passed/);
+    const { work, base, git, write, commit, pushGivingBack } = fixture(root);
+    write("docs/release-notes.d/2026-11-15-second.md", SECOND_NOTE);
+    const head = commit("docs/release-notes.d");
+    const tree = git("rev-parse", "HEAD^{tree}");
+    const audit = auditDirectory(path.join(work, ".git"));
+    const enter = (epoch) =>
+      writeCacheAudit(audit, { epoch, since: "2026-12-31T00:00:00.000Z", suspended: {} });
+    const tests = { passed: ["a.test.ts"], skipped: [] };
+    const record = (epoch) => recordPass(work, tree, base, { epoch, commit: head, ...tests });
+    const answers = () => ({
+      epoch: passEpoch(work, tree, base),
+      tests: checkedTests(work, head, base),
+      covers: covers(work, head).status,
+      gate: (() => {
+        try {
+          requirePass(work, head, base);
+          return "open";
+        } catch (error) {
+          return error.message;
+        }
+      })(),
+    });
+    const refused = {
+      epoch: undefined,
+      tests: undefined,
+      covers: 1,
+      gate: `Push to main refused: \`vp run check:changed\` has not passed for ${head.slice(0, 12)}'s tree, or replayed cached passes that a comparison found wrong since. Run it in this checkout with that commit checked out and nothing else uncommitted or untracked, then push again.`,
+    };
+
+    // A clone without an audit vouches for no replayed pass.
+    record("one");
+    assert.deepEqual(answers(), refused);
+    enter("one");
+    assert.deepEqual(answers(), { epoch: "one", tests, covers: 0, gate: "open" });
+    enter("two");
+    assert.deepEqual(answers(), refused);
+    assert.match(pushGivingBack().stderr, /found wrong since/);
+    // A check that started before the comparison and records its pass after it.
+    record("one");
+    assert.deepEqual(answers(), refused);
+    fs.writeFileSync(path.join(audit, "cache-audit.json"), "{");
+    record("two");
+    assert.deepEqual(answers(), refused);
+    // One that replayed nothing owes nothing to the audit.
+    record(null);
+    assert.deepEqual(answers(), { epoch: null, tests, covers: 0, gate: "open" });
+    // One without an epoch is by a check:changed from before there was any, and half a file proves nothing.
+    for (const text of ["", JSON.stringify({ commit: head, ...tests }), "{"]) {
+      fs.writeFileSync(path.join(audit, "passed", `${tree}.${base}`), text);
+      assert.deepEqual(answers(), refused, text);
+    }
   }));
 
 test("expired trees go without a new failure, and one that failed again meanwhile stays", (t) =>

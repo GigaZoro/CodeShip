@@ -520,7 +520,7 @@ async function workstationReview(t, scenario = "") {
     path.join(root, "remote-bin", "vp"),
     `#!/bin/sh
 if [ "$1 $2" = "run check:changed" ]; then
-  exec node -e 'require("./.github/scripts/check-changed-receipt.cjs").recordPass(process.cwd(), ...process.argv.slice(1))' "$(git rev-parse HEAD^{tree})" "$3"
+  exec node -e 'require("./.github/scripts/check-changed-receipt.cjs").recordPass(process.cwd(), ...process.argv.slice(1), { epoch: null })' "$(git rev-parse HEAD^{tree})" "$3"
 fi
 `,
   );

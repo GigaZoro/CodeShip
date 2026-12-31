@@ -8,20 +8,12 @@ import * as NodeURL from "node:url";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import {
-  CHECKOUT_CACHE,
-  copyCache,
-  recordedGroups,
-  replayedChecks,
-  wipeRecords,
-} from "./cache-records.ts";
+import { checkoutCache, copyCache, recordedGroups, replayedChecks } from "./cache-records.ts";
 import { EDITED_TEST, TEST_GROUP_RUNNER } from "./cached-tests.ts";
 import {
   cachedOutputs,
   commandKey,
   createViteCacheDb,
-  readViteCacheDb,
-  taskFingerprint,
   testGroupKey,
   tracedTempDir,
 } from "./vite-task-cache.testkit.ts";
@@ -149,170 +141,69 @@ describe("replayedChecks", () => {
   );
 });
 
-describe("wipeRecords", () => {
-  it.effect("removes a test file's passes from every install's cache, and no other pass", () =>
-    Effect.gen(function* () {
-      const directory = yield* tempDirectory;
-      const wrong = "packages/a/src/wrong.test.ts";
-      const other = "packages/a/src/b.test.ts";
-      const files = ["one.0", "one.1", "two.0"].map((partition) =>
-        createViteCacheDb(NodePath.join(directory, "tests", partition), "v23", [
-          { task: "alone", key: testGroupKey([wrong], "packages/a"), value: "alone" },
-          { task: "grouped", key: testGroupKey([other, wrong], "packages/a"), value: "grouped" },
-          { task: "nested", key: testGroupKey([`apps/web/${wrong}`], "apps/web"), value: "nested" },
-          { task: "other", key: testGroupKey([other], "packages/a"), value: "other" },
-          { task: "unknown", key: "a key of another kind", value: "unknown" },
-        ]),
-      );
-      assert.deepStrictEqual(yield* wipeRecords(directory, [], [wrong]), []);
-      for (const file of files) {
-        assert.deepStrictEqual(cachedOutputs(file), ["nested", "other"]);
-        assert.deepStrictEqual(
-          readViteCacheDb(file).fingerprints.map(({ task }) => task),
-          ["nested", "other"],
-        );
-      }
-    }).pipe(Effect.scoped),
-  );
-
+describe("checkoutCache", () => {
   it.effect(
-    "removes a task's passes from every checkout's cache, and none of a like-named one",
+    "holds the passes of one epoch, which a copy still replays and another epoch does not",
     () =>
       Effect.gen(function* () {
-        const directory = yield* tempDirectory;
-        const checkouts = ["main", "worktree", "never installed"].map((name) =>
-          NodePath.join(directory, name),
-        );
-        const pass = (task: string, packageDirectory: string, env = "") => ({
-          task: taskFingerprint(task, packageDirectory),
-          key: commandKey(packageDirectory, task, [], env),
-          value: `${packageDirectory}#${task}`,
-        });
-        const { task: _, ...earlier } = pass("typecheck", "packages/acp", "earlier");
-        const { task: __, ...earlierOther } = pass("typecheck", "packages/acp-registry", "earlier");
-        const files = checkouts
-          .slice(0, 2)
-          .map((checkout) =>
-            createViteCacheDb(NodePath.join(checkout, CHECKOUT_CACHE), "v23", [
-              pass("typecheck", "packages/acp"),
-              { ...earlier, value: "earlier" },
-              pass("typecheck", "packages/acp-registry"),
-              { ...earlierOther, value: "earlier registry" },
-              pass("build", "packages/acp"),
-              pass("licenses:check", ""),
-              pass("knip:check", ""),
-              { key: "a key of another kind", value: "unknown" },
-            ]),
+        const checkout = NodeFS.realpathSync(yield* tempDirectoryIn(tracedTempDir()));
+        const write = (file: string, content: object | string) => {
+          const target = NodePath.join(checkout, file);
+          NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
+          NodeFS.writeFileSync(
+            target,
+            typeof content === "string" ? content : JSON.stringify(content),
           );
-        assert.deepStrictEqual(
-          yield* wipeRecords(directory, checkouts, ["packages/acp#typecheck"]),
-          [],
-        );
-        const left = [
-          "packages/acp-registry#typecheck",
-          "earlier registry",
-          "packages/acp#build",
-          "#licenses:check",
-          "#knip:check",
-        ];
-        for (const file of files) assert.deepStrictEqual(cachedOutputs(file), left);
-        yield* wipeRecords(directory, checkouts, ["licenses:check"]);
-        for (const file of files) {
-          assert.deepStrictEqual(
-            cachedOutputs(file),
-            left.filter((value) => value !== "#licenses:check"),
-          );
+        };
+        const packages = ["acp", "acp-registry"];
+        write("pnpm-workspace.yaml", 'packages: ["packages/*"]\n');
+        write("package.json", { name: "root", scripts: { "licenses:check": "node check.mjs" } });
+        write("check.mjs", "");
+        for (const name of packages) {
+          write(`packages/${name}/package.json`, {
+            name,
+            scripts: { typecheck: "node check.mjs" },
+          });
+          write(`packages/${name}/check.mjs`, "");
         }
+        const vp = (cache: string, ...args: Array<string>) =>
+          NodeChildProcess.execFileSync(
+            process.execPath,
+            [
+              NodeURL.fileURLToPath(import.meta.resolve("vite-plus/bin")),
+              "run",
+              "--cache",
+              ...args,
+            ],
+            {
+              cwd: checkout,
+              encoding: "utf8",
+              env: { ...process.env, VP_REMOTE_CACHE: "off", VITE_CACHE_PATH: cache },
+              stdio: ["ignore", "pipe", "pipe"],
+              timeout: 120_000,
+            },
+          );
+        const plans = [
+          [...packages.flatMap((name) => ["--filter", name]), "typecheck"],
+          ["licenses:check"],
+        ];
+        const replayed = (cache: string) =>
+          Effect.forEach(plans, (args) =>
+            replayedChecks(vp(cache, "--dry-run", "--json", ...args)),
+          ).pipe(Effect.map((checks) => checks.flat()));
+        const cache = checkoutCache(checkout, "one");
+        for (const args of plans) vp(cache, ...args);
+        const everything = [
+          "packages/acp#typecheck",
+          "packages/acp-registry#typecheck",
+          "licenses:check",
+        ];
+        assert.sameMembers(yield* replayed(cache), everything);
+        assert.deepStrictEqual(yield* replayed(checkoutCache(checkout, "two")), []);
+
+        const copy = NodePath.join(checkout, "copy");
+        yield* copyCache(cache, copy);
+        assert.sameMembers(yield* replayed(copy), everything);
       }).pipe(Effect.scoped),
-  );
-
-  it.effect("removes only the named tasks from a cache that Vite+ wrote", () =>
-    Effect.gen(function* () {
-      const checkout = NodeFS.realpathSync(yield* tempDirectoryIn(tracedTempDir()));
-      const write = (file: string, content: object | string) => {
-        const target = NodePath.join(checkout, file);
-        NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
-        NodeFS.writeFileSync(
-          target,
-          typeof content === "string" ? content : JSON.stringify(content),
-        );
-      };
-      const packages = ["acp", "acp-registry"];
-      write("pnpm-workspace.yaml", 'packages: ["packages/*"]\n');
-      write("package.json", { name: "root", scripts: { "licenses:check": "node check.mjs" } });
-      write("check.mjs", "");
-      for (const name of packages) {
-        write(`packages/${name}/package.json`, { name, scripts: { typecheck: "node check.mjs" } });
-        write(`packages/${name}/check.mjs`, "");
-      }
-      const vp = (...args: Array<string>) =>
-        NodeChildProcess.execFileSync(
-          process.execPath,
-          [NodeURL.fileURLToPath(import.meta.resolve("vite-plus/bin")), "run", ...args],
-          {
-            cwd: checkout,
-            encoding: "utf8",
-            env: { ...process.env, VP_REMOTE_CACHE: "off", VITE_CACHE_PATH: undefined },
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: 120_000,
-          },
-        );
-      const typechecks = [
-        "--cache",
-        ...packages.flatMap((name) => ["--filter", name]),
-        "typecheck",
-      ];
-      const licenses = ["--cache", "licenses:check"];
-      const replayed = Effect.fnUntraced(function* () {
-        const plans = [typechecks, licenses].map((args) => vp("--dry-run", "--json", ...args));
-        return (yield* Effect.forEach(plans, replayedChecks)).flat();
-      });
-      vp(...typechecks);
-      vp(...licenses);
-      assert.sameMembers(yield* replayed(), [
-        "packages/acp#typecheck",
-        "packages/acp-registry#typecheck",
-        "licenses:check",
-      ]);
-
-      const wipe = (check: string) =>
-        wipeRecords(NodePath.join(checkout, "none"), [checkout], [check]);
-      assert.deepStrictEqual(yield* wipe("packages/acp#typecheck"), []);
-      assert.sameMembers(yield* replayed(), ["packages/acp-registry#typecheck", "licenses:check"]);
-      assert.deepStrictEqual(yield* wipe("licenses:check"), []);
-      assert.deepStrictEqual(yield* replayed(), ["packages/acp-registry#typecheck"]);
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("removes every pass from every cache", () =>
-    Effect.gen(function* () {
-      const directory = yield* tempDirectory;
-      const checkout = NodePath.join(directory, "main");
-      const files = [
-        NodePath.join(directory, "tests", "one.0"),
-        NodePath.join(directory, "tests", "two.0"),
-        NodePath.join(checkout, CHECKOUT_CACHE),
-      ].flatMap((cache) =>
-        ["v22", "v23"].map((version) =>
-          createViteCacheDb(cache, version, [{ task: "t", key: "k", value: "pass" }]),
-        ),
-      );
-      assert.deepStrictEqual(yield* wipeRecords(directory, [checkout], "all"), []);
-      for (const file of files) {
-        assert.deepStrictEqual(readViteCacheDb(file), { entries: [], fingerprints: [] });
-      }
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("answers each cache it could not remove a pass from", () =>
-    Effect.gen(function* () {
-      const directory = yield* tempDirectory;
-      const version = NodePath.join(directory, "tests", "one.0", "v23");
-      NodeFS.mkdirSync(version, { recursive: true });
-      NodeFS.writeFileSync(NodePath.join(version, "cache.db"), "not a database".repeat(99));
-      const [failure, ...rest] = yield* wipeRecords(directory, [], ["a.test.ts"]);
-      assert.include(failure, version);
-      assert.deepStrictEqual(rest, []);
-    }).pipe(Effect.scoped),
   );
 });

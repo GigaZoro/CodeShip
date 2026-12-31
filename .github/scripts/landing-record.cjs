@@ -4,6 +4,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
+const { auditDirectory, passCounts } = require("../../scripts/lib/cache-audit.ts");
 
 // 2: every failed landing names `failedStep`, and a gate wait that took no time records 0 instead of nothing.
 const SCHEMA = 2;
@@ -490,11 +491,11 @@ const passFile = (gitDir, tree, base, check) =>
   );
 
 /**
- * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. `check` names one other than
- * check:changed ("windows"). Only landings write these, so a note means the check read a private checkout, which a
- * `vp run check:changed` in a worktree does not. It never throws: without the note the next landing checks again.
+ * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. Only landings write these,
+ * since they check a private checkout. `check` names one other than check:changed, and `epoch` the cache audit's one
+ * whose passes it may have replayed, or null. It never throws: without the note the next landing checks again.
  */
-function recordLandingPass(gitDir, tree, base, check) {
+function recordLandingPass(gitDir, tree, base, { check, epoch }) {
   try {
     const file = passFile(gitDir(), tree, base, check);
     const folder = path.dirname(file);
@@ -504,17 +505,27 @@ function recordLandingPass(gitDir, tree, base, check) {
       const stat = fs.statSync(old, { throwIfNoEntry: false });
       if (stat && Date.now() - stat.mtimeMs > PASS_TTL_MS) fs.rmSync(old, { force: true });
     }
-    fs.writeFileSync(file, "");
+    // Written then renamed, so a reader never finds half of it.
+    const temp = `${file}.${process.pid}`;
+    fs.writeFileSync(temp, JSON.stringify({ epoch }));
+    fs.renameSync(temp, file);
   } catch (error) {
     warn("note the check's pass", error);
   }
 }
 
-/** Whether a landing's check passed for `tree` against `base` within the last day. */
+/**
+ * Whether a landing's check passed for `tree` against `base` within the last day, on cached passes no comparison has
+ * found wrong since.
+ */
 function landingPassed(gitDir, tree, base, check) {
   try {
-    const stat = fs.statSync(passFile(gitDir(), tree, base, check), { throwIfNoEntry: false });
-    return stat !== undefined && Date.now() - stat.mtimeMs <= PASS_TTL_MS;
+    const file = passFile(gitDir(), tree, base, check);
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat === undefined || Date.now() - stat.mtimeMs > PASS_TTL_MS) return false;
+    const text = fs.readFileSync(file, "utf8");
+    // An empty note names no epoch.
+    return text !== "" && passCounts(auditDirectory(gitDir()), JSON.parse(text).epoch);
   } catch (error) {
     warn("read the earlier passes", error);
     return false;

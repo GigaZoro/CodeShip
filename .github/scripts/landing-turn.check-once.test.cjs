@@ -1,7 +1,10 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const fs = require("node:fs");
+const path = require("node:path");
 
+const { auditDirectory, newAudit, writeCacheAudit } = require("../../scripts/lib/cache-audit.ts");
+const { recordPass } = require("./check-changed-receipt.cjs");
 const { land } = require("./landing-turn.api.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -10,11 +13,13 @@ const PASSED = { status: "passed", url: null };
 const UNANSWERED = { status: "none", url: null, reason: "skipped" };
 const REJECTED = { status: "failed", url: null, failures: [] };
 
-/** A check that always passes and lists what it was asked to check, as `<tree> <base>`. */
-function listingCheck(git, onCheck = () => {}) {
+/** A check that always passes, records that as check:changed does, and lists what it was asked to check, as `<tree> <base>`. */
+function listingCheck(git, onCheck = () => {}, epoch = null) {
   const checked = [];
   const check = (turn, base, _budget, directory) => {
-    checked.push(`${git(directory, "rev-parse", "HEAD^{tree}")} ${base}`);
+    const tree = git(directory, "rev-parse", "HEAD^{tree}");
+    checked.push(`${tree} ${base}`);
+    recordPass(directory, tree, base, { epoch });
     onCheck(turn, checked.length);
     return true;
   };
@@ -105,12 +110,13 @@ test("AB#15348: Windows is asked once for the same code against the same main, a
     const lander = clone("lander");
     const mover = clone("mover");
     commit(lander, "lander.txt");
+    const { check } = listingCheck(git);
     const windowsBases = [];
     const landing = ({ finalized, onWindows = () => {} }) =>
       land({
         cwd: lander,
         remote: "origin",
-        check: () => true,
+        check,
         windowsCheck: async ({ base }) => {
           windowsBases.push(base);
           onWindows();
@@ -193,3 +199,32 @@ test("AB#9668: a changed candidate and a failed check are checked again", async 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const [found, epoch, rerun] of [
+  ["wrong cached passes", "one", true],
+  ["wrong passes, of which this check replayed none", null, false],
+]) {
+  test(`a landing's pass counts for the next one ${rerun ? "only until" : "even after"} a comparison found ${found}`, async () => {
+    const { root, git, clone, commit } = setup();
+    try {
+      const lander = clone("lander");
+      commit(lander, "lander.txt");
+      const directory = auditDirectory(path.join(lander, ".git"));
+      const audit = newAudit("2026-12-31T12:00:00.000Z");
+      writeCacheAudit(directory, { ...audit, epoch: "one" });
+      const { check, checked } = listingCheck(git, undefined, epoch);
+      const landing = (windows) =>
+        landAfterLocalCheck({ cwd: lander, remote: "origin" }, check, windows);
+
+      assert.equal((await landing(REJECTED)).status, "windows-check-failed");
+      assert.equal((await landing(REJECTED)).status, "windows-check-failed");
+      assert.equal(checked.length, 1);
+      writeCacheAudit(directory, { ...audit, epoch: "two" });
+      assert.equal((await landing(REJECTED)).status, "windows-check-failed");
+
+      assert.equal(checked.length, rerun ? 2 : 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

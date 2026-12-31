@@ -1,6 +1,6 @@
 // What the daily uncached comparison (`vp run cache:audit`) found, and whether check:changed may replay cached passes.
 // Node built-ins only: the scheduler's run condition (scripts/cache-audit.ts) reads this without an install.
-// @effect-diagnostics nodeBuiltinImport:off
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -38,7 +38,10 @@ export interface AuditRun {
 
 /** Every time is an ISO string. */
 export interface CacheAudit {
-  /** Changes whenever recorded passes turn out wrong, so that nothing recorded or begun under an earlier one counts. */
+  /**
+   * Changes whenever recorded passes turn out wrong. Every store of passes is named or marked by the epoch it was
+   * filled in, so that this one write retires them all, whatever else still writes to one.
+   */
   readonly epoch: string;
   /** When this clone started to expect comparisons, from which the silence of one that never had any counts. */
   readonly since: string;
@@ -57,6 +60,10 @@ export interface RecordedAudit {
   readonly unreadable?: string;
 }
 
+/** Where a clone, by its shared Git folder, keeps its audit and what its checks record. */
+export const auditDirectory = (gitDirectory: string) =>
+  NodePath.join(gitDirectory, "t3-check-changed");
+
 export const auditFile = (directory: string) => NodePath.join(directory, "cache-audit.json");
 
 export const newAudit = (since: string): CacheAudit => ({
@@ -68,7 +75,12 @@ export const newAudit = (since: string): CacheAudit => ({
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const isTime = (value: unknown) => typeof value === "string" && !Number.isNaN(Date.parse(value));
+/** Only a time as this file writes it: `Date.parse` also reads one no calendar has, such as February 30, as another day. */
+function isTime(value: unknown) {
+  if (typeof value !== "string") return false;
+  const time = Date.parse(value);
+  return !Number.isNaN(time) && new Date(time).toISOString() === value;
+}
 
 const isFinding = (value: unknown): value is Record<string, unknown> =>
   isRecord(value) && isTime(value.since) && typeof value.commit === "string";
@@ -82,17 +94,22 @@ const isRun = (value: unknown) =>
   Array.isArray(value.notes) &&
   value.notes.every((note) => typeof note === "string");
 
+const isSuspension = (value: unknown): value is Suspension =>
+  isFinding(value) && typeof value.record === "string";
+
+/** It names folders, some of which are removed once it changed. */
+const EPOCH = /^[\w-]+$/;
+
 const isAudit = (value: unknown): value is CacheAudit =>
   isRecord(value) &&
   typeof value.epoch === "string" &&
+  EPOCH.test(value.epoch) &&
   isTime(value.since) &&
   (value.cleanAt === undefined || isTime(value.cleanAt)) &&
   (value.lastRun === undefined || isRun(value.lastRun)) &&
   (value.distrusted === undefined || isFinding(value.distrusted)) &&
   isRecord(value.suspended) &&
-  Object.values(value.suspended).every(
-    (suspension) => isFinding(suspension) && typeof suspension.record === "string",
-  );
+  Object.values(value.suspended).every(isSuspension);
 
 export function readCacheAudit(directory: string): RecordedAudit {
   let text: string;
@@ -111,14 +128,79 @@ export function readCacheAudit(directory: string): RecordedAudit {
   return { unreadable: `${auditFile(directory)} holds no audit` };
 }
 
-/** Replaces the recorded audit. Only `updateCacheAudit` (compare-cached-passes.ts) may, which holds the lock for it. */
-export function writeCacheAudit(directory: string, audit: CacheAudit) {
+/** Writes the audit beside its place first, so that a check which starts now never reads half of it. */
+function writeBeside(directory: string, audit: CacheAudit) {
   NodeFS.mkdirSync(directory, { recursive: true });
-  // Written then renamed, so a check that starts now never reads half of it.
   const temp = `${auditFile(directory)}.${process.pid}`;
   NodeFS.writeFileSync(temp, `${JSON.stringify(audit, undefined, 2)}\n`);
-  NodeFS.renameSync(temp, auditFile(directory));
+  return temp;
 }
+
+/** Replaces the recorded audit. Only compare-cached-passes.ts may, which holds the lock for it. */
+export const writeCacheAudit = (directory: string, audit: CacheAudit) =>
+  NodeFS.renameSync(writeBeside(directory, audit), auditFile(directory));
+
+/**
+ * Starts to expect comparisons in a clone that has no audit yet, so that their silence counts from its first check
+ * on, whatever stops the comparison itself. Never replaces an audit, not even one started at the same moment.
+ */
+export function startCacheAudit(directory: string, now: string) {
+  if (NodeFS.existsSync(auditFile(directory))) return;
+  const temp = writeBeside(directory, newAudit(now));
+  try {
+    NodeFS.linkSync(temp, auditFile(directory));
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+  } finally {
+    NodeFS.rmSync(temp, { force: true });
+  }
+}
+
+/** The checks an audit file names as suspended, whatever else in it is broken; undefined where that part is too. */
+function namedSuspensions(text: string, now: string): CacheAudit["suspended"] | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // A file cut short, or no JSON at all, tells no more than JSON without that part.
+    return undefined;
+  }
+  if (!isRecord(value) || !isRecord(value.suspended)) return undefined;
+  return Object.fromEntries(
+    Object.entries(value.suspended).map(([check, suspension]) => [
+      check,
+      isSuspension(suspension) ? suspension : foundUnreadable(check, now),
+    ]),
+  );
+}
+
+const foundUnreadable = (check: string, now: string): Suspension => ({
+  since: now,
+  commit: "unknown",
+  record: check,
+});
+
+/**
+ * What takes the place of an audit file that cannot be read: it trusts no earlier pass and keeps suspended what the
+ * file still names and what the caller does. Undefined when the file does not tell and `named` is undefined too.
+ */
+export function rebuildAudit(
+  text: string | undefined,
+  named: ReadonlyArray<string> | undefined,
+  now: string,
+): CacheAudit | undefined {
+  const kept = text === undefined ? undefined : namedSuspensions(text, now);
+  if (kept === undefined && named === undefined) return undefined;
+  const added = (named ?? []).map((check) => [check, foundUnreadable(check, now)] as const);
+  return { ...newAudit(now), suspended: { ...Object.fromEntries(added), ...kept } };
+}
+
+/**
+ * Whether a pass recorded under this epoch still counts. One recorded under `null` replayed nothing, so no later
+ * finding reaches it. A record without an epoch, or one whose clone's audit cannot be read, proves nothing.
+ */
+export const passCounts = (directory: string, epoch: unknown) =>
+  epoch === null || (typeof epoch === "string" && readCacheAudit(directory).audit?.epoch === epoch);
 
 const hours = (ms: number) => `${Math.floor(ms / HOUR)}h`;
 
@@ -188,11 +270,33 @@ export const claimName = (claim: CachedClaim) =>
 
 const checksOf = (claim: CachedClaim) => (claim.kind === "tests" ? claim.files : [claim.check]);
 
+/**
+ * Splits passes to run again into runs no test file is in twice. A failure names its file and not the group it ran
+ * in, so in one run of two groups that share a file each would be charged with the other's failure.
+ */
+export function disjointRuns(claims: ReadonlyArray<CachedClaim>) {
+  const runs: Array<{ readonly claims: Array<CachedClaim>; readonly checks: Set<string> }> = [];
+  for (const claim of claims) {
+    const checks = checksOf(claim);
+    let run = runs.find((candidate) => !checks.some((check) => candidate.checks.has(check)));
+    if (run === undefined) {
+      run = { claims: [], checks: new Set() };
+      runs.push(run);
+    }
+    run.claims.push(claim);
+    for (const check of checks) run.checks.add(check);
+  }
+  return runs.map((run) => run.claims);
+}
+
 /** What one uncached test group or task came to. */
 export interface UncachedResult {
   /** The group's files in their order, or the task. */
   readonly checks: ReadonlyArray<string>;
-  /** Unsettled unless it ran to its own end: one that never started, or was stopped, says nothing about its checks. */
+  /**
+   * Unsettled unless the task runner's own summary says that it ran and how it ended: an exit code alone also comes
+   * from one that never started or was stopped, which says nothing about its checks.
+   */
   readonly outcome: "passed" | "failed" | "unsettled";
   /** The checks its failures name. A group can fail without naming any. */
   readonly failing: ReadonlyArray<string>;

@@ -49,7 +49,7 @@ function leaseFixture() {
     return passFor(dir);
   };
   const passFor = (dir) => {
-    recordPass(dir, git(dir, "rev-parse", "HEAD^{tree}"), originMain());
+    recordPass(dir, git(dir, "rev-parse", "HEAD^{tree}"), originMain(), { epoch: null });
     return git(dir, "rev-parse", "HEAD");
   };
   const push = (dir, head) => pushChecked({ cwd: dir, remote: "origin", head });

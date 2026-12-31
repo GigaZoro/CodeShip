@@ -1,14 +1,23 @@
 // Answers for the scheduled comparison of cached passes with uncached runs (automations/cache-audit.md).
-// `due` is its run condition and starts in a checkout that may have no install, so only `resume` loads packages.
+// `due` is its run condition and starts in a checkout that may have no install, so only the commands that change an
+// audit load packages.
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalConsole:off
 import * as NodeChildProcess from "node:child_process";
-import * as NodePath from "node:path";
 
 import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-limits.cjs";
-import { auditDue, cacheTrust, readCacheAudit } from "./lib/cache-audit.ts";
+import {
+  auditDirectory,
+  auditDue,
+  cacheTrust,
+  readCacheAudit,
+  startCacheAudit,
+} from "./lib/cache-audit.ts";
 import { parseCommandLine } from "./lib/command-line.ts";
 
-const USAGE = "Usage: node scripts/cache-audit.ts due | status | resume <check>...";
+const USAGE =
+  "Usage: node scripts/cache-audit.ts due | status | resume <check>... | recover [none | <check>...]";
+/** What `recover` takes when no check was suspended. */
+const NONE = "none";
 /** Tells CodeShip's scheduler to skip this run. */
 const SKIP_EXIT_CODE = 10;
 
@@ -20,14 +29,17 @@ const git = (...args: ReadonlyArray<string>) =>
     ...GIT_CALL_LIMITS,
   });
 
-const auditDirectory = () =>
-  NodePath.join(
-    git("rev-parse", "--path-format=absolute", "--git-common-dir").trim(),
-    "t3-check-changed",
-  );
+const directory = () =>
+  auditDirectory(git("rev-parse", "--path-format=absolute", "--git-common-dir").trim());
 
 function due() {
-  const recorded = readCacheAudit(auditDirectory());
+  try {
+    // The first question starts the count of the silence, also where no comparison ever gets to run.
+    startCacheAudit(directory(), new Date().toISOString());
+  } catch (error) {
+    console.error(`The silence of the comparison is not counted yet: ${String(error)}`);
+  }
+  const recorded = readCacheAudit(directory());
   if (auditDue(recorded, Date.now())) {
     console.log("An uncached comparison is due.");
     return;
@@ -37,24 +49,33 @@ function due() {
 }
 
 function status() {
-  const recorded = readCacheAudit(auditDirectory());
+  const recorded = readCacheAudit(directory());
   console.log(JSON.stringify(recorded.audit ?? {}, undefined, 2));
   for (const line of cacheTrust(recorded, Date.now()).lines) console.log(line);
 }
 
+// Loaded on demand, so that the other commands answer without an install.
+const loadUpdates = () =>
+  Promise.all([import("effect/Effect"), import("./lib/compare-cached-passes.ts")]);
+
 async function resume(checks: ReadonlyArray<string>) {
-  const directory = auditDirectory();
-  // Loaded here, so that the other commands answer without an install.
-  const [Effect, { listedCheckouts, wipeRecords }, { resumeCaching }] = await Promise.all([
-    import("effect/Effect"),
-    import("./lib/cache-records.ts"),
-    import("./lib/compare-cached-passes.ts"),
-  ]);
-  const checkouts = listedCheckouts(git("worktree", "list", "--porcelain", "-z"));
-  await Effect.runPromise(
-    resumeCaching(directory, checks, wipeRecords(directory, checkouts, checks)),
-  );
+  const [Effect, { resumeCaching }] = await loadUpdates();
+  await Effect.runPromise(resumeCaching(directory(), checks));
   console.log(`Cached again: ${checks.join(", ")}.`);
+}
+
+async function recover(named: ReadonlyArray<string>) {
+  const [Effect, { recoverCacheAudit }] = await loadUpdates();
+  const { audit, replaced } = await Effect.runPromise(
+    recoverCacheAudit(
+      directory(),
+      named.length === 0 ? undefined : named.filter((check) => check !== NONE),
+    ),
+  );
+  const suspended = Object.keys(audit.suspended).join(", ") || "none";
+  console.log(
+    `Replaced the cache audit. Suspended: ${suspended}. The file it replaced is ${replaced}.`,
+  );
 }
 
 async function main() {
@@ -67,6 +88,9 @@ async function main() {
   if (command === "due" && checks.length === 0) return due();
   if (command === "status" && checks.length === 0) return status();
   if (command === "resume" && checks.length > 0) return resume(checks);
+  if (command === "recover" && (checks.length < 2 || !checks.includes(NONE))) {
+    return recover(checks);
+  }
   throw new Error(USAGE);
 }
 

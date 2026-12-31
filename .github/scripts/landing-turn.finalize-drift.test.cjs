@@ -21,7 +21,7 @@ async function runDriftScenario(scenario) {
       remote: "origin",
       pollMs: 25,
       check: (_turn, base, _budget, directory) => {
-        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
         return true;
       },
     });
@@ -99,7 +99,7 @@ async function runDriftScenario(scenario) {
           checkUnderTurnRan = true;
           if (scenario.when === "check") injectDrift();
         }
-        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
         return true;
       },
     });

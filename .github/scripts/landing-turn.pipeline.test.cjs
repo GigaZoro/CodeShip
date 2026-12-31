@@ -105,7 +105,7 @@ test("AB#7666: holder publishes candidate, head waiter speculatively pre-checks,
           });
           assert.equal(ok, true);
           const tree = git(directory, "rev-parse", "HEAD^{tree}");
-          recordPass(directory, tree, base);
+          recordPass(directory, tree, base, { epoch: null });
           waiterSpecCheck = { base, tree, head: git(directory, "rev-parse", "HEAD") };
           waiterSpecDone.resolve();
           return true;
@@ -256,7 +256,9 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
             });
             specStarted.resolve();
             await allowSpecFinish.promise;
-            recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+            recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, {
+              epoch: null,
+            });
             return true;
           }
           waiterUnderTurnCalls += 1;

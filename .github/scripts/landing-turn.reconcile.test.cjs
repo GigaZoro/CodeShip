@@ -130,11 +130,11 @@ test(
     const mover = clone("publisher");
     commit(mover, "elsewhere.txt");
     git(mover, "push", "-q", "origin", "HEAD:main");
-    git(cwd, "fetch", "-q", "origin");
-    git(cwd, "rebase", "-q", "origin/main");
+    git(cwd, "pull", "-q", "--rebase", "origin", "main");
     const rebased = git(cwd, "rev-parse", "HEAD");
     assert.notEqual(rebased, head);
-    recordPass(cwd, git(cwd, "rev-parse", "HEAD^{tree}"), git(cwd, "rev-parse", "origin/main"));
+    const main = git(cwd, "rev-parse", "origin/main");
+    recordPass(cwd, git(cwd, "rev-parse", "HEAD^{tree}"), main, { epoch: null });
     // The failed first push must leave this review usable by the retry.
     const reject = path.join(origin, "hooks", "update");
     fs.writeFileSync(reject, '#!/bin/sh\n[ "$1" != refs/heads/main ]\n', { mode: 0o755 });
@@ -274,7 +274,7 @@ for (const partial of [false, true]) {
       );
       assert.equal(missing.status, 1);
       assert.equal(missing.stderr, "");
-      recordPass(cwd, tree, base);
+      recordPass(cwd, tree, base, { epoch: null });
       const retry = await land({ cwd, remote: "origin", check: () => true });
       assert.equal(retry.status, "landed");
       assert.deepEqual(readMainPushes(), [{ oldSha: base, newSha: head }]);

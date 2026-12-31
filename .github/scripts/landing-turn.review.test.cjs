@@ -53,7 +53,7 @@ function reviewedItem(t) {
     fs.writeFileSync(evidence, JSON.stringify({ item: "AB#11447", subject, base, ...extra }));
   allow();
   const check = (_turn, checkedBase, _budget, directory) => {
-    recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), checkedBase);
+    recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), checkedBase, { epoch: null });
     return true;
   };
   return { ...repo, home, approved, subject, base, allow, check };

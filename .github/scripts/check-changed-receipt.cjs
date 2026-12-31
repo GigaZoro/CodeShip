@@ -8,6 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { REAL_HISTORY_ENV, markedFiles, rerunAfterTimeout } = require("./git-history.cjs");
 const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } = require("./git-limits.cjs");
+const { auditDirectory, passCounts } = require("../../scripts/lib/cache-audit.ts");
 
 const RECEIPT_DAYS = 30;
 // Trees whose check failed stay long enough to try test selection and cached passes on, then go: each holds
@@ -82,14 +83,14 @@ function gitUnlessAbsent(cwd, args) {
   }
 }
 
-// Starts the temporary name of a pass being written, which names no tree.
-const WRITING = "writing-";
-
 // Every worktree of a repository shares its git directory, so a pass in one worktree covers a push from another.
 const receiptDirectory = (cwd) =>
   path.join(
-    rerunAfterTimeout(() => git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
-    "t3-check-changed",
+    auditDirectory(
+      rerunAfterTimeout(() =>
+        git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+      ),
+    ),
     "passed",
   );
 
@@ -139,8 +140,8 @@ function readWorkingTree(cwd, objects) {
   }
 }
 
-// The push gate reads only the receipt's name; `run`, the test files the pass ran and the commit it ran them at, is
-// what an upstream sync's `suites` need not run again.
+// `run` holds the `epoch` whose cached passes the check may have replayed, null when it replayed none, and with a test
+// step the test files it ran and the commit it ran them at, which an upstream sync's `suites` need not run again.
 function recordPass(cwd, tree, base, run) {
   if (!OBJECT_ID.test(tree) || !OBJECT_ID.test(base)) {
     throw new Error(`check-changed-receipt: not object ids: ${tree} ${base}`);
@@ -154,21 +155,28 @@ function recordPass(cwd, tree, base, run) {
     if (stat && now - stat.mtimeMs > RECEIPT_DAYS * DAY_MS) fs.rmSync(file, { force: true });
   }
   // Written then renamed, so a reader never finds half of it.
-  const temp = path.join(directory, `${WRITING}${process.pid}-${tree}.${base}`);
-  fs.writeFileSync(temp, run === undefined ? "" : JSON.stringify(run));
-  const receipt = path.join(directory, `${tree}.${base}`);
-  fs.renameSync(temp, receipt);
-  return receipt;
+  const temp = path.join(directory, `writing-${process.pid}-${tree}.${base}`);
+  fs.writeFileSync(temp, JSON.stringify(run));
+  fs.renameSync(temp, path.join(directory, `${tree}.${base}`));
 }
 
-// Removes every recorded pass, so that each tree is checked again before main or a review takes it. One being written
-// stays: its run asks afterwards whether it still holds.
-function forgetPasses(cwd) {
-  const directory = receiptDirectory(cwd);
-  for (const name of fs.existsSync(directory) ? fs.readdirSync(directory) : []) {
-    if (!name.startsWith(WRITING)) fs.rmSync(path.join(directory, name), { force: true });
+// The pass a receipt records, or undefined when it does not count: an unreadable one, one that names no epoch, or one
+// that replayed passes the cache audit has retired since. Every reader asks here, since nothing removes such a receipt.
+function standingPass(directory, name) {
+  let run;
+  try {
+    run = JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError || error.code === "ENOENT") return undefined;
+    throw error;
   }
+  return passCounts(path.dirname(directory), run?.epoch) ? run : undefined;
 }
+
+// The epoch of the pass that counts for `tree` against `base`, which is null for one that replayed nothing, or
+// undefined without such a pass.
+const passEpoch = (cwd, tree, base) =>
+  standingPass(receiptDirectory(cwd), `${tree}.${base}`)?.epoch;
 
 // Keeps the tree a failed check ran on, whose new objects are in `objects`, as a commit on `base` whose message is
 // what failed, and answers the ref. Git's default refspecs push none of refs/t3.
@@ -235,27 +243,26 @@ function expireFailedTrees(cwd, now = Date.now()) {
   }
 }
 
-// The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that recorded them:
-// one with no test step or by an older check:changed did not, and a pass of another commit with the same tree
-// replaces this one's.
+// The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that counts and
+// recorded them: one with no test step did not, and a pass of another commit with the same tree replaces this one's.
 function checkedTests(cwd, commit, base) {
   const tree = rerunAfterTimeout(() =>
     git(cwd, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`]),
   );
-  const receipt = path.join(receiptDirectory(cwd), `${tree}.${base}`);
-  const text = fs.existsSync(receipt) ? fs.readFileSync(receipt, "utf8") : "";
-  if (text === "") return undefined;
-  const { commit: ranAt, ...tests } = JSON.parse(text);
-  return ranAt === commit ? tests : undefined;
+  const run = standingPass(receiptDirectory(cwd), `${tree}.${base}`);
+  return run?.commit === commit ? { passed: run.passed, skipped: run.skipped } : undefined;
 }
 
-// The commits each recorded pass of `tree` was compared against.
+// The commits each pass of `tree` that counts was compared against.
 function passedBases(cwd, tree) {
   const directory = receiptDirectory(cwd);
   return (fs.existsSync(directory) ? fs.readdirSync(directory) : [])
-    .filter((name) => name.startsWith(`${tree}.`))
+    .filter((name) => name.startsWith(`${tree}.`) && standingPass(directory, name))
     .map((name) => name.slice(tree.length + 1));
 }
+
+// Why a check that did pass may be missing.
+const RETIRED = ", or replayed cached passes that a comparison found wrong since";
 
 // Throws unless check:changed passed for `localSha`'s tree compared with `remoteSha`, the commit main is at:
 // against an older main, a file main changed and the push changes back looks unchanged and goes unchecked.
@@ -268,7 +275,7 @@ function requirePass(cwd, localSha, remoteSha) {
   const commit = localSha.slice(0, 12);
   if (bases.length === 0) {
     throw new Error(
-      `Push to main refused: \`vp run check:changed\` has not passed for ${commit}'s tree. ` +
+      `Push to main refused: \`vp run check:changed\` has not passed for ${commit}'s tree${RETIRED}. ` +
         "Run it in this checkout with that commit checked out and nothing else uncommitted or untracked, then push again.",
     );
   }
@@ -338,7 +345,7 @@ function reviewCoverage(cwd, sha) {
     exitCode: 1,
     message:
       passed.length === 0
-        ? `\`vp run check:changed\` has not passed for ${short}'s tree. ${rerun}`
+        ? `\`vp run check:changed\` has not passed for ${short}'s tree${RETIRED}. ${rerun}`
         : `\`vp run check:changed\` passed for ${short}'s tree only against ${list(passed)}, not against its merge-base ` +
           `with a remote's main (${list(bases)}), so the commit's own changes went unchecked. ${rerun}`,
   };
@@ -348,7 +355,7 @@ module.exports = {
   alternateObjectDirectory,
   checkedTests,
   expireFailedTrees,
-  forgetPasses,
+  passEpoch,
   recordPass,
   requirePass,
   retainFailedTree,

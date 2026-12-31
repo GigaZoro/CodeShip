@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - writes a cache as Vite+ does, for the tests that read or prune one.
+// @effect-diagnostics nodeBuiltinImport:off - writes a cache as Vite+ does, for the tests that read one.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -61,10 +61,6 @@ export const testGroupKey = (files: ReadonlyArray<string>, cwd = "", env = "") =
     ],
     env,
   );
-
-/** The key of the fingerprint that names a task's latest pass. `args` were added to the task's own. */
-export const taskFingerprint = (task: string, directory = "", args: ReadonlyArray<string> = []) =>
-  Buffer.concat([kind(0), text(task), size(0), size(0), texts(args), text(directory)]);
 
 const bytesOf = (value: Buffer | string) =>
   typeof value === "string" ? Buffer.from(value) : value;

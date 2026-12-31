@@ -9,10 +9,18 @@ export interface CheckedTests {
 export interface CheckedRun extends CheckedTests {
   readonly commit: string;
 }
-/** Answers the file the pass is recorded in. */
-export function recordPass(cwd: string, tree: string, base: string, run?: CheckedRun): string;
-/** Removes every recorded pass of the clone. */
-export function forgetPasses(cwd: string): void;
+/** The cache audit's epoch whose cached passes a check may have replayed, or null when it replayed none. */
+export interface PassEpoch {
+  readonly epoch: string | null;
+}
+export function recordPass(
+  cwd: string,
+  tree: string,
+  base: string,
+  run: PassEpoch | (PassEpoch & CheckedRun),
+): void;
+/** The epoch of the recorded pass that counts, or undefined without one. */
+export function passEpoch(cwd: string, tree: string, base: string): string | null | undefined;
 /** What failed on a kept tree: the commit HEAD was at, and each failed step with the tests it names. */
 export interface FailedCheck {
   readonly commit: string;

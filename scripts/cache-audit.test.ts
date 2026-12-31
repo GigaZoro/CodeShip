@@ -7,7 +7,6 @@ import * as DateTime from "effect/DateTime";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { auditFile, type CacheAudit, readCacheAudit, writeCacheAudit } from "./lib/cache-audit.ts";
-import { cachedOutputs, createViteCacheDb, testGroupKey } from "./lib/vite-task-cache.testkit.ts";
 
 const HOUR = 60 * 60 * 1000;
 const SUSPENDED = { since: "2026-12-30T00:00:00.000Z", commit: "0123456", record: "a.test.ts" };
@@ -37,6 +36,10 @@ const cleanAgo = (ms: number, suspended: CacheAudit["suspended"] = {}) => {
   return audit;
 };
 const suspended = () => readCacheAudit(directory).audit?.suspended;
+const writeAuditFile = (content: string) => {
+  NodeFS.mkdirSync(directory, { recursive: true });
+  NodeFS.writeFileSync(auditFile(directory), content);
+};
 
 describe("cache-audit due", () => {
   it("starts a run without a clean comparison, and skips it while one is recent", () => {
@@ -48,9 +51,27 @@ describe("cache-audit due", () => {
   });
 
   it("starts a run when the recorded comparison cannot be read", () => {
-    NodeFS.mkdirSync(directory, { recursive: true });
-    NodeFS.writeFileSync(auditFile(directory), "{");
+    writeAuditFile("{");
     expect(run(["due"])).toMatchObject({ status: 0, stderr: "" });
+  });
+
+  it("starts the count of a silence that no comparison may ever end", () => {
+    const before = NodeFS.statSync(root).mtimeMs;
+    run(["due"]);
+    const { audit } = readCacheAudit(directory);
+    expect(Date.parse(audit!.since)).toBeGreaterThanOrEqual(Math.floor(before));
+    run(["due"]);
+    expect(readCacheAudit(directory)).toEqual({ audit });
+  });
+
+  it("starts a run also where it cannot start that count", () => {
+    NodeFS.writeFileSync(directory, "a file where the folder goes");
+    const { status, stdout, stderr } = run(["due"]);
+    expect({ status, stdout }).toEqual({
+      status: 0,
+      stdout: "An uncached comparison is due.\n",
+    });
+    expect(stderr).toContain("The silence of the comparison is not counted yet");
   });
 
   it("answers in a checkout without an install", () => {
@@ -83,41 +104,22 @@ describe("cache-audit status", () => {
       status: 0,
       stdout: expect.stringMatching(/^\{\}\n.*this clone has no clean uncached comparison/),
     });
-    NodeFS.mkdirSync(directory, { recursive: true });
-    NodeFS.writeFileSync(auditFile(directory), "{");
+    writeAuditFile("{");
     expect(run(["status"]).stdout).toContain("the cache audit cannot be read");
   });
 });
 
 describe("cache-audit resume", () => {
-  const record = () =>
-    createViteCacheDb(NodePath.join(directory, "tests", "install.0"), "v23", [
-      { key: testGroupKey(["a.test.ts"]), value: "suspended" },
-      { key: testGroupKey(["b.test.ts"]), value: "other" },
-    ]);
-
-  it("removes what was still recorded before it lifts the suspension of just that check", () => {
-    const file = record();
+  it("lifts the suspension of just that check", () => {
     const audit = cleanAgo(HOUR, { "a.test.ts": SUSPENDED, "b.test.ts": SUSPENDED });
     expect(run(["resume", "a.test.ts"])).toMatchObject({ status: 0, stderr: "" });
-    expect(cachedOutputs(file)).toEqual(["other"]);
     expect(readCacheAudit(directory)).toEqual({
       audit: { ...audit, suspended: { "b.test.ts": SUSPENDED } },
     });
   });
 
-  it("keeps a check suspended whose passes it could not remove", () => {
-    NodeFS.writeFileSync(record(), "not a database".repeat(99));
-    cleanAgo(HOUR, { "a.test.ts": SUSPENDED });
-    const { status, stderr } = run(["resume", "a.test.ts"]);
-    expect(status).toBe(1);
-    expect(stderr).toContain("Still suspended, since passes could not be removed");
-    expect(suspended()).toEqual({ "a.test.ts": SUSPENDED });
-  });
-
   it("lifts nothing from an audit it cannot read", () => {
-    NodeFS.mkdirSync(directory, { recursive: true });
-    NodeFS.writeFileSync(auditFile(directory), "{");
+    writeAuditFile("{");
     const { status, stderr } = run(["resume", "a.test.ts"]);
     expect(status).toBe(1);
     expect(stderr).toContain("holds no audit");
@@ -130,5 +132,39 @@ describe("cache-audit resume", () => {
     expect(status).toBe(1);
     expect(stderr).toContain("Not suspended: c.test.ts. Suspended: a.test.ts.");
     expect(suspended()).toEqual({ "a.test.ts": SUSPENDED });
+  });
+});
+
+describe("cache-audit recover", () => {
+  it("keeps the suspensions a broken audit names, and trusts nothing recorded before", () => {
+    writeAuditFile(
+      JSON.stringify({ epoch: "one", since: 1, suspended: { "a.test.ts": SUSPENDED } }),
+    );
+    const { status, stdout, stderr } = run(["recover"]);
+    expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
+    expect(stdout).toContain("Suspended: a.test.ts.");
+    const { audit } = readCacheAudit(directory);
+    expect(audit).toMatchObject({ suspended: { "a.test.ts": SUSPENDED } });
+    expect(audit?.epoch).not.toBe("one");
+    expect(run(["due"])).toMatchObject({ status: 0, stderr: "" });
+  });
+
+  it("asks which checks were suspended when the file does not tell", () => {
+    writeAuditFile("{");
+    const refused = run(["recover"]);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain("does not tell which checks are suspended");
+    expect(NodeFS.readFileSync(auditFile(directory), "utf8")).toBe("{");
+    expect(run(["recover", "b.test.ts"])).toMatchObject({ status: 0, stderr: "" });
+    expect(Object.keys(suspended()!)).toEqual(["b.test.ts"]);
+  });
+
+  it("takes the word that none was, and replaces no audit it can read", () => {
+    writeAuditFile("{");
+    expect(run(["recover", "none"])).toMatchObject({ status: 0, stderr: "" });
+    expect(suspended()).toEqual({});
+    const { status, stderr } = run(["recover", "none"]);
+    expect(status).toBe(1);
+    expect(stderr).toContain("nothing to recover");
   });
 });

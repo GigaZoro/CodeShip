@@ -47,7 +47,7 @@ test("land waits outside main's queue, slots, and worktree lock across a lease r
       );
     claim();
     commitChange(feature, "contested.txt", "Change contested.txt");
-    recordPass(feature, git(feature, "rev-parse", "HEAD^{tree}"), originMain());
+    recordPass(feature, git(feature, "rev-parse", "HEAD^{tree}"), originMain(), { epoch: null });
     const head = git(feature, "rev-parse", "HEAD");
     let polls = 0;
     let lockDuringWait = null;

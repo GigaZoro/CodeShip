@@ -180,7 +180,7 @@ test("AB#7681: git hooks refuse foreign commits, --no-verify commits, resets, br
       cwd: dir,
       remote: "origin",
       check: (_turn, base, _budget, directory) => {
-        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
         return true;
       },
     });
@@ -190,7 +190,7 @@ test("AB#7681: git hooks refuse foreign commits, --no-verify commits, resets, br
       remote: "origin",
       rebased,
       check: (_turn, base, _budget, directory) => {
-        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
+        recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base, { epoch: null });
         return true;
       },
     });
