@@ -24883,11 +24883,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    // A refused wake backs off for minutes; a new model or an accepted message can end the refusal.
+    const unblockedThreadIds = new Set(
+      committed.storedEvents.flatMap(({ event }) =>
+        event.type === "thread.model-selection-updated" ||
+        event.type === "thread.provider-switched" ||
+        (event.type === "run.created" &&
+          command.type === "message.dispatch" &&
+          command.delegatedCompletion === undefined)
+          ? [event.threadId]
+          : [],
+      ),
+    );
+    yield* Effect.forEach(unblockedThreadIds, offerDelegatedCompletionDeliveries, {
+      discard: true,
+    }).pipe(mapDispatchError(command));
     if (
       command.type === "notification.delivery.accept" ||
-      // A refused wake backs off for minutes; the model it was refused on has just changed.
-      command.type === "thread.model-selection.set" ||
-      command.type === "provider.switch" ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
       ((command.type === "message.dispatch" ||
         command.type === "queued-message.promote-to-steer") &&

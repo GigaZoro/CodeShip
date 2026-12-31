@@ -799,7 +799,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     {
       why: "funding is unverified",
       input: { saved: newer, models: [newer], exclusions: excluded("funding_unverified") },
-      detail: `Auto cannot continue this chat on claude_named now. Excluded accounts (claude_named ${newer} funding_unverified snapshot).`,
+      detail: `Auto cannot continue this chat on claude_named now. Accounts Auto passed over: plan coverage not confirmed (claude_named ${newer}).`,
     },
     {
       why: "the account is out of usage",

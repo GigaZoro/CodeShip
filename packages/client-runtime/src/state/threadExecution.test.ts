@@ -1200,11 +1200,11 @@ describe("presentPendingBackgroundWork", () => {
   it.each([
     [
       "Auto found no account for this model.",
-      "Auto found no account for this model. This chat tries again every few minutes and when you change its model.",
+      "Auto found no account for this model. This chat tries again every few minutes and when you send a message or change its model.",
     ],
     [
       null,
-      "This chat could not continue yet. It tries again every few minutes and when you change its model.",
+      "This chat could not continue yet. It tries again every few minutes and when you send a message or change its model.",
     ],
   ])("says why a chat keeps refusing finished results: %s", (reason, heldNote) => {
     const items = [{ taskId: "node:held", kind: "subagent" as const, completedAt: now }];

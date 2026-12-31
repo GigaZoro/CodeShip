@@ -992,12 +992,12 @@ export function presentUndeliveredResults(
         held.reason === null
           ? resolve(
               msg(
-                "This chat could not continue yet. It tries again every few minutes and when you change its model.",
+                "This chat could not continue yet. It tries again every few minutes and when you send a message or change its model.",
               ),
             )
           : resolve(
               msg(
-                "{reason} This chat tries again every few minutes and when you change its model.",
+                "{reason} This chat tries again every few minutes and when you send a message or change its model.",
               ),
               { reason: held.reason },
             ),

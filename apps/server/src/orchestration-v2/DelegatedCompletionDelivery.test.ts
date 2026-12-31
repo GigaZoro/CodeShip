@@ -3258,7 +3258,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
-    it.effect("a refused wake shows its reason until a model change lets it through", () =>
+    it.effect("a refused wake shows its reason and is tried again once the chat can run", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -3304,22 +3304,41 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         yield* hold("changed", null);
         assert.deepEqual(yield* shown, { since, reason: null });
 
-        yield* orchestrator.dispatch({
-          type: "thread.model-selection.set",
-          commandId: CommandId.make("command:held-wake:model"),
-          threadId,
-          modelSelection: { ...modelSelection, model: "gpt-5.5" },
-        });
-        // Offers are queued inside the awaited dispatch, so the sentinel comes first only without one.
-        yield* requests.offer({
-          threadId,
-          providerThreadId: ProviderThreadId.make("provider-thread:held-wake"),
-          driver,
-          detail: "sentinel",
-        });
-        const wake = yield* requests.take;
-        assert.equal(wake.delegatedCompletion?.messageId, delivery.messageId);
-        assert.equal((yield* requests.take).detail, "sentinel");
+        const userMessage = (key: string, model: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`command:held-wake:${key}`),
+            threadId,
+            messageId: MessageId.make(`message:held-wake:${key}`),
+            text: "Go on",
+            attachments: [],
+            modelSelection: { ...modelSelection, model },
+            dispatchMode: { type: "queue_after_active" },
+          });
+        for (const retried of [
+          orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("command:held-wake:model"),
+            threadId,
+            modelSelection: { ...modelSelection, model: "gpt-5.5" },
+          }),
+          userMessage("message-with-new-model", "gpt-5.6"),
+          userMessage("message-on-same-model", "gpt-5.6"),
+        ]) {
+          yield* retried;
+          // Offers are queued inside the awaited dispatch, so the sentinel comes first only without one.
+          yield* requests.offer({
+            threadId,
+            providerThreadId: ProviderThreadId.make("provider-thread:held-wake"),
+            driver,
+            detail: "sentinel",
+          });
+          const wake = yield* requests.take;
+          assert.equal(wake.delegatedCompletion?.messageId, delivery.messageId);
+          assert.equal((yield* requests.take).detail, "sentinel");
+        }
 
         yield* orchestrator.dispatch({
           type: "message.dispatch",

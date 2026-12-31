@@ -116,6 +116,14 @@ export interface QuotaDestinationRequest {
   readonly accepts: (provider: ServerProvider, selection: ModelSelection) => boolean;
 }
 
+const EXCLUSION_REASON_TEXT: Record<AutoRouteExclusion["reason"], string> = {
+  usage_limited: "out of usage",
+  funding_unverified: "plan coverage not confirmed",
+  metered: "billed for each use",
+  not_eligible: "not available for this work",
+};
+
+/** Reaches people in chats and scheduled tasks, so it names no codes. */
 export function describeAutoRouteExclusions(exclusions: readonly AutoRouteExclusion[] | undefined) {
   if (!exclusions?.length) return "";
   const issues = new Set(exclusions.map((entry) => entry.fundingIssue));
@@ -128,10 +136,13 @@ export function describeAutoRouteExclusions(exclusions: readonly AutoRouteExclus
     guidance.push(
       "A Claude setup token needs a recent turn whose overage status confirms paid extra usage is off before Auto can use it, or a regular Claude sign-in with extra usage disabled.",
     );
-  const accounts = exclusions.map(({ instanceId, model, reason, fundingSource }) =>
-    [instanceId, model, reason, fundingSource].filter((value) => value !== null).join(" "),
+  const accounts = Map.groupBy(exclusions, (entry) => entry.reason);
+  const groups = Array.from(
+    accounts,
+    ([reason, entries]) =>
+      `${EXCLUSION_REASON_TEXT[reason]} (${entries.map(({ instanceId, model }) => (model === null ? instanceId : `${instanceId} ${model}`)).join(", ")})`,
   );
-  return " " + [...guidance, `Excluded accounts (${accounts.join(", ")}).`].join(" ");
+  return " " + [...guidance, `Accounts Auto passed over: ${groups.join("; ")}.`].join(" ");
 }
 
 type UnavailableQuota = {
