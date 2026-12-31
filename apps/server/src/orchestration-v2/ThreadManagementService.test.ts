@@ -444,6 +444,12 @@ it.effect.each([
   },
 );
 
+/** Rules nothing out, as for an account whose models are unknown. */
+const autoContinuation: AccountRouting.AccountRouting["Service"]["autoContinuation"] = ({
+  selection,
+  ...ask
+}) => Effect.succeed(AccountRouting.judgeAutoContinuation(undefined, selection, ask));
+
 function claudeAccounts() {
   const claude = ProviderDriverKind.make("claudeAgent");
   const paid = ProviderInstanceId.make("claude_paid");
@@ -462,7 +468,16 @@ function claudeAccounts() {
       slug,
       name: slug,
       isCustom: false,
-      capabilities: null,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Effort",
+            type: "select" as const,
+            options: ["high", "xhigh"].map((id) => ({ id, label: id })),
+          },
+        ],
+      },
     })),
     slashCommands: [],
     skills: [],
@@ -519,6 +534,7 @@ function claudeAccounts() {
   const routing = (
     providers: ReadonlyArray<ServerProvider>,
     fundingForWorkspace?: ProviderRegistry.ProviderRegistry["Service"]["fundingForWorkspace"],
+    constraints?: AutoRoutingConstraints,
   ) =>
     AccountRouting.layer.pipe(
       Layer.provide(
@@ -528,10 +544,11 @@ function claudeAccounts() {
           Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
-            getAutoRoutingConstraints: () => Effect.undefined,
+            getAutoRoutingConstraints: () => Effect.succeed(constraints),
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
+            autoWorkspaceModels: () => Effect.undefined,
             ...(fundingForWorkspace === undefined ? {} : { fundingForWorkspace }),
           }),
         ),
@@ -547,29 +564,41 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
   const older = "claude-opus-5-4";
   const newer = "claude-opus-5-5";
   const sonnet = "claude-sonnet-5-5";
-  const listed = (slug: string) => ({
-    slug,
-    name: slug,
-    isCustom: false,
-    capabilities: {
-      optionDescriptors: [
-        {
-          id: "effort",
-          label: "Effort",
-          type: "select" as const,
-          options: ["high", "xhigh"].map((id) => ({ id, label: id })),
-        },
-      ],
-    },
-  });
+  /** A name only its owner should see, as a custom model's can be. */
+  const privateModel = "example@example.test";
+  const listed = (model: string | { readonly slug: string; readonly efforts: string[] }) => {
+    const { slug, efforts } =
+      typeof model === "string" ? { slug: model, efforts: ["high", "xhigh"] } : model;
+    return {
+      slug,
+      name: slug,
+      isCustom: slug === privateModel,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Effort",
+            type: "select" as const,
+            options: efforts.map((id) => ({ id, label: id })),
+          },
+        ],
+      },
+    };
+  };
 
   /** The chat runs on `named`; Auto would rather use `first`, which lists the same models. */
   const setup = (input: {
     readonly saved: string;
-    readonly models: ReadonlyArray<string>;
+    readonly options?: ModelSelection["options"];
+    readonly models: ReadonlyArray<Parameters<typeof listed>[0]>;
+    /** What the account Auto would rather use lists, when that differs. */
+    readonly peerModels?: ReadonlyArray<Parameters<typeof listed>[0]>;
     readonly auto?: boolean;
     readonly proven?: boolean;
     readonly usedPercent?: number;
+    /** Whether each workspace proves its own funding, which nothing has done yet. */
+    readonly unprovenWorkspace?: boolean;
+    readonly constraints?: AutoRoutingConstraints;
     /** What the router excluded when it finds no route. */
     readonly exclusions?: ReadonlyArray<AutoRouteExclusion>;
   }) => {
@@ -579,14 +608,22 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
     const providers = [first, named].map((instanceId): ServerProvider => ({
       ...plan,
       instanceId,
-      auth: { status: "authenticated", funding: "included" },
-      models: input.models.map(listed),
+      auth: input.unprovenWorkspace
+        ? { status: "authenticated", funding: "unknown", fundingScope: "workspace" }
+        : { status: "authenticated", funding: "included" },
+      models: (instanceId === first ? (input.peerModels ?? input.models) : input.models).map(
+        listed,
+      ),
       usageLimits: {
         ...reading,
         windows: [{ ...reading.windows[0]!, usedPercent: input.usedPercent ?? 20 }],
       },
     }));
-    const saved = { instanceId: named, model: input.saved };
+    const saved = {
+      instanceId: named,
+      model: input.saved,
+      ...(input.options ? { options: input.options } : {}),
+    };
     const asked: Array<AutoQuotaRouting.QuotaDestinationRequest["requestId"]> = [];
     const offer = (
       request: Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "requiredOptions">,
@@ -595,9 +632,12 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         ? undefined
         : providers
             .flatMap((provider) =>
-              resolveQuotaAwareAutoProfiles(provider, undefined, request.requiredOptions).map(
-                (selection) => ({ provider, selection }),
-              ),
+              resolveQuotaAwareAutoProfiles(
+                provider,
+                undefined,
+                request.requiredOptions,
+                input.constraints !== undefined,
+              ).map((selection) => ({ provider, selection })),
             )
             .find(({ provider, selection }) => request.accepts(provider, selection));
     const dispatched: OrchestrationV2ServerCommand[] = [];
@@ -616,22 +656,9 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
           ...(input.proven ? { autoRoute: { selection: saved } as never } : {}),
         },
       ],
-      accountRouting: routing(providers),
+      accountRouting: routing(providers, undefined, input.constraints),
       quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
         withAdmission: (effect) => effect,
-        availability: (request) =>
-          Effect.sync(() => {
-            const chosen = offer(request);
-            return chosen === undefined
-              ? { kind: "unknown", exclusions: input.exclusions ?? [] }
-              : {
-                  kind: "ready",
-                  selection: chosen.selection,
-                  driver: chosen.provider.driver,
-                  entitlement: "claude-plan",
-                  onCredits: false,
-                };
-          }),
         select: (request) =>
           Effect.suspend(() => {
             asked.push(request.requestId);
@@ -677,7 +704,11 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
   const send = (
     from: Pick<
       Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>,
-      "createdBy" | "creationSource" | "delegatedCompletion"
+      | "createdBy"
+      | "creationSource"
+      | "delegatedCompletion"
+      | "automaticContinuationOfRunId"
+      | "modelSelection"
     > = byPerson,
   ) =>
     ThreadManagementService.ThreadManagementService.pipe(
@@ -797,6 +828,30 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
       detail: `Auto offers ${newer} on claude_named, but not opus-next or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
     },
     {
+      why: "the account dropped a model of no known family",
+      input: { saved: "opus-next", models: [newer] },
+      detail: `Auto offers ${newer} on claude_named, but not the chosen model or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+    },
+    {
+      why: "the account dropped the last version of its model",
+      input: { saved: sonnet, models: [newer] },
+      detail: `Auto offers ${newer} on claude_named, but not the chosen model or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+    },
+    {
+      why: "the saved name is private",
+      input: { saved: privateModel, models: [newer, privateModel] },
+      detail: `Auto offers ${newer} on claude_named, but not the chosen model or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+    },
+    {
+      why: "the chat's work asked for a higher tier",
+      input: {
+        saved: sonnet,
+        models: [newer, sonnet],
+        constraints: { minTier: "frontier" as const },
+      },
+      detail: `Auto cannot continue this chat with ${sonnet} on claude_named, because its work asked for at least the frontier tier. Choose a model of that tier, or use this chat without Auto.`,
+    },
+    {
       why: "funding is unverified",
       input: { saved: newer, models: [newer], exclusions: excluded("funding_unverified") },
       detail: `Auto cannot continue this chat on claude_named now. Excluded accounts (claude_named ${newer} funding_unverified snapshot).`,
@@ -815,20 +870,97 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         expect(chat.dispatched).toEqual([]);
         expect(chat.logs).toContainEqual([
           "Auto could not continue a started conversation",
-          {
+          expect.objectContaining({
             threadId,
             commandId: "command:newer-version",
             instanceId: chat.named,
-            model: input.saved,
-            reason: detail,
+            detail,
+          }),
+        ]);
+        expect(JSON.stringify([error, chat.logs])).not.toContain(privateModel);
+      }),
+    );
+  });
+
+  it.effect("a replaced model keeps the effort it ran on when the new version has it too", () => {
+    const options = [{ id: "effort", value: "high" }];
+    const models = [{ slug: newer, efforts: ["high"] }];
+    return Effect.forEach([true, false], (proven) => {
+      const chat = setup({
+        saved: older,
+        // The new version has no such option, as Opus 5.6 dropped fast mode.
+        options: [...options, { id: "fastMode", value: false }],
+        models,
+        proven,
+      });
+      return chat.run(
+        Effect.gen(function* () {
+          yield* send();
+          expect(chat.dispatched).toMatchObject([
+            { modelSelection: { instanceId: chat.named, model: newer, options } },
+          ]);
+        }),
+      );
+    });
+  });
+
+  it.effect("a recovery keeps what the replaced model still accepts of its run's options", () => {
+    const chat = setup({ saved: newer, models: [newer] });
+    return chat.run(
+      Effect.gen(function* () {
+        yield* send({
+          createdBy: "agent",
+          creationSource: "server",
+          automaticContinuationOfRunId: ownerRunId,
+          modelSelection: {
+            instanceId: chat.first,
+            model: older,
+            options: [
+              { id: "effort", value: "high" },
+              { id: "fastMode", value: false },
+            ],
+            quotaAwareAuto: true,
+          },
+        });
+        expect(chat.dispatched).toMatchObject([
+          {
+            modelSelection: {
+              instanceId: chat.first,
+              model: newer,
+              options: [{ id: "effort", value: "high" }],
+            },
           },
         ]);
       }),
     );
   });
 
-  it.effect("refuses to save Auto on a model it offers no version of", () => {
-    const chat = setup({ saved: newer, models: [newer, sonnet] });
+  const notOffered = `Auto offers ${newer} on claude_named, but not ${sonnet} or another version of it. Choose a model Auto offers there, or use this chat without Auto.`;
+  it.effect.each([
+    { when: "another family is offered", input: { models: [newer, sonnet] }, detail: notOffered },
+    {
+      when: "the account has no room now",
+      input: { models: [newer, sonnet], usedPercent: 100 },
+      detail: notOffered,
+    },
+    {
+      when: "nothing has proven its workspace's funding yet",
+      input: { models: [newer, sonnet], unprovenWorkspace: true },
+      detail: notOffered,
+    },
+    {
+      when: "nothing else is offered either",
+      input: { models: [sonnet] },
+      detail:
+        "Auto offers no model on claude_named that can continue this chat. Choose another account, or use this chat without Auto.",
+    },
+    {
+      when: "the chat's work asked for a higher tier",
+      input: { models: [newer, sonnet], constraints: { minTier: "frontier" } },
+      detail: `Auto cannot continue this chat with ${sonnet} on claude_named, because its work asked for at least the frontier tier. Choose a model of that tier, or use this chat without Auto.`,
+    },
+  ] as const)("refuses to save Auto on a model it cannot continue when $when", (row) => {
+    const chat = setup({ saved: newer, ...row.input });
     return chat.run(
       Effect.gen(function* () {
         const error = yield* Effect.flip(
@@ -836,7 +968,7 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
         );
         expect(error).toMatchObject({
           _tag: "OrchestratorAutoRouteUnavailableError",
-          detail: `Auto offers ${newer} on claude_named, but not ${sonnet} or another version of it. Choose a model Auto offers there, or use this chat without Auto.`,
+          detail: row.detail,
         });
         expect(chat.dispatched).toEqual([]);
       }),
@@ -844,12 +976,17 @@ describe("a started Auto chat whose saved model Auto does not offer now (AB#2159
   });
 
   it.effect.each([
-    { what: "an older version Auto can continue", model: older, auto: true, usedPercent: 20 },
-    { what: "an exact pin", model: sonnet, auto: false, usedPercent: 20 },
-    // Auto moves such a chat to another provider, whatever its model.
-    { what: "a chat its account has no room for", model: sonnet, auto: true, usedPercent: 100 },
-  ])("saves $what as picked", ({ model, auto, usedPercent }) => {
-    const chat = setup({ saved: newer, models: [newer, older, sonnet], usedPercent });
+    { what: "an older version Auto can continue", model: older, auto: true },
+    { what: "an exact pin", model: sonnet, auto: false },
+    {
+      what: "a model its work's tier allows, whatever another account lists",
+      model: sonnet,
+      auto: true,
+      constraints: { minTier: "standard" } as const,
+      peerModels: [newer],
+    },
+  ])("saves $what as picked", ({ model, auto, ...input }) => {
+    const chat = setup({ saved: newer, models: [newer, older, sonnet], ...input });
     const modelSelection = {
       instanceId: chat.named,
       model,
@@ -1022,10 +1159,9 @@ it.effect.each([
 ] as const)(
   "resumes a failed Auto thread on a sibling plan ($scenario)",
   ({ used, configured, grantFirst }) => {
-    const { accounts, first, named, paid, settingsLayer, modelSelection, routing } =
-      claudeAccounts();
+    const { accounts, first, named, paid, settingsLayer, routing } = claudeAccounts();
     const [api, plan, sibling] = accounts;
-    const owner = { instanceId: paid, model: modelSelection.model };
+    const owner = { instanceId: paid, model: "claude-opus-5-5" };
     const runId = RunId.make("run:thread-management:started");
     const providers: ServerProvider[] = [
       {
@@ -1111,9 +1247,9 @@ it.effect.each([
 it.effect(
   "stamps autoRoutePreviousRunId from shell.tailRunId when queued runs sit behind a usage-limit failure (AB#14880)",
   () => {
-    const { accounts, first, paid, settingsLayer, modelSelection, routing } = claudeAccounts();
+    const { accounts, first, paid, settingsLayer, routing } = claudeAccounts();
     const [, plan, sibling] = accounts;
-    const owner = { instanceId: paid, model: modelSelection.model };
+    const owner = { instanceId: paid, model: "claude-opus-5-5" };
     const failedRunId = RunId.make("run:thread-management:started");
     const queuedRunId = RunId.make("run:thread-management:queued-tail");
     const providers: ServerProvider[] = [
@@ -1999,6 +2135,7 @@ it.effect(
           getAutoRoutingConstraints: () => Effect.succeed(asked),
           routeStartedAuto: () =>
             Effect.succeed({ kind: "stay", selection: { instanceId: codexSpare, model: "test" } }),
+          autoContinuation,
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
@@ -2238,6 +2375,7 @@ it.effect.each(["reroute", "same_provider", "stay"] as const)(
           },
         }),
         accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          autoContinuation,
           routeStartedAuto: () => {
             if (kind === "reroute")
               return Effect.succeed(
@@ -4207,6 +4345,7 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
         getAutoRoutingConstraints: () => Effect.undefined,
         routeStartedAuto: () =>
           Effect.succeed({ kind: "stay", selection: { instanceId, model: "test" } }),
+        autoContinuation,
       }),
       quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
         withAdmission: (effect) => effect,
@@ -4324,6 +4463,7 @@ it.effect.each([
         latestRunModelSelection: presented,
         accountRouting: Layer.mock(AccountRouting.AccountRouting)({
           getAutoRoutingConstraints: () => Effect.undefined,
+          autoContinuation,
           routeStartedAuto: ({ selection }) => {
             checked.push(selection);
             return Effect.succeed({ kind: "stay", selection });

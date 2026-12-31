@@ -36,10 +36,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import {
+  allowsProfile,
+  asksForTier,
   autoDiagnosticModel,
   autoFundingEvidence,
   automaticAccountEligibility,
   type AutoQuotaCandidateContext,
+  listedModel,
 } from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
@@ -577,7 +580,7 @@ function fundingIssue(auth: ServerProvider["auth"], source: AutoRouteExclusion["
 function routeExclusions(
   context: AutoQuotaCandidateContext,
   seat: ProviderWorkflowParticipant | undefined,
-  required: ModelSelection["options"],
+  options: DestinationOptions,
   eligibleAccounts: readonly AutoQuotaEntitlement[] | undefined,
 ): AutoRouteExclusion[] {
   const routes = Map.groupBy(
@@ -601,7 +604,13 @@ function routeExclusions(
         (!target.driverKind || target.driverKind === provider.driver) &&
         (!target.providerInstanceId || target.providerInstanceId === provider.instanceId),
     );
-    const profile = resolveQuotaAwareAutoProfiles(provider, () => true, required)[0];
+    // The model this request could have run there: another one's funding would mislead.
+    const profile = resolveQuotaAwareAutoProfiles(
+      provider,
+      () => true,
+      options.requiredOptions,
+      asksForTier(options.routingConstraints),
+    ).find((candidate) => allowsProfile(options, provider, candidate));
     const model = limited?.selection.model ?? targeted?.model ?? profile?.model ?? null;
     const { source } = autoFundingEvidence(provider, model, context);
     let reason: AutoRouteExclusion["reason"] = "not_eligible";
@@ -640,7 +649,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       kind: "unavailable" as const,
       recovery: { kind: "unknown" as const, selection: null },
       limited: undefined,
-      exclusions: routeExclusions(context, undefined, options.requiredOptions, undefined),
+      exclusions: routeExclusions(context, undefined, options, undefined),
       workflowRefusal: demand?.refusal,
     };
   const { plans, plan, claim } = demand;
@@ -680,27 +689,21 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
-  const { capabilityTier, minTier } = options.routingConstraints ?? {};
-  const catalogModel = (selection: ModelSelection) =>
-    context.providers
-      .find((p) => p.instanceId === selection.instanceId)
-      ?.models.find((m) => m.slug === selection.model) ?? { slug: selection.model };
-  const tierDistance = (selection: ModelSelection) =>
-    quotaAwareAutoTierDistance(catalogModel(selection), options.routingConstraints);
-  const modelStanding = ({ route }: AutoQuotaCandidate): AutoModelStanding => ({
-    tierDistance: tierDistance(route.selection) ?? Infinity,
-    version: quotaAwareAutoModelVersion(catalogModel(route.selection)),
-  });
+  const accountOf = ({ instanceId }: ModelSelection) =>
+    context.providers.find((p) => p.instanceId === instanceId);
+  const modelStanding = ({ route: { selection } }: AutoQuotaCandidate): AutoModelStanding => {
+    const model = listedModel(accountOf(selection), selection.model);
+    return {
+      tierDistance: quotaAwareAutoTierDistance(model, options.routingConstraints) ?? Infinity,
+      version: quotaAwareAutoModelVersion(model),
+    };
+  };
   const currentSelections = selectionsForSeat(
     context,
     seat,
     options.requiredOptions,
-    capabilityTier !== undefined || minTier !== undefined,
-  ).filter((selection) => {
-    const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
-    if (options.accepts && !options.accepts(provider, selection)) return false;
-    return tierDistance(selection) !== null;
-  });
+    asksForTier(options.routingConstraints),
+  ).filter((selection) => allowsProfile(options, accountOf(selection)!, selection));
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
     : [{ id: "prospective" }];
@@ -983,7 +986,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) && rank(a, r) !== null,
     ),
   }));
-  const exclusions = routeExclusions(context, seat, options.requiredOptions, eligibleAccounts);
+  const exclusions = routeExclusions(context, seat, options, eligibleAccounts);
   if (!result) {
     const recovery = earliestAutoQuotaRecovery(eligibleAccounts);
     const limitedEntries =
