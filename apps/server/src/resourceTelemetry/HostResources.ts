@@ -239,8 +239,11 @@ function probePoolOf(statfs: StatFs) {
   return probe;
 }
 
+// Nothing exists below a file either; POSIX says so with ENOTDIR.
 const isMissingPath = ({ cause }: DiskSpaceCheckError) =>
-  cause instanceof Error && "code" in cause && cause.code === "ENOENT";
+  cause instanceof Error &&
+  "code" in cause &&
+  (cause.code === "ENOENT" || cause.code === "ENOTDIR");
 
 /** Whether a folder is known to be gone. A slow or failing drive does not say so. */
 export const makeMissingFolderCheck = Effect.gen(function* () {

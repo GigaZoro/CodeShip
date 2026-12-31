@@ -566,6 +566,21 @@ describe("workspace space policy", () => {
 });
 
 describe("makeDiskSpaceReader", () => {
+  it.effect(
+    "measures the drive of a path that runs through a file, as of one that is missing",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const folder = yield* fs.makeTempDirectoryScoped();
+        yield* fs.writeFileString(path.join(folder, "file"), "in the way");
+        const read = HostResources.makeDiskSpaceReader();
+
+        for (const target of ["missing/checkout", "file/checkout"])
+          assert.isNotNull(yield* read(path.join(folder, target), path.dirname), target);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("keeps local measurements available behind two stalled mounts", () =>
     Effect.gen(function* () {
       const read = HostResources.makeDiskSpaceReader((target) =>
