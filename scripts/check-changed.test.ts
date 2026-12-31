@@ -57,6 +57,7 @@ import {
   extractCheckedTests,
   extractRetriedTests,
   extractSlowPassingTests,
+  FAMILY_RELEASE_INPUTS,
   formatErasedTypeOnlyMessage,
   formatSlowPassingTestsSummary,
   GIT_TIMEOUT,
@@ -9149,6 +9150,41 @@ it("fails a reused pass when its test step rewrites a generated file", () => {
     "generated files changed while the previous run's pass was checked",
   );
   expect(project.calls().filter(({ args }) => args[0] === "lint")).toHaveLength(1);
+});
+
+describe("family release proof", () => {
+  const proof = "exec node scripts/prove-family-release.ts";
+  const proofRuns = (project: ReturnType<typeof launcherFixture>) =>
+    project.calls().filter(({ args }) => args.join(" ") === proof).length;
+
+  it("fails the check when a cleanup change breaks it", () => {
+    using project = launcherFixture();
+    project.write("apps/server/src/storageCleanup.ts", "export {};\n");
+
+    const result = project.run(proof);
+
+    expect(proofRuns(project)).toBe(1);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toMatch(/FAIL\s+family release proof/);
+  });
+
+  it("does not run for another server change", () => {
+    using project = launcherFixture();
+    project.write("apps/server/src/cli/threadList.ts", "export {};\n");
+
+    const result = project.run();
+
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(proofRuns(project)).toBe(0);
+  });
+
+  it("is selected by files that exist, so a rename cannot switch it off", () => {
+    const missing = [...FAMILY_RELEASE_INPUTS].filter(
+      (file) => !NodeFS.existsSync(NodePath.join(import.meta.dirname, "..", file)),
+    );
+
+    expect(missing).toEqual([]);
+  });
 });
 
 it("stops before any check when the lockfile does not install", () => {

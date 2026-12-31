@@ -18,6 +18,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import { parseCommandLine } from "./lib/command-line.ts";
+import {
+  assertReleaseOutcome,
+  familyReleaseScenarios,
+  type FamilyReleaseScenario,
+  releaseRows,
+} from "./lib/family-release-outcome.ts";
 import { EVAL_INSTANCE, EVAL_MODEL, startEnvironment } from "./mobile-behavior/environment.ts";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
@@ -49,25 +55,6 @@ const modelSelection = { instanceId: EVAL_INSTANCE, model: EVAL_MODEL };
 const readWake = Schema.decodeUnknownSync(
   Schema.fromJsonString(OrchestrationV2ConversationMessageJson),
 );
-const scenarios = [
-  "parent",
-  "child",
-  "concurrent",
-  "delivered-delegate",
-  "new-fork-after-release",
-  "new-side-chat-after-release",
-  "deleted-empty-side-chat",
-  "deleted-used-side-chat",
-  "singleton",
-  "interrupted",
-  "new-run",
-  "new-member",
-  "unrelated",
-  "failed",
-  "ignored",
-  "undelivered",
-] as const;
-type Scenario = (typeof scenarios)[number];
 
 // The Windows regression can run just the parent and child follow-ups against the real server.
 const { values } = parseCommandLine({
@@ -182,9 +169,17 @@ const fixturePath = await Effect.runPromise(
         command.child.stdin?.end();
         return command;
       };
+      const refuseFailedRun = (owner: OrchestrationV2ThreadProjection, failed: ThreadId) =>
+        Effect.promise((signal) =>
+          NodeAssert.rejects(issue(owner, signal), {
+            stdout: new RegExp(
+              `The last run of thread ${failed} ended failed, and the thread is not settled\\.`,
+            ),
+          }),
+        );
 
       const fixtures: {
-        scenario: Scenario;
+        scenario: FamilyReleaseScenario;
         root: ThreadId;
         child: ThreadId;
         checkout: string;
@@ -194,13 +189,14 @@ const fixturePath = await Effect.runPromise(
         request: ReturnType<typeof readRequest>;
       }[] = [];
       const deletedSides: ThreadId[] = [];
-      const selected = shortPathsOnly ? (["parent"] as const) : scenarios;
+      const selected = shortPathsOnly ? (["parent"] as const) : familyReleaseScenarios;
       for (const scenario of selected) {
         phase = `preparing the ${scenario} checkout`;
         const root = threadId();
         let child = threadId();
         const branch = "proof-" + scenario;
         const isDelegate = scenario === "undelivered" || scenario === "delivered-delegate";
+        const alone = scenario === "singleton" || scenario === "failed-reopened";
         yield* client["orchestration.launchThread"]({
           commandId: commandId(),
           threadId: root,
@@ -211,7 +207,11 @@ const fixturePath = await Effect.runPromise(
           interactionMode: "default",
           workspaceStrategy: { type: "worktree", baseRef: base, branch, startFromOrigin: false },
           initialMessage: {
-            text: isDelegate ? `[[eval:hold:parent-${scenario}]]` : "first",
+            text: isDelegate
+              ? `[[eval:hold:parent-${scenario}]]`
+              : scenario === "failed-reopened"
+                ? "[[eval:fail]]"
+                : "first",
             attachments: [],
           },
         });
@@ -316,13 +316,17 @@ const fixturePath = await Effect.runPromise(
               "Expected the completed child's result transfer to its spawning parent",
             );
           }
-        } else if (scenario !== "singleton") {
+        } else if (!alone) {
           NodeAssert.equal(parent.runs.at(-1)?.status, "completed");
           yield* fork(root, child);
           yield* env.send(child, scenario === "failed" ? "[[eval:fail]]" : "child");
         }
         phase = `settling the ${scenario} family and checking release eligibility`;
-        if (scenario !== "singleton") {
+        if (scenario === "failed-reopened") {
+          NodeAssert.equal(parent.runs.at(-1)?.status, "failed");
+          yield* refuseFailedRun(parent, root);
+        }
+        if (!alone) {
           const member = yield* env.settled(child);
           NodeAssert.equal(member.thread.worktreePath, checkout);
           NodeAssert.equal(member.thread.branch, branch);
@@ -334,6 +338,7 @@ const fixturePath = await Effect.runPromise(
             yield* Effect.promise((signal) =>
               NodeAssert.rejects(issue(member, signal), { stdout: /Only the root/ }),
             );
+          if (scenario === "failed") yield* refuseFailedRun(parent, child);
           if (scenario === "undelivered") {
             const task = (yield* env.projection(root)).subagents.find(
               (item) => item.childThreadId === child,
@@ -391,13 +396,20 @@ const fixturePath = await Effect.runPromise(
         NodeAssert.equal(request.branch, branch);
         NodeAssert.equal(request.head, git(checkout, "rev-parse", "HEAD"));
         NodeAssert.ok(isRegistered(workspace, request.worktreePath));
-        if (scenario === "singleton") NodeAssert.equal(request.family, undefined);
+        if (alone) NodeAssert.equal(request.family, undefined);
         else
           NodeAssert.deepEqual(
             request.family?.map((member) => member.threadId).sort(),
             [root, child].sort(),
           );
         if (scenario === "new-member") yield* fork(root, threadId());
+        if (scenario === "failed-reopened")
+          yield* dispatch({
+            type: "thread.unsettle",
+            threadId: root,
+            reason: "user",
+            commandId: commandId(),
+          });
         if (scenario === "new-run") {
           yield* env.send(child, "New run after approval");
           yield* settle(yield* env.settled(child));
@@ -455,34 +467,25 @@ const fixturePath = await Effect.runPromise(
       const tip = git(workspace, "rev-parse", "HEAD");
       for (const f of fixtures) {
         phase = `checking the ${f.scenario} release outcome`;
-        const removed = [
-          "parent",
-          "child",
-          "singleton",
-          "interrupted",
-          "concurrent",
-          "delivered-delegate",
-          "new-fork-after-release",
-          "new-side-chat-after-release",
-          "deleted-empty-side-chat",
-        ].includes(f.scenario);
         const reason = report.entries.find(
           (entry) => entry.path === f.checkout || entry.path === f.request.worktreePath,
         )?.reason;
-        const current = release(f.id);
-        const active = { ...f.queued, stage: null, body: null };
-        const released = { ...f.queued, state: "released", stage: "released" };
-        // A newer completed run withdraws the old approval but keeps its checkout.
-        NodeAssert.deepEqual(
-          current,
-          removed ? released : f.scenario === "new-run" ? active : f.queued,
+        const { withdrawn, released } = releaseRows(f.queued);
+        const removed = assertReleaseOutcome({
+          scenario: f.scenario,
+          queued: f.queued,
+          actual: {
+            row: release(f.id),
+            directory: NodeFS.existsSync(f.checkout),
+            registered: isRegistered(workspace, f.request.worktreePath),
+          },
           reason,
-        );
-        NodeAssert.equal(NodeFS.existsSync(f.checkout), !removed, reason);
-        NodeAssert.equal(isRegistered(workspace, f.request.worktreePath), !removed, reason);
+        });
         if (!removed) {
           if (f.scenario === "deleted-used-side-chat")
             NodeAssert.equal(reason, "Checkout still has a deleted owner");
+          if (f.scenario === "failed-reopened")
+            NodeAssert.equal(reason, "Reopened and not run since");
           if (f.scenario === "ignored")
             NodeAssert.equal(
               NodeFS.readFileSync(NodePath.join(f.checkout, "local-proof.env"), "utf8"),
@@ -576,7 +579,8 @@ const fixturePath = await Effect.runPromise(
           ids = [descendant, f.child];
         }
         yield* Effect.forEach(ids, resume, { concurrency: f.scenario === "concurrent" ? 2 : 1 });
-        NodeAssert.deepEqual(release(f.id), active);
+        // Resuming leaves the row a withdrawn request leaves: the checkout is in use again.
+        NodeAssert.deepEqual(release(f.id), withdrawn);
         if (shortRoot && f.scenario === "parent") {
           NodeAssert.ok(isRegistered(workspace, f.request.worktreePath));
           yield* Effect.logInfo("Releases and resumes a family across Windows 8.3 roots");

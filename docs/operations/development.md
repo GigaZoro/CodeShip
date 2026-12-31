@@ -49,6 +49,7 @@ It runs exactly those files, and one that its package's config leaves out passes
 `vp test run --passWithNoTests` would. It also runs the checks that read other files: the agent context budget and native server entrypoint checks when the server is
 affected, and React Compiler coverage for only the changed web and mobile files.
 Except on Windows, it runs the web scenarios a change edits, and some of those it can break by editing a step they share or a control they name, or by adding a label ([Scenarios](../internals/15_testing.md#scenarios)).
+When a file that decides whether chats release a shared checkout changes, it runs `prove:family-release`, which takes several minutes.
 It maps
 files to packages with [ci-changes.cjs](../../.github/scripts/ci-changes.cjs), as CI does. It
 compares against the closest merge base with any remote's `main`, so a fork whose `main` lags
@@ -236,7 +237,8 @@ The current suite finishes while GitHub keeps only the newest waiting run for th
 That run covers the combined changes, so an intermediate commit can have no suite result of its own.
 The suite uses the same temp folder depth as the landing check so both expose overlong Windows paths.
 Its Upgrade under load job is the only run of the test that updates and crashes a real server mid-turn.
-Its Scripts job also checks that related chats can release and resume a shared checkout.
+Its Scripts job also runs `prove:family-release`, which checks that related chats can release and resume a shared checkout.
+It runs there after every push because `check:changed` runs the proof only for the files most likely to break it.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages

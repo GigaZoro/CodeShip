@@ -41,6 +41,7 @@ export const FAILED_STEPS = [
   "test",
   "react-compiler",
   "render-budget",
+  "family-release",
   "web-scenarios",
   "timeout",
   "stopped",

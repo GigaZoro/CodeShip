@@ -1681,6 +1681,28 @@ const RENDER_BUDGET_INPUT =
 const TYPE_TEST = /\.test-d\.[cm]?tsx?$/;
 const isTest = (file: string) => TEST_FILE.test(file) || TYPE_TEST.test(file);
 export const movesRenderBudget = (file: string) => RENDER_BUDGET_INPUT.test(file) && !isTest(file);
+// What decides whether chats that share a checkout release it, and the proof itself. The orchestrator and
+// its store matter too, but change too often for a run this long: the Windows suite covers them after landing.
+const FAMILY_RELEASE_SECONDS = 1800;
+export const FAMILY_RELEASE_INPUTS: ReadonlySet<string> = new Set([
+  "apps/server/src/cli/thread.ts",
+  "apps/server/src/orchestration-v2/CheckpointRollbackService.ts",
+  "apps/server/src/orchestration-v2/shellLatestRun.ts",
+  "apps/server/src/orchestration-v2/taskResultReadEvidence.ts",
+  "apps/server/src/storageCleanup.ts",
+  "apps/server/src/vcs/familyWorktreeCheckout.ts",
+  "apps/server/src/vcs/worktreeRemoval.ts",
+  "apps/server/src/workspace/WorktreeOwnershipStore.ts",
+  "apps/server/src/workspace/restoreMissingWorktree.ts",
+  "apps/server/src/workspace/workspaceLease.ts",
+  "apps/server/src/workspace/worktreeBackup.ts",
+  "apps/server/src/workspace/worktreeModes.ts",
+  "apps/server/src/workspace/worktreeRelease.ts",
+  "scripts/lib/family-release-outcome.ts",
+  "scripts/mobile-behavior/environment.ts",
+  "scripts/mobile-behavior/fake-fx.ts",
+  "scripts/prove-family-release.ts",
+]);
 // The lint config, the repo's own rules and the linter's version decide what every file reports, so a
 // change to one of them lints the whole repository: a new rule can flag a file this branch never touched.
 const LINT_RULES_INPUT = /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/(?!test\/))/;
@@ -4439,6 +4461,20 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           },
         ]
       : []),
+    ...(files.some((file) => FAMILY_RELEASE_INPUTS.has(file))
+      ? [
+          {
+            ...isolatedCommand("family release proof", [
+              "exec",
+              "node",
+              "scripts/prove-family-release.ts",
+            ]),
+            serial: true,
+            slowTest: true,
+            timeoutSeconds: explicitTimeout ? timeoutSeconds : FAMILY_RELEASE_SECONDS,
+          },
+        ]
+      : []),
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
@@ -4474,14 +4510,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ]),
     ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
   ];
+  const limitOf = (name: string) => stepsToRun.find((step) => step.name === name)?.timeoutSeconds;
   const summary = [
     "check:changed summary",
     ...reported,
-    ...timeoutSummary(results, (name) =>
-      limitSource(
-        stepsToRun.some((step) => step.name === name && step.slowTest && name !== "render budget"),
-      ),
-    ),
+    ...timeoutSummary(results, (name) => limitSource(limitOf(name) === testStepMaxSeconds)),
   ];
   if (results.some((result) => result.outcome === "STOPPED")) {
     const slowStepNames = new Set(
