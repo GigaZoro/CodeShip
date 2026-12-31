@@ -226,8 +226,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))("t3 provider
         "private-message": authorizationUrl,
       };
       const errorMessage = diagnostics[result];
+      // Expire before the first RPC heartbeat. The test clock can outrun a real loopback reply.
+      const lifetimeMs = result === "expiry" ? 1_000 : 5 * 60_000;
       const expiresAt = DateTime.formatIso(
-        yield* DateTime.now.pipe(Effect.map(DateTime.add({ minutes: 5 }))),
+        yield* DateTime.now.pipe(Effect.map(DateTime.add({ milliseconds: lifetimeMs }))),
       );
       const submitted = yield* Deferred.make<void>();
       const reading = yield* Deferred.make<void>();
@@ -325,7 +327,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer))("t3 provider
       const running = yield* command.pipe(Effect.forkScoped());
       if (result === "expiry") {
         yield* Deferred.await(reading);
-        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust(lifetimeMs - 1);
+        assert.isUndefined(running.pollUnsafe());
+        yield* TestClock.adjust(1);
       }
       const run = yield* Fiber.join(running);
       if (errorMessage || result === "expiry") {
