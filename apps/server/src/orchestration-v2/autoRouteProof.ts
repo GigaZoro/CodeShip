@@ -12,20 +12,21 @@ import type { OrchestratorV2 } from "./Orchestrator.ts";
 
 type RouteOwner = Pick<OrchestrationV2Run, "id" | "ordinal" | "autoRoute">;
 
-/** Whether an Auto message can stay on the thread's saved selection without a new route. An agent
- * that changes its own mode changes the saved options but not the route that proved them. */
-export const holdsProvenAutoRoute = Effect.fn("autoRouteProof.holdsProvenAutoRoute")(function* (
+/** The route a thread's saved selection came from, if that route proved it: an Auto message can
+ * then stay on the selection without a new one. An agent that changes its own mode changes the
+ * saved options but not the route that proved them. */
+export const provenAutoRoute = Effect.fn("autoRouteProof.provenAutoRoute")(function* (
   threads: Pick<OrchestratorV2["Service"], "getThreadRecords">,
   thread: Pick<OrchestrationV2ThreadShell, "id" | "autoRouteOwnerRunId" | "modelSelection">,
 ) {
   const ownerId = thread.autoRouteOwnerRunId;
-  if (ownerId === undefined) return false;
+  if (ownerId === undefined) return null;
   const { runs } = yield* threads.getThreadRecords(thread.id, ["runs"], { runIds: [ownerId] });
   const nextMessage = {
     ordinal: Number.MAX_SAFE_INTEGER,
     modelSelection: pinnedModelSelection(thread.modelSelection),
   };
-  return matchingAutoRoute(ownerId, nextMessage, runs) !== null;
+  return matchingAutoRoute(ownerId, nextMessage, runs);
 });
 
 /** A decision belongs to the exact account, model and options it verified. Never use an

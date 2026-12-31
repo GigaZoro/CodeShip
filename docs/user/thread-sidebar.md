@@ -998,13 +998,28 @@ provider, account, model and effort. You can also choose Auto as the default for
 threads, for a scheduled task or for a delegated role. An agent can start a thread in
 Auto, as can `t3 thread start --auto`. There is nothing to configure.
 
-Auto checks which accounts can run the request in this project and runs the strongest
-model each provider offers at extra-high effort: Gemini Neon on Antigravity, Claude Opus
-on Claude and GPT Astra on Codex. Other providers can participate with an eligible model
-from their own catalog. Naming a model or effort keeps that requirement. When two providers offer
-different versions of the same model, such as Claude Opus 5.5 and 5.6, Auto runs the newer one. It
-can use the older one only while the newer one is out of usage, nearly out, or has just failed, and
-the older one is not in the same trouble.
+Auto checks which accounts can run the request in this project and runs the best model each
+provider offers: Gemini Neon, or Claude Opus, on Antigravity, Claude Opus on Claude and GPT
+Astra on Codex. It matches the effort to the work, in the same way on every provider:
+
+| Your message                                                                           | Effort     |
+| -------------------------------------------------------------------------------------- | ---------- |
+| Hard or risky work, such as security, payments, migrations, production or a root cause | Extra high |
+| Anything else, or when Auto can't tell                                                 | High       |
+
+If the model doesn't offer that effort, Auto uses the next higher one it has, or its highest.
+On Codex, Auto prefers GPT-6.3 Astra or a newer Astra for all work and changes only its
+effort. If Astra runs out of allowance, Auto can use an earlier eligible model. Other
+providers can participate with an eligible model from their own catalog. A model you pick
+always stays. An effort you pick stays until Auto moves the thread to another provider.
+
+When a later message asks for hard or risky work, Auto raises the effort from that message on,
+also when the message waits in the queue. It never lowers the effort during a thread. A message
+that steers work already running doesn't change it.
+
+When two providers offer different versions of the same model, such as Claude Opus 5.5 and 5.6,
+Auto runs the newer one. It can use the older one only while the newer one is out of usage,
+nearly out, or has just failed, and the older one is not in the same trouble.
 
 Auto reads the usage left and reset times of each account. If you have several accounts with
 one provider, it spends the one whose weekly allowance resets soonest first, so usage does
@@ -1023,9 +1038,10 @@ specific model to turn Auto off for a thread.
 
 A scheduled task or an agent can ask Auto for a capability tier: fast, standard, deep or
 frontier. Auto then runs each provider's model nearest that tier, such as Claude Haiku for
-fast, Claude Sonnet for standard and Claude Opus for deep work. The thread keeps its tier
-when a usage limit moves it to another provider. If the task also sets a minimum tier, Auto
-never picks a model below it.
+fast, Claude Sonnet for standard and Claude Opus for deep work, at low, medium, high or extra
+high effort. A review runs at high effort or above, and a deep minimum tier at extra high. The
+thread keeps its tier when a usage limit moves it to another provider. If the task also sets a
+minimum tier, Auto never picks a model below it.
 
 For work across providers, the coordinator can delegate to eligible peers. Independent
 review prefers a different provider when the workflow allows. A workflow that names
