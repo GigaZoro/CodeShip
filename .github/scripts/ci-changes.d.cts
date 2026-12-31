@@ -6,7 +6,9 @@ interface WorkspacePackage {
   readonly exports: unknown;
 }
 
-export function readWorkspace(): Array<WorkspacePackage>;
+export function hasManifestTestScript(manifest: unknown): boolean;
+
+export function readWorkspace(workspaceRoot?: string): Array<WorkspacePackage>;
 
 export function decide(
   files: ReadonlyArray<string> | null,

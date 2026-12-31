@@ -73,10 +73,16 @@ const DESKTOP_LAUNCH = [
 
 const OWN_TEST_JOB = new Set(["t3", "@t3tools/web", "@t3tools/monorepo"]);
 
-function readWorkspace() {
+function hasManifestTestScript(manifest) {
+  return typeof manifest?.scripts?.test === "string" && manifest.scripts.test.trim().length > 0;
+}
+
+function readWorkspace(workspaceRoot = root) {
   const patterns = [];
   let inPackages = false;
-  for (const line of fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8").split("\n")) {
+  for (const line of fs
+    .readFileSync(path.join(workspaceRoot, "pnpm-workspace.yaml"), "utf8")
+    .split("\n")) {
     if (/^\S/.test(line)) inPackages = line.startsWith("packages:");
     const entry = inPackages && line.match(/^\s+-\s+["']?([^"'\s]+)/);
     if (entry) patterns.push(entry[1]);
@@ -85,12 +91,12 @@ function readWorkspace() {
   const dirs = patterns.flatMap((pattern) => {
     if (!pattern.endsWith("/*")) return [pattern];
     const parent = pattern.slice(0, -2);
-    return fs.readdirSync(path.join(root, parent)).map((name) => `${parent}/${name}`);
+    return fs.readdirSync(path.join(workspaceRoot, parent)).map((name) => `${parent}/${name}`);
   });
 
   const packages = [];
   for (const dir of dirs) {
-    const manifestPath = path.join(root, dir, "package.json");
+    const manifestPath = path.join(workspaceRoot, dir, "package.json");
     if (!fs.existsSync(manifestPath)) continue;
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     const deps = {
@@ -101,7 +107,7 @@ function readWorkspace() {
     packages.push({
       name: manifest.name,
       dir,
-      hasTest: Boolean(manifest.scripts?.test),
+      hasTest: hasManifestTestScript(manifest),
       exports: manifest.exports,
       deps: Object.keys(deps).filter(
         (dep) =>
@@ -217,6 +223,6 @@ function main() {
   for (const [key, value] of Object.entries(outputs)) console.log(`${key}=${value}`);
 }
 
-module.exports = { readWorkspace, decide };
+module.exports = { readWorkspace, decide, hasManifestTestScript };
 
 if (require.main === module) main();
