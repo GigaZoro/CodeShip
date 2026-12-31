@@ -5,13 +5,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-
-import { layerLiftedProcessDeadlines } from "./testUtils/liftedProcessDeadlines.ts";
-
-const layerTest = Layer.mergeAll(NodeServices.layer, layerLiftedProcessDeadlines);
 
 const assertLoadsUnderNativeNodeEsm = Effect.fn("nativeEntrypoints.assertLoads")(function* (
   relativePath: string,
@@ -38,7 +33,10 @@ const assertLoadsUnderNativeNodeEsm = Effect.fn("nativeEntrypoints.assertLoads")
 // Vitest's module runner hides native Node ESM circular-import TDZ errors that break `vp run dev`
 // and scenarios when deferred CLI entrypoints load from TypeScript source.
 it.live("loads server.ts under native Node ESM without initialization errors", () =>
-  assertLoadsUnderNativeNodeEsm("./server.ts").pipe(Effect.scoped, Effect.provide(layerTest)),
+  assertLoadsUnderNativeNodeEsm("./server.ts").pipe(
+    Effect.scoped,
+    Effect.provide(NodeServices.layer),
+  ),
 );
 
 it.live(
@@ -46,10 +44,13 @@ it.live(
   () =>
     assertLoadsUnderNativeNodeEsm("./orchestration-v2/runtimeLayer.ts").pipe(
       Effect.scoped,
-      Effect.provide(layerTest),
+      Effect.provide(NodeServices.layer),
     ),
 );
 
 it.live("loads binCli.ts under native Node ESM without initialization errors", () =>
-  assertLoadsUnderNativeNodeEsm("./binCli.ts").pipe(Effect.scoped, Effect.provide(layerTest)),
+  assertLoadsUnderNativeNodeEsm("./binCli.ts").pipe(
+    Effect.scoped,
+    Effect.provide(NodeServices.layer),
+  ),
 );

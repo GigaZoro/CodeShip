@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { timeoutProcess } from "@t3tools/shared/processDeadline";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -97,7 +98,7 @@ const fontAvailable = Effect.gen(function* () {
       }),
     )
     .pipe(
-      Effect.timeout("5 seconds"),
+      timeoutProcess("5 seconds"),
       Effect.orElseSucceed(() => ""),
     );
   return font.trim() !== "";

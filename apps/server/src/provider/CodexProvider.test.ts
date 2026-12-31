@@ -521,6 +521,45 @@ it.effect.each([
   ),
 );
 
+it.effect("keeps Codex running while a check of its startup work is slow", () =>
+  Effect.gen(function* () {
+    const codex = makeFakeCodexAppServers((method) =>
+      method === "account/read" ? { account: null, requiresOpenaiAuth: true } : undefined,
+    );
+    const closed = yield* Deferred.make<void>();
+    const checks = yield* Queue.unbounded<Deferred.Deferred<string>>();
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.gen(function* () {
+        const handle = yield* codex.spawner.spawn(command);
+        if (command._tag !== "StandardCommand" || command.command !== "pgrep") {
+          yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined));
+          return handle;
+        }
+        const members = yield* Deferred.make<string>();
+        yield* Queue.offer(checks, members);
+        return ChildProcessSpawner.makeHandle({
+          ...handle,
+          stdout: Stream.encodeText(Stream.fromEffect(Deferred.await(members))),
+          exitCode: Effect.as(Deferred.await(members), ChildProcessSpawner.ExitCode(0)),
+        });
+      }),
+    );
+    yield* checkCodexProviderStatus(decodeSettings({}), undefined, {}).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+
+    const slowCheck = yield* Queue.take(checks);
+    yield* TestClock.adjust("6 seconds");
+    yield* Deferred.succeed(slowCheck, "1\n2\n");
+    yield* TestClock.adjust("500 millis");
+    assert.isFalse(yield* Deferred.isDone(closed));
+    const nextCheck = yield* Queue.take(checks);
+
+    yield* Deferred.succeed(nextCheck, "");
+    yield* Deferred.await(closed);
+  }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerProbe)),
+);
+
 it("maps current Codex model capability fields", () => {
   const capabilities = mapCodexModelCapabilities({
     additionalSpeedTiers: [],

@@ -11,6 +11,7 @@ import {
   makeResolvedCommand,
   resolveSpawnCommand,
 } from "@t3tools/shared/shell";
+import { timeoutProcess, timeoutProcessOrElse } from "@t3tools/shared/processDeadline";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -621,7 +622,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           );
         return local(version);
       }).pipe(
-        Effect.timeout("5 seconds"),
+        timeoutProcess("5 seconds"),
         Effect.orElseSucceed(() => null),
       );
       const executable =
@@ -726,7 +727,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     );
     return true;
   });
-  const withValidationTimeout = Effect.timeoutOrElse({
+  const withValidationTimeout = timeoutProcessOrElse({
     duration: "90 seconds",
     orElse: () =>
       Effect.fail(
