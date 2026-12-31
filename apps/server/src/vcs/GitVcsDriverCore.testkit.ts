@@ -33,6 +33,13 @@ export const layerTest = GitVcsDriver.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+// As a pipe delivers it, with characters cut in two between reads.
+function* inPieces(text: string) {
+  const bytes = new TextEncoder().encode(text);
+  for (let start = 0; start < bytes.length; start += 65_535)
+    yield bytes.subarray(start, start + 65_535);
+}
+
 export const makeFailedGitHandle = (stderr: string) =>
   ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
@@ -42,7 +49,7 @@ export const makeFailedGitHandle = (stderr: string) =>
     unref: Effect.succeed(Effect.void),
     stdin: Sink.drain,
     stdout: Stream.empty,
-    stderr: Stream.encodeText(Stream.make(stderr)),
+    stderr: Stream.fromIterable(inPieces(stderr)),
     all: Stream.empty,
     getInputFd: () => Sink.drain,
     getOutputFd: () => Stream.empty,
@@ -161,8 +168,10 @@ export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
 
-export const makeUnreadableConfigHandle = () =>
-  makeFailedGitHandle("fatal: unknown error occurred while reading the configuration files");
+export const unreadableConfigMessage =
+  "fatal: unknown error occurred while reading the configuration files";
+
+export const makeUnreadableConfigHandle = () => makeFailedGitHandle(`${unreadableConfigMessage}\n`);
 
 export const makeFailedHandle = (stderr: string) =>
   ChildProcessSpawner.makeHandle({

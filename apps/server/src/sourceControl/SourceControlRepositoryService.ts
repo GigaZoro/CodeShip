@@ -32,7 +32,7 @@ import {
   type GitCloneProgressLine,
 } from "../project/gitCloneProgress.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { gitDiagnosticLine } from "../vcs/GitVcsDriverCore.ts";
+import { gitDiagnosticLine, unexpectedExit } from "../vcs/GitVcsDriverCore.ts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -366,8 +366,7 @@ export const make = Effect.gen(function* () {
       return Effect.sync(() => {
         const trimmed = line.trim();
         if (trimmed.length === 0 || trimmed.startsWith("Cloning into")) return;
-        // The tail becomes user-facing text, and Git echoes the remote with its credentials.
-        stderrTail.push(gitDiagnosticLine(trimmed));
+        stderrTail.push(trimmed);
         if (stderrTail.length > 4) stderrTail.shift();
       });
     };
@@ -375,12 +374,30 @@ export const make = Effect.gen(function* () {
     const normalizedCloneUrl = cloneUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)\?/i, "$1/?");
     const provider = input.provider ?? SourceControlProviderKind.make("unknown");
     const timeoutMs = options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs;
+    const command = {
+      operation: "SourceControlRepositoryService.cloneRepository",
+      cwd: path.dirname(destinationPath),
+    };
+    const cloneArgs = ["--progress", "--", normalizedCloneUrl, path.basename(destinationPath)];
+    // The tail becomes user-facing text, and Git echoes the remote with its credentials.
+    const cloneFailed = (cause: GitCommandError, errorShapes?: ReadonlyMap<string, string>) =>
+      new SourceControlRepositoryError({
+        operation: "cloneRepository",
+        provider,
+        detail:
+          stderrTail.length > 0
+            ? stderrTail.map((line) => gitDiagnosticLine(line, errorShapes)).join(" ")
+            : "The repository could not be cloned.",
+        cause,
+      });
     const clone = git
       // oxlint-disable-next-line t3code/no-remote-git-through-execute -- streams clone progress and keeps its own stderr tail, which executeRemote does not offer
       .execute({
-        operation: "SourceControlRepositoryService.cloneRepository",
-        cwd: path.dirname(destinationPath),
-        args: ["clone", "--progress", "--", normalizedCloneUrl, path.basename(destinationPath)],
+        ...command,
+        args: ["clone", ...cloneArgs],
+        // The failed result has Git's own shapes of its messages, which an error does not carry.
+        allowNonZeroExit: true,
+        tracesErrors: true,
         // The deadline is applied below so a timeout is reported as one, not as git's last line.
         timeoutMs: null,
         // Buffered output is unused and progress can be huge; cap it while retaining line callbacks.
@@ -391,17 +408,14 @@ export const make = Effect.gen(function* () {
         progress: { onStderrLine },
       })
       .pipe(
-        Effect.mapError(
-          (cause) =>
-            new SourceControlRepositoryError({
-              operation: "cloneRepository",
-              provider,
-              detail:
-                stderrTail.length > 0
-                  ? stderrTail.join(" ")
-                  : "The repository could not be cloned.",
-              cause,
-            }),
+        Effect.mapError((cause) => cloneFailed(cause)),
+        Effect.filterOrFail(
+          (result) => result.exitCode === 0,
+          (result) =>
+            cloneFailed(
+              unexpectedExit({ ...command, args: ["clone", ...cloneArgs] }, result),
+              result.errorShapes,
+            ),
         ),
       );
     const watchedClone = onProgress

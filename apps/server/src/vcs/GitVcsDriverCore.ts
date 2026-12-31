@@ -642,6 +642,9 @@ function gitCommandContext(
   } as const;
 }
 
+// Git ends a progress update with a lone carriage return and prints its next line right after it.
+const OUTPUT_LINE_SEPARATOR = /\r\n|\r|\n/;
+
 // Stderr can echo credentials from argv/URLs; classify fixed patterns without exposing matched text.
 const GIT_CLASH_RETRY = { times: 10, schedule: Schedule.spaced("50 millis") };
 
@@ -731,19 +734,33 @@ const GIT_DIAGNOSTIC_LINE_PATTERN = /^(?:fatal|error):|^!\s|^\s+!\s/;
 const SSH_TRANSPORT_REFUSAL_PATTERN =
   /Permission denied \((?:publickey|password|keyboard-interactive)|Permission denied, please try again|Host key verification failed/i;
 
-function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
-  const diagnostics = stderr
-    .split(/\r?\n/)
+// What Git meets when another Git is at work, always before it prints any progress.
+const CLASH_REASONS: ReadonlySet<GitCommandFailureReason> = new Set([
+  "config_unreadable",
+  "worktree_registration_incomplete",
+]);
+
+const gitDiagnostics = (lines: ReadonlyArray<string>) =>
+  lines
     .filter(
       (line) =>
         GIT_DIAGNOSTIC_LINE_PATTERN.test(line) ||
         (!/^remote:/.test(line) && SSH_TRANSPORT_REFUSAL_PATTERN.test(line)),
     )
     .join("\n");
+
+function classifyGitFailure(
+  stderr: string,
+  lastGitLines: ReadonlyArray<string> = [],
+): GitCommandFailureReason | null {
+  const diagnostics = gitDiagnostics([...stderr.split(OUTPUT_LINE_SEPARATOR), ...lastGitLines]);
+  // Right behind a progress update they are the words of a hook or a filter, and a clash is
+  // repeated: that would run it again.
+  const clashDiagnostics = gitDiagnostics(stderr.split(/\r?\n/));
   if (diagnostics.length === 0) return null;
   if (isNonRepositoryGitStderr(diagnostics)) return "not_a_repository";
   for (const [pattern, reason] of GIT_FAILURE_REASON_PATTERNS) {
-    if (!pattern.test(diagnostics)) continue;
+    if (!pattern.test(CLASH_REASONS.has(reason) ? clashDiagnostics : diagnostics)) continue;
     if (reason === "ref_not_found" && GIT_NOT_A_COMMIT_PATTERN.test(diagnostics)) continue;
     return reason;
   }
@@ -852,6 +869,9 @@ export function remoteFailureText(error: GitCommandError): string {
 
 // Git's own diagnostics; credential helpers and the remote (`remote:`) can print anything.
 const GIT_OWN_DIAGNOSTIC_LINE = /^(?:fatal|error|warning): /;
+const GIT_SEVERITY = /(?:fatal|error|warning): /g;
+// Git cuts a message it prints off here.
+const MAX_GIT_MESSAGE_LENGTH = 4096;
 const MAX_FETCH_DIAGNOSTIC_LINES = 3;
 
 const HTTP_ERROR_STATUSES = [400, 401, 403, 404, 407, 429, 500, 502, 503, 504];
@@ -928,11 +948,28 @@ const GIT_MESSAGE_SHAPES = [
   "You appear to have cloned an empty repository.",
   "your current branch '…' does not have any commits yet",
   "Unable to create '…': File exists.",
+  "Unable to create '…': …",
   "cannot lock ref '…': …",
+  "cannot update ref '…': …",
+  "unable to create directory for …",
   "fetching ref … failed: incorrect old value provided",
   "fetching ref … failed: reference already exists",
   "index file corrupt",
   "failed to remove …: …",
+  // Why `git worktree add` could not check its files out.
+  "Could not reset index file to revision '…'.",
+  "Could not write new index file.",
+  "failed to open file '…': …",
+  "unable to create file …: …",
+  "cannot create directory at '…': …",
+  "failed to spawn checkout worker",
+  // Git prints these through a bare `%s`, so its trace (gitErrorShapes) holds none of their words.
+  "packet write failed: …",
+  "packet write failed - data exceeds max packet size",
+  "Merge requires file-level merging",
+  "too-short tree object",
+  "malformed mode in tree entry",
+  "empty filename in tree entry",
 ].map((shape) => shape.split("…"));
 
 // Each literal part is taken at its first place after the last one, which finds a fit whenever
@@ -951,27 +988,87 @@ function fitsShape(message: string, parts: ReadonlyArray<string>): boolean {
   return message.length - last.length > end && message.endsWith(last);
 }
 
+const Trace2Record = Schema.Record(Schema.String, Schema.Unknown);
+const decodeTrace2Record = decodeJsonResult(Trace2Record);
+
+const PRINTF_PLACEHOLDER = /%[-+ #0]*[\d*]*(?:\.[\d*]*)?(?:hh|h|ll|l|j|z|t|I64|I32)?([a-zA-Z%])/g;
+const countLetters = (text: string) => text.match(/\p{L}/gu)?.length ?? 0;
+const firstLine = (text: string) => text.split("\n", 1)[0]?.trim() ?? "";
+
+// Git's longest format has 244 characters (2.56), so a longer one is not Git's.
+const MAX_TRACED_FORMAT_LENGTH = 300;
+
+/**
+ * The shape of each message Git reported in its trace2 log, by the message as Git printed it. The
+ * event carries the printf format next to the text, and Git's formats are constants in its source,
+ * so what is left without the placeholders is never a path, a name or a URL. That holds for the
+ * records Git writes: a program it starts could forge one, with text of that program's choosing.
+ */
+export function gitErrorShapes(trace: string): ReadonlyMap<string, string> {
+  const shapes = new Map<string, string>();
+  for (const line of trace.split("\n")) {
+    if (!line.includes('"event":"error"')) continue;
+    const decoded = decodeTrace2Record(line);
+    if (Result.isFailure(decoded)) continue;
+    const { event, file, msg, fmt } = decoded.success;
+    // Other tools that Git starts, such as Git Credential Manager, write to the same trace and can
+    // put the message itself in `fmt`. Git reports every one of its own from usage.c.
+    if (event !== "error" || typeof file !== "string" || !/(?:^|[\\/])usage\.c$/.test(file))
+      continue;
+    if (typeof msg !== "string" || typeof fmt !== "string") continue;
+    const format = firstLine(fmt);
+    if (format.length > MAX_TRACED_FORMAT_LENGTH) continue;
+    // Git prints a control character as `?`.
+    const message = firstLine(msg).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "?");
+    const shape = format
+      .replace(PRINTF_PLACEHOLDER, (_, conversion: string) => (conversion === "%" ? "%" : "…"))
+      .replace(/…{2,}/g, "…");
+    const known = shapes.get(message);
+    if (known === undefined || countLetters(shape) > countLetters(known))
+      shapes.set(message, shape);
+  }
+  return shapes;
+}
+
+/**
+ * What Git itself said on a line. A hook can leave its last line open, and Git then prints its own
+ * words on it: they are found by their message in Git's trace, never by their look alone.
+ */
+function gitOwnWords(
+  line: string,
+  errorShapes: ReadonlyMap<string, string> | undefined,
+): string | undefined {
+  const end = line.slice(-MAX_GIT_MESSAGE_LENGTH);
+  for (const { index, 0: severity } of end.matchAll(GIT_SEVERITY)) {
+    if (errorShapes?.has(end.slice(index + severity.length).trim())) return end.slice(index);
+  }
+  return GIT_OWN_DIAGNOSTIC_LINE.test(line) ? line : undefined;
+}
+
 /**
  * One line Git printed, for a person or a log: its shape with every value removed, or only its
  * severity when it fits no shape, since Git, a hook, a credential helper or the remote can print
- * anything there.
+ * anything there. `errorShapes` are the ones Git gave in its own trace (gitErrorShapes).
  */
-export function gitDiagnosticLine(line: string): string {
-  const trimmed = line.trim();
+export function gitDiagnosticLine(line: string, errorShapes?: ReadonlyMap<string, string>): string {
+  const trimmed = (gitOwnWords(line.trim(), errorShapes) ?? line).trim();
   const severity = GIT_OWN_DIAGNOSTIC_LINE.exec(trimmed)?.[0] ?? "";
-  const message = trimmed.slice(severity.length);
+  const message = trimmed.slice(severity.length).trim();
   if (GIT_DISK_FULL.test(message)) return `${severity}No space left on device`;
-  const shape = GIT_MESSAGE_SHAPES.find((parts) => fitsShape(message, parts));
-  return `${severity}${shape === undefined ? "(message withheld)" : shape.join("…")}`;
+  const listed = GIT_MESSAGE_SHAPES.find((parts) => fitsShape(message, parts))?.join("…") ?? "";
+  // Git's format names the system error that a listed shape leaves out, but can also be a bare `%s`.
+  const traced = errorShapes?.get(message) ?? "";
+  const shape = countLetters(traced) > countLetters(listed) ? traced : listed;
+  return `${severity}${shape === "" ? "(message withheld)" : shape}`;
 }
 
 /** The last lines Git itself printed, each as gitDiagnosticLine gives it, for a failure message. */
-export function gitErrorLines(stderr: string): string {
+export function gitErrorLines(stderr: string, errorShapes?: ReadonlyMap<string, string>): string {
   return stderr
-    .split(/\r?\n/)
-    .filter((line) => GIT_OWN_DIAGNOSTIC_LINE.test(line))
+    .split(OUTPUT_LINE_SEPARATOR)
+    .filter((line) => gitOwnWords(line, errorShapes) !== undefined)
     .slice(-MAX_FETCH_DIAGNOSTIC_LINES)
-    .map(gitDiagnosticLine)
+    .map((line) => gitDiagnosticLine(line, errorShapes))
     .join(" | ");
 }
 
@@ -985,11 +1082,21 @@ export function gitFailureFacts(
     readonly exitCode: number | null;
     readonly stdout: string;
     readonly stderr: string;
+    readonly stdoutLength?: number;
+    readonly stderrLength?: number;
+    readonly lastGitLines?: ReadonlyArray<string>;
+    readonly errorShapes?: ReadonlyMap<string, string>;
   },
   options: { readonly quoteGitLines?: boolean | undefined; readonly diskFull?: boolean } = {},
 ) {
-  const reason = options.diskFull ? "disk_full" : classifyGitFailure(result.stderr);
-  const lines = reason === null && options.quoteGitLines ? gitErrorLines(result.stderr) : "";
+  // Git says last why it stopped, and stderr can be cut off before that.
+  const reason = options.diskFull
+    ? "disk_full"
+    : classifyGitFailure(result.stderr, result.lastGitLines);
+  const lines =
+    reason === null && options.quoteGitLines
+      ? gitErrorLines(result.lastGitLines?.join("\n") ?? result.stderr, result.errorShapes)
+      : "";
   const diagnostics = [
     result.exitCode === null ? "" : `Exit code ${result.exitCode}.`,
     lines === "" ? "" : `Git said: ${lines}`,
@@ -999,10 +1106,38 @@ export function gitFailureFacts(
   return {
     ...(reason === null ? {} : { reason }),
     ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
-    stdoutLength: result.stdout.length,
-    stderrLength: result.stderr.length,
+    stdoutLength: result.stdoutLength ?? result.stdout.length,
+    stderrLength: result.stderrLength ?? result.stderr.length,
     ...(diagnostics === "" ? {} : { diagnostics }),
   } as const;
+}
+
+export function unexpectedExit(
+  command: Parameters<typeof gitCommandContext>[0],
+  result: GitVcsDriver.ExecuteGitResult,
+) {
+  const facts = gitFailureFacts(result);
+  return new GitCommandError({
+    ...gitCommandContext(command),
+    ...facts,
+    detail: gitFailureDetail(facts.reason ?? null),
+  });
+}
+
+/**
+ * Keeps the last lines Git itself printed, as line callbacks pass them on, and the last ones that
+ * can have Git's words behind another program's. gitErrorLines tells those apart by the trace.
+ */
+function makeLastGitLines() {
+  const lines: Array<string> = [];
+  const startsWithGit = (line: string) => GIT_OWN_DIAGNOSTIC_LINE.test(line);
+  const add = (line: string) => {
+    if (line.search(GIT_SEVERITY) === -1) return;
+    lines.push(line);
+    const alike = lines.filter((kept) => startsWithGit(kept) === startsWithGit(line));
+    if (alike.length > MAX_FETCH_DIAGNOSTIC_LINES) lines.splice(lines.indexOf(alike[0]!), 1);
+  };
+  return { lines, add };
 }
 
 const formatSeconds = (ms: number) => `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
@@ -1011,7 +1146,7 @@ const formatSeconds = (ms: number) => `${(Math.max(0, ms) / 1000).toFixed(1)} s`
 function makeRemoteTimeline() {
   let processStartedAtMs: number | null = null;
   const helpers: Array<{ helper: string; startedAtMs: number; finishedAtMs: number | null }> = [];
-  const gitLines: Array<string> = [];
+  const lastGitLines = makeLastGitLines();
   const progress: GitVcsDriver.ExecuteGitProgress = {
     onProcessStarted: () =>
       Clock.currentTimeMillis.pipe(
@@ -1019,12 +1154,7 @@ function makeRemoteTimeline() {
           processStartedAtMs = now;
         }),
       ),
-    onStderrLine: (line) =>
-      Effect.sync(() => {
-        if (!GIT_OWN_DIAGNOSTIC_LINE.test(line)) return;
-        gitLines.push(gitDiagnosticLine(line));
-        if (gitLines.length > MAX_FETCH_DIAGNOSTIC_LINES) gitLines.shift();
-      }),
+    onStderrLine: (line) => Effect.sync(() => lastGitLines.add(line)),
     onCredentialHelperStarted: (helper) =>
       Clock.currentTimeMillis.pipe(
         Effect.map((now) => helpers.push({ helper, startedAtMs: now, finishedAtMs: null })),
@@ -1039,8 +1169,8 @@ function makeRemoteTimeline() {
         }),
       ),
   };
-  const describe = Clock.currentTimeMillis.pipe(
-    Effect.map((now) => {
+  const describe = (errorShapes?: ReadonlyMap<string, string>) =>
+    Effect.map(Clock.currentTimeMillis, (now) => {
       if (processStartedAtMs === null) return "Phases: Git had not started.";
       let helperMs = 0;
       const phases = helpers.map(({ helper, startedAtMs: helperStartedAtMs, finishedAtMs }) => {
@@ -1052,17 +1182,16 @@ function makeRemoteTimeline() {
       });
       if (phases.length === 0) phases.push("no credential helper ran");
       phases.push(`transfer ${formatSeconds(now - processStartedAtMs - helperMs)}`);
-      const said = gitLines.length === 0 ? "" : ` Git said: ${gitLines.join(" | ")}`;
-      return `Phases: ${phases.join("; ")}.${said}`;
-    }),
-  );
+      const said = gitErrorLines(lastGitLines.lines.join("\n"), errorShapes);
+      return `Phases: ${phases.join("; ")}.${said === "" ? "" : ` Git said: ${said}`}`;
+    });
   return { progress, describe };
 }
 
 // Remote stderr can carry credentials; the detail is a fixed diagnosis, and
-// makeRemoteTimeline keeps only Git's own lines with URL credentials removed.
+// makeRemoteTimeline shows only the shape of Git's own lines.
 function remoteFailureDetail(stderr: string): string | undefined {
-  const lines = stderr.split(/\r?\n/).map((line) => line.trim());
+  const lines = stderr.split(OUTPUT_LINE_SEPARATOR).map((line) => line.trim());
   if (
     lines.some((line) =>
       /^(?:fatal: (?:Authentication failed|could not read (?:Username|Password))\b|\S+: Permission denied \(publickey)/i.test(
@@ -1102,7 +1231,7 @@ function remoteFailureDetail(stderr: string): string | undefined {
 // Git 2.53+ reports ref races as fetching-ref failures; older versions say cannot lock ref.
 function isRefLockFailure(stderr: string): boolean {
   return stderr
-    .split(/\r?\n/)
+    .split(OUTPUT_LINE_SEPARATOR)
     .some((line) =>
       /^(?:(?:error|fatal): cannot lock ref\b|fatal: Unable to create ['"].+\.lock['"]:|error: fetching ref \S+ failed: (?:incorrect old value provided|reference already exists)$)/i.test(
         line.trim(),
@@ -1113,6 +1242,8 @@ function isRefLockFailure(stderr: string): boolean {
 interface Trace2Monitor {
   readonly env: NodeJS.ProcessEnv;
   readonly flush: Effect.Effect<void, never>;
+  /** What the trace adds to a failed result, read once Git has exited. */
+  readonly failure: Effect.Effect<Pick<GitVcsDriver.ExecuteGitResult, "errorShapes">>;
 }
 
 const nowUnixNano = DateTime.now.pipe(
@@ -1162,11 +1293,51 @@ function credentialHelperFromTrace2(record: Record<string, unknown>): string | n
   return `${/^[\w.+-]+$/.test(name) ? name : "inline helper"} ${action}`;
 }
 
-const Trace2Record = Schema.Record(Schema.String, Schema.Unknown);
-const decodeTrace2Record = decodeJsonResult(Trace2Record);
+const UNTRACED: Trace2Monitor = { env: {}, flush: Effect.void, failure: Effect.succeed({}) };
+
+// Git reports a failure last, so the end of a long trace holds it.
+const TRACE_TAIL_READ_BYTES = 1024 * 1024;
+
+const makeTrace2File = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  // A process that Git left running, such as its fsmonitor daemon, can hold the file, which Windows
+  // then does not remove. The command neither fails on that nor waits for it.
+  const fileScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+    Scope.close(scope, Exit.void).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("could not remove the trace file of a Git command", { cause }),
+      ),
+      Effect.forkDetach({ startImmediately: true }),
+    ),
+  );
+  const traceFilePath = yield* fs
+    .makeTempFileScoped({ prefix: `t3code-git-trace2-${process.pid}-`, suffix: ".json" })
+    .pipe(Scope.provide(fileScope));
+  const readFailure = Effect.gen(function* () {
+    const size = Number((yield* fs.stat(traceFilePath)).size);
+    const offset = Math.max(0, size - TRACE_TAIL_READ_BYTES);
+    const chunks = yield* Stream.runCollect(fs.stream(traceFilePath, { offset }));
+    return { errorShapes: gitErrorShapes(decodeGitText(Buffer.concat(chunks))) };
+  });
+  return {
+    traceFilePath,
+    env: {
+      GIT_TRACE2_EVENT: traceFilePath,
+      // Brief events leave out `file`, which tells Git's own errors from another tool's.
+      GIT_TRACE2_EVENT_BRIEF: "0",
+    },
+    failure: readFailure.pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("could not read Git's trace of a failed command", { cause }).pipe(
+          Effect.as({}),
+        ),
+      ),
+    ),
+  };
+});
 
 const createTrace2Monitor = Effect.fnUntraced(function* (
-  input: Pick<GitVcsDriver.ExecuteGitInput, "operation" | "cwd" | "args">,
+  input: Pick<GitVcsDriver.ExecuteGitInput, "operation" | "cwd" | "args" | "tracesErrors">,
   progress: GitVcsDriver.ExecuteGitProgress | undefined,
 ): Effect.fn.Return<
   Trace2Monitor,
@@ -1179,18 +1350,21 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
     !progress?.onCredentialHelperStarted &&
     !progress?.onCredentialHelperFinished
   ) {
-    return {
-      env: {},
-      flush: Effect.void,
-    };
+    if (!input.tracesErrors) return UNTRACED;
+    // A command runs without its trace: it only explains a failure that may never come.
+    return yield* makeTrace2File.pipe(
+      Effect.map(({ env, failure }) => ({ env, flush: Effect.void, failure })),
+      Effect.catch((cause) =>
+        Effect.logWarning("could not create a trace file for a Git command", { cause }).pipe(
+          Effect.as(UNTRACED),
+        ),
+      ),
+    );
   }
 
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const traceFilePath = yield* fs.makeTempFileScoped({
-    prefix: `t3code-git-trace2-${process.pid}-`,
-    suffix: ".json",
-  });
+  const { traceFilePath, env, failure } = yield* makeTrace2File;
   const hookStartByChildKey = new Map<string, { hookName: string; startedAtMs: number }>();
   const credentialHelperByChildKey = new Map<string, string>();
   const traceTailState = yield* Ref.make<TraceTailState>({
@@ -1337,12 +1511,7 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
 
   yield* Effect.addFinalizer(finalizeTrace2Monitor);
 
-  return {
-    env: {
-      GIT_TRACE2_EVENT: traceFilePath,
-    },
-    flush: readTraceDelta,
-  };
+  return { env, flush: readTraceDelta, failure };
 });
 
 const GIT_CHECKOUT_PROGRESS_LINE = /Updating files:\s+(\d+)%\s+\((\d+)\/(\d+)\)/;
@@ -1360,8 +1529,6 @@ export function parseGitCheckoutProgressLine(
   }
   return { percent: Math.max(0, Math.min(100, percent)), completed, total };
 }
-
-const OUTPUT_LINE_SEPARATOR = /\r\n|\r|\n/;
 
 const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const lenientUtf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -1415,14 +1582,23 @@ const collectOutput = Effect.fnUntraced(function* (
   appendTruncationMarker: boolean,
   onLine: ((line: string) => Effect.Effect<void, never>) | undefined,
   keepLineCallbacksAfterTruncation = false,
-): Effect.fn.Return<{ readonly text: string; readonly truncated: boolean }, GitCommandError> {
+): Effect.fn.Return<
+  { readonly text: string; readonly truncated: boolean; readonly length: number },
+  GitCommandError
+> {
   const lineDecoder = keepLineCallbacksAfterTruncation && onLine ? new TextDecoder() : null;
   const lineStreamDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const chunks: Array<Uint8Array> = [];
   let bytes = 0;
+  // Counts the characters of output that is cut off, across the cut and between chunks.
+  const lengthDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  let wholeLength = 0;
+  const addLength = (chunk: Uint8Array) => {
+    wholeLength += lengthDecoder.decode(chunk, { stream: true }).length;
+  };
   let lineBuffer = "";
   let truncated = false;
-  // Bound newline-free output; oversized lines are not useful to callbacks.
+  // Bound newline-free output; of an oversized line, only its end can hold Git's own words.
   const maxPendingLineBytes = 64 * 1024;
 
   // Git redraws progress with bare CR; treat it as a line break.
@@ -1448,10 +1624,12 @@ const collectOutput = Effect.fnUntraced(function* (
 
   const processChunk = Effect.fnUntraced(function* (chunk: Uint8Array) {
     if (appendTruncationMarker && truncated) {
+      addLength(chunk);
       if (lineDecoder) {
         lineBuffer += lineDecoder.decode(chunk, { stream: true });
         yield* emitCompleteLines(false);
-        if (lineBuffer.length > maxPendingLineBytes) lineBuffer = "";
+        if (lineBuffer.length > maxPendingLineBytes)
+          lineBuffer = lineBuffer.slice(-MAX_GIT_MESSAGE_LENGTH);
       }
       return;
     }
@@ -1470,6 +1648,7 @@ const collectOutput = Effect.fnUntraced(function* (
         : chunk;
     bytes += chunkToDecode.byteLength;
     truncated = appendTruncationMarker && nextBytes > maxOutputBytes;
+    if (truncated) [...chunks, chunk].forEach(addLength);
 
     chunks.push(chunkToDecode);
     if (onLine) {
@@ -1496,10 +1675,9 @@ const collectOutput = Effect.fnUntraced(function* (
     if (lineDecoder) lineBuffer += lineDecoder.decode();
     yield* emitCompleteLines(true);
   }
-  return {
-    text: decodeGitText(Buffer.concat(chunks), truncated),
-    truncated,
-  };
+  const text = decodeGitText(Buffer.concat(chunks), truncated);
+  const length = truncated ? wholeLength + lengthDecoder.decode().length : text.length;
+  return { text, truncated, length };
 });
 
 /** Windows Git needs core.longpaths beyond MAX_PATH (260); OS LongPathsEnabled alone is insufficient. */
@@ -1625,7 +1803,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // `git config` alone reads only the file `GIT_CONFIG` names, and a push reads all of them.
     const env = { GIT_CONFIG: undefined };
     const command = { operation: "GitVcsDriver.configuredHooks", cwd, args, env };
-    const listed = yield* executeRaw({ ...command, allowNonZeroExit: true }).pipe(
+    const listed = yield* executeRaw(command).pipe(
       Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
     );
     // Git exits 1 when no key matches.
@@ -1680,6 +1858,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const context = gitCommandContext(command);
     const located = yield* executeRaw(command).pipe(
       Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
+      Effect.filterOrFail(
+        (result) => result.exitCode === 0,
+        (result) => unexpectedExit(command, result),
+      ),
     );
     const answer = located.stdout.replace(/\r?\n$/, "");
     if (answer === "" || located.stdoutTruncated) {
@@ -1874,6 +2056,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
+  /** Runs Git once and returns the result of any exit code, whatever `allowNonZeroExit` says. */
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
     function* (input) {
       const callBeforeGitExecute = yield* GitVcsDriver.BeforeGitExecute;
@@ -1977,6 +2160,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
       const runGitCommand = Effect.fn("runGitCommand")(function* () {
         const { trace2Monitor, child } = yield* withDeadline(startGitProcess());
+        const lastGitLines = input.keepLineCallbacksAfterTruncation ? makeLastGitLines() : null;
+        const onStderrLine = input.progress?.onStderrLine;
         const waitForExit = Effect.fnUntraced(function* () {
           if (input.progress?.onProcessStarted) yield* input.progress.onProcessStarted();
           return yield* Effect.all(
@@ -1994,7 +2179,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 child.stderr,
                 maxOutputBytes,
                 appendTruncationMarker,
-                input.progress?.onStderrLine,
+                lastGitLines === null
+                  ? onStderrLine
+                  : (line) => {
+                      lastGitLines.add(line);
+                      return onStderrLine?.(line) ?? Effect.void;
+                    },
                 input.keepLineCallbacksAfterTruncation,
               ),
               child.exitCode.pipe(
@@ -2026,21 +2216,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
 
-        if (!input.allowNonZeroExit && exitCode !== 0) {
-          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderr.text });
-          return yield* new GitCommandError({
-            ...gitCommandContext(commandInput),
-            ...facts,
-            detail: gitFailureDetail(facts.reason ?? null),
-          });
-        }
-
         return {
           exitCode,
           stdout: stdout.text,
           stderr: stderr.text,
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
+          ...(stdout.truncated ? { stdoutLength: stdout.length } : {}),
+          ...(stderr.truncated ? { stderrLength: stderr.length } : {}),
+          ...(stderr.truncated && lastGitLines ? { lastGitLines: lastGitLines.lines } : {}),
+          ...(exitCode === 0 ? {} : yield* trace2Monitor.failure),
         } satisfies GitVcsDriver.ExecuteGitResult;
       });
 
@@ -2077,6 +2262,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           error._tag === "UnreadableConfigResult" || error.reason === "config_unreadable",
       }),
       Effect.catchTags({ UnreadableConfigResult: ({ result }) => Effect.succeed(result) }),
+      Effect.filterOrFail(
+        (result) => input.allowNonZeroExit === true || result.exitCode === 0,
+        (result) => unexpectedExit(input, result),
+      ),
     );
 
   const execute: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
@@ -2155,6 +2344,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? { keepLineCallbacksAfterTruncation: true }
         : {}),
       ...(progress ? { progress } : {}),
+      ...(options.quoteGitLines ? { tracesErrors: true } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       ...(options.pushes ? { pushes: true } : {}),
     });
@@ -2173,20 +2363,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
-  const unexpectedExit = (
-    operation: string,
-    cwd: string,
-    args: readonly string[],
-    result: GitVcsDriver.ExecuteGitResult,
-  ) => {
-    const facts = gitFailureFacts(result);
-    return new GitCommandError({
-      ...gitCommandContext({ operation, cwd, args }),
-      ...facts,
-      detail: gitFailureDetail(facts.reason ?? null),
-    });
-  };
-
   // Exit 1 is how these probes say "absent"; any other failure (128 on an unreadable ref store)
   // must not read as absence, or a broken repository looks like one without the ref.
   const probeGit = (
@@ -2200,7 +2376,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.flatMap((result) => {
         if (result.exitCode === 0) return Effect.succeed(true);
         if (result.exitCode === absentExitCode) return Effect.succeed(false);
-        return Effect.fail(unexpectedExit(operation, cwd, args, result));
+        return Effect.fail(unexpectedExit({ operation, cwd, args }, result));
       }),
     );
 
@@ -2232,7 +2408,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catchIf(
         (error) => error.reason === "timed_out",
         (error) =>
-          Effect.flatMap(timeline.describe, (diagnostics) =>
+          Effect.flatMap(timeline.describe(), (diagnostics) =>
             Effect.fail(
               new GitCommandError({
                 ...error,
@@ -2243,7 +2419,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ),
       ),
     );
-    return { ...result, diagnostics: result.exitCode === 0 ? "" : yield* timeline.describe };
+    return {
+      ...result,
+      diagnostics: result.exitCode === 0 ? "" : yield* timeline.describe(result.errorShapes),
+    };
   });
 
   const remoteFailure = (
@@ -7367,13 +7546,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
       : {};
 
-    // Both reads leave the repository alone, so they share one round trip before the checkout.
-    const [configuredCheckoutWorkers, base] = yield* Effect.all(
+    // The reads leave the repository alone, so they share one round trip before the checkout.
+    const [configuredCheckoutWorkers, base, branchBefore] = yield* Effect.all(
       [
         readConfigValue(input.cwd, "checkout.workers"),
         input.newRefName && input.baseRefName
           ? resolveBranchBase(input.cwd, input.baseRefName)
           : Effect.succeed(null),
+        newRefName
+          ? Effect.succeed(true)
+          : branchExists(input.cwd, checkoutRef).pipe(Effect.orElseSucceed(() => false)),
       ],
       { concurrency: "unbounded" },
     );
@@ -7383,47 +7565,58 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const fastCheckout =
       checkoutCache !== undefined && options?.fastCheckout === true && !deferCheckout;
     const cacheGeneration = fastCheckout ? yield* checkoutCache.currentGeneration : 0;
-    const addCheckout = executeGitWithStableDiagnostics(
-      "GitVcsDriver.createWorktree",
-      input.cwd,
-      [
-        "-c",
-        `checkout.workers=${checkoutWorkers}`,
-        "worktree",
-        "add",
-        ...(deferCheckout ? ["--no-checkout"] : []),
-        ...(lockReason ? ["--lock", "--reason", lockReason] : []),
-        "--",
-        worktreePath,
-        checkoutRef,
-      ],
-      {
-        checkoutVolumes,
-        fallbackErrorDetail: "git worktree add failed",
-        quoteGitLines: true,
-        // Large checkouts and post-checkout hooks can legitimately run for many
-        // minutes; a fixed deadline kills them and leaves an orphaned worktree.
-        timeoutMs: null,
-        // Hooks and filter drivers may print without bound; only progress lines are read.
-        appendTruncationMarker: true,
-        keepLineCallbacksAfterTruncation: true,
-        ...(deferCheckout ? {} : checkoutProgressOptions),
-      },
+    // A folder on disk means Git got as far as creating the worktree, or that it is someone else's.
+    // `git worktree add` also makes a branch of its own for a name that only a remote has.
+    const leftNothing = directoryEntryExists(worktreePath).pipe(
+      Effect.flatMap((exists) =>
+        exists || branchBefore
+          ? Effect.succeed(!exists)
+          : branchExists(input.cwd, checkoutRef).pipe(Effect.map((left) => !left)),
+      ),
+      Effect.orElseSucceed(() => false),
     );
-    // Git can die listing a sibling worktree another `worktree add` is still registering. That
-    // add created nothing, so it is repeated; a checkout already on disk means Git got further
-    // (a post-checkout hook can hit the same race) and its failure stands.
-    const stockCheckout = addCheckout.pipe(
-      retryWhileOsBusy({
-        ...GIT_CLASH_RETRY,
-        while: (error) =>
-          error.reason === "worktree_registration_incomplete" &&
-          fileSystem.exists(worktreePath).pipe(
-            Effect.orElseSucceed(() => true),
-            Effect.map((checkoutExists) => !checkoutExists),
-          ),
-      }),
-    );
+    const addCheckout = ({ workers = checkoutWorkers, registersOnly = deferCheckout }) =>
+      executeGitWithStableDiagnostics(
+        "GitVcsDriver.createWorktree",
+        input.cwd,
+        [
+          "-c",
+          `checkout.workers=${workers}`,
+          "worktree",
+          "add",
+          ...(registersOnly ? ["--no-checkout"] : []),
+          ...(lockReason ? ["--lock", "--reason", lockReason] : []),
+          "--",
+          worktreePath,
+          checkoutRef,
+        ],
+        {
+          checkoutVolumes,
+          fallbackErrorDetail: "git worktree add failed",
+          quoteGitLines: true,
+          // Large checkouts and post-checkout hooks can legitimately run for many
+          // minutes; a fixed deadline kills them and leaves an orphaned worktree.
+          timeoutMs: null,
+          // Hooks and filter drivers may print without bound; only progress lines are read.
+          appendTruncationMarker: true,
+          keepLineCallbacksAfterTruncation: true,
+          ...(registersOnly ? {} : checkoutProgressOptions),
+        },
+      ).pipe(
+        // Git can die listing a sibling worktree another `worktree add` is still registering. That
+        // add created nothing, so it is repeated; a checkout already on disk means Git got further
+        // (a post-checkout hook can hit the same race) and its failure stands.
+        retryWhileOsBusy({
+          ...GIT_CLASH_RETRY,
+          while: (error) =>
+            error.reason === "worktree_registration_incomplete" &&
+            fileSystem.exists(worktreePath).pipe(
+              Effect.orElseSucceed(() => true),
+              Effect.map((checkoutExists) => !checkoutExists),
+            ),
+        }),
+      );
+    const stockCheckout = addCheckout({});
     const sparseCheckout =
       sparsePatterns === null
         ? Effect.void
@@ -7433,7 +7626,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "GitVcsDriver.createWorktree.sparseCheckout",
               worktreePath,
               ["sparse-checkout", "set", "--no-cone", "--stdin"],
-              { stdin: sparsePatterns, writesSharedConfig: true },
+              { stdin: sparsePatterns, writesSharedConfig: true, quoteGitLines: true },
             );
             yield* executeGitWithStableDiagnostics(
               "GitVcsDriver.createWorktree.checkout",
@@ -7442,6 +7635,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               {
                 checkoutVolumes,
                 fallbackErrorDetail: "git checkout failed",
+                quoteGitLines: true,
                 timeoutMs: null,
                 appendTruncationMarker: true,
                 keepLineCallbacksAfterTruncation: true,
@@ -7480,6 +7674,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           );
           const runCheckoutGit = (args: string[]) =>
             executeGit(operation, cwd, ["-c", `checkout.workers=${checkoutWorkers}`, ...args], {
+              quoteGitLines: true,
               timeoutMs: null,
             }).pipe(Effect.map((result) => result.stdout));
           if ((yield* fileSystem.readDirectory(cwd)).some((entry) => entry !== ".git"))
@@ -7533,10 +7728,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               refName: checkoutRef,
               checkoutWorkers,
               lockReason,
+              register: addCheckout({ registersOnly: true }),
             })
             .pipe(Effect.flatMap((cloned) => (cloned ? Effect.void : stockCheckout)))
         : stockCheckout
     ).pipe(
+      // A failure nobody can name may be a one-off, so it is repeated once where nothing is left of
+      // it. One worker starts no helper processes, whose death is one way to fail like this.
+      Effect.catchIf(
+        (error) => error.reason === undefined && error.exitCode !== undefined,
+        (error) =>
+          Effect.gen(function* () {
+            if (!(yield* leftNothing)) return yield* error;
+            yield* Effect.logWarning(
+              "git worktree add failed for an unknown reason and left nothing behind; repeating it once",
+              {
+                exitCode: error.exitCode,
+                stderrLength: error.stderrLength,
+                diagnostics: error.diagnostics,
+              },
+            );
+            yield* addCheckout({ workers: "1" });
+          }),
+      ),
       Effect.andThen(options?.releasedFamily ? releasedFamilyCheckout : sparseCheckout),
       Effect.andThen(
         fastCheckout ? checkoutCache.schedule(worktreePath, cacheGeneration) : Effect.void,
@@ -8102,9 +8316,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         });
         if (head.exitCode !== 0 && head.exitCode !== 1) {
           return yield* unexpectedExit(
-            "GitVcsDriver.countUnmergedCommits.branch",
-            cwd,
-            headArgs,
+            { operation: "GitVcsDriver.countUnmergedCommits.branch", cwd, args: headArgs },
             head,
           );
         }
@@ -8511,7 +8723,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const result = yield* runFetch(scopedArgs);
     if (result.exitCode === 0) return true;
     if (
-      result.stderr.split(/\r?\n/).includes(`fatal: couldn't find remote ref refs/heads/${branch}`)
+      result.stderr
+        .split(OUTPUT_LINE_SEPARATOR)
+        .includes(`fatal: couldn't find remote ref refs/heads/${branch}`)
     ) {
       return false;
     }
@@ -8865,6 +9079,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", input.cwd, args, {
           timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
           allowNonZeroExit: true,
+          quoteGitLines: true,
         }).pipe(Effect.map((result) => ({ ...result, args }))),
     }).pipe(
       Effect.flatten,
@@ -9231,7 +9446,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.switchRef.createTrackingBranch",
           input.cwd,
           ["branch", "--no-track", "--", newTrackingBranch, startRef],
-          { fallbackErrorDetail: "git branch create failed" },
+          { fallbackErrorDetail: "git branch create failed", quoteGitLines: true },
         );
         // An untracked branch of this name would make every later switch to the remote detach.
         yield* executeGitWithStableDiagnostics(

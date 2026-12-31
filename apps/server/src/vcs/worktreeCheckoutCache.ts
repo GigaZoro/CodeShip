@@ -6,7 +6,6 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -505,7 +504,9 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
 
   /**
    * Creates the worktree from the cache. False means nothing was created and the caller should
-   * run `git worktree add`; any partial worktree has been removed again.
+   * run `git worktree add`; any partial worktree has been removed again, and one that could not be
+   * fails this instead. `register` is the caller's own `git worktree add --no-checkout`; its
+   * failure passes through to the caller.
    */
   const create = Effect.fn("WorktreeCheckoutCache.create")(function* (input: {
     readonly cwd: string;
@@ -513,6 +514,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     readonly refName: string;
     readonly checkoutWorkers: string;
     readonly lockReason?: string | undefined;
+    readonly register: Effect.Effect<unknown, GitCommandError>;
   }) {
     if (!(yield* gitSupported)) return false;
     const worktreePath = path.resolve(input.cwd, input.worktreePath);
@@ -623,35 +625,34 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       Effect.andThen(
         git("rollback", input.cwd, ["worktree", "remove", "--force", "--", worktreePath]),
       ),
-      Effect.flatMap((removed) =>
-        removed === null
-          ? Effect.logWarning("could not remove a partially created worktree", { worktreePath })
-          : Effect.void,
+      Effect.map((removed) => removed !== null),
+      Effect.tap((removed) =>
+        removed
+          ? Effect.void
+          : Effect.logWarning("could not remove a partially created worktree", { worktreePath }),
       ),
     );
     // Registration and the rollback that undoes it can't be separated by an interruption.
     const target = yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const registered = yield* git("register", input.cwd, [
-          "worktree",
-          "add",
-          "--no-checkout",
-          ...(input.lockReason ? ["--lock", "--reason", input.lockReason] : []),
-          "--",
-          worktreePath,
-          input.refName,
-        ]);
-        if (registered === null) return null;
-        return yield* restore(populate).pipe(
+        yield* input.register;
+        const populated = yield* restore(populate).pipe(
           Effect.catch((cause) =>
             Effect.logWarning("worktree checkout cache failed; using git worktree add", {
               cause,
             }).pipe(Effect.as(null)),
           ),
-          Effect.onExit((exit) =>
-            Exit.isSuccess(exit) && exit.value !== null ? Effect.void : rollback,
-          ),
+          Effect.onError(() => rollback),
         );
+        if (populated === null && !(yield* rollback)) {
+          return yield* new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git worktree add",
+            cwd: input.cwd,
+            detail: "git worktree add failed: could not remove the partially created worktree",
+          });
+        }
+        return populated;
       }),
     );
     if (target === null) return false;

@@ -64,6 +64,18 @@ function processOutput(): GitVcsDriver.ExecuteGitResult {
   };
 }
 
+/** Ends as the driver does for a caller that reads the exit code itself. */
+const failedClone = (input: GitVcsDriver.ExecuteGitInput, lines: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    assert.isTrue(input.allowNonZeroExit);
+    for (const line of lines) yield* input.progress?.onStderrLine?.(line) ?? Effect.void;
+    return {
+      ...processOutput(),
+      exitCode: ChildProcessSpawner.ExitCode(128),
+      stderr: `${lines.join("\n")}\n`,
+    };
+  });
+
 function layer(input: {
   readonly provider?: SourceControlProvider.SourceControlProvider["Service"];
   readonly git?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
@@ -335,19 +347,7 @@ it.effect(
         Effect.provide(
           layer({
             git: {
-              execute: (input) =>
-                Effect.gen(function* () {
-                  for (const line of stderrLines) {
-                    yield* input.progress?.onStderrLine?.(line) ?? Effect.void;
-                  }
-                  return yield* new GitCommandError({
-                    operation: input.operation,
-                    command: "git",
-                    cwd: input.cwd,
-                    detail: "Git command exited with a non-zero status.",
-                    exitCode: 128,
-                  });
-                }),
+              execute: (input) => failedClone(input, stderrLines),
             },
           }),
         ),
@@ -363,6 +363,39 @@ it.effect(
         "(message withheld) fatal: early EOF fatal: unable to access '…': …",
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("says why a clone failed when git's words are in no listed shape", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-clone-unlisted-" });
+    const source = path.join(parent, "private-source");
+    const run = (args: ReadonlyArray<string>) =>
+      git.execute({ operation: "test.git", cwd: parent, args });
+    yield* run(["init", source]);
+    yield* run(["config", "--file", path.join(source, ".git", "config"), "core.bare", "private"]);
+
+    const error = yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      return yield* service
+        .cloneRepository({ remoteUrl: source, destinationPath: path.join(parent, "checkout") })
+        .pipe(Effect.flip);
+    }).pipe(Effect.provide(layer({ git })));
+
+    assert.include(error.detail, "fatal: bad boolean config value '…' for '…'");
+    assert.notInclude(error.detail, "private");
+  }).pipe(
+    Effect.provide(
+      GitVcsDriver.layer.pipe(
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-clone-unlisted-config-" }),
+        ),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );
 
 it.effect("reports a Git LFS download as progress only while its partial files change", () =>
@@ -506,28 +539,19 @@ it.effect("says a clone that ran out of time timed out, not git's last remote li
 function rejectingSsh(
   urls: Array<string>,
   httpsFails: boolean,
-  reason: GitCommandError["reason"] = "authentication_failed",
+  sshLine = "git@github.com: Permission denied (publickey).",
 ) {
   return {
     execute: (input: GitVcsDriver.ExecuteGitInput) =>
-      Effect.gen(function* () {
+      Effect.suspend(() => {
         const url = input.args.at(-2)!;
         urls.push(url);
-        if (url.startsWith("https://") && !httpsFails) return processOutput();
-        yield* (
-          input.progress?.onStderrLine?.(
-            url.startsWith("https://")
-              ? "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
-              : "git@github.com: Permission denied (publickey).",
-          ) ?? Effect.void
-        );
-        return yield* new GitCommandError({
-          operation: input.operation,
-          command: "git",
-          cwd: input.cwd,
-          reason,
-          detail: "Git command exited with a non-zero status.",
-        });
+        if (!url.startsWith("https://")) return failedClone(input, [sshLine]);
+        return httpsFails
+          ? failedClone(input, [
+              "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            ])
+          : Effect.succeed(processOutput());
       }),
   } satisfies Partial<GitVcsDriver.GitVcsDriver["Service"]>;
 }
@@ -598,13 +622,13 @@ it.effect.each([
 );
 
 it.effect.each([
-  ["the caller asked for SSH", "ssh", "authentication_failed"],
-  ["git failed for another reason", undefined, "remote_unreachable"],
-] as const)("does not retry over HTTPS when %s", ([, protocol, reason]) =>
+  ["the caller asked for SSH", "ssh", undefined],
+  ["git failed for another reason", undefined, "fatal: Could not read from remote repository."],
+] as const)("does not retry over HTTPS when %s", ([, protocol, sshLine]) =>
   Effect.gen(function* () {
     const urls: Array<string> = [];
     yield* Effect.flip(
-      cloneInTemporaryDirectory(rejectingSsh(urls, false, reason), {
+      cloneInTemporaryDirectory(rejectingSsh(urls, false, sshLine), {
         remoteUrl: CLONE_URLS.sshUrl,
         ...(protocol === undefined ? {} : { protocol }),
       }),
@@ -633,29 +657,19 @@ it.effect.each([
     const error = yield* Effect.flip(
       cloneInTemporaryDirectory(
         {
-          execute: (input) =>
-            Effect.gen(function* () {
-              const cloneUrl = input.args.at(-2)!;
-              // Git treats @ in a pathless URL's query as userinfo, losing the query delimiter.
-              const diagnosticUrl =
-                cloneUrl === "https://github.com?access_token=abc@secret"
-                  ? "https://secret"
-                  : cloneUrl;
-              yield* (
-                input.progress?.onStderrLine?.(
-                  unquoted
-                    ? `fatal: ${diagnosticUrl}/info/refs not valid: is this a git repository?`
-                    : `fatal: unable to access '${diagnosticUrl}/': Could not resolve host: github.com`,
-                ) ?? Effect.void
-              );
-              return yield* new GitCommandError({
-                operation: input.operation,
-                command: "git",
-                cwd: input.cwd,
-                detail: "Git command exited with a non-zero status.",
-                exitCode: 128,
-              });
-            }),
+          execute: (input) => {
+            const cloneUrl = input.args.at(-2)!;
+            // Git treats @ in a pathless URL's query as userinfo, losing the query delimiter.
+            const diagnosticUrl =
+              cloneUrl === "https://github.com?access_token=abc@secret"
+                ? "https://secret"
+                : cloneUrl;
+            return failedClone(input, [
+              unquoted
+                ? `fatal: ${diagnosticUrl}/info/refs not valid: is this a git repository?`
+                : `fatal: unable to access '${diagnosticUrl}/': Could not resolve host: github.com`,
+            ]);
+          },
         },
         { remoteUrl: `${remote}?access_token=${token}` },
       ),

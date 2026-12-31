@@ -3552,6 +3552,19 @@ it.effect.each([
     attempts: 2,
   },
   {
+    name: "authentication after a progress update",
+    stderr:
+      "Receiving objects:  50% (1/2)\rfatal: Authentication failed for 'https://example.com/repo.git/'",
+    expected: "could not authenticate with the remote",
+  },
+  {
+    name: "reference lock after a progress update",
+    stderr:
+      "Receiving objects:  50% (1/2)\rerror: cannot lock ref 'refs/remotes/origin/main': is at abc but expected def",
+    expected: "could not update a local reference",
+    attempts: 2,
+  },
+  {
     name: "broken local ref",
     stderr: "fatal: bad object refs/remotes/origin/dev 2",
     expected: "broken local ref",

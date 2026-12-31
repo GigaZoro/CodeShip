@@ -657,7 +657,8 @@ describe("IssueService", () => {
       yield* readRepositories(0);
       const before = semaphores();
       yield* readRepositories(25);
-      expect(semaphores()).toBe(before);
+      // Every semaphore of the process counts, so others that end meanwhile make it fewer.
+      expect(semaphores()).toBeLessThanOrEqual(before);
     }),
   );
 
