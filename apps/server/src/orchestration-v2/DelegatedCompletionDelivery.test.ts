@@ -3258,6 +3258,112 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
+    it.effect("a refused wake shows its reason and is tried again once the chat can run", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:held-wake");
+        const runId = RunId.make("run:held-wake");
+        const taskId = NodeId.make("task:held-wake");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make("project:held-wake"),
+          runId,
+          rootNodeId: NodeId.make("root:held-wake"),
+          taskId,
+          deliveryState: "claimed",
+          deliveryTaskIds: [taskId],
+          completionWake: "always",
+          parentRunStatus: "completed",
+          now,
+        });
+        const delivery = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!
+          .delegatedCompletion!.delivery!;
+        const since = "2026-12-31T10:00:00.000Z";
+        const hold = (key: string, reason: string | null, generation = delivery.generation) =>
+          orchestrator.dispatch({
+            type: "delegated_task.completion-delivery.hold",
+            commandId: CommandId.make(`command:held-wake:${key}`),
+            threadId,
+            parentRunId: runId,
+            generation,
+            messageId: delivery.messageId,
+            since: key === "first" ? since : "2026-12-31T11:00:00.000Z",
+            reason,
+          });
+        const shown = Effect.map(
+          orchestrator.getThreadShell(threadId),
+          (shell) => shell?.undeliveredResults?.held,
+        );
+
+        yield* hold("first", "No account.");
+        assert.deepEqual(yield* shown, { since, reason: "No account." });
+        assert.lengthOf((yield* hold("same", "No account.")).storedEvents, 0);
+        assert.lengthOf((yield* hold("stale", null, 9)).storedEvents, 0);
+        yield* hold("changed", null);
+        assert.deepEqual(yield* shown, { since, reason: null });
+
+        const userMessage = (key: string, model: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`command:held-wake:${key}`),
+            threadId,
+            messageId: MessageId.make(`message:held-wake:${key}`),
+            text: "Go on",
+            attachments: [],
+            modelSelection: { ...modelSelection, model },
+            dispatchMode: { type: "queue_after_active" },
+          });
+        for (const retried of [
+          orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("command:held-wake:model"),
+            threadId,
+            modelSelection: { ...modelSelection, model: "gpt-5.5" },
+          }),
+          userMessage("message-with-new-model", "gpt-5.6"),
+          userMessage("message-on-same-model", "gpt-5.6"),
+        ]) {
+          yield* retried;
+          // Offers are queued inside the awaited dispatch, so the sentinel comes first only without one.
+          yield* requests.offer({
+            threadId,
+            providerThreadId: ProviderThreadId.make("provider-thread:held-wake"),
+            driver,
+            detail: "sentinel",
+          });
+          const wake = yield* requests.take;
+          assert.equal(wake.delegatedCompletion?.messageId, delivery.messageId);
+          assert.equal((yield* requests.take).detail, "sentinel");
+        }
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make("command:held-wake:deliver"),
+          threadId,
+          messageId: delivery.messageId,
+          text: "Delegated task completed",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          delegatedCompletion: {
+            parentRunId: runId,
+            generation: delivery.generation,
+            taskIds: delivery.taskIds,
+          },
+        });
+        const parent = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === runId,
+        );
+        assert.deepEqual(parent?.delegatedCompletion?.delivery, delivery);
+        assert.isUndefined(yield* shown);
+      }),
+    );
+
     it.effect("a repeated wake upgrade offers a result whose first offer failed", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;

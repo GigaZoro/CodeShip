@@ -1,6 +1,7 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
+  type OrchestrationV2CompletionDeliveryHold,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2RemoteTaskChild,
@@ -495,6 +496,15 @@ function trimUndeliveredLabel(value: string | null | undefined): string | undefi
     : trimmed;
 }
 
+/** The hold that began first, which a thread shows when several of its wakes are refused. */
+export function earliestCompletionHold(
+  left: OrchestrationV2CompletionDeliveryHold | undefined,
+  right: OrchestrationV2CompletionDeliveryHold | undefined,
+): OrchestrationV2CompletionDeliveryHold | undefined {
+  if (left === undefined || right === undefined) return left ?? right;
+  return Date.parse(right.since) < Date.parse(left.since) ? right : left;
+}
+
 /**
  * Compact summary of finished app-owned delegated tasks and commands whose results have not yet
  * been delivered back to this thread. Kept separate from `derivePendingBackgroundWork` so finished
@@ -528,6 +538,7 @@ export function deriveUndeliveredDelegatedResults(input: {
     readonly completedMs: number;
     readonly item: OrchestrationV2UndeliveredResultItem;
   }> = [];
+  let held: OrchestrationV2CompletionDeliveryHold | undefined;
 
   for (const task of input.subagents) {
     if (task.origin !== "app_owned" || !isTerminalDelegatedTaskStatus(task.status)) continue;
@@ -541,6 +552,7 @@ export function deriveUndeliveredDelegatedResults(input: {
         if (ownerRun.status === "rolled_back") continue;
         const disposition = ownerRun.delegatedCompletion?.disposition;
         if (disposition === "stopped" || disposition === "disposed") continue;
+        held = earliestCompletionHold(held, ownerRun.delegatedCompletion?.delivery?.held);
       }
     }
     const kind = task.command !== undefined ? ("command" as const) : ("subagent" as const);
@@ -598,6 +610,7 @@ export function deriveUndeliveredDelegatedResults(input: {
     count: items.length,
     counts: { subagent: subagentCount, command: commandCount },
     ...(oldestCompletedAt === undefined ? {} : { oldestCompletedAt }),
+    ...(held === undefined ? {} : { held }),
     items: items.slice(0, UNDELIVERED_RESULTS_SAMPLE_LIMIT),
   };
 }
