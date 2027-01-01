@@ -12,6 +12,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
@@ -934,8 +935,182 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
+  const mcpFixture = Effect.fn(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const userHome = path.join(root, "user");
+    const profileDirectory = path.join(root, "profile");
+    const user = path.join(userHome, ".gemini", "config", "mcp_config.json");
+    const local = path.join(profileDirectory, "config", "mcp_config.json");
+    const hooks = path.join(profileDirectory, "config", "hooks.json");
+    yield* fs.makeDirectory(path.dirname(user), { recursive: true });
+    yield* fs.makeDirectory(path.dirname(local), { recursive: true });
+    const profiles = yield* makeAntigravityLoginProfiles(
+      profileDirectory,
+      ProviderInstanceId.make("mcp-test"),
+      "oauth-personal",
+      userHome,
+    );
+    return {
+      fs,
+      path,
+      user,
+      local,
+      hooks,
+      profileDirectory,
+      prepare: prepareAntigravityProfile({ profileDirectory, userHome }),
+      prepareWindows: prepareAntigravityProfile({ profileDirectory, userHome, platform: "win32" }),
+      stage: profiles.stage("d81024f1-0675-4660-9f22-e04c8ed0bd32"),
+    };
+  });
+  const sharedServers = '{"mcpServers":{"shared":{"command":"shared-tool"}}}';
+
+  it.effect.each(["", " \t\r\n"])(
+    "picks up a newly created user MCP config over the CLI placeholder %j",
+    (placeholder) =>
+      Effect.gen(function* () {
+        const { fs, user, local, prepare } = yield* mcpFixture();
+        yield* prepare;
+        yield* fs.writeFileString(local, placeholder);
+        yield* fs.writeFileString(user, sharedServers);
+        yield* prepare;
+        expect(yield* fs.readFileString(local)).toBe(sharedServers);
+        expect((yield* fs.lstat(local)).type).toBe(isWindowsHost ? "File" : "SymbolicLink");
+        yield* fs.remove(user);
+        yield* prepare;
+        expect(yield* Effect.isFailure(fs.lstat(local))).toBe(true);
+      }),
+  );
+
+  it.effect("warns only when the profile's own MCP config shadows a user config", () =>
+    Effect.gen(function* () {
+      const { fs, user, local, prepare } = yield* mcpFixture();
+      const warnings: unknown[] = [];
+      const logger = Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Warn") warnings.push(message);
+      });
+      const launch = prepare.pipe(Effect.provide(Logger.layer([logger])));
+      yield* fs.writeFileString(local, '{"mcpServers":{}}');
+      yield* launch;
+      expect(warnings).toEqual([]);
+      yield* fs.writeFileString(user, sharedServers);
+      yield* launch;
+      expect(yield* fs.readFileString(local)).toBe('{"mcpServers":{}}');
+      expect(warnings).toContainEqual([
+        expect.stringContaining("shadows"),
+        { link: local, target: user },
+      ]);
+    }),
+  );
+
+  it.effect.each(["", " \t\r\n"])("leaves blank config files %j out of a new sign-in", (blank) =>
+    Effect.gen(function* () {
+      const { fs, path, local, hooks, stage } = yield* mcpFixture();
+      yield* fs.writeFileString(local, blank);
+      yield* fs.writeFileString(hooks, blank);
+      const { home } = yield* stage;
+      expect(yield* fs.exists(path.join(home, "config", "mcp_config.json"))).toBe(false);
+      expect(yield* fs.exists(path.join(home, "config", "hooks.json"))).toBe(false);
+    }),
+  );
+
+  it.effect("keeps local MCP and hooks independent of the previous sign-in", () =>
+    Effect.gen(function* () {
+      const { fs, path, user, local, hooks, stage, prepareWindows } = yield* mcpFixture();
+      yield* fs.writeFileString(user, sharedServers);
+      yield* prepareWindows;
+      yield* fs.writeFileString(local, '{"mcpServers":{}}');
+      yield* fs.writeFileString(hooks, '{"hooks":{"own":[]}}');
+      const { home } = yield* stage;
+      yield* fs.writeFileString(hooks, "{}");
+      yield* fs.remove(local);
+      expect(yield* fs.readFileString(path.join(home, "config", "mcp_config.json"))).toBe(
+        '{"mcpServers":{}}',
+      );
+      expect(yield* fs.readFileString(path.join(home, "config", "hooks.json"))).toBe(
+        '{"hooks":{"own":[]}}',
+      );
+    }),
+  );
+
   it.effect.skipIf(!symlinksSupported)(
-    "links the user's existing global skills and MCP servers without touching real content",
+    "drops MCP links and snapshots linked hooks on sign-in",
+    () =>
+      Effect.gen(function* () {
+        const { fs, path, user, local, hooks, stage } = yield* mcpFixture();
+        yield* fs.writeFileString(user, sharedServers);
+        yield* fs.symlink(user, local);
+        const olderHooks = path.join(path.dirname(hooks), "previous.json");
+        yield* fs.writeFileString(olderHooks, '{"hooks":{}}');
+        yield* fs.symlink(olderHooks, hooks);
+        const { home } = yield* stage;
+        yield* fs.remove(olderHooks);
+        expect(yield* fs.exists(path.join(home, "config", "mcp_config.json"))).toBe(false);
+        expect(yield* fs.readFileString(path.join(home, "config", "hooks.json"))).toBe(
+          '{"hooks":{}}',
+        );
+      }),
+  );
+
+  it.effect.each(["hard link", "managed copy"])(
+    "leaves a Windows MCP %s out of the next sign-in",
+    (kind) =>
+      Effect.gen(function* () {
+        const { fs, path, user, local, stage, prepareWindows } = yield* mcpFixture();
+        yield* fs.writeFileString(user, sharedServers);
+        if (kind === "hard link") {
+          yield* fs.link(user, local);
+        } else {
+          yield* prepareWindows;
+          yield* fs.writeFileString(user, "{}");
+        }
+        const { home } = yield* stage;
+        expect(yield* fs.exists(path.join(home, "config", "mcp_config.json"))).toBe(false);
+      }),
+  );
+
+  it.effect.each(["hard link", "placeholder"])(
+    "replaces a Windows MCP %s with a private copy that follows atomic saves and deletion",
+    (kind) =>
+      Effect.gen(function* () {
+        const { fs, path, user, local, profileDirectory, prepareWindows } = yield* mcpFixture();
+        yield* fs.writeFileString(user, sharedServers);
+        if (kind === "hard link") yield* fs.link(user, local);
+        else yield* fs.writeFileString(local, " \n");
+        yield* prepareWindows;
+        expect(yield* fs.readFileString(local)).toBe(sharedServers);
+        expect((yield* fs.lstat(local)).type).toBe("File");
+        expect((yield* fs.stat(local)).ino).not.toEqual((yield* fs.stat(user)).ino);
+        const manifest = path.join(profileDirectory, ".t3-rule-copies.json");
+        expect(yield* fs.readFileString(manifest)).not.toContain("shared-tool");
+        const pending = path.join(profileDirectory, "replacement.json");
+        yield* fs.writeFileString(pending, '{"mcpServers":{}}');
+        yield* fs.rename(pending, user);
+        yield* prepareWindows;
+        expect(yield* fs.readFileString(local)).toBe('{"mcpServers":{}}');
+        yield* fs.remove(user);
+        yield* prepareWindows;
+        expect(yield* fs.exists(local)).toBe(false);
+      }),
+  );
+
+  it.effect("relinquishes a Windows MCP copy edited in the profile", () =>
+    Effect.gen(function* () {
+      const { fs, user, local, prepareWindows } = yield* mcpFixture();
+      yield* fs.writeFileString(user, sharedServers);
+      yield* prepareWindows;
+      yield* fs.writeFileString(local, '{"mcpServers":{}}');
+      expect(yield* fs.readFileString(user)).toBe(sharedServers);
+      yield* prepareWindows;
+      yield* fs.remove(user);
+      yield* prepareWindows;
+      expect(yield* fs.readFileString(local)).toBe('{"mcpServers":{}}');
+    }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "links the user's existing global skills without touching real content",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -958,15 +1133,6 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         expect(yield* fs.readLink(configLink)).toBe(configSkills);
         expect(yield* isLink(cliLink)).toBe(false);
         expect(yield* fs.exists(path.join(configLink, "review"))).toBe(true);
-        const mcpLink = path.join(profileDirectory, "config", "mcp_config.json");
-        const userMcpConfig = path.join(userHome, ".gemini", "config", "mcp_config.json");
-        expect(yield* isLink(mcpLink)).toBe(false);
-        yield* fs.writeFileString(userMcpConfig, '{"mcpServers":{}}');
-        yield* prepareAntigravityProfile({ profileDirectory, userHome });
-        expect(yield* fs.readLink(mcpLink)).toBe(userMcpConfig);
-        yield* fs.remove(userMcpConfig);
-        yield* prepareAntigravityProfile({ profileDirectory, userHome });
-        expect(yield* isLink(mcpLink)).toBe(false);
 
         // The harness leaves an empty folder where the link was skipped.
         yield* fs.makeDirectory(cliLink, { recursive: true });

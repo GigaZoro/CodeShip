@@ -7,9 +7,8 @@ them off, edit them, and remove them. With more than one machine, pick the machi
 the page remembers it.
 Claude and Codex accounts on the same machine share their servers, so adding or removing a server on
 one changes it on the others, unless you gave an account its own config directory. Each account
-signs in to a server on its own, so each account gets its own list. Antigravity accounts all load
-the servers in
-`~/.gemini/config/mcp_config.json`.
+signs in to a server on its own, so each account gets its own list. Antigravity accounts load
+the servers in `~/.gemini/config/mcp_config.json` unless the profile has its own nonblank MCP config.
 
 New sessions load your changes. To use them in a thread that is already running, choose **Restart
 agent session** in the command palette.

@@ -19,6 +19,7 @@ import {
 import { removeAntigravitySessionFiles } from "../provider/acp/AntigravitySessionFiles.ts";
 import {
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
+  inspectAntigravityMcpConfig,
   isAntigravitySignInRequiredError,
 } from "../provider/antigravityAuthSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -99,6 +100,7 @@ type AntigravityTextRuntime = Pick<
 export interface AntigravityTextGenerationOptions {
   readonly browserAuth: boolean;
   readonly profileDirectory: string;
+  readonly userHome: string;
   readonly defaultModel?: Effect.Effect<string | undefined>;
   readonly makeRuntime: (
     cwd: string,
@@ -112,28 +114,35 @@ export interface AntigravityTextGenerationOptions {
 /** Global hooks and MCP servers can run before a helper can deny a tool request. */
 export const isAntigravityTextGenerationAvailable = Effect.fn(
   "isAntigravityTextGenerationAvailable",
-)(function* (profileDirectory: string) {
+)(function* (profileDirectory: string, userHome?: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  for (const name of ["hooks.json", "mcp_config.json"]) {
-    const configurationPath = path.join(profileDirectory, "config", name);
+  const maxBytes = 64_000n;
+  // Before preparation, predict the next config. At spawn, check what actually reached disk.
+  let mcpPath = path.join(profileDirectory, "config", "mcp_config.json");
+  if (userHome !== undefined) {
+    const mcp = yield* inspectAntigravityMcpConfig(profileDirectory, userHome, { maxBytes });
+    if (mcp.kind === "unsupported") return false;
+    if (mcp.kind !== "local") mcpPath = mcp.target;
+  }
+  for (const [configurationPath, key] of [
+    [path.join(profileDirectory, "config", "hooks.json"), "hooks"],
+    [mcpPath, "mcpServers"],
+  ] as const) {
     if (!(yield* fs.exists(configurationPath))) {
       continue;
     }
     const info = yield* fs.stat(configurationPath);
-    if (info.type !== "File" || info.size > 64_000n) {
+    if (info.type !== "File" || info.size > maxBytes) {
       return false;
     }
-    // CLI 1.5.8 writes a 0-byte mcp_config.json before any server exists.
     const empty = yield* fs.readFileString(configurationPath).pipe(
       Effect.flatMap((text) =>
         text.trim().length === 0
           ? Effect.succeed(true)
           : decodeConfiguration(text).pipe(
               Effect.flatMap((configuration) =>
-                decodeConfigurationObject(
-                  configuration[name === "hooks.json" ? "hooks" : "mcpServers"] ?? configuration,
-                ),
+                decodeConfigurationObject(configuration[key] ?? configuration),
               ),
               Effect.map((configuration) => Object.keys(configuration).length === 0),
             ),
@@ -179,7 +188,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
   });
 
   const available = Effect.suspend(() =>
-    isAntigravityTextGenerationAvailable(options.profileDirectory),
+    isAntigravityTextGenerationAvailable(options.profileDirectory, options.userHome),
   ).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path));
 
   const runAntigravityJson = Effect.fn("AntigravityTextGeneration.runJson")(

@@ -23,7 +23,7 @@ import * as AcpErrors from "effect-acp/errors";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
-import { linkPath } from "./Drivers/ClaudeAccountHome.ts";
+import { isHardLinkTo, linkPath } from "./Drivers/ClaudeAccountHome.ts";
 import {
   antigravityUserSkillDirectories,
   resolveAntigravityUserHome,
@@ -347,10 +347,18 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
     base: string,
     instanceId: ProviderInstanceId,
     authMethod: AntigravityAuthMethod = "oauth-personal",
+    userHome?: string,
   ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const platform = yield* HostProcess.Platform;
+    const homeDirectory =
+      userHome ??
+      resolveAntigravityUserHome(
+        platform,
+        yield* HostProcess.Environment,
+        yield* HostProcess.HomeDirectory,
+      );
     const generations = path.join(path.dirname(base), "sign-ins", path.basename(base));
     const selector = path.join(generations, "active-login");
     const decodeId = Schema.decodeUnknownEffect(Schema.String.check(Schema.isUUID(4)));
@@ -390,19 +398,23 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
           yield* fs.makeDirectory(target, { recursive: true, mode: 0o700 });
           yield* linkPath(target, path.join(home, acp, name), platform, true);
         }
-        for (const name of ["hooks.json", "mcp_config.json"]) {
-          const source = path.join(previous, "config", name);
-          if (yield* fs.exists(source)) {
-            yield* fs.makeDirectory(path.join(home, "config"), { recursive: true, mode: 0o700 });
-            const target = yield* fs.realPath(source);
-            const profileLocal = yield* Effect.isFailure(fs.readLink(source));
-            if (name === "mcp_config.json" && profileLocal) {
-              // The native MCP setup preserves a profile-local file but replaces a stale link.
-              yield* fs.copyFile(source, path.join(home, "config", name));
-            } else {
-              yield* linkPath(target, path.join(home, "config", name), platform, false);
-            }
-          }
+        // A new sign-in must not depend on files in a retired generation.
+        const mcp = yield* inspectAntigravityMcpConfig(previous, homeDirectory).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        );
+        const hooks = path.join(previous, "config", "hooks.json");
+        const config = path.join(home, "config");
+        if (mcp.kind === "local") {
+          yield* fs.makeDirectory(config, { recursive: true, mode: 0o700 });
+          yield* fs.copyFile(mcp.link, path.join(config, "mcp_config.json"));
+        }
+        const hookInfo = yield* fs
+          .stat(hooks)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+        if (hookInfo?.type === "File" && (yield* fs.readFileString(hooks)).trim()) {
+          yield* fs.makeDirectory(config, { recursive: true, mode: 0o700 });
+          yield* fs.copyFile(hooks, path.join(config, "hooks.json"));
         }
         // The first stored credential decides, so a fault on a file the runtime never writes cannot
         // discard a completed sign-in.
@@ -625,7 +637,7 @@ const antigravityUserConfigFiles = [
   ["config", "skills.json"],
 ] as const;
 
-/** Private GEMINI_HOME isolates credentials/hooks/MCP; link global skills and rules from the real ~/.gemini. */
+/** Private GEMINI_HOME isolates credentials and hooks. Link global skills and rules from the real ~/.gemini. */
 const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
   readonly profileDirectory: string;
   readonly userHome: string;
@@ -701,22 +713,67 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
 const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const decodeRuleCopies = Schema.decodeUnknownOption(RuleCopiesJson);
 const encodeRuleCopies = Schema.encodeSync(RuleCopiesJson);
+const ruleCopiesFile = ".t3-rule-copies.json";
+const mcpCopyKey = "config/mcp_config.json";
+
+const readRuleCopies = Effect.fn("AntigravityAuth.readRuleCopies")(function* (profile: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const text = yield* fs
+    .readFileString(path.join(profile, ruleCopiesFile))
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+  const copies: Record<string, string> = {
+    ...Option.getOrElse(decodeRuleCopies(text), () => ({})),
+  };
+  return copies;
+});
+
+// MCP definitions can contain secrets. Only their fingerprint belongs in the copy record.
+const mcpFingerprint = (text: string) =>
+  Effect.promise(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))).pipe(
+    Effect.map((bytes) => Hex.encode(new Uint8Array(bytes))),
+  );
+
+/** Staging, launch and passive helper checks must agree on which config the next runtime loads. */
+export const inspectAntigravityMcpConfig = Effect.fn("AntigravityAuth.inspectMcpConfig")(function* (
+  profileDirectory: string,
+  userHome: string,
+  options: { readonly copies?: Readonly<Record<string, string>>; readonly maxBytes?: bigint } = {},
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const link = path.join(profileDirectory, mcpCopyKey);
+  const target = path.join(userHome, ".gemini", mcpCopyKey);
+  const info = yield* fs
+    .lstat(link)
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+  if (!info) return { link, target, kind: "missing" } as const;
+  if (info.type === "SymbolicLink") return { link, target, kind: "symlink" } as const;
+  if (info.type !== "File" || (options.maxBytes !== undefined && info.size > options.maxBytes)) {
+    return { link, target, kind: "unsupported" } as const;
+  }
+  if (Option.getOrElse(info.nlink, () => 1n) > 1n && (yield* isHardLinkTo(link, target))) {
+    return { link, target, kind: "hardlink" } as const;
+  }
+  const current = yield* fs.readFileString(link);
+  const copies = options.copies ?? (yield* readRuleCopies(profileDirectory));
+  const previous = copies[mcpCopyKey];
+  if (previous !== undefined && previous === (yield* mcpFingerprint(current))) {
+    return { link, target, kind: "managed", current } as const;
+  }
+  // CLI 1.5.8+ creates an empty file when launched before the user has configured servers.
+  return { link, target, kind: current.trim() ? "local" : "placeholder" } as const;
+});
 
 /** Copies refresh each launch; the recorded copy keeps a file the profile owns or edited untouched. */
 const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles")(
-  function* (input: {
-    readonly profileDirectory: string;
-    readonly userHome: string;
-  }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  function* (input: { readonly profileDirectory: string; readonly userHome: string }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const manifestPath = path.join(input.profileDirectory, ".t3-rule-copies.json");
+    const manifestPath = path.join(input.profileDirectory, ruleCopiesFile);
     const readOptional = (file: string) =>
       fs.readFileString(file).pipe(Effect.orElseSucceed((): string | undefined => undefined));
-    const manifestText = yield* readOptional(manifestPath);
-    const copies: Record<string, string> = {
-      ...Option.getOrElse(decodeRuleCopies(manifestText), () => ({})),
-    };
+    const copies = yield* readRuleCopies(input.profileDirectory);
     for (const segments of antigravityUserConfigFiles) {
       const key = segments.join("/");
       const link = path.join(input.profileDirectory, ...segments);
@@ -746,45 +803,72 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
         ),
       );
     }
-    yield* fs
-      .writeFileString(manifestPath, encodeRuleCopies(copies))
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Antigravity rule copy record could not be written.", { error }),
-        ),
-      );
+    yield* linkAntigravityUserMcpServers(input, copies);
+    yield* writeFileStringAtomically({
+      filePath: manifestPath,
+      contents: encodeRuleCopies(copies),
+      mode: 0o600,
+    });
   },
+  Effect.catch((error) =>
+    Effect.logWarning("Antigravity's configuration copy record could not be updated.", { error }),
+  ),
 );
 
 /** Every account loads the user's own MCP servers, as Claude and Codex accounts do. */
-const linkAntigravityUserMcpServers = Effect.fn("linkAntigravityUserMcpServers")(function* (input: {
-  readonly profileDirectory: string;
-  readonly userHome: string;
-  readonly platform: NodeJS.Platform;
-}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+const linkAntigravityUserMcpServers = Effect.fn("linkAntigravityUserMcpServers")(function* (
+  input: {
+    readonly profileDirectory: string;
+    readonly userHome: string;
+  },
+  copies?: Record<string, string>,
+): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const link = path.join(input.profileDirectory, "config", "mcp_config.json");
-  const target = path.join(input.userHome, ".gemini", "config", "mcp_config.json");
   yield* Effect.gen(function* () {
-    // undefined: nothing there; null: a file this profile wrote, which stays.
-    const existing = yield* fs.readLink(link).pipe(
-      Effect.map((value): string | null | undefined => path.resolve(path.dirname(link), value)),
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-      Effect.orElseSucceed(() => null),
+    const mcp = yield* inspectAntigravityMcpConfig(
+      input.profileDirectory,
+      input.userHome,
+      copies ? { copies } : {},
     );
-    if (existing === null) return;
+    const { link, target, kind } = mcp;
     const present = yield* fs.exists(target);
-    if (present && existing === target) return;
-    if (existing !== undefined) yield* fs.remove(link);
-    if (!present) return;
-    yield* fs.makeDirectory(path.dirname(link), { recursive: true });
-    yield* linkPath(target, link, input.platform, false);
+    if (kind === "local" || kind === "unsupported") {
+      if (copies) delete copies[mcpCopyKey];
+      if (present) {
+        yield* Effect.logWarning(
+          "Antigravity's profile MCP config shadows the user's MCP config.",
+          {
+            link,
+            target,
+          },
+        );
+      }
+      return;
+    }
+    if (!present) {
+      if (kind === "symlink" || kind === "managed") yield* fs.remove(link);
+      if (copies) delete copies[mcpCopyKey];
+      return;
+    }
+    if (copies) {
+      // Replacing a hard link by rename detaches the copy without writing through to the user.
+      const source = yield* fs.readFileString(target);
+      if (kind === "managed" && mcp.current === source) return;
+      if (kind === "symlink") yield* fs.remove(link);
+      yield* writeFileStringAtomically({ filePath: link, contents: source, mode: 0o600 });
+      copies[mcpCopyKey] = yield* mcpFingerprint(source);
+      return;
+    }
+    if (kind === "symlink" && path.resolve(path.dirname(link), yield* fs.readLink(link)) === target)
+      return;
+    if (kind !== "missing") yield* fs.remove(link);
+    yield* fs.makeDirectory(path.dirname(link), { recursive: true, mode: 0o700 });
+    yield* fs.symlink(target, link);
   }).pipe(
     Effect.catch((error) =>
       Effect.logWarning("Antigravity's MCP servers are not linked into the profile.", {
-        link,
-        target,
+        profileDirectory: input.profileDirectory,
         error,
       }),
     ),
@@ -959,8 +1043,9 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
+  } else {
+    yield* linkAntigravityUserMcpServers({ profileDirectory: geminiHome, userHome });
   }
-  yield* linkAntigravityUserMcpServers({ profileDirectory: geminiHome, userHome, platform });
   return profile;
 });
 

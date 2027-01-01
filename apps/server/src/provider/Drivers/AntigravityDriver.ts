@@ -265,6 +265,7 @@ export const AntigravityDriver: ProviderDriver<
       directories.profile,
       instanceId,
       auth.authMethod,
+      userHome,
     ).pipe(
       Effect.mapError(
         (cause) =>
@@ -421,7 +422,7 @@ export const AntigravityDriver: ProviderDriver<
         : Effect.succeed(cause);
 
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
-      input: AntigravityAdapterV2RuntimeInput,
+      input: AntigravityAdapterV2RuntimeInput & { readonly textGeneration?: true },
       profileDirectory = profiles.active,
     ): Effect.fn.Return<
       AntigravityAdapterV2Runtime,
@@ -433,6 +434,7 @@ export const AntigravityDriver: ProviderDriver<
       const {
         processEnvironment: threadEnvironment,
         onResolvedSpawnEnvironment,
+        textGeneration,
         ...runtimeInput
       } = input;
       const sanitizedEnvironment = withThreadGitTraceEnvironment(processEnvironment, undefined);
@@ -445,6 +447,22 @@ export const AntigravityDriver: ProviderDriver<
         mergedEnvironment,
         profileDirectory,
       );
+      // Copying is best effort. A failed refresh can leave active servers in the profile.
+      if (
+        textGeneration &&
+        !(yield* isAntigravityTextGenerationAvailable(profileDirectory).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.orElseSucceed(() => false),
+        ))
+      ) {
+        return yield* new ProviderSetupError({
+          instanceId,
+          operation: "start",
+          detail: "Antigravity text generation requires a profile without hooks or MCP servers.",
+          retryable: false,
+        });
+      }
       onResolvedSpawnEnvironment?.(spawn.env ?? mergedEnvironment);
       const toolFiles = runtimeInput.clientFileReads
         ? yield* prepareAntigravityToolFiles(
@@ -826,7 +844,9 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       supportsTextGeneration: Effect.suspend(() =>
-        browserAuth ? isAntigravityTextGenerationAvailable(profiles.active) : Effect.succeed(false),
+        browserAuth
+          ? isAntigravityTextGenerationAvailable(profiles.active, userHome)
+          : Effect.succeed(false),
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -878,6 +898,7 @@ export const AntigravityDriver: ProviderDriver<
     });
     const textGeneration = yield* makeAntigravityTextGeneration({
       browserAuth,
+      userHome,
       get profileDirectory() {
         return profiles.active;
       },
@@ -886,6 +907,7 @@ export const AntigravityDriver: ProviderDriver<
       makeRuntime: (cwd) =>
         makeRuntime({
           cwd,
+          textGeneration: true,
           mcpServers: [],
         }),
     });

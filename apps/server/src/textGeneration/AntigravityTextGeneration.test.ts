@@ -20,6 +20,7 @@ import { expect } from "vite-plus/test";
 
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { removeAntigravitySessionFiles } from "../provider/acp/AntigravitySessionFiles.ts";
+import { prepareAntigravityProfile } from "../provider/antigravityAuthSupport.ts";
 
 import {
   type AntigravityTextGenerationOptions,
@@ -70,6 +71,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
   const path = yield* Path.Path;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-text-test-" });
   const profileDirectory = path.join(root, "profile");
+  const userHome = path.join(root, "user");
   const projectDirectory = path.join(root, "project");
   const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
   const nativeSessionId = options.sessionId ?? SESSION_ID;
@@ -295,6 +297,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
   const textGeneration = yield* makeAntigravityTextGeneration({
     browserAuth: true,
     profileDirectory,
+    userHome,
     makeRuntime,
     withProcess,
   });
@@ -317,6 +320,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
     fs,
     path,
     profileDirectory,
+    userHome,
     projectDirectory,
     sessionBase,
     brainDirectory,
@@ -624,19 +628,64 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
     { name: "hooks.json", value: '{"hooks":{}}', available: true },
     { name: "mcp_config.json", value: '{"mcpServers":{}}', available: true },
     { name: "mcp_config.json", value: "", available: true },
+    { name: "mcp_config.json", value: " \r\n\t", available: true },
+    { name: "hooks.json", value: " \r\n\t", available: true },
   ])("checks $name before starting a helper, available=$available", ({ name, value, available }) =>
     Effect.gen(function* () {
       const fixture = yield* makeFixture();
       const configDirectory = fixture.path.join(fixture.profileDirectory, "config");
       yield* fixture.fs.makeDirectory(configDirectory, { recursive: true });
       yield* fixture.fs.writeFileString(fixture.path.join(configDirectory, name), value);
-      expect(yield* isAntigravityTextGenerationAvailable(fixture.profileDirectory)).toBe(available);
+      expect(
+        yield* isAntigravityTextGenerationAvailable(fixture.profileDirectory, fixture.userHome),
+      ).toBe(available);
       const result = yield* fixture.textGeneration
         .generateThreadTitle(fixture.titleInput)
         .pipe(Effect.exit);
       expect(Exit.isSuccess(result)).toBe(available);
       expect(fixture.state.workspaces.length).toBe(available ? 1 : 0);
       yield* fixture.assertCleaned;
+    }),
+  );
+
+  it.effect.each([undefined, " \r\n\t", '{"mcpServers":{}}'])(
+    "checks the MCP servers preparation will expose with profile config %j",
+    (local) =>
+      Effect.gen(function* () {
+        const { fs, path, profileDirectory, userHome, textGeneration, titleInput, state } =
+          yield* makeFixture();
+        const shared = path.join(userHome, ".gemini", "config", "mcp_config.json");
+        yield* fs.makeDirectory(path.dirname(shared), { recursive: true });
+        yield* fs.writeFileString(shared, '{"mcpServers":{"server":{"command":"do-not-run"}}}');
+        if (local !== undefined) {
+          yield* fs.makeDirectory(path.join(profileDirectory, "config"), { recursive: true });
+          yield* fs.writeFileString(
+            path.join(profileDirectory, "config", "mcp_config.json"),
+            local,
+          );
+        }
+        const available = local === '{"mcpServers":{}}';
+        expect(yield* isAntigravityTextGenerationAvailable(profileDirectory, userHome)).toBe(
+          available,
+        );
+        const result = yield* textGeneration.generateThreadTitle(titleInput).pipe(Effect.exit);
+        expect(Exit.isSuccess(result)).toBe(available);
+        expect(state.workspaces.length).toBe(available ? 1 : 0);
+      }),
+  );
+
+  it.effect("checks a Windows managed copy against the next launch without updating it", () =>
+    Effect.gen(function* () {
+      const { fs, path, profileDirectory, userHome } = yield* makeFixture();
+      const shared = path.join(userHome, ".gemini", "config", "mcp_config.json");
+      yield* fs.makeDirectory(path.dirname(shared), { recursive: true });
+      yield* fs.writeFileString(shared, '{"mcpServers":{}}');
+      yield* prepareAntigravityProfile({ profileDirectory, userHome, platform: "win32" });
+      yield* fs.writeFileString(shared, '{"mcpServers":{"server":{"command":"do-not-run"}}}');
+      expect(yield* isAntigravityTextGenerationAvailable(profileDirectory, userHome)).toBe(false);
+      expect(
+        yield* fs.readFileString(path.join(profileDirectory, "config", "mcp_config.json")),
+      ).toBe('{"mcpServers":{}}');
     }),
   );
 

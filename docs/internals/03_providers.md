@@ -304,9 +304,11 @@ Antigravity sign-in. Before each launch a Google sign-in saved by an earlier run
 the file 1.5.25 reads, so sign-out removes both files. The launch environment removes ambient Google credentials,
 so an instance cannot silently use another account or billing project. The agent also resolves
 its user-global skill directories and global MCP config (`config/mcp_config.json`) under that
-profile, so the profile links those back to the user's real `~/.gemini`, giving every account the
-user's skills and MCP servers as Claude and Codex accounts get theirs. Hooks and rules there stay
-out of the profile.
+profile. Skill directories link back to the user's real `~/.gemini`. The MCP config uses a symlink
+on macOS and Linux and a tracked copy on Windows, where an atomic save breaks a hard link.
+An account's own nonblank MCP config takes precedence. Text generation checks the config that
+the next launch will load, even if the CLI has left an empty file in the profile. Hooks stay
+private to the profile.
 
 The runtime asks for a browser sign-in whenever it cannot renew the saved one within its own 15
 seconds, also when it was offline or the machine slept through them, as a Mac does during the

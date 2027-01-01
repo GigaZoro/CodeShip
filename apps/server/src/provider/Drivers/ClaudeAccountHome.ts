@@ -64,7 +64,7 @@ export const linkPath = (
   });
 
 /** Windows links shared files with hard links, which `readLink` does not see. */
-const isHardLinkTo = Effect.fn("ClaudeAccountHome.isHardLinkTo")(function* (
+export const isHardLinkTo = Effect.fn("ClaudeAccountHome.isHardLinkTo")(function* (
   file: string,
   target: string,
 ) {

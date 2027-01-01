@@ -468,6 +468,25 @@ const layerTest = ProviderHostLive.layer.pipe(
 );
 
 it.layer(layerTest)("AntigravityDriver", (it) => {
+  it.effect("refuses a text helper when MCP servers appear during runtime acquisition", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      h.controls.beforeAcquire = h.fs
+        .writeFileString(h.userMcpConfig, '{"mcpServers":{"server":{"command":"do-not-run"}}}')
+        .pipe(Effect.orDie);
+      const error = yield* h.instance.textGeneration
+        .generateThreadTitle({
+          cwd: h.profileDirectory,
+          message: "Name this thread",
+          modelSelection: { instanceId: h.instance.instanceId, model: "gemini-test-low" },
+        })
+        .pipe(Effect.flip);
+      expect(h.acquisitions).toHaveLength(1);
+      expect(h.launches.filter((launch) => launch.args[0] === "acp")).toEqual([]);
+      expect(error.retryable).toBe(false);
+    }),
+  );
+
   it.effect.each(["gemini-api-key", "agent-platform"] as const)(
     "refuses background writing at the live %s driver even if the catalog still reports OAuth",
     (authMethod) =>
