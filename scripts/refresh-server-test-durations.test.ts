@@ -1,17 +1,24 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { Command } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { completeRun, mergeDurations, refresh } from "./refresh-server-test-durations.ts";
-import { serverDurationMs, SERVER_DURATIONS_PATH } from "./lib/server-test-durations.ts";
+import {
+  readServerDurations,
+  serverDurationMs,
+  SERVER_DURATIONS_PATH,
+  type ServerDurations,
+} from "./lib/server-test-durations.ts";
 
 const a = "apps/server/src/a.test.ts";
 const b = "apps/server/src/b.test.ts";
@@ -70,6 +77,48 @@ it("estimates missing measurements from the host sample, excluding foreign durat
   expect(serverDurationMs(table, "linux")("new.test.ts")).toBe(125);
   expect(serverDurationMs(table, "win32")(b)).toBe(400);
   expect(serverDurationMs(table, "darwin")(b)).toBe(150);
+});
+
+// Before its tests a Windows job checks out and installs. That took 2 to 3 minutes, and a slow
+// checkout alone may take 8.
+const WINDOWS_JOB_SETUP_MINUTES = 10;
+
+const decodeWindowsSuite = Schema.decodeUnknownEffect(
+  fromYaml(
+    Schema.Struct({
+      jobs: Schema.Struct({ server: Schema.Struct({ "timeout-minutes": Schema.Number }) }),
+    }),
+  ),
+);
+
+// A shard takes whole files, so no number of shards helps a file that one job cannot finish.
+const filesOverWindowsJob = (table: ServerDurations, jobMinutes: number) =>
+  Object.entries(table).flatMap(([file, { win32 = 0 }]) =>
+    win32 > (jobMinutes - WINDOWS_JOB_SETUP_MINUTES) * 60_000 ? [file] : [],
+  );
+
+it("reports a server test file that a Windows job has no time for after its setup", () => {
+  const table = { [a]: { linux: 9_000_000, win32: 35 * 60_000 }, [b]: { win32: 67 * 60_000 } };
+  expect(filesOverWindowsJob(table, 45)).toEqual([b]);
+});
+
+it.layer(NodeServices.layer)("Windows server job", (it) => {
+  // @test-input ../apps/server/src/testUtils/shardWeights.json
+  // @test-input ../.github/workflows/windows-suite-fork.yml
+  it.effect("has time for every server test file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = path.join(import.meta.dirname, "..");
+      const suite = yield* decodeWindowsSuite(
+        yield* fs.readFileString(path.join(root, ".github/workflows/windows-suite-fork.yml")),
+      );
+      expect(
+        filesOverWindowsJob(readServerDurations(root), suite.jobs.server["timeout-minutes"]),
+        "Split these files by what they test",
+      ).toEqual([]);
+    }),
+  );
 });
 
 it.layer(NodeServices.layer)("refresh command", (it) => {

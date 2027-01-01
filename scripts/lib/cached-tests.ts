@@ -57,12 +57,14 @@ const darwinNativeProcessTests = [
   "packages/shared/src/processGroup.test.ts",
 ];
 
-// On macOS Vite+'s tracker replaces /bin/ls with coreutils, which refuses the BSD
-// flags used to verify a released worktree's backup, and every bash and sh with osh, which reads
-// other startup files than the shells whose Git traces the recorder judges. A new caller needs
-// native tools too.
+// On macOS Vite+'s tracker replaces /bin/ls with coreutils, which refuses the BSD flags used to
+// verify a released worktree's backup, and every bash and sh with osh, which reads other startup
+// files than the shells whose Git traces the recorder judges. A new caller needs native tools too,
+// also one that reaches the cleanup service only through its testkit.
 const importsNativeToolUser = (text: string) =>
-  /\/(?:(?:worktreeRelease|storageCleanup)\.ts|threadGitTrace(?:\.ts)?)["'`]/.test(text);
+  /\/(?:(?:worktreeRelease|storageCleanup(?:\.testkit)?)\.ts|threadGitTrace(?:\.ts)?)["'`]/.test(
+    text,
+  );
 
 // On Linux Vite+'s fspy file tracker intercepts execvp and stops with ENOENT on a missing
 // shebang interpreter instead of continuing PATH search.

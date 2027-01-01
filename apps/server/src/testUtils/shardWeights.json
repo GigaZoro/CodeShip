@@ -2816,9 +2816,61 @@
     "linux": 92,
     "win32": 61
   },
-  "apps/server/src/storageCleanup.test.ts": {
-    "linux": 624570,
-    "win32": 1465804
+  "apps/server/src/storageCleanup.automaticSave.test.ts": {
+    "linux": 59160,
+    "win32": 397796
+  },
+  "apps/server/src/storageCleanup.delegateResults.test.ts": {
+    "linux": 63887,
+    "win32": 395538
+  },
+  "apps/server/src/storageCleanup.deletedThreads.test.ts": {
+    "linux": 35902,
+    "win32": 340249
+  },
+  "apps/server/src/storageCleanup.eligibility.test.ts": {
+    "linux": 19965,
+    "win32": 156021
+  },
+  "apps/server/src/storageCleanup.lifecycle.test.ts": {
+    "linux": 38722,
+    "win32": 349571
+  },
+  "apps/server/src/storageCleanup.nestedRepositories.test.ts": {
+    "linux": 33873,
+    "win32": 200624
+  },
+  "apps/server/src/storageCleanup.packageBackups.test.ts": {
+    "linux": 34415,
+    "win32": 157904
+  },
+  "apps/server/src/storageCleanup.releaseRequests.test.ts": {
+    "linux": 32561,
+    "win32": 305425
+  },
+  "apps/server/src/storageCleanup.reports.test.ts": {
+    "linux": 36074,
+    "win32": 265742
+  },
+  "apps/server/src/storageCleanup.savedWork.test.ts": {
+    "linux": 73636,
+    "win32": 375271
+  },
+  "apps/server/src/storageCleanup.setupOutput.test.ts": {
+    "linux": 71618,
+    "win32": 365456
+  },
+  "apps/server/src/storageCleanup.submoduleClones.test.ts": {
+    "linux": 55382,
+    "win32": 334075
+  },
+  "apps/server/src/storageCleanup.taskFolders.test.ts": {
+    "linux": 17668,
+    "win32": 50865
+  },
+  "apps/server/src/storageCleanup.windowsRemoval.test.ts": {
+    "linux": 51707,
+    "win32": 339803
   },
   "apps/server/src/tailscaleServe.test.ts": {
     "win32": 37,
