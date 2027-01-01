@@ -66,6 +66,7 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -2814,7 +2815,8 @@ it.effect.each([
   Effect.gen(function* () {
     const steering = yield* Deferred.make<void>();
     const answerSteer = yield* Deferred.make<void>();
-    const wakes: Array<ReadonlyArray<string>> = [];
+    const tries: Array<{ readonly fallback: boolean; readonly taskIds: ReadonlyArray<string> }> =
+      [];
     let refusing = test.last !== "read while the wake waited in the queue";
     const { events, started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
       "steering-emptied-wake",
@@ -2837,15 +2839,22 @@ it.effect.each([
         wrapThreadDispatch: (dispatch) => (command) => {
           if (command.type !== "message.dispatch" || command.delegatedCompletion === undefined)
             return dispatch(command);
-          if (!refusing) wakes.push(command.delegatedCompletion.taskIds);
-          return refusing
-            ? Effect.fail(
+          const { taskIds } = command.delegatedCompletion;
+          // The worker builds its follow-up before it runs it, so count what runs.
+          return Effect.suspend(() => {
+            if (refusing)
+              return Effect.fail(
                 new Orchestrator.OrchestratorAutoRouteUnavailableError({
                   commandId: command.commandId,
                   detail: "Auto found no account for this model.",
                 }),
-              )
-            : dispatch(command);
+              );
+            tries.push({
+              fallback: command.commandId.startsWith("command:steer-follow-up:"),
+              taskIds,
+            });
+            return dispatch(command);
+          });
         },
       },
     );
@@ -2907,10 +2916,16 @@ it.effect.each([
         started.map((turn) => turn.message.messageId),
         [MessageId.make("message:first")],
       );
-      assert.deepEqual(
-        wakes.filter((taskIds) => !taskIds.includes(wakeTaskId)),
-        told.map((taskId) => [taskId]),
-      );
+      // A steer that fails after the read still sends its wake on once; nothing tries it again.
+      const sentOn =
+        test.last === "read before the steer failed" ||
+        test.last === "read while the wake waited in the queue"
+          ? [{ fallback: true, taskIds: [wakeTaskId] }]
+          : [];
+      assert.deepEqual(tries, [
+        ...sentOn,
+        ...told.map((taskId) => ({ fallback: false, taskIds: [taskId] })),
+      ]);
       assert.lengthOf(steered, 1 + told.length);
       for (const taskId of told) assert.include(steered[1], taskId);
       const ended = yield* orchestrator.getThreadProjection(threadId);
@@ -2918,6 +2933,187 @@ it.effect.each([
         ended.runs.find((run) => run.id === first.runId)?.delegatedCompletion?.delivery,
       );
       assert.isUndefined((yield* orchestrator.getThreadShell(threadId))?.undeliveredResults);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// regression: AB#24007 a wake whose steer used up its tries stayed in the turn that never read it
+it.effect.each([
+  { failure: "the provider keeps failing without saying why", tries: 5 },
+  { failure: "the first record of the miss cannot be stored", tries: 2 },
+] as const)("queues a wake when $failure", ({ tries }) =>
+  Effect.gen(function* () {
+    const unclear = tries === 5;
+    let failMissRead = !unclear;
+    let failRead = false;
+    const { events, started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-wake-used-up",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      (turn) =>
+        unclear
+          ? Effect.fail(
+              new ProviderAdapter.ProviderAdapterSteerRunError({
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId: turn.providerTurnId,
+                cause: "turn is not active",
+              }),
+            )
+          : declineSteer(turn),
+      [],
+      false,
+      {
+        runContinuationWorker: true,
+        wrapThreadDispatch: (dispatch) => (command) =>
+          Effect.suspend(() => {
+            if (command.type === "delegated_task.completion-delivery.miss" && failMissRead) {
+              failMissRead = false;
+              failRead = true;
+            }
+            return dispatch(command);
+          }),
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getThreadRecords: (threadId, fields, filter) =>
+            Effect.suspend(() => {
+              if (!failRead) return store.getThreadRecords(threadId, fields, filter);
+              failRead = false;
+              return Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
+            }),
+        }),
+      },
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      yield* sendWakeIntoTurn(threadId, started[0]!);
+      if (unclear)
+        yield* sendUserMessage(threadId, "person", {
+          type: "steer_active",
+          targetRunId: started[0]!.runId,
+        });
+      // The chat's steers run one after another, so the person's five tries follow the wake's.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        yield* worker.drain();
+        yield* TestClock.adjust("30 seconds");
+      }
+      assert.deepEqual(
+        yield* wakeEffects,
+        [["provider-turn.steer", "succeeded", tries]],
+        "the wake's steer gave up without sending the wake on",
+      );
+      assert.deepEqual(yield* queuedMessageIds(threadId), [wakeMessageId]);
+      // Only a wake is known to be safe to tell twice; a person's message waits for the turn's end.
+      if (unclear)
+        assert.deepEqual(
+          (yield* outbox.listByCommandId(CommandId.make("person"))).map((effect) => effect.status),
+          ["failed"],
+        );
+
+      yield* completeTurn(threadId, started[0]!, events);
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(
+        runs.filter((run) => run.userMessageId === wakeMessageId),
+        1,
+      );
+      assert.include(
+        started.map((turn) => turn.message.messageId),
+        wakeMessageId,
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// regression: AB#24007 a wake whose offer failed after its commit had no retry until a restart
+it.effect("sends a reserved wake later when its offer fails, and keeps what was committed", () =>
+  Effect.gen(function* () {
+    let failOffers = false;
+    const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-wake-offer-fails",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      undefined,
+      [],
+      false,
+      {
+        runContinuationWorker: true,
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getRunIdsWithCompletionDelivery: (threadId) =>
+            Effect.suspend(() =>
+              failOffers
+                ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+                : store.getRunIdsWithCompletionDelivery(threadId),
+            ),
+        }),
+      },
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const first = started[0]!;
+      const siblingId = NodeId.make("task:sibling");
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* sendWakeIntoTurn(threadId, first);
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [yield* finishedTask(threadId, first, siblingId, "pending")],
+      });
+
+      failOffers = true;
+      yield* worker.drain();
+      assert.deepEqual(
+        yield* wakeEffects,
+        [["provider-turn.steer", "succeeded", 1]],
+        "an offer that failed after the commit failed the accepted wake",
+      );
+      yield* sendUserMessage(threadId, "later", { type: "queue_after_active" });
+      const keepWake = orchestrator.dispatch({
+        type: "delegated_task.wake-policy",
+        commandId: CommandId.make("wake-policy"),
+        parentThreadId: threadId,
+        taskId: siblingId,
+        completionWake: "always",
+      });
+      yield* keepWake;
+      yield* keepWake;
+      assert.deepEqual(yield* queuedMessageIds(threadId), [MessageId.make("message:later")]);
+      assert.lengthOf(steered, 1);
+
+      failOffers = false;
+      const sent = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "message.updated" &&
+            event.payload.delegatedCompletion?.taskIds.includes(siblingId) === true,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("5 minutes");
+      const seen = yield* Fiber.join(sent).pipe(
+        Effect.timeoutOption("30 seconds"),
+        TestClock.withLive,
+      );
+      assert.isTrue(Option.isSome(seen), "nothing sent the reserved wake again");
+      yield* worker.drain();
+      assert.lengthOf(steered, 2);
+      assert.include(steered[1], siblingId);
+
+      yield* TestClock.adjust("10 minutes");
+      yield* continuationsHandled(threadId);
+      yield* worker.drain();
+      assert.lengthOf(steered, 2);
     }).pipe(Effect.provide(layer));
   }),
 );

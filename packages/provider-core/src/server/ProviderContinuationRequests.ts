@@ -38,6 +38,8 @@ export interface ProviderContinuationRequest {
     readonly generation: number;
     readonly messageId: MessageId;
   };
+  /** Asks in case a wake lost its retry: dropped while a refusal of it waits to be tried again. */
+  readonly recheck?: boolean;
   /** adapter_buffered (default) ingests existing CLI output; message_text delivers app-owned wake text. */
   readonly delivery?: "adapter_buffered" | "message_text";
   readonly messageId?: MessageId;

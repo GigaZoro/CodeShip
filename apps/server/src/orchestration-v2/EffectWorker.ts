@@ -450,8 +450,9 @@ export const layerExecutor: Layer.Layer<
                         effect.request.providerTurnId,
                         effect.request.messageId,
                       );
-                    if (!(error.turnCompleted || error.steerDeclined || error.requiresNewTurn))
-                      return yield* error;
+                    const missed =
+                      error.turnCompleted || error.steerDeclined || error.requiresNewTurn;
+                    if (!missed && willRetry) return yield* error;
                     const { messageId, providerThreadId, providerTurnId } = effect.request;
                     const { providerTurns } = yield* threads.getThreadRecords(
                       effect.threadId,
@@ -469,6 +470,8 @@ export const layerExecutor: Layer.Layer<
                       (item) => item.id === projection.attempts[0]?.runId,
                     );
                     if (message === undefined || run === undefined) return yield* error;
+                    // A wake can be told twice but not lost, so its last try ends an unclear failure.
+                    if (!missed && message.delegatedCompletion === undefined) return yield* error;
                     // While the provider was answering, another dispatch gave the message a new run.
                     if (message.runId !== run.id) return;
                     const wake = message.delegatedCompletion;

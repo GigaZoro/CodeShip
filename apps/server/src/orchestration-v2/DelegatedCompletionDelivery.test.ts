@@ -63,7 +63,7 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
-import { applyToProjection } from "./ProjectionStore.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as StorageCleanup from "../storageCleanup.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
@@ -151,6 +151,7 @@ const layerTest = Layer.mergeAll(
   RuntimeLayer.layerEventSink,
   ThreadCommandExecutor.layer,
   EffectOutbox.layer,
+  ProjectionStore.layer,
 ).pipe(
   Layer.provideMerge(RuntimeLayer.layerProjectService),
   Layer.provide(
@@ -218,7 +219,7 @@ const seedParentWithTerminalTask = (input: {
   readonly childThreadId?: ThreadId;
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
-    readonly deliveryState: "delivered" | "claimed";
+    readonly deliveryState: "delivered" | "claimed" | "pending";
   }>;
   readonly now: DateTime.Utc;
 }) =>
@@ -1599,7 +1600,7 @@ it.layer(layerTest, perTest)("delegated completion delivery repairs", (it) => {
             .readByCommandId({ commandId: historyCommandId })
             .pipe(Stream.runCollect);
           const replayed = history.reduce(
-            (projection, { event }) => applyToProjection(projection, event),
+            (projection, { event }) => ProjectionStore.applyToProjection(projection, event),
             seed,
           );
           const persisted = yield* orchestrator.getThreadProjection(threadId);
@@ -1670,7 +1671,7 @@ it.layer(layerTest, perTest)("delegated completion delivery repairs", (it) => {
           observedAt: DateTime.formatIso(recorded.updatedAt),
           resultFingerprint,
         });
-        assert.deepEqual(applyToProjection(before, event).subagents[0], recorded);
+        assert.deepEqual(ProjectionStore.applyToProjection(before, event).subagents[0], recorded);
         yield* read("again");
         assert.deepEqual(
           (yield* orchestrator.getThreadProjection(threadId)).subagents[0],
@@ -3421,6 +3422,91 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer), perTest)(
           parentThreadId: threadId,
           taskId,
         });
+      }),
+    );
+
+    // regression: AB#24007 a wake an older server left open with no result kept its seat for good
+    it.effect.each([
+      { left: "nothing else", sibling: false, ownTurn: false },
+      { left: "a finished sibling", sibling: true, ownTurn: false },
+      { left: "its own running turn", sibling: true, ownTurn: true },
+    ])("recovery ends an open wake with no result left, next to $left", ({ sibling, ownTurn }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:emptied-wake");
+        const runId = RunId.make("run:emptied-wake");
+        const siblingId = NodeId.make("task:emptied-wake:sibling");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make("project:emptied-wake"),
+          runId,
+          rootNodeId: NodeId.make("node:emptied-wake"),
+          taskId: NodeId.make("task:emptied-wake"),
+          deliveryState: "acknowledged",
+          deliveryTaskIds: [],
+          siblingTasks: sibling ? [{ id: siblingId, deliveryState: "pending" }] : [],
+          completionWake: "always",
+          parentRunStatus: "completed",
+          now,
+        });
+        const parentRun = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+          runs.find((run) => run.id === runId)!,
+        );
+        const before = yield* parentRun;
+        const emptied = before.delegatedCompletion!.delivery!;
+        if (ownTurn) {
+          const ownRunId = RunId.make("run:emptied-wake:own");
+          const { delegatedCompletion: _, ...run } = before;
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: EventId.make("event:emptied-wake:own"),
+                type: "run.created",
+                threadId,
+                runId: ownRunId,
+                occurredAt: now,
+                payload: {
+                  ...run,
+                  id: ownRunId,
+                  ordinal: 2,
+                  userMessageId: emptied.messageId,
+                  status: "running",
+                  completedAt: null,
+                },
+              },
+            ],
+          });
+        }
+        const seats = projections.countThreadsWithHeldResults({ excluding: [], limit: 10 });
+        if (!ownTurn) assert.equal(yield* seats, 1, "the emptied wake should hold a seat here");
+
+        yield* orchestrator.recoverDelegatedTasks;
+        yield* orchestrator.recoverDelegatedTasks;
+        yield* requests.offer({
+          threadId,
+          providerThreadId: ProviderThreadId.make("provider-thread:emptied-wake"),
+          driver,
+          detail: "sentinel",
+        });
+        const delivery = (yield* parentRun).delegatedCompletion!.delivery;
+        if (ownTurn) {
+          assert.deepEqual(delivery, emptied);
+        } else if (sibling) {
+          assert.deepEqual(delivery?.taskIds, [siblingId]);
+          assert.notEqual(delivery?.messageId, emptied.messageId);
+          for (const _ of ["first", "second"])
+            assert.equal(
+              (yield* requests.take).delegatedCompletion?.messageId,
+              delivery?.messageId,
+            );
+        } else {
+          assert.isNull(delivery);
+          assert.equal(yield* seats, 0);
+        }
+        assert.equal((yield* requests.take).detail, "sentinel");
       }),
     );
 
