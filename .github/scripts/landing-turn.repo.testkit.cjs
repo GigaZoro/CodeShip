@@ -6,11 +6,19 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const {
-  testing: { checkoutsFolder, shellQuote },
-} = require("./landing-turn.cjs");
 const { ACTIVE_TOKEN_ENV } = require("./worktree-lock.cjs");
 const { EMPTY_TREE, QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
+const {
+  REPO_ROOT,
+  discoverScriptGraph,
+  resolveLanderEntryScript,
+  resolveLanderEntryScripts,
+} = require("./landing-scripts.testkit.cjs");
+
+function loadLandingTurnTesting() {
+  const entry = resolveLanderEntryScript("landing-turn", REPO_ROOT);
+  return require(path.join(REPO_ROOT, entry)).testing;
+}
 
 /** Git as anyone but the lander runs it: without a landing's token. */
 function foreignGit(cwd, args, extraEnv = {}) {
@@ -106,40 +114,20 @@ function setup() {
   return { root, origin, git, clone, commit, entryCommit, seedEntries, dropEntries, ticketsOn };
 }
 
-const REPO_ROOT = path.resolve(__dirname, "../..");
-
-// What the lander and the pre-push hook run with `node`; whatever those require comes with them.
-const LANDER_ENTRY_SCRIPTS = [
-  ".github/scripts/landing-turn.cjs",
-  ".github/scripts/bounded-git.cjs",
-  ".github/scripts/release-notes.cjs",
-  ".github/scripts/check-changed-receipt.cjs",
-];
-
-const RELATIVE_SPECIFIER = /(?:require(?:\.resolve)?\(\s*|\bfrom\s+)["'`](\.\.?\/[^"'`]+)["'`]/g;
-
 /**
  * Copies the lander's scripts into `repo` at their own paths, with every file they reach by a relative
- * `require`, `require.resolve` or `import`/`export ... from`, resolved the way Node resolves it, so a dependency
- * loaded on one platform only (process-tree.cjs needs packages/shared/src/windowsProcessTreeScript.ts on Windows)
- * comes too. Returns the copied paths.
+ * `require`, `require.resolve`, `import(...)`, or `import`/`export ... from`, resolved the way Node
+ * resolves it, so a dependency loaded on one platform only (process-tree.cjs needs
+ * packages/shared/src/windowsProcessTreeScript.ts on Windows) comes too. Returns the copied paths.
  */
-function copyLanderScripts(repo) {
-  const pending = [...LANDER_ENTRY_SCRIPTS];
-  const copied = new Set();
-  while (pending.length > 0) {
-    const file = pending.pop();
-    if (copied.has(file)) continue;
-    copied.add(file);
-    const source = path.join(REPO_ROOT, file);
+function copyLanderScripts(repo, sourceRoot = REPO_ROOT) {
+  const { allFiles } = discoverScriptGraph(resolveLanderEntryScripts(sourceRoot), sourceRoot);
+  for (const file of allFiles) {
+    const source = path.join(sourceRoot, file);
     fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
     fs.copyFileSync(source, path.join(repo, file));
-    for (const [, request] of fs.readFileSync(source, "utf8").matchAll(RELATIVE_SPECIFIER)) {
-      const resolved = require.resolve(request, { paths: [path.dirname(source)] });
-      pending.push(path.relative(REPO_ROOT, resolved).replaceAll("\\", "/"));
-    }
   }
-  return [...copied].sort();
+  return allFiles;
 }
 
 /**
@@ -165,7 +153,7 @@ function simulatedRemoteHost({ root, git, clone, cloneGated }, extraEnv = {}) {
   fs.writeFileSync(path.join(bin, "vp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   fs.writeFileSync(
     path.join(home, ".config", "vite-plus", "env"),
-    `export PATH=${shellQuote(`${bin}:${path.dirname(process.execPath)}`)}:"$PATH"\n`,
+    `export PATH=${loadLandingTurnTesting().shellQuote(`${bin}:${path.dirname(process.execPath)}`)}:"$PATH"\n`,
   );
   return { checkout, tmp, env: { ...process.env, HOME: home, TMPDIR: tmp, ...extraEnv } };
 }
@@ -435,7 +423,7 @@ function checkoutFixture() {
       .filter((line) => line.startsWith("worktree "))
       .map((line) => path.resolve(line.slice("worktree ".length)));
   const poolFolder = () =>
-    checkoutsFolder(
+    loadLandingTurnTesting().checkoutsFolder(
       fs.realpathSync.native(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")),
     );
   return { root, origin, git, clone, commit, dir, first, second, listed, poolFolder };
