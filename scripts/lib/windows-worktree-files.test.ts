@@ -743,6 +743,29 @@ describe("Windows worktree inspection", () => {
     });
   });
 
+  it("allows a network share only for ordinary handle-based deletion", async () => {
+    const share = String.raw`\\fileserver\dev\checkout`;
+    await expect(removeWindowsDependencyStage(share, 42n)).rejects.toMatchObject({
+      check: "local-ntfs-required",
+    });
+    const removal = launchMockChild(() =>
+      removeWindowsDependencyStage(share, 42n, undefined, {
+        ordinaryTree: true,
+        expectedVolumeSerial: 71n,
+      }),
+    );
+    removal.stdout.write("ready\n");
+    expect(removal.readPayload()).toMatchObject({
+      root: share,
+      ordinaryTree: true,
+      expectedVolumeSerial: "71",
+      removeStageId: "42",
+    });
+    removal.stdout.write(`${donePayload()}\n`);
+    removal.close(0);
+    await expect(removal.result).resolves.toBeUndefined();
+  });
+
   it("does not deliver the first busy file until the other workers have exited", async () => {
     const removal = launchMockChild(() =>
       removeWindowsDependencyStage(root, 42n, undefined, { keepGitFile: true }),

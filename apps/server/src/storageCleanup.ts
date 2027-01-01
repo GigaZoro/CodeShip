@@ -2295,11 +2295,11 @@ const make = Effect.gen(function* () {
     const interrupted = new Set<string>();
     if (!requestsOnly && (yield* HostProcess.isWindows)) {
       for (const intent of yield* resumeOrdinaryRemovals(config.stateDir, git.execute)) {
-        interrupted.add(pathKey(intent.worktreePath));
+        if (intent.worktreePath !== null) interrupted.add(pathKey(intent.worktreePath));
         entries.push({
           kind: "worktree",
           outcome: "kept",
-          reason: "Interrupted removal could not verify the checkout or Git registration",
+          reason: intent.reason,
           path: intent.worktreePath,
           projectPath: intent.cwd,
           threadId: null,

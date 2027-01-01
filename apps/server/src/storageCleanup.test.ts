@@ -51,6 +51,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SCAN_CACHE_DIRECTORY_NAME } from "./usage/usageScanCache.ts";
@@ -89,6 +90,7 @@ import {
 } from "./workspace/WorktreeOwnershipStore.ts";
 import { CrashRecorder } from "./observability/CrashRecorder.ts";
 import * as TreeRemoval from "./process/removeTree.ts";
+import { folderHoldersOf } from "./process/windowsFolderHolders.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -98,6 +100,7 @@ import { layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import {
   checkoutDirectoryIdentity,
   prepareLinkedWorktreeRemoval,
+  resumeOrdinaryRemovals,
   windowsRemovalPlanName,
   windowsRemovalStage,
 } from "./vcs/worktreeRemoval.ts";
@@ -11034,84 +11037,128 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.live.each(["mid-delete", "before unregister", "replacement at the old name"] as const)(
-    "recovers an ordinary interrupted Windows removal — %s",
-    (stop) =>
-      runCleanupTest(
-        Effect.gen(function* () {
-          const fixture = yield* cleanupFixture().pipe(
-            Effect.provideService(HostProcess.Platform, "win32"),
+  it.live.each([
+    "mid-delete",
+    "before unregister",
+    "replacement at the old name",
+    "replacement before unregister",
+    "corrupt neighbor",
+    "without hard links",
+    "restored pointer to the same registration",
+  ] as const)("recovers an ordinary interrupted Windows removal — %s", (stop) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture().pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+        );
+        const { fs, repo, worktree, config, command } = fixture;
+        const beforeUnregister = stop.endsWith("before unregister");
+        const replaced = stop.startsWith("replacement");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const admin = (yield* command(worktree, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+        const stage = windowsRemovalStage(worktree, yield* checkoutDirectoryIdentity(worktree));
+        const interrupted = yield* prepareLinkedWorktreeRemoval({
+          operation: "test.interruptRemoval",
+          stateDir: config.stateDir,
+          cwd: repo,
+          worktreePath: worktree,
+          force: false,
+          execute: driver.execute,
+          awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
+          run: () => Effect.interrupt,
+        }).pipe(
+          Effect.flatten,
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            link:
+              stop === "without hard links"
+                ? () =>
+                    Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "Unknown",
+                        module: "FileSystem",
+                        method: "link",
+                        cause: new Error("Hard links not supported"),
+                      }),
+                    )
+                : fs.link,
+            rename: (from, to) =>
+              fs
+                .rename(from, to)
+                .pipe(
+                  Effect.andThen(
+                    to === stage && !beforeUnregister
+                      ? fs
+                          .remove(NodePath.join(stage, "tracked.txt"))
+                          .pipe(Effect.andThen(Effect.interrupt))
+                      : Effect.void,
+                  ),
+                ),
+          }),
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.exit,
+        );
+        expect(Exit.isFailure(interrupted)).toBe(true);
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect(yield* fs.exists(admin)).toBe(true);
+        expect(yield* fs.exists(NodePath.join(stage, ".git"))).toBe(!beforeUnregister);
+        const records = NodePath.join(config.stateDir, "worktree-removals");
+        const invalid = "0".repeat(64) + ".json";
+        if (stop === "corrupt neighbor")
+          yield* fs.writeFileString(NodePath.join(records, invalid), "");
+        const other = NodePath.join(repo, "other");
+        if (replaced) {
+          yield* command(repo, ["clone", "--quiet", ".", other]);
+          yield* command(other, ["worktree", "add", "--detach", worktree, "HEAD"]);
+          yield* fs.writeFileString(NodePath.join(worktree, "new.txt"), "replacement");
+          if (beforeUnregister) {
+            const secondStop = yield* resumeOrdinaryRemovals(config.stateDir, (input) =>
+              input.args.includes("remove") ? Effect.interrupt : driver.execute(input),
+            ).pipe(Effect.exit);
+            expect(Exit.isFailure(secondStop)).toBe(true);
+            expect(yield* fs.readFileString(NodePath.join(admin, "gitdir"))).toContain(
+              ".t3-removing-",
+            );
+          }
+        } else if (stop === "restored pointer to the same registration") {
+          yield* fs.makeDirectory(worktree);
+          yield* fs.copyFile(NodePath.join(stage, ".git"), NodePath.join(worktree, ".git"));
+          yield* fixture.service.runNow;
+          expect(yield* fs.exists(NodePath.join(stage, ".git"))).toBe(true);
+          expect(yield* fs.exists(admin)).toBe(true);
+          yield* fs.rename(worktree, NodePath.join(repo, "withdrawn"));
+        }
+        const sweep = fixture.service.runNow;
+        const report = yield* sweep;
+        expect(yield* fs.exists(stage), JSON.stringify(report.entries)).toBe(false);
+        expect(yield* fs.exists(admin)).toBe(false);
+        expect(yield* fs.readDirectory(records)).toEqual(
+          stop === "corrupt neighbor" ? [invalid] : [],
+        );
+        if (stop === "corrupt neighbor")
+          expect(report.entries).toContainEqual(
+            expect.objectContaining({ outcome: "kept", reason: expect.stringContaining(invalid) }),
           );
-          const { fs, repo, worktree, config, command } = fixture;
-          const driver = yield* GitVcsDriver.GitVcsDriver;
-          const admin = (yield* command(worktree, [
-            "rev-parse",
-            "--absolute-git-dir",
-          ])).stdout.trim();
-          const stage = windowsRemovalStage(worktree, yield* checkoutDirectoryIdentity(worktree));
-          const interrupted = yield* prepareLinkedWorktreeRemoval({
-            operation: "test.interruptRemoval",
+        if (replaced) {
+          expect(yield* fs.readFileString(NodePath.join(worktree, "new.txt"))).toBe("replacement");
+          yield* fs.remove(NodePath.join(worktree, "new.txt"));
+          yield* prepareLinkedWorktreeRemoval({
+            operation: "test.removeReplacement",
             stateDir: config.stateDir,
-            cwd: repo,
+            cwd: other,
             worktreePath: worktree,
             force: false,
             execute: driver.execute,
             awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
-            run: () => Effect.interrupt,
-          }).pipe(
-            Effect.flatten,
-            Effect.provideService(FileSystem.FileSystem, {
-              ...fs,
-              rename: (from, to) =>
-                fs
-                  .rename(from, to)
-                  .pipe(
-                    Effect.andThen(
-                      to === stage && stop !== "before unregister"
-                        ? fs
-                            .remove(NodePath.join(stage, "tracked.txt"))
-                            .pipe(Effect.andThen(Effect.interrupt))
-                        : Effect.void,
-                    ),
-                  ),
-            }),
-            Effect.provideService(HostProcess.Platform, "win32"),
-            Effect.exit,
-          );
-          expect(Exit.isFailure(interrupted)).toBe(true);
+            run: (args) => command(other, [...args]),
+          }).pipe(Effect.flatten, Effect.provideService(HostProcess.Platform, "win32"));
           expect(yield* fs.exists(worktree)).toBe(false);
-          expect(yield* fs.exists(admin)).toBe(true);
-          expect(yield* fs.exists(NodePath.join(stage, ".git"))).toBe(stop !== "before unregister");
-          if (stop === "replacement at the old name") {
-            yield* fs.makeDirectory(worktree);
-            yield* command(worktree, ["init", "-q"]);
-            yield* fs.writeFileString(NodePath.join(worktree, "new.txt"), "replacement");
-          }
-          const sweep = fixture.service.runNow;
-          const report = yield* sweep;
-          if (stop === "replacement at the old name") {
-            expect(report.entries).toContainEqual(
-              expect.objectContaining({
-                path: worktree,
-                outcome: "kept",
-                reason: expect.stringContaining("Interrupted removal"),
-              }),
-            );
-            expect(yield* fs.readFileString(NodePath.join(worktree, "new.txt"))).toBe(
-              "replacement",
-            );
-            expect(yield* fs.exists(NodePath.join(stage, ".git"))).toBe(true);
-            expect(yield* fs.exists(admin)).toBe(true);
-          } else {
-            expect(yield* fs.exists(stage), JSON.stringify(report.entries)).toBe(false);
-            expect(yield* fs.exists(admin)).toBe(false);
-            expect(
-              yield* fs.readDirectory(NodePath.join(config.stateDir, "worktree-removals")),
-            ).toEqual([]);
-            expect((yield* sweep).entries).toEqual([]);
-          }
-        }),
-      ),
+          expect(yield* fs.readDirectory(records)).toEqual([]);
+        } else if (stop !== "corrupt neighbor") {
+          expect((yield* sweep).entries).toEqual([]);
+        }
+      }),
+    ),
   );
   it.live("restores a missing Git pointer only after a failed ordinary delete has stopped", () =>
     runCleanupTest(
@@ -11151,6 +11198,62 @@ describe("storage cleanup reports and local file policies", () => {
     ),
   );
   describe.runIf(isWindowsHost)("ordinary Windows linked checkout cleanup", () => {
+    it.live(
+      "restores the pointer after the child encounters a locked nested file in the stage",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const { fs, repo, worktree, config } = yield* cleanupFixture();
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const marker = NodePath.join(worktree, ".git");
+            const pointer = yield* fs.readFileString(marker);
+            const stage = windowsRemovalStage(worktree, yield* checkoutDirectoryIdentity(worktree));
+            yield* fs.makeDirectory(NodePath.join(worktree, "node_modules"));
+            yield* fs.writeFileString(
+              NodePath.join(worktree, "node_modules", "nested.txt"),
+              "locked",
+            );
+            const remove = TreeRemoval.removeTree;
+            let foundHolder = false;
+            const spy = vi
+              .spyOn(TreeRemoval, "removeTree")
+              .mockImplementationOnce((target, options) =>
+                withLockedWindowsFile(
+                  NodePath.join(target, "node_modules", "nested.txt"),
+                  remove(target, options).pipe(
+                    Effect.tapError((cause) =>
+                      Effect.gen(function* () {
+                        expect(target).toBe(stage);
+                        expect(yield* fs.exists(worktree)).toBe(false);
+                        foundHolder = (yield* folderHoldersOf([stage], cause)).some(({ image }) =>
+                          /powershell\.exe/i.test(image),
+                        );
+                      }),
+                    ),
+                  ),
+                ),
+              );
+            const failure = yield* prepareLinkedWorktreeRemoval({
+              operation: "test.stagedLock",
+              cwd: repo,
+              stateDir: config.stateDir,
+              worktreePath: worktree,
+              force: false,
+              execute: driver.execute,
+              awaitIndexRefresh: driver.awaitWorktreeIndexRefresh,
+              run: () => Effect.die("unexpected unregister"),
+            }).pipe(
+              Effect.flatten,
+              Effect.flip,
+              Effect.ensuring(Effect.sync(() => spy.mockRestore())),
+            );
+            expect(foundHolder).toBe(true);
+            expect(failure.message).toContain(worktree);
+            expect(yield* fs.readFileString(marker)).toBe(pointer);
+            expect(yield* fs.exists(stage)).toBe(false);
+          }),
+        ),
+    );
     it.live("keeps the pointer and names the process holding a checkout file", () =>
       runCleanupTest(
         Effect.gen(function* () {

@@ -16,10 +16,13 @@ import { filesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts
 import { runRemoveTreeChild } from "./removeTreeChild.ts";
 
 const removals = Semaphore.makeUnsafe(2);
+// A baseline blocks the turn until its finalizer finishes, even after the capture times out.
+const gitScratchRemovals = Semaphore.makeUnsafe(2);
 const REMOVAL_LIMIT_MS = 60 * 60_000;
 
 interface RemovalOptions {
   readonly force?: boolean;
+  readonly gitScratch?: boolean;
   readonly checkout?: {
     readonly identity: string;
     readonly finishedNs?: bigint;
@@ -88,7 +91,7 @@ async function removeOnDisk(target: string, options: RemovalOptions, signal: Abo
   )
     throw new Error("Checkout changed");
   if (!stat.isDirectory()) return NodeFSP.unlink(root);
-  if (!windowsSetupHost)
+  if (!windowsSetupHost || (options.gitScratch && !options.checkout))
     return removeInNode(
       root,
       [stat.dev, stat.ino, stat.birthtimeNs].join("/"),
@@ -97,9 +100,10 @@ async function removeOnDisk(target: string, options: RemovalOptions, signal: Abo
     );
 
   if (!stat.ino) throw new Error("Cannot identify Windows directory");
-  // The NTFS walker pins every ancestor and deletes reparse points by handle, never by target.
+  // The walker pins every ancestor and deletes reparse points by handle, never by target.
   try {
     await removeWindowsDependencyStage(root, stat.ino, options.checkout?.finishedNs, {
+      ordinaryTree: true,
       expectedVolumeSerial: stat.dev,
       keepGitFile: !!options.checkout,
       totalTimeoutMs: REMOVAL_LIMIT_MS,
@@ -117,42 +121,44 @@ async function removeOnDisk(target: string, options: RemovalOptions, signal: Abo
   }
 }
 
-export const removeTree = Effect.fn("RemoveTree.remove")(
-  function* (target: string, options: RemovalOptions = {}) {
-    return yield* Effect.callback<void, PlatformError.PlatformError>((resume, signal) => {
-      const closed = removeOnDisk(target, options, signal).then(
-        () => resume(Effect.void),
-        (cause: NodeJS.ErrnoException) =>
-          resume(
-            Effect.fail(
-              PlatformError.systemError({
-                _tag:
-                  cause.code === "ENOENT"
-                    ? "NotFound"
-                    : cause.code === "EBUSY"
-                      ? "Busy"
-                      : cause.code === "EACCES" || cause.code === "EPERM"
-                        ? "PermissionDenied"
-                        : "Unknown",
-                module: "FileSystem",
-                method: "remove",
-                pathOrDescriptor: target,
-                cause,
-              }),
-            ),
+export const removeTree = Effect.fn("RemoveTree.remove")(function* (
+  target: string,
+  options: RemovalOptions = {},
+) {
+  const slots = options.gitScratch ? gitScratchRemovals : removals;
+  return yield* Effect.callback<void, PlatformError.PlatformError>((resume, signal) => {
+    const closed = removeOnDisk(target, options, signal).then(
+      () => resume(Effect.void),
+      (cause: NodeJS.ErrnoException) =>
+        resume(
+          Effect.fail(
+            PlatformError.systemError({
+              _tag:
+                cause.code === "ENOENT"
+                  ? "NotFound"
+                  : cause.code === "EBUSY"
+                    ? "Busy"
+                    : cause.code === "EACCES" || cause.code === "EPERM"
+                      ? "PermissionDenied"
+                      : "Unknown",
+              module: "FileSystem",
+              method: "remove",
+              pathOrDescriptor: target,
+              cause,
+            }),
           ),
-      );
-      // Interruption signals the child, but the caller's workspace lease must outlive its pipes.
-      return Effect.promise(() => closed);
-    });
-  },
-  (effect) => removals.withPermit(effect),
-);
+        ),
+    );
+    // Interruption signals the child, but the caller's workspace lease must outlive its pipes.
+    return Effect.promise(() => closed);
+  }).pipe(slots.withPermit);
+});
 
 export const temporaryTree = (
   fs: FileSystem.FileSystem,
   options: Parameters<FileSystem.FileSystem["makeTempDirectory"]>[0],
+  removal?: Pick<RemovalOptions, "gitScratch">,
 ) =>
   Effect.acquireRelease(fs.makeTempDirectory(options), (directory) =>
-    removeTree(directory, { force: true }).pipe(Effect.ignore({ log: true })),
+    removeTree(directory, { ...removal, force: true }).pipe(Effect.ignore({ log: true })),
   );
