@@ -155,6 +155,15 @@ export function peerNoWorkText(machine: string | null, detail: string | null): s
     : t("{machine} found no work: {detail}", { machine, detail: reason });
 }
 
+/** Run history's line for an occurrence a machine took and was never seen running. */
+export function outcomeUnknownText(machine: string | null): string {
+  return machine === null
+    ? t("Another machine took it, but was never seen running it, so nobody knows whether it ran.")
+    : t("{machine} took it, but was never seen running it, so nobody knows whether it ran.", {
+        machine,
+      });
+}
+
 /** Run history's line for an occurrence skipped because every account it needs was out of usage. */
 export function usageLimitSkipText(
   usageLimit: ScheduledTaskRunUsageLimit | null | undefined,

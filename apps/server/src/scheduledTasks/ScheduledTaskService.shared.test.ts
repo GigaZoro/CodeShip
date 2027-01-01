@@ -1228,6 +1228,7 @@ const oneMachineShared = (machineOrder: string[] | null) => ({
 const FINISHED_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   ranOn: OTHER as never,
   working: false,
+  checking: false,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: [],
@@ -1238,10 +1239,13 @@ const NO_WORK_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   noWork: { reason: "No open pull requests" },
 };
 const WORKING_THERE: SharedTaskPeerCheck.PeerCheckResult = { ...FINISHED_THERE, working: true };
+/** The machine is still running the occurrence's run condition, so no run of it exists yet. */
+const CHECKING_THERE: SharedTaskPeerCheck.PeerCheckResult = { ...WORKING_THERE, checking: true };
 /** The asked machines have no run of the occurrence; a failed one counts as none. */
 const NO_RUN_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   ranOn: null,
   working: false,
+  checking: false,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: [],
@@ -1250,6 +1254,7 @@ const NO_RUN_THERE: SharedTaskPeerCheck.PeerCheckResult = {
 const SILENT_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   ranOn: null,
   working: false,
+  checking: false,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: [{ environmentId: OTHER as never, reason: "It did not answer in time." }],
@@ -1282,7 +1287,7 @@ const askedOnly = (
   return {
     ...(answer.ranOn === null || isAsked(answer.ranOn)
       ? answer
-      : { ...answer, ranOn: null, working: false, noWork: null }),
+      : { ...answer, ranOn: null, working: false, checking: false, noWork: null }),
     liveRunsElsewhere: answer.liveRunsElsewhere.filter((peer) => isAsked(peer.environmentId)),
     unchecked: answer.unchecked.filter((peer) => isAsked(peer.environmentId)),
     otherVersion: answer.otherVersion.filter(isAsked),
@@ -1906,6 +1911,7 @@ const MIDDLE = "environment-middle";
 const unreachable = (...environmentIds: string[]): SharedTaskPeerCheck.PeerCheckResult => ({
   ranOn: null,
   working: false,
+  checking: false,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: environmentIds.map((environmentId) => ({
@@ -3305,7 +3311,8 @@ it.effect(
             HERE_ENVIRONMENT_ID,
           );
           expect(yield* claim(MIDDLE, null, MIDDLE)).toBe(OTHER);
-          // Skipping it for no work settled it; skipping it unconfirmed gave it up.
+          // Skipping it for no work settled it; skipping it unconfirmed, or with an outcome that
+          // stayed unknown, gave it up.
           yield* recordRun(DUE + HOUR_MS, DUE + HOUR_MS, "skipped", null, "no_work");
           expect(yield* claimNext(OTHER, HERE_ENVIRONMENT_ID, OTHER)).toBe(HERE_ENVIRONMENT_ID);
           yield* recordRun(
@@ -3316,6 +3323,9 @@ it.effect(
             "unconfirmed",
           );
           expect(yield* claimNext(OTHER, HERE_ENVIRONMENT_ID, OTHER)).toBe(OTHER);
+          const watchedFrom = DUE + 2 * HOUR_MS + MINUTE_MS;
+          yield* recordRun(DUE + 2 * HOUR_MS, watchedFrom, "skipped", null, "outcome_unknown");
+          expect(yield* claimLater(OTHER, HERE_ENVIRONMENT_ID, OTHER)).toBe(OTHER);
         }),
       [repoProject, plainProject],
       { idleScheduler: true },
@@ -3413,6 +3423,9 @@ it.effect.each([
               scheduledFor: iso(due),
             },
           ]);
+          expect(
+            (yield* taskOf(scenario.service))?.lastOneMachineDecision?.outcomeUnknown,
+          ).toBeUndefined();
           // The next slot waits its own turn before asking.
           yield* scenario.tick(due + 10 * MINUTE_MS + 6_000);
           yield* scenario.settled;
@@ -3421,6 +3434,103 @@ it.effect.each([
         }),
       { type: "interval", everyMs: 10 * MINUTE_MS },
     ),
+);
+
+// A holder can stop between its claim and its chat, so a claim, or a check still running, is no
+// proof of a run. The occurrence stays with it all the same: its silence frees nothing.
+it.effect.each([
+  { name: "claimed it, then stopped answering", answers: [NO_RUN_THERE, SILENT_THERE] },
+  { name: "was off once its claim was found", answers: [SILENT_THERE] },
+  { name: "claimed it and never started a run", answers: [NO_RUN_THERE] },
+  {
+    name: "was still running its check when it stopped answering",
+    answers: [CHECKING_THERE, SILENT_THERE],
+  },
+])(
+  "an occurrence whose holder $name has an unknown outcome, and runs nowhere else",
+  ({ answers }) =>
+    runScenario(
+      [OTHER, HERE_ENVIRONMENT_ID, MIDDLE],
+      answers,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* Ref.set(
+            scenario.peerCopies,
+            new Map([
+              [OTHER, OTHER],
+              [MIDDLE, OTHER],
+            ]),
+          );
+          const due = NOW + 10 * MINUTE_MS;
+          // Its turn and two checks, each 2.5 minutes apart: still watching the holder.
+          for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
+          expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
+            ranOn: OTHER,
+            outcomeUnknown: true,
+          });
+          // The next slot is due, so it gives this one up.
+          yield* fireWhenDue(scenario);
+          yield* fireWhenDue(scenario);
+          const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([
+            {
+              outcome: "skipped",
+              skipReason: "outcome_unknown",
+              ranOn: OTHER,
+              threadId: null,
+              check: null,
+              scheduledFor: iso(due),
+            },
+          ]);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          expect([...(yield* Ref.get(scenario.peerCopies)).values()]).toEqual([OTHER, OTHER]);
+        }),
+      { type: "interval", everyMs: 10 * MINUTE_MS },
+    ),
+);
+
+it.effect("the outcome stays unknown while a nearer machine may take the occurrence over", () =>
+  runScenario([OTHER, MIDDLE, HERE_ENVIRONMENT_ID], [NO_RUN_THERE], (scenario) =>
+    Effect.gen(function* () {
+      yield* Ref.set(
+        scenario.peerCopies,
+        new Map([
+          [OTHER, OTHER],
+          [MIDDLE, OTHER],
+        ]),
+      );
+      // Its turn, the claim it finds, then the place it leaves to the middle machine.
+      for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
+      expect(yield* Ref.get(scenario.peerCalls)).toHaveLength(2);
+      expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
+        ranOn: OTHER,
+        outcomeUnknown: true,
+      });
+    }),
+  ),
+);
+
+it.effect("a holder seen running after its claim was found ran the occurrence", () =>
+  runScenario(
+    [OTHER, HERE_ENVIRONMENT_ID],
+    [NO_RUN_THERE, WORKING_THERE, SILENT_THERE],
+    (scenario) =>
+      Effect.gen(function* () {
+        yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
+        yield* fireWhenDue(scenario);
+        yield* fireWhenDue(scenario);
+        const decision = Effect.map(
+          taskOf(scenario.service),
+          (task) => task?.lastOneMachineDecision?.outcomeUnknown,
+        );
+        expect(yield* decision).toBe(true);
+        for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
+        expect(yield* decision).toBeUndefined();
+        const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+        expect(runs).toMatchObject([{ skipReason: "ran_elsewhere", ranOn: OTHER }]);
+      }),
+    { type: "interval", everyMs: 10 * MINUTE_MS },
+  ),
 );
 
 it.effect.each([

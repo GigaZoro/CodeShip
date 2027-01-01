@@ -305,6 +305,11 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "next_run_sooner",
   /** Another machine ran this one-machine task. */
   "ran_elsewhere",
+  /**
+   * Another machine, named in `ranOn`, took this one-machine task and was never seen running it
+   * before the next run was due. It may have run there, so it is not run again.
+   */
+  "outcome_unknown",
   /** The task's run condition found nothing to do. */
   "no_work",
   /** Too few of the machines answered to confirm this one-machine task was free to run here. */
@@ -486,7 +491,7 @@ export const ScheduledTaskRunRecord = Schema.Struct({
   /**
    * The machine that settled a one-machine occurrence this one skipped: it ran it, or its chat
    * from the task's last run was still working. For `other_version`, the machine on another
-   * claim protocol.
+   * claim protocol. For `outcome_unknown`, the last machine known to have taken it.
    */
   ranOn: Schema.NullOr(EnvironmentId),
   /**
@@ -678,6 +683,8 @@ export const ScheduledTaskOneMachineDecision = Schema.Struct({
   unconfirmed: Schema.optional(Schema.Boolean),
   /** This one skipped it: `ranOn` follows another claim protocol, so the two can't agree who runs it. */
   otherVersion: Schema.optional(Schema.Boolean),
+  /** This one left it to `ranOn`, which took it and has not been seen running it. */
+  outcomeUnknown: Schema.optional(Schema.Boolean),
 });
 export type ScheduledTaskOneMachineDecision = typeof ScheduledTaskOneMachineDecision.Type;
 

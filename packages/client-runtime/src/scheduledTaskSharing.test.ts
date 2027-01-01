@@ -761,6 +761,19 @@ describe("mergeScheduledTaskRuns", () => {
             skipReason: "ran_elsewhere",
             ranOn: C,
           }),
+          // The machine that had it came back with its own record, so nothing is unknown.
+          run("b-10-unknown", "10:10", {
+            scheduledFor: ten,
+            outcome: "skipped",
+            skipReason: "outcome_unknown",
+            ranOn: A,
+          }),
+          run("b-9-unknown", "09:20", {
+            scheduledFor: nine,
+            outcome: "skipped",
+            skipReason: "outcome_unknown",
+            ranOn: C,
+          }),
           run("b-missed", "09:30", {
             scheduledFor: nine,
             outcome: "skipped",
@@ -784,6 +797,7 @@ describe("mergeScheduledTaskRuns", () => {
       "env-a:a-11",
       "env-a:a-10",
       "env-b:b-missed",
+      "env-b:b-9-unknown",
       "env-b:b-9",
       "env-a:a-manual",
       "env-b:b-8",

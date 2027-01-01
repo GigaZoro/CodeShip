@@ -243,6 +243,8 @@ it.effect.each([
       Effect.map((result) => {
         expect(result.ranOn).toBe(ranOn);
         expect(result.working).toBe(working);
+        // A check in progress is no run yet, though it holds the occurrence like one.
+        expect(result.checking).toBe(working && fields !== undefined && "checkingSince" in fields);
         expect(result.noWork).toEqual(noWork ?? null);
         expect(result.liveRunsElsewhere).toEqual(
           liveRuns === undefined ? [] : [{ environmentId: PEER, liveRuns }],
@@ -407,6 +409,8 @@ it.effect.each([
       Effect.map((result) => {
         expect(result.ranOn).toBe(ranOn);
         expect(result.working).toBe(working);
+        // A check in progress is no run yet, though it holds the occurrence like one.
+        expect(result.checking).toBe(working && fields !== undefined && "checkingSince" in fields);
         expect(result.noWork).toEqual(noWork ?? null);
         expect(result.liveRunsElsewhere).toEqual(
           liveRuns === undefined ? [] : [{ environmentId: PEER, liveRuns }],

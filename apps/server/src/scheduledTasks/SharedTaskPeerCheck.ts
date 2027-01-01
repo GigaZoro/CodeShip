@@ -84,6 +84,8 @@ export interface PeerCheckResult {
   readonly ranOn: EnvironmentId | null;
   /** `ranOn` is still running it, so its run may yet fail. */
   readonly working: boolean;
+  /** What `ranOn` still works on is its run condition, so it has not started a run yet. */
+  readonly checking: boolean;
   /** `ranOn` skipped it because its run condition found no work, and why. */
   readonly noWork: { readonly reason: string | null } | null;
   /**
@@ -125,7 +127,7 @@ interface PeerAnswer {
   readonly reason: string | null;
   /** It answered on another claim protocol or with a verified application version mismatch. */
   readonly otherVersion: boolean;
-  readonly has: "working" | "completed" | null;
+  readonly has: "checking" | "working" | "completed" | null;
   readonly noWork: PeerCheckResult["noWork"];
   readonly liveRuns: number;
 }
@@ -276,6 +278,7 @@ const make = Effect.gen(function* () {
         return {
           ranOn: null,
           working: false,
+          checking: false,
           noWork: null,
           liveRunsElsewhere: [],
           unchecked: [],
@@ -453,7 +456,7 @@ const make = Effect.gen(function* () {
           liveRuns,
         });
         if (task.checkingSince !== undefined && counts(task.checkingFor, task.checkingSince)) {
-          return answered("working");
+          return answered("checking");
         }
         if (
           task.lastSkipped !== undefined &&
@@ -475,10 +478,12 @@ const make = Effect.gen(function* () {
       const answers = yield* Effect.forEach(input.peers, askOne, { concurrency: "unbounded" });
       const holder =
         answers.find((answer) => answer.has === "completed") ??
-        answers.find((answer) => answer.has === "working");
+        answers.find((answer) => answer.has === "working") ??
+        answers.find((answer) => answer.has === "checking");
       return {
         ranOn: holder?.environmentId ?? null,
-        working: holder?.has === "working",
+        working: holder?.has === "working" || holder?.has === "checking",
+        checking: holder?.has === "checking",
         noWork: holder?.noWork ?? null,
         liveRunsElsewhere: answers.flatMap(({ environmentId, liveRuns }) =>
           liveRuns > 0 ? [{ environmentId, liveRuns }] : [],

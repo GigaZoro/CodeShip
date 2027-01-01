@@ -5,6 +5,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import {
   failoverText,
   memoryStarvationText,
+  outcomeUnknownText,
   runConditionInput,
   shownNoWorkSkip,
   unresolvedFallbackText,
@@ -104,6 +105,18 @@ describe("failoverText", () => {
     },
   ])("says $name", ({ extra, expected }) => {
     expect(text(extra)).toBe(expected);
+  });
+});
+
+describe("outcomeUnknownText", () => {
+  it.each([
+    ["Home PC", "Home PC took it, but was never seen running it, so nobody knows whether it ran."],
+    [
+      null,
+      "Another machine took it, but was never seen running it, so nobody knows whether it ran.",
+    ],
+  ])("never says that %s ran it", (machine, text) => {
+    expect(outcomeUnknownText(machine)).toBe(text);
   });
 });
 

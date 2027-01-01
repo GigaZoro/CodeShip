@@ -240,6 +240,12 @@ function lastOneMachineDecisionLabel(
       },
     );
   }
+  if (decision.outcomeUnknown === true && decision.ranOn !== null) {
+    return t("Skipped {time}: {machine} took it, but was not seen running it", {
+      time,
+      machine: view.labelOf(decision.ranOn),
+    });
+  }
   return decision.ranOn === null
     ? t("{machine} ran it last, at {time}", { machine: view.labelOf(environmentId), time })
     : t("Skipped {time}: {machine} ran it", { time, machine: view.labelOf(decision.ranOn) });

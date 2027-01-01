@@ -315,7 +315,8 @@ fills the witness in from one that has it, and clients prefer that copy.
 A claim is a compare-and-set. A machine takes a free copy for itself, or one
 held by the machine it names in `replaces`: a third machine's copy once the
 holder's own copy agreed, and the holder's own copy once the holder gave that
-occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere` or `other_version`),
+occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere`, `outcome_unknown` or
+`other_version`),
 offers it, or its run of it failed after reaching a
 chat and nobody stopped it. A holder offers an occurrence it claimed when it ends before a chat
 could start: a resource, usage or capacity refusal, or a prompt it could not read. It keeps its
@@ -363,7 +364,10 @@ again each grace
 period until the run ends or the next occurrence is due (12 hours for a
 one-time task), and takes over once the holder's copy agrees. Silence is not an ended run: a busy or restarting machine
 misses calls, so a holder that dies mid-run or before it starts costs that
-occurrence. A run a restart cut off reports working while its continuation is
+occurrence. When the next one is due, a watcher that saw the holder run it records
+`ran_elsewhere`. One that saw only its claim or its running check records
+`outcome_unknown`, since neither proves a run. That record only says what is known: it
+never lets the occurrence run again. A run a restart cut off reports working while its continuation is
 pending. Every machine behind a run watches it, so when it ends only the
 nearest takes over at once; the others wait their place and ask again, which
 finds that machine's new claim. A Stop from the user or an agent leaves an

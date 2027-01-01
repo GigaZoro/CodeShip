@@ -1849,6 +1849,8 @@ const catalog: MessageCatalog = {
   "{machine} runs an older T3.CodeShip that cannot run checks. Saving there would drop this task's check.":
     "На {machine} встановлено старішу версію T3.CodeShip, яка не може виконувати перевірки. Збереження там видалить перевірку цього завдання.",
   "{machine} server": "Сервер {machine}",
+  "{machine} took it, but was never seen running it, so nobody knows whether it ran.":
+    "{machine} взяв його, але ніхто не бачив, щоб він його виконував, тож невідомо, чи його виконано.",
   "{machine} was off or asleep at that time, and catching up is off.":
     "{machine} був вимкнений або в режимі сну в цей час, а надолуження вимкнено.",
   "{machine} was off or asleep at that time, and the next run comes sooner.":
@@ -3227,6 +3229,8 @@ const catalog: MessageCatalog = {
     "На іншому комп’ютері перевірка не виявила роботи: {detail}",
   "Another machine found no work.": "На іншому комп’ютері перевірка не виявила роботи.",
   "Another machine ran it.": "Його виконав інший комп’ютер.",
+  "Another machine took it, but was never seen running it, so nobody knows whether it ran.":
+    "Його взяв інший комп’ютер, але ніхто не бачив, щоб він його виконував, тож невідомо, чи його виконано.",
   "Another provider can run this chat now.": "Цей чат уже може виконати інший провайдер.",
   "Another t3 at {path} runs first in a new terminal. Remove it to use T3.CodeShip's.":
     "Інший t3 у {path} запускається першим у новому терміналі. Видаліть його, щоб використовувати t3 з T3.CodeShip.",
@@ -15903,6 +15907,8 @@ const catalog: MessageCatalog = {
   "Skipped {time}: {machine} ran it": "Пропущено {time}: запустив {machine}",
   "Skipped {time}: {machine} runs another version of T3.CodeShip. Update both machines.":
     "Пропущено {time}: на {machine} працює інша версія T3.CodeShip. Оновіть обидва комп’ютери.",
+  "Skipped {time}: {machine} took it, but was not seen running it":
+    "Пропущено {time}: {machine} взяв його, але не видно, щоб він його виконував",
   "Skipped {time}: too few machines answered to confirm it":
     "Пропущено {time}: відповіло замало комп’ютерів, щоб це підтвердити",
   "Skipped {when}": "Пропущено {when}",
