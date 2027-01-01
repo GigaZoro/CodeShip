@@ -150,6 +150,7 @@ export function wakeResultOrderKey(
 
 /**
  * Open claimed delegated completions whose wake run has not been created yet, in `O(R)`.
+ * One its own chat keeps refusing is left out: it cannot use a seat, so nothing waits behind it.
  * Pass `ignoreMessageId` when dispatching that delivery's own wake run.
  */
 export function eligiblePendingResultClaims(
@@ -163,6 +164,7 @@ export function eligiblePendingResultClaims(
       run.delegatedCompletion?.disposition === "open" &&
       delivery !== null &&
       delivery !== undefined &&
+      delivery.held === undefined &&
       run.providerThreadId !== null &&
       (ignoreMessageId === undefined || delivery.messageId !== ignoreMessageId) &&
       !wakeMessageIds.has(delivery.messageId)
