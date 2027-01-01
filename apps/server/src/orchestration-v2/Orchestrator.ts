@@ -308,6 +308,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
+  openCompletionDelivery,
   PROVIDER_TURNED_OFF_FOR_PROJECT,
   unsentCompletionDelivery,
 } from "./NotificationMailbox.ts";
@@ -1400,6 +1401,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.completion-delivery.observe":
     case "delegated_task.completion-delivery.observe-disposed":
     case "delegated_task.completion-delivery.hold":
+    case "delegated_task.completion-delivery.miss":
     case "message.dispatch":
     case "notification.delivery.accept":
     case "prepared-run.release":
@@ -6898,6 +6900,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               held: { since: delivery.held?.since ?? command.since, reason: command.reason },
             },
           },
+          yield* DateTime.now,
+        ),
+      );
+    },
+  );
+
+  const dispatchCompletionDeliveryMiss = Effect.fn("Orchestrator.dispatchCompletionDeliveryMiss")(
+    function* (
+      command: Extract<
+        OrchestrationV2InternalCommand,
+        { readonly type: "delegated_task.completion-delivery.miss" }
+      >,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const { missedByRunId } = command;
+      const { runs, messages } = yield* loadProjectionForCommand(command, ["runs", "messages"], {
+        runIds: [command.parentRunId, missedByRunId],
+        messageIds: [command.messageId],
+      });
+      const open = openCompletionDelivery({ runs }, command);
+      if (
+        open === undefined ||
+        open.delivery.missedByRunId === missedByRunId ||
+        // Another dispatch sent the wake on while the provider was answering.
+        messages.find(({ id }) => id === command.messageId)?.runId !== missedByRunId ||
+        // A run cannot miss its own first message.
+        runs.some((run) => run.userMessageId === command.messageId)
+      ) {
+        return;
+      }
+      const { parentRun, cohort, delivery } = open;
+      yield* emit(
+        events,
+        command,
+      )(
+        delegatedCompletionUpdated(
+          parentRun,
+          { ...cohort, delivery: { ...delivery, missedByRunId } },
           yield* DateTime.now,
         ),
       );
@@ -12833,6 +12873,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     let delegatedCompletion: OrchestrationV2ConversationMessage["delegatedCompletion"] | undefined;
+    let wakeMissedByRunId: RunId | undefined;
     if (command.delegatedCompletion !== undefined) {
       const requestedCompletion = command.delegatedCompletion;
       if (
@@ -12850,7 +12891,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentRunId: requestedCompletion.parentRunId,
         generation: requestedCompletion.generation,
         messageId: command.messageId,
-        missedSteerRunId: command.steerFollowUpOfRunId,
       });
       if (unsent === undefined) {
         return yield* new OrchestratorDispatchError({
@@ -12860,7 +12900,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const { parentRun, cohort, delivery } = unsent;
-      if (delivery.held !== undefined) {
+      wakeMissedByRunId = delivery.missedByRunId;
+      if (delivery.held !== undefined || wakeMissedByRunId !== undefined) {
         const { generation, messageId, taskIds } = delivery;
         const released = yield* emit(
           events,
@@ -12968,6 +13009,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       if (
         active !== undefined &&
+        active.id !== wakeMissedByRunId &&
         sameKnownDemand(active.demandId, incomingDemand) &&
         activeTurn !== undefined &&
         // The notice stays on the turn's account, so only the turn's own decision can cover it.
@@ -25010,6 +25052,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "delegated_task.completion-delivery.hold":
         yield* dispatchCompletionDeliveryHold(command, events);
         break;
+      case "delegated_task.completion-delivery.miss":
+        yield* dispatchCompletionDeliveryMiss(command, events);
+        break;
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
@@ -25264,8 +25309,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // Another reader or a run settlement can overtake a result observation.
               command.type === "delegated_task.completion-delivery.observe" ||
               command.type === "delegated_task.completion-delivery.observe-disposed" ||
-              // The wake was delivered or replaced, or its reason is recorded already.
+              // The wake was delivered or replaced, or this is recorded already.
               command.type === "delegated_task.completion-delivery.hold" ||
+              command.type === "delegated_task.completion-delivery.miss" ||
               // Closing a share again, or after it ended, is not an error.
               command.type === "thread.guest-share.close" ||
               command.type === "provider-session.detach-idle" ||
