@@ -781,7 +781,7 @@ describe("rejected git refs", () => {
       label: "a ref the remote refused with the words of another failure",
       stderr: [
         `To ${remoteUrl}`,
-        " ! [remote rejected] main -> main (unknown error occurred while reading the configuration files)",
+        " ! [remote rejected] main -> main (no\rfatal: unknown error occurred while reading the configuration files)",
         failedPush,
       ],
       reason: "push_rejected_by_remote" as const,

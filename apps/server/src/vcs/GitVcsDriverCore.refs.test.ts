@@ -787,6 +787,13 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       use_shell: false,
       argv: ["ssh", "host", "git-upload-pack"],
     },
+    "git-as-ssh": { child_class: "transport/ssh", use_shell: false, argv: ["git", "host"] },
+    "remote-ext": {
+      child_class: "remote-ext",
+      use_shell: false,
+      argv: ["git", "remote-ext", "origin", "git receive-pack copy"],
+    },
+    "a-class-of-a-later-git": { child_class: "new", use_shell: false, argv: ["git", "fetch"] },
     "upload-pack": { child_class: "transport/file", use_shell: true, argv: ["my-upload-pack"] },
     helper: { child_class: "?", use_shell: true, argv: ["credential-helper get"] },
     askpass: { child_class: "?", use_shell: false, argv: ["/bin/askpass", "Username"] },
@@ -808,6 +815,18 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       2,
     ],
     [
+      "repeats the status of a checkout that died reading the config",
+      "status --porcelain=2 --branch -z --untracked-files=all --no-ahead-behind --ignore-submodules=none",
+      makeUnreadableConfigHandle(),
+      2,
+    ],
+    [
+      "repeats a status with the ignored files that died reading the config",
+      "status --porcelain=v1 -z --ignored=matching --untracked-files=no --no-renames",
+      makeUnreadableConfigHandle(),
+      2,
+    ],
+    [
       "does not repeat a rev-parse that found nothing after a monitor printed the same",
       "rev-parse",
       makeFailedHandle(`${unreadableConfigMessage}\n`),
@@ -822,10 +841,27 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       { onHookStarted: () => Effect.void },
     ],
     [
+      "does not repeat a status whose trace cannot be read",
+      "status --porcelain",
+      makeUnreadableConfigHandle(),
+      1,
+      null,
+      { onHookStarted: () => Effect.void },
+    ],
+    [
       "does not repeat a push whose server refused it with the same words",
       "push",
       makeFailedHandle(
         ` ! [remote rejected] main -> main (${unreadableConfigMessage.slice("fatal: ".length)})\n`,
+      ),
+      1,
+      ["child_start own git", "atexit own/nested", "atexit own"],
+    ],
+    [
+      "does not repeat a push whose server could not unpack it, in the same words",
+      "push",
+      makeFailedHandle(
+        `error: remote unpack failed: ${unreadableConfigMessage.slice("fatal: ".length)}\n`,
       ),
       1,
       ["child_start own git", "atexit own/nested", "atexit own"],
@@ -895,7 +931,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     ],
     ...["hook", "monitor", "filter", "process", "git-hook", "git-in-a-shell"]
       .concat("ssh", "https", "upload-pack", "helper", "askpass")
-      .concat("someone-else's-remote-helper")
+      .concat("someone-else's-remote-helper", "git-as-ssh", "remote-ext", "a-class-of-a-later-git")
       .map(
         (program) =>
           [
@@ -964,7 +1000,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         .execute({
           operation: "test.command",
           cwd,
-          args: [...subcommand.split(" "), "t3.test"],
+          args: ["-c", "t3.test", ...subcommand.split(" ")],
           ...(progress === undefined ? {} : { progress }),
         })
         .pipe(Effect.ignore);
@@ -1148,6 +1184,31 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     ["diff", ["-c", "diff.submodule=log", "diff", "--ignore-submodules=dirty"]],
     ["diff-index", ["diff-index", "--submodule=log", "--ignore-submodules=dirty", "-p", "HEAD"]],
     ["long status", ["-c", "diff.submodule=log", "status", "--ignore-submodules=dirty", "-v"]],
+    [
+      "status that is long again",
+      [
+        "-c",
+        "diff.submodule=log",
+        "status",
+        "--porcelain",
+        "--lon",
+        "--ignore-submodules=dirty",
+        "-v",
+      ],
+    ],
+    [
+      "long status of a file with the name of an option",
+      [
+        "-c",
+        "diff.submodule=log",
+        "status",
+        "--ignore-submodules=dirty",
+        "-v",
+        "--",
+        ".",
+        "--porcelain",
+      ],
+    ],
     ["short status", ["status", "--porcelain"]],
   ] as const)(
     "does not repeat a %s that ran a program and died reading the config of a submodule",
@@ -1172,7 +1233,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         yield* git(cwd, ["add", "."]);
         yield* git(cwd, ["commit", "-m", "with a submodule"]);
         yield* git(nested, ["commit", "--allow-empty", "-m", "more"]);
-        if (name === "long status") yield* git(cwd, ["add", "nested"]);
+        if (name.includes("long")) yield* git(cwd, ["add", "nested"]);
         // With another date than the index has, Git reads the file again, through the filter.
         NodeFS.utimesSync(NodePath.join(cwd, "README.md"), 1, 1);
         NodeFS.rmSync(ran, { force: true });
