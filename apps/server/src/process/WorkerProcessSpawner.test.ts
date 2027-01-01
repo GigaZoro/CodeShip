@@ -5,7 +5,12 @@ import * as NodeEvents from "node:events";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { ProcessLimitsApply, timeoutProcessOption } from "@t3tools/shared/processDeadline";
+import {
+  ProcessLimitsApply,
+  timeoutProcessOption,
+  WINDOWS_JOB_START_TIMEOUT_SECONDS,
+  WindowsJobStartTimeout,
+} from "@t3tools/shared/processDeadline";
 import { windowsStartTurns } from "@t3tools/shared/processStartTurns";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -17,10 +22,6 @@ import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform
 import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftoverChild";
 import { startElsewhere } from "@t3tools/shared/testing/processStarts";
 import { windowsFrameworkCompiler, WindowsJobHost } from "@t3tools/shared/windowsJob";
-import {
-  WINDOWS_JOB_START_TIMEOUT_SECONDS,
-  WindowsJobStartTimeout,
-} from "@t3tools/shared/windowsJobSpawner";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";

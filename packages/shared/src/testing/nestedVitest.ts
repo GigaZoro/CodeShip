@@ -12,7 +12,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import * as HostProcess from "../HostProcess.ts";
-import { WindowsJobStartTimeout } from "../windowsJobSpawner.ts";
+import { WindowsJobStartTimeout } from "../processDeadline.ts";
 import { endingWindowsTrees } from "../windowsProcessTree.ts";
 
 /**
