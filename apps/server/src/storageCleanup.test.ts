@@ -26,6 +26,8 @@ import {
 import type { TerminalMetadataStreamEvent, TerminalSummary } from "@t3tools/contracts/terminal";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Exercises the real setup script in a linked Git checkout.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- lookup shares libuv's filesystem pool, unlike resolve.
+import * as NodeDnsPromises from "node:dns/promises";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Only ext4 fixtures exercise its real link ceiling.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -10890,6 +10892,83 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  describe.runIf(isWindowsHost)("ordinary Windows linked checkout cleanup", () => {
+    it.live("keeps a one-byte write and a hostname lookup under one second during deletion", () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const recursiveRemovals: string[] = [];
+          const fixture = yield* cleanupFixture().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              remove: (target, options) => {
+                if (options?.recursive) recursiveRemovals.push(target);
+                return fs.remove(target, options);
+              },
+            }),
+          );
+          const { worktree, repo, command, service } = fixture;
+          fixture.setPolicy("uncommitted-changes");
+          const dependencies = NodePath.join(worktree, "node_modules");
+          yield* fs.makeDirectory(dependencies);
+          yield* Effect.promise(() =>
+            Promise.all(
+              Array.from({ length: 16 }, async (_, lane) => {
+                for (let i = lane; i < 50_000; i += 16) {
+                  await NodeFSP.writeFile(NodePath.join(dependencies, `${i}.js`), "x");
+                }
+              }),
+            ),
+          );
+
+          const clock = yield* Clock.Clock;
+          const probe = async () => {
+            const start = clock.currentTimeNanosUnsafe();
+            const elapsedMs = () => Number(clock.currentTimeNanosUnsafe() - start) / 1e6;
+            const [writeMs, lookupMs] = await Promise.all([
+              NodeFSP.writeFile(NodePath.join(repo, "probe"), "x").then(elapsedMs),
+              NodeDnsPromises.lookup("localhost").then(elapsedMs),
+            ]);
+            return { writeMs, lookupMs };
+          };
+          const baseline = yield* Effect.promise(probe);
+          expect(Math.max(baseline.writeMs, baseline.lookupMs)).toBeLessThan(1_000);
+
+          // Watch the parent so an open directory handle cannot prevent staging on Windows.
+          let sample: ReturnType<typeof probe> | undefined;
+          const watcher = NodeFS.watch(
+            NodePath.dirname(worktree),
+            { recursive: true },
+            (event, name) => {
+              if (event === "rename" && name && /[\\/]node_modules[\\/]\d+\.js$/u.test(name)) {
+                watcher.close();
+                sample ??= probe();
+              }
+            },
+          );
+          const report = yield* service.runNow.pipe(
+            Effect.ensuring(Effect.sync(() => watcher.close())),
+          );
+          expect(report.entries[0]).toMatchObject({ outcome: "removed" });
+          const observed = sample;
+          if (!observed) throw new Error("No file removal observed during cleanup");
+          const during = yield* Effect.promise(() => observed);
+          expect(yield* fs.exists(worktree)).toBe(false);
+          expect((yield* command(repo, ["worktree", "list", "--porcelain"])).stdout).not.toContain(
+            toGitMetadataPath(worktree),
+          );
+          const measurements = JSON.stringify({
+            baseline,
+            during,
+            poolSize: process.env.UV_THREADPOOL_SIZE ?? 4,
+          });
+          expect.soft(during.writeMs, measurements).toBeLessThan(1_000);
+          expect.soft(during.lookupMs, measurements).toBeLessThan(1_000);
+          expect(recursiveRemovals).not.toContain(worktree);
+        }),
+      ),
+    );
+  });
   it.effect("removes an eligible worktree whose ignored files take over 30 seconds to walk", () =>
     runCleanupTest(
       Effect.gen(function* () {
