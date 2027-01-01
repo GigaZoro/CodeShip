@@ -15,7 +15,12 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "./HostProcess.ts";
-import { addChildFinalizer, launchInOwnScope, processStart } from "./processDeadline.ts";
+import {
+  addChildFinalizer,
+  launchInOwnScope,
+  processStart,
+  WindowsJobStartTimeout,
+} from "./processDeadline.ts";
 import { sleepOutsideStarts } from "./processStartTurns.ts";
 import {
   attachWindowsJob,
@@ -28,18 +33,6 @@ import {
 
 type Spawner = ChildProcessSpawner.ChildProcessSpawner["Service"];
 const owned = new WeakSet<Spawner>();
-
-/** Awake time a job host has to create its job and report the suspended child. */
-export const WINDOWS_JOB_START_TIMEOUT_SECONDS = 30;
-
-/**
- * The job host start limit, read at each launch. Live tests lift it to `Duration.infinity`: Windows
- * servicing can hold every process start for more than 30 s, and that must not change their answer.
- */
-export const WindowsJobStartTimeout = Context.Reference<Duration.Duration>(
-  "@t3tools/shared/WindowsJobStartTimeout",
-  { defaultValue: () => Duration.seconds(WINDOWS_JOB_START_TIMEOUT_SECONDS) },
-);
 
 /** Why a launch failed whose job host did not report its child within `limit`. */
 export const windowsJobStartTimeoutMessage = (limit: Duration.Duration) =>
