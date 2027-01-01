@@ -1,7 +1,8 @@
 // Dispatches and checks .github/workflows/windows-check-fork.yml (Windows check:changed).
 // landing-turn.cjs runs this before pushing to main; CLI mode `windows-check.cjs <commit>` waits for a landed run (exit 0 pass/none, 3 otherwise).
-const { spawnSync } = require("node:child_process");
+const { execFile, spawnSync } = require("node:child_process");
 const os = require("node:os");
+const { aborted: whenAborted, promisify } = require("node:util");
 const { FAILED_OUTLIERS_TITLE, MINUTE_MS } = require("../../scripts/lib/windows-stall.ts");
 const { desktopPackagingChange } = require("./desktop-package-changes.cjs");
 const { REAL_HISTORY_ENV } = require("./git-history.cjs");
@@ -33,7 +34,14 @@ const NOT_PASSED_EXIT = 3;
 const CANCEL_LIMIT_MS = 2 * 60 * 1000;
 // GitHub lists a dispatched run within seconds of the dispatch.
 const CANCEL_LOOKUP_MS = 10 * 1000;
-const GH_TOKEN_TIMEOUT_MS = 10 * 1000;
+const GH_READ_TIMEOUT_MS = 10 * 1000;
+const AUTH_REFUSED = Object.freeze({ status: 401, body: null });
+const authFailure = (url) => ({
+  status: "unreadable",
+  url,
+  reason:
+    "GitHub refused authentication (HTTP 401). Check the configured GitHub token or CLI sign-in.",
+});
 
 /** The GitHub owner and repository a remote URL points at, or null for any other host. */
 function githubRepository(url) {
@@ -92,18 +100,40 @@ function sleepWithSignal(ms, signal) {
 }
 
 function requestSignal(timeoutMs, signal) {
-  const timeout = AbortSignal.timeout(timeoutMs);
+  const timeout = AbortSignal.timeout(Math.floor(timeoutMs));
   return signal ? AbortSignal.any([timeout, signal]) : timeout;
+}
+
+function bearerToken(value) {
+  const token = typeof value === "string" ? value.trim() : "";
+  return /^[a-zA-Z0-9._~+/-]+=*$/.test(token) ? token : null;
+}
+
+// Another CLI invocation may have rotated the sign-in while the runner was busy.
+// Compare with the value actually sent, and never retry with an empty or unchanged value.
+async function renewSignIn(auth, sent, signal) {
+  if (!sent || !auth.refreshToken || signal.aborted) return false;
+  try {
+    const read = auth.refreshToken({ signal });
+    const replacement = bearerToken(await Promise.race([read, whenAborted(signal, auth)]));
+    if (!replacement || replacement === sent || signal.aborted) return false;
+    auth.token = replacement;
+    return true;
+  } catch {
+    // Neither the CLI error nor the rejected response body belongs in a landing log.
+    return false;
+  }
 }
 
 /**
  * GitHub's API as one address sees it: each request first waits until GitHub allows it, on the monotonic `clock`, and
  * one GitHub refuses for its rate limit is sent again then. Resolves to null when GitHub allows none before `deadline`.
  */
-function githubApi({ fetch, sleep, clock, now, deadline, token, signal }) {
+function githubApi({ fetch, sleep, clock, now, deadline, auth, signal }) {
   let notBefore = -Infinity;
   let refusals = 0;
   return async (path, { method = "GET", body } = {}) => {
+    let retriedAuth = false;
     for (;;) {
       if (signal?.aborted) return { status: 0, body: null, aborted: true };
       if (notBefore > deadline) return null;
@@ -113,6 +143,7 @@ function githubApi({ fetch, sleep, clock, now, deadline, token, signal }) {
       // A wait can end late, as on a machine that slept.
       const left = deadline - clock();
       if (left <= 0) return null;
+      const { token } = auth;
       const headers = {
         accept: "application/vnd.github+json",
         "user-agent": "t3-landing-turn",
@@ -127,6 +158,15 @@ function githubApi({ fetch, sleep, clock, now, deadline, token, signal }) {
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       };
       const response = await fetch(`${API}${path}`, init);
+      if (response.status === 401) {
+        response.body?.cancel().catch(() => {});
+        const remaining = deadline - clock();
+        if (retriedAuth || remaining <= 0) return AUTH_REFUSED;
+        const readSignal = requestSignal(Math.min(GH_READ_TIMEOUT_MS, remaining), signal);
+        if (!(await renewSignIn(auth, token, readSignal))) return AUTH_REFUSED;
+        retriedAuth = true;
+        continue;
+      }
       const text = response.ok ? "" : await response.text();
       const refused = refusedForRateLimit(response, text);
       refusals = refused ? refusals + 1 : 0;
@@ -169,6 +209,7 @@ async function failuresOf(get, { repository, run, observations, excluded, sleep,
       let serverFailed;
       try {
         const answer = await get(path);
+        if (answer === AUTH_REFUSED) return answer;
         if (answer?.body) return answer.body;
         serverFailed = answer?.status >= 500;
         problem = answer
@@ -187,6 +228,7 @@ async function failuresOf(get, { repository, run, observations, excluded, sleep,
     `/repos/${repository}/actions/runs/${run.id}/jobs?per_page=30`,
     "the run's jobs",
   );
+  if (jobs === AUTH_REFUSED) return jobs;
   const allJobs = jobs?.jobs ?? [];
   const failed = allJobs.some((job) => job.conclusion === "failure");
   for (const job of allJobs) {
@@ -207,6 +249,7 @@ async function failuresOf(get, { repository, run, observations, excluded, sleep,
       `/repos/${repository}/check-runs/${job.id}/annotations?per_page=50`,
       `the annotations of ${job.name}`,
     );
+    if (annotations === AUTH_REFUSED) return annotations;
     const before = observations.length;
     for (const annotation of annotations ?? []) {
       if (
@@ -305,7 +348,7 @@ async function cancelDispatchedRun({
   branch,
   run,
   why,
-  token,
+  auth,
   fetch,
   sleep,
   clock,
@@ -313,7 +356,7 @@ async function cancelDispatchedRun({
   log,
 }) {
   const deadline = clock() + CANCEL_LIMIT_MS;
-  const api = githubApi({ fetch, sleep, clock, now, deadline, token });
+  const api = githubApi({ fetch, sleep, clock, now, deadline, auth });
   const finish = (outcome, line) => {
     log(`landing: Windows check: ${line}`);
     return outcome;
@@ -325,6 +368,8 @@ async function cancelDispatchedRun({
       target = found.run;
       if (target) break;
       const { answer } = found;
+      if (answer === AUTH_REFUSED)
+        return finish("refused", "GitHub refused the cancellation lookup (HTTP 401).");
       if (!answer || clock() + CANCEL_LOOKUP_MS >= deadline) {
         return finish("not-found", `found no run of ${branch} to cancel.`);
       }
@@ -391,6 +436,7 @@ async function waitForWindowsCheck({
   event = "push",
   branch,
   token,
+  refreshToken,
   signal,
   pollMs = token ? AUTH_POLL_MS : POLL_MS,
   fetch = globalThis.fetch,
@@ -400,13 +446,14 @@ async function waitForWindowsCheck({
   log = () => {},
 }) {
   const started = clock();
+  const auth = { token, refreshToken };
   const get = githubApi({
     fetch,
     sleep,
     clock,
     now,
     deadline: started + FINISH_LIMIT_MS + REPORT_MS,
-    token,
+    auth,
     signal,
   });
   const workflowUrl = `https://github.com/${repository}/actions/workflows/${WORKFLOW}`;
@@ -427,7 +474,7 @@ async function waitForWindowsCheck({
       branch,
       run,
       why: signal.reason.message,
-      token,
+      auth,
       fetch,
       sleep,
       clock,
@@ -467,6 +514,7 @@ async function waitForWindowsCheck({
       if (!answer) {
         return { status: "unfinished", url: run?.html_url ?? workflowUrl, reason: OUT_OF_REQUESTS };
       }
+      if (answer === AUTH_REFUSED) return authFailure(run?.html_url ?? workflowUrl);
       if (answer.body) {
         problem = null;
       } else if (answer.status === 404 && !run && !useRecentRuns) {
@@ -486,7 +534,7 @@ async function waitForWindowsCheck({
       problem = `GitHub could not be reached: ${error.message}`;
     }
     if (run?.status === "completed") {
-      const url = run.html_url;
+      const url = run.html_url ?? workflowUrl;
       const observations = [];
       const excluded = new Set();
       const report = { repository, run, observations, excluded, sleep, signal };
@@ -494,11 +542,6 @@ async function waitForWindowsCheck({
         ...(observations.length ? { observations } : {}),
         ...(excluded.size ? { excluded: [...excluded] } : {}),
       });
-      if (run.conclusion === "success") {
-        if (/^Windows (landing shards|edited tests) /.test(run.display_title))
-          await failuresOf(get, report);
-        return { status: "passed", url, ...details() };
-      }
       if (run.conclusion === "skipped") {
         return {
           status: "none",
@@ -506,7 +549,13 @@ async function waitForWindowsCheck({
           reason: "GitHub skips the Windows check in this repository.",
         };
       }
-      const failures = await failuresOf(get, report);
+      const passed = run.conclusion === "success";
+      const needsReport =
+        !passed || /^Windows (landing shards|edited tests) /.test(run.display_title);
+      const failures = needsReport ? await failuresOf(get, report) : [];
+      if (signal?.aborted) return aborted();
+      if (failures === AUTH_REFUSED) return authFailure(url);
+      if (passed) return { status: "passed", url, ...details() };
       return {
         status: "failed",
         url,
@@ -564,7 +613,7 @@ async function sendDispatch(api, { repository, commit, branch, base, tests }) {
   };
 }
 
-/** Whether GitHub lists a run for this landing's dispatch, or null when it does not answer. */
+/** A refused sign-in is terminal. Only an inconclusive listing (null) can be retried. */
 async function listsDispatchedRun(api, { repository, commit, branch, signal, log }) {
   try {
     const { answer, run } = await findRun(api, {
@@ -574,6 +623,7 @@ async function listsDispatchedRun(api, { repository, commit, branch, signal, log
       branch,
       signal,
     });
+    if (answer === AUTH_REFUSED) return answer;
     if (run) return true;
     return answer?.body ? false : null;
   } catch (error) {
@@ -593,6 +643,7 @@ async function dispatchWindowsCheck({
   base,
   tests,
   token,
+  refreshToken,
   signal,
   pollMs = token ? AUTH_POLL_MS : POLL_MS,
   fetch = globalThis.fetch,
@@ -610,6 +661,7 @@ async function dispatchWindowsCheck({
     };
   }
   const branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+  const auth = { token, refreshToken };
   const started = clock();
   const api = githubApi({
     fetch,
@@ -617,7 +669,7 @@ async function dispatchWindowsCheck({
     clock,
     now,
     deadline: started + START_LIMIT_MS,
-    token,
+    auth,
     signal,
   });
   // The wait finds the run of a dispatch GitHub took, and cancels it when the abort asks for that.
@@ -627,7 +679,7 @@ async function dispatchWindowsCheck({
       commit,
       event: "workflow_dispatch",
       branch,
-      token,
+      ...auth,
       signal,
       pollMs,
       fetch,
@@ -655,22 +707,31 @@ async function dispatchWindowsCheck({
       }
       log(`landing: Windows check: asking GitHub again after: ${sent.reason}`);
       listed = await listsDispatchedRun(api, { repository, commit, branch, signal, log });
+      if (listed === AUTH_REFUSED && !signal?.aborted) return authFailure(workflowUrl);
     }
     if (listed || signal?.aborted) return waitForRun();
   }
 }
 
-function resolveGitHubToken({ env = process.env, readGhToken } = {}) {
-  const fromEnv = (env.GH_TOKEN || env.GITHUB_TOKEN || "").trim();
-  if (fromEnv) return fromEnv;
-  if (readGhToken) return (readGhToken() || "").trim() || null;
-  const result = spawnSync("gh", ["auth", "token"], {
-    encoding: "utf8",
-    timeout: GH_TOKEN_TIMEOUT_MS,
-    windowsHide: true,
-  });
-  if (result.status !== 0 || result.error) return null;
-  return result.stdout.trim() || null;
+async function resolveGitHubAuth({ env = process.env, run = promisify(execFile) } = {}) {
+  const explicit = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
+  if (explicit) return { token: bearerToken(explicit) };
+  const cliEnv = { ...env, GH_PROMPT_DISABLED: "1", GH_DEBUG: "" };
+  delete cliEnv.GH_TOKEN;
+  delete cliEnv.GITHUB_TOKEN;
+  const read = async (args, signal) => {
+    const result = await run("gh", ["auth", "token", "--hostname", "github.com", ...args], {
+      env: cliEnv,
+      encoding: "utf8",
+      windowsHide: true,
+      signal,
+    });
+    return bearerToken(result.stdout);
+  };
+  // The initial CLI read can rotate an expiring sign-in. Only the local, non-rotating
+  // re-read after a 401 is safe to interrupt on the request's short deadline.
+  const token = await read([], AbortSignal.timeout(90_000)).catch(() => null);
+  return { token, refreshToken: ({ signal }) => read(["--no-refresh"], signal) };
 }
 
 // GitHub runs the pushed commit, which a replace ref or graft in this checkout can hide.
@@ -842,7 +903,7 @@ module.exports = {
   githubRepository,
   main,
   prePushWindowsCheckPlan,
-  resolveGitHubToken,
+  resolveGitHubAuth,
   waitForWindowsCheck,
   windowsCheckPassed: passed,
 };

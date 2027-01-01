@@ -10,8 +10,18 @@ const {
   githubRepository,
   main,
   prePushWindowsCheckPlan,
+  resolveGitHubAuth,
   waitForWindowsCheck,
 } = require("./windows-check.cjs");
+const {
+  COMMIT,
+  RUN_URL,
+  MINUTE,
+  DISPATCH_BRANCH,
+  DISPATCH_RUN,
+  github,
+  dispatching,
+} = require("./windows-check.testkit.cjs");
 
 // A hook exports GIT_DIR and GIT_INDEX_FILE. Git for Windows opens /dev/null, not os.devNull (\\.\nul).
 for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
@@ -24,11 +34,7 @@ Object.assign(process.env, {
   GIT_COMMITTER_EMAIL: "fixture@example.invalid",
 });
 
-const COMMIT = "a".repeat(40);
-const RUN_URL = "https://github.com/example/app/actions/runs/7";
 const WORKFLOW_URL = "https://github.com/example/app/actions/workflows/windows-check-fork.yml";
-const MINUTE = 60 * 1000;
-const WALL_START = Date.UTC(2026, 10, 20, 12);
 const OUT_OF_REQUESTS = "GitHub allows this address no more requests before the time limit.";
 
 /**
@@ -43,55 +49,106 @@ const rateLimited = (resetInMs, body) => (now) => {
   return body ? Response.json(body, { headers }) : new Response("{}", { status: 403, headers });
 };
 
-/**
- * GitHub's answers, each list in order with its last repeated: `runs` for the listing of `commit`'s push runs, `run`
- * for the run by its id. A run is an object, an HTTP status a number, a network failure an Error, and a function gets
- * the wall clock and returns the Response. Only `sleep` moves the clocks; `requests` lists the minute of each request.
- */
-function github({ runs = [], run = [], jobs = [], annotations = {}, commit = COMMIT }) {
-  let elapsed = 0;
-  const requests = [];
-  const next = (answers) => (answers.length > 1 ? answers.shift() : answers[0]);
-  const answer = (value, body) => {
-    if (value instanceof Error) throw value;
-    if (typeof value === "function") return value(WALL_START + elapsed);
-    if (typeof value === "number") return new Response("{}", { status: value });
-    return Response.json(body(value));
-  };
-  const fetch = async (url) => {
-    const { pathname, searchParams } = new URL(url);
-    requests.push(elapsed / MINUTE);
-    if (pathname === "/repos/example/app/actions/workflows/windows-check-fork.yml/runs") {
-      const ofCommit =
-        searchParams.get("head_sha") === commit && searchParams.get("event") === "push";
-      if (!ofCommit) return Response.json({ workflow_runs: [] });
-      return answer(next(runs), (found) => ({
-        workflow_runs: found ? [{ id: 7, html_url: RUN_URL, ...found }] : [],
-      }));
-    }
-    if (pathname === "/repos/example/app/actions/runs/7") {
-      return answer(next(run), (found) => ({ id: 7, html_url: RUN_URL, ...found }));
-    }
-    if (pathname === "/repos/example/app/actions/runs/7/jobs") {
-      return answer(jobs, (found) => ({ jobs: found }));
-    }
-    const job = /\/check-runs\/(\d+)\/annotations$/.exec(pathname);
-    if (job) return answer(annotations[job[1]] ?? [], (found) => found);
-    return new Response("{}", { status: 404 });
-  };
-  return {
-    repository: "example/app",
-    commit,
-    fetch,
-    clock: () => elapsed,
-    now: () => WALL_START + elapsed,
-    sleep: async (ms) => {
-      elapsed += ms;
+test("a renewed CLI sign-in carries from a refused poll through the Windows observations", async () => {
+  const fake = github({
+    runs: [{ status: "in_progress" }],
+    run: [
+      401,
+      { status: "completed", conclusion: "success", display_title: "Windows edited tests fixture" },
+    ],
+    jobs: [{ id: 11, conclusion: "success" }],
+    annotations: {
+      11: [
+        { title: "Windows edited test excluded", annotation_level: "notice", message: "one file" },
+      ],
     },
-    elapsed: () => elapsed,
-    requests,
-  };
-}
+  });
+  const reads = [];
+  const signIn = await resolveGitHubAuth({
+    env: { GH_TOKEN: " ", GITHUB_TOKEN: "", GH_DEBUG: "api" },
+    run: (command, args, options) => {
+      reads.push({ command, args, options });
+      return { stdout: reads.length === 1 ? "first\n" : "second\n" };
+    },
+  });
+  const auth = [];
+  const result = await waitForWindowsCheck({
+    ...fake,
+    ...signIn,
+    fetch: (url, init) => {
+      auth.push(init.headers.authorization);
+      return fake.fetch(url, init);
+    },
+  });
+  assert.deepEqual(result, { status: "passed", url: RUN_URL, excluded: ["one file"] });
+  const args = ["auth", "token", "--hostname", "github.com"];
+  assert.deepEqual(
+    reads.map((read) => read.args),
+    [args, [...args, "--no-refresh"]],
+  );
+  for (const read of reads) {
+    assert.equal(read.command, "gh");
+    assert.deepEqual(read.options.env, { GH_PROMPT_DISABLED: "1", GH_DEBUG: "" });
+    assert.ok(read.options.signal instanceof AbortSignal);
+  }
+  assert.deepEqual(auth, [
+    "Bearer first",
+    "Bearer first",
+    "Bearer second",
+    "Bearer second",
+    "Bearer second",
+  ]);
+  assert.deepEqual(fake.requests, [0, 0.5, 0.5, 0.5, 0.5]);
+});
+
+test("persistent 401 ends the wait at the known run without exposing the refusal or reading anonymously", async () => {
+  for (const replacement of [
+    "first",
+    "",
+    null,
+    "bad\nvalue",
+    new Error("private-error"),
+    "second",
+  ]) {
+    const fake = github({
+      runs: [{ status: "queued" }],
+      run: [() => new Response("private-body", { status: 401 })],
+    });
+    let reads = 0;
+    const result = await waitForWindowsCheck({
+      ...fake,
+      token: "first",
+      refreshToken: () => {
+        reads++;
+        if (replacement instanceof Error) throw replacement;
+        return replacement;
+      },
+    });
+    assert.equal(result.status, "unreadable");
+    assert.equal(result.url, RUN_URL);
+    assert.match(result.reason, /401/);
+    assert.doesNotMatch(JSON.stringify(result), /private-|first|second|bad/);
+    assert.equal(reads, 1);
+    assert.equal(fake.elapsed(), 30_000);
+    assert.equal(fake.requests.length, replacement === "second" ? 3 : 2);
+  }
+});
+
+test("normal polling and rate or server errors never re-read the sign-in", async () => {
+  const fake = github({ runs: [403, 502, { status: "completed", conclusion: "success" }] });
+  let reads = 0;
+  const result = await waitForWindowsCheck({
+    ...fake,
+    token: "first",
+    refreshToken: () => {
+      reads++;
+      return "second";
+    },
+  });
+  assert.equal(result.status, "passed");
+  assert.equal(reads, 0);
+  assert.deepEqual(fake.requests, [0, 0.5, 1]);
+});
 
 const failedRun = {
   runs: [{ status: "queued" }],
@@ -331,16 +388,6 @@ test("an address out of requests asks again only after GitHub's reset, and not o
   assert.deepEqual(late, { status: "unfinished", url: WORKFLOW_URL, reason: OUT_OF_REQUESTS });
 });
 
-const DISPATCH_BRANCH = "landing-win-check/current";
-const DISPATCH_RUN = {
-  id: 7,
-  head_sha: COMMIT,
-  event: "workflow_dispatch",
-  head_branch: DISPATCH_BRANCH,
-  html_url: RUN_URL,
-  status: "completed",
-  conclusion: "success",
-};
 const FILTERED_DISPATCH = `?head_sha=${COMMIT}&event=workflow_dispatch&per_page=10`;
 const RECENT_RUNS = "?per_page=30";
 
@@ -779,53 +826,6 @@ test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matchin
     ],
   });
 });
-
-/**
- * A fake GitHub for one landing's dispatches: `dispatches` are its answers in order, the last one repeated. Each is a
- * status, or an Error for an answer that got lost, and `created` says after which dispatch GitHub has the run.
- * `listings` are the statuses of the run listings in order, 200 once they are used up. `seconds` lists when each
- * dispatch was sent, and `bodies` what it sent.
- */
-function dispatching({ dispatches, created, listings = [] }) {
-  let elapsed = 0;
-  const seconds = [];
-  const bodies = [];
-  return {
-    seconds,
-    bodies,
-    elapsed: () => elapsed / 1000,
-    options: {
-      repository: "example/app",
-      ref: `refs/heads/${DISPATCH_BRANCH}`,
-      commit: COMMIT,
-      base: "1".repeat(40),
-      token: "test-token",
-      clock: () => elapsed,
-      now: () => elapsed,
-      sleep: async (ms) => {
-        elapsed += ms;
-      },
-      fetch: async (url, init = {}) => {
-        const { pathname } = new URL(url);
-        if (init.method === "POST" && pathname.endsWith("/dispatches")) {
-          seconds.push(elapsed / 1000);
-          bodies.push(JSON.parse(init.body));
-          const answer = dispatches[Math.min(seconds.length, dispatches.length) - 1];
-          if (answer instanceof Error) throw answer;
-          return answer === 204
-            ? new Response(null, { status: 204 })
-            : new Response('{"message":"Failed to run workflow dispatch"}', { status: answer });
-        }
-        if (pathname.endsWith("/windows-check-fork.yml/runs")) {
-          const status = listings.shift() ?? 200;
-          if (status !== 200) return new Response("{}", { status });
-          return Response.json({ workflow_runs: seconds.length >= created ? [DISPATCH_RUN] : [] });
-        }
-        throw new Error(`unexpected request: ${init.method ?? "GET"} ${url}`);
-      },
-    },
-  };
-}
 
 test("a dispatch GitHub fails to serve is sent again, but not while its run may exist", async () => {
   const lost = new TypeError("fetch failed");

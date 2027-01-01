@@ -7,21 +7,16 @@ const {
   waitForWindowsCheck,
 } = require("./windows-check.cjs");
 
-const COMMIT = "a".repeat(40);
-const BRANCH = "landing-win-check/current";
-const RUN_URL = "https://github.com/example/app/actions/runs/7";
+const {
+  COMMIT,
+  DISPATCH_BRANCH: BRANCH,
+  DISPATCH_RUN,
+  MINUTE,
+  RUN_URL,
+} = require("./windows-check.testkit.cjs");
 const RUNS_PATH = "/repos/example/app/actions/workflows/windows-check-fork.yml/runs";
 const CANCEL_PATH = "/repos/example/app/actions/runs/7/cancel";
-const MINUTE = 60 * 1000;
-const RUNNING = {
-  id: 7,
-  head_sha: COMMIT,
-  event: "workflow_dispatch",
-  head_branch: BRANCH,
-  html_url: RUN_URL,
-  status: "in_progress",
-  conclusion: null,
-};
+const RUNNING = { ...DISPATCH_RUN, status: "in_progress", conclusion: null };
 
 /**
  * A fake GitHub for one dispatched run: `listed(listing)` says whether the n-th filtered listing shows it, `recent`
@@ -82,6 +77,76 @@ function abortAfter(fake, controller, count, reason = new WindowsRunUnwanted()) 
     if (seen === count) queueMicrotask(() => controller.abort(reason));
   });
 }
+
+test("a 401 during cancellation refreshes the lookup or POST once without losing the abort", async () => {
+  for (const refused of [RUNS_PATH, CANCEL_PATH]) {
+    const fake = github();
+    const controller = new AbortController();
+    controller.abort(new WindowsRunUnwanted());
+    const auth = [];
+    const result = await waitForWindowsCheck({
+      ...fake.options,
+      signal: controller.signal,
+      refreshToken: () => "second",
+      fetch: (url, init) => {
+        const credential = init.headers.authorization;
+        auth.push(credential);
+        if (new URL(url).pathname === refused && credential === "Bearer test-token")
+          return new Response(null, { status: 401 });
+        return fake.options.fetch(url, init);
+      },
+    });
+    assert.equal(result.status, "aborted");
+    assert.equal(result.cancel, "cancelled");
+    assert.equal(fake.cancels(), 1);
+    assert.deepEqual(auth, [
+      "Bearer test-token",
+      refused === RUNS_PATH ? "Bearer second" : "Bearer test-token",
+      "Bearer second",
+    ]);
+    assert.equal(fake.elapsed(), 0);
+  }
+});
+
+test("cancellation reuses a sign-in renewed while looking for the run", async () => {
+  const fake = github();
+  const controller = new AbortController();
+  const sent = [];
+  abortAfter(fake, controller, 1);
+  const result = await waitForWindowsCheck({
+    ...fake.options,
+    signal: controller.signal,
+    refreshToken: () => "second",
+    fetch: (url, init) => {
+      sent.push(init.headers.authorization);
+      if (sent.length === 1) return new Response(null, { status: 401 });
+      return fake.options.fetch(url, init);
+    },
+  });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.url, RUN_URL);
+  assert.equal(result.cancel, "cancelled");
+  assert.equal(fake.cancels(), 1);
+  assert.deepEqual(sent, ["Bearer test-token", "Bearer second", "Bearer second"]);
+});
+
+test("an unrecoverable refusal ends the cancellation lookup immediately and keeps its body private", async () => {
+  const fake = github();
+  const controller = new AbortController();
+  controller.abort(new WindowsRunUnwanted());
+  const logs = [];
+  const result = await waitForWindowsCheck({
+    ...fake.options,
+    signal: controller.signal,
+    fetch: () => new Response("private-body", { status: 401 }),
+    log: (line) => logs.push(line),
+  });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.cancel, "refused");
+  assert.equal(fake.elapsed(), 0);
+  assert.match(logs.join(" "), /401/);
+  assert.doesNotMatch(logs.join(" "), /private-body/);
+});
 
 test("an abort after a failed local check cancels the dispatched Windows run once", async () => {
   const fake = github();

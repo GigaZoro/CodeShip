@@ -76,7 +76,7 @@ const {
   WindowsRunUnwanted,
   dispatchWindowsCheck,
   prePushWindowsCheckPlan,
-  resolveGitHubToken,
+  resolveGitHubAuth,
   windowsCheckPassed,
 } = require("./windows-check.cjs");
 const {
@@ -4648,16 +4648,13 @@ async function runManagedWindowsCheck({
   if (!plan.run) return plan.result;
   const { custom } = plan;
   const repository = plan.repository ?? null;
-  let token = null;
-  if (!custom) {
-    token = resolveGitHubToken();
-    if (!token) {
-      return {
-        status: "unreadable",
-        url: `https://github.com/${repository}/actions/workflows/windows-check-fork.yml`,
-        reason: `Cannot dispatch windows-check-fork.yml for ${repository}: no GitHub token (GH_TOKEN, GITHUB_TOKEN, or \`gh auth login\`).`,
-      };
-    }
+  const auth = custom ? null : await resolveGitHubAuth();
+  if (!custom && !auth.token) {
+    return {
+      status: "unreadable",
+      url: `https://github.com/${repository}/actions/workflows/windows-check-fork.yml`,
+      reason: `Cannot dispatch windows-check-fork.yml for ${repository}: no GitHub token (GH_TOKEN, GITHUB_TOKEN, or \`gh auth login\`).`,
+    };
   }
   if (signal?.aborted) {
     return { status: "aborted", url: null, reason: "Windows check aborted." };
@@ -4709,7 +4706,7 @@ async function runManagedWindowsCheck({
       commit,
       base,
       tests,
-      token,
+      ...auth,
       signal,
       log: report,
     });
