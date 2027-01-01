@@ -328,32 +328,53 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
   return { childThreadId, held: held! };
 });
 
-/** A chat an agent starts at the cap, as a thread launch sends its first message, and its held run. */
+/** A chat an agent launches at the cap, created with its first message, and its held run. */
 const launchHeld = Effect.fn("test.repoCapWakeQueue.launchHeld")(function* (
   name: string,
   workspace?: typeof worktreeSetup,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
-  const threadId = yield* createIdleThread(name);
+  const launcherId = yield* createIdleThread(`${name}-launcher`);
+  const threadId = ThreadId.make(`thread:${name}`);
   yield* orchestrator.dispatch({
-    type: "message.dispatch",
-    commandId: CommandId.make(`command:msg:${name}`),
-    threadId,
-    messageId: MessageId.make(`message:${name}`),
-    text: `Handoff ${name}`,
-    attachments: [],
-    dispatchMode:
-      workspace === undefined
-        ? { type: "start_immediately" }
-        : { type: "defer_start", workspaceStrategy: workspace },
+    type: "thread.create",
     createdBy: "agent",
     creationSource: "mcp",
+    commandId: CommandId.make(`command:create:${name}`),
+    threadId,
+    projectId,
+    title: name,
     modelSelection,
-    holdForRepoCap: true,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    launchedFrom: { threadId: launcherId },
+    initialMessage: {
+      senderThreadId: launcherId,
+      messageId: MessageId.make(`message:${name}`),
+      text: `Handoff ${name}`,
+      attachments: [],
+      holdForRepoCap: true,
+      ...(workspace === undefined ? {} : { workspaceStrategy: workspace }),
+    },
   });
   const [held] = yield* runsOf(threadId);
   return { threadId, held: held! };
 });
+
+const startEffectsOf = (runId: RunId, effectType: "provider-turn.start" | "workspace.prepare") =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ readonly run_id: string }>`
+      SELECT json_extract(payload_json, '$.runId') AS run_id
+      FROM orchestration_v2_effect_outbox
+      WHERE effect_type = ${effectType}
+    `;
+    return rows.filter((row) => row.run_id === runId).length;
+  });
+
+const workspacePreparesOf = (runId: RunId) => startEffectsOf(runId, "workspace.prepare");
 
 /** Ends a started run whose prompt never reached its provider. */
 const failBeforePrompt = Effect.fn("test.repoCapWakeQueue.failBeforePrompt")(function* (
@@ -363,6 +384,11 @@ const failBeforePrompt = Effect.fn("test.repoCapWakeQueue.failBeforePrompt")(fun
   const sink = yield* EventSink.EventSinkV2;
   const now = yield* DateTime.now;
   const run = (yield* runsOf(threadId)).find((candidate) => candidate.id === runId)!;
+  assert.equal(
+    yield* startEffectsOf(runId, "provider-turn.start"),
+    1,
+    "no provider was asked to start this run, so none can fail it",
+  );
   const scope = { threadId, runId, providerInstanceId: instanceId, occurredAt: now };
   yield* sink.write({
     events: [
@@ -405,17 +431,6 @@ const failBeforePrompt = Effect.fn("test.repoCapWakeQueue.failBeforePrompt")(fun
     ],
   });
 });
-
-const workspacePreparesOf = (runId: RunId) =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const rows = yield* sql<{ readonly run_id: string }>`
-      SELECT json_extract(payload_json, '$.runId') AS run_id
-      FROM orchestration_v2_effect_outbox
-      WHERE effect_type = 'workspace.prepare'
-    `;
-    return rows.filter((row) => row.run_id === runId).length;
-  });
 
 /** Admits every start, except one that makes a worktree while the volume it goes on is full. */
 const layerWorktreeVolume = (volume: { full: boolean }, reservedWorktrees: Array<boolean>) =>
@@ -6465,6 +6480,14 @@ it.effect.each([{ memory: false }, { memory: true }])(
         threadId: childThreadId,
         runId: held.id,
       });
+      if (memory) {
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`command:memory-admit:${name}`),
+          threadId: childThreadId,
+          runId: held.id,
+        });
+      }
       yield* failBeforePrompt(childThreadId, held.id);
       yield* clearStartEffects(childThreadId);
 
