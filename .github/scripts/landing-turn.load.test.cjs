@@ -1,6 +1,6 @@
 // @test-input ../../package.json
 // @test-input ./*.{cjs,ts,mjs,mts}
-// @test-input ../../packages/shared/src/{machineCheckPolicy,windowsProcessTreeScript}.ts
+// @test-input ../../packages/shared/src/**/*.ts
 // @test-input ../../scripts/**/*.ts
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
