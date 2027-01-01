@@ -7,6 +7,7 @@ import {
   processStart,
   waitForWorker,
   whileHearing,
+  WindowsJobStartTimeout,
 } from "@t3tools/shared/processDeadline";
 import { HOLDER_LINES, holdProcessGroup } from "@t3tools/shared/processGroup";
 import {
@@ -25,7 +26,6 @@ import {
 import {
   emptyWindowsJobOnce,
   markWindowsJobSpawner,
-  WindowsJobStartTimeout,
   windowsJobStartTimeoutMessage,
 } from "@t3tools/shared/windowsJobSpawner";
 import type * as Arr from "effect/Array";

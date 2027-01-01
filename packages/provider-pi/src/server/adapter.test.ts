@@ -48,13 +48,13 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { GitTraceProbeTimeoutFloor } from "@t3tools/provider-core/server/threadGitTrace";
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { watchFreedGroupSignals } from "@t3tools/shared/testing/freedProcessGroups";
+import { GitTraceProbeTimeoutFloor, WindowsJobStartTimeout } from "@t3tools/shared/processDeadline";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
-import { owningWindowsJobs, WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
+import { owningWindowsJobs } from "@t3tools/shared/windowsJobSpawner";
 import { stopWindowsProcessTree } from "@t3tools/shared/windowsProcessTree";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";

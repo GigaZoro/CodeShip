@@ -26,7 +26,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import * as HostProcess from "./HostProcess.ts";
-import { timeoutProcessOption } from "./processDeadline.ts";
+import {
+  timeoutProcessOption,
+  WINDOWS_JOB_START_TIMEOUT_SECONDS,
+  WindowsJobStartTimeout,
+} from "./processDeadline.ts";
 import { resolveSpawnCommand } from "./shell.ts";
 import { isWindowsHost } from "./testing/hostPlatform.ts";
 import { processPipe } from "./testing/leftoverChild.ts";
@@ -39,11 +43,7 @@ import {
   windowsJobName,
   windowsJobOf,
 } from "./windowsJob.ts";
-import {
-  owningWindowsJobs,
-  WINDOWS_JOB_START_TIMEOUT_SECONDS,
-  WindowsJobStartTimeout,
-} from "./windowsJobSpawner.ts";
+import { owningWindowsJobs } from "./windowsJobSpawner.ts";
 import { endingWindowsTrees, stopWindowsProcessTree } from "./windowsProcessTree.ts";
 
 vi.mock("node:child_process", { spy: true });
