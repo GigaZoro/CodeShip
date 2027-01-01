@@ -464,6 +464,56 @@ const endCommand = Effect.fn("test.resultWake.endCommand")(function* (threadId: 
   );
 });
 
+/** The run that waits for the chat's command result, and the delivery claimed for it. */
+const claimedDelivery = Effect.fn("test.resultWake.claimedDelivery")(function* (
+  threadId: ThreadId,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+  return { parentRun, delivery: parentRun.delegatedCompletion!.delivery! };
+});
+
+/** Ends the chat's command while the continuation worker is paused: its result is only claimed. */
+const claimCommandResult = Effect.fn("test.resultWake.claimCommandResult")(function* (
+  threadId: ThreadId,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const task = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+  yield* orchestrator.dispatch({
+    type: "delegated_task.command.complete",
+    commandId: CommandId.make(`command:claim:${task.id}`),
+    parentThreadId: threadId,
+    taskId: task.id,
+    status: "completed",
+    result: "exit code 0",
+  });
+  return yield* claimedDelivery(threadId);
+});
+
+/** Sends the wake of the chat's claimed result, as the paused continuation worker would. */
+const dispatchWake = Effect.fn("test.resultWake.dispatchWake")(function* (threadId: ThreadId) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const { parentRun, delivery } = yield* claimedDelivery(threadId);
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`wake:${delivery.messageId}`),
+    threadId,
+    messageId: delivery.messageId,
+    text: "Command completed.",
+    attachments: [],
+    dispatchMode: { type: "queue_after_active" },
+    createdBy: "agent",
+    creationSource: "server",
+    deliversResult: true,
+    delegatedCompletion: {
+      parentRunId: parentRun.id,
+      generation: delivery.generation,
+      taskIds: [...delivery.taskIds],
+    },
+  });
+  return yield* runOf(threadId);
+});
+
 /** Offers a result the provider delivers as text, and waits until the chat has it. */
 const offerProviderResult = Effect.fn("test.resultWake.offerProviderResult")(function* (
   threadId: ThreadId,
@@ -1786,31 +1836,12 @@ it.effect(
           yield* send(chatA, "ordinary-on-chat-a", "agent at a full machine");
           const ordinaryA = yield* runOf(chatA);
 
-          const completeCommandOnly = (threadId: ThreadId) =>
-            Effect.gen(function* () {
-              const projection = yield* orchestrator.getThreadProjection(threadId);
-              const task = projection.subagents[0]!;
-              yield* orchestrator.dispatch({
-                type: "delegated_task.command.complete",
-                commandId: CommandId.make(`command:complete-paused:${task.id}`),
-                parentThreadId: threadId,
-                taskId: task.id,
-                status: "completed",
-                result: "exit code 0",
-              });
-            });
-
           // Claim chatA first, then chatB, with the continuation worker paused (no wake runs yet).
-          yield* completeCommandOnly(chatA);
-          yield* completeCommandOnly(chatB);
-
-          const claimA = (yield* orchestrator.getThreadProjection(chatA)).runs[0]
-            ?.delegatedCompletion?.delivery;
-          const claimB = (yield* orchestrator.getThreadProjection(chatB)).runs[0]
-            ?.delegatedCompletion?.delivery;
-          assert.isDefined(claimA?.claimedOrder);
-          assert.isDefined(claimB?.claimedOrder);
-          assert.isBelow(claimA!.claimedOrder!, claimB!.claimedOrder!);
+          const { delivery: claimA } = yield* claimCommandResult(chatA);
+          const { delivery: claimB } = yield* claimCommandResult(chatB);
+          assert.isDefined(claimA.claimedOrder);
+          assert.isDefined(claimB.claimedOrder);
+          assert.isBelow(claimA.claimedOrder!, claimB.claimedOrder!);
 
           // Admission must count pending claims before any wake run exists and hold ordinaryA.
           const decision = yield* admission.check({ projectId, wakeThreadId: chatA });
@@ -1827,31 +1858,7 @@ it.effect(
           );
 
           // Create chatB's wake run BEFORE chatA's wake run (reversed creation order).
-          const dispatchWake = (threadId: ThreadId) =>
-            Effect.gen(function* () {
-              const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-              const delivery = parentRun.delegatedCompletion!.delivery!;
-              yield* orchestrator.dispatch({
-                type: "message.dispatch",
-                commandId: CommandId.make(`wake:${delivery.messageId}`),
-                threadId,
-                messageId: delivery.messageId,
-                text: "Command completed.",
-                attachments: [],
-                dispatchMode: { type: "queue_after_active" },
-                createdBy: "agent",
-                creationSource: "server",
-                deliversResult: true,
-                delegatedCompletion: {
-                  parentRunId: parentRun.id,
-                  generation: delivery.generation,
-                  taskIds: [...delivery.taskIds],
-                },
-              });
-            });
-
-          yield* dispatchWake(chatB);
-          const wakeB = yield* runOf(chatB);
+          const wakeB = yield* dispatchWake(chatB);
           // Chat A's claim still has no wake run, yet chat B must wait behind chat A's older claim.
           assert.equal(
             yield* projections.countThreadsWithHeldResults({
@@ -1869,17 +1876,16 @@ it.effect(
           );
 
           // Now create chatA's wake run (higher rowid than wakeB, lower resultArrivalOrder).
-          yield* dispatchWake(chatA);
-          const wakeA = yield* runOf(chatA);
-          assert.equal(wakeA.resultArrivalOrder, claimA!.claimedOrder);
-          assert.equal(wakeB.resultArrivalOrder, claimB!.claimedOrder);
+          const wakeA = yield* dispatchWake(chatA);
+          assert.equal(wakeA.resultArrivalOrder, claimA.claimedOrder);
+          assert.equal(wakeB.resultArrivalOrder, claimB.claimedOrder);
           return {
             chatA,
             chatB,
             chatC,
             wakeAId: wakeA.id,
             wakeBId: wakeB.id,
-            claimBOrder: claimB!.claimedOrder!,
+            claimBOrder: claimB.claimedOrder!,
           };
         }).pipe(
           Effect.provide(
@@ -1932,6 +1938,49 @@ it.effect(
         );
       }),
     ).pipe(withIsolatedMachineChecks),
+);
+
+it.effect("a result its own chat refuses leaves the line for a seat and keeps its place", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const queue = yield* RepoCapWakeQueue.make;
+      const refused = yield* chatWaitingForCommand("refused-result");
+      const other = yield* chatWaitingForCommand("other-result");
+      const { parentRun, delivery } = yield* claimCommandResult(refused);
+      yield* claimCommandResult(other);
+      const otherWake = yield* dispatchWake(other);
+      const resultsAhead = projections.countThreadsWithHeldResults({
+        excluding: [other],
+        before: otherWake.id,
+        limit: 4,
+      });
+      assert.equal(yield* resultsAhead, 1);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([refused, other]), []);
+
+      yield* orchestrator.dispatch({
+        type: "delegated_task.completion-delivery.hold",
+        commandId: CommandId.make("command:hold:refused-result"),
+        threadId: refused,
+        parentRunId: parentRun.id,
+        generation: delivery.generation,
+        messageId: delivery.messageId,
+        since: "2026-12-31T10:00:00.000Z",
+        reason: "The saved model is not available on this account.",
+      });
+      assert.equal(yield* resultsAhead, 0);
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* activeChats([refused, other]), [other]);
+
+      // Once the chat takes it, the result waits where it was claimed, not at the end.
+      assert.equal((yield* dispatchWake(refused)).resultArrivalOrder, delivery.claimedOrder);
+    }),
+  ).pipe(
+    Effect.provide(layerMachine(1, { runContinuationWorker: false })),
+    withIsolatedMachineChecks,
+  ),
 );
 
 it.effect(
@@ -2258,33 +2307,18 @@ it.effect(
       const sink = yield* EventSink.EventSinkV2;
       const queue = yield* RepoCapWakeQueue.make;
 
-      const completeCommandOnly = (threadId: ThreadId, suffix = "") =>
-        Effect.gen(function* () {
-          const projection = yield* orchestrator.getThreadProjection(threadId);
-          const task = projection.subagents[0]!;
-          yield* orchestrator.dispatch({
-            type: "delegated_task.command.complete",
-            commandId: CommandId.make(`command:complete-paused:${task.id}${suffix}`),
-            parentThreadId: threadId,
-            taskId: task.id,
-            status: "completed",
-            result: "exit code 0",
-          });
-        });
-
       const legacyOld = yield* chatWaitingForCommand("legacy-claim-old");
       yield* TestClock.adjust("1 second");
       const legacyNew = yield* chatWaitingForCommand("legacy-claim-new");
       yield* TestClock.adjust("1 second");
       const postUpgrade = yield* chatWaitingForCommand("post-upgrade-claim");
 
-      yield* completeCommandOnly(legacyOld);
-      yield* completeCommandOnly(legacyNew);
-      yield* completeCommandOnly(postUpgrade);
+      yield* claimCommandResult(legacyOld);
+      yield* claimCommandResult(legacyNew);
+      yield* claimCommandResult(postUpgrade);
 
       const stripClaimedOrder = Effect.fnUntraced(function* (threadId: ThreadId) {
-        const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-        const delivery = parentRun.delegatedCompletion!.delivery!;
+        const { parentRun, delivery } = yield* claimedDelivery(threadId);
         const { claimedOrder: _drop, ...legacyDelivery } = delivery;
         yield* sink.write({
           events: [
@@ -2308,52 +2342,14 @@ it.effect(
           (yield* orchestrator.getThreadProjection(threadId)).runs[0]?.delegatedCompletion?.delivery
             ?.claimedOrder,
         );
-        return { parentRunId: parentRun.id, delivery: legacyDelivery };
       });
 
-      const oldClaim = yield* stripClaimedOrder(legacyOld);
-      const newLegacyClaim = yield* stripClaimedOrder(legacyNew);
-      const postParent = (yield* orchestrator.getThreadProjection(postUpgrade)).runs[0]!;
-      const postDelivery = postParent.delegatedCompletion!.delivery!;
-      assert.isDefined(postDelivery.claimedOrder);
-
-      const dispatchClaimWake = Effect.fnUntraced(function* (
-        threadId: ThreadId,
-        parentRunId: RunId,
-        delivery: {
-          readonly generation: number;
-          readonly messageId: MessageId;
-          readonly taskIds: ReadonlyArray<
-            NonNullable<
-              NonNullable<OrchestrationV2Run["delegatedCompletion"]>["delivery"]
-            >["taskIds"][number]
-          >;
-        },
-        label: string,
-      ) {
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`command:wake:${label}`),
-          threadId,
-          messageId: delivery.messageId,
-          text: `Result for ${label}`,
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          modelSelection,
-          createdBy: "agent",
-          creationSource: "server",
-          deliversResult: true,
-          delegatedCompletion: {
-            parentRunId,
-            generation: delivery.generation,
-            taskIds: delivery.taskIds,
-          },
-        });
-        return (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
-      });
+      yield* stripClaimedOrder(legacyOld);
+      yield* stripClaimedOrder(legacyNew);
+      assert.isDefined((yield* claimedDelivery(postUpgrade)).delivery.claimedOrder);
 
       // Dispatch wakes in reverse order: post-upgrade first, then newer legacy, then older legacy.
-      const postWake = yield* dispatchClaimWake(postUpgrade, postParent.id, postDelivery, "post");
+      const postWake = yield* dispatchWake(postUpgrade);
       assert.equal(
         yield* projections.countThreadsWithHeldResults({
           excluding: [],
@@ -2363,12 +2359,7 @@ it.effect(
         2,
       );
 
-      const legacyNewWake = yield* dispatchClaimWake(
-        legacyNew,
-        newLegacyClaim.parentRunId,
-        newLegacyClaim.delivery,
-        "legacy-new",
-      );
+      const legacyNewWake = yield* dispatchWake(legacyNew);
       assert.isUndefined(legacyNewWake.resultArrivalOrder);
       assert.equal(
         yield* projections.countThreadsWithHeldResults({
@@ -2387,12 +2378,7 @@ it.effect(
         1,
       );
 
-      const legacyOldWake = yield* dispatchClaimWake(
-        legacyOld,
-        oldClaim.parentRunId,
-        oldClaim.delivery,
-        "legacy-old",
-      );
+      const legacyOldWake = yield* dispatchWake(legacyOld);
       assert.isUndefined(legacyOldWake.resultArrivalOrder);
       assert.equal(
         yield* projections.countThreadsWithHeldResults({
