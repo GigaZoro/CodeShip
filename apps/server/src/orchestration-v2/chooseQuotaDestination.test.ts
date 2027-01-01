@@ -3,6 +3,8 @@ import { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   AutoCapabilityTier,
   AutoRouteExclusion,
+  statesAutoTier,
+  type AutoRouteConstraints,
   type AutoRoutingConstraints,
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
@@ -564,6 +566,15 @@ it.effect.each(["unknown", "included"] as const)(
 
 it.effect.each([
   {
+    outcome: "keeps a picked effort when the replacement still offers it",
+    full: [],
+    expected: {
+      kind: "selected",
+      decision: { selection: { model: "claude-opus-5-6" } },
+      requiredOptions: [{ id: "effort", value: "low" }],
+    },
+  },
+  {
     outcome: "takes the next way when the best one is at its limit",
     full: ["claude-opus-5-6"],
     expected: {
@@ -586,7 +597,7 @@ it.effect.each([
     const [window] = provider("claudeAgent").usageLimits!.windows;
     const account = claudeAccount(
       "owner",
-      { "claude-opus-5-6": ["high"], "claude-opus-5-5": ["xhigh"] },
+      { "claude-opus-5-6": ["low"], "claude-opus-5-5": ["xhigh"] },
       {
         windows: [
           window!,
@@ -599,23 +610,71 @@ it.effect.each([
         ],
       },
     );
-    const high = [{ id: "effort", value: "high" }];
+    const low = [{ id: "effort", value: "low" }];
     const result = yield* chooseQuotaDestination(
       {
         ...configuredContext([account]),
-        selections: [high, undefined].flatMap((options) =>
+        selections: [low, undefined].flatMap((options) =>
           resolveQuotaAwareAutoProfiles(account, undefined, options),
         ),
       },
       "interactive",
       {
+        requiredOptions: low,
         continuation: AccountRouting.autoContinuationWays(
-          { instanceId: account.instanceId, model: "claude-opus-5-4", options: high },
+          { instanceId: account.instanceId, model: "claude-opus-5-4", options: low },
           { keepsOptions: true },
         ),
       },
     );
     expect(result).toMatchObject(expected);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+const effort = (value: string) => ({ id: "effort", value });
+it.effect.each([
+  {
+    name: "takes a picked effort over its own",
+    picks: { driver: "claudeAgent", options: [effort("low")] },
+    options: [effort("low")],
+    kept: [effort("low")],
+  },
+  {
+    name: "takes the picks the model has and leaves the others",
+    picks: { driver: "claudeAgent", options: [effort("low"), { id: "fastMode", value: true }] },
+    options: [effort("low")],
+    kept: [effort("low")],
+  },
+  {
+    name: "chooses the effort when the model lacks the picked one",
+    picks: { driver: "claudeAgent", options: [effort("max")] },
+    options: [effort("high")],
+    kept: undefined,
+  },
+  {
+    name: "chooses the effort when the picks are another provider's",
+    picks: { driver: "codex", options: [effort("low")] },
+    options: [effort("high")],
+    kept: undefined,
+  },
+])("a route for a chat with saved picks $name", ({ picks, options, kept }) =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const model = "claude-opus-5-6";
+    const account = claudeAccount("owner", { [model]: ["low", "high"] });
+    const result = yield* chooseQuotaDestination(
+      {
+        ...configuredContext([account]),
+        selections: [{ instanceId: account.instanceId, model, options: [effort("high")] }],
+      },
+      "interactive",
+      { keepPicks: { ...picks, driver: ProviderDriverKind.make(picks.driver) } },
+    );
+    expect(result).toMatchObject({
+      kind: "selected",
+      decision: { selection: { model, options } },
+      requiredOptions: kept,
+    });
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
@@ -1243,7 +1302,7 @@ const selectAccount = (
   pinnedModel?: string,
   verify: NonNullable<ProviderRegistry["Service"]["fundingForWorkspace"]> = ({ model, cwd }) =>
     Effect.succeed(cwd === "/project" && model !== "paid" ? "included" : "metered"),
-  routingConstraints?: AutoRoutingConstraints,
+  routingConstraints?: AutoRouteConstraints,
 ) => {
   const seat: ProviderWorkflowParticipant = {
     id: "worker",
@@ -1256,8 +1315,8 @@ const selectAccount = (
     cwd: "/project",
     registered: new Set([account.instanceId]),
     requiredOptions: options,
-    includeTierAlternatives:
-      routingConstraints?.capabilityTier !== undefined || routingConstraints?.minTier !== undefined,
+    effortTier: AccountRouting.autoEffortTier(routingConstraints),
+    includeTierAlternatives: statesAutoTier(routingConstraints),
   };
   const dependencies = Layer.mergeAll(
     ServerSettings.layerTest({
@@ -1331,15 +1390,18 @@ it.effect("respects explicit native effort and uses the funded catalog model tha
     const profile = { instanceId: codex.instanceId, model: "gpt-6.2-astra" };
     expect
       .soft(yield* select(native(["high", "xhigh"])))
-      .toEqual({ ...profile, options: effort("xhigh") });
-    expect
-      .soft(yield* select(native(["high", "xhigh"]), effort("high")))
       .toEqual({ ...profile, options: effort("high") });
+    expect
+      .soft(yield* select(native(["high", "xhigh"]), effort("xhigh")))
+      .toEqual({ ...profile, options: effort("xhigh") });
     expect
       .soft(yield* select(native(["high"]), effort("high")))
       .toEqual({ ...profile, options: effort("high") });
     expect.soft(yield* select(native(["high", "xhigh"], ["high"]), effort("high"))).toBeNull();
-    expect.soft(yield* select(native(["high"]))).toBeNull();
+    expect
+      .soft(yield* select(native(["medium"])))
+      .toEqual({ ...profile, options: effort("medium") });
+    expect.soft(yield* select(native(["max"]))).toBeNull();
 
     const generic = provider("custom");
     const catalog = (usedPercent: number): ServerProvider => ({
@@ -1681,6 +1743,206 @@ it("reads vendor families across driver kinds and multi-vendor model slugs", () 
   expect(excludes("anthropic", "opencode", "anthropic/claude-sonnet-4-5")).toBe(true);
   expect(excludes("grok", "opencode", "xai/grok-4")).toBe(true);
 });
+
+const codexCatalog = (): ServerProvider => ({
+  ...provider("codex"),
+  models: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.3-astra"].map((slug) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "reasoningEffort",
+          label: "Reasoning effort",
+          type: "select",
+          options: ["low", "medium", "high", "xhigh", "max", "ultra"].map((id) => ({
+            id,
+            label: id,
+          })),
+        },
+      ],
+    },
+  })),
+});
+
+it.effect("matches Astra effort to the request without overriding explicit selections", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = codexCatalog();
+    const effort = (value: string) => [{ id: "reasoningEffort", value }];
+    for (const [routing, expected] of [
+      [{}, "high"],
+      [{ capabilityTier: "fast" }, "low"],
+      [{ capabilityTier: "standard" }, "medium"],
+      [{ capabilityTier: "deep" }, "high"],
+      [{ capabilityTier: "frontier" }, "xhigh"],
+      [{ capabilityTier: "fast", minTier: "standard" }, "medium"],
+      [{ capabilityTier: "fast", minTier: "deep" }, "xhigh"],
+    ] as const) {
+      const choice = yield* selectAccount(account, [], undefined, undefined, routing);
+      expect.soft(choice).toMatchObject({
+        kind: "selected",
+        decision: { selection: { model: "gpt-6.3-astra", options: effort(expected) } },
+      });
+    }
+    const review = yield* chooseQuotaDestination(
+      {
+        ...context,
+        providers: [account],
+        executableInstanceIds: new Set([account.instanceId]),
+        selections: [{ instanceId: account.instanceId, model: "gpt-6.3-astra" }],
+      },
+      "delegated",
+      { role: "review" },
+    );
+    expect(review).toMatchObject({
+      kind: "selected",
+      decision: { selection: { model: "gpt-6.3-astra", options: effort("high") } },
+    });
+    const pinned = yield* selectAccount(account, [], "gpt-6.3-astra", undefined, {
+      capabilityTier: "fast",
+    });
+    expect(pinned).toMatchObject({
+      kind: "selected",
+      decision: { selection: { model: "gpt-6.3-astra", options: effort("low") } },
+    });
+    for (const model of [undefined, "gpt-6.2-sol"]) {
+      const choice = yield* selectAccount(account, effort("ultra"), model, undefined, {
+        capabilityTier: "standard",
+      });
+      expect(choice).toMatchObject({
+        kind: "selected",
+        decision: { selection: { model: model ?? "gpt-6.3-astra", options: effort("ultra") } },
+      });
+    }
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("keeps a saved review role's high effort on delegated continuations", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = codexCatalog();
+    const chosen = yield* chooseQuotaDestination(
+      {
+        ...context,
+        providers: [account],
+        executableInstanceIds: new Set([account.instanceId]),
+        selections: [{ instanceId: account.instanceId, model: "gpt-6.3-astra" }],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [account.instanceId]: { driver: account.driver, enabled: true } },
+        },
+      },
+      "delegated",
+      { routingConstraints: { role: "review", capabilityTier: "fast" } },
+    );
+    expect(chosen).toMatchObject({
+      kind: "selected",
+      decision: {
+        role: "review",
+        selection: {
+          instanceId: account.instanceId,
+          model: "gpt-6.3-astra",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      },
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each([
+  {
+    driver: "claudeAgent",
+    option: "effort",
+    models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+  },
+  {
+    driver: "antigravity",
+    option: "thought_level",
+    models: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"],
+  },
+  {
+    driver: "codex",
+    option: "reasoningEffort",
+    models: ["gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.2-sol"],
+  },
+])("picks $driver's model and effort by the tier asked for", ({ driver, option, ...row }) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account: ServerProvider = {
+      ...provider(driver),
+      models: row.models.map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: option,
+              label: "Effort",
+              type: "select",
+              options: ["low", "medium", "high", "xhigh"].map((id) => ({ id, label: id })),
+            },
+          ],
+        },
+      })),
+    };
+    const chosen = (
+      constraints?: AutoRouteConstraints,
+      options: NonNullable<ModelSelection["options"]> = [],
+    ) =>
+      selectAccount(account, options, undefined, undefined, constraints).pipe(
+        Effect.map((choice) => {
+          if (choice.kind !== "selected") return choice.kind;
+          const { model, options } = choice.decision.selection;
+          return [model, options?.find(({ id }) => id === option)?.value];
+        }),
+      );
+    const best = row.models[0];
+
+    expect.soft(yield* chosen({ capabilityTier: "frontier" })).toEqual([best, "xhigh"]);
+    expect.soft(yield* chosen()).toEqual([best, "high"]);
+    expect.soft(yield* chosen(undefined, [{ id: option, value: "low" }])).toEqual([best, "low"]);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("uses the preceding Astra when the newest model alone has exhausted its allowance", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = codexCatalog();
+    const limits = account.usageLimits!;
+    const choice = yield* selectAccount(
+      {
+        ...account,
+        usageLimits: {
+          ...limits,
+          windows: [
+            ...limits.windows,
+            {
+              ...limits.windows[0]!,
+              id: "model-limit",
+              scope: { models: ["gpt-6.3-astra"] },
+              usedPercent: 100,
+            },
+          ],
+        },
+      },
+      [],
+      undefined,
+      undefined,
+      { capabilityTier: "deep", minTier: "deep" },
+    );
+    expect(choice).toMatchObject({
+      kind: "selected",
+      decision: { selection: { model: "gpt-6.2-astra" } },
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
 
 it.effect("honors Auto routing constraints over native profiles with available allowance", () =>
   Effect.gen(function* () {
@@ -3142,10 +3404,10 @@ it.effect(
       expect(chosen.decision.selection).toEqual({
         instanceId: agId,
         model: "gemini-4-neon",
-        options: [{ id: "thought_level", value: "xhigh" }],
+        options: [{ id: "thought_level", value: "high" }],
       });
 
-      // A seat target carrying legacy thinking_level overrides defaults' thought_level=xhigh cleanly (no collision).
+      // A seat target carrying legacy thinking_level overrides the default thought_level cleanly (no collision).
       const agContext = {
         ...context,
         providers: autoProviders,
