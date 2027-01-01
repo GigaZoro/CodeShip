@@ -1012,6 +1012,8 @@ export const OrchestrationV2DelegatedCompletionDelivery = Schema.Struct({
   messageId: MessageId,
   taskIds: Schema.Array(NodeId),
   held: Schema.optionalKey(OrchestrationV2CompletionDeliveryHold),
+  /** The run that did not take this wake as a steer; the wake still has to be sent. */
+  missedByRunId: Schema.optionalKey(RunId),
 });
 export type OrchestrationV2DelegatedCompletionDelivery =
   typeof OrchestrationV2DelegatedCompletionDelivery.Type;
@@ -5114,8 +5116,17 @@ const OrchestrationV2InternalCommand = Schema.Union([
     parentRunId: RunId,
     generation: PositiveInt,
     messageId: MessageId,
-    missedSteerRunId: Schema.optional(RunId),
     ...OrchestrationV2CompletionDeliveryHold.fields,
+  }),
+  /** Records that the run a wake was steered into did not take it. */
+  Schema.Struct({
+    type: Schema.Literal("delegated_task.completion-delivery.miss"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    parentRunId: RunId,
+    generation: PositiveInt,
+    messageId: MessageId,
+    missedByRunId: RunId,
   }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({

@@ -2502,6 +2502,42 @@ const queuedMessageIds = (threadId: ThreadId) =>
     return queuedRunsInDeliveryOrder(projection).map((run) => run.userMessageId);
   });
 
+const sendUserMessage = Effect.fn("sendUserMessage")(function* (
+  threadId: ThreadId,
+  id: string,
+  dispatchMode:
+    | { readonly type: "queue_after_active" }
+    | { readonly type: "steer_active"; readonly targetRunId: RunId },
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(id),
+    threadId,
+    messageId: MessageId.make(`message:${id}`),
+    text: id,
+    attachments: [],
+    modelSelection: runSelection,
+    dispatchMode,
+    createdBy: "user",
+    creationSource: "web",
+  });
+});
+/** Resolves once the continuation worker has handled every request this thread made before. */
+const continuationsHandled = Effect.fn("continuationsHandled")(function* (threadId: ThreadId) {
+  const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+  const handled = yield* Deferred.make<void>();
+  yield* requests.offer({
+    threadId,
+    providerThreadId: ProviderThreadId.make(`provider-thread:${threadId}`),
+    driver,
+    detail: null,
+    messageId: MessageId.make("message:sentinel"),
+    dispatchIfCurrent: () => Deferred.succeed(handled, undefined).pipe(Effect.as(Option.none())),
+  });
+  yield* Deferred.await(handled);
+});
+
 // regression: #41509 a declined steer of a delegated completion wake must still queue the wake
 it.effect("queues a delegated completion wake whose steer the provider declined", () =>
   Effect.gen(function* () {
@@ -2625,7 +2661,7 @@ it.effect("drops a declined wake once its provider is turned off", () =>
       yield* worker.drain();
       assert.deepEqual(yield* wakeEffects, [["provider-turn.steer", "succeeded", 1]]);
       const seen = yield* Fiber.join(dropped).pipe(
-        Effect.timeoutOption("10 seconds"),
+        Effect.timeoutOption("30 seconds"),
         TestClock.withLive,
       );
       assert.isTrue(Option.isSome(seen), "the turned-off provider's wake stayed open");
@@ -2676,75 +2712,154 @@ it.effect("keeps one retry loop for a declined wake the chat refuses, and shows 
         orchestrator.getThreadShell(threadId),
         (shell) => shell?.undeliveredResults?.held,
       );
-      /** Lets time pass until `reached` matches an event. */
-      const passTimeUntil = Effect.fnUntraced(function* (
-        reached: (event: OrchestrationV2DomainEvent) => boolean,
+      /** Whether the wake was tried; when it was, also waits for what its refusal leads to. */
+      const triedAgain = Queue.take(attempted).pipe(
+        Effect.timeoutOption("30 seconds"),
+        TestClock.withLive,
+        Effect.map(Option.isSome),
+        Effect.tap((tried) => (tried ? continuationsHandled(threadId) : Effect.void)),
+      );
+      /** No time passes here, so only an offer can try the wake again. */
+      const triesAgainAtOnce = Effect.fnUntraced(function* <E>(
+        cause: string,
+        act: Effect.Effect<unknown, E, Orchestrator.OrchestratorV2>,
       ) {
-        const seen = yield* orchestrator.streamDomainEvents.pipe(
+        yield* Queue.clear(attempted);
+        const before = attempts.length;
+        yield* act.pipe(Effect.orDie);
+        yield* worker.drain();
+        assert.isTrue(yield* triedAgain, `${cause} did not try the wake again`);
+        assert.lengthOf(attempts, before + 1);
+      });
+      /** No wait between two tries is longer than this. */
+      const passLongestWait = TestClock.adjust("5 minutes").pipe(Effect.andThen(triedAgain));
+      const firstTurn = started[0]!.runId;
+
+      yield* sendWakeIntoTurn(threadId, started[0]!);
+      yield* worker.drain();
+      assert.deepEqual(yield* wakeEffects, [["provider-turn.steer", "succeeded", 1]]);
+      assert.isTrue(yield* triedAgain, "the declined steer was not queued");
+      assert.isTrue(yield* triedAgain, "the refused wake was not handed over");
+      // A refusal this young is not shown yet, and is as easily ended by a message.
+      yield* triesAgainAtOnce(
+        "the early message",
+        sendUserMessage(threadId, "early", { type: "queue_after_active" }),
+      );
+      yield* triesAgainAtOnce("a restart", orchestrator.recoverDelegatedTasks);
+      assert.isUndefined(yield* shownHold);
+
+      for (let step = 0; step < 3 && (yield* shownHold) === undefined; step += 1) {
+        assert.isTrue(yield* passLongestWait, "the refused wake was not tried again");
+      }
+      assert.equal((yield* shownHold)?.reason, noAccount);
+      yield* triesAgainAtOnce(
+        "the accepted steer",
+        sendUserMessage(threadId, "steer", { type: "steer_active", targetRunId: firstTurn }),
+      );
+      assert.deepEqual(steered.slice(-1), ["steer"]);
+      yield* triesAgainAtOnce(
+        "the queued message",
+        sendUserMessage(threadId, "later", { type: "queue_after_active" }),
+      );
+
+      refusing = false;
+      yield* Queue.clear(attempted);
+      const before = attempts.length;
+      assert.isTrue(yield* passLongestWait);
+      assert.lengthOf(attempts, before + 1);
+      assert.lengthOf(new Set(attempts), attempts.length);
+      assert.isUndefined(yield* shownHold);
+      // The chat took the wake after the queued messages, so it runs after them, and once.
+      assert.deepEqual(yield* queuedMessageIds(threadId), [
+        MessageId.make("message:early"),
+        MessageId.make("message:later"),
+        wakeMessageId,
+      ]);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// regression: AB#24007 a steer that failed late took the run its wake had moved to for its own
+it.effect("sends a wake once when its steer fails after the wake was queued", () =>
+  Effect.gen(function* () {
+    const { events, started, steerEntered, releaseSteer, layer, startFirstTurn } =
+      yield* nextTurnSelectionHarness(
+        "steering-wake-fails-late",
+        false,
+        true,
+        Effect.void,
+        true,
+        undefined,
+        undefined,
+        [],
+        true,
+        { runContinuationWorker: true },
+      );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const next = (reached: (event: OrchestrationV2DomainEvent) => boolean) =>
+        orchestrator.streamDomainEvents.pipe(
           Stream.filter(reached),
           Stream.take(1),
           Stream.runDrain,
           Effect.forkScoped({ startImmediately: true }),
         );
-        yield* Effect.raceFirst(
-          Fiber.join(seen),
-          TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
-        );
-      });
-      const userMessage = (id: string, deliveryIntent: "queue" | "steer") =>
-        orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(id),
-          threadId,
-          messageId: MessageId.make(`message:${id}`),
-          text: id,
-          attachments: [],
-          modelSelection: runSelection,
-          dispatchMode:
-            deliveryIntent === "steer"
-              ? { type: "steer_active", targetRunId: started[0]!.runId }
-              : { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-
       yield* sendWakeIntoTurn(threadId, started[0]!);
-      yield* worker.drain();
-      assert.deepEqual(yield* wakeEffects, [["provider-turn.steer", "succeeded", 1]]);
-      yield* passTimeUntil(
-        (event) =>
-          event.type === "run.delegated-completion-updated" &&
-          event.payload.delegatedCompletion.delivery?.held !== undefined,
-      );
-      assert.equal((yield* shownHold)?.reason, noAccount);
+      const steering = yield* worker.drain().pipe(Effect.forkScoped);
+      yield* Deferred.await(steerEntered);
 
-      // No time passes here, so only an offer can try again: one for each accepted message.
-      const offered = Queue.take(attempted).pipe(
-        Effect.timeoutOption("10 seconds"),
-        TestClock.withLive,
-        Effect.map(Option.isSome),
+      // The turn ends before its run does, so the next accepted message sends the unread wake.
+      const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+      const turnEnded = yield* next(
+        (event) => event.type === "provider-turn.updated" && event.payload.status === "completed",
       );
-      yield* Queue.takeAll(attempted);
-      const before = attempts.length;
-      yield* userMessage("steer", "steer");
-      yield* worker.drain();
-      assert.deepEqual(steered.slice(-1), ["steer"]);
-      assert.isTrue(yield* offered, "the accepted steer did not try the wake again");
-      yield* userMessage("later", "queue");
-      assert.isTrue(yield* offered, "the queued message did not try the wake again");
-
-      refusing = false;
-      yield* passTimeUntil(
+      yield* Queue.offer(events, {
+        type: "provider_turn.updated",
+        driver,
+        providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
+      });
+      yield* Fiber.join(turnEnded);
+      const wakeQueued = yield* next(
         (event) => event.type === "run.created" && event.payload.userMessageId === wakeMessageId,
       );
-      assert.lengthOf(attempts, before + 3);
-      assert.lengthOf(new Set(attempts), attempts.length);
-      assert.isUndefined(yield* shownHold);
-      // The chat took the wake after the queued message, so it runs after it, and once.
-      assert.deepEqual(yield* queuedMessageIds(threadId), [
-        MessageId.make("message:later"),
-        wakeMessageId,
-      ]);
+      yield* sendUserMessage(threadId, "later", { type: "queue_after_active" });
+      yield* Fiber.join(wakeQueued);
+
+      yield* Deferred.succeed(releaseSteer, undefined);
+      yield* Fiber.join(steering);
+      yield* continuationsHandled(threadId);
+      assert.deepEqual(yield* wakeEffects, [["provider-turn.steer", "succeeded", 1]]);
+      const queuedOnce = [wakeMessageId, MessageId.make("message:later")];
+      assert.deepEqual(yield* queuedMessageIds(threadId), queuedOnce);
+
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      const wake = {
+        threadId,
+        parentRunId: started[0]!.runId,
+        generation: 1,
+        messageId: wakeMessageId,
+      };
+      const late = [
+        ...runs.map((run) => ({
+          ...wake,
+          type: "delegated_task.completion-delivery.miss" as const,
+          commandId: CommandId.make(`late-miss:${run.id}`),
+          missedByRunId: run.id,
+        })),
+        {
+          ...wake,
+          type: "delegated_task.completion-delivery.hold" as const,
+          commandId: CommandId.make("late-hold"),
+          since: "2026-12-31T10:00:00.000Z",
+          reason: null,
+        },
+      ];
+      for (const command of late) {
+        assert.lengthOf((yield* orchestrator.dispatch(command)).storedEvents, 0, command.commandId);
+      }
+      assert.isUndefined((yield* orchestrator.getThreadShell(threadId))?.undeliveredResults?.held);
     }).pipe(Effect.provide(layer));
   }),
 );

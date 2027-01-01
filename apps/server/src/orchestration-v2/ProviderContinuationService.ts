@@ -56,8 +56,8 @@ const MAX_HOLD_REASON_CHARS = 500;
 interface RefusedCompletion {
   /** Monotonic, so a clock change cannot shorten or stretch the wait. */
   readonly since: number;
-  /** The recorded reason; `undefined` while no hold is recorded. */
-  readonly heldReason: string | null | undefined;
+  /** The hold as last read or recorded; `undefined` while none is known. */
+  readonly hold: OrchestrationV2CompletionDeliveryHold | undefined;
 }
 
 /** Waits as long again as the refusals have lasted, so a short race stays quick. */
@@ -105,26 +105,27 @@ export const layer = Layer.effectDiscard(
       }).pipe(Effect.andThen(FiberMap.remove(retries, key)));
 
     // A restart forgets the refusals but not the hold, so the wake tries once and backs off again.
+    // Each stored start counts once: after a clock change a second reading would move the wait.
     const resumeHold = Effect.fn("ProviderContinuationService.resumeHold")(function* (
       key: string,
       hold: OrchestrationV2CompletionDeliveryHold,
     ) {
       const heldForMs = (yield* Clock.currentTimeMillis) - Date.parse(hold.since);
-      const since = (yield* monotonicMillis) - Math.max(0, heldForMs);
+      const heldSince = (yield* monotonicMillis) - Math.max(0, heldForMs);
       yield* Ref.update(refusals, (current) => {
         const refusal = current.get(key);
-        if (refusal?.heldReason !== undefined) return current;
-        return new Map(current).set(key, {
-          since: Math.min(since, refusal?.since ?? since),
-          heldReason: hold.reason,
-        });
+        const since =
+          refusal?.hold?.since === hold.since
+            ? refusal.since
+            : Math.min(heldSince, refusal?.since ?? heldSince);
+        return new Map(current).set(key, { since, hold });
       });
     });
 
     const recordHold = Effect.fn("ProviderContinuationService.recordHold")(function* (input: {
       readonly request: ProviderContinuationRequests.ProviderContinuationRequest;
       readonly completion: DelegatedCompletion;
-      readonly reason: string | null;
+      readonly hold: OrchestrationV2CompletionDeliveryHold;
       readonly refusedForMs: number;
       readonly cause: Cause.Cause<unknown>;
     }) {
@@ -136,7 +137,6 @@ export const layer = Layer.effectDiscard(
         cause: input.cause,
       });
       return yield* Effect.gen(function* () {
-        const now = yield* DateTime.now;
         yield* threads.dispatch({
           type: "delegated_task.completion-delivery.hold",
           commandId: yield* ids.allocate.command({
@@ -147,11 +147,7 @@ export const layer = Layer.effectDiscard(
           parentRunId: completion.parentRunId,
           generation: completion.generation,
           messageId: completion.messageId,
-          ...(completion.missedSteerRunId === undefined
-            ? {}
-            : { missedSteerRunId: completion.missedSteerRunId }),
-          since: DateTime.formatIso(DateTime.subtract(now, { milliseconds: input.refusedForMs })),
-          reason: input.reason,
+          ...input.hold,
         });
         return true;
       }).pipe(
@@ -173,18 +169,20 @@ export const layer = Layer.effectDiscard(
       ) {
         const key = delegatedCompletionRetryKey(request, completion);
         const now = yield* monotonicMillis;
-        const refusal = (yield* Ref.get(refusals)).get(key) ?? {
-          since: now,
-          heldReason: undefined,
-        };
+        const refusal = (yield* Ref.get(refusals)).get(key) ?? { since: now, hold: undefined };
         const refusedForMs = now - refusal.since;
-        const reason = holdReason(cause);
-        const holds = refusedForMs >= COMPLETION_HOLD_AFTER_MS && refusal.heldReason !== reason;
-        const recorded = holds
-          ? yield* recordHold({ request, completion, reason, refusedForMs, cause })
-          : false;
+        const refusedSince = DateTime.subtract(yield* DateTime.now, { milliseconds: refusedForMs });
+        const hold = {
+          since: refusal.hold?.since ?? DateTime.formatIso(refusedSince),
+          reason: holdReason(cause),
+        };
+        const isNewHold =
+          refusedForMs >= COMPLETION_HOLD_AFTER_MS &&
+          (refusal.hold === undefined || refusal.hold.reason !== hold.reason);
+        const recorded =
+          isNewHold && (yield* recordHold({ request, completion, hold, refusedForMs, cause }));
         yield* Ref.update(refusals, (current) =>
-          new Map(current).set(key, recorded ? { ...refusal, heldReason: reason } : refusal),
+          new Map(current).set(key, recorded ? { ...refusal, hold } : refusal),
         );
         // A later offer of the same wake replaces this one, so a wake never has two retry loops.
         yield* FiberMap.run(

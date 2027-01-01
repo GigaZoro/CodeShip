@@ -444,15 +444,25 @@ export const layerExecutor: Layer.Layer<
                       );
                     if (!(error.turnCompleted || error.steerDeclined || error.requiresNewTurn))
                       return yield* error;
+                    const { messageId, providerThreadId, providerTurnId } = effect.request;
+                    const { providerTurns } = yield* threads.getThreadRecords(
+                      effect.threadId,
+                      ["providerTurns"],
+                      { providerTurnIds: [providerTurnId] },
+                    );
+                    const attemptId = providerTurns[0]?.runAttemptId;
                     const projection = yield* threads.getThreadRecords(
                       effect.threadId,
-                      ["messages", "runs"],
-                      { messageIds: [effect.request.messageId] },
+                      ["messages", "runs", "attempts"],
+                      { messageIds: [messageId], attemptIds: attemptId == null ? [] : [attemptId] },
                     );
-                    const { messageId, providerThreadId } = effect.request;
                     const message = projection.messages.find((item) => item.id === messageId);
-                    const run = projection.runs.find((item) => item.id === message?.runId);
+                    const run = projection.runs.find(
+                      (item) => item.id === projection.attempts[0]?.runId,
+                    );
                     if (message === undefined || run === undefined) return yield* error;
+                    // While the provider was answering, another dispatch gave the message a new run.
+                    if (message.runId !== run.id) return;
                     const wake = message.delegatedCompletion;
                     // Notifications must be queued messages.
                     const queued =
@@ -501,6 +511,19 @@ export const layerExecutor: Layer.Layer<
                         : { linkedSender: message.linkedSender }),
                     });
                     if (wake !== undefined) {
+                      const completion = {
+                        parentRunId: wake.parentRunId,
+                        generation: wake.generation,
+                        messageId,
+                      };
+                      // Stored before the first try: a refused wake must still read as unsent.
+                      yield* threads.dispatch({
+                        type: "delegated_task.completion-delivery.miss",
+                        commandId: CommandId.make(`command:steer-missed:${effect.id}`),
+                        threadId: effect.threadId,
+                        ...completion,
+                        missedByRunId: run.id,
+                      });
                       return yield* followUp.pipe(
                         Effect.catchCauseIf(
                           (cause) => !Cause.hasInterruptsOnly(cause),
@@ -508,12 +531,7 @@ export const layerExecutor: Layer.Layer<
                             handOverRefusedWake({
                               threadId: effect.threadId,
                               providerThreadId,
-                              completion: {
-                                parentRunId: wake.parentRunId,
-                                generation: wake.generation,
-                                messageId,
-                                missedSteerRunId: run.id,
-                              },
+                              completion,
                               cause,
                             }),
                         ),

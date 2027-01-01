@@ -391,13 +391,12 @@ describe("ProviderContinuationService", () => {
             return yield* Effect.die("SQLITE_BUSY");
           const open = delegatedProjection((yield* Ref.get(delivered)) > 0 ? "disposed" : "open");
           const [run] = open.runs;
-          const held = (yield* Ref.get(holds)).at(-1);
-          if (held === undefined) return open;
+          const sent = yield* Ref.get(holds);
+          if (sent.length === 0) return open;
           const cohort = run!.delegatedCompletion!;
-          const delivery = {
-            ...cohort.delivery!,
-            held: { since: held.since, reason: held.reason },
-          };
+          // The server keeps the first start and the last reason.
+          const held = { since: sent[0]!.since, reason: sent.at(-1)!.reason };
+          const delivery = { ...cohort.delivery!, held };
           return { ...open, runs: [{ ...run!, delegatedCompletion: { ...cohort, delivery } }] };
         }),
       dispatch: (command) =>
@@ -513,6 +512,39 @@ describe("ProviderContinuationService", () => {
           }),
         );
       }),
+  );
+
+  // regression: AB#24007 repeating a stored hold counted as having read when it began
+  it.effect("keeps the long wait when a restart repeats a hold before it can read it", () =>
+    Effect.gen(function* () {
+      const chat = yield* makeRefusingChat(Effect.die("SQLITE_BUSY"));
+      yield* chat.onNewServer(
+        offerWake.pipe(
+          Effect.andThen(wait(60, "1 second")),
+          Effect.andThen(wait(360, "10 seconds")),
+        ),
+      );
+      const beforeRestart = (yield* Ref.get(chat.attempts)).length;
+      assert.lengthOf(yield* Ref.get(chat.holds), 1);
+
+      yield* Ref.set(chat.failedReads, 12);
+      yield* chat.onNewServer(
+        offerWake.pipe(
+          Effect.andThen(wait(120, "1 second")),
+          Effect.andThen(wait(360, "10 seconds")),
+        ),
+      );
+      const sent = yield* Ref.get(chat.holds);
+      assert.lengthOf(sent, 2, "the reads did not fail until the hold was repeated");
+      assert.isAbove(Date.parse(sent[1]!.since), Date.parse(sent[0]!.since) + 60 * 60_000);
+      const afterRestart = (yield* Ref.get(chat.attempts)).slice(beforeRestart);
+      assert.isAtLeast(afterRestart.length, 11);
+      const gaps = longestGaps(afterRestart, 60);
+      assert.isTrue(
+        gaps.every((gap) => gap >= FOUR_MINUTES),
+        `the stored start was ignored: ${gaps.join(", ")}`,
+      );
+    }),
   );
 
   it.effect("retries a re-offered completion at once without a second retry loop", () =>
