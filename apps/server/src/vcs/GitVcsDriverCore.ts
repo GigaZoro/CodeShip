@@ -652,6 +652,10 @@ const GIT_CLASH_RETRY = { times: 10, schedule: Schedule.spaced("50 millis") };
 
 const GIT_DISK_FULL =
   /(?:^|: )(?:no space left on device|there is not enough space on the disk|ENOSPC)(?:\.?$|[:,] )/im;
+// On Windows a reader that opens .git/config while another git renames config.lock over it gets an
+// access error instead of ENOENT. `git config` itself prints the second sentence.
+const CONFIG_UNREADABLE_WORDS =
+  "(?:unknown error occurred while reading the configuration files|error processing config file\\(s\\))";
 const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFailureReason]> = [
   [GIT_DISK_FULL, "disk_full"],
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
@@ -665,11 +669,7 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   [/'refs\/[^'\n]+' exists; cannot create 'refs\//i, "ref_name_conflict"],
   // The same prefix also reports permission errors, which retrying cannot fix.
   [/could not lock config file .+: File exists/i, "config_locked"],
-  // On Windows a reader that opens .git/config while another git renames config.lock over it
-  // gets an access error instead of ENOENT.
-  [/unknown error occurred while reading the configuration files/i, "config_unreadable"],
-  // `git config` itself prints this instead.
-  [/^fatal: error processing config file\(s\)/im, "config_unreadable"],
+  [new RegExp(CONFIG_UNREADABLE_WORDS, "i"), "config_unreadable"],
   // Git (seen on 2.39) lists every worktree to refuse a branch checked out twice, and dies on
   // one a parallel `worktree add` is still registering. It dies before creating anything.
   [
@@ -792,18 +792,20 @@ const READING_COMMANDS: ReadonlySet<string | undefined> = new Set([
 const isReading = (args: ReadonlyArray<string>) => READING_COMMANDS.has(gitSubcommand(args));
 
 // On Windows, Git warns about the file first.
-const ONE_FATAL_LINE = /^(?:warning: [^\r\n]*\r?\n)*fatal: [^\r\n]*\r?\n$/;
+const ONLY_CONFIG_UNREADABLE = new RegExp(
+  `^(?:warning: [^\\r\\n]*\\r?\\n)*fatal: ${CONFIG_UNREADABLE_WORDS}\\r?\\n$`,
+);
 
 /**
- * Whether Git died before it did anything, so that the reason it gave is its own. When a program it
- * started makes it fail, Git adds a line to what that program printed, and `git diff --quiet` ends
- * with an exit code that is no failure.
+ * Whether Git died reading its config before it did anything. When a program it started makes it
+ * fail, Git adds an error to what that program printed, on the same line if that was left open, and
+ * `git diff --quiet` ends with an exit code that is no failure.
  */
 const diedAtOnce = (result: GitVcsDriver.ExecuteGitResult) =>
   result.exitCode === 128 &&
   result.stdout === "" &&
   !result.stderrTruncated &&
-  ONE_FATAL_LINE.test(result.stderr);
+  ONLY_CONFIG_UNREADABLE.test(result.stderr);
 
 /** The one rule for whether a run that failed on what another Git was writing starts again. */
 const canStartAgain = (

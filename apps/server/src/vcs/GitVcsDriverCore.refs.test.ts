@@ -1067,6 +1067,42 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       }),
   );
 
+  // Git then writes its own error right behind the program's words, on the same line.
+  it.effect.each([
+    ["diff", "diff.external", "exit 128"],
+    ["status", "filter.mine.process", "printf oops\ncat >/dev/null"],
+  ] as const)(
+    "does not repeat a %s whose program printed that and left the line open",
+    ([command, setting, end]) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const scripts = yield* makeTmpDir("git-hooks-");
+        const program = NodePath.join(scripts, "program").replaceAll("\\", "/");
+        NodeFS.writeFileSync(
+          program,
+          `#!/bin/sh\nprintf %s '${unreadableConfigMessage}' >&2\n${end}\n`,
+          { mode: 0o755 },
+        );
+        yield* git(cwd, ["config", setting, `'${program}'`]);
+        yield* writeTextFile(cwd, ".gitattributes", "README.md filter=mine\n");
+        // With another size than the index has, a status does not read the file.
+        const readme = NodePath.join(cwd, "README.md");
+        NodeFS.writeFileSync(readme, NodeFS.readFileSync(readme, "utf8").toUpperCase());
+        NodeFS.utimesSync(readme, 1, 1);
+        const args = [command];
+        const { driver, starts } = yield* countStarts(args);
+
+        const failed = yield* driver
+          .execute({ operation: "test.read", cwd, args })
+          .pipe(Effect.flip);
+
+        assert.equal(failed.exitCode, 128);
+        assert.equal(failed.reason, "config_unreadable");
+        assert.equal(starts(), 1);
+      }),
+  );
+
   it.effect("does not repeat a restore that failed after a file system monitor printed that", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
