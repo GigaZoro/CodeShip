@@ -2080,8 +2080,8 @@ const withRepoCapHold = (run: OrchestrationV2Run): OrchestrationV2Run => ({
 });
 
 /** Puts the run behind a pending restart continuation. */
-const withRestartHold = (run: OrchestrationV2Run, isResult = false): OrchestrationV2Run => ({
-  ...withQueueHold(withDeliversResult(run, isResult), true),
+const withRestartHold = (run: OrchestrationV2Run): OrchestrationV2Run => ({
+  ...withQueueHold(run, true),
   queueHeldByRestart: true,
 });
 
@@ -2330,9 +2330,7 @@ function releaseQueue(
     queueReleasedBy === "client"
       ? withoutQueueHold(run)
       : holdForResult
-        ? withRepoCapHold(
-            isResult && run.deliversResult !== true ? { ...run, deliversResult: true } : run,
-          )
+        ? withRepoCapHold(withDeliversResult(run, isResult))
         : withQueueHold(run, false, isResult);
   return {
     ...withDrainHold(released, draining),
@@ -6252,6 +6250,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : failedRun.id;
   });
 
+  const adoptRestartHoldsForFailedRun = Effect.fn("Orchestrator.adoptRestartHoldsForFailedRun")(
+    function* (
+      threadId: ThreadId,
+      failedRun: OrchestrationV2Run,
+      restartHeld: ReadonlyArray<OrchestrationV2Run>,
+    ) {
+      if (restartHeld.length === 0) return;
+      const projection = yield* projectionStore.getThreadRecords(
+        threadId,
+        ["runs", "messages", "turnItems"],
+        {
+          messageIds: restartHeld.map((run) => run.userMessageId),
+          turnItemTypes: ["error"],
+          turnItemRunIds: [failedRun.id],
+        },
+      );
+      if (latestExecutedRun(projection.runs)?.id !== failedRun.id) return;
+      const next = queuedRunsInDeliveryOrder({
+        runs: restartHeld,
+        messages: projection.messages,
+      })[0]!;
+      const owner = yield* takeoverFailureOwner(projection, failedRun, next);
+      const index = lazyMessageIndex(projection.messages);
+      const now = yield* DateTime.now;
+      yield* writeSystemEvents(
+        restartHeld.map((run) => ({
+          type: "run.updated" as const,
+          threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: withFailureQueueHold(
+            withDeliversResult(run, isResultRunOf(projection, run, index.completionIds())),
+            owner,
+          ),
+        })),
+      );
+    },
+  );
+
   // A failure can take over a restart's holds once the restart has no retry scheduled.
   // Recovery cancels buffered wakes whose turns ended with the old server.
   const adoptRestartHolds = Effect.fn("Orchestrator.adoptRestartHolds")(function* (
@@ -6262,29 +6300,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (run) => run.queueHeldByRestart === true,
     );
     if (held.length === 0 || (yield* awaitsRestartContinuation(failedRun))) return;
-    const projection = yield* projectionStore.getThreadRecords(
-      threadId,
-      ["runs", "messages", "turnItems"],
-      {
-        messageIds: held.map((run) => run.userMessageId),
-        turnItemTypes: ["error"],
-        turnItemRunIds: [failedRun.id],
-      },
-    );
-    if (latestExecutedRun(projection.runs)?.id !== failedRun.id) return;
-    const next = queuedRunsInDeliveryOrder({ runs: held, messages: projection.messages })[0]!;
-    const owner = yield* takeoverFailureOwner(projection, failedRun, next);
-    const now = yield* DateTime.now;
-    yield* writeSystemEvents(
-      held.map((run) => ({
-        type: "run.updated" as const,
-        threadId,
-        runId: run.id,
-        providerInstanceId: run.providerInstanceId,
-        occurredAt: now,
-        payload: withFailureQueueHold(run, owner),
-      })),
-    );
+    yield* adoptRestartHoldsForFailedRun(threadId, failedRun, held);
   });
 
   interface SettledFailureRun {
@@ -26426,12 +26442,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const restartHeld = remainingHeld.filter((run) => run.queueHeldByRestart === true);
     if (restartHeld.length === 0) return;
     const now = yield* DateTime.now;
-    const nonRestartBarrier = remainingHeld.find(
-      (run) =>
-        run.queueHeld === true &&
-        run.queueHeldByRepoCap !== true &&
-        run.queueHeldByRestart !== true,
-    );
+    const index = lazyMessageIndex(projection.messages);
+    const nonRestartBarrier = remainingHeld.find(awaitsPersonsRelease);
     if (nonRestartBarrier !== undefined) {
       yield* writeSystemEvents(
         restartHeld.map((run) => ({
@@ -26440,12 +26452,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: withOffRepoCapHold(run, nonRestartBarrier),
+          payload: withOffRepoCapHold(
+            withDeliversResult(run, isResultRunOf(projection, run, index.completionIds())),
+            nonRestartBarrier,
+          ),
         })),
       );
       return;
     }
-    const index = lazyMessageIndex(projection.messages);
+    if (latest !== null && latest.status === "failed") {
+      yield* adoptRestartHoldsForFailedRun(threadId, latest, restartHeld);
+      return;
+    }
+    if (
+      latest !== null &&
+      (interruptedAtToolLimit(latest) ||
+        (worktreePreparationIncomplete(latest) && projection.thread.worktreePath === null))
+    ) {
+      yield* writeSystemEvents(
+        restartHeld.map((run) => ({
+          type: "run.updated" as const,
+          threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: withFailureQueueHold(
+            withDeliversResult(run, isResultRunOf(projection, run, index.completionIds())),
+            undefined,
+          ),
+        })),
+      );
+      return;
+    }
     const isSnoozed = restartHeldBySnooze(projection.thread, now);
     const unattended = new Set(
       projection.messages

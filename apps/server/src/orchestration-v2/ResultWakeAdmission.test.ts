@@ -3552,3 +3552,209 @@ it.effect(
       }
     }).pipe(Effect.provide(layerMachine(1)), withIsolatedMachineChecks),
 );
+
+const seedFailedContinuationWithRestartHold = Effect.fn(
+  "test.resultWake.seedFailedContinuationWithRestartHold",
+)(function* (
+  name: string,
+  options: {
+    readonly scheduleRetry: boolean;
+    readonly includeUserMessage?: boolean;
+  },
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const sink = yield* EventSink.EventSinkV2;
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const now = yield* DateTime.now;
+  const chat = yield* runningChat(name);
+  yield* startCommand(chat, name);
+  yield* outbox.cancelUnsettled({
+    threadId: chat,
+    effectTypes: ["provider-turn.start"],
+    reason: "test-failed-continuation",
+  });
+  const activeRun = (yield* orchestrator.getThreadProjection(chat)).runs[0]!;
+  yield* endCommand(chat);
+  const rawResult = (yield* orchestrator.getThreadProjection(chat)).runs.find(
+    (run) => run.id !== activeRun.id && run.status === "queued",
+  )!;
+  let rawUserMessage: OrchestrationV2Run | undefined;
+  if (options.includeUserMessage === true) {
+    yield* send(chat, `${name}-user`, "person queued");
+    rawUserMessage = (yield* orchestrator.getThreadProjection(chat)).runs.at(-1)!;
+  }
+  const toRestartHold = (run: OrchestrationV2Run): OrchestrationV2Run => {
+    const {
+      queueHeldByRepoCap: _rc,
+      queueHeldByFailure: _rf,
+      queueHeldByUpdateDrain: _rd,
+      ...rest
+    } = run;
+    return { ...rest, queueHeld: true, queueHeldByRestart: true };
+  };
+  const failedRun: OrchestrationV2Run = {
+    ...activeRun,
+    status: "failed",
+    startedAt: now,
+    completedAt: now,
+  };
+  yield* sink.writeWithEffects({
+    commandId: CommandId.make(`command:fail-continuation:${name}`),
+    events: [
+      {
+        id: EventId.make(`event:restart-hold-result:${name}`),
+        type: "run.updated",
+        threadId: chat,
+        runId: rawResult.id,
+        occurredAt: now,
+        payload: toRestartHold(rawResult),
+      },
+      ...(rawUserMessage === undefined
+        ? []
+        : [
+            {
+              id: EventId.make(`event:restart-hold-user:${name}`),
+              type: "run.updated" as const,
+              threadId: chat,
+              runId: rawUserMessage.id,
+              occurredAt: now,
+              payload: toRestartHold(rawUserMessage),
+            },
+          ]),
+      {
+        id: EventId.make(`event:fail-error:${name}`),
+        type: "turn-item.updated",
+        threadId: chat,
+        runId: activeRun.id,
+        nodeId: activeRun.rootNodeId!,
+        providerInstanceId: activeRun.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`item:error:${name}`),
+          type: "error",
+          threadId: chat,
+          runId: activeRun.id,
+          nodeId: activeRun.rootNodeId!,
+          providerThreadId: activeRun.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status: "failed",
+          title: "Transport error",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          failure: {
+            class: "transport_error",
+            resetAt: null,
+            message: "Transient transport error",
+            code: "transport_error",
+            retryable: true,
+          },
+        },
+      },
+      {
+        id: EventId.make(`event:fail-run:${name}`),
+        type: "run.updated",
+        threadId: chat,
+        runId: activeRun.id,
+        providerInstanceId: activeRun.providerInstanceId,
+        occurredAt: now,
+        payload: failedRun,
+      },
+    ],
+    effects: options.scheduleRetry
+      ? [
+          EffectOutbox.restartContinuationEffect({
+            commandId: CommandId.make(`command:retry-continuation:${name}`),
+            threadId: chat,
+            sourceRunId: activeRun.id,
+          }),
+        ]
+      : [],
+  });
+  return {
+    chat,
+    failedRunId: activeRun.id,
+    resultRunId: rawResult.id,
+    userRunId: rawUserMessage?.id,
+  };
+});
+
+it.effect(
+  "holds restart-held results under failure takeover when a failed continuation retry stands down or heals",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const queue = yield* RepoCapWakeQueue.make;
+
+      // Control: when a continuation fails with no retry scheduled, adoptRestartHolds transfers
+      // the restart-held result onto queueHeldByFailure immediately.
+      const control = yield* seedFailedContinuationWithRestartHold("failed-no-retry", {
+        scheduleRetry: false,
+      });
+      yield* queue.queueChanged;
+      const controlResult = (yield* orchestrator.getThreadProjection(control.chat)).runs.find(
+        (run) => run.id === control.resultRunId,
+      )!;
+      assert.equal(controlResult.status, "queued");
+      assert.isTrue(controlResult.queueHeld);
+      assert.equal(controlResult.queueHeldByFailure, control.failedRunId);
+      assert.isUndefined(controlResult.queueHeldByRestart);
+      assert.isUndefined(controlResult.queueHeldByRepoCap);
+      assert.deepEqual(yield* activeChats([control.chat]), []);
+
+      // Worker path: continuation fails with a scheduled retry, then the person snoozes the chat
+      // so the retry stands down via EffectWorker -> onEffectSettled.
+      const snoozed = yield* seedFailedContinuationWithRestartHold("failed-retry-snoozed", {
+        scheduleRetry: true,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make("command:snooze:failed-retry-snoozed"),
+        threadId: snoozed.chat,
+        snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
+      });
+      assert.isTrue(yield* worker.runOnce());
+      yield* queue.queueChanged;
+      const snoozedResult = (yield* orchestrator.getThreadProjection(snoozed.chat)).runs.find(
+        (run) => run.id === snoozed.resultRunId,
+      )!;
+      assert.equal(snoozedResult.status, "queued");
+      assert.isTrue(snoozedResult.queueHeld);
+      assert.equal(snoozedResult.queueHeldByFailure, snoozed.failedRunId);
+      assert.isUndefined(snoozedResult.queueHeldByRestart);
+      assert.isUndefined(snoozedResult.queueHeldByRepoCap);
+      assert.deepEqual(yield* activeChats([snoozed.chat]), []);
+
+      // Heal path: retry is cancelled in the outbox without EffectWorker firing onEffectSettled,
+      // then resumeQueuedRuns heals the restart holds (both command result and ordinary message).
+      const healed = yield* seedFailedContinuationWithRestartHold("failed-retry-healed", {
+        scheduleRetry: true,
+        includeUserMessage: true,
+      });
+      yield* outbox.cancelUnsettled({
+        threadId: healed.chat,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "stale-failed-retry",
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      yield* queue.queueChanged;
+      const healedRuns = (yield* orchestrator.getThreadProjection(healed.chat)).runs;
+      const healedResult = healedRuns.find((run) => run.id === healed.resultRunId)!;
+      const healedUser = healedRuns.find((run) => run.id === healed.userRunId)!;
+      assert.equal(healedResult.status, "queued");
+      assert.isTrue(healedResult.queueHeld);
+      assert.equal(healedResult.queueHeldByFailure, healed.failedRunId);
+      assert.isUndefined(healedResult.queueHeldByRestart);
+      assert.isUndefined(healedResult.queueHeldByRepoCap);
+      assert.equal(healedUser.status, "queued");
+      assert.isTrue(healedUser.queueHeld);
+      assert.equal(healedUser.queueHeldByFailure, healed.failedRunId);
+      assert.isUndefined(healedUser.queueHeldByRestart);
+      assert.deepEqual(yield* activeChats([healed.chat]), []);
+    }).pipe(Effect.provide(layerMachine(4)), withIsolatedMachineChecks),
+);
