@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - these fixtures observe native filesystem paths or Node child process behavior directly.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
@@ -806,25 +807,56 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
     "git-in-a-shell": { child_class: "?", use_shell: true, argv: ["git"] },
   };
   const emptyAtexit = '{"event":"atexit","sid":"own","child_class":""}\n';
+  /** A Git that died reading its config, after it warned about these files. */
+  const makeUnreadableFilesHandle = (...files: ReadonlyArray<string>) =>
+    makeFailedGitHandle(
+      [
+        ...files.map((file) => `warning: unable to access '${file}': Permission denied`),
+        `${unreadableConfigMessage}\n`,
+      ].join("\n"),
+    );
   it.effect.each([
     [
-      "repeats a status that Windows warned before it died reading the config",
+      "repeats a status that died reading the config",
       "status --porcelain",
-      makeFailedGitHandle(
-        `warning: unable to access '.git/config': Permission denied\n${unreadableConfigMessage}\n`,
-      ),
+      makeUnreadableFilesHandle(".git/config"),
       2,
+    ],
+    // Git 2.50 opens a submodule in the status itself, after it ran the user's filters.
+    [
+      "does not repeat a status that died reading the config of a submodule",
+      "status --porcelain",
+      makeUnreadableFilesHandle("/repo/nested/.git/config", "/repo/nested/.git/config"),
+      1,
+    ],
+    [
+      "does not repeat a status that died reading the config of a submodule after its own",
+      "status --porcelain",
+      makeUnreadableFilesHandle(".git/config", "/repo/.git/modules/nested/config"),
+      1,
+    ],
+    [
+      "does not repeat a status that died reading the user's config, which a submodule reads again",
+      "status --porcelain",
+      makeUnreadableFilesHandle("/home/user/.gitconfig"),
+      1,
+    ],
+    [
+      "does not repeat a status that does not say which config it could not read",
+      "status --porcelain",
+      makeUnreadableConfigHandle(),
+      1,
     ],
     [
       "repeats the status of a checkout that died reading the config",
       "status --porcelain=2 --branch -z --untracked-files=all --no-ahead-behind --ignore-submodules=none",
-      makeUnreadableConfigHandle(),
+      makeUnreadableFilesHandle(".git/config"),
       2,
     ],
     [
       "repeats a status with the ignored files that died reading the config",
       "status --porcelain=v1 -z --ignored=matching --untracked-files=no --no-renames",
-      makeUnreadableConfigHandle(),
+      makeUnreadableFilesHandle(".git/config"),
       2,
     ],
     [
@@ -984,7 +1016,10 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       });
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
       const spawner = ChildProcessSpawner.make((command) =>
-        ChildProcess.isStandardCommand(command) && command.args.includes("t3.test")
+        ChildProcess.isStandardCommand(command) &&
+        command.args.includes("t3.test") &&
+        // Asks which config is the repository's own, before a status starts again.
+        !command.args.includes("--git-common-dir")
           ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
               Effect.tap(() =>
                 Effect.sync(() => {
@@ -1157,6 +1192,80 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       }),
   );
 
+  // Git cannot open a folder as its config, and dies as it does when the file is being replaced.
+  it.effect.each([
+    ["the main checkout", "main"],
+    ["a folder of the main checkout", "main/folder"],
+    ["a linked worktree", "linked"],
+    ["a folder of a linked worktree", "linked/folder"],
+    ["a checkout whose repository is elsewhere", "apart"],
+  ] as const)("repeats a status in %s that died reading the config", ([, folder]) =>
+    Effect.gen(function* () {
+      const root = yield* makeTmpDir();
+      const main = NodePath.join(root, "main");
+      NodeFS.mkdirSync(main);
+      yield* initRepoWithCommit(main);
+      yield* git(main, ["worktree", "add", "--quiet", "--detach", "../linked"]);
+      yield* git(root, ["init", "--quiet", "--separate-git-dir=repository", "apart"]);
+      const cwd = NodePath.join(root, folder);
+      NodeFS.mkdirSync(cwd, { recursive: true });
+      const config = NodePath.join(root, folder === "apart" ? "repository" : "main/.git", "config");
+      NodeFS.renameSync(config, `${config}.saved`);
+      NodeFS.mkdirSync(config);
+      const args = ["status", "--porcelain"];
+      const { driver, starts } = yield* countStarts(args, () => {
+        NodeFS.rmdirSync(config);
+        NodeFS.renameSync(`${config}.saved`, config);
+      });
+
+      const result = yield* driver.execute({
+        operation: "test.status",
+        cwd,
+        args,
+        allowNonZeroExit: true,
+      });
+
+      assert.equal(result.exitCode, 0);
+      assert.equal(starts(), 2);
+    }),
+  );
+
+  it.effect("repeats as many statuses as may run at once, each after it asked for its config", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const atOnce = 8;
+      let statuses = 0;
+      const allRun = yield* Deferred.make<void>();
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (!ChildProcess.isStandardCommand(command)) return makeSuccessfulHandle("");
+          if (command.args[0] === "rev-parse") return makeSuccessfulHandle("/repo/.git\n");
+          statuses += 1;
+          if (statuses > atOnce) return makeSuccessfulHandle("");
+          if (statuses === atOnce) yield* Deferred.succeed(allRun, undefined);
+          const failed = makeUnreadableFilesHandle("/repo/.git/config");
+          return ChildProcessSpawner.makeHandle({
+            ...failed,
+            exitCode: Effect.andThen(Deferred.await(allRun), failed.exitCode),
+          });
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+
+      yield* Effect.all(
+        Array.from({ length: atOnce }, () =>
+          driver.execute({ operation: "test.status", cwd, args: ["status", "--porcelain"] }),
+        ),
+        { concurrency: "unbounded" },
+      );
+
+      assert.equal(statuses, 2 * atOnce);
+    }),
+  );
+
   // Git then writes its own error right behind the program's words, on the same line.
   it.effect.each([
     ["diff", "diff.external", "exit 128"],
@@ -1193,14 +1302,36 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       }),
   );
 
-  // Git opens the repository of a submodule itself for all but the last, and then ends with its own
-  // words alone. The last starts a Git in it, and adds an error when that fails.
+  // Git opens the repository of a submodule itself, and then ends with its own words alone. For the
+  // last, Git 2.56 starts a Git in it instead, and adds an error when that fails. The file system
+  // monitor of both diffs runs before Git 2.50 opens the submodule, which is before any filter.
   it.effect.each([
     // In one thread, because Git can otherwise die before another one started the program.
     ["grep", ["grep", "--recurse-submodules", "--threads=1", "--textconv", "nothing like this"]],
     ["ls-files", ["-c", "core.fsmonitor=PROGRAM", "ls-files", "--recurse-submodules", "nested"]],
-    ["diff", ["-c", "diff.submodule=log", "diff", "--ignore-submodules=dirty"]],
-    ["diff-index", ["diff-index", "--submodule=log", "--ignore-submodules=dirty", "-p", "HEAD"]],
+    [
+      "diff",
+      [
+        "-c",
+        "core.fsmonitor=PROGRAM",
+        "-c",
+        "diff.submodule=log",
+        "diff",
+        "--ignore-submodules=dirty",
+      ],
+    ],
+    [
+      "diff-index",
+      [
+        "-c",
+        "core.fsmonitor=PROGRAM",
+        "diff-index",
+        "--submodule=log",
+        "--ignore-submodules=dirty",
+        "-p",
+        "HEAD",
+      ],
+    ],
     ["long status", ["-c", "diff.submodule=log", "status", "--ignore-submodules=dirty", "-v"]],
     [
       "status that is long again",
@@ -1440,14 +1571,17 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
         const cwd = yield* makeTmpDir();
         yield* initRepoWithCommit(cwd);
         yield* git(cwd, ["config", "core.fsmonitor", "true"]);
+        // Not through Effect, which ends the whole process group of a command: Git 2.50 leaves the
+        // monitor in the group of the one that started it.
         const monitor = (action: string) =>
-          Effect.scoped(
-            Effect.flatMap(
-              ChildProcess.make("git", ["fsmonitor--daemon", action], { cwd }),
-              (child) => child.exitCode,
-            ),
+          Effect.sync(
+            () =>
+              NodeChildProcess.spawnSync("git", ["fsmonitor--daemon", action], {
+                cwd,
+                stdio: "ignore",
+              }).status,
           );
-        yield* Effect.addFinalizer(() => Effect.ignore(monitor("stop")));
+        yield* Effect.addFinalizer(() => monitor("stop"));
         if (ranBefore) assert.equal(yield* monitor("start"), 0);
         const { traces, untilRemoved } = yield* watchTraces;
         const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;

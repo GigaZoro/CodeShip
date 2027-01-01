@@ -763,7 +763,8 @@ function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
 
 // Frequent reads, which run without a trace. Git's output alone has to tell why one failed, so none
 // may end with the exit code of a program it started, as `git grep -O` does, or open the repository
-// of a submodule itself, as `git diff` can: it then fails on that config after a filter ran.
+// of a submodule itself, as `git diff` can: it then fails on that config after a filter ran. In Git
+// 2.50 a status does so too, so that one also has to name its own config (`onlyUnreadableFile`).
 const UNTRACED_COMMANDS: ReadonlySet<string | undefined> = new Set([
   "config",
   "for-each-ref",
@@ -784,7 +785,7 @@ const runsUntraced = (args: ReadonlyArray<string>) =>
     ? UNTRACED_STATUS.test(args.slice(args.indexOf("status") + 1).join(" "))
     : UNTRACED_COMMANDS.has(gitSubcommand(args));
 
-// On Windows, Git warns about the file first.
+// Git first warns about each file it cannot open.
 const ONLY_CONFIG_UNREADABLE = new RegExp(
   `^(?:warning: [^\\r\\n]*\\r?\\n)*fatal: ${CONFIG_UNREADABLE_WORDS}\\r?\\n$`,
 );
@@ -797,15 +798,32 @@ const ONLY_CONFIG_UNREADABLE = new RegExp(
 const diedAtOnce = (result: GitVcsDriver.ExecuteGitResult) =>
   result.exitCode === 128 && !result.stderrTruncated && ONLY_CONFIG_UNREADABLE.test(result.stderr);
 
+/** The file that Git could not read, when it warned about that one only. */
+const onlyUnreadableFile = (stderr: string) => {
+  const files = new Set(
+    stderr
+      .split(/\r?\n/)
+      .slice(0, -2)
+      .map((warning) => /^warning: unable to access '(.*)': /.exec(warning)?.[1]),
+  );
+  return files.size === 1 ? [...files][0] : undefined;
+};
+
 /** The one rule for whether a run that failed on what another Git was writing starts again. */
 const canStartAgain = (
-  input: Pick<GitVcsDriver.ExecuteGitInput, "args" | "leftNothing">,
+  input: GitVcsDriver.ExecuteGitInput,
   result: GitVcsDriver.ExecuteGitResult,
+  isOwnConfig: (status: GitVcsDriver.ExecuteGitInput, file: string) => Effect.Effect<boolean>,
 ): boolean | Effect.Effect<boolean> => {
   const { reason } = gitFailureFacts(result);
   if (reason !== "config_unreadable" && reason !== "worktree_registration_incomplete") return false;
   // A hook can print the same and end Git with it, so a trace decides wherever there is one.
   if (!(result.repeatable ?? (runsUntraced(input.args) && diedAtOnce(result)))) return false;
+  if (result.repeatable === undefined && gitSubcommand(input.args) === "status") {
+    // Git reads its own config before it runs anything, but the user's again for each submodule.
+    const file = onlyUnreadableFile(result.stderr);
+    return file === ".git/config" || (file !== undefined && isOwnConfig(input, file));
+  }
   return input.leftNothing ?? reason === "config_unreadable";
 };
 
@@ -2425,7 +2443,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
 
-  const executeRetryingUnreadableConfig = (input: GitVcsDriver.ExecuteGitInput) =>
+  // Git writes the common folder the same way in both outputs. The failed status still holds its turn
+  // in `execute`, so this takes none: it could wait for one forever.
+  const isOwnConfig = ({ operation, cwd, env, args }: GitVcsDriver.ExecuteGitInput, file: string) =>
+    executeRetryingUnreadableConfig({
+      operation,
+      cwd,
+      ...(env === undefined ? {} : { env }),
+      args: [...args.slice(0, args.indexOf("status")), "rev-parse", "--git-common-dir"],
+      timeoutMs: 5_000,
+    }).pipe(
+      Effect.map(({ stdout }) => file === `${gitOutputLine(stdout)}/config`),
+      // Without an answer there is no proof, and the status reports its own failure.
+      Effect.orElseSucceed(() => false),
+    );
+
+  const executeRetryingUnreadableConfig = (
+    input: GitVcsDriver.ExecuteGitInput,
+  ): ReturnType<typeof executeRaw> =>
     executeRaw(input).pipe(
       Effect.filterOrFail(
         (result) => result.exitCode === 0,
@@ -2435,7 +2470,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...GIT_CLASH_RETRY,
         while: (error) =>
           error._tag === "FailedGitResult"
-            ? canStartAgain(input, error.result)
+            ? canStartAgain(input, error.result, isOwnConfig)
             : // Reading the hooks failed (hookLimits), so Git was never started.
               error.reason === "config_unreadable",
       }),
