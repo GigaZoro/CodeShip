@@ -4642,6 +4642,7 @@ it.effect(
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
       const threadId = yield* createStartedThread("settle-only-fail", "/tmp/worktree-settle-only");
       const [held] = yield* agentSend(threadId, "settle-only-held", true);
       yield* orchestrator.dispatch({
@@ -4674,9 +4675,16 @@ it.effect(
           retryable: false,
         },
       });
-      // Allow handleRunUpdate to settle without running RepoCapWakeQueue at all.
-      yield* Effect.yieldNow;
-      yield* Effect.yieldNow;
+      // The reaction to the failure takes the send over; no RepoCapWakeQueue runs here.
+      yield* sink.stream({ threadId, eventType: "run.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === held?.id &&
+            event.payload.queueHeldByFailure === r1.id,
+        ),
+        Stream.runHead,
+      );
 
       const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
       assert.equal(after?.status, "queued");
