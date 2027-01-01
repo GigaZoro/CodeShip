@@ -15904,6 +15904,8 @@ const catalog: MessageCatalog = {
   skipped: "пропущено",
   Skipped: "Пропущено",
   "Skipped {cookies}": "Пропущено: {cookies}",
+  "Skipped {time}: {machine} found no work":
+    "Пропущено {time}: на {machine} перевірка не виявила роботи",
   "Skipped {time}: {machine} ran it": "Пропущено {time}: запустив {machine}",
   "Skipped {time}: {machine} runs another version of T3.CodeShip. Update both machines.":
     "Пропущено {time}: на {machine} працює інша версія T3.CodeShip. Оновіть обидва комп’ютери.",

@@ -9276,10 +9276,12 @@ describe("OrchestratorMcpService provider resolution", () => {
     it.effect.each([
       { name: "never run", task: {}, runStatus: undefined, outcome: null },
       {
-        name: "still running",
+        // The launch of its chat is still on its way, so nothing proves a run yet.
+        name: "marked running, its chat not started yet",
         task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "running" },
         runStatus: undefined,
         outcome: "working",
+        starting: true,
       },
       {
         name: "failed to start",
@@ -9552,6 +9554,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               : {
                   at: "2026-10-05T01:00:00.000Z",
                   outcome,
+                  ...("starting" in row ? { starting: true } : {}),
                   ...("stopRequested" in row ? { stopped: true } : {}),
                   ...("occurrence" in row ? { occurrence: row.occurrence } : {}),
                   ...("routedModel" in row

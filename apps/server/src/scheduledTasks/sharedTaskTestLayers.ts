@@ -52,7 +52,7 @@ const layerNoPeersRan = Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({
     Effect.succeed({
       ranOn: null,
       working: false,
-      checking: false,
+      startedOn: null,
       noWork: null,
       liveRunsElsewhere: [],
       unchecked: [],

@@ -84,8 +84,11 @@ export interface PeerCheckResult {
   readonly ranOn: EnvironmentId | null;
   /** `ranOn` is still running it, so its run may yet fail. */
   readonly working: boolean;
-  /** What `ranOn` still works on is its run condition, so it has not started a run yet. */
-  readonly checking: boolean;
+  /**
+   * The first machine known to have started a run of it; null: none, such as while `ranOn` still
+   * runs its run condition. Only `ranOn` says which machine to leave the occurrence to.
+   */
+  readonly startedOn: EnvironmentId | null;
   /** `ranOn` skipped it because its run condition found no work, and why. */
   readonly noWork: { readonly reason: string | null } | null;
   /**
@@ -127,7 +130,9 @@ interface PeerAnswer {
   readonly reason: string | null;
   /** It answered on another claim protocol or with a verified application version mismatch. */
   readonly otherVersion: boolean;
-  readonly has: "checking" | "working" | "completed" | null;
+  readonly has: "working" | "completed" | null;
+  /** It started a run of it. One that only checks for work, or starts its chat, has it without one. */
+  readonly started: boolean;
   readonly noWork: PeerCheckResult["noWork"];
   readonly liveRuns: number;
 }
@@ -278,7 +283,7 @@ const make = Effect.gen(function* () {
         return {
           ranOn: null,
           working: false,
-          checking: false,
+          startedOn: null,
           noWork: null,
           liveRunsElsewhere: [],
           unchecked: [],
@@ -298,6 +303,7 @@ const make = Effect.gen(function* () {
           reason,
           otherVersion,
           has: null,
+          started: false,
           noWork: null,
           liveRuns: 0,
         });
@@ -446,44 +452,47 @@ const make = Effect.gen(function* () {
               : 0)) - (task.heldRuns ?? 0);
         const answered = (
           has: PeerAnswer["has"],
+          started: boolean,
           noWork: PeerAnswer["noWork"] = null,
         ): PeerAnswer => ({
           environmentId,
           reason: null,
           otherVersion,
           has,
+          started,
           noWork,
           liveRuns,
         });
-        if (task.checkingSince !== undefined && counts(task.checkingFor, task.checkingSince)) {
-          return answered("checking");
-        }
+        // What became of the occurrence comes first: a check beside it may be the next one's.
         if (
           task.lastSkipped !== undefined &&
           counts(task.lastSkipped.occurrence, task.lastSkipped.at)
         ) {
-          return answered("completed", { reason: task.lastSkipped.reason });
+          return answered("completed", false, { reason: task.lastSkipped.reason });
         }
         // A run someone stopped on purpose is settled, so it counts as finished.
-        return answered(
-          task.lastRun === null ||
-            !counts(task.lastRun.occurrence, task.lastRun.at) ||
-            (task.lastRun.outcome === "failed" && task.lastRun.stopped !== true)
-            ? null
-            : task.lastRun.outcome === "working"
-              ? "working"
-              : "completed",
-        );
+        if (
+          task.lastRun !== null &&
+          counts(task.lastRun.occurrence, task.lastRun.at) &&
+          (task.lastRun.outcome !== "failed" || task.lastRun.stopped === true)
+        ) {
+          return answered(
+            task.lastRun.outcome === "working" ? "working" : "completed",
+            task.lastRun.starting !== true,
+          );
+        }
+        const checking =
+          task.checkingSince !== undefined && counts(task.checkingFor, task.checkingSince);
+        return answered(checking ? "working" : null, false);
       });
       const answers = yield* Effect.forEach(input.peers, askOne, { concurrency: "unbounded" });
       const holder =
         answers.find((answer) => answer.has === "completed") ??
-        answers.find((answer) => answer.has === "working") ??
-        answers.find((answer) => answer.has === "checking");
+        answers.find((answer) => answer.has === "working");
       return {
         ranOn: holder?.environmentId ?? null,
-        working: holder?.has === "working" || holder?.has === "checking",
-        checking: holder?.has === "checking",
+        working: holder?.has === "working",
+        startedOn: answers.find((answer) => answer.started)?.environmentId ?? null,
         noWork: holder?.noWork ?? null,
         liveRunsElsewhere: answers.flatMap(({ environmentId, liveRuns }) =>
           liveRuns > 0 ? [{ environmentId, liveRuns }] : [],

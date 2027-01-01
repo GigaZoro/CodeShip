@@ -9,6 +9,7 @@ import {
   type ScheduledTaskRunCheck,
   ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
+import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -1228,7 +1229,7 @@ const oneMachineShared = (machineOrder: string[] | null) => ({
 const FINISHED_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   ranOn: OTHER as never,
   working: false,
-  checking: false,
+  startedOn: OTHER as never,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: [],
@@ -1236,16 +1237,17 @@ const FINISHED_THERE: SharedTaskPeerCheck.PeerCheckResult = {
 };
 const NO_WORK_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   ...FINISHED_THERE,
+  startedOn: null,
   noWork: { reason: "No open pull requests" },
 };
 const WORKING_THERE: SharedTaskPeerCheck.PeerCheckResult = { ...FINISHED_THERE, working: true };
-/** The machine is still running the occurrence's run condition, so no run of it exists yet. */
-const CHECKING_THERE: SharedTaskPeerCheck.PeerCheckResult = { ...WORKING_THERE, checking: true };
+/** The machine still runs the occurrence's run condition, or starts its chat: no run exists yet. */
+const STARTING_THERE: SharedTaskPeerCheck.PeerCheckResult = { ...WORKING_THERE, startedOn: null };
 /** The asked machines have no run of the occurrence; a failed one counts as none. */
 const NO_RUN_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   ranOn: null,
   working: false,
-  checking: false,
+  startedOn: null,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: [],
@@ -1254,7 +1256,7 @@ const NO_RUN_THERE: SharedTaskPeerCheck.PeerCheckResult = {
 const SILENT_THERE: SharedTaskPeerCheck.PeerCheckResult = {
   ranOn: null,
   working: false,
-  checking: false,
+  startedOn: null,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: [{ environmentId: OTHER as never, reason: "It did not answer in time." }],
@@ -1287,7 +1289,7 @@ const askedOnly = (
   return {
     ...(answer.ranOn === null || isAsked(answer.ranOn)
       ? answer
-      : { ...answer, ranOn: null, working: false, checking: false, noWork: null }),
+      : { ...answer, ranOn: null, working: false, startedOn: null, noWork: null }),
     liveRunsElsewhere: answer.liveRunsElsewhere.filter((peer) => isAsked(peer.environmentId)),
     unchecked: answer.unchecked.filter((peer) => isAsked(peer.environmentId)),
     otherVersion: answer.otherVersion.filter(isAsked),
@@ -1537,17 +1539,18 @@ it.effect("a later machine waits its turn, then skips an occurrence an earlier m
 );
 
 it.effect.each([
-  { name: "has it", peers: FINISHED_THERE, checks: 0, check: null },
+  { name: "has it", peers: FINISHED_THERE, checks: 0, outcome: "ran", check: null },
   {
     name: "skipped it for no work",
     peers: NO_WORK_THERE,
     checks: 0,
+    outcome: "no_work",
     check: { outcome: "skip", failure: null, exitCode: null, detail: "No open pull requests" },
   },
-  { name: "does not have it", peers: NO_RUN_THERE, checks: 1, check: null },
+  { name: "does not have it", peers: NO_RUN_THERE, checks: 1, outcome: undefined, check: null },
 ])(
   "a later machine runs its own check only when an earlier machine $name",
-  ({ peers, checks, check }) =>
+  ({ peers, checks, outcome, check }) =>
     Effect.gen(function* () {
       const ran = yield* Ref.make(0);
       yield* runScenario(
@@ -1571,6 +1574,8 @@ it.effect.each([
             } else {
               yield* Queue.take(scenario.launches);
             }
+            const decision = (yield* taskOf(scenario.service))?.lastOneMachineDecision;
+            expect(decision?.outcome).toBe(outcome);
             expect(yield* Ref.get(ran)).toBe(checks);
           }),
         { type: "interval", everyMs: HOUR_MS },
@@ -1911,7 +1916,7 @@ const MIDDLE = "environment-middle";
 const unreachable = (...environmentIds: string[]): SharedTaskPeerCheck.PeerCheckResult => ({
   ranOn: null,
   working: false,
-  checking: false,
+  startedOn: null,
   noWork: null,
   liveRunsElsewhere: [],
   unchecked: environmentIds.map((environmentId) => ({
@@ -3423,9 +3428,7 @@ it.effect.each([
               scheduledFor: iso(due),
             },
           ]);
-          expect(
-            (yield* taskOf(scenario.service))?.lastOneMachineDecision?.outcomeUnknown,
-          ).toBeUndefined();
+          expect((yield* taskOf(scenario.service))?.lastOneMachineDecision?.outcome).toBe("ran");
           // The next slot waits its own turn before asking.
           yield* scenario.tick(due + 10 * MINUTE_MS + 6_000);
           yield* scenario.settled;
@@ -3443,8 +3446,8 @@ it.effect.each([
   { name: "was off once its claim was found", answers: [SILENT_THERE] },
   { name: "claimed it and never started a run", answers: [NO_RUN_THERE] },
   {
-    name: "was still running its check when it stopped answering",
-    answers: [CHECKING_THERE, SILENT_THERE],
+    name: "was still checking, or starting its chat, when it stopped answering",
+    answers: [STARTING_THERE, SILENT_THERE],
   },
 ])(
   "an occurrence whose holder $name has an unknown outcome, and runs nowhere else",
@@ -3466,7 +3469,7 @@ it.effect.each([
           for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
           expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
             ranOn: OTHER,
-            outcomeUnknown: true,
+            outcome: "unknown",
           });
           // The next slot is due, so it gives this one up.
           yield* fireWhenDue(scenario);
@@ -3504,7 +3507,7 @@ it.effect("the outcome stays unknown while a nearer machine may take the occurre
       expect(yield* Ref.get(scenario.peerCalls)).toHaveLength(2);
       expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
         ranOn: OTHER,
-        outcomeUnknown: true,
+        outcome: "unknown",
       });
     }),
   ),
@@ -3521,15 +3524,140 @@ it.effect("a holder seen running after its claim was found ran the occurrence", 
         yield* fireWhenDue(scenario);
         const decision = Effect.map(
           taskOf(scenario.service),
-          (task) => task?.lastOneMachineDecision?.outcomeUnknown,
+          (task) => task?.lastOneMachineDecision?.outcome,
         );
-        expect(yield* decision).toBe(true);
+        expect(yield* decision).toBe("unknown");
         for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
-        expect(yield* decision).toBeUndefined();
+        expect(yield* decision).toBe("ran");
         const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
         expect(runs).toMatchObject([{ skipReason: "ran_elsewhere", ranOn: OTHER }]);
       }),
     { type: "interval", everyMs: 10 * MINUTE_MS },
+  ),
+);
+
+it.effect("a holder seen running before a restart here still ran the occurrence", () =>
+  runScenario(
+    [OTHER, HERE_ENVIRONMENT_ID],
+    [WORKING_THERE, SILENT_THERE],
+    (scenario) =>
+      Effect.gen(function* () {
+        yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
+        // Its turn, then the run it sees.
+        yield* fireWhenDue(scenario);
+        yield* fireWhenDue(scenario);
+        // A restart forgets the watch: `next_run_at` is a time no wait of this process set.
+        const checkAt = Date.parse((yield* nextRunAtOf(scenario.sql))!) + 1;
+        yield* scenario.sql`UPDATE scheduled_tasks SET next_run_at = ${iso(checkAt)}`;
+        // Its turn again, the silence, then the next slot's due time.
+        for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
+        expect(yield* Ref.get(scenario.peerCalls)).toHaveLength(2);
+        const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+        expect(runs).toMatchObject([
+          { skipReason: "ran_elsewhere", ranOn: OTHER, scheduledFor: iso(NOW + 10 * MINUTE_MS) },
+        ]);
+      }),
+    { type: "interval", everyMs: 10 * MINUTE_MS },
+  ),
+);
+
+// A machine back late sees the old occurrence's run after the next one was due already.
+it.effect("a run seen late for one occurrence proves nothing about the next one", () =>
+  runScenario(
+    [OTHER, HERE_ENVIRONMENT_ID],
+    [WORKING_THERE, SILENT_THERE],
+    (scenario) =>
+      Effect.gen(function* () {
+        yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
+        const due = NOW + 10 * MINUTE_MS;
+        yield* scenario.tick(NOW);
+        yield* scenario.sleepUntil(due + 11 * MINUTE_MS);
+        yield* scenario.settled;
+        const skips = Effect.map(scenario.service.listRuns({ id: SHARED_TASK_ID }), ({ runs }) =>
+          runs.map((run) => [run.scheduledFor, run.skipReason]),
+        );
+        const late = [iso(due), "ran_elsewhere"];
+        for (let step = 0; step < 8 && (yield* skips).length < 2; step++) {
+          // Its checks of the old occurrence are due at once: the next one was due already.
+          const checkAt = Date.parse((yield* nextRunAtOf(scenario.sql))!) + 1_000;
+          yield* scenario.tick(Math.max(checkAt, yield* Clock.currentTimeMillis));
+          yield* scenario.settled;
+        }
+        expect(yield* skips).toEqual([[iso(due + 10 * MINUTE_MS), "outcome_unknown"], late]);
+      }),
+    { type: "interval", everyMs: 10 * MINUTE_MS },
+  ),
+);
+
+it.effect("a run seen on a later machine is credited there, while the first one is watched", () =>
+  runScenario(
+    [MIDDLE, OTHER, HERE_ENVIRONMENT_ID],
+    [{ ...WORKING_THERE, ranOn: MIDDLE as never }, unreachable(MIDDLE, OTHER)],
+    (scenario) =>
+      Effect.gen(function* () {
+        for (let step = 0; step < 4; step++) yield* fireWhenDue(scenario);
+        expect((yield* taskOf(scenario.service))?.lastOneMachineDecision).toMatchObject({
+          ranOn: OTHER,
+          outcome: "ran",
+        });
+        const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+        expect(runs).toMatchObject([{ skipReason: "ran_elsewhere", ranOn: OTHER }]);
+      }),
+    { type: "interval", everyMs: 10 * MINUTE_MS },
+  ),
+);
+
+it.effect("the machine watched may hand the occurrence on, whoever else was seen running it", () =>
+  runScenario(
+    [MIDDLE, OTHER, HERE_ENVIRONMENT_ID],
+    // The middle one then offers it, and the other one goes quiet.
+    [{ ...WORKING_THERE, ranOn: MIDDLE as never }, SILENT_THERE],
+    (scenario) =>
+      Effect.gen(function* () {
+        yield* Ref.set(
+          scenario.peerCopies,
+          new Map([
+            [MIDDLE, MIDDLE],
+            [OTHER, UNREACHABLE],
+          ]),
+        );
+        yield* Ref.set(scenario.failed, new Set([MIDDLE]));
+        // Its turn, the run it sees, then the place it leaves to the other one.
+        for (let step = 0; step < 3; step++) yield* fireWhenDue(scenario);
+        expect(yield* Queue.size(scenario.launches)).toBe(0);
+        yield* scenario.tick(Date.parse((yield* nextRunAtOf(scenario.sql))!) + 1_000);
+        yield* Queue.take(scenario.launches);
+        expect((yield* Ref.get(scenario.peerCopies)).get(MIDDLE)).toBe(HERE_ENVIRONMENT_ID);
+      }),
+  ),
+);
+
+// An older version rewrites the decision without knowing its outcome column.
+it.effect("a decision an older version wrote carries no outcome from the one before it", () =>
+  runScenario([OTHER, HERE_ENVIRONMENT_ID], [NO_WORK_THERE, FINISHED_THERE], (scenario) =>
+    Effect.gen(function* () {
+      const decision = Effect.map(
+        taskOf(scenario.service),
+        (task) => task?.lastOneMachineDecision ?? null,
+      );
+      yield* fireWhenDue(scenario);
+      yield* fireWhenDue(scenario);
+      expect(yield* decision).toMatchObject({ ranOn: OTHER, outcome: "no_work" });
+      const decidedAt = iso(DUE + 30 * MINUTE_MS);
+      yield* scenario.sql`
+        INSERT INTO scheduled_task_one_machine_decision
+          (task_id, decided_at, ran_on, unchecked_json, unconfirmed, other_version)
+        VALUES (${SHARED_TASK_ID}, ${decidedAt}, ${OTHER}, '[]', 0, 0)
+        ON CONFLICT (task_id) DO UPDATE SET
+          decided_at = excluded.decided_at, ran_on = excluded.ran_on,
+          unchecked_json = excluded.unchecked_json, unconfirmed = excluded.unconfirmed,
+          other_version = excluded.other_version
+      `;
+      expect(yield* decision).toEqual({ at: decidedAt, ranOn: OTHER, unchecked: [] });
+      yield* fireWhenDue(scenario);
+      yield* fireWhenDue(scenario);
+      expect(yield* decision).toMatchObject({ ranOn: OTHER, outcome: "ran" });
+    }),
   ),
 );
 

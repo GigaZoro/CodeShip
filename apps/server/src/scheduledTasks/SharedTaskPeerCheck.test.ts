@@ -220,6 +220,7 @@ it.effect.each([
     fields: { checkingSince: "2026-09-09T12:00:00.000Z" },
     ranOn: PEER,
     working: true,
+    unstarted: true,
   },
   {
     name: "checking since before the window",
@@ -238,13 +239,13 @@ it.effect.each([
   { name: "never run", lastRun: null, ranOn: null, working: false },
 ])(
   "a peer that names no occurrence: its last run $name",
-  ({ lastRun, fields, ranOn, working, noWork, liveRuns }) =>
+  ({ lastRun, fields, ranOn, working, unstarted, noWork, liveRuns }) =>
     check({ answer: peerTask(lastRun, fields) }).pipe(
       Effect.map((result) => {
         expect(result.ranOn).toBe(ranOn);
         expect(result.working).toBe(working);
-        // A check in progress is no run yet, though it holds the occurrence like one.
-        expect(result.checking).toBe(working && fields !== undefined && "checkingSince" in fields);
+        // A check, or a start still on its way, holds the occurrence like a run but is none yet.
+        expect(result.startedOn).toBe(unstarted === true || noWork != null ? null : ranOn);
         expect(result.noWork).toEqual(noWork ?? null);
         expect(result.liveRunsElsewhere).toEqual(
           liveRuns === undefined ? [] : [{ environmentId: PEER, liveRuns }],
@@ -257,6 +258,8 @@ it.effect.each([
 // A machine that took over the 11:00 occurrence late starts its run inside 12:00's window.
 const PREVIOUS = "2026-09-09T11:00:00.000Z";
 const LATE = "2026-09-09T11:50:00.000Z";
+const NEXT = "2026-09-09T12:30:00.000Z";
+const CHECKING_NEXT = { checkingSince: NEXT, checkingFor: NEXT };
 
 it.effect.each([
   {
@@ -401,22 +404,80 @@ it.effect.each([
     fields: { checkingSince: OCCURRENCE, checkingFor: OCCURRENCE },
     ranOn: PEER,
     working: true,
+    unstarted: true,
+  },
+  {
+    name: "a run of this occurrence whose chat has not started",
+    lastRun: { at: OCCURRENCE, outcome: "working", occurrence: OCCURRENCE, starting: true },
+    ranOn: PEER,
+    working: true,
+    unstarted: true,
+  },
+  // What already became of the occurrence wins over a check reported beside it, which may be the
+  // next occurrence's.
+  {
+    name: "a no-work skip of this occurrence, beside a check for the next one",
+    lastRun: EARLIER_RUN,
+    fields: {
+      lastSkipped: { at: OCCURRENCE, reason: null, occurrence: OCCURRENCE },
+      ...CHECKING_NEXT,
+    },
+    ranOn: PEER,
+    working: false,
+    noWork: { reason: null },
+  },
+  {
+    name: "a finished run of this occurrence, beside a check for the next one",
+    lastRun: { at: OCCURRENCE, outcome: "completed", occurrence: OCCURRENCE },
+    fields: CHECKING_NEXT,
+    ranOn: PEER,
+    working: false,
+  },
+  {
+    name: "a run of this occurrence, beside a check for the next one",
+    lastRun: { at: OCCURRENCE, outcome: "working", occurrence: OCCURRENCE },
+    fields: CHECKING_NEXT,
+    ranOn: PEER,
+    working: true,
+  },
+  {
+    name: "a failed run of this occurrence, beside a check for the next one",
+    lastRun: { at: OCCURRENCE, outcome: "failed", occurrence: OCCURRENCE },
+    fields: CHECKING_NEXT,
+    ranOn: PEER,
+    working: true,
+    unstarted: true,
   },
 ])(
   "a peer that names occurrences: $name",
-  ({ lastRun, fields, ranOn, working, noWork, liveRuns }) =>
+  ({ lastRun, fields, ranOn, working, unstarted, noWork, liveRuns }) =>
     check({ answer: peerTask(lastRun, fields) }).pipe(
       Effect.map((result) => {
         expect(result.ranOn).toBe(ranOn);
         expect(result.working).toBe(working);
-        // A check in progress is no run yet, though it holds the occurrence like one.
-        expect(result.checking).toBe(working && fields !== undefined && "checkingSince" in fields);
+        // A check, or a start still on its way, holds the occurrence like a run but is none yet.
+        expect(result.startedOn).toBe(unstarted === true || noWork != null ? null : ranOn);
         expect(result.noWork).toEqual(noWork ?? null);
         expect(result.liveRunsElsewhere).toEqual(
           liveRuns === undefined ? [] : [{ environmentId: PEER, liveRuns }],
         );
       }),
     ),
+);
+
+// Which machine to watch decides who may take over from it, so it follows the order alone.
+it.effect("the first machine in the order that has it is watched, though a later one runs it", () =>
+  check({
+    peers: [PEER_B, PEER],
+    answer: ({ environmentId }) =>
+      environmentId === PEER
+        ? peerTask({ at: OCCURRENCE, outcome: "working", occurrence: OCCURRENCE })()
+        : peerTask(EARLIER_RUN, { checkingSince: OCCURRENCE, checkingFor: OCCURRENCE })(),
+  }).pipe(
+    Effect.map((result) =>
+      expect(result).toMatchObject({ ranOn: PEER_B, working: true, startedOn: PEER }),
+    ),
+  ),
 );
 
 // Each machine reads a fixed time's offset-free occurrence in its own zone.

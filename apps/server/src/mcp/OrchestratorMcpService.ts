@@ -3655,7 +3655,10 @@ const make = Effect.gen(function* () {
         ? {}
         : { occurrence: scheduledFor === null ? null : occurrenceOf(task, scheduledFor) }),
     };
-    if (task.lastRunStatus === "running") return { ...occurrence, outcome: "working" as const };
+    // Marked before its chat is launched, which may still fail.
+    if (task.lastRunStatus === "running") {
+      return { ...occurrence, outcome: "working" as const, starting: true as const };
+    }
     if (task.lastRunStatus === "failed") return { ...occurrence, outcome: "failed" as const };
     const threadId = task.lastRunThreadId;
     const records =

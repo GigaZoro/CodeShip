@@ -4,6 +4,7 @@ import {
   CommandId,
   EnvironmentId,
   ForwardCompatibleArray,
+  ForwardCompatibleOptional,
   IsoDateTime,
   NonNegativeInt,
   ProjectId,
@@ -683,8 +684,12 @@ export const ScheduledTaskOneMachineDecision = Schema.Struct({
   unconfirmed: Schema.optional(Schema.Boolean),
   /** This one skipped it: `ranOn` follows another claim protocol, so the two can't agree who runs it. */
   otherVersion: Schema.optional(Schema.Boolean),
-  /** This one left it to `ranOn`, which took it and has not been seen running it. */
-  outcomeUnknown: Schema.optional(Schema.Boolean),
+  /**
+   * What this one knows `ranOn` did with it: `ran` once it was seen running it, `no_work` when its
+   * check found none, `unknown` when it took it and was not seen running it. Absent: this one ran
+   * it, skipped it for `unconfirmed` or `otherVersion`, or an older version recorded it.
+   */
+  outcome: ForwardCompatibleOptional(Schema.Literals(["ran", "no_work", "unknown"])),
 });
 export type ScheduledTaskOneMachineDecision = typeof ScheduledTaskOneMachineDecision.Type;
 

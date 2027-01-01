@@ -3,7 +3,11 @@ import { TaskHealth } from "./ScheduledTaskHealth";
 import { CirclePlayIcon, PauseIcon } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { Skeleton } from "../ui/skeleton";
-import { scheduledTaskRowStatus, type ScheduledTaskRowStatus } from "./scheduledTasksTable.logic";
+import {
+  lastOneMachineDecisionLabel,
+  scheduledTaskRowStatus,
+  type ScheduledTaskRowStatus,
+} from "./scheduledTasksTable.logic";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ArrowRightLeftIcon,
@@ -218,37 +222,6 @@ function copyWarnings(view: SharedTaskView, environmentId: EnvironmentId, task: 
         ]
       : []),
   ];
-}
-
-function lastOneMachineDecisionLabel(
-  view: SharedTaskView,
-  environmentId: EnvironmentId,
-  task: ScheduledTask,
-) {
-  const decision = view.oneMachine ? task.lastOneMachineDecision : null;
-  if (!decision) return null;
-  const time = new Date(decision.at).toLocaleString(getFormattingLocale());
-  if (decision.unconfirmed === true) {
-    return t("Skipped {time}: too few machines answered to confirm it", { time });
-  }
-  if (decision.otherVersion === true && decision.ranOn !== null) {
-    return t(
-      "Skipped {time}: {machine} runs another version of T3.CodeShip. Update both machines.",
-      {
-        time,
-        machine: view.labelOf(decision.ranOn),
-      },
-    );
-  }
-  if (decision.outcomeUnknown === true && decision.ranOn !== null) {
-    return t("Skipped {time}: {machine} took it, but was not seen running it", {
-      time,
-      machine: view.labelOf(decision.ranOn),
-    });
-  }
-  return decision.ranOn === null
-    ? t("{machine} ran it last, at {time}", { machine: view.labelOf(environmentId), time })
-    : t("Skipped {time}: {machine} ran it", { time, machine: view.labelOf(decision.ranOn) });
 }
 
 /** How the task is shared; warnings stay on the row, where they show without hovering. */

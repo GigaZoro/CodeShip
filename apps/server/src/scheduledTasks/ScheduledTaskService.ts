@@ -765,7 +765,7 @@ interface ScheduledTaskRow {
   readonly decision_unchecked_json?: string | null;
   readonly decision_unconfirmed?: number | null;
   readonly decision_other_version?: number | null;
-  readonly decision_outcome_unknown?: number | null;
+  readonly decision_outcome?: string | null;
   /** From scheduled_task_catch_up: null when the task keeps the default. */
   readonly catch_up_missed_run?: number | null;
   /** From scheduled_task_run_conditions: null when the task has none. */
@@ -1073,8 +1073,6 @@ const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 interface OneMachineWatch {
   /** The machine that holds the occurrence. */
   readonly environmentId: EnvironmentId;
-  /** It was seen running the occurrence. A claim or a running check alone proves no run. */
-  readonly started: boolean;
   /** Its run ended unfinished, and this machine waits for nearer machines to take over. */
   readonly ended: boolean;
 }
@@ -1268,7 +1266,7 @@ const decodeRow = Effect.fnUntraced(
               unchecked: yield* decodeUncheckedJson(row.decision_unchecked_json),
               ...(row.decision_unconfirmed === 1 ? { unconfirmed: true } : {}),
               ...(row.decision_other_version === 1 ? { otherVersion: true } : {}),
-              ...(row.decision_outcome_unknown === 1 ? { outcomeUnknown: true } : {}),
+              ...(row.decision_outcome == null ? {} : { outcome: row.decision_outcome }),
             };
     return yield* decodeTask({
       id: row.task_id,
@@ -1630,8 +1628,12 @@ export const layer = Layer.effect(
     if (!decisionColumns.includes("other_version")) {
       yield* sql`ALTER TABLE scheduled_task_one_machine_decision ADD COLUMN other_version INTEGER NOT NULL DEFAULT 0`;
     }
-    if (!decisionColumns.includes("outcome_unknown")) {
-      yield* sql`ALTER TABLE scheduled_task_one_machine_decision ADD COLUMN outcome_unknown INTEGER NOT NULL DEFAULT 0`;
+    // Versions before these columns leave them as they were when they write a newer decision, so an
+    // outcome counts only while `outcome_at` is its decision's time.
+    for (const column of ["outcome", "outcome_at", "occurrence_at"]) {
+      if (!decisionColumns.includes(column)) {
+        yield* sql`ALTER TABLE scheduled_task_one_machine_decision ADD COLUMN ${sql(column)} TEXT`;
+      }
     }
     // Which machine holds an occurrence of a one-machine task. Every machine keeps a copy, so one
     // that cannot reach the holder still learns of it from the others.
@@ -2010,8 +2012,9 @@ export const layer = Layer.effect(
           WHERE od.task_id = scheduled_tasks.task_id) AS decision_unconfirmed,
         (SELECT other_version FROM scheduled_task_one_machine_decision od
           WHERE od.task_id = scheduled_tasks.task_id) AS decision_other_version,
-        (SELECT outcome_unknown FROM scheduled_task_one_machine_decision od
-          WHERE od.task_id = scheduled_tasks.task_id) AS decision_outcome_unknown,
+        (SELECT outcome FROM scheduled_task_one_machine_decision od
+          WHERE od.task_id = scheduled_tasks.task_id
+            AND od.outcome_at = od.decided_at) AS decision_outcome,
         (SELECT enabled FROM scheduled_task_catch_up c
           WHERE c.task_id = scheduled_tasks.task_id) AS catch_up_missed_run,
         (SELECT json_object('command', rc.command, 'timeoutSeconds', rc.timeout_seconds)
@@ -2153,8 +2156,9 @@ export const layer = Layer.effect(
           WHERE od.task_id = scheduled_tasks.task_id) AS decision_unconfirmed,
         (SELECT other_version FROM scheduled_task_one_machine_decision od
           WHERE od.task_id = scheduled_tasks.task_id) AS decision_other_version,
-        (SELECT outcome_unknown FROM scheduled_task_one_machine_decision od
-          WHERE od.task_id = scheduled_tasks.task_id) AS decision_outcome_unknown,
+        (SELECT outcome FROM scheduled_task_one_machine_decision od
+          WHERE od.task_id = scheduled_tasks.task_id
+            AND od.outcome_at = od.decided_at) AS decision_outcome,
         (SELECT enabled FROM scheduled_task_catch_up c
           WHERE c.task_id = scheduled_tasks.task_id) AS catch_up_missed_run,
         (SELECT json_object('command', rc.command, 'timeoutSeconds', rc.timeout_seconds)
@@ -5666,22 +5670,40 @@ export const layer = Layer.effect(
 
     const recordOneMachineDecision = (
       taskId: ScheduledTaskId,
+      occurrence: string,
       decision: ScheduledTaskOneMachineDecision,
     ) =>
       sql`
         INSERT INTO scheduled_task_one_machine_decision
-          (task_id, decided_at, ran_on, unchecked_json, unconfirmed, other_version, outcome_unknown)
+          (task_id, decided_at, ran_on, unchecked_json, unconfirmed, other_version,
+            outcome, outcome_at, occurrence_at)
         VALUES (${taskId}, ${decision.at}, ${decision.ranOn},
           ${JSON.stringify(decision.unchecked)}, ${decision.unconfirmed === true ? 1 : 0},
-          ${decision.otherVersion === true ? 1 : 0}, ${decision.outcomeUnknown === true ? 1 : 0})
+          ${decision.otherVersion === true ? 1 : 0},
+          ${decision.outcome ?? null}, ${decision.at}, ${occurrence})
         ON CONFLICT (task_id) DO UPDATE SET
           decided_at = excluded.decided_at,
           ran_on = excluded.ran_on,
           unchecked_json = excluded.unchecked_json,
           unconfirmed = excluded.unconfirmed,
           other_version = excluded.other_version,
-          outcome_unknown = excluded.outcome_unknown
+          outcome = excluded.outcome,
+          outcome_at = excluded.outcome_at,
+          occurrence_at = excluded.occurrence_at
       `;
+
+    /** The machine the last decision saw running this very occurrence. Stored, so a restart keeps it. */
+    const seenRunningOn = (taskId: ScheduledTaskId, occurrence: string) =>
+      sql<{ readonly ran_on: EnvironmentId }>`
+        SELECT ran_on FROM scheduled_task_one_machine_decision
+        WHERE task_id = ${taskId} AND occurrence_at = ${occurrence}
+          AND outcome = 'ran' AND outcome_at = decided_at
+      `.pipe(
+        Effect.map((rows) => rows[0]?.ran_on ?? null),
+        Effect.mapError((cause) =>
+          taskError("Could not read the one-machine decision.", { taskId, cause }),
+        ),
+      );
 
     // A takeover changes the holder's own copy first, so every other copy may trust it; that copy
     // agrees only while this machine offers the occurrence, once it left it to others, or once its
@@ -5892,6 +5914,9 @@ export const layer = Layer.effect(
         const occurrenceDueMs = resumed
           ? deferral.occurrenceDueMs
           : oneMachineOccurrenceMs(shared, DateTime.subtract(now, { milliseconds: nowMs - dueMs }));
+        // In the local zone of `now`, so a fixed time's next run keeps its local hour.
+        const occurrenceDue = DateTime.subtract(now, { milliseconds: nowMs - occurrenceDueMs });
+        const occurrence = iso(occurrenceDue);
         // Come back to this occurrence at `atMs` and ask again.
         const deferTo = Effect.fnUntraced(function* (
           atMs: number,
@@ -5899,11 +5924,6 @@ export const layer = Layer.effect(
           decision: ScheduledTaskOneMachineDecision | null,
         ) {
           const deferredTo = iso(DateTime.makeUnsafe(atMs));
-          // A machine that only holds the claim may have stopped before it started the run.
-          const recorded =
-            decision !== null && watching?.started === false
-              ? { ...decision, outcomeUnknown: true }
-              : decision;
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
@@ -5924,7 +5944,9 @@ export const layer = Layer.effect(
                     WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
                   `;
                 }
-                if (recorded !== null) yield* recordOneMachineDecision(task.id, recorded);
+                if (decision !== null) {
+                  yield* recordOneMachineDecision(task.id, occurrence, decision);
+                }
               }),
             )
             .pipe(
@@ -5949,9 +5971,6 @@ export const layer = Layer.effect(
           // Machines ahead may be catching up too, so a catch-up waits its turn from now.
           return yield* deferTo((catchUp ? nowMs : dueMs) + waitRank * graceMs, null, null);
         }
-        // In the local zone of `now`, so a fixed time's next run keeps its local hour.
-        const occurrenceDue = DateTime.subtract(now, { milliseconds: nowMs - occurrenceDueMs });
-        const occurrence = iso(occurrenceDue);
         // How claims and peers name it.
         const slot = occurrenceSlot(task.schedule, occurrenceDue);
         const following = nextRunAt(shared, occurrenceDue);
@@ -5978,7 +5997,9 @@ export const layer = Layer.effect(
                 WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
               `.pipe(
                 Effect.andThen(
-                  decision === null ? Effect.void : recordOneMachineDecision(task.id, decision),
+                  decision === null
+                    ? Effect.void
+                    : recordOneMachineDecision(task.id, occurrence, decision),
                 ),
               ),
             )
@@ -6014,12 +6035,13 @@ export const layer = Layer.effect(
           });
           yield* notifyChanged;
         });
+        const seen = yield* seenRunningOn(task.id, occurrence);
         // Still going when the next one is due: leave it to that machine and judge the next one now.
         // One never seen running may have run unseen, so it is neither called run nor run again.
         if (watched !== null && nowMs >= watchUntilMs) {
           return yield* skipOccurrence(
-            watched.started ? "ran_elsewhere" : "outcome_unknown",
-            watched.environmentId,
+            seen === null ? "outcome_unknown" : "ran_elsewhere",
+            seen ?? watched.environmentId,
             following,
             null,
           );
@@ -6037,8 +6059,18 @@ export const layer = Layer.effect(
               }),
             { discard: true },
           );
-        const seenRunning = (holder: EnvironmentId) =>
-          watched?.environmentId === holder && watched.started;
+        // A claim, or a check still running, is no proof that `holder` runs it. What was seen stands
+        // through silence, until another machine has the occurrence.
+        const leftTo = (
+          holder: EnvironmentId,
+          ranOn: EnvironmentId | null,
+          unchecked: ScheduledTaskOneMachineDecision["unchecked"],
+        ): ScheduledTaskOneMachineDecision => ({
+          at: iso(now),
+          ranOn: ranOn ?? holder,
+          unchecked,
+          outcome: ranOn === null ? "unknown" : "ran",
+        });
         const watch = (holder: OneMachineWatch, decision: ScheduledTaskOneMachineDecision) =>
           deferTo(Math.min(nowMs + graceMs, watchUntilMs), holder, decision);
         // Claims the occurrence, taking it from `replaces`, and runs it only when this machine may.
@@ -6061,12 +6093,8 @@ export const layer = Layer.effect(
           if (claim.holder !== null && claim.holder !== hereEnvironmentId) {
             // A machine already judged ended needs no second wait for the machines before this one.
             return yield* watch(
-              {
-                environmentId: claim.holder,
-                started: seenRunning(claim.holder),
-                ended: claim.holder === replaces,
-              },
-              { at: iso(now), ranOn: claim.holder, unchecked: claim.unchecked },
+              { environmentId: claim.holder, ended: claim.holder === replaces },
+              leftTo(claim.holder, seen === claim.holder ? seen : null, claim.unchecked),
             );
           }
           const decision: ScheduledTaskOneMachineDecision = {
@@ -6080,7 +6108,7 @@ export const layer = Layer.effect(
               unconfirmed: true,
             });
           }
-          yield* recordOneMachineDecision(task.id, decision).pipe(
+          yield* recordOneMachineDecision(task.id, occurrence, decision).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not record the one-machine decision", {
                 taskId: task.id,
@@ -6099,23 +6127,23 @@ export const layer = Layer.effect(
           occurrence: slot,
         });
         yield* logUnchecked(answer.unchecked);
-        const decision = {
-          at: iso(now),
-          ranOn: answer.ranOn ?? watched?.environmentId ?? null,
-          unchecked: answer.unchecked,
-        };
         if (answer.ranOn !== null) {
           // A run still going may yet fail or stop, so keep asking until it ends.
-          return answer.working
-            ? yield* watch(
-                {
-                  environmentId: answer.ranOn,
-                  started: !answer.checking || seenRunning(answer.ranOn),
-                  ended: false,
-                },
-                decision,
-              )
-            : yield* skipOccurrence("ran_elsewhere", answer.ranOn, next, decision, answer.noWork);
+          if (answer.working) {
+            const startedOn = answer.startedOn ?? (seen === answer.ranOn ? seen : null);
+            return yield* watch(
+              { environmentId: answer.ranOn, ended: false },
+              leftTo(answer.ranOn, startedOn, answer.unchecked),
+            );
+          }
+          const outcome = answer.noWork === null ? "ran" : "no_work";
+          return yield* skipOccurrence(
+            "ran_elsewhere",
+            answer.ranOn,
+            next,
+            { at: iso(now), ranOn: answer.ranOn, unchecked: answer.unchecked, outcome },
+            answer.noWork,
+          );
         }
         // Silence is not an ended run: a busy machine misses calls, and taking over then runs
         // the occurrence twice.
@@ -6123,15 +6151,16 @@ export const layer = Layer.effect(
           watched !== null &&
           answer.unchecked.some((peer) => peer.environmentId === watched.environmentId)
         ) {
-          return yield* watch(watched, decision);
+          return yield* watch(watched, leftTo(watched.environmentId, seen, answer.unchecked));
         }
         // A machine on another claim protocol may decide the occurrence is its own whatever this
         // one does, and an older one runs it outside the claims, so it is left to that machine.
         const otherVersion = plan.order.find((id) => answer.otherVersion.includes(id));
         if (otherVersion !== undefined) {
           return yield* skipOccurrence("other_version", otherVersion, next, {
-            ...decision,
+            at: iso(now),
             ranOn: otherVersion,
+            unchecked: answer.unchecked,
             otherVersion: true,
           });
         }
@@ -6146,7 +6175,7 @@ export const layer = Layer.effect(
             return yield* deferTo(
               Math.min(nowMs + between * graceMs, watchUntilMs),
               { ...watched, ended: true },
-              decision,
+              leftTo(watched.environmentId, seen, answer.unchecked),
             );
           }
         }
