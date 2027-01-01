@@ -303,8 +303,8 @@ import {
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
-  isUndeliveredMailboxSteer,
   PROVIDER_TURNED_OFF_FOR_PROJECT,
+  unsentCompletionDelivery,
 } from "./NotificationMailbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import {
@@ -3756,6 +3756,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return { thread, parentRun, runs, messages, subagents };
     });
 
+  /** What `unsentCompletionDelivery` reads about one wake, without the rest of a long thread. */
+  const getCompletionDeliveryRecords = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    parentRun: OrchestrationV2Run,
+    messageId: MessageId,
+  ) {
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageIds: [messageId],
+    });
+    const messageRunId = messages[0]?.runId;
+    if (messageRunId == null) return { messages, runs: [parentRun], providerTurns: [] };
+    const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+      runIds: [messageRunId],
+    });
+    const attemptId = runs[0]?.activeAttemptId;
+    const { providerTurns } = yield* projectionStore.getThreadRecords(threadId, ["providerTurns"], {
+      providerTurnAttemptIds: attemptId == null ? [] : [attemptId],
+    });
+    return { messages, runs: [parentRun, ...runs], providerTurns };
+  });
+
   const offerDelegatedCompletionDelivery =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId) {
@@ -3774,22 +3795,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         controls.thread.deletedAt !== null
       )
         return;
-      const messages = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
-        messageIds: [delivery.messageId],
-      });
-      const message = messages.messages[0];
-      if (message !== undefined) {
-        if (message.delegatedCompletion === undefined || message.runId === null) return;
-        const runs = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
-          runIds: [message.runId],
-        });
-        const run = runs.runs[0];
-        const turns = yield* projectionStore.getThreadRecords(threadId, ["providerTurns"], {
-          providerTurnAttemptIds: run?.activeAttemptId == null ? [] : [run.activeAttemptId],
-        });
-        if (!isUndeliveredMailboxSteer({ ...messages, ...runs, ...turns }, delivery.messageId))
-          return;
-      }
+      const records = yield* getCompletionDeliveryRecords(threadId, parentRun, delivery.messageId);
+      if (unsentCompletionDelivery(records, { parentRunId, ...delivery }) === undefined) return;
       const projection = yield* projectionStore.getThreadRecords(threadId, ["providerThreads"], {
         providerThreadIds: parentRun.providerThreadId === null ? [] : [parentRun.providerThreadId],
       });
@@ -3828,14 +3835,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const offerDelegatedCompletionDeliveries =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (threadId: ThreadId) {
-      const projection = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-      for (const run of projection.runs) {
-        if (
-          run.delegatedCompletion?.delivery !== undefined &&
-          run.delegatedCompletion.delivery !== null
-        ) {
-          yield* offerDelegatedCompletionDelivery(threadId, run.id);
-        }
+      const parentRunIds = yield* projectionStore.getRunIdsWithCompletionDelivery(threadId);
+      for (const runId of parentRunIds) {
+        yield* offerDelegatedCompletionDelivery(threadId, runId);
       }
     });
 
@@ -6313,7 +6315,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             threadId,
             messageId: message.id,
             cause,
-          }),
+          }).pipe(
+            Effect.andThen(
+              message.delegatedCompletion === undefined
+                ? Effect.void
+                : offerDelegatedCompletionDelivery(
+                    threadId,
+                    message.delegatedCompletion.parentRunId,
+                  ),
+            ),
+          ),
         ),
       );
     }
@@ -6425,19 +6436,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
         runIds: [command.parentRunId],
       });
-      const parentRun = runs.find((run) => run.id === command.parentRunId);
-      const cohort = parentRun?.delegatedCompletion;
-      const delivery = cohort?.delivery;
-      if (
-        parentRun === undefined ||
-        cohort?.disposition !== "open" ||
-        delivery == null ||
-        delivery.generation !== command.generation ||
-        delivery.messageId !== command.messageId ||
-        delivery.held?.reason === command.reason
-      ) {
-        return;
-      }
+      const loadedRun = runs[0];
+      if (loadedRun === undefined) return;
+      // The wake can have been sent since the refusal this command reports.
+      const unsent = unsentCompletionDelivery(
+        yield* getCompletionDeliveryRecords(command.threadId, loadedRun, command.messageId).pipe(
+          mapDispatchError(command),
+        ),
+        command,
+      );
+      if (unsent === undefined || unsent.delivery.held?.reason === command.reason) return;
+      const { parentRun, cohort, delivery } = unsent;
       yield* emit(
         events,
         command,
@@ -12382,26 +12391,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Delegated completion delivery must be a server-created queued message.",
         });
       }
-      const parentRun = projection.runs.find(
-        (candidate) => candidate.id === requestedCompletion.parentRunId,
-      );
-      const delivery = parentRun?.delegatedCompletion?.delivery;
-      if (
-        parentRun?.delegatedCompletion?.disposition !== "open" ||
-        delivery === null ||
-        delivery === undefined ||
-        delivery.generation !== requestedCompletion.generation ||
-        delivery.messageId !== command.messageId ||
-        (projection.messages.some((candidate) => candidate.id === command.messageId) &&
-          command.steerFollowUpOfRunId === undefined &&
-          !isUndeliveredMailboxSteer(projection, command.messageId))
-      ) {
+      const unsent = unsentCompletionDelivery(projection, {
+        parentRunId: requestedCompletion.parentRunId,
+        generation: requestedCompletion.generation,
+        messageId: command.messageId,
+        missedSteerRunId: command.steerFollowUpOfRunId,
+      });
+      if (unsent === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
           cause: "Delegated completion delivery is no longer dispatchable.",
         });
       }
+      const { parentRun, cohort, delivery } = unsent;
       if (delivery.held !== undefined) {
         const { generation, messageId, taskIds } = delivery;
         const released = yield* emit(
@@ -12410,7 +12413,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         )(
           delegatedCompletionUpdated(
             parentRun,
-            { ...parentRun.delegatedCompletion, delivery: { generation, messageId, taskIds } },
+            { ...cohort, delivery: { generation, messageId, taskIds } },
             yield* DateTime.now,
           ),
         );
@@ -24892,33 +24895,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    const acceptsMessage =
+      command.type === "message.dispatch" || command.type === "queued-message.promote-to-steer";
     // A refused wake backs off for minutes; a new model or an accepted message can end the refusal.
-    const unblockedThreadIds = new Set(
+    const wakeThreadIds = new Set(
       committed.storedEvents.flatMap(({ event }) =>
         event.type === "thread.model-selection-updated" ||
         event.type === "thread.provider-switched" ||
-        (event.type === "run.created" &&
-          command.type === "message.dispatch" &&
-          command.delegatedCompletion === undefined)
+        (acceptsMessage &&
+          event.type === "message.updated" &&
+          event.payload.role === "user" &&
+          event.payload.delegatedCompletion === undefined)
           ? [event.threadId]
           : [],
       ),
     );
-    yield* Effect.forEach(unblockedThreadIds, offerDelegatedCompletionDeliveries, {
-      discard: true,
-    }).pipe(mapDispatchError(command));
     if (
       command.type === "notification.delivery.accept" ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
-      ((command.type === "message.dispatch" ||
-        command.type === "queued-message.promote-to-steer") &&
+      (acceptsMessage &&
         committed.storedEvents.some(
           ({ event }) =>
             event.type === "subagent.updated" &&
             event.payload.completionDelivery?.state === "claimed",
         ))
     ) {
-      yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.threadId));
+      wakeThreadIds.add(command.threadId);
     }
     if (
       command.type === "delegated_task.wake-policy" ||
@@ -24926,8 +24928,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "delegated_task.command.complete" ||
       isUnobservedAcknowledgement(command)
     ) {
-      yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId));
+      wakeThreadIds.add(command.parentThreadId);
     }
+    yield* Effect.forEach(wakeThreadIds, offerDelegatedCompletionDeliveries, {
+      discard: true,
+    }).pipe(mapDispatchError(command));
 
     yield* admitDispatchedQueue(command, committed.storedEvents);
 

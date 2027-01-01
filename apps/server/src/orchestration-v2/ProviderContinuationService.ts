@@ -24,8 +24,8 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { hashUnit } from "./NetworkRecoveryPlan.ts";
 import { isNoOpRun, isPollWake, noOpStreakRunIds } from "./NoOpTurns.ts";
 import {
-  isUndeliveredMailboxSteer,
   PROVIDER_TURNED_OFF_FOR_PROJECT,
+  unsentCompletionDelivery,
 } from "./NotificationMailbox.ts";
 
 const SUSPENDED_FOR_EVENT = "Thread is waiting for an event after consecutive no-op turns.";
@@ -42,28 +42,6 @@ function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   return taskIds.length === 1
     ? `Delegated task ${taskList} reached a terminal state. Use task_status with taskId ${taskList} to read the result.`
     : `Delegated tasks ${taskList} reached terminal states. Use task_status with each taskId to read the results.`;
-}
-
-function currentDelegatedCompletionDelivery(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
-  completion: DelegatedCompletion,
-) {
-  const sourceRun = projection.runs.find((candidate) => candidate.id === completion.parentRunId);
-  const delivery = sourceRun?.delegatedCompletion?.delivery;
-  const alreadyDispatched = projection.messages.some(
-    (message) => message.id === completion.messageId,
-  );
-  if (
-    sourceRun?.delegatedCompletion?.disposition !== "open" ||
-    delivery === null ||
-    delivery === undefined ||
-    delivery.generation !== completion.generation ||
-    delivery.messageId !== completion.messageId ||
-    (alreadyDispatched && !isUndeliveredMailboxSteer(projection, completion.messageId))
-  ) {
-    return undefined;
-  }
-  return delivery;
 }
 
 /** A finished task's parent is waiting for it, so a refusal this old is a fault, not a race. */
@@ -133,9 +111,14 @@ export const layer = Layer.effectDiscard(
     ) {
       const heldForMs = (yield* Clock.currentTimeMillis) - Date.parse(hold.since);
       const since = (yield* monotonicMillis) - Math.max(0, heldForMs);
-      yield* Ref.update(refusals, (current) =>
-        current.has(key) ? current : new Map(current).set(key, { since, heldReason: hold.reason }),
-      );
+      yield* Ref.update(refusals, (current) => {
+        const refusal = current.get(key);
+        if (refusal?.heldReason !== undefined) return current;
+        return new Map(current).set(key, {
+          since: Math.min(since, refusal?.since ?? since),
+          heldReason: hold.reason,
+        });
+      });
     });
 
     const recordHold = Effect.fn("ProviderContinuationService.recordHold")(function* (input: {
@@ -164,6 +147,9 @@ export const layer = Layer.effectDiscard(
           parentRunId: completion.parentRunId,
           generation: completion.generation,
           messageId: completion.messageId,
+          ...(completion.missedSteerRunId === undefined
+            ? {}
+            : { missedSteerRunId: completion.missedSteerRunId }),
           since: DateTime.formatIso(DateTime.subtract(now, { milliseconds: input.refusedForMs })),
           reason: input.reason,
         });
@@ -334,14 +320,12 @@ export const layer = Layer.effectDiscard(
         }
         if (request.delegatedCompletion !== undefined) {
           const retryKey = delegatedCompletionRetryKey(request, request.delegatedCompletion);
-          const delivery = currentDelegatedCompletionDelivery(
-            projection,
-            request.delegatedCompletion,
-          );
-          if (delivery === undefined) {
+          const unsent = unsentCompletionDelivery(projection, request.delegatedCompletion);
+          if (unsent === undefined) {
             yield* forgetRefusals(retryKey);
             return;
           }
+          const { delivery, queuesBehindRunId } = unsent;
           if (delivery.held !== undefined) yield* resumeHold(retryKey, delivery.held);
           const commandId = yield* ids.allocate.command({
             fixtureName: "delegated-completion",
@@ -363,6 +347,9 @@ export const layer = Layer.effectDiscard(
                 generation: delivery.generation,
                 taskIds: delivery.taskIds,
               },
+              ...(queuesBehindRunId === undefined
+                ? {}
+                : { steerFollowUpOfRunId: queuesBehindRunId }),
             })
             .pipe(
               Effect.catchTags({

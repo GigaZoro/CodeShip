@@ -303,6 +303,10 @@ export function layerWithRegistry<Error>(
     readonly wrapEffectOutbox?: (
       outbox: EffectOutbox.EffectOutboxV2Shape,
     ) => EffectOutbox.EffectOutboxV2Shape;
+    /** Lets a test refuse or count what the effect and continuation workers dispatch. */
+    readonly wrapThreadDispatch?: (
+      dispatch: Orchestrator.OrchestratorV2["Service"]["dispatch"],
+    ) => ThreadManagementService.ThreadManagementService["Service"]["dispatch"];
     /** Lets a test fail the project reads of the workspace folders alone, not the orchestrator's. */
     readonly wrapWorkspaceFoldersProjectStore?: (
       store: ProjectStore.ProjectStoreV2["Service"],
@@ -641,7 +645,7 @@ export function layerWithRegistry<Error>(
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       return Layer.mock(ThreadManagementService.ThreadManagementService)({
-        dispatch: orchestrator.dispatch,
+        dispatch: options.wrapThreadDispatch?.(orchestrator.dispatch) ?? orchestrator.dispatch,
         getThreadRecords: orchestrator.getThreadRecords,
         getThreadProjection: orchestrator.getThreadProjection,
         deliverRunAbort: orchestrator.deliverRunAbort,
@@ -678,6 +682,7 @@ export function layerWithRegistry<Error>(
         layerRuntimeRequestServiceProvided,
         layerThreadTitleRegenerationTest,
         layerServerSettings,
+        layerContinuationRequests,
         layerThreadManagementProvided,
         layerStores,
         ProjectionMaintenance.layer.pipe(Layer.provide(layerDatabase)),

@@ -1,4 +1,9 @@
-import { CommandId, type RunId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  type ProviderThreadId,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -13,6 +18,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { recordMissedSteer } from "./StopDecisionEvidence.ts";
 
 import {
@@ -129,6 +135,39 @@ export const layerExecutor: Layer.Layer<
     const settings = yield* ServerSettings.ServerSettingsService;
     const restartResumeRequest = yield* RestartResumeRequest;
     const restartRunPreparation = yield* RestartRunPreparation;
+    const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    /**
+     * The continuation service alone retries, shows or drops a refused wake, so the outbox settles
+     * the steer instead of running a second retry loop.
+     */
+    const handOverRefusedWake = Effect.fnUntraced(function* <E>(refused: {
+      readonly threadId: ThreadId;
+      readonly providerThreadId: ProviderThreadId;
+      readonly completion: NonNullable<
+        ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+      >;
+      readonly cause: Cause.Cause<E>;
+    }) {
+      const { threadId, providerThreadId, completion, cause } = refused;
+      const { providerThreads } = yield* threads.getThreadRecords(threadId, ["providerThreads"], {
+        providerThreadIds: [providerThreadId],
+      });
+      const providerThread = providerThreads[0];
+      if (providerThread === undefined) return yield* Effect.failCause(cause);
+      yield* Effect.logWarning("orchestration-v2.effect-worker.steer-follow-up-refused", {
+        threadId,
+        messageId: completion.messageId,
+        cause,
+      });
+      yield* continuationRequests.offer({
+        threadId,
+        providerThreadId,
+        driver: providerThread.driver,
+        detail: null,
+        delivery: "message_text",
+        delegatedCompletion: completion,
+      });
+    });
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
@@ -410,74 +449,91 @@ export const layerExecutor: Layer.Layer<
                       ["messages", "runs"],
                       { messageIds: [effect.request.messageId] },
                     );
-                    const messageId = effect.request.messageId;
+                    const { messageId, providerThreadId } = effect.request;
                     const message = projection.messages.find((item) => item.id === messageId);
                     const run = projection.runs.find((item) => item.id === message?.runId);
                     if (message === undefined || run === undefined) return yield* error;
+                    const wake = message.delegatedCompletion;
                     // Notifications must be queued messages.
                     const queued =
-                      message.delegatedCompletion !== undefined ||
+                      wake !== undefined ||
                       message.notification !== undefined ||
                       error.steerDeclined === true;
                     // Reuse message ids and receipts so retries cannot duplicate messages or follow-ups.
-                    yield* threads
-                      .dispatch({
-                        type: "message.dispatch",
-                        commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
-                        threadId: effect.threadId,
-                        demandSourceRunId: run.id,
-                        messageId: message.id,
-                        ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),
-                        ...(effect.request.steerFollowUpAfterRunOrdinal !== undefined
-                          ? {
-                              steerFollowUpAfterRunOrdinal:
-                                effect.request.steerFollowUpAfterRunOrdinal,
-                            }
-                          : {}),
-                        text: message.text,
-                        ...(message.context ? { context: message.context } : {}),
-                        attachments: message.attachments,
-                        ...(error.steerDeclined && effect.request.modelSelection !== undefined
-                          ? { modelSelection: effect.request.modelSelection }
-                          : message.delegatedCompletion === undefined
-                            ? {}
-                            : { modelSelection: run.modelSelection }),
-                        dispatchMode: {
-                          type: queued ? "queue_after_active" : "start_immediately",
-                        },
-                        createdBy: message.createdBy,
-                        creationSource: message.creationSource,
-                        ...(message.delegatedCompletion === undefined
+                    const followUp = threads.dispatch({
+                      type: "message.dispatch",
+                      commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
+                      threadId: effect.threadId,
+                      demandSourceRunId: run.id,
+                      messageId: message.id,
+                      ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),
+                      ...(effect.request.steerFollowUpAfterRunOrdinal !== undefined
+                        ? {
+                            steerFollowUpAfterRunOrdinal:
+                              effect.request.steerFollowUpAfterRunOrdinal,
+                          }
+                        : {}),
+                      text: message.text,
+                      ...(message.context ? { context: message.context } : {}),
+                      attachments: message.attachments,
+                      ...(error.steerDeclined && effect.request.modelSelection !== undefined
+                        ? { modelSelection: effect.request.modelSelection }
+                        : wake === undefined
                           ? {}
-                          : { delegatedCompletion: message.delegatedCompletion }),
-                        ...(message.notification === undefined
-                          ? {}
-                          : { notification: message.notification }),
-                        ...(message.scheduledTaskId === undefined
-                          ? {}
-                          : { scheduledTaskId: message.scheduledTaskId }),
-                        ...(message.senderThreadId === undefined
-                          ? {}
-                          : { senderThreadId: message.senderThreadId }),
-                        ...(message.linkedSender === undefined
-                          ? {}
-                          : { linkedSender: message.linkedSender }),
-                      })
-                      .pipe(
-                        // A disabled instance cannot retry this completed turn; its result stands.
-                        Effect.catchTags({
-                          ThreadManagementProviderInstanceDisabledError: (disabledError) =>
-                            Effect.logInfo(
-                              "orchestration-v2.effect-worker.steer-follow-up-disabled",
-                              {
-                                threadId: effect.threadId,
-                                messageId: message.id,
-                                projectId: disabledError.projectId,
-                                instanceId: disabledError.instanceId,
+                          : { modelSelection: run.modelSelection }),
+                      dispatchMode: {
+                        type: queued ? "queue_after_active" : "start_immediately",
+                      },
+                      createdBy: message.createdBy,
+                      creationSource: message.creationSource,
+                      ...(wake === undefined ? {} : { delegatedCompletion: wake }),
+                      ...(message.notification === undefined
+                        ? {}
+                        : { notification: message.notification }),
+                      ...(message.scheduledTaskId === undefined
+                        ? {}
+                        : { scheduledTaskId: message.scheduledTaskId }),
+                      ...(message.senderThreadId === undefined
+                        ? {}
+                        : { senderThreadId: message.senderThreadId }),
+                      ...(message.linkedSender === undefined
+                        ? {}
+                        : { linkedSender: message.linkedSender }),
+                    });
+                    if (wake !== undefined) {
+                      return yield* followUp.pipe(
+                        Effect.catchCauseIf(
+                          (cause) => !Cause.hasInterruptsOnly(cause),
+                          (cause) =>
+                            handOverRefusedWake({
+                              threadId: effect.threadId,
+                              providerThreadId,
+                              completion: {
+                                parentRunId: wake.parentRunId,
+                                generation: wake.generation,
+                                messageId,
+                                missedSteerRunId: run.id,
                               },
-                            ),
-                        }),
+                              cause,
+                            }),
+                        ),
                       );
+                    }
+                    yield* followUp.pipe(
+                      // A disabled instance cannot retry this completed turn; its result stands.
+                      Effect.catchTags({
+                        ThreadManagementProviderInstanceDisabledError: (disabledError) =>
+                          Effect.logInfo(
+                            "orchestration-v2.effect-worker.steer-follow-up-disabled",
+                            {
+                              threadId: effect.threadId,
+                              messageId: message.id,
+                              projectId: disabledError.projectId,
+                              instanceId: disabledError.instanceId,
+                            },
+                          ),
+                      }),
+                    );
                   }),
                 ),
                 Effect.mapError(

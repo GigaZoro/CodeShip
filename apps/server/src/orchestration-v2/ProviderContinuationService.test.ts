@@ -383,9 +383,12 @@ describe("ProviderContinuationService", () => {
     const delivered = yield* Ref.make(0);
     const holds = yield* Ref.make<ReadonlyArray<HoldCommand>>([]);
     const errors: Array<unknown> = [];
+    const failedReads = yield* Ref.make(0);
     const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadRecords: () =>
         Effect.gen(function* () {
+          if (yield* Ref.modify(failedReads, (left) => [left > 0, Math.max(0, left - 1)]))
+            return yield* Effect.die("SQLITE_BUSY");
           const open = delegatedProjection((yield* Ref.get(delivered)) > 0 ? "disposed" : "open");
           const [run] = open.runs;
           const held = (yield* Ref.get(holds)).at(-1);
@@ -436,7 +439,7 @@ describe("ProviderContinuationService", () => {
       const layerServer = Layer.merge(ProviderContinuationRequests.layer, layerWorker);
       return use.pipe(Effect.provide(layerServer, { local: true }), Effect.scoped);
     };
-    return { refusal, attempts, delivered, holds, errors, onNewServer };
+    return { refusal, attempts, delivered, holds, errors, failedReads, onNewServer };
   });
 
   const wait = (count: number, step: "1 second" | "10 seconds") =>
@@ -460,53 +463,56 @@ describe("ProviderContinuationService", () => {
   const NO_ACCOUNT = "Auto found no account for this model.";
   const FOUR_MINUTES = 4 * 60_000;
 
-  it.effect("backs a refused completion off to minutes, across a restart, until it is taken", () =>
-    Effect.gen(function* () {
-      const chat = yield* makeRefusingChat(autoRefusal(NO_ACCOUNT));
-      const refusedSince = yield* Clock.currentTimeMillis;
+  it.effect.each([0, 1, 3])(
+    "backs a refused completion off to minutes, across a restart with %i failed reads, until it is taken",
+    (failedReads) =>
+      Effect.gen(function* () {
+        const chat = yield* makeRefusingChat(autoRefusal(NO_ACCOUNT));
+        const refusedSince = yield* Clock.currentTimeMillis;
 
-      yield* chat.onNewServer(
-        Effect.gen(function* () {
-          yield* offerWake;
-          yield* wait(25, "1 second");
-          assert.isAbove((yield* Ref.get(chat.attempts)).length, 5, "a short race stays quick");
-          assert.isEmpty(yield* Ref.get(chat.holds));
-          yield* wait(35, "1 second");
-          const [hold] = yield* Ref.get(chat.holds);
-          assert.equal(hold?.reason, NO_ACCOUNT, "a minute of refusals shows on the chat");
-          assert.approximately(Date.parse(hold!.since), refusedSince, 1_000);
-          yield* wait(6 * 60 * 6, "10 seconds");
-        }),
-      );
-      const beforeRestart = yield* Ref.get(chat.attempts);
-      assert.isBelow(beforeRestart.length, 110);
-      assert.isTrue(longestGaps(beforeRestart, 60).every((gap) => gap >= FOUR_MINUTES));
+        yield* chat.onNewServer(
+          Effect.gen(function* () {
+            yield* offerWake;
+            yield* wait(25, "1 second");
+            assert.isAbove((yield* Ref.get(chat.attempts)).length, 5, "a short race stays quick");
+            assert.isEmpty(yield* Ref.get(chat.holds));
+            yield* wait(35, "1 second");
+            const [hold] = yield* Ref.get(chat.holds);
+            assert.equal(hold?.reason, NO_ACCOUNT, "a minute of refusals shows on the chat");
+            assert.approximately(Date.parse(hold!.since), refusedSince, 1_000);
+            yield* wait(6 * 60 * 6, "10 seconds");
+          }),
+        );
+        const beforeRestart = yield* Ref.get(chat.attempts);
+        assert.isBelow(beforeRestart.length, 110);
+        assert.isTrue(longestGaps(beforeRestart, 60).every((gap) => gap >= FOUR_MINUTES));
 
-      yield* chat.onNewServer(
-        Effect.gen(function* () {
-          yield* offerWake;
-          yield* wait(60, "1 second");
-          assert.lengthOf(
-            (yield* Ref.get(chat.attempts)).slice(beforeRestart.length),
-            1,
-            "a restart tries once and then keeps the long wait",
-          );
-          yield* wait(6 * 60, "10 seconds");
-          const afterRestart = (yield* Ref.get(chat.attempts)).slice(beforeRestart.length);
-          assert.isAtLeast(afterRestart.length, 11);
-          assert.isTrue(longestGaps(afterRestart, 60).every((gap) => gap >= FOUR_MINUTES));
-          assert.lengthOf(yield* Ref.get(chat.holds), 1, "one reason is recorded once");
-          assert.lengthOf(chat.errors, 1);
+        yield* Ref.set(chat.failedReads, failedReads);
+        yield* chat.onNewServer(
+          Effect.gen(function* () {
+            yield* offerWake;
+            yield* wait(60, "1 second");
+            assert.lengthOf(
+              (yield* Ref.get(chat.attempts)).slice(beforeRestart.length),
+              1,
+              "a restart tries once and then keeps the long wait",
+            );
+            yield* wait(6 * 60, "10 seconds");
+            const afterRestart = (yield* Ref.get(chat.attempts)).slice(beforeRestart.length);
+            assert.isAtLeast(afterRestart.length, 11);
+            assert.isTrue(longestGaps(afterRestart, 60).every((gap) => gap >= FOUR_MINUTES));
+            assert.lengthOf(yield* Ref.get(chat.holds), 1, "one reason is recorded once");
+            assert.lengthOf(chat.errors, 1);
 
-          yield* Ref.set(chat.refusal, null);
-          yield* wait(6 * 5, "10 seconds");
-          assert.equal(yield* Ref.get(chat.delivered), 1);
-          const taken = (yield* Ref.get(chat.attempts)).length;
-          yield* wait(6 * 60, "10 seconds");
-          assert.lengthOf(yield* Ref.get(chat.attempts), taken);
-        }),
-      );
-    }),
+            yield* Ref.set(chat.refusal, null);
+            yield* wait(6 * 5, "10 seconds");
+            assert.equal(yield* Ref.get(chat.delivered), 1);
+            const taken = (yield* Ref.get(chat.attempts)).length;
+            yield* wait(6 * 60, "10 seconds");
+            assert.lengthOf(yield* Ref.get(chat.attempts), taken);
+          }),
+        );
+      }),
   );
 
   it.effect("retries a re-offered completion at once without a second retry loop", () =>

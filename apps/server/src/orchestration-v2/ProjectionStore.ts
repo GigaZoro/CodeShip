@@ -103,6 +103,7 @@ import {
   undecidedWaitResultSql,
   waitResultReceiptsSql,
 } from "./taskResultReadEvidence.ts";
+import { completionDeliverySql } from "./NotificationMailbox.ts";
 import { ITEM_DELEGATE_LIMIT } from "./DelegatedWorkKey.ts";
 import { FREE_REVIEW_INTERRUPTIONS } from "./reviewRecord.ts";
 import {
@@ -1402,6 +1403,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly id: RunId; readonly status: OrchestrationV2Run["status"] }>,
     ProjectionStoreV2Error
   >;
+  /** The runs of a thread whose finished tasks still have a wake open, found through an index. */
+  readonly getRunIdsWithCompletionDelivery: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<RunId>, ProjectionStoreV2Error>;
   /** The ids the turn items of `runIds` go by, read without decoding their payloads. */
   readonly getRunTurnItemIdentities: (
     threadId: ThreadId,
@@ -7488,9 +7493,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             case "delegated-completions":
               return sql`
                 SELECT thread_id FROM orchestration_v2_projection_runs
-                WHERE CASE WHEN json_valid(payload_json)
-                  THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
-                  ELSE 0 END
+                WHERE ${sql.literal(completionDeliverySql)}
               `;
             case "subagent-results":
               return sql`
@@ -8515,6 +8518,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE thread_id = ${threadId}
               AND json_array_length(payload_json, '$.restartCancelledBackgroundWork') > 0
           `;
+        },
+        (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+      );
+
+    const getRunIdsWithCompletionDelivery: ProjectionStoreV2Shape["getRunIdsWithCompletionDelivery"] =
+      Effect.fn("ProjectionStore.getRunIdsWithCompletionDelivery")(
+        function* (threadId) {
+          // A plain ORDER BY ordinal makes SQLite walk every run of the thread instead of the wakes.
+          const rows = yield* sql<{ readonly id: RunId }>`
+            SELECT run_id AS id FROM orchestration_v2_projection_runs
+            WHERE thread_id = ${threadId} AND ${sql.literal(completionDeliverySql)}
+            ORDER BY +ordinal
+          `;
+          return rows.map(({ id }) => id);
         },
         (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
       );
@@ -14799,6 +14816,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       getRunTurnItemIdentities: readOnReader(getRunTurnItemIdentities),
       getRunsWithLostBackgroundWork: readOnReader(getRunsWithLostBackgroundWork),
+      getRunIdsWithCompletionDelivery: readOnReader(getRunIdsWithCompletionDelivery),
       hasRunInterruptRequest: readOnReader(hasRunInterruptRequest),
       getRunProviderRecords: readOnReader(getRunProviderRecords),
       getRunCardRecords: readOnReader(getRunCardRecords),
