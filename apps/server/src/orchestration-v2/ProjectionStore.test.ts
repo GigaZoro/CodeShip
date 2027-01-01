@@ -13564,9 +13564,12 @@ it.layer(layerTest, { buildPerTest: true })("ProjectionStoreV2", (it) => {
       const routeRun = (
         run: OrchestrationV2Run,
         routingConstraints: AutoRoutingConstraints | undefined,
+        role?: "review" | "implementation",
       ) =>
         store.apply({
-          id: EventId.make(`event:${suffix}:${run.id}:${routingConstraints?.capabilityTier}`),
+          id: EventId.make(
+            `event:${suffix}:${run.id}:${routingConstraints?.capabilityTier}:${role}`,
+          ),
           type: "run.updated",
           threadId,
           occurredAt: now,
@@ -13585,6 +13588,7 @@ it.layer(layerTest, { buildPerTest: true })("ProjectionStoreV2", (it) => {
               resetsAt: null,
               inventory: "measured",
               ...(routingConstraints && { routingConstraints }),
+              ...(role && { role }),
             },
           },
         });
@@ -13639,6 +13643,20 @@ it.layer(layerTest, { buildPerTest: true })("ProjectionStoreV2", (it) => {
       assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId, later.id), {
         minTier: "deep",
       });
+
+      // A review's decision names its role; its constraints hold only what the task asked for.
+      yield* routeRun(first, undefined, "implementation");
+      assert.isUndefined(yield* store.getAutoRoutingConstraints(threadId));
+      yield* routeRun(first, undefined, "review");
+      const review = { role: "review" } as const;
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId), review);
+      yield* routeRun(first, asked, "review");
+      yield* routeRun(later, undefined, "review");
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId, later.id), {
+        ...asked,
+        ...review,
+      });
+      assert.deepEqual((yield* limited)?.routingConstraints, { ...asked, ...review });
       yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
     }),
   );

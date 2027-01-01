@@ -3,7 +3,9 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  isReasoningEffortOption,
   type ModelCapabilities,
+  type ProviderOptionDescriptor,
 } from "@t3tools/contracts/model";
 import {
   AutoCapabilityTier,
@@ -259,12 +261,23 @@ export function canAccountRun(
 // Both `claude-opus-5-5` and the older `claude-4.6-opus` naming.
 const CLAUDE_OPUS_FAMILY =
   /^(?:claude[ -])?(?:(\d+(?:[.-]\d+)*)[ -])?opus\b(?:[ .-]+(\d+(?:[.-]\d+)*))?/i;
+const TIER_EFFORT = {
+  fast: "low",
+  standard: "medium",
+  deep: "high",
+  frontier: "xhigh",
+} as const satisfies Record<AutoCapabilityTier, string>;
+
+/** The tier of work nobody rated: high effort, so an unclear task never runs on too little. */
+export const UNSTATED_AUTO_TIER: AutoCapabilityTier = "deep";
 
 interface NativeAutoProfile {
   readonly family: RegExp;
   readonly optionIds: readonly [string, ...string[]];
-  /** "required" skips a model without xhigh; "offered" sets xhigh only where the model lists it. */
-  readonly xhigh: "required" | "offered";
+  /** Prefer this family across tiers by adjusting native effort from this version onward. */
+  readonly tieredFrom?: string;
+  /** Skip a model that offers no tier's effort, and prefer an older one that reaches the tier. */
+  readonly effort: "required" | "offered";
 }
 
 // Antigravity ACP 1.4+ advertises `thought_level`; older runtimes and fixtures use `thinking_level`.
@@ -278,24 +291,35 @@ const NATIVE_AUTO_PROFILES = new Map<string, ReadonlyArray<NativeAutoProfile>>([
       {
         family: /^gemini-(?:(\d+(?:[.-]\d+)*)-)?neon\b(?:[.-]+(\d+(?:[.-]\d+)*))?/i,
         optionIds: ANTIGRAVITY_THINKING_OPTION_IDS,
-        xhigh: "required",
+        effort: "required",
       },
       // Claude draws on Antigravity's third-party quota, apart from Gemini's, and may list no xhigh.
-      { family: CLAUDE_OPUS_FAMILY, optionIds: ANTIGRAVITY_THINKING_OPTION_IDS, xhigh: "offered" },
+      { family: CLAUDE_OPUS_FAMILY, optionIds: ANTIGRAVITY_THINKING_OPTION_IDS, effort: "offered" },
     ],
   ],
-  ["claudeAgent", [{ family: CLAUDE_OPUS_FAMILY, optionIds: ["effort"], xhigh: "required" }]],
+  ["claudeAgent", [{ family: CLAUDE_OPUS_FAMILY, optionIds: ["effort"], effort: "required" }]],
   [
     "codex",
     [
       {
         family: /^(?:openai\.)?gpt[ -](\d+(?:\.\d+)*)[ -]astra\b/i,
+        tieredFrom: "6.3",
         optionIds: ["reasoningEffort"],
-        xhigh: "required",
+        effort: "required",
       },
     ],
   ],
 ]);
+
+export function prefersTieredAutoModel(driver: string, slug: string): boolean {
+  return (
+    NATIVE_AUTO_PROFILES.get(driver)?.some(({ family, tieredFrom }) => {
+      if (!tieredFrom) return false;
+      const version = family.exec(slug)?.[1];
+      return version !== undefined && compareModelVersions(version, tieredFrom) >= 0;
+    }) ?? false
+  );
+}
 
 type AutoProfileModel = Pick<ServerProviderModel, "slug"> & {
   readonly nativeModelFamily?: ServerProviderModel["nativeModelFamily"] | undefined;
@@ -378,10 +402,9 @@ export const compareModelVersions = (left: string, right: string) =>
  */
 export function quotaAwareAutoTierDistance(
   model: AutoProfileModel,
-  constraints: Pick<AutoRoutingConstraints, "capabilityTier" | "minTier"> | undefined,
+  { capabilityTier, minTier }: Pick<AutoRoutingConstraints, "capabilityTier" | "minTier"> = {},
 ): number | null {
   const tiers = AutoCapabilityTier.literals;
-  const { capabilityTier, minTier } = constraints ?? {};
   const tier = quotaAwareAutoModelTier(model);
   const rank = tier === null ? -1 : tiers.indexOf(tier);
   if (minTier !== undefined && rank < tiers.indexOf(minTier)) return null;
@@ -416,10 +439,40 @@ export function supportsNativeAutoOptions(
   });
 }
 
+/**
+ * `model`'s effort for `tier`, else the nearest one it offers, higher first. Without one, a provider
+ * runs hard work at its own default, which can be medium.
+ */
+function tierEffortOption(
+  model: AutoProfileModel,
+  descriptor: ProviderOptionDescriptor | undefined,
+  tier: AutoCapabilityTier,
+) {
+  if (descriptor?.type !== "select") return undefined;
+  const tiers = AutoCapabilityTier.literals;
+  const rank = tiers.indexOf(tier);
+  return [...tiers.slice(rank), ...tiers.slice(0, rank).reverse()]
+    .map((entry) => ({
+      option: { id: descriptor.id, value: TIER_EFFORT[entry] },
+      meetsTier: tiers.indexOf(entry) >= rank,
+    }))
+    .find(({ option }) => supportsNativeAutoOptions(model, [option]));
+}
+
+/** The effort Auto runs `model` at for `tier`, when nobody asked for one. */
+export const autoModelEffort = (model: AutoProfileModel, tier: AutoCapabilityTier) =>
+  tierEffortOption(
+    model,
+    model.capabilities?.optionDescriptors?.find(isReasoningEffortOption),
+    tier,
+  )?.option;
+
+/** Every model `account` offers, its default first and legacy ones last. */
 function fallbackAutoProfiles(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean,
-  required: NonNullable<ModelSelection["options"]> = [],
+  required: NonNullable<ModelSelection["options"]>,
+  effortTier: AutoCapabilityTier,
 ): ModelSelection[] {
   const preference = (model: AutoProfileModel) => (model.isDefault ? 0 : model.isLegacy ? 2 : 1);
   return account.models
@@ -431,23 +484,17 @@ function fallbackAutoProfiles(
     )
     .sort((a, b) => preference(a) - preference(b))
     .map((m) => {
-      const normalized =
-        withLegacyOptionSelections(m.capabilities?.optionDescriptors ?? [], required) ?? [];
+      const descriptors = m.capabilities?.optionDescriptors ?? [];
+      const asked = withLegacyOptionSelections(descriptors, required) ?? [];
+      const effort = autoModelEffort(m, effortTier);
+      const options =
+        effort && !asked.some((option) => option.id === effort.id) ? [effort, ...asked] : asked;
       return createModelSelection(
         account.instanceId,
         m.slug,
-        normalized.length > 0 ? normalized : undefined,
+        options.length > 0 ? options : undefined,
       );
     });
-}
-
-/** A driver without a native profile: its default, else a current model, else a legacy one. */
-function fallbackAutoProfile(
-  account: AutoProfileAccount,
-  acceptsModel: (slug: string) => boolean,
-  required: NonNullable<ModelSelection["options"]> = [],
-): ModelSelection | null {
-  return fallbackAutoProfiles(account, acceptsModel, required)[0] ?? null;
 }
 
 /** The newest model of `profile`'s family on `account` that it accepts. */
@@ -455,7 +502,8 @@ function nativeAutoProfile(
   account: AutoProfileAccount,
   profile: NativeAutoProfile,
   acceptsModel: (slug: string) => boolean,
-  required: NonNullable<ModelSelection["options"]> = [],
+  required: NonNullable<ModelSelection["options"]>,
+  effortTier: AutoCapabilityTier,
 ): ModelSelection | null {
   const requested = required.find((o) => profile.optionIds.includes(o.id));
   if (requested !== undefined && typeof requested.value !== "string") return null;
@@ -468,40 +516,31 @@ function nativeAutoProfile(
     const match = identity === undefined ? null : profile.family.exec(identity);
     if (match === null || !supportsNativeAutoOptions(model, required)) return [];
     const version = (match[1] ?? match[2] ?? "").replaceAll("-", ".");
-    if (requested !== undefined) {
-      return [{ model, optionId: undefined, xhigh: false, version }];
-    }
-    const descriptors = model.capabilities?.optionDescriptors;
-    const option = profile.optionIds
-      .map((id) => descriptors?.find((descriptor) => descriptor.id === id))
-      .find((descriptor) => descriptor !== undefined);
-    const xhigh =
-      option?.type === "select" &&
-      option.options.some((choice) => choice.id === "xhigh") &&
-      !option.promptInjectedValues?.includes("xhigh");
-    return xhigh || profile.xhigh === "offered"
-      ? [{ model, optionId: option?.id, xhigh, version }]
-      : [];
+    const selector = profile.optionIds
+      .map((id) => model.capabilities?.optionDescriptors?.find((entry) => entry.id === id))
+      .find((entry) => entry !== undefined);
+    const effort = tierEffortOption(model, selector, effortTier);
+    return requested || effort || profile.effort === "offered" ? [{ model, effort, version }] : [];
   });
-  const [preferred] = eligible.sort(
-    (left, right) =>
-      compareModelVersions(right.version, left.version) ||
-      Number(right.xhigh) - Number(left.xhigh) ||
-      Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
-  );
+  const [preferred] = eligible.sort((left, right) => {
+    const newer = compareModelVersions(right.version, left.version);
+    const reaches = Number(!!right.effort?.meetsTier) - Number(!!left.effort?.meetsTier);
+    return (
+      (profile.effort === "required" ? reaches || newer : newer || reaches) ||
+      Number(right.model.isDefault === true) - Number(left.model.isDefault === true)
+    );
+  });
   if (preferred === undefined) return null;
   const normalizedRequired =
     withLegacyOptionSelections(preferred.model.capabilities?.optionDescriptors ?? [], required) ??
     [];
-  const options =
-    requested !== undefined
-      ? normalizedRequired
-      : preferred.xhigh && preferred.optionId !== undefined
-        ? [{ id: preferred.optionId, value: "xhigh" }, ...normalizedRequired]
-        : normalizedRequired.length > 0
-          ? normalizedRequired
-          : undefined;
-  return createModelSelection(account.instanceId, preferred.model.slug, options);
+  return createModelSelection(
+    account.instanceId,
+    preferred.model.slug,
+    !requested && preferred.effort
+      ? [preferred.effort.option, ...normalizedRequired]
+      : normalizedRequired,
+  );
 }
 
 /**
@@ -513,11 +552,22 @@ export function quotaAwareAutoProfiles(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean = () => true,
   required: NonNullable<ModelSelection["options"]> = [],
+  effortTier: AutoCapabilityTier = UNSTATED_AUTO_TIER,
 ): ReadonlyArray<() => ModelSelection | null> {
   const native = NATIVE_AUTO_PROFILES.get(account.driver);
-  return native === undefined
-    ? [() => fallbackAutoProfile(account, acceptsModel, required)]
-    : native.map((profile) => () => nativeAutoProfile(account, profile, acceptsModel, required));
+  if (!native)
+    return [() => fallbackAutoProfiles(account, acceptsModel, required, effortTier)[0] ?? null];
+  return native.flatMap((profile) => {
+    const select = (accepts = acceptsModel) =>
+      nativeAutoProfile(account, profile, accepts, required, effortTier);
+    if (!profile.tieredFrom) return [select];
+    // Keep the same rank across accounts, even where only the fallback is installed.
+    const first = select();
+    if (!first || !prefersTieredAutoModel(account.driver, first.model)) {
+      return [() => null, () => first];
+    }
+    return [() => first, () => select((slug) => slug !== first.model && acceptsModel(slug))];
+  });
 }
 
 /**
@@ -539,13 +589,13 @@ export function resolveQuotaAwareAutoProfiles(
   acceptsModel: (slug: string) => boolean = () => true,
   required: NonNullable<ModelSelection["options"]> = [],
   includeTierAlternatives = false,
+  effortTier: AutoCapabilityTier = UNSTATED_AUTO_TIER,
 ): ModelSelection[] {
-  const native = NATIVE_AUTO_PROFILES.get(account.driver);
-  if (native === undefined) return fallbackAutoProfiles(account, acceptsModel, required);
-  const preferred = native.flatMap((profile) => {
-    const selection = nativeAutoProfile(account, profile, acceptsModel, required);
-    return selection === null ? [] : [selection];
-  });
+  if (!NATIVE_AUTO_PROFILES.has(account.driver))
+    return fallbackAutoProfiles(account, acceptsModel, required, effortTier);
+  const preferred = quotaAwareAutoProfiles(account, acceptsModel, required, effortTier).flatMap(
+    (choose) => choose() ?? [],
+  );
   if (!includeTierAlternatives) return preferred;
   const tierAlternatives = fallbackAutoProfiles(
     {
@@ -557,6 +607,7 @@ export function resolveQuotaAwareAutoProfiles(
     },
     acceptsModel,
     required,
+    effortTier,
   );
   return [...preferred, ...tierAlternatives];
 }

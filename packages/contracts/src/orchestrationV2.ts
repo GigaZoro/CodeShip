@@ -73,6 +73,7 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import {
+  AutoRouteConstraints,
   AutoRoutingConstraints,
   AutoRoutingDegradationReason,
   ModelSelection,
@@ -1350,7 +1351,11 @@ export const OrchestrationV2Run = Schema.Struct({
   /** This queued selection needs a matching Auto decision before it can start. */
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
-  queueRoutingConstraints: ForwardCompatibleOptional(AutoRoutingConstraints),
+  queueRoutingConstraints: ForwardCompatibleOptional(AutoRouteConstraints),
+  /** The options someone picked on `driver`, for the next decision to keep where a model has them. */
+  queuePickedOptions: ForwardCompatibleOptional(
+    Schema.Struct({ driver: ProviderDriverKind, options: Schema.Array(ProviderOptionSelection) }),
+  ),
   /** Held by a restart, not a person: the thread's next completed run releases it. */
   queueHeldByRestart: Schema.optional(Schema.Boolean),
   /** Held by an update drain, not a person: released when drain clears or right after restart. */
