@@ -226,7 +226,7 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
 The suite uses the same temp folder depth as the landing check so both expose overlong Windows paths.
 Its Upgrade under load job is the only run of the test that updates and crashes a real server mid-turn.
-Its Other packages job also checks that related chats can release and resume a shared checkout.
+Its Scripts job also checks that related chats can release and resume a shared checkout.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages
