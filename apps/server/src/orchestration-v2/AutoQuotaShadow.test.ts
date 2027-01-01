@@ -542,6 +542,130 @@ it.effect("persists a verified winner even when another account has no funding p
   }).pipe(Effect.provide(fixtureLayer)),
 );
 
+/** Auto over one funded account, a request to it, and the options each choice asked for. */
+const fundedAccount = () => {
+  const projectId = ProjectId.make(sample.projectId);
+  const provider = {
+    instanceId: ProviderInstanceId.make("funded"),
+    driver: proposed.driver,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready" as const,
+    checkedAt: proposed.decidedAt,
+    auth: { status: "authenticated" as const, fundingScope: "workspace" as const },
+    models: [
+      {
+        slug: "main",
+        name: "main",
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select" as const,
+              options: [{ id: "high", label: "High" }],
+            },
+          ],
+        },
+      },
+    ],
+    skills: [],
+    slashCommands: [],
+  };
+  const asked: Array<AccountRouting.AutoQuotaCandidateRequest["requiredOptions"]> = [];
+  const routing = AutoQuotaRouting.layer.pipe(
+    Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+    Layer.provide(Layer.mock(ProviderInstanceRegistry)({ listInstances: Effect.succeed([]) })),
+    Layer.provide(
+      Layer.mock(AccountRouting.AccountRouting)({
+        quotaCandidateContext: (input) => {
+          asked.push(input.requiredOptions);
+          return Effect.succeed({
+            projectId,
+            nowMs: atMs,
+            providers: [provider],
+            selections: [{ instanceId: provider.instanceId, model: "main" }],
+            executableInstanceIds: new Set([provider.instanceId]),
+            workspaceFundingByModel: new Map<
+              ProviderInstanceId,
+              ReadonlyMap<string, ServerProviderFunding>
+            >([[provider.instanceId, new Map([["main", "included"]])]]),
+            catalogEvidence: "unknown" as const,
+            mcpSignInsNeeded: new Map(),
+            recordedLimits: new Map(),
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: {
+                [provider.instanceId]: { driver: provider.driver, enabled: true },
+              },
+            },
+          });
+        },
+      }),
+    ),
+  );
+  const request = {
+    planOnly: undefined,
+    projectId,
+    cwd: "/workspace",
+    workClass: "interactive" as const,
+    accepts: () => true,
+  };
+  return { asked, request, routing };
+};
+
+it.effect("names a review once in its decision, apart from what the task asked for", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const { request, routing } = fundedAccount();
+    const routes = yield* AutoQuotaRouting.AutoQuotaRouting.pipe(Effect.provide(routing));
+    const review = yield* routes.select({
+      ...request,
+      requestId: CommandId.make("review"),
+      role: "review",
+      routingConstraints: { capabilityTier: "standard" },
+    });
+    expect(review).toMatchObject({ role: "review" });
+    expect(review.routingConstraints).toEqual({ capabilityTier: "standard" });
+    // A later turn knows the role only from the chat.
+    const later = yield* routes.select({
+      ...request,
+      requestId: CommandId.make("later-review"),
+      routingConstraints: { capabilityTier: "standard", role: "review" },
+    });
+    expect(later).toMatchObject({ role: "review" });
+    expect(later.routingConstraints).toEqual({ capabilityTier: "standard" });
+    const work = yield* routes.select({ ...request, requestId: CommandId.make("work") });
+    expect(work.routingConstraints).toBeUndefined();
+  }).pipe(Effect.provide(fixtureLayer)),
+);
+
+it.effect("an untouched Fast toggle never narrows Auto to models that have one", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const effort = { id: "effort", value: "high" };
+    const fastOff = { id: "fastMode", value: false };
+    const { asked, request, routing } = fundedAccount();
+    yield* Effect.gen(function* () {
+      const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
+      const untouched = { ...request, requiredOptions: [fastOff] };
+      const picked = { ...request, requiredOptions: [effort, fastOff] };
+      const first = yield* routes.select({
+        ...untouched,
+        requestId: CommandId.make("untouched-fast"),
+      });
+      expect(first.selection.model).toBe("main");
+      expect(first.requiredOptions).toBeUndefined();
+      const second = yield* routes.select({ ...picked, requestId: CommandId.make("picked") });
+      expect(second.requiredOptions).toEqual([effort]);
+      expect((yield* routes.availability(untouched)).kind).toBe("ready");
+    }).pipe(Effect.provide(routing));
+    expect(asked).toEqual([undefined, [effort], undefined]);
+  }).pipe(Effect.provide(fixtureLayer)),
+);
+
 it.effect("a refused workflow participant is named instead of a funding shortfall", () =>
   Effect.gen(function* () {
     yield* runMigrations();
