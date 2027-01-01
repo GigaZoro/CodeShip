@@ -72,7 +72,8 @@ export function openCompletionDelivery(
 }
 
 /**
- * A wake's delivery while it still has to be sent; undefined once it was sent, replaced or settled.
+ * A wake's delivery while it still has to be sent; undefined once it was sent, replaced or settled,
+ * or when no result is left in it.
  * Only stored state decides this: a request can be older than the send it asks for.
  */
 export function unsentCompletionDelivery(
@@ -80,7 +81,7 @@ export function unsentCompletionDelivery(
   completion: CompletionWake,
 ) {
   const open = openCompletionDelivery(projection, completion);
-  if (open === undefined) return undefined;
+  if (open === undefined || open.delivery.taskIds.length === 0) return undefined;
   const { delivery } = open;
   const message = projection.messages.find((candidate) => candidate.id === completion.messageId);
   const sent =
