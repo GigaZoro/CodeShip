@@ -67,6 +67,7 @@ import requireLiftedProcessLimitsInLiveTests from "./rules/require-lifted-proces
 import requireSettledEditorFocus from "./rules/require-settled-editor-focus.ts";
 import requireSuppressionReason from "./rules/require-suppression-reason.ts";
 import noProviderDriverBranching from "./rules/no-provider-driver-branching.ts";
+import requireTestInputForListedFolders from "./rules/require-test-input-for-listed-folders.ts";
 import requireToastSource from "./rules/require-toast-source.ts";
 
 export default definePlugin({
@@ -140,6 +141,7 @@ export default definePlugin({
     "require-lifted-process-limits-in-live-tests": requireLiftedProcessLimitsInLiveTests,
     "require-settled-editor-focus": requireSettledEditorFocus,
     "require-suppression-reason": requireSuppressionReason,
+    "require-test-input-for-listed-folders": requireTestInputForListedFolders,
     "no-provider-driver-branching": noProviderDriverBranching,
     "require-toast-source": requireToastSource,
   },

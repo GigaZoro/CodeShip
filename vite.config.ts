@@ -380,6 +380,7 @@ export default defineConfig({
       "t3code/require-json-wrapped-subquery": "error",
       "t3code/require-lifted-process-limits-in-live-tests": "error",
       "t3code/require-suppression-reason": "error",
+      "t3code/require-test-input-for-listed-folders": "error",
     },
     overrides: [
       {

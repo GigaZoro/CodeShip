@@ -7,6 +7,7 @@ import { checkoutFiles } from "./checkout-files.testkit.ts";
 
 // A testkit the selector does not recognize silently drops the tests behind its importers.
 it("selects through every testkit by its name", () => {
+  // oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- CHECKOUT_LISTERS in check-changed.ts selects this test.
   const testkits = checkoutFiles(NodePath.join(import.meta.dirname, ".."), isTestkitName).map(
     ({ file }) => file,
   );

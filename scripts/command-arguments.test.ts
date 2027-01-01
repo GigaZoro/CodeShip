@@ -626,6 +626,7 @@ function expectRefusal(
 }
 
 describe("command-line scripts", () => {
+  // oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- CHECKOUT_LISTERS in check-changed.ts selects this test.
   const scripts = checkoutFiles(root, isRepositoryCommandSource);
 
   it("lists every argv reader and no file that is gone", () => {
@@ -699,6 +700,7 @@ describe("command-line scripts", () => {
   // check:changed runs this test when a manifest changes, so the change that adds such a script
   // fails, not the next one that changes a test in that package.
   it("gives every package a test script check:changed can run", () => {
+    // oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- CHECKOUT_LISTERS in check-changed.ts selects this test.
     const unsupported = checkoutFiles(
       root,
       (file) => file !== "package.json" && isRepositoryCommandManifest(file),

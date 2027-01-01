@@ -269,6 +269,20 @@ it("countCheckRun_moreRunsThanTheTimeoutCovers_failsBeforeTheRun", () => {
   expect(countCheckRun).toThrow(`makes ${MAX_CHECK_RUNS + 1} whole check runs`);
 });
 
+/** Both selectors take `guard`, which declares `glob`, for a `changed` file that is there or deleted, or neither does. */
+const assertDeclaredInput = (guard: string, glob: string, changed: string, is: boolean) => {
+  for (const files of [[guard, changed], [guard]]) {
+    const input = {
+      changed: [changed],
+      files: new Set(files),
+      packages: [],
+      read: (file: string) => (file === guard ? `// @test-input ${glob}\n` : ""),
+    };
+    assert.deepStrictEqual(testsReaching(input), is ? [guard] : []);
+    assert.deepStrictEqual(directTests(input), is ? [guard] : []);
+  }
+};
+
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Restores the project's limit for the cases here, which make no whole check run.
 describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   it.each([
@@ -296,6 +310,8 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.ts", true],
     ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.test.ts", false],
     ["oxlint-plugin-t3code/test/utils.ts", false],
+    [".github/scripts/test-input.cjs", true],
+    [".github/scripts/test-input.d.cts", false],
     ["apps/web/vite.config.ts", false],
     ["evals/shared/codexSubscription.ts", false],
   ])("lints the whole repository when %s changes: %s", (file, whole) => {
@@ -5751,17 +5767,20 @@ describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
     ["../../!(docs)/**/*.md", "server/src/vcs/trace.ts", false],
     ["../../!(docs)/**/*.md", "docs/readme.md", false],
   ])("a test that declares %s is selected when %s is added or deleted: %s", (glob, changed, is) => {
-    const guard = "server/src/guard.test.ts";
-    for (const files of [[guard, changed], [guard]]) {
-      const input = {
-        changed: [changed],
-        files: new Set(files),
-        packages: [],
-        read: (file: string) => (file === guard ? `// @test-input ${glob}\n` : ""),
-      };
-      assert.deepStrictEqual(testsReaching(input), is ? [guard] : []);
-      assert.deepStrictEqual(directTests(input), is ? [guard] : []);
-    }
+    assertDeclaredInput("server/src/guard.test.ts", glob, changed, is);
+  });
+
+  it.each([
+    ["./*.md", "site/[...locale]/readme.md", true],
+    ["./**/*.md", "site/[...locale]/.drafts/readme.md", true],
+    ["../*.md", "site/readme.md", true],
+    ["../../*.md", "readme.md", true],
+    ["../[[]...locale]/*.md", "site/[...locale]/readme.md", true],
+    ["./*.md", "site/l/readme.md", false],
+    ["../*.md", "site/[...locale]/readme.md", false],
+    ["../../../*.md", "readme.md", false],
+  ])("a test in a folder with brackets that declares %s is selected for %s: %s", (...row) => {
+    assertDeclaredInput("site/[...locale]/guard.test.ts", ...row);
   });
 
   it("a declared pattern reads a period as any letter, and keeps what path.matchesGlob matches", () => {
@@ -6780,6 +6799,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/release-notes.cjs",
     ".github/scripts/git-history.cjs",
     ".github/scripts/git-limits.cjs",
+    ".github/scripts/test-input.cjs",
   ]) {
     write(file, NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"));
   }

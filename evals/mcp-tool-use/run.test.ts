@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+// @test-input ./cases/*.ndjson
 import * as NodeFS from "node:fs";
 import * as NodeZlib from "node:zlib";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";

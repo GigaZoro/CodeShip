@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - reads the real route files on disk.
+// @test-input ../../routes/_chat.settings.*.tsx
 import * as NodeFS from "node:fs";
 
 import { EnvironmentId, ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";

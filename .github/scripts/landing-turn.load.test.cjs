@@ -16,8 +16,7 @@ const {
   discoverScriptGraph,
   resolveLanderEntryScripts,
 } = require("./landing-scripts.testkit.cjs");
-
-const TEST_INPUT_RE = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
+const { declaredInputs } = require("./test-input.cjs");
 
 // Standalone scripts without a require.main / import.meta.main guard execute immediately when
 // loaded; their reachable .ts targets are still loaded directly below.
@@ -28,8 +27,7 @@ function isUnguardedMainScript(file) {
 }
 
 function declaredInputGlobs() {
-  const selfSource = fs.readFileSync(__filename, "utf8");
-  return [...selfSource.matchAll(TEST_INPUT_RE)].map(([, pattern]) =>
+  return declaredInputs(fs.readFileSync(__filename, "utf8")).map((pattern) =>
     path.posix.join(".github/scripts", pattern),
   );
 }

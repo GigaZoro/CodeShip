@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the web sources for provider status renderers.
+// @test-input ../../**/*.{ts,tsx}
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";

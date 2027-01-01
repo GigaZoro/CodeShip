@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the app's source files on disk.
+// @test-input ./**/*.{ts,tsx,css}
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";

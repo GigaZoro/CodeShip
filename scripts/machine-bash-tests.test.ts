@@ -44,6 +44,7 @@ function testsNamingFlags(
 it("keeps tests that need bash's own options out of the file tracker", () => {
   const root = NodePath.join(import.meta.dirname, "..");
   const files = new Map(
+    // oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- CHECKOUT_LISTERS in check-changed.ts selects this test.
     checkoutFiles(root, isMachineBashInput).map(({ file, text }) => [file, text]),
   );
   expect(

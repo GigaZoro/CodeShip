@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Compares the workflow with the packages on disk.
 // @test-input ../.github/workflows/windows-suite-fork.yml
+// @test-input ../pnpm-workspace.yaml
+// @test-input ../**/package.json
 import * as NodeFS from "node:fs";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";

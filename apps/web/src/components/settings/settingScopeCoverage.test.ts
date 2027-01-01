@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans real source files on disk.
+// @test-input ../../**/*.tsx
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";

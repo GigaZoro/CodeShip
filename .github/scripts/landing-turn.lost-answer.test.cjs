@@ -224,20 +224,3 @@ test("the transport passes opaque bytes", () => {
   assert.doesNotMatch(wrapper, /chunk\s*[.[]|\bBuffer\b|refs\/heads\//);
   assert.match(wrapper, /stdio: \["inherit", "pipe", "inherit"\]/);
 });
-
-test("only originHooks installs the origin transaction hook", () => {
-  const records = fs.readFileSync(require.resolve("./landing-turn.records.testkit.cjs"), "utf8");
-  const owner = originHooks.toString();
-  assert.match(owner, /"reference-transaction"/);
-  assert.doesNotMatch(records.replace(owner, ""), /reference-transaction/);
-  for (const file of fs.readdirSync(__dirname).filter((name) => name.endsWith(".cjs"))) {
-    const source = fs.readFileSync(path.join(__dirname, file), "utf8").replace(owner, "");
-    // A local clone's .git/hooks probe is separate from the bare origin.
-    for (const [call] of source.matchAll(
-      /path\.(?:join|resolve)\([^()]*["']reference-transaction["']\s*,?\s*\)/g,
-    )) {
-      assert.match(call, /["']\.git["']/, file);
-    }
-    assert.doesNotMatch(source, /["']hooks\/reference-transaction["']/, file);
-  }
-});

@@ -87,6 +87,7 @@ import {
   parseTestFailures,
 } from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
+import { declaredInputs } from "../.github/scripts/test-input.cjs";
 import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 import {
@@ -1683,7 +1684,8 @@ const isTest = (file: string) => TEST_FILE.test(file) || TYPE_TEST.test(file);
 export const movesRenderBudget = (file: string) => RENDER_BUDGET_INPUT.test(file) && !isTest(file);
 // The lint config, the repo's own rules and the linter's version decide what every file reports, so a
 // change to one of them lints the whole repository: a new rule can flag a file this branch never touched.
-const LINT_RULES_INPUT = /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/(?!test\/))/;
+const LINT_RULES_INPUT =
+  /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/(?!test\/)|\.github\/scripts\/test-input\.cjs$)/;
 export const changesLintRules = (file: string) => LINT_RULES_INPUT.test(file) && !isTest(file);
 const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 
@@ -1755,8 +1757,6 @@ const CHECKOUT_LISTERS: ReadonlyArray<readonly [test: string, lists: (file: stri
   ["scripts/testkit-names.test.ts", isTestkitName],
   ["scripts/worktree-release-suites.test.ts", isTestFile],
 ];
-// Tests that enumerate inputs at runtime can declare relative path patterns.
-const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
 const requireInstalled = NodeModule.createRequire(import.meta.url);
 // What Node's own `path.posix.matchesGlob` gives the same matcher, and `dot`, which it does not offer:
 // a test that lists a folder also reads names that start with a dot.
@@ -1779,9 +1779,16 @@ const inputGlob = (pattern: string) => {
   return (file: string) => NodePath.posix.matchesGlob(file, pattern) || glob.match(file);
 };
 const declaresInput = (test: string, text: string, changed: ReadonlyArray<string>) =>
-  Array.from(text.matchAll(TEST_INPUT), ([, pattern]) =>
-    inputGlob(NodePath.posix.join(NodePath.posix.dirname(test), pattern!)),
-  ).some((matches) => changed.some(matches));
+  declaredInputs(text).some((declared) => {
+    const pattern = NodePath.posix.normalize(declared);
+    const below = pattern.replace(/^(?:\.\.\/)+/, "");
+    // The test's own folder is no part of the glob: `[...locale]` there is a name.
+    const above = pattern.slice(0, pattern.length - below.length);
+    const folder = NodePath.posix.join(NodePath.posix.dirname(test), above, "/");
+    const start = folder === "./" ? "" : folder;
+    const matches = inputGlob(below);
+    return changed.some((file) => file.startsWith(start) && matches(file.slice(start.length)));
+  });
 // SQLite can move any read of a table to a new index, and only the read's own plan test sees it.
 const MIGRATION = /^apps\/server\/src\/persistence\/(?:CodeShip)?Migrations\/[^.]+\.ts$/;
 const isPlanTest = (file: string, text: string) =>

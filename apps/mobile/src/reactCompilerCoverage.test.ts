@@ -35,6 +35,7 @@ const metroCaller = {
   supportsReactCompiler: true,
 };
 
+// oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- check-changed.ts runs this test for the changed files it compiles.
 const sourceFiles = NodeFS.readdirSync(NodePath.join(mobileRoot, "src"), { recursive: true })
   .map(String)
   .filter((file) => /\.tsx?$/.test(file) && !/\.(test\.tsx?|d\.ts)$/.test(file))

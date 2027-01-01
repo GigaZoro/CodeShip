@@ -14,6 +14,7 @@ const repoRoot = NodePath.resolve(
 const normalizeWebSourcePath = (relativePath: string) =>
   `apps/web/src/${relativePath.replaceAll("\\", "/")}`;
 
+// oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- check-changed.ts runs this test for the changed files it compiles.
 const webSourceFiles = NodeFS.readdirSync(NodePath.join(repoRoot, "apps/web/src"), {
   recursive: true,
 })

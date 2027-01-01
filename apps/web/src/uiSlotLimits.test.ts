@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - the baseline caps and workflow contracts are read from git/repo files.
+// @test-input ../../../.github/workflows/*.yml
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";

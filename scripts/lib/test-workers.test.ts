@@ -1,4 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the repository's Vite configs on disk.
+// @test-input ../../{,apps/*/,packages/*/}vite.config.ts
+// @test-input ../../{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json
 import { playwright } from "vite-plus/test/browser-playwright";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { resolveConfig } from "vite-plus/test/node";

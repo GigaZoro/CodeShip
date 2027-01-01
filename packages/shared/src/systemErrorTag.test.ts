@@ -24,6 +24,7 @@ it.layer(NodeServices.layer)("fileSystemFailure", (it) => {
       for (const code of [...codes, "toString"]) {
         const cause = Object.assign(new Error(code), { code, syscall: "scandir" });
         readdir.mockRejectedValueOnce(cause);
+        // oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- The mocked call reads no folder.
         const expected = yield* Effect.flip(fs.readDirectory("folder"));
         const actual = fileSystemFailure("readDirectory", "folder")(cause);
         assert.deepStrictEqual({ ...actual.reason }, { ...expected.reason });

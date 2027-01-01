@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercises native SQLite lock contention, pragmas, and failure CLI source invariants directly.
+// @test-input ./*.ts
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";

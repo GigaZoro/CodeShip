@@ -1,3 +1,4 @@
+// @test-input ../../migrations/postgres/**/*.sql
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";

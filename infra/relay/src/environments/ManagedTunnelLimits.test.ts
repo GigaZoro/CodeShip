@@ -1,3 +1,4 @@
+// @test-input ../../migrations/postgres/**/*.sql
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Context from "effect/Context";

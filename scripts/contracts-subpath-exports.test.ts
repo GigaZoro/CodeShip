@@ -2,6 +2,10 @@
 // @test-input ../packages/contracts/package.json
 // @test-input ../packages/contracts/src/index.ts
 // @test-input ../packages/contracts/src/*.ts
+// @test-input ../packages/{shared,ssh,tailscale,provider-*,source-control-*,secret-provider-*}/src/**/*.{ts,tsx,mts,cts}
+// @test-input ../infra/relay/src/**/*.{ts,tsx,mts,cts}
+// @test-input ../apps/server/{src,integration,scripts}/**/*.{ts,tsx,mts,cts}
+// @test-input ../scripts/mobile-behavior/**/*.{ts,tsx,mts,cts}
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";

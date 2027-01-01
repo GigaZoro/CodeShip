@@ -65,6 +65,7 @@ it("runs every suite that releases a worktree or records Git traces outside macO
   const endings = [cleanup, release, recorder, `${recorder}.ts`].flatMap((file) =>
     ['"', "'", "`"].map((quote) => `/${file}${quote}`),
   );
+  // oxlint-disable-next-line t3code/require-test-input-for-listed-folders -- CHECKOUT_LISTERS in check-changed.ts selects this test.
   const native = checkoutFiles(root, isTestFile)
     .filter(({ text }) => endings.some((ending) => text.includes(ending)))
     .map(({ file }) => file);
