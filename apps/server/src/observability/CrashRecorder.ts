@@ -22,6 +22,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as Scope from "effect/Scope";
 import * as Socket from "effect/socket/Socket";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -131,7 +132,9 @@ export function observeSnapshots(onSnapshot: (method: string, bytes: number) => 
   };
 }
 
+type CaptureWrite = () => (elapsedMs: number) => Effect.Effect<void>;
 export class CrashRecorder extends Context.Reference<{
+  readonly observeDiskWrites: (capture: CaptureWrite) => Effect.Effect<void, never, Scope.Scope>;
   readonly connectionOpened: Effect.Effect<void>;
   readonly connectionClosed: (disconnect: Disconnect) => Effect.Effect<void>;
   /** Synchronous: called from the socket writer with the length of an already encoded frame. */
@@ -148,6 +151,7 @@ export class CrashRecorder extends Context.Reference<{
   readonly securityKillSince: (at: string) => Effect.Effect<ServerSecurityKill | undefined>;
 }>("t3/observability/CrashRecorder", {
   defaultValue: () => ({
+    observeDiskWrites: () => Effect.void,
     connectionOpened: Effect.void,
     connectionClosed: () => Effect.void,
     snapshotSent: () => undefined,
@@ -340,8 +344,21 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         return undefined;
       }),
     );
+  let captureWrite: CaptureWrite | undefined;
   const store = yield* guardAsync(() =>
-    openCrashStore(options.directory, { limits: options.limits, onError: failed }),
+    openCrashStore(options.directory, {
+      limits: options.limits,
+      onError: failed,
+      captureWrite: () => {
+        const report = captureWrite?.();
+        return (
+          report &&
+          ((elapsedMs) => {
+            runFork(report(elapsedMs));
+          })
+        );
+      },
+    }),
   );
   if (store === undefined) return CrashRecorder.defaultValue();
 
@@ -856,6 +873,17 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   );
 
   return CrashRecorder.of({
+    observeDiskWrites: Effect.fn("CrashRecorder.observeDiskWrites")((capture) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          captureWrite = capture;
+        }),
+        () =>
+          Effect.sync(() => {
+            if (captureWrite === capture) captureWrite = undefined;
+          }),
+      ),
+    ),
     connectionOpened: Effect.sync(() => {
       connected++;
     }),

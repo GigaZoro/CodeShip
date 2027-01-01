@@ -11,6 +11,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ProcessRunner from "../processRunner.ts";
 import DEVICE_TOOL_VERSIONS from "./deviceToolVersions.json" with { type: "json" };
+import { removeTree } from "../process/removeTree.ts";
 
 const DEVICE_HUB_PACKAGE = "expo-device-hub";
 export const DEVICE_HUB_VERSION = DEVICE_TOOL_VERSIONS[DEVICE_HUB_PACKAGE];
@@ -114,9 +115,9 @@ const installTool = Effect.fn("DeviceToolchain.installTool")(function* (
   if (yield* isInstalled(fs, paths, spec.version)) return paths;
 
   const parentDir = path.dirname(paths.installDir);
-  yield* fs
-    .remove(paths.installDir, { recursive: true, force: true })
-    .pipe(Effect.mapError(fail("removing an incomplete install")));
+  yield* removeTree(paths.installDir, { force: true }).pipe(
+    Effect.mapError(fail("removing an incomplete install")),
+  );
   yield* fs
     .makeDirectory(parentDir, { recursive: true })
     .pipe(Effect.mapError(fail("preparing the install directory")));
@@ -187,9 +188,7 @@ const installTool = Effect.fn("DeviceToolchain.installTool")(function* (
         ),
       );
     return paths;
-  }).pipe(
-    Effect.ensuring(fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)),
-  );
+  }).pipe(Effect.ensuring(removeTree(stagingDir, { force: true }).pipe(Effect.ignore)));
 });
 
 const ensureTool = Effect.fn("DeviceToolchain.ensureTool")(function* (

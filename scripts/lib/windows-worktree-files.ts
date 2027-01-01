@@ -65,6 +65,7 @@ interface WindowsWorktreeWalkOptions extends WindowsWorktreeWalkLimits {
 
 interface WindowsWorktreeRemovalOptions extends WindowsWorktreeWalkLimits {
   readonly expectedVolumeSerial?: bigint | undefined;
+  readonly keepGitFile?: boolean | undefined;
 }
 
 // NTFS exposes streams and reparse tags on the entry itself when opened without traversal.
@@ -284,6 +285,7 @@ public static class WorktreeFiles {
     string[] targets,
     bool noWriters,
     string removeStageId,
+    bool keepGitFile,
     string finished,
     string expectedVolumeSerial,
     int maxWorkers,
@@ -310,6 +312,7 @@ public static class WorktreeFiles {
           expectedEntries,
           budgetMs
         );
+        scan.KeepGitFile = keepGitFile;
         scan.Execute(root, removeStageId, finished, expectedVolumeSerial);
       }
       WriteLine(scan.FormatStatsJson("done"));
@@ -700,6 +703,7 @@ public static class WorktreeFiles {
     bool DeferredInFlight;
     long LastLatencyAdjustMs;
     ulong StageId;
+    public bool KeepGitFile;
     long Finished;
     uint ExpectedVolumeSerial;
     bool HasExpectedVolumeSerial;
@@ -1238,7 +1242,8 @@ public static class WorktreeFiles {
           Require(nameBytes > 0 && (nameBytes & 1) == 0 && offset + 68 + nameBytes <= buf.Length,
             "enumerate-directory");
           string name = Encoding.Unicode.GetString(buf, offset + 68, nameBytes);
-          if (name != "." && name != "..") {
+          if (name != "." && name != ".." &&
+            !(KeepGitFile && dir.Relative.Length == 0 && String.Equals(name, ".git", StringComparison.OrdinalIgnoreCase))) {
             string child = dir.Relative.Length == 0 ? name : dir.Relative + "/" + name;
             if (dir.IsRemoval || dir.Selected || Targets.Contains(child) || Ancestors.Contains(child)) {
               bool validName = dir.SeenNames.Add(name) && !name.EndsWith(".") && !name.EndsWith(" ") &&
@@ -1302,7 +1307,7 @@ public static class WorktreeFiles {
         DirState cur = toFinish;
         toFinish = null;
         try {
-          if (cur.IsRemoval && !cur.IsRootParent && !StopRequested) {
+          if (cur.IsRemoval && !cur.IsRootParent && !StopRequested && !(KeepGitFile && cur.Relative.Length == 0)) {
             DeleteHandle(worker, cur.Handle, cur.Relative);
             Interlocked.Increment(ref EntriesDone);
           }
@@ -1523,6 +1528,8 @@ public static class WorktreeFiles {
             BitConverter.ToUInt64(worker.Buffer, 16) == 0,
             "stage-changed");
         }
+        Require((attrs & Reparse) == 0 || tag == Symlink ||
+          (tag == Junction && (attrs & Directory) != 0), "reparse-point");
         // Partial removal changes directory write times, but cannot create new entries.
         if (Finished != 0) {
           Require(GetFileInformationByHandleEx(handle, FileBasicInfo, worker.Buffer, 40) &&
@@ -1546,7 +1553,7 @@ public static class WorktreeFiles {
           List<ChildEntry> firstBatch;
           if (!EnumerateNextBatch(worker, dirState, out firstBatch)) {
             dirState.SeenNames = null;
-            if (!StopRequested) {
+            if (!StopRequested && !(KeepGitFile && isRoot)) {
               DeleteHandle(worker, handle, relative);
               Interlocked.Increment(ref EntriesDone);
             }
@@ -1970,7 +1977,7 @@ $hostWorkerCap = if ($null -eq $inputData.hostWorkerCap) { 0 } else { [int]$inpu
 $progressIntervalMs = if ($null -eq $inputData.progressIntervalMs) { 0 } else { [int]$inputData.progressIntervalMs }
 $expectedEntries = if ($null -eq $inputData.expectedEntries) { 0L } else { [long]$inputData.expectedEntries }
 $budgetMs = if ($null -eq $inputData.budgetMs) { 0L } else { [long]$inputData.budgetMs }
-[WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, [bool]$inputData.privateStage, $targets, [bool]$inputData.noWriters, $inputData.removeStageId, $inputData.finished, $inputData.expectedVolumeSerial, $maxWorkers, $inputData.hostConcurrencyNamespace, $hostWorkerCap, $progressIntervalMs, $expectedEntries, $budgetMs)
+[WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, [bool]$inputData.privateStage, $targets, [bool]$inputData.noWriters, $inputData.removeStageId, [bool]$inputData.keepGitFile, $inputData.finished, $inputData.expectedVolumeSerial, $maxWorkers, $inputData.hostConcurrencyNamespace, $hostWorkerCap, $progressIntervalMs, $expectedEntries, $budgetMs)
 } catch {
   [Console]::Write('powershell-bootstrap')
 }
@@ -2278,7 +2285,11 @@ const runWindowsWorktreeFiles = (
           "-EncodedCommand",
           Buffer.from(inspect, "utf16le").toString("base64"),
         ],
-        { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+        {
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"],
+          ...(removeStageId === undefined ? {} : { cwd: systemRoot }),
+        },
       );
     } catch {
       reject(new WindowsWorktreeInspectionError("powershell-spawn"));
@@ -2286,6 +2297,10 @@ const runWindowsWorktreeFiles = (
     }
 
     let settled = false;
+    let closed = false;
+    child.on("close", () => {
+      closed = true;
+    });
     let ready = false;
     let lineBuffer = "";
     let doneEvent: WindowsWorktreeProgress | undefined;
@@ -2304,6 +2319,9 @@ const runWindowsWorktreeFiles = (
       if (settled) return;
       settled = true;
       cleanup();
+      // Even after the first error the native threads may still be deleting siblings.
+      if (removeStageId !== undefined && !closed) child.on("close", () => reject(error));
+      else reject(error);
       if (killChild) {
         try {
           child.kill();
@@ -2311,7 +2329,6 @@ const runWindowsWorktreeFiles = (
           // Process may have already exited.
         }
       }
-      reject(error);
     };
 
     const reportProgress = (event: WindowsWorktreeProgress) => {
@@ -2338,6 +2355,7 @@ const runWindowsWorktreeFiles = (
         targets,
         noWriters: options.noWriters,
         removeStageId: removeStageId?.toString(),
+        keepGitFile: options.keepGitFile,
         finished: finishedNs === undefined ? undefined : (finishedNs / 100n).toString(),
         expectedVolumeSerial: options.expectedVolumeSerial?.toString(),
         maxWorkers: options.maxWorkers,

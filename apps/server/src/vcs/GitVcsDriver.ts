@@ -58,6 +58,7 @@ import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as CheckpointCaptureIndex from "./checkpointCaptureIndex.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import { removeTree } from "../process/removeTree.ts";
 
 export interface ExecuteGitInput {
   readonly operation: string;
@@ -1569,7 +1570,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ),
           ),
         (directory) =>
-          fileSystem.remove(directory, { recursive: true, force: true }).pipe(
+          removeTree(directory, { force: true }).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not remove private checkpoint objects", {
                 reason: cause.reason._tag,

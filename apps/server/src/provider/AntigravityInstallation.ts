@@ -51,6 +51,7 @@ import {
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
 } from "./antigravityAuthSupport.ts";
+import { removeTree, temporaryTree } from "../process/removeTree.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const DOWNLOAD_TIMEOUT = "45 minutes";
@@ -415,9 +416,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   const removeReleaseDirectory = Effect.fn("AntigravityInstallation.removeReleaseDirectory")(
     function* (directory: string) {
       yield* unlockDirectoryTree(directory);
-      yield* fs
-        .remove(directory, { recursive: true, force: true })
-        .pipe(retryWhileWindowsHoldsHandles);
+      yield* removeTree(directory, { force: true }).pipe(retryWhileWindowsHoldsHandles);
     },
   );
 
@@ -782,9 +781,10 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         const profileDirectory = yield* Effect.acquireRelease(
           fs.makeTempDirectory({ prefix: "t3-antigravity-validate-" }),
           (directory) =>
-            fs
-              .remove(directory, { recursive: true, force: true })
-              .pipe(retryWhileWindowsHoldsHandles, Effect.orDie),
+            removeTree(directory, { force: true }).pipe(
+              retryWhileWindowsHoldsHandles,
+              Effect.orDie,
+            ),
         );
         const profile = yield* prepareAntigravityProfile({
           profileDirectory,
@@ -970,7 +970,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           `Antigravity needs at least ${Math.ceil(required / 1024 / 1024)} MiB of free space to install.`,
         );
       }
-      const staging = yield* fs.makeTempDirectoryScoped({
+      const staging = yield* temporaryTree(fs, {
         directory: versionsDirectory,
         prefix: ".install-",
       });
@@ -1591,9 +1591,9 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                     yield* unlockDirectoryTree(versionsDirectory);
                   }
                 }
-                yield* fs
-                  .remove(managedDirectory, { recursive: true, force: true })
-                  .pipe(retryWhileWindowsHoldsHandles);
+                yield* removeTree(managedDirectory, { force: true }).pipe(
+                  retryWhileWindowsHoldsHandles,
+                );
               }),
             );
           }

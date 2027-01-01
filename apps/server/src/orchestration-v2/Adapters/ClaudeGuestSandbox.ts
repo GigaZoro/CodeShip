@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { resolvePackagedCodexMetadataBinary } from "../../textGeneration/packagedCodexMetadata.ts";
 import { runClaudeCli } from "../../provider/Drivers/ClaudeExecutable.ts";
+import { temporaryTree } from "../../process/removeTree.ts";
 
 const encodeTomlString = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
@@ -50,9 +51,7 @@ export const makeClaudeGuestSandbox = Effect.fn("ClaudeGuestSandbox.make")(funct
     (yield* resolvePackagedCodexMetadataBinary()) ??
     (yield* Effect.promise(async () => executable("codex", platform, { PATH: searchPath }, "/")));
   if (!binary || !path.isAbsolute(binary)) return yield* new ClaudeGuestSandboxUnavailable();
-  const control = yield* fs.realPath(
-    yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-guest-" }),
-  );
+  const control = yield* fs.realPath(yield* temporaryTree(fs, { prefix: "t3-claude-guest-" }));
   const scratch = path.join(control, "scratch");
   yield* fs.makeDirectory(scratch, { mode: 0o700 });
   const config = path.join(scratch, "claude");

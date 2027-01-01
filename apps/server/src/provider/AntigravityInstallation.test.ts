@@ -23,6 +23,8 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 
+import { vi } from "vite-plus/test";
+import * as TreeRemoval from "../process/removeTree.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import { type AntigravityCliReleaseAsset } from "./antigravityCliRelease.ts";
@@ -113,6 +115,17 @@ interface HarnessOptions {
   readonly updateChecksEnabled?: Effect.Effect<boolean>;
 }
 
+const stagingReleases = new WeakMap<FileSystem.FileSystem, Deferred.Deferred<void>>();
+const makeTemporaryTree = TreeRemoval.temporaryTree;
+vi.spyOn(TreeRemoval, "temporaryTree").mockImplementation((fs, settings) => {
+  const released = stagingReleases.get(fs);
+  const create = makeTemporaryTree(fs, settings);
+  // Finalizers run in reverse order. Notify the test only once the real deletion has closed.
+  return settings?.prefix === ".install-" && released
+    ? Effect.addFinalizer(() => Deferred.succeed(released, undefined)).pipe(Effect.andThen(create))
+    : create;
+});
+
 const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
   options: HarnessOptions = {},
 ) {
@@ -153,18 +166,8 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
     executable: AntigravityInstallation.AntigravityExecutable;
     version: string;
   }> = [];
-  const installationFs = options.fileSystem ?? fs;
-  const trackedFs = FileSystem.FileSystem.of({
-    ...installationFs,
-    makeTempDirectoryScoped: (settings) =>
-      settings?.prefix === ".install-"
-        ? Effect.acquireRelease(installationFs.makeTempDirectory(settings), (directory) =>
-            fs
-              .remove(directory, { recursive: true, force: true })
-              .pipe(Effect.orDie, Effect.andThen(Deferred.succeed(stagingReleased, undefined))),
-          )
-        : installationFs.makeTempDirectoryScoped(settings),
-  });
+  const trackedFs = FileSystem.FileSystem.of({ ...(options.fileSystem ?? fs) });
+  stagingReleases.set(trackedFs, stagingReleased);
   const installation = yield* AntigravityInstallation.makeAntigravityInstallation({
     baseDir,
     ...(options.native ? {} : { releaseAsset: asset }),
