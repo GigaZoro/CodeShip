@@ -23,6 +23,7 @@ import {
 } from "./atomicWrite.ts";
 import * as HostProcess from "./HostProcess.ts";
 import { resolveSymlinkTarget } from "./symlink.ts";
+import { isWindowsHost } from "./testing/hostPlatform.ts";
 import { linkDirectory, symlinksSupported } from "./testing/symlinks.ts";
 
 const isFileRewriteRefused = Schema.is(FileRewriteRefusedError);
@@ -777,6 +778,105 @@ it.layer(NodeServices.layer)("writeFileStringAtomically", (it) => {
     }),
   );
 
+  it.effect.each(["new file", "read file", "own file"] as const)(
+    "an interrupt while the commit is in flight still reports the commit (%s)",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-atomic-write-" });
+        const filePath = path.join(root, "settings.json");
+        if (kind !== "new file") yield* fs.writeFileString(filePath, "before");
+        const seen = yield* readFileToRewrite(filePath);
+        const landed = yield* Deferred.make<void>();
+        const answer = yield* Deferred.make<void>();
+        // The OS finishes a rename or link that has started, whoever stops waiting for its answer.
+        const inFlight = (commit: Effect.Effect<void, PlatformError.PlatformError>) =>
+          Effect.uninterruptible(commit).pipe(
+            Effect.andThen(Deferred.succeed(landed, undefined)),
+            Effect.andThen(Deferred.await(answer)),
+          );
+        const slowFs = FileSystem.make({
+          ...fs,
+          link: (from, to) => inFlight(fs.link(from, to)),
+          rename: (from, to) => inFlight(fs.rename(from, to)),
+        });
+        let committedCount = 0;
+        const onCommitted = () => {
+          committedCount += 1;
+        };
+        const save =
+          kind === "own file"
+            ? writeFileStringAtomically({
+                filePath,
+                contents: "after",
+                replaces: "any",
+                onCommitted,
+              })
+            : writeFileStringAtomically({
+                filePath,
+                contents: "after",
+                replaces: seen,
+                onCommitted,
+              });
+        const saving = yield* save.pipe(
+          Effect.provideService(FileSystem.FileSystem, slowFs),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(landed);
+        const interrupting = yield* Fiber.interrupt(saving).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.succeed(answer, undefined);
+        yield* Fiber.join(interrupting);
+
+        assert.strictEqual(yield* fs.readFileString(filePath), "after");
+        assert.strictEqual(committedCount, 1);
+      }),
+  );
+
+  // Each OS has its own answer for a volume without hard links; elsewhere the same code means a refusal.
+  it.effect.each(
+    [
+      { platform: "linux" as const, code: "EPERM", saves: true },
+      { platform: "win32" as const, code: "EISDIR", saves: true },
+      { platform: "darwin" as const, code: "ENOTSUP", saves: true },
+      { platform: "darwin" as const, code: "EPERM", saves: false },
+    ].filter(({ platform }) => !isWindowsHost || platform === "win32"),
+  )(
+    "creates a file where $platform answers $code to a hard link: $saves",
+    ({ platform, code, saves }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-atomic-write-" });
+        const filePath = path.join(root, "settings.json");
+        const linkFailure = PlatformError.systemError({
+          _tag: "Unknown",
+          module: "FileSystem",
+          method: "link",
+          pathOrDescriptor: filePath,
+          cause: Object.assign(new Error(`${code}, link`), { code }),
+        });
+        const exit = yield* writeFileStringAtomically({
+          filePath,
+          contents: "created",
+          replaces: yield* readFileToRewrite(filePath),
+        }).pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            FileSystem.make({ ...fs, link: () => Effect.fail(linkFailure) }),
+          ),
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.exit,
+        );
+
+        assert.deepStrictEqual(exit, saves ? Exit.void : Exit.fail(linkFailure));
+        assert.strictEqual(yield* fs.exists(filePath), saves);
+        if (saves) assert.strictEqual(yield* fs.readFileString(filePath), "created");
+      }),
+  );
+
   it.effect("serializes concurrent in-process rewrites on the same target file", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -989,33 +1089,11 @@ it.layer(NodeServices.layer)("writeFileStringAtomically", (it) => {
   );
 
   it.effect.each([
-    {
-      label: "case-folded spellings on darwin",
-      platform: "darwin" as const,
-      realName: "settings.json",
-      aliasName: "Settings.json",
-    },
-    {
-      label: "NFC and NFD spellings on darwin",
-      platform: "darwin" as const,
-      realName: "cafe\u0301.json",
-      aliasName: "caf\u00e9.json",
-    },
-    {
-      label: "case-folded spellings on win32",
-      platform: "win32" as const,
-      realName: "settings.json",
-      aliasName: "Settings.json",
-    },
-    {
-      label: "case-folded spellings on case-insensitive linux mount",
-      platform: "linux" as const,
-      realName: "settings.json",
-      aliasName: "Settings.json",
-    },
+    { label: "upper and lower case", realName: "settings.json", aliasName: "Settings.json" },
+    { label: "NFC and NFD", realName: "cafe\u0301.json", aliasName: "caf\u00e9.json" },
   ])(
     "serializes concurrent in-process rewrites across equivalent filename spellings ($label)",
-    ({ platform, realName, aliasName }) =>
+    ({ realName, aliasName }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -1099,7 +1177,6 @@ it.layer(NodeServices.layer)("writeFileStringAtomically", (it) => {
           onCommitted: () => {},
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, racingFs),
-          Effect.provideService(HostProcess.Platform, platform),
           Effect.provideService(AtomicWriteLockObserver, observeLock),
           Effect.exit,
           Effect.forkChild({ startImmediately: true }),
@@ -1113,7 +1190,6 @@ it.layer(NodeServices.layer)("writeFileStringAtomically", (it) => {
           onCommitted: () => {},
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, racingFs),
-          Effect.provideService(HostProcess.Platform, platform),
           Effect.provideService(AtomicWriteLockObserver, observeLock),
           Effect.exit,
           Effect.forkChild({ startImmediately: true }),
