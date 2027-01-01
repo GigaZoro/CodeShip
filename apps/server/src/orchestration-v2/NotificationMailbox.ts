@@ -1,4 +1,4 @@
-import type { MessageId } from "@t3tools/contracts/baseSchemas";
+import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import {
   latestProviderTurnForAttempt,
   type OrchestrationV2ConversationMessage,
@@ -22,7 +22,7 @@ export function isBufferedProviderNotification(
 export const PROVIDER_TURNED_OFF_FOR_PROJECT = "Provider turned off for this project.";
 
 /** Acceptance and receipts cannot commit atomically; reuse message ids for at-least-once delivery. */
-export function isUndeliveredMailboxSteer(
+function isUndeliveredMailboxSteer(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
   messageId: MessageId,
 ): boolean {
@@ -36,4 +36,54 @@ export function isUndeliveredMailboxSteer(
       latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.status ===
         "completed")
   );
+}
+
+/** A run with a wake open, in the words of `..._runs_delegated_delivery_idx`, so SQLite uses it. */
+export const completionDeliverySql = `
+  CASE WHEN json_valid(payload_json)
+    THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
+    ELSE 0 END
+`;
+
+/** A wake's delivery while it still has to be sent; undefined once it was sent, replaced or settled. */
+export function unsentCompletionDelivery(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
+  completion: {
+    readonly parentRunId: RunId;
+    readonly generation: number;
+    readonly messageId: MessageId;
+    readonly missedSteerRunId?: RunId | undefined;
+  },
+) {
+  const parentRun = projection.runs.find((run) => run.id === completion.parentRunId);
+  const cohort = parentRun?.delegatedCompletion;
+  const delivery = cohort?.delivery;
+  if (
+    parentRun === undefined ||
+    cohort?.disposition !== "open" ||
+    delivery == null ||
+    delivery.generation !== completion.generation ||
+    delivery.messageId !== completion.messageId
+  ) {
+    return undefined;
+  }
+  const message = projection.messages.find((candidate) => candidate.id === completion.messageId);
+  const sent =
+    message !== undefined &&
+    // The commit that sends a wake drops its hold.
+    delivery.held === undefined &&
+    (completion.missedSteerRunId === undefined || message.runId !== completion.missedSteerRunId) &&
+    !isUndeliveredMailboxSteer(projection, message.id);
+  if (sent) return undefined;
+  const missedRun = projection.runs.find((run) => run.id === message?.runId);
+  const wasCut =
+    missedRun !== undefined &&
+    ["interrupted", "cancelled", "rolled_back"].includes(missedRun.status);
+  return {
+    parentRun,
+    cohort,
+    delivery,
+    /** The run that missed the wake as a steer; a run that was cut short holds no place for it. */
+    queuesBehindRunId: wasCut ? undefined : missedRun?.id,
+  };
 }

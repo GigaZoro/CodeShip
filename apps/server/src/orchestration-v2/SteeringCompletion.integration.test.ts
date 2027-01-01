@@ -52,6 +52,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -588,6 +589,15 @@ const startingRunOf = (name: string) => (run: OrchestrationV2Run) =>
 const interruptedRun = (id: OrchestrationV2Run["id"]) => (run: OrchestrationV2Run) =>
   run.id === id && run.status === "interrupted";
 
+const declineSteer = (turn: ProviderAdapter.ProviderAdapterV2SteerInput) =>
+  Effect.fail(
+    new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+      driver,
+      providerThreadId: turn.providerThread.id,
+      providerTurnId: turn.providerTurnId,
+    }),
+  );
+
 const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function* (
   name: string,
   canRestart = false,
@@ -600,6 +610,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error> = () => Effect.void,
   extraAdapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]> = [],
   steerRequiresNewTurn = false,
+  layerOptions: Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2] = {},
 ) {
   const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : "opencode");
   const cwd = yield* scratchWorkspace(name);
@@ -754,7 +765,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   const layer = ProviderReplayHarness.layerWithRegistry(
     { name },
     ProviderAdapterRegistry.layerFromAdapters([adapter, ...extraAdapters]),
-    { runEffectWorker: false, inMemoryCheckpoints: true },
+    { runEffectWorker: false, inMemoryCheckpoints: true, ...layerOptions },
   );
   const createThread = Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -2355,6 +2366,144 @@ it.effect.each(declinedSteerTimings)(
     }),
 );
 
+const wakeMessageId = MessageId.make("message:wake");
+const isWake = (command: { readonly type: string }) =>
+  command.type === "message.dispatch" && "delegatedCompletion" in command;
+
+/** Ends a task of the running first turn and sends its result, which steers into that turn. */
+const sendWakeIntoTurn = Effect.fn("sendWakeIntoTurn")(function* (
+  threadId: ThreadId,
+  turn: ProviderAdapter.ProviderAdapterV2TurnInput,
+  waitsForSeat = false,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const taskId = NodeId.make("task:wake");
+  const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+    (run) => run.id === turn.runId,
+  )!;
+  const now = yield* DateTime.now;
+  yield* (yield* EventSink.EventSinkV2).write({
+    events: [
+      {
+        id: EventId.make("event:wake:cohort"),
+        type: "run.delegated-completion-updated",
+        threadId,
+        runId: turn.runId,
+        occurredAt: now,
+        payload: {
+          runId: turn.runId,
+          delegatedCompletion: {
+            disposition: "open",
+            nextGeneration: 2,
+            delivery: { generation: 1, messageId: wakeMessageId, taskIds: [taskId] },
+          },
+        },
+      },
+      {
+        id: EventId.make("event:wake:task"),
+        type: "subagent.updated",
+        threadId,
+        runId: turn.runId,
+        nodeId: taskId,
+        occurredAt: now,
+        payload: {
+          id: taskId,
+          threadId,
+          runId: turn.runId,
+          demandId: parentRun.demandId ?? null,
+          parentNodeId: turn.rootNodeId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId: instanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Do background work",
+          title: "Background test",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "claimed", observedByRunId: null },
+          status: "completed",
+          result: "done",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      },
+    ],
+  });
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make("wake"),
+    threadId,
+    messageId: wakeMessageId,
+    text: "Delegated task completed",
+    attachments: [],
+    dispatchMode: { type: "queue_after_active" },
+    delegatedCompletion: { parentRunId: turn.runId, generation: 1, taskIds: [taskId] },
+    ...(waitsForSeat ? { deliversResult: true } : {}),
+    createdBy: "agent",
+    creationSource: "server",
+  });
+});
+
+/** Completes the running first turn and starts what queued behind it. */
+const completeTurn = Effect.fn("completeTurn")(function* (
+  threadId: ThreadId,
+  first: ProviderAdapter.ProviderAdapterV2TurnInput,
+  events: Queue.Enqueue<ProviderAdapter.ProviderAdapterV2Event>,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+  const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+  const settled = yield* orchestrator.streamDomainEvents.pipe(
+    Stream.filter(
+      (event) =>
+        event.type === "run.updated" &&
+        event.payload.id === first.runId &&
+        event.payload.status === "completed",
+    ),
+    Stream.take(1),
+    Stream.runDrain,
+    Effect.forkScoped({ startImmediately: true }),
+  );
+  yield* Queue.offer(events, {
+    type: "provider_turn.updated",
+    driver,
+    providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
+  });
+  yield* Queue.offer(events, {
+    type: "turn.terminal",
+    driver,
+    providerThreadId: turn.providerThreadId,
+    providerTurnId: turn.id,
+    runOrdinal: first.runOrdinal,
+    status: "completed",
+    failure: null,
+    threadDisposition: "reusable",
+  });
+  yield* Fiber.join(settled);
+  yield* worker.drain();
+  yield* orchestrator.resumeQueuedRuns;
+  yield* worker.drain();
+});
+
+const wakeEffects = Effect.gen(function* () {
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  return (yield* outbox.listByCommandId(CommandId.make("wake"))).map((effect) => [
+    effect.request.type,
+    effect.status,
+    effect.attemptCount,
+  ]);
+});
+const queuedMessageIds = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projection = yield* orchestrator.getThreadProjection(threadId);
+    return queuedRunsInDeliveryOrder(projection).map((run) => run.userMessageId);
+  });
+
 // regression: #41509 a declined steer of a delegated completion wake must still queue the wake
 it.effect.each([false, true])(
   "queues a delegated completion wake whose steer the provider declined (waits for a seat: %s)",
@@ -2367,146 +2516,249 @@ it.effect.each([false, true])(
         Effect.void,
         true,
         undefined,
-        (turn) =>
-          Effect.fail(
-            new ProviderAdapter.ProviderAdapterSteerDeclinedError({
-              driver,
-              providerThreadId: turn.providerThread.id,
-              providerTurnId: turn.providerTurnId,
-            }),
-          ),
+        declineSteer,
       );
       yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const threadId = yield* startFirstTurn;
-        const first = started[0]!;
-        const messageId = MessageId.make("message:declined-wake");
-        const taskId = NodeId.make("task:declined-wake");
-        const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-          (run) => run.id === first.runId,
-        )!;
-        const now = yield* DateTime.now;
-        yield* (yield* EventSink.EventSinkV2).write({
-          events: [
-            {
-              id: EventId.make("event:declined-wake:cohort"),
-              type: "run.delegated-completion-updated",
-              threadId,
-              runId: first.runId,
-              occurredAt: now,
-              payload: {
-                runId: first.runId,
-                delegatedCompletion: {
-                  disposition: "open",
-                  nextGeneration: 2,
-                  delivery: { generation: 1, messageId, taskIds: [taskId] },
-                },
-              },
-            },
-            {
-              id: EventId.make("event:declined-wake:task"),
-              type: "subagent.updated",
-              threadId,
-              runId: first.runId,
-              nodeId: taskId,
-              occurredAt: now,
-              payload: {
-                id: taskId,
-                threadId,
-                runId: first.runId,
-                demandId: parentRun.demandId ?? null,
-                parentNodeId: first.rootNodeId,
-                origin: "app_owned",
-                createdBy: "agent",
-                driver,
-                providerInstanceId: instanceId,
-                providerThreadId: null,
-                childThreadId: null,
-                nativeTaskRef: null,
-                prompt: "Do background work",
-                title: "Background test",
-                model: null,
-                completionWake: "always",
-                completionDelivery: { state: "claimed", observedByRunId: null },
-                status: "completed",
-                result: "done",
-                startedAt: now,
-                completedAt: now,
-                updatedAt: now,
-              },
-            },
-          ],
-        });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("wake"),
-          threadId,
-          messageId,
-          text: "Delegated task completed",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          delegatedCompletion: { parentRunId: first.runId, generation: 1, taskIds: [taskId] },
-          ...(waitsForSeat ? { deliversResult: true } : {}),
-          createdBy: "agent",
-          creationSource: "server",
-        });
+        yield* sendWakeIntoTurn(threadId, started[0]!, waitsForSeat);
         yield* worker.drain();
-        const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
-          CommandId.make("wake"),
-        );
         assert.deepEqual(
-          effects.map((effect) => [effect.request.type, effect.status]),
-          [["provider-turn.steer", "succeeded"]],
+          yield* wakeEffects,
+          [["provider-turn.steer", "succeeded", 1]],
           "the declined steer's queue fallback was rejected",
         );
-        const pending = yield* orchestrator.getThreadProjection(threadId);
-        const queued = pending.runs.find(
-          (run) => run.userMessageId === messageId && run.id !== first.runId,
-        );
-        assert.equal(queued?.status, "queued");
+        assert.deepEqual(yield* queuedMessageIds(threadId), [wakeMessageId]);
 
-        const turn = pending.providerTurns[0]!;
-        const settled = yield* orchestrator.streamDomainEvents.pipe(
-          Stream.filter(
-            (event) =>
-              event.type === "run.updated" &&
-              event.payload.id === first.runId &&
-              event.payload.status === "completed",
-          ),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.forkScoped,
-        );
-        yield* Queue.offer(events, {
-          type: "provider_turn.updated",
-          driver,
-          providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
-        });
-        yield* Queue.offer(events, {
-          type: "turn.terminal",
-          driver,
-          providerThreadId: turn.providerThreadId,
-          providerTurnId: turn.id,
-          runOrdinal: first.runOrdinal,
-          status: "completed",
-          failure: null,
-          threadDisposition: "reusable",
-        });
-        yield* Fiber.join(settled);
-        yield* worker.drain();
-        yield* orchestrator.resumeQueuedRuns;
-        yield* worker.drain();
-        const kept = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-          (run) => run.id === queued?.id,
+        yield* completeTurn(threadId, started[0]!, events);
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const wake = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === wakeMessageId && run.id !== started[0]!.runId,
         );
         // The turn gave its seat up when it ended, so only the line may start a result it never read.
         assert.deepEqual(
-          [started[1]?.message.messageId, kept?.queueHeldByRepoCap],
-          waitsForSeat ? [undefined, true] : [messageId, undefined],
+          [started[1]?.message.messageId, wake?.queueHeldByRepoCap],
+          waitsForSeat ? [undefined, true] : [wakeMessageId, undefined],
         );
       }).pipe(Effect.provide(layer));
     }),
+);
+
+// regression: AB#24007 a refused steer fallback retried in the effect outbox, then was lost
+it.effect("queues a wake behind the running turn that could only run it as its own", () =>
+  Effect.gen(function* () {
+    const { events, started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-wake-needs-turn",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      (turn) =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterSteerRunError({
+            driver,
+            providerThreadId: turn.providerThread.id,
+            providerTurnId: turn.providerTurnId,
+            requiresNewTurn: true,
+          }),
+        ),
+      [],
+      false,
+      { runContinuationWorker: true },
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const queued = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) => event.type === "run.created" && event.payload.userMessageId === wakeMessageId,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* sendWakeIntoTurn(threadId, started[0]!);
+      yield* worker.drain();
+      assert.deepEqual(yield* wakeEffects, [["provider-turn.steer", "succeeded", 1]]);
+      yield* Fiber.join(queued);
+
+      yield* completeTurn(threadId, started[0]!, events);
+      assert.deepEqual(
+        started.map((turn) => turn.message.messageId),
+        [MessageId.make("message:first"), wakeMessageId],
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// regression: AB#24007 a declined wake of a turned-off provider stayed open with nothing to send it
+it.effect("drops a declined wake once its provider is turned off", () =>
+  Effect.gen(function* () {
+    const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-declined-wake-disabled",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      declineSteer,
+      [],
+      false,
+      {
+        runContinuationWorker: true,
+        wrapThreadDispatch: (dispatch) => (command) =>
+          isWake(command)
+            ? Effect.fail(
+                new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
+                  projectId: ProjectId.make("project:wake"),
+                  instanceId,
+                }),
+              )
+            : dispatch(command),
+      },
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const dropped = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.payload.completionDelivery?.state === "disposed",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* sendWakeIntoTurn(threadId, started[0]!);
+      yield* worker.drain();
+      assert.deepEqual(yield* wakeEffects, [["provider-turn.steer", "succeeded", 1]]);
+      const seen = yield* Fiber.join(dropped).pipe(
+        Effect.timeoutOption("10 seconds"),
+        TestClock.withLive,
+      );
+      assert.isTrue(Option.isSome(seen), "the turned-off provider's wake stayed open");
+      assert.isUndefined((yield* orchestrator.getThreadShell(threadId))?.undeliveredResults);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// regression: AB#24007 a refused steer fallback had a second retry loop and never showed its reason
+it.effect("keeps one retry loop for a declined wake the chat refuses, and shows why", () =>
+  Effect.gen(function* () {
+    const noAccount = "Auto found no account for this model.";
+    let refusing = true;
+    const attempts: string[] = [];
+    const attempted = yield* Queue.unbounded<void>();
+    const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-declined-wake-refused",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      (turn) => (turn.message.messageId === wakeMessageId ? declineSteer(turn) : Effect.void),
+      [],
+      false,
+      {
+        runContinuationWorker: true,
+        wrapThreadDispatch: (dispatch) => (command) => {
+          if (!isWake(command)) return dispatch(command);
+          attempts.push(command.commandId);
+          Queue.offerUnsafe(attempted, undefined);
+          return refusing
+            ? Effect.fail(
+                new Orchestrator.OrchestratorAutoRouteUnavailableError({
+                  commandId: command.commandId,
+                  detail: noAccount,
+                }),
+              )
+            : dispatch(command);
+        },
+      },
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const shownHold = Effect.map(
+        orchestrator.getThreadShell(threadId),
+        (shell) => shell?.undeliveredResults?.held,
+      );
+      /** Lets time pass until `reached` matches an event. */
+      const passTimeUntil = Effect.fnUntraced(function* (
+        reached: (event: OrchestrationV2DomainEvent) => boolean,
+      ) {
+        const seen = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(reached),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Effect.raceFirst(
+          Fiber.join(seen),
+          TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+        );
+      });
+      const userMessage = (id: string, deliveryIntent: "queue" | "steer") =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          threadId,
+          messageId: MessageId.make(`message:${id}`),
+          text: id,
+          attachments: [],
+          modelSelection: runSelection,
+          dispatchMode:
+            deliveryIntent === "steer"
+              ? { type: "steer_active", targetRunId: started[0]!.runId }
+              : { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+      yield* sendWakeIntoTurn(threadId, started[0]!);
+      yield* worker.drain();
+      assert.deepEqual(yield* wakeEffects, [["provider-turn.steer", "succeeded", 1]]);
+      yield* passTimeUntil(
+        (event) =>
+          event.type === "run.delegated-completion-updated" &&
+          event.payload.delegatedCompletion.delivery?.held !== undefined,
+      );
+      assert.equal((yield* shownHold)?.reason, noAccount);
+
+      // No time passes here, so only an offer can try again: one for each accepted message.
+      const offered = Queue.take(attempted).pipe(
+        Effect.timeoutOption("10 seconds"),
+        TestClock.withLive,
+        Effect.map(Option.isSome),
+      );
+      yield* Queue.takeAll(attempted);
+      const before = attempts.length;
+      yield* userMessage("steer", "steer");
+      yield* worker.drain();
+      assert.deepEqual(steered.slice(-1), ["steer"]);
+      assert.isTrue(yield* offered, "the accepted steer did not try the wake again");
+      yield* userMessage("later", "queue");
+      assert.isTrue(yield* offered, "the queued message did not try the wake again");
+
+      refusing = false;
+      yield* passTimeUntil(
+        (event) => event.type === "run.created" && event.payload.userMessageId === wakeMessageId,
+      );
+      assert.lengthOf(attempts, before + 3);
+      assert.lengthOf(new Set(attempts), attempts.length);
+      assert.isUndefined(yield* shownHold);
+      // The chat took the wake after the queued message, so it runs after it, and once.
+      assert.deepEqual(yield* queuedMessageIds(threadId), [
+        MessageId.make("message:later"),
+        wakeMessageId,
+      ]);
+    }).pipe(Effect.provide(layer));
+  }),
 );
 
 // regression: #26695 cancelling a Copilot prompt to steer it kills its background agents
