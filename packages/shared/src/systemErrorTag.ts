@@ -3,6 +3,7 @@ import type * as PlatformError from "effect/PlatformError";
 const TAGS: Partial<Record<string, PlatformError.SystemErrorTag>> = {
   ENOENT: "NotFound",
   EACCES: "PermissionDenied",
+  EPERM: "PermissionDenied",
   EEXIST: "AlreadyExists",
   EISDIR: "BadResource",
   ENOTDIR: "BadResource",
