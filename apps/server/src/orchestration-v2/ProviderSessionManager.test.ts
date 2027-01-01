@@ -20,6 +20,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { GitCommandError } from "@t3tools/contracts/git";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NetAddress from "effect/net/NetAddress";
@@ -73,6 +74,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { backgroundWorkStoppedNoticeId } from "./RestartBackgroundNote.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -7873,6 +7875,88 @@ it.effect.each(["missing", "file"] as const)(
         );
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+const guardedWorktree = "/worktrees/project/thread";
+it.effect.each([
+  {
+    outcome: "a Git the host could not start",
+    failure: new GitCommandError({
+      operation: "WorkspaceGuard.git",
+      command: "git",
+      cwd: guardedWorktree,
+      reason: "host_exhausted",
+      detail: "Failed to spawn Git process.",
+    }),
+    tag: "ProviderSessionOpenError",
+    message:
+      "This computer is out of processes, open files or memory, so Git could not run. Close some programs, then try again.",
+  },
+  {
+    outcome: "a project that could not be read",
+    failure: new WorkspaceGuard.WorktreeRecreateError({
+      worktreePath: guardedWorktree,
+      branch: "feature",
+      cause: new Error("database is locked"),
+    }),
+    tag: "ProviderSessionOpenError",
+    message: "Failed to open provider instance",
+  },
+  {
+    outcome: "a checkout of another repository",
+    failure: new WorkspaceGuard.WorkspaceMissingDiagnostic({
+      reason: "foreign_checkout",
+      worktreePath: guardedWorktree,
+      branch: "feature",
+    }),
+    tag: "ProviderWorkspaceMissingError",
+    message: `The workspace ${guardedWorktree} is not a usable checkout`,
+  },
+])("reports $outcome as itself when a session opens", ({ failure, tag, message }) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadId = ThreadId.make("thread-guarded-workspace");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const created = yield* makeThreadCreatedEvent({
+        idAllocator,
+        threadId,
+        now: yield* DateTime.now,
+      });
+      yield* eventSink.write({
+        events: [{ ...created, payload: { ...created.payload, worktreePath: guardedWorktree } }],
+      });
+
+      const error = yield* manager
+        .open({ threadId, providerSessionId, modelSelection, runtimePolicy })
+        .pipe(Effect.flip);
+
+      assert.strictEqual(error._tag, tag);
+      assert.include(error.message, message);
+      assert.notInclude(error.message, "no longer exists");
+      assert.equal((yield* Ref.get(state)).openCount, 0);
+    }).pipe(
+      Effect.provide(
+        layerTest({ state, idleTimeoutMs: 60_000 }).pipe(
+          Layer.provide(
+            Layer.mock(WorkspaceGuard.WorkspaceGuard)({
+              verify: () =>
+                failure._tag !== "GitCommandError" ||
+                WorkspaceGuard.isWorkspaceGitUnanswered(failure)
+                  ? Effect.fail(failure)
+                  : Effect.die(failure),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect(

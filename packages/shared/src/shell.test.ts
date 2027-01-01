@@ -26,6 +26,7 @@ import {
   explicitCommandPathExists,
   findBrokenCommandSymlink,
   hasErrnoCode,
+  isHostExhaustedError,
   pathSetup,
   pathSetupCommand,
   CommandAvailability,
@@ -264,6 +265,26 @@ describe("listLoginShellCandidates", () => {
       "/opt/homebrew/bin/nu",
       "/bin/zsh",
     ]);
+  });
+});
+
+describe("isHostExhaustedError", () => {
+  const failure = (code: string) => Object.assign(new Error(`spawn git ${code}`), { code });
+
+  it("finds a refused process, file or memory request anywhere in the cause chain", () => {
+    for (const code of ["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"]) {
+      expect(isHostExhaustedError(failure(code))).toBe(true);
+      expect(isHostExhaustedError(new Error("outer", { cause: { cause: failure(code) } }))).toBe(
+        true,
+      );
+    }
+  });
+
+  it("ends on other failures, including a cause that points back at itself", () => {
+    const looped: { cause?: unknown } = failure("ENOENT");
+    looped.cause = { cause: looped };
+    for (const error of [looped, failure("EACCES"), "EAGAIN", undefined])
+      expect(isHostExhaustedError(error)).toBe(false);
   });
 });
 

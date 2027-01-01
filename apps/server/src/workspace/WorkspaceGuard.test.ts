@@ -40,6 +40,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   layerNoTaskFolders,
   layerRealGit,
+  RefusedGitStart,
 } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as WorkspaceGuard from "./WorkspaceGuard.ts";
@@ -231,13 +232,15 @@ const releaseRecord = Effect.fn("test.releaseRecord")(function* (worktreePath: s
   yield* store.setReleaseStage({ worktreePath, state: "released", releaseStage: "released" });
 });
 
+const unansweredReasons = ["timed_out", "host_exhausted", "no_answer"] as const;
+
 it.effect.each([
-  "common directory",
-  "checkout",
-  "unborn checkout",
-  "dubious ownership",
-  "none",
-] as const)("workspace Git probe preserves the outcome for %s", (probe) =>
+  ...(["common directory", "checkout", "unborn checkout"] as const).flatMap((probe) =>
+    unansweredReasons.map((reason) => ({ probe, reason })),
+  ),
+  { probe: "dubious ownership", reason: undefined },
+  { probe: "none", reason: undefined },
+] as const)("workspace Git probe preserves the outcome for $probe ($reason)", ({ probe, reason }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -269,8 +272,8 @@ it.effect.each([
                     operation,
                     cwd,
                     command: "git",
-                    detail: "Git command timed out.",
-                    reason: "timed_out",
+                    detail: "Git gave no answer.",
+                    reason,
                   }),
                 );
               }
@@ -323,7 +326,7 @@ it.effect.each([
       const expected =
         probe === "dubious ownership"
           ? ({ tag: "WorkspaceMissingDiagnostic", reason: "foreign_checkout" } as const)
-          : ({ tag: "GitCommandError", reason: "timed_out" } as const);
+          : ({ tag: "GitCommandError", reason } as const);
       assert.deepEqual(failures, [expected, expected]);
     }).pipe(Effect.provide(layerProbe));
   }).pipe(
@@ -1379,6 +1382,37 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         assert.deepEqual(reasons, ["human_locked", "circuit_open", "human_locked"]);
         assert.strictEqual(yield* store.readRecoveryBreaker(worktreePath), "feat/breaker@unknown");
       }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect.each([
+      { command: "worktree list", code: "EAGAIN", reason: "host_exhausted" },
+      { command: "worktree list", code: "EACCES", reason: "no_answer" },
+      // Cleaning up the old entry wraps this failure in one of its own.
+      { command: "diff-index --cached", code: "EAGAIN", reason: "host_exhausted" },
+    ] as const)(
+      "a Git that gave no answer during recovery leaves the breaker closed: $command ($reason)",
+      ({ command, code, reason }) =>
+        Effect.gen(function* () {
+          const { root, worktreePath, thread } = yield* missingWorktree("feat/unanswered");
+          git(root, "worktree", "lock", "--reason", MANAGED_WORKTREE_LOCK_REASON, worktreePath);
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          const store = yield* WorktreeOwnershipStore;
+          const automaticRun = guard.ensure(thread, {
+            entryPoint: "turn-start",
+            explicitRetry: false,
+          });
+
+          const unanswered = yield* Effect.exit(automaticRun).pipe(
+            Effect.provideService(RefusedGitStart, (args) =>
+              args.join(" ").includes(command) ? code : undefined,
+            ),
+          );
+          assert.strictEqual(reasonOf(unanswered), reason);
+          assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
+
+          assert.strictEqual((yield* automaticRun)._tag, "recovered");
+          assert.isTrue(isLive(worktreePath));
+        }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
     it.effect("clears the breaker once recovery succeeds", () =>

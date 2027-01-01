@@ -61,6 +61,7 @@ export {
 import { shellLatestRunIdSql } from "../orchestration-v2/shellLatestRun.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { matchesSavedCaches, savedCacheDigest } from "./setupCacheBackup.ts";
+import { findUnansweredGit, isWorkspaceGitUnanswered } from "./WorkspaceGuardService.ts";
 import {
   inspectTrackedModes,
   modeError,
@@ -640,12 +641,10 @@ const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
     return null;
   },
   Effect.catch((error) =>
-    Effect.succeed(
-      failedCheckHold(
-        "tracked POSIX metadata could not be preserved",
-        "verifying tracked permissions",
-        error,
-      ),
+    failedGitCheckHold(
+      "tracked POSIX metadata could not be preserved",
+      "verifying tracked permissions",
+      error,
     ),
   ),
 );
@@ -696,12 +695,10 @@ export const trackedPosixMetadataHold = Effect.fn("WorktreeRelease.trackedPosixM
     );
   },
   Effect.catch((error) =>
-    Effect.succeed(
-      failedCheckHold(
-        "tracked POSIX metadata could not be preserved",
-        "reading the worktree index",
-        error,
-      ),
+    failedGitCheckHold(
+      "tracked POSIX metadata could not be preserved",
+      "reading the worktree index",
+      error,
     ),
   ),
 );
@@ -3239,6 +3236,14 @@ const failedCheckHold = (reason: string, check: string, error: unknown) => {
   return `${check} timed out${findInventoryIssue(error) ? ` (${failureText(error)})` : ""}`;
 };
 
+// A hold is a verdict on the checkout, which a Git that never answered cannot give.
+const failedGitCheckHold = (reason: string, check: string, error: unknown) => {
+  const unanswered = findUnansweredGit(error);
+  return unanswered !== undefined
+    ? Effect.fail(unanswered)
+    : Effect.succeed(failedCheckHold(reason, check, error));
+};
+
 // A later cleanup cannot turn an unverified installation into an approved one.
 const verifiedSetup = (
   request: Pick<ReleaseRequest, "requiresSetupProof" | "savedFiles" | "savedSetupExtras">,
@@ -4370,9 +4375,13 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       const marker = read.bytes.toString("utf8");
       const hash = marker.endsWith("\n") ? marker.slice(0, -1) : "";
       if (!oid.test(hash) || /^0+$/.test(hash)) return "worktree history could not be inspected";
-      const objectType = yield* Effect.result(readHistoryGit(["cat-file", "-t", hash]));
-      if (Result.isFailure(objectType) || objectType.success.trim() !== "commit")
-        return "worktree history could not be inspected";
+      const objectType = yield* readHistoryGit(["cat-file", "-t", hash]).pipe(
+        Effect.catchIf(
+          (error) => !isWorkspaceGitUnanswered(error),
+          () => Effect.succeed(""),
+        ),
+      );
+      if (objectType.trim() !== "commit") return "worktree history could not be inspected";
       tips.add(hash);
       worktreeTips.add(hash);
       if (tips.size > 256) return "worktree history exceeds inspection limit";
@@ -4568,7 +4577,7 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       reproduceModes(cwd, request.trackedModesV1.files, index, true),
     );
     if (Result.isFailure(trial))
-      return failedCheckHold(
+      return yield* failedGitCheckHold(
         "tracked permissions could not be restored",
         "testing permission recovery",
         trial.failure,

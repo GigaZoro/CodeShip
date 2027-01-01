@@ -202,7 +202,7 @@ export class ProviderSessionOpenError extends Schema.TaggedError<ProviderSession
   },
 ) {
   override get message(): string {
-    if (WorkspaceGuard.isWorkspaceGitTimeout(this.cause)) return this.cause.message;
+    if (WorkspaceGuard.isWorkspaceGitUnanswered(this.cause)) return this.cause.message;
     return `Failed to open provider instance ${this.instanceId} session ${this.providerSessionId}.`;
   }
 }
@@ -4410,13 +4410,17 @@ export const layerWithOptions = (
                     if (thread !== null && thread.worktreePath !== null) {
                       yield* workspaceGuard.value.verify(thread, "session").pipe(
                         Effect.mapError((cause) =>
-                          WorkspaceGuard.isWorkspaceGitTimeout(cause)
-                            ? new ProviderSessionOpenError({
+                          WorkspaceGuard.isWorkspaceMissingDiagnostic(cause)
+                            ? new ProviderWorkspaceMissingError({
+                                threadId: input.threadId,
+                                cwd,
+                                detail: cause.message,
+                              })
+                            : new ProviderSessionOpenError({
                                 instanceId: input.modelSelection.instanceId,
                                 providerSessionId: input.providerSessionId,
                                 cause,
-                              })
-                            : new ProviderWorkspaceMissingError({ threadId: input.threadId, cwd }),
+                              }),
                         ),
                       );
                     }

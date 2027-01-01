@@ -18,7 +18,8 @@ import * as TaskFolders from "./TaskFolders.ts";
 import { gitObjectIdPattern } from "./WorktreeOwnershipStore.ts";
 import {
   isWorkspaceBranchCheckedOut,
-  isWorkspaceGitTimeout,
+  findUnansweredGit,
+  isWorkspaceGitUnanswered,
   isWorkspaceMissingDiagnostic,
   MANAGED_WORKTREE_LOCK_REASON,
   WorkspaceMissingDiagnostic,
@@ -68,7 +69,7 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
 
   const probeGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit: boolean) =>
     readGit(cwd, args, allowNonZeroExit).pipe(
-      Effect.catchIf(isWorkspaceGitTimeout, Effect.fail, (cause) =>
+      Effect.catchIf(isWorkspaceGitUnanswered, Effect.fail, (cause) =>
         Effect.logDebug("could not inspect Git workspace layout", { cause }).pipe(Effect.as(null)),
       ),
     );
@@ -291,12 +292,9 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     const createOptions = { refreshIndexInBackground: input.refreshIndexInBackground };
     const lastKnown =
       input.lastKnownHeadSha === null ? null : yield* commitOf(cwd, input.lastKnownHeadSha);
-    const primaryRemoteName = yield* gitWorkflow.resolvePrimaryRemoteName(cwd).pipe(
-      Effect.catchIf(
-        (error) => error.reason !== "timed_out",
-        () => Effect.succeed(null),
-      ),
-    );
+    const primaryRemoteName = yield* gitWorkflow
+      .resolvePrimaryRemoteName(cwd)
+      .pipe(Effect.catchIf(isWorkspaceGitUnanswered, Effect.fail, () => Effect.succeed(null)));
     if (branch === null || input.detached) {
       if (lastKnown !== null) {
         yield* gitWorkflow.createWorktree(
@@ -479,7 +477,9 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
   const mapRecreateError =
     (worktreePath: string, branch: string | null) =>
     (cause: unknown): WorktreeRecoveryError => {
-      if (isWorkspaceGitTimeout(cause) || isWorkspaceMissingDiagnostic(cause)) return cause;
+      const unanswered = findUnansweredGit(cause);
+      if (unanswered !== undefined) return unanswered;
+      if (isWorkspaceMissingDiagnostic(cause)) return cause;
       if (isWorktreeRecreateNoBaseError(cause)) return cause;
       if (isWorkspaceBranchCheckedOut(cause)) {
         return new WorkspaceMissingDiagnostic({ reason: "branch_in_use", worktreePath, branch });

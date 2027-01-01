@@ -9,6 +9,7 @@ import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
 import { afterEach, vi } from "vite-plus/test";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -22,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
@@ -41,6 +43,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
 import { BackupLinks, isWorktreeEntryError } from "./worktreeBackup.ts";
 import { savedCacheDigest } from "./setupCacheBackup.ts";
+import { findUnansweredGit } from "./WorkspaceGuardService.ts";
 import {
   WorktreeOwnershipStore,
   layer as WorktreeOwnershipStoreLayer,
@@ -62,6 +65,7 @@ import {
   recoverInterruptedWorktree,
   releaseHold,
   releasedWorktree,
+  trackedPosixMetadataHold,
 } from "./worktreeRelease.ts";
 import { RELEASE_PROJECTION_TABLES_SQL } from "./worktreeRelease.testkit.ts";
 
@@ -750,6 +754,91 @@ it.live.skipIf(isWindowsHost)(
         yield* fs.chmod(file, reset);
         expect(yield* fs.readFileString(data)).toBe(contents);
       }
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+/** Repeats an inspection that holds nothing, and refuses each Git command it starts once. */
+const refuseEachGitStart = Effect.fn("test.refuseEachGitStart")(function* <E, R>(
+  inspection: Effect.Effect<string | null, E, R>,
+) {
+  const driver = yield* GitVcsDriver.GitVcsDriver;
+  // The checkout stays as it is, so an answer Git gave once serves every later inspection.
+  const answers = new Map<string, GitVcsDriver.ExecuteGitResult>();
+  const refused = new Set<string>();
+  let refusal: string | undefined;
+  const inspect = inspection.pipe(
+    Effect.provideService(GitVcsDriver.GitVcsDriver, {
+      ...driver,
+      execute: (input) => {
+        // A trial copy's folder carries a random id.
+        const call = input.args.join(" ").replace(/\.t3-restore-\w+/, ".t3-restore");
+        const question = JSON.stringify([input.cwd, input.args, input.env, input.stdin]);
+        const answer = answers.get(question);
+        if (answer !== undefined) return Effect.succeed(answer);
+        if (refusal !== undefined || refused.has(call))
+          return driver
+            .execute(input)
+            .pipe(Effect.tap((result) => Effect.sync(() => answers.set(question, result))));
+        refused.add(call);
+        refusal = call;
+        return Effect.fail(
+          new GitCommandError({
+            operation: input.operation,
+            command: "git",
+            cwd: input.cwd,
+            reason: "host_exhausted",
+            detail: "Failed to spawn Git process.",
+          }),
+        );
+      },
+    }),
+    Effect.result,
+  );
+  const verdicts: Array<unknown> = [];
+  do {
+    refusal = undefined;
+    const result = yield* inspect;
+    if (refusal === undefined) expect(result).toEqual(Result.succeed(null));
+    else if (Result.isSuccess(result)) verdicts.push({ refusal, hold: result.success });
+    else if (findUnansweredGit(result.failure) === undefined)
+      verdicts.push({ refusal, error: result.failure });
+  } while (refusal !== undefined && refused.size < 60);
+  expect(refusal).toBeUndefined();
+  return { refused: [...refused], verdicts };
+});
+
+it.live("no Git command that could not start reads as a hold on the checkout", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { admin, checkout, fs, head, path, project } = fixture;
+    // Each of these adds Git commands to the inspection.
+    yield* fs.chmod(path.join(checkout, ".gitignore"), 0o600);
+    yield* fs.writeFileString(path.join(admin, "REBASE_HEAD"), head + "\n");
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+
+    const { refused, verdicts } = yield* refuseEachGitStart(releaseHold(request, project));
+
+    expect(verdicts).toEqual([]);
+    expect(refused.length).toBeGreaterThan(5);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "no Git command that could not start reads as a hold on a checkout's file metadata",
+  () =>
+    Effect.gen(function* () {
+      const { checkout } = yield* sealedCheckout();
+
+      const { refused, verdicts } = yield* refuseEachGitStart(
+        trackedPosixMetadataHold(checkout, undefined, { allowFlagged: true }),
+      );
+
+      expect(verdicts).toEqual([]);
+      expect(refused).toEqual([
+        expect.stringMatching(/ ls-files -v --stage -z$/),
+        expect.stringMatching(/ config .* core\.symlinks$/),
+      ]);
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 

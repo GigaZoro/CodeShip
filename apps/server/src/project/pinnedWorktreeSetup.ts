@@ -16,7 +16,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
-import type * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import {
   PinnedSetupError,
   runTrackedSetupScript,
@@ -69,7 +69,17 @@ export const setupRestoredReview = Effect.fn("setupRestoredReview")(function* (
       fiber: yield* Effect.fiber,
     });
     yield* tracker.update(threadId, (snapshot) => ({ ...snapshot, worktreePath }));
-    yield* verify;
+    yield* verify.pipe(
+      // A start that tries again finds this checkout in place and would skip the setup it still needs.
+      Effect.catchIf(WorkspaceGuard.isWorkspaceGitUnanswered, () =>
+        Effect.fail(
+          new PinnedSetupError({
+            message:
+              "Git could not check the restored review checkout before its setup. Start a fresh review.",
+          }),
+        ),
+      ),
+    );
     const script = yield* runTrackedSetupScript(
       tracker,
       runner,

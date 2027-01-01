@@ -16,6 +16,7 @@ import type {
 } from "@t3tools/contracts/review";
 import { MIN_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts/settings";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+import type { VcsError } from "@t3tools/contracts/vcs";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -57,7 +58,12 @@ import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { retryWhileOsBusy } from "@t3tools/shared/osWait";
 import { timeoutProcessOption } from "@t3tools/shared/processDeadline";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
-import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
+import {
+  isHostExhaustedError,
+  resolveSpawnCommand,
+  runsGitWithoutConsole,
+} from "@t3tools/shared/shell";
+import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -855,7 +861,7 @@ export function parseDefaultBranchFromRemoteHeadRef(
   return refName.length > 0 && refName !== "HEAD" ? refName : null;
 }
 
-export function isMissingGitCwdError(error: GitCommandError): boolean {
+export function isMissingGitCwdError(error: Pick<GitCommandError, "cwd" | "cause">): boolean {
   if (!(error.cause instanceof PlatformError.PlatformError)) {
     return false;
   }
@@ -873,6 +879,60 @@ export function isMissingGitCwdError(error: GitCommandError): boolean {
     "code" in reason.cause &&
     reason.cause.code === "ENOTDIR"
   );
+}
+
+const isStartTimeout = (cause: unknown) =>
+  cause instanceof PlatformError.PlatformError && cause.reason._tag === "TimedOut";
+
+const noAnswerReason = (cwd: string, cause: unknown) =>
+  isMissingGitCwdError({ cwd, cause })
+    ? null
+    : isHostExhaustedError(cause)
+      ? "host_exhausted"
+      : isStartTimeout(cause)
+        ? "timed_out"
+        : "no_answer";
+
+/**
+ * Git could not be started or read, so it said nothing about the repository. A missing folder
+ * keeps no reason: that is an answer, and `isMissingGitCwdError` reads it from the cause.
+ */
+function gitGaveNoAnswer(
+  input: Pick<GitVcsDriver.ExecuteGitInput, "operation" | "cwd" | "args">,
+  detail: string,
+  cause: unknown,
+): GitCommandError {
+  const reason = noAnswerReason(input.cwd, cause);
+  return new GitCommandError({
+    ...gitCommandContext(input),
+    ...(reason === null ? {} : { reason }),
+    detail,
+    cause,
+  });
+}
+
+/**
+ * Why looking for a repository got no answer from Git, or null when it did. A missing folder and
+ * a missing Git are answers: asking again finds the same.
+ */
+export function unansweredVcsReason(error: VcsError) {
+  switch (error._tag) {
+    case "VcsProcessTimeoutError":
+      return "timed_out";
+    case "VcsProcessSpawnError":
+      return isMissingExecutable(error) ? null : noAnswerReason(error.cwd, error.cause);
+    case "VcsProcessStdinWriteError":
+    case "VcsProcessOutputReadError":
+      return noAnswerReason(error.cwd, error.cause);
+    case "VcsProcessMissingExitCodeError":
+      return "no_answer";
+    case "VcsProcessExitError":
+    case "VcsCheckpointStorageError":
+    case "VcsProcessOutputLimitError":
+    case "VcsRepositoryDetectionError":
+    case "VcsUnsupportedOperationError":
+      return null;
+  }
 }
 
 export { isNonRepositoryGitStderr };
@@ -1837,11 +1897,7 @@ const collectOutput = Effect.fnUntraced(function* (
   yield* Stream.runForEach(stream, processChunk).pipe(
     Effect.catchTags({
       PlatformError: (cause) =>
-        new GitCommandError({
-          ...gitCommandContext(input),
-          detail: "Failed to read Git process output.",
-          cause,
-        }),
+        Effect.fail(gitGaveNoAnswer(input, "Failed to read Git process output.", cause)),
     }),
   );
 
@@ -2295,13 +2351,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ).pipe(
           Effect.provideService(Path.Path, path),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.mapError(
-            (cause) =>
-              new GitCommandError({
-                ...gitCommandContext(commandInput),
-                detail: "Failed to create Git trace monitor.",
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            gitGaveNoAnswer(commandInput, "Failed to create Git trace monitor.", cause),
           ),
         );
         const hostEnv = yield* HostProcess.Environment;
@@ -2334,11 +2385,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
         const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
         const spawnError = (cause: unknown) =>
-          new GitCommandError({
-            ...gitCommandContext(commandInput),
-            detail: "Failed to spawn Git process.",
-            cause,
-          });
+          gitGaveNoAnswer(commandInput, "Failed to spawn Git process.", cause);
         const child = yield* commandSpawner
           .spawn(
             ChildProcess.make(executable, spawnArgs, {
@@ -2389,25 +2436,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 input.keepLineCallbacksAfterTruncation,
               ),
               child.exitCode.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new GitCommandError({
-                      ...gitCommandContext(commandInput),
-                      detail: "Failed to read Git process exit code.",
-                      cause,
-                    }),
+                Effect.mapError((cause) =>
+                  gitGaveNoAnswer(commandInput, "Failed to read Git process exit code.", cause),
                 ),
               ),
               input.stdin === undefined
                 ? Effect.void
                 : Stream.run(Stream.encodeText(Stream.make(input.stdin)), child.stdin).pipe(
-                    Effect.mapError(
-                      (cause) =>
-                        new GitCommandError({
-                          ...gitCommandContext(commandInput),
-                          detail: "Failed to write Git process input.",
-                          cause,
-                        }),
+                    Effect.mapError((cause) =>
+                      gitGaveNoAnswer(commandInput, "Failed to write Git process input.", cause),
                     ),
                   ),
             ],

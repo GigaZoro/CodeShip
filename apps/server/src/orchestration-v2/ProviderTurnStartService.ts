@@ -48,6 +48,7 @@ import { AutoQuotaRouting } from "./AutoQuotaRouting.ts";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
+import { causedBy } from "@t3tools/shared/errorCause";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
@@ -227,6 +228,12 @@ class WorktreeRecreateBlockedError extends Schema.TaggedError<WorktreeRecreateBl
     return `The released worktree path ${this.worktreePath} is already occupied. Inspect its Git registration and preserve local files before resuming this thread.`;
   }
 }
+
+/** Git that gave no answer found nothing wrong with the checkout, so the start can be tried again. */
+const blockedUnlessGitUnanswered =
+  (blocked: WorktreeRecreateBlockedError) =>
+  (cause: unknown): WorktreeRecreateBlockedError | WorkspaceGuard.WorkspaceGitUnanswered =>
+    WorkspaceGuard.findUnansweredGit(cause) ?? blocked;
 
 class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoBaseError>()(
   "WorktreeRecreateNoBaseError",
@@ -485,15 +492,6 @@ const SETUP_REFUSAL_TAGS = [
   "PinnedSetupError",
 ] as const;
 
-function causedBy(error: unknown, matches: (cause: object) => boolean): boolean {
-  const seen = new Set<unknown>();
-  for (let cause = error; Predicate.isObject(cause) && !seen.has(cause); cause = cause.cause) {
-    seen.add(cause);
-    if (matches(cause)) return true;
-  }
-  return false;
-}
-
 /**
  * The provider refused the start before the prompt reached it, by its own report. A Claude query
  * that ends before the turn attaches (such as a rejected resume point) never received it either.
@@ -522,6 +520,10 @@ const isRetryableSetupError = (cause: object) =>
   Predicate.isTagged(cause, "ProviderSetupError") &&
   Predicate.hasProperty(cause, "retryable") &&
   cause.retryable === true;
+
+// The computer was too busy to run Git, which waiting fixes. `no_answer` can be permanent.
+const isGitHostBusy = (cause: object) =>
+  WorkspaceGuard.isWorkspaceGitUnanswered(cause) && cause.reason !== "no_answer";
 
 /** A full drive, an account refusal or a setup refusal needs a change before retrying. */
 const refusedUntilChanged = (error: unknown): boolean =>
@@ -579,6 +581,7 @@ function unstartedTurnFailure(
       (wait?.afterWake === true && (!explained || causedBy(error, isAfterWakeTimeout))) ||
       isProviderStartStepTimeoutError(error) ||
       causedBy(error, isClaudeSettingsTimeout) ||
+      causedBy(error, isGitHostBusy) ||
       causedBy(error, isAcpCatalogUnavailableError) ||
       causedBy(error, isAutoStartAccountUnanswered) ||
       causedBy(error, isSessionReleasedBeforeTurn) ||
@@ -1315,6 +1318,16 @@ export const layer: Layer.Layer<
       },
     );
 
+    // A repository can have no remote; a Git that gave no answer does not say so.
+    const primaryRemoteNameOf = (cwd: string) =>
+      gitWorkflow
+        .resolvePrimaryRemoteName(cwd)
+        .pipe(
+          Effect.catchIf(WorkspaceGuard.isWorkspaceGitUnanswered, Effect.fail, () =>
+            Effect.succeed(null),
+          ),
+        );
+
     const recreateMissingWorktree = Effect.fn("ProviderTurnStartService.recreateMissingWorktree")(
       function* (input: {
         readonly thread: OrchestrationV2AppThread;
@@ -1353,11 +1366,12 @@ export const layer: Layer.Layer<
               })
               .pipe(
                 Effect.mapError(
-                  () =>
+                  blockedUnlessGitUnanswered(
                     new WorktreeRecreateBlockedError({
                       worktreePath: canonical,
                       reason: "occupied",
                     }),
+                  ),
                 ),
               );
           }),
@@ -1437,7 +1451,7 @@ export const layer: Layer.Layer<
                     releasing.request,
                     releasing.contents,
                   )
-                  .pipe(Effect.mapError(() => blocked));
+                  .pipe(Effect.mapError(blockedUnlessGitUnanswered(blocked)));
               }),
             );
             if (!finished) return yield* blocked;
@@ -1476,10 +1490,7 @@ export const layer: Layer.Layer<
             branch,
           });
           yield* gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
-          const primaryRemoteName = yield* gitWorkflow
-            .resolvePrimaryRemoteName(cwd)
-            .pipe(Effect.orElseSucceed(() => null));
-          const base = yield* resolveRecreateBase(cwd, primaryRemoteName);
+          const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteNameOf(cwd));
           if (base === null) {
             return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch: null });
           }
@@ -1536,7 +1547,9 @@ export const layer: Layer.Layer<
             })
             .pipe(
               Effect.mapError(
-                () => new WorktreeRecreateBlockedError({ worktreePath, reason: "removal" }),
+                blockedUnlessGitUnanswered(
+                  new WorktreeRecreateBlockedError({ worktreePath, reason: "removal" }),
+                ),
               ),
             );
           if (released.request.savedFiles) {
@@ -1567,10 +1580,7 @@ export const layer: Layer.Layer<
         }
         yield* gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
         const localBranchNames = yield* gitWorkflow.listLocalBranchNames(cwd);
-        const primaryRemoteName = gitWorkflow
-          .resolvePrimaryRemoteName(cwd)
-          .pipe(Effect.orElseSucceed(() => null));
-        const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
+        const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteNameOf(cwd));
         if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
         // A receipt with permissions must survive interruption until the new files are verified.
         if (verifiedRestore && released.stage !== "restoring") {
@@ -2531,6 +2541,8 @@ export const layer: Layer.Layer<
               Effect.mapError((cause) => {
                 if (cause._tag === "GitCommandError" && cause.operation === familyHookOperation)
                   return new RecoveredWorktreeSetupError({ detail: cause.detail });
+                const unanswered = WorkspaceGuard.findUnansweredGit(cause);
+                if (unanswered !== undefined) return unanswered;
                 if (WorkspaceGuard.isWorkspaceBranchCheckedOut(cause))
                   return new WorkspaceGuard.WorkspaceMissingDiagnostic({
                     reason: "branch_in_use",

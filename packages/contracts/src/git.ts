@@ -395,7 +395,9 @@ export const GitCommandFailureReason = Schema.Literals([
   "config_locked",
   "config_unreadable",
   "disk_full",
+  "host_exhausted",
   "host_key_unverified",
+  "no_answer",
   "not_a_repository",
   "path_already_exists",
   "push_rejected_by_remote",
@@ -428,6 +430,8 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   override get message(): string {
     if (this.reason === "timed_out" && this.diagnostics === undefined)
       return "Git timed out, so please try again.";
+    if (this.reason === "host_exhausted")
+      return "This computer is out of processes, open files or memory, so Git could not run. Close some programs, then try again.";
     const reason = this.reason === undefined ? "" : ` (${this.reason})`;
     const diagnostics = this.diagnostics === undefined ? "" : ` ${this.diagnostics}`;
     // The text itself is withheld; its size still tells one line from many in a log.

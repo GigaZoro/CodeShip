@@ -651,7 +651,8 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       detail: `fatal: ${message}`,
       ...(cause === undefined ? {} : { cause }),
     });
-  const notAWorktree = refuse(`'${worktreePath}' is not a working tree`);
+  const notAWorktreeMessage = `'${worktreePath}' is not a working tree`;
+  const notAWorktree = refuse(notAWorktreeMessage);
   const failedToDelete = (folders: ReadonlyArray<string>) => (cause: unknown) =>
     folderHoldersOf(folders, cause).pipe(
       Effect.flatMap((holders) =>
@@ -802,7 +803,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     checkout,
     gitOutputLine(
       yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"]).pipe(
-        Effect.mapError(() => notAWorktree),
+        Effect.mapError((cause) => refuse(notAWorktreeMessage, cause)),
       ),
     ),
   );

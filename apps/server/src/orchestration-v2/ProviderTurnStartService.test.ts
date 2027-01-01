@@ -128,6 +128,7 @@ import {
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
+import { findUnansweredGit } from "../workspace/WorkspaceGuardService.ts";
 import { bootId } from "../environment/ServerEnvironment.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
@@ -138,7 +139,12 @@ import {
 import * as TerminalManager from "../terminal/Manager.ts";
 import { prepareLinkedWorktreeRemoval, windowsRemovalStage } from "../vcs/worktreeRemoval.ts";
 import { originalDemandId } from "./demandId.ts";
-import { layerNoTaskFolders, layerRealGit } from "./ProviderTurnStartService.testkit.ts";
+import {
+  layerNoTaskFolders,
+  layerRealGit,
+  layerRealGitDriver,
+  RefusedGitStart,
+} from "./ProviderTurnStartService.testkit.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -1516,7 +1522,12 @@ function makeLocalCommandHarness(input: {
                           headSha: commitSha,
                           headState: "branch" as const,
                         })),
-                        Effect.orElseSucceed(() => null),
+                        Effect.catch((error) => {
+                          const unanswered = findUnansweredGit(error);
+                          return unanswered === undefined
+                            ? Effect.succeed(null)
+                            : Effect.fail(unanswered);
+                        }),
                       ),
                   }
                 : {}),
@@ -1543,7 +1554,7 @@ function makeLocalCommandHarness(input: {
                   Layer.provide(
                     Layer.mergeAll(
                       gitWorkflowLayer,
-                      GitVcsDriver.layer.pipe(
+                      layerRealGitDriver.pipe(
                         Layer.provide(
                           ServerConfig.layerTest(process.cwd(), { prefix: "t3-guard-git-" }),
                         ),
@@ -3710,6 +3721,20 @@ effectIt.effect.each([
     allowsStart: true,
   },
   {
+    name: "finishes a partial Windows setup release once Git can open the staged checkout",
+    state: "verified partial setup",
+    owner: true,
+    allowsStart: true,
+    refused: "rev-parse --absolute-git-dir",
+  },
+  {
+    name: "finishes a partial Windows setup release once Git can unregister it",
+    state: "verified partial setup",
+    owner: true,
+    allowsStart: true,
+    refused: "worktree remove",
+  },
+  {
     name: "preserves a changed dependency in a staged Windows setup release",
     state: "verified changed setup",
     owner: true,
@@ -3793,7 +3818,7 @@ effectIt.effect.each([
     owner: true,
     allowsStart: true,
   },
-] as const)("singleton release $name", ({ state, owner, allowsStart }) =>
+] as const)("singleton release $name", ({ state, owner, allowsStart, refused }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -3986,6 +4011,24 @@ effectIt.effect.each([
           });
         }
       }
+    }
+
+    if (refused !== undefined) {
+      let refusals = 0;
+      const starved = yield* Effect.result(
+        harness.startWithRetry.pipe(
+          Effect.provideService(RefusedGitStart, (args) => {
+            if (!args.join(" ").includes(refused)) return undefined;
+            refusals += 1;
+            return "EAGAIN";
+          }),
+          Effect.provideService(HostProcess.Platform, "win32"),
+        ),
+      );
+      expect(refusals).toBeGreaterThan(0);
+      expect(starved._tag).toBe("Failure");
+      expect(harness.projection().turnItems).toEqual([]);
+      expect(harness.open).not.toHaveBeenCalled();
     }
 
     if (siblingStaged) {
@@ -4539,6 +4582,105 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
       }),
     );
   }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+const unansweredGit = (reason: "host_exhausted" | "timed_out" | "no_answer") =>
+  new GitCommandError({
+    operation: "WorkspaceGuard.git",
+    command: "git",
+    cwd: "/repo",
+    reason,
+    detail: "Failed to spawn Git process.",
+    ...(reason === "timed_out"
+      ? {}
+      : {
+          cause: PlatformError.systemError({
+            _tag: "Unknown",
+            module: "ChildProcess",
+            method: "spawn",
+            pathOrDescriptor: "git",
+            cause: Object.assign(new Error("spawn git failed"), {
+              code: reason === "host_exhausted" ? "EAGAIN" : "EACCES",
+            }),
+          }),
+        }),
+  });
+
+effectIt.effect.each([
+  "missing checkout",
+  "replacement of another chat's checkout",
+  "interrupted removal",
+  "remote of a released checkout",
+] as const)("keeps the message for later when the host cannot start Git for a %s", (stage) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-git-unanswered-" }),
+    );
+    const worktreesDir = path.join(root, "worktrees");
+    const worktreePath = path.join(worktreesDir, "project", "checkout");
+    const workspaceRoot = path.join(root, "repo");
+    yield* fs.makeDirectory(workspaceRoot);
+    const noAnswer = vi.fn(() => Effect.fail(unansweredGit("host_exhausted")));
+    const createWorktree = vi.fn(() => Effect.succeed({} as never));
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      fileSystem: fs,
+      worktreesDir,
+      worktreePath,
+      workspaceRoot,
+      realGuard: stage === "missing checkout",
+      gitWorkflowMock: {
+        pruneWorktrees: () => Effect.void,
+        listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
+        currentBranch: () => Effect.succeed("feature/restore"),
+        resolvePrimaryRemoteName:
+          stage === "remote of a released checkout" ? noAnswer : () => Effect.succeed("origin"),
+        recoverInterruptedWorktree: noAnswer,
+        createWorktree: stage === "missing checkout" ? noAnswer : createWorktree,
+      },
+    });
+    if (stage !== "missing checkout") {
+      const replaced = stage === "replacement of another chat's checkout";
+      yield* fs.makeDirectory(
+        stage === "remote of a released checkout" ? path.dirname(worktreePath) : worktreePath,
+        { recursive: true },
+      );
+      yield* seedReleaseStageInDatabase(yield* initOwnershipDb(path.join(root, "state")), {
+        worktreePath,
+        state: "released",
+        releaseStage: stage === "interrupted removal" ? "releasing" : "released",
+        request: {
+          threadId: replaced ? ThreadId.make("former-owner") : harness.projection().thread.id,
+          runId: RunId.make("finished"),
+          worktreePath,
+          branch: replaced ? "old-branch" : harness.projection().thread.branch!,
+          durableRef: "refs/heads/main",
+          head: "1".repeat(40),
+          identity: "1/2/3/4",
+        },
+      });
+    }
+
+    const retried = yield* Effect.result(harness.startWithRetry);
+    expect(retried._tag).toBe("Failure");
+    expect(harness.projection().turnItems).toEqual([]);
+    yield* harness.start;
+
+    expect(noAnswer).toHaveBeenCalledTimes(2);
+    expect(createWorktree).not.toHaveBeenCalled();
+    expect(harness.open).not.toHaveBeenCalled();
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().turnItems.at(-1)).toMatchObject({
+      title: "Couldn't recreate thread workspace",
+      failure: {
+        class: "transport_error",
+        code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+        message: unansweredGit("host_exhausted").message,
+      },
+    });
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 effectIt.effect(
@@ -6651,6 +6793,34 @@ effectIt.effect.each([
     class: "provider_error",
     code: null,
   },
+  // The workspace check could not run Git: the message waits for the computer to free up.
+  {
+    message:
+      "This computer is out of processes, open files or memory, so Git could not run. Close some programs, then try again.",
+    gitReason: "host_exhausted",
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    message: "Git timed out, so please try again.",
+    gitReason: "timed_out",
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  // A Git that cannot be started for another reason, such as permissions, stays that way.
+  {
+    message:
+      "Git command failed in WorkspaceGuard.git (/repo): Failed to spawn Git process. (no_answer)",
+    gitReason: "no_answer",
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "provider_error",
+    code: null,
+  },
 ] as const)(
   "terminalizes a starting run when its provider session cannot open: $message after $pause, $sinceWakeMs ms after a wake",
   (row) =>
@@ -6662,7 +6832,12 @@ effectIt.effect.each([
         openFailure:
           "missingWorkspace" in row
             ? new ProviderWorkspaceMissingError({ threadId: "thread", cwd: row.missingWorkspace })
-            : new Error(row.message, "cause" in row ? { cause: new Error(row.cause) } : undefined),
+            : "gitReason" in row
+              ? unansweredGit(row.gitReason)
+              : new Error(
+                  row.message,
+                  "cause" in row ? { cause: new Error(row.cause) } : undefined,
+                ),
         ...(pause === undefined ? {} : { beforeOpenFailure: () => mac[pause]("8 hours") }),
       });
 
@@ -10280,7 +10455,7 @@ effectIt.effect.each(["absent", "pending", "stale"] as const)(
     }),
 );
 
-effectIt.effect.each(["success", "denied", "wrong head", "failed", "timeout"] as const)(
+effectIt.effect.each(["success", "denied", "wrong head", "no Git", "failed", "timeout"] as const)(
   "requires fresh, authorized setup after restoring a review checkout (%s)",
   (scenario) =>
     Effect.gen(function* () {
@@ -10303,7 +10478,11 @@ effectIt.effect.each(["success", "denied", "wrong head", "failed", "timeout"] as
         gitWorkflowMock: {
           currentBranch: () => Effect.succeed("feature/restore"),
           resolveCommit: () =>
-            Effect.succeed({ commitSha: scenario === "wrong head" ? "b".repeat(40) : pinnedHead }),
+            scenario === "no Git"
+              ? Effect.fail(unansweredGit("host_exhausted"))
+              : Effect.succeed({
+                  commitSha: scenario === "wrong head" ? "b".repeat(40) : pinnedHead,
+                }),
         },
         runSetup: (input) =>
           Effect.gen(function* () {
@@ -10324,7 +10503,7 @@ effectIt.effect.each(["success", "denied", "wrong head", "failed", "timeout"] as
           }),
       });
       const starting = yield* harness.start.pipe(Effect.forkChild);
-      const shouldRun = scenario !== "denied" && scenario !== "wrong head";
+      const shouldRun = scenario === "success" || scenario === "failed" || scenario === "timeout";
       if (shouldRun) {
         yield* Deferred.await(entered);
         yield* TestClock.adjust(scenario === "timeout" ? "11 minutes" : "1 second");
@@ -10338,6 +10517,12 @@ effectIt.effect.each(["success", "denied", "wrong head", "failed", "timeout"] as
       expect(starts).toBe(shouldRun ? 1 : 0);
       expect(harness.startRootRun).toHaveBeenCalledTimes(scenario === "success" ? 1 : 0);
       expect(harness.settledRuns).toEqual(scenario === "success" ? [] : ["failed"]);
+      // A message kept for later would find the checkout in place and start without its setup.
+      expect(harness.projection().turnItems).not.toContainEqual(
+        expect.objectContaining({
+          failure: expect.objectContaining({ code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE }),
+        }),
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

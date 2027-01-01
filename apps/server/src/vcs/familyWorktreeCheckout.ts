@@ -8,6 +8,7 @@ import * as Result from "effect/Result";
 // Git does not run post-checkout for a metadata-only add. Keep the obligation in the
 // linked checkout's private admin directory until its hook has returned successfully.
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
+import { isWorkspaceGitUnanswered } from "../workspace/WorkspaceGuardService.ts";
 
 export const pendingFamilyCheckoutHook = "codeship-family-checkout-pending";
 export const runningFamilyCheckoutHook = "codeship-family-checkout-hook.lock";
@@ -20,7 +21,12 @@ export const supportsFamilyCheckoutHook = <R>(
 ) =>
   // Git lists these command names without localization, aliases or external git-* commands.
   runGit(["--list-cmds=builtins"]).pipe(
-    Effect.match({ onFailure: () => false, onSuccess: (list) => /(?:^|\n)hook\r?\n/.test(list) }),
+    Effect.map((list) => /(?:^|\n)hook\r?\n/.test(list)),
+    // An old Git rejects the option; one that never answered says nothing about its version.
+    Effect.catchIf(
+      (error) => !isWorkspaceGitUnanswered(error),
+      () => Effect.succeed(false),
+    ),
   );
 
 export const familyHookOperation = "GitVcsDriver.familyCheckoutHook";

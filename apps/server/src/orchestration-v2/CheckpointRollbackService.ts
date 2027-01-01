@@ -102,7 +102,7 @@ export class CheckpointRollbackExecutionError extends Schema.TaggedError<Checkpo
       case "worktree-recovery-required":
         return isWorktreeReleaseReceiptError(this.cause) ||
           WorkspaceGuard.isWorkspaceMissingDiagnostic(this.cause) ||
-          WorkspaceGuard.isWorkspaceGitTimeout(this.cause)
+          WorkspaceGuard.isWorkspaceGitUnanswered(this.cause)
           ? this.cause.message
           : "This checkout has a worktree release record. Send a follow-up in the owning chat to recover the checkout, then retry rollback.";
       case "shared-workspace":

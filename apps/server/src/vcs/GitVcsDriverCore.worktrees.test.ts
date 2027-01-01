@@ -531,6 +531,20 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           unavailable._tag === "GitCommandError" ? unavailable.detail : "",
           /built-in hook.*Git 2\.36/,
         );
+        const noAnswer = new GitCommandError({
+          operation: "test.familyCheckoutHook",
+          command: "git",
+          cwd,
+          reason: "host_exhausted",
+          detail: "Failed to spawn Git process.",
+        });
+        assert.strictEqual(
+          yield* Effect.flip(
+            familyCheckoutHook(cwd, admin, head, "finish", () => Effect.fail(noAnswer)),
+          ),
+          noAnswer,
+        );
+        assert.isTrue(yield* fs.exists(path.join(admin, pendingFamilyCheckoutHook)));
 
         const hook = path.join(repo, ".git", "hooks", "post-checkout");
         yield* writeTextFile(
