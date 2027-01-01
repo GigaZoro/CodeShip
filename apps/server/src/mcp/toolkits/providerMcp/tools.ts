@@ -2,6 +2,7 @@ import { OrchestratorMcpEnvironmentTarget } from "@t3tools/contracts/baseSchemas
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
+  PROVIDER_MCP_DRIVER_KINDS,
   ProviderMcpServer,
   ProviderMcpServerEdit,
   ProviderMcpServerName,
@@ -14,6 +15,8 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as ProviderMcp from "../../../provider/ProviderMcp.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
+const supportedProviders = `${PROVIDER_MCP_DRIVER_KINDS.join(", ")}; not Antigravity, Cursor or others`;
+
 const ProviderMcpServersTool = Tool.make("t3_provider_mcp_servers", {
   failure: OrchestratorMcpFailure,
   failureMode: "return",
@@ -22,13 +25,12 @@ const ProviderMcpServersTool = Tool.make("t3_provider_mcp_servers", {
     ThreadManagementService.ThreadManagementService,
     ProviderMcp.ProviderMcp,
   ],
-  description:
-    'MCP servers a provider loads here; new sessions get changes. `add` needs a full `server`. `edit`: "" keeps a stored header/env value, no `url` keeps the address; values are never returned. `disable` keeps config; `remove` deletes it and its keys, so prefer `disable`. Changes need a full-access caller.',
+  description: `MCP servers a provider loads here; new sessions get changes. Supported providers: ${supportedProviders}. \`add\` needs a full \`server\`. \`edit\`: "" keeps a stored header/env value, no \`url\` keeps the address; values are never returned. \`disable\` keeps config; \`remove\` deletes it and its keys, so prefer \`disable\`. Changes need a full-access caller.`,
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     instanceId: ProviderInstanceId.pipe(
       Schema.annotateEncoded({
-        description: "Provider instance, such as `claudeAgent` or `codex`.",
+        description: `Instance of a supported provider: ${supportedProviders}.`,
       }),
     ),
     action: Schema.Literals(["list", "add", "edit", "enable", "disable", "remove"]),

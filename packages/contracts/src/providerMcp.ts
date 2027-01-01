@@ -7,6 +7,9 @@ const PROVIDER_MCP_MAX_SERVERS = 500;
 const PROVIDER_MCP_MESSAGE_MAX_LENGTH = 500;
 const PROVIDER_MCP_TARGET_MAX_LENGTH = 1_024;
 
+/** The drivers that manage MCP servers; ProviderRegistry.test.ts compares it with the real ones. */
+export const PROVIDER_MCP_DRIVER_KINDS = ["claudeAgent", "codex"] as const;
+
 /** Both Claude and Codex reject other names for servers they add. */
 export const PROVIDER_MCP_NEW_SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/u;
 export const PROVIDER_MCP_NEW_SERVER_NAME_MAX_LENGTH = 64;
@@ -254,7 +257,7 @@ export class ProviderMcpError extends Schema.TaggedError<ProviderMcpError>()("Pr
       case "instanceNotFound":
         return "This provider is no longer configured.";
       case "unsupported":
-        return "This provider does not manage MCP servers.";
+        return `This provider does not manage MCP servers. Supported providers: ${PROVIDER_MCP_DRIVER_KINDS.join(", ")}.`;
       case "signInClosed":
         return "This sign-in is no longer open. Start it again.";
       case "providerFailed":

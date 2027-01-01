@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS } from "@t3tools/contracts/provider";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { PROVIDER_MCP_DRIVER_KINDS } from "@t3tools/contracts/providerMcp";
 import {
   ServerProvider,
   type ServerProviderSlashCommand,
@@ -63,6 +64,7 @@ import {
   mapCodexModelCapabilities,
   type CodexAppServerProviderSnapshot,
 } from "./CodexProvider.ts";
+import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "./ClaudeModelCatalog.ts";
 import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
 import { ClaudeTermsReviewRequiredError } from "./Drivers/ClaudeHome.ts";
@@ -6348,6 +6350,37 @@ it.layer(
           assert.strictEqual(reprobedCodex.status, "error");
           assert.strictEqual(reprobedCodex.installed, false);
         }).pipe(Effect.provide(runtimeServices));
+      }),
+    );
+
+    it.effect("PROVIDER_MCP_DRIVER_KINDS lists exactly the drivers that manage MCP servers", () =>
+      Effect.gen(function* () {
+        const driverKinds = BUILT_IN_DRIVERS.map(({ driverKind }) => driverKind);
+        const serverSettings = yield* makeMutableServerSettingsService({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: disabledDefaultSlots(...driverKinds),
+        });
+        yield* Effect.gen(function* () {
+          const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+          const instances = yield* registry.listInstances;
+          // A driver that was never built here would leave its MCP support unchecked.
+          expect(new Set(instances.map(({ driverKind }) => driverKind))).toEqual(
+            new Set(driverKinds),
+          );
+          expect(
+            instances
+              .filter(({ mcp }) => mcp !== undefined)
+              .map(({ driverKind }) => driverKind)
+              .toSorted(),
+            "Update PROVIDER_MCP_DRIVER_KINDS: t3_provider_mcp_servers and its error name these.",
+          ).toEqual(PROVIDER_MCP_DRIVER_KINDS.toSorted());
+        }).pipe(
+          Effect.provide(
+            layerHydratedProviderRegistry(serverSettings).pipe(
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
       }),
     );
 

@@ -1,6 +1,9 @@
 import { assert, it } from "@effect/vitest";
 
+import { ProviderInstanceId } from "./providerInstance.ts";
 import {
+  PROVIDER_MCP_DRIVER_KINDS,
+  ProviderMcpError,
   providerMcpBearerTokenError,
   providerMcpServerSettings,
   resolveProviderMcpServerEdit,
@@ -110,4 +113,13 @@ it("keeps the bearer variable across legacy edits and rejects conflicting authen
   assert.isUndefined(
     providerMcpBearerTokenError({ ...stored, url: "https://notes.example/mcp/v2" }, stored),
   );
+});
+
+it("an unsupported provider's error names every provider that manages MCP servers", () => {
+  const { message } = new ProviderMcpError({
+    operation: "list",
+    instanceId: ProviderInstanceId.make("cursor"),
+    reason: "unsupported",
+  });
+  for (const kind of PROVIDER_MCP_DRIVER_KINDS) assert.include(message, kind);
 });

@@ -1,16 +1,24 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ProviderMcpSetEnabledInput } from "@t3tools/contracts/providerMcp";
+import {
+  PROVIDER_MCP_DRIVER_KINDS,
+  type ProviderMcpSetEnabledInput,
+} from "@t3tools/contracts/providerMcp";
 import type { ProviderRetryUsageLimitResult } from "@t3tools/contracts/providerUsageLimits";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import { Tool } from "effect/ai";
 
 import * as AccountRouting from "../../../orchestration-v2/AccountRouting.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderInstanceRegistry from "../../../provider/ProviderInstanceRegistry.ts";
 import * as ProviderMcp from "../../../provider/ProviderMcp.ts";
+import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProviderMcpHandlers from "./handlers.ts";
@@ -84,6 +92,59 @@ it.effect("a read-only client lists provider MCP servers but cannot turn one off
     });
     expect(yield* Ref.get(switched)).toEqual([{ instanceId, name: "docs", enabled: false }]);
   }),
+);
+
+it("t3_provider_mcp_servers says which providers it works on before an agent calls it", () => {
+  const tool = ProviderMcpToolkit.tools.t3_provider_mcp_servers;
+  const schema = advertisedJsonSchema(tool) as {
+    readonly properties: { readonly instanceId: { readonly description?: string } };
+  };
+  for (const text of [Tool.getDescription(tool), schema.properties.instanceId.description]) {
+    for (const kind of PROVIDER_MCP_DRIVER_KINDS) expect(text).toContain(kind);
+    expect(text).toMatch(/\bnot\b.*Antigravity.*Cursor/u);
+  }
+  // The text names these two as unsupported, so neither may join the list without a rewrite.
+  expect(PROVIDER_MCP_DRIVER_KINDS).not.toContain("antigravity");
+  expect(PROVIDER_MCP_DRIVER_KINDS).not.toContain("cursor");
+});
+
+it.effect.each([{ action: "list" }, { action: "disable", name: "docs" }] as const)(
+  "$action on a provider without MCP management names the providers that have it",
+  (params) =>
+    Effect.gen(function* () {
+      const antigravity = ProviderInstanceId.make("antigravity");
+      const toolkit = yield* ProviderMcpToolkit;
+      const results = yield* toolkit
+        .handle("t3_provider_mcp_servers", { instanceId: antigravity, ...params })
+        .pipe(Stream.unwrap, Stream.runCollect);
+      const failure = results.at(-1)?.result;
+      expect(failure).toMatchObject({ code: "provider_unavailable" });
+      for (const kind of PROVIDER_MCP_DRIVER_KINDS) {
+        expect(failure).toMatchObject({ message: expect.stringContaining(kind) });
+      }
+    }).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("full-access")),
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProviderMcpHandlers.layer).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagement.ThreadManagementService)({}),
+              ProviderMcp.layer.pipe(
+                Layer.provide(
+                  Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                    // Only the fields ProviderMcp reads; this instance has no `mcp`.
+                    getInstance: (id) =>
+                      Effect.succeed({ instanceId: id } as unknown as ProviderInstance),
+                    listInstances: Effect.succeed([]),
+                  }),
+                ),
+                Layer.provide(NodeCrypto.layer),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
 );
 
 it.effect("only a full-access client releases a usage-limited account", () =>

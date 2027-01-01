@@ -321,6 +321,15 @@ it.effect("keeps previously published tool inputs available", () =>
         >;
         expect(description).toContain("120 characters");
         publishedSchema.properties.label = label;
+      } else if (name === "t3_provider_mcp_servers") {
+        // The input is unchanged. Earlier help did not say which providers are supported.
+        const instanceId = inputSchema.properties.instanceId as Record<string, unknown>;
+        expect(instanceId.description).toContain("Instance of a supported provider");
+        const description = "Provider instance, such as `claudeAgent` or `codex`.";
+        publishedSchema = {
+          ...inputSchema,
+          properties: { ...inputSchema.properties, instanceId: { ...instanceId, description } },
+        };
       } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
           "capPriority",
