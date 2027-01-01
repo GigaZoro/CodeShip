@@ -1,12 +1,19 @@
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   ServerProviderResetCredit,
   ServerProviderUsageLimits,
+  ServerProviderUsageScope,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
-import { decideUsageReset, type UsageResetDecision } from "./usageResetRule.ts";
+import {
+  decideUsageReset,
+  providerResetDecisions,
+  type UsageResetDecision,
+} from "./usageResetRule.ts";
 
 const HOUR = 3_600_000;
 const NOW = DateTime.toEpochMillis(DateTime.makeUnsafe("2026-11-15T12:00:00.000Z"));
@@ -88,15 +95,83 @@ const wait = (
   reason: string,
   boundaryHours: number | null,
   model: string | null = null,
+  scope?: ServerProviderUsageScope,
 ): UsageResetDecision =>
   ({
     model,
+    ...(scope === undefined ? {} : { scope }),
     action: "wait",
     reason,
     boundaryMs: boundaryHours === null ? null : NOW + boundaryHours * HOUR,
   }) as UsageResetDecision;
-const run = (reason: string): UsageResetDecision =>
-  ({ model: null, action: "run", reason }) as UsageResetDecision;
+const run = (reason: string, scope?: ServerProviderUsageScope): UsageResetDecision =>
+  ({
+    model: null,
+    ...(scope === undefined ? {} : { scope }),
+    action: "run",
+    reason,
+  }) as UsageResetDecision;
+
+const provider = (driver: string, usageLimits?: ServerProviderUsageLimits): ServerProvider => ({
+  instanceId: ProviderInstanceId.make(driver),
+  driver: ProviderDriverKind.make(driver),
+  enabled: true,
+  installed: true,
+  version: null,
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: iso(NOW),
+  models: [],
+  slashCommands: [],
+  skills: [],
+  ...(usageLimits === undefined ? {} : { usageLimits }),
+});
+
+const liveAntigravityPooledLimits = (
+  extra: Partial<ServerProviderUsageLimits> = {},
+): ServerProviderUsageLimits => ({
+  checkedAt: iso(NOW),
+  source: "antigravity-acp",
+  usageAllowed: true,
+  windows: [
+    {
+      id: "3p-5h",
+      kind: "session",
+      scope: "third-party",
+      label: "Claude and GPT models · 5-hour",
+      usedPercent: 0,
+      windowDurationMins: 300,
+    },
+    {
+      id: "gemini-5h",
+      kind: "session",
+      scope: "gemini-default",
+      label: "Gemini Models · 5-hour",
+      usedPercent: 5.6,
+      resetsAt: at(3),
+      windowDurationMins: 300,
+    },
+    {
+      id: "3p-weekly",
+      kind: "weekly",
+      scope: "third-party",
+      label: "Claude and GPT models · Weekly",
+      usedPercent: 100,
+      resetsAt: at(6),
+      windowDurationMins: 10_080,
+    },
+    {
+      id: "gemini-weekly",
+      kind: "weekly",
+      scope: "gemini-default",
+      label: "Gemini Models · Weekly",
+      usedPercent: 2.1,
+      resetsAt: at(24),
+      windowDurationMins: 10_080,
+    },
+  ],
+  ...extra,
+});
 
 interface Row {
   readonly name: string;
@@ -418,5 +493,166 @@ describe("decideUsageReset", () => {
     const reading = limits([weekly(30)], [grant("full", 400)]);
     assert.equal(decideUsageReset(reading, { ...OPTIONS, maxWaitHours: 24 })[0]?.action, "claim");
     assert.equal(decideUsageReset(reading, { ...OPTIONS, maxWaitHours: 30 })[0]?.action, "wait");
+  });
+
+  it("emits per-pool run/wait decisions without fabricating banked claims", () => {
+    const reading = liveAntigravityPooledLimits({
+      windows: [
+        {
+          id: "gemini-5h",
+          kind: "session",
+          scope: "gemini-default",
+          label: "Gemini · 5-hour",
+          usedPercent: 5.6,
+          resetsAt: at(3),
+          windowDurationMins: 300,
+        },
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          scope: "gemini-default",
+          label: "Gemini · Weekly",
+          usedPercent: 2.1,
+          resetsAt: at(24),
+          windowDurationMins: 10_080,
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          scope: "third-party",
+          label: "Claude & GPT · Weekly",
+          usedPercent: 100,
+          resetsAt: at(72),
+          windowDurationMins: 10_080,
+        },
+      ],
+      resetCredits: { availableCount: 1, credits: [grant("full", 400)] },
+    });
+    assert.deepEqual(decideUsageReset(reading, OPTIONS), [
+      run("plan-available", "gemini-default"),
+      wait("no-reset", 72, null, "third-party"),
+    ]);
+  });
+
+  it("emits wait only when all quota pools are exhausted or usage is refused", () => {
+    const exhausted: ServerProviderUsageLimits = {
+      checkedAt: iso(NOW),
+      source: "antigravity-acp",
+      windows: [
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          scope: "gemini-default",
+          label: "Gemini · Weekly",
+          usedPercent: 100,
+          resetsAt: at(72),
+          windowDurationMins: 10_080,
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          scope: "third-party",
+          label: "Claude & GPT · Weekly",
+          usedPercent: 100,
+          resetsAt: at(12),
+          windowDurationMins: 10_080,
+        },
+      ],
+      resetCredits: { availableCount: 1, credits: [grant("full", 400)] },
+    };
+    assert.deepEqual(decideUsageReset(exhausted, OPTIONS), [
+      wait("no-reset", 72, null, "gemini-default"),
+      wait("plan-resets-soon", 12, null, "third-party"),
+    ]);
+
+    const refused = liveAntigravityPooledLimits({ usageAllowed: false });
+    assert.deepEqual(decideUsageReset(refused, OPTIONS), [
+      wait("plan-resets-soon", 6, null, "third-party"),
+      wait("plan-resets-soon", 3, null, "gemini-default"),
+    ]);
+
+    const unmeasured = liveAntigravityPooledLimits({ unavailable: { reason: "probeFailed" } });
+    assert.deepEqual(decideUsageReset(unmeasured, OPTIONS), [
+      wait("unmeasured", null, null, "third-party"),
+      wait("unmeasured", null, null, "gemini-default"),
+    ]);
+  });
+});
+
+describe("providerResetDecisions", () => {
+  it("emits deterministic pool decisions for Antigravity and any synthetic pooled driver identically", () => {
+    const reading = liveAntigravityPooledLimits();
+    const expected = [
+      wait("plan-resets-soon", 6, null, "third-party"),
+      run("plan-available", "gemini-default"),
+    ];
+    const antigravity = providerResetDecisions(provider("antigravity", reading), {
+      nowMs: NOW,
+      maxWaitHours: 48,
+    });
+    const synthetic = providerResetDecisions(provider("synthetic-pooled-driver", reading), {
+      nowMs: NOW,
+      maxWaitHours: 48,
+    });
+    assert.deepEqual(antigravity, expected);
+    assert.deepEqual(synthetic, antigravity);
+    assert.equal(
+      antigravity.some((decision) => decision.action === "claim"),
+      false,
+    );
+  });
+
+  it("handles custom object pool scopes on a synthetic driver with wait-only exhaustion", () => {
+    const fastPool = { models: ["acme/fast-a", "acme/fast-b"] } as const;
+    const proPool = { models: ["acme/pro-a"] } as const;
+    const reading: ServerProviderUsageLimits = {
+      checkedAt: iso(NOW),
+      windows: [
+        {
+          id: "fast-weekly",
+          kind: "weekly",
+          scope: fastPool,
+          label: "Fast · Weekly",
+          usedPercent: 100,
+          resetsAt: at(10),
+          windowDurationMins: 10_080,
+        },
+        {
+          id: "pro-weekly",
+          kind: "weekly",
+          scope: proPool,
+          label: "Pro · Weekly",
+          usedPercent: 100,
+          resetsAt: at(60),
+          windowDurationMins: 10_080,
+        },
+      ],
+    };
+    assert.deepEqual(
+      providerResetDecisions(provider("acme-pool-provider", reading), {
+        nowMs: NOW,
+        maxWaitHours: 48,
+      }),
+      [wait("plan-resets-soon", 10, null, fastPool), wait("no-reset", 60, null, proPool)],
+    );
+  });
+
+  it("preserves Claude and Codex account limit ids and derives synthetic account limit ids without a driver allowlist", () => {
+    const exhausted = limits([weekly(72)], [grant("full", 400)]);
+    assert.deepEqual(
+      providerResetDecisions(provider("claudeAgent", exhausted), { nowMs: NOW, maxWaitHours: 48 }),
+      [claim("full", "claude", 72, "reset-too-far")],
+    );
+    assert.deepEqual(
+      providerResetDecisions(provider("codex", exhausted), { nowMs: NOW, maxWaitHours: 48 }),
+      [claim("full", "codex", 72, "reset-too-far")],
+    );
+    assert.deepEqual(
+      providerResetDecisions(provider("synthetic-account-driver", exhausted), {
+        nowMs: NOW,
+        maxWaitHours: 48,
+      }),
+      [claim("full", "synthetic-account-driver", 72, "reset-too-far")],
+    );
   });
 });

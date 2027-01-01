@@ -1204,8 +1204,10 @@ export const OrchestratorMcpResetClaimReason = Schema.Literals(["reset-too-far",
 export type OrchestratorMcpResetClaimReason = typeof OrchestratorMcpResetClaimReason.Type;
 
 const OrchestratorMcpResetDecisionLimit = {
-  /** Null for the account's own limits, always the first entry; else the model a scoped meter limits. */
+  /** Null for the account's own or pool-scoped limits; else the model a scoped meter limits. */
   model: Schema.NullOr(Schema.String),
+  /** Quota pool covered by a pool-scoped decision; omitted for account-wide and model-scoped limits. */
+  scope: Schema.optional(ServerProviderUsageScope),
 };
 
 /** What the reset rule calls for on one of an account's limits. */
@@ -1319,8 +1321,9 @@ export const OrchestratorMcpProviderUsage = Schema.Struct({
   usageAllowed: Schema.Boolean,
   /**
    * The reset rule's decision for each limit on this reading, now and with `maxWaitHours`: the
-   * account's own, then each model-scoped meter at 100%. The server claims the first claim only
-   * while `redeemUsageResets` is on, and only for a signed-in account with an `accountKey`.
+   * account's own (or each quota pool for pool-metered providers), then each model-scoped meter at
+   * 100%. The server claims the first claim only while `redeemUsageResets` is on, and only for a
+   * signed-in account with an `accountKey`.
    */
   resetDecisions: Schema.Array(OrchestratorMcpResetDecision),
   /** The last banked reset this server claimed for the account; null when it has claimed none. */
@@ -1386,7 +1389,7 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
         "What the user allowed this Codex account to spend of its prepaid credits: capCredits, spentCredits counted since then, remainingCredits, and threadIds, the threads whose work and delegates may spend them (absent: any thread). Running turns can pass the cap a little.",
     }),
   ),
-  /** With `usage`, for an enabled Claude or Codex account; null when `usageError` says why. */
+  /** With `usage`, for an enabled provider account; null when `usageError` says why. */
   usage: Schema.optional(Schema.NullOr(OrchestratorMcpProviderUsage)),
   usageError: Schema.optional(OrchestratorMcpUsageError),
 });

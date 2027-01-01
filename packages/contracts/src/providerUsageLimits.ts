@@ -206,14 +206,25 @@ const usageIdentityFormats: Readonly<
         portableProfile?: RegExp;
         /** The account can be ready before its first limits are read. */
         limitsFollowReady?: true;
+        /** Legacy attempt-key limit id for account-wide banked resets; defaults to the driver id. */
+        accountLimitId?: string;
       }
     | undefined
   >
 > = {
   antigravity: { accountKey: "login", limitsFollowReady: true },
-  claudeAgent: { accountKey: "login", portableProfile: /^oauth-token:[a-f0-9]{16}$/ },
+  claudeAgent: {
+    accountKey: "login",
+    portableProfile: /^oauth-token:[a-f0-9]{16}$/,
+    accountLimitId: "claude",
+  },
   codex: { accountKey: "workspace" },
 };
+
+/** Limit id for an account's own, unscoped rate limits in banked-reset attempt keys. */
+export function usageAccountLimitId(driver: ProviderDriverKind): string {
+  return usageIdentityFormats[driver]?.accountLimitId ?? driver;
+}
 
 export function usageLoginAccountKey(
   driver: ProviderDriverKind,

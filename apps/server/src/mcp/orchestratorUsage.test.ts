@@ -1,4 +1,7 @@
-import { OrchestratorMcpUsageMeter } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpResetDecision,
+  OrchestratorMcpUsageMeter,
+} from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -10,6 +13,7 @@ import { providerUsageFields, publishesUsage, type UsagePublication } from "./or
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
 const decodeMeters = Schema.decodeUnknownSync(Schema.Array(OrchestratorMcpUsageMeter));
+const decodeResetDecisions = Schema.decodeUnknownSync(Schema.Array(OrchestratorMcpResetDecision));
 
 function provider(driver: string, overrides: Partial<ServerProvider> = {}): ServerProvider {
   return {
@@ -122,6 +126,162 @@ describe("providerUsageFields", () => {
       { id: "gemini-weekly", scope: "gemini-default" },
       { id: "gemini-argon-wtu-weekly", scope: "gemini-argon" },
       { id: "3p-weekly", scope: "third-party" },
+    ]);
+  });
+
+  it("publishes pool-scoped run/wait resetDecisions for live-shaped Antigravity and synthetic pooled twins without driver branching", () => {
+    const pooledLimits: ServerProviderUsageLimits = {
+      checkedAt: "2026-09-03T11:55:00.000Z",
+      source: "antigravity-acp",
+      accountKey: "b".repeat(64),
+      usageAllowed: true,
+      windows: [
+        {
+          id: "3p-5h",
+          kind: "session",
+          scope: "third-party",
+          label: "Claude and GPT models · 5-hour",
+          usedPercent: 0,
+          windowDurationMins: 300,
+        },
+        {
+          id: "gemini-5h",
+          kind: "session",
+          scope: "gemini-default",
+          label: "Gemini Models · 5-hour",
+          usedPercent: 5.6,
+          windowDurationMins: 300,
+          resetsAt: "2026-09-03T15:00:00.000Z",
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          scope: "third-party",
+          label: "Claude and GPT models · Weekly",
+          usedPercent: 100,
+          windowDurationMins: 10_080,
+          resetsAt: "2026-09-03T17:00:00.000Z",
+        },
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          scope: "gemini-default",
+          label: "Gemini Models · Weekly",
+          usedPercent: 2.1,
+          windowDurationMins: 10_080,
+          resetsAt: "2026-09-05T12:00:00.000Z",
+        },
+      ],
+    };
+    const antigravityUsage = publish(provider("antigravity", { usageLimits: pooledLimits })).usage;
+    const syntheticUsage = publish(
+      provider("synthetic-pooled-driver", { usageLimits: pooledLimits }),
+    ).usage;
+    expect(antigravityUsage?.usageAllowed).toBe(true);
+    expect(antigravityUsage?.meters.map(({ id, scope }) => ({ id, scope }))).toEqual([
+      { id: "3p-5h", scope: "third-party" },
+      { id: "gemini-5h", scope: "gemini-default" },
+      { id: "3p-weekly", scope: "third-party" },
+      { id: "gemini-weekly", scope: "gemini-default" },
+    ]);
+    const expectedDecisions = [
+      {
+        model: null,
+        scope: "third-party",
+        action: "wait",
+        reason: "plan-resets-soon",
+        until: "2026-09-03T17:00:00.000Z",
+      },
+      {
+        model: null,
+        scope: "gemini-default",
+        action: "run",
+        reason: "plan-available",
+        until: null,
+      },
+    ];
+    expect(decodeResetDecisions(antigravityUsage?.resetDecisions)).toEqual(expectedDecisions);
+    expect(syntheticUsage).toEqual(antigravityUsage);
+  });
+
+  it("publishes wait-only pool decisions when every pool is exhausted", () => {
+    const exhaustedLimits: ServerProviderUsageLimits = {
+      checkedAt: "2026-09-03T11:55:00.000Z",
+      source: "antigravity-acp",
+      accountKey: "c".repeat(64),
+      windows: [
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          scope: "gemini-default",
+          label: "Gemini Models · Weekly",
+          usedPercent: 100,
+          windowDurationMins: 10_080,
+          resetsAt: "2026-09-07T00:00:00.000Z",
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          scope: "third-party",
+          label: "Claude and GPT models · Weekly",
+          usedPercent: 100,
+          windowDurationMins: 10_080,
+          resetsAt: "2026-09-04T00:00:00.000Z",
+        },
+      ],
+    };
+    const usage = publish(provider("antigravity", { usageLimits: exhaustedLimits }), {
+      limited: true,
+    }).usage;
+    expect(usage?.usageAllowed).toBe(false);
+    expect(decodeResetDecisions(usage?.resetDecisions)).toEqual([
+      {
+        model: null,
+        scope: "gemini-default",
+        action: "wait",
+        reason: "no-reset",
+        until: "2026-09-07T00:00:00.000Z",
+      },
+      {
+        model: null,
+        scope: "third-party",
+        action: "wait",
+        reason: "plan-resets-soon",
+        until: "2026-09-04T00:00:00.000Z",
+      },
+    ]);
+  });
+
+  it("normalizes account-scoped and model-scoped meter IDs by scope rather than driver name", () => {
+    const syntheticAccount = publish(
+      provider("synthetic-account-driver", {
+        usageLimits: {
+          checkedAt: claudeLimits.checkedAt,
+          windows: [
+            { ...claudeLimits.windows[0]!, scope: "account" },
+            { ...claudeLimits.windows[1]!, scope: "account" },
+            { ...claudeLimits.windows[2]!, scope: "model" },
+            { ...claudeLimits.windows[3]!, scope: "spending-cap" },
+          ],
+        },
+      }),
+    ).usage;
+    expect(
+      syntheticAccount?.meters.map(({ id, nativeId, scope }) => ({ id, nativeId, scope })),
+    ).toEqual([
+      { id: "session", nativeId: "five_hour", scope: "account" },
+      { id: "weekly_all", nativeId: "seven_day", scope: "account" },
+      { id: "weekly_scoped:Fable", nativeId: "seven_day_fable", scope: "model" },
+      { id: "monthly_spend", nativeId: undefined, scope: "spending-cap" },
+    ]);
+    expect(decodeResetDecisions(syntheticAccount?.resetDecisions)).toEqual([
+      { model: null, action: "run", reason: "plan-available", until: null },
+      {
+        model: "Fable",
+        action: "wait",
+        reason: "no-reset",
+        until: "2026-09-06T00:00:00.000Z",
+      },
     ]);
   });
 

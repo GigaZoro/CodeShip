@@ -14,10 +14,15 @@ import type {
   ServerProviderResetCreditsError,
   ServerProviderResetKindUnknownReason,
   ServerProviderUsageLimits,
+  ServerProviderUsageScope,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { hasUsableApiCredit, usageWindowScope } from "@t3tools/shared/usageLimits";
+import {
+  hasUsableApiCredit,
+  isPayPerUseAccount,
+  usageWindowScope,
+} from "@t3tools/shared/usageLimits";
 
 import { usageWindowCapacity } from "@t3tools/provider-core/server/usageLimits";
 
@@ -31,12 +36,15 @@ export function publishesUsage(provider: ServerProvider): boolean {
   return provider.enabled;
 }
 
-function meterId(driver: ServerProvider["driver"], window: ServerProviderUsageWindow): string {
-  if (driver !== "claudeAgent" && driver !== "codex") return window.id;
-  if (window.kind === "weekly") {
-    return window.model === undefined ? "weekly_all" : `weekly_scoped:${window.model}`;
+function meterId(scope: ServerProviderUsageScope, window: ServerProviderUsageWindow): string {
+  if (scope === "account") {
+    if (window.kind === "weekly") return "weekly_all";
+    return window.kind === "session" ? "session" : window.id;
   }
-  return window.kind === "session" ? "session" : window.id;
+  if (scope === "model" && window.kind === "weekly" && window.model !== undefined) {
+    return `weekly_scoped:${window.model}`;
+  }
+  return window.id;
 }
 
 function meter(
@@ -45,13 +53,14 @@ function meter(
   limits: ServerProviderUsageLimits,
   nowMs: number,
 ): OrchestratorMcpUsageMeter {
-  const id = meterId(driver, window);
+  const scope = usageWindowScope(driver, window);
+  const id = meterId(scope, window);
   const capacity = usageWindowCapacity(limits, window, nowMs);
   return {
     id,
     ...(id === window.id ? {} : { nativeId: window.id }),
     model: window.model ?? null,
-    scope: usageWindowScope(driver, window),
+    scope,
     ...(capacity.observedAt ? { observedAt: capacity.observedAt } : {}),
     remainingPercent: capacity.remainingPercent,
     timeToResetMs: capacity.timeToResetMs,
@@ -65,20 +74,21 @@ function meter(
 const isoAt = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 function resetDecision(decision: UsageResetDecision): OrchestratorMcpResetDecision {
-  const { model } = decision;
+  const { model, scope } = decision;
+  const limit = scope === undefined ? { model } : { model, scope };
   switch (decision.action) {
     case "run":
-      return { model, action: "run", reason: decision.reason, until: null };
+      return { ...limit, action: "run", reason: decision.reason, until: null };
     case "wait":
       return {
-        model,
+        ...limit,
         action: "wait",
         reason: decision.reason,
         until: decision.boundaryMs === null ? null : isoAt(decision.boundaryMs),
       };
     case "claim":
       return {
-        model,
+        ...limit,
         action: "claim",
         reason: decision.reason,
         until: isoAt(decision.boundaryMs),
@@ -215,7 +225,7 @@ export function providerUsageFields(
   readonly usage: OrchestratorMcpProviderUsage | null;
   readonly usageError?: OrchestratorMcpUsageError;
 } {
-  if (provider.driver === "claudeAgent" && provider.billingKind === "payPerUse") {
+  if (isPayPerUseAccount(provider)) {
     const balance = credit ?? provider.payPerUse;
     return {
       usage: {

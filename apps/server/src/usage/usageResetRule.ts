@@ -7,21 +7,18 @@ import type {
   OrchestratorMcpResetRunReason,
   OrchestratorMcpResetWaitReason,
 } from "@t3tools/contracts/orchestratorMcp";
-import type {
-  ServerProviderResetCredit,
-  ServerProviderResetKind,
-  ServerProviderUsageLimits,
-  ServerProviderUsageWindow,
+import {
+  usageAccountLimitId,
+  type ServerProviderResetCredit,
+  type ServerProviderResetKind,
+  type ServerProviderUsageLimits,
+  type ServerProviderUsageScope,
+  type ServerProviderUsageWindow,
 } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { usageWindowScope } from "@t3tools/shared/usageLimits";
 
 const HOUR_MS = 3_600_000;
-
-/** The limit id of each driver's own, unscoped meters; a scoped meter has its own. */
-const ACCOUNT_LIMIT_IDS: Readonly<Record<string, string>> = {
-  claudeAgent: "claude",
-  codex: "codex",
-};
 
 type UsageResetOutcome =
   | { readonly action: "run"; readonly reason: OrchestratorMcpResetRunReason }
@@ -34,7 +31,7 @@ type UsageResetOutcome =
   | {
       readonly action: "claim";
       readonly kind: ServerProviderResetKind;
-      /** `codex` or `claude` for the account's own meters, `weekly_scoped:<model>` for a scoped one. */
+      /** Account limit id (such as `claude` or `codex`) for unscoped meters, `weekly_scoped:<model>` for a scoped one. */
       readonly limitId: string;
       /** The plan reset of the limit this claim clears, in epoch milliseconds. */
       readonly boundaryMs: number;
@@ -42,8 +39,10 @@ type UsageResetOutcome =
     };
 
 export type UsageResetDecision = UsageResetOutcome & {
-  /** Null for the account's own, unscoped meters; else the model a scoped meter limits, as the provider names it. */
+  /** Null for the account's own or pool-scoped meters; else the model a scoped meter limits, as the provider names it. */
   readonly model: string | null;
+  /** Quota pool covered by a pool-scoped decision; omitted for account-wide and model-scoped limits. */
+  readonly scope?: ServerProviderUsageScope;
 };
 
 export type UsageResetClaim = Extract<UsageResetDecision, { readonly action: "claim" }>;
@@ -53,12 +52,15 @@ export interface UsageResetOptions {
   readonly maxWaitHours: number;
   /** The limit id of the account's own, unscoped meters. */
   readonly accountLimitId: string;
+  /** Resolves a window's scope when `window.scope` is absent. */
+  readonly resolveScope?: (window: ServerProviderUsageWindow) => ServerProviderUsageScope;
 }
 
 interface Meter {
   readonly kind: ServerProviderUsageWindow["kind"];
   /** The model a scoped meter limits, as the provider names it. */
   readonly model: string | undefined;
+  readonly scope: ServerProviderUsageScope;
   readonly usedPercent: number;
   readonly resetsAtMs: number;
 }
@@ -76,25 +78,74 @@ interface Reset {
  * window, and a reset does not refill them.
  */
 export function isRateLimit(window: ServerProviderUsageWindow): boolean {
-  if (window.kind === "other") return false;
+  if (window.scope === "spending-cap" || window.kind === "other") return false;
   return window.kind !== "monthly" || window.windowDurationMins !== undefined;
 }
 
-function meterOf(window: ServerProviderUsageWindow): Meter | null {
+function defaultWindowScope(window: ServerProviderUsageWindow): ServerProviderUsageScope {
+  if (window.scope !== undefined) return window.scope;
+  if (
+    window.model !== undefined ||
+    window.modelIds !== undefined ||
+    window.providerIds !== undefined
+  ) {
+    return "model";
+  }
+  return "account";
+}
+
+function isPoolScope(scope: ServerProviderUsageScope): boolean {
+  return (
+    scope !== "account" && scope !== "model" && scope !== "spending-cap" && scope !== "unknown"
+  );
+}
+
+function poolScopeKey(scope: ServerProviderUsageScope): string {
+  if (typeof scope === "string") return `pool:${scope}`;
+  return `models:${[...scope.models].toSorted().join("\0")}`;
+}
+
+function meterOf(
+  window: ServerProviderUsageWindow,
+  resolveScope: (window: ServerProviderUsageWindow) => ServerProviderUsageScope,
+): Meter | null {
   if (!isRateLimit(window)) return null;
+  const scope = resolveScope(window);
+  if (scope === "spending-cap" || scope === "unknown") return null;
   return {
     kind: window.kind,
     model: window.model,
+    scope,
     usedPercent: window.usedPercent,
     resetsAtMs: window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt),
   };
+}
+
+interface PoolGroup {
+  readonly scope: ServerProviderUsageScope;
+  readonly meters: Meter[];
+}
+
+function groupPoolMeters(meters: ReadonlyArray<Meter>): ReadonlyArray<PoolGroup> {
+  const groups = new Map<string, PoolGroup>();
+  for (const meter of meters) {
+    if (!isPoolScope(meter.scope)) continue;
+    const key = poolScopeKey(meter.scope);
+    const existing = groups.get(key);
+    if (existing !== undefined) {
+      existing.meters.push(meter);
+    } else {
+      groups.set(key, { scope: meter.scope, meters: [meter] });
+    }
+  }
+  return [...groups.values()];
 }
 
 const modelKey = (meter: Meter) => meter.model?.toLowerCase();
 
 /** A model-scoped meter at 100%: its own limit, which gets its own decision. */
 const isSpentScoped = (meter: Meter): meter is Meter & { readonly model: string } =>
-  meter.model !== undefined && meter.usedPercent >= 100;
+  meter.scope === "model" && meter.model !== undefined && meter.usedPercent >= 100;
 
 /** A reset kind is a contract about meters, never about a provider's choice of id. */
 function clearsMeter(kind: ServerProviderResetKind, meter: Meter): boolean {
@@ -184,25 +235,29 @@ function decideBlocked(input: {
 }
 
 /**
- * The decision for each limit on an account's snapshot: the account's own first, then each
- * model-scoped meter at 100%. The first claim among them is the one to make. Credits and Claude's
- * weekly 5-hour program are never spent here.
+ * The decision for each limit on an account's snapshot: the account's own (or each quota pool for
+ * pool-metered providers) first, then each model-scoped meter at 100%. The first claim among them
+ * is the one to make. Credits, pool meters, and Claude's weekly 5-hour program are never spent here.
  */
 export function decideUsageReset(
   limits: ServerProviderUsageLimits,
   options: UsageResetOptions,
 ): ReadonlyArray<UsageResetDecision> {
-  const meters = limits.windows.flatMap((window) => meterOf(window) ?? []);
+  const resolveScope = options.resolveScope ?? defaultWindowScope;
+  const meters = limits.windows.flatMap((window) => meterOf(window, resolveScope) ?? []);
+  const accountMeters = meters.filter((meter) => meter.scope === "account");
+  const poolGroups = groupPoolMeters(meters);
   const spentScoped = meters.filter(isSpentScoped);
+  const poolOnly = accountMeters.length === 0 && poolGroups.length > 0;
   const measuredMs = Date.parse(limits.checkedAt);
   if (limits.unavailable !== undefined || !Number.isFinite(measuredMs)) {
     const unmeasured = { action: "wait", reason: "unmeasured", boundaryMs: null } as const;
     return [
-      { model: null, ...unmeasured },
-      ...spentScoped.map((meter) => ({ model: meter.model, ...unmeasured })),
+      ...(poolOnly ? [] : [{ model: null, ...unmeasured }]),
+      ...poolGroups.map(({ scope }): UsageResetDecision => ({ model: null, scope, ...unmeasured })),
+      ...spentScoped.map((meter): UsageResetDecision => ({ model: meter.model, ...unmeasured })),
     ];
   }
-  const unscoped = meters.filter((meter) => meter.model === undefined);
   const resets = availableResets(limits, options.nowMs);
   const shared = {
     resets,
@@ -210,35 +265,64 @@ export function decideUsageReset(
     maxWaitMs: options.maxWaitHours * HOUR_MS,
   };
 
-  const blocking = blockingMeters(unscoped, limits.usageAllowed);
-  // The provider's own answer outranks a window still shown at 100%.
-  const account: UsageResetOutcome =
-    limits.usageAllowed === true
-      ? { action: "run", reason: "usage-allowed" }
-      : blocking.length === 0 && limits.usageAllowed !== false
+  const decisions: UsageResetDecision[] = [];
+  let accountBlocking: ReadonlyArray<Meter> = [];
+  if (!poolOnly) {
+    const blocking = blockingMeters(accountMeters, limits.usageAllowed);
+    // The provider's own answer outranks a window still shown at 100%.
+    const account: UsageResetOutcome =
+      limits.usageAllowed === true
+        ? { action: "run", reason: "usage-allowed" }
+        : blocking.length === 0 && limits.usageAllowed !== false
+          ? { action: "run", reason: "plan-available" }
+          : decideBlocked({ ...shared, blocking, limitId: options.accountLimitId });
+    decisions.push({ model: null, ...account });
+    accountBlocking = account.action === "run" ? [] : blocking;
+  }
+
+  // Pool-metered windows never claim banked resets; each pool reports its own run/wait clearance.
+  for (const { scope, meters: groupMeters } of poolGroups) {
+    const poolBlocking = blockingMeters(
+      groupMeters,
+      accountBlocking.length > 0 ? undefined : limits.usageAllowed,
+    );
+    const blocking = [...accountBlocking, ...poolBlocking];
+    const outcome: UsageResetOutcome =
+      blocking.length === 0 && limits.usageAllowed !== false
         ? { action: "run", reason: "plan-available" }
-        : decideBlocked({ ...shared, blocking, limitId: options.accountLimitId });
+        : decideBlocked({
+            ...shared,
+            resets: [],
+            blocking,
+            limitId: options.accountLimitId,
+          });
+    decisions.push({ model: null, scope, ...outcome });
+  }
 
   // A model-scoped meter (Claude's Fable week) is its own limit, but while the account is blocked
   // that model waits for the account's meters too, so its reset must clear them as well.
-  const accountBlocking = account.action === "run" ? [] : blocking;
-  const scoped = spentScoped.map((meter): UsageResetDecision => ({
-    model: meter.model,
-    ...decideBlocked({
-      ...shared,
-      blocking: [...accountBlocking, meter],
-      limitId: `${meter.kind}_scoped:${modelKey(meter)}`,
-    }),
-  }));
-  return [{ model: null, ...account }, ...scoped];
+  for (const meter of spentScoped) {
+    decisions.push({
+      model: meter.model,
+      ...decideBlocked({
+        ...shared,
+        blocking: [...accountBlocking, meter],
+        limitId: `${meter.kind}_scoped:${modelKey(meter)}`,
+      }),
+    });
+  }
+  return decisions;
 }
 
-/** The decisions on a provider's last reading; none when it has none or its driver has no usage limits. */
+/** The decisions on a provider's last reading; none when it has no reading yet. */
 export function providerResetDecisions(
   provider: ServerProvider,
-  options: Omit<UsageResetOptions, "accountLimitId">,
+  options: Omit<UsageResetOptions, "accountLimitId" | "resolveScope">,
 ): ReadonlyArray<UsageResetDecision> {
-  const accountLimitId = ACCOUNT_LIMIT_IDS[provider.driver];
-  if (provider.usageLimits === undefined || accountLimitId === undefined) return [];
-  return decideUsageReset(provider.usageLimits, { ...options, accountLimitId });
+  if (provider.usageLimits === undefined) return [];
+  return decideUsageReset(provider.usageLimits, {
+    ...options,
+    accountLimitId: usageAccountLimitId(provider.driver),
+    resolveScope: (window) => usageWindowScope(provider.driver, window),
+  });
 }
