@@ -64,6 +64,7 @@ interface WindowsWorktreeWalkOptions extends WindowsWorktreeWalkLimits {
 }
 
 interface WindowsWorktreeRemovalOptions extends WindowsWorktreeWalkLimits {
+  readonly ordinaryTree?: boolean | undefined;
   readonly expectedVolumeSerial?: bigint | undefined;
   readonly keepGitFile?: boolean | undefined;
 }
@@ -90,7 +91,7 @@ public static class WorktreeFiles {
   const uint SafeDirectoryAttributes = SafeAttributes & ~FileAttributeTemporary;
   const uint Junction = 0xa0000003, Symlink = 0xa000000c;
   const int FileBasicInfo = 0, FileStandardInfo = 1, FileStreamInfo = 7, FileAttributeTagInfo = 9;
-  const int FileFullDirectoryInfo = 14, FileIdInfo = 18, FileDispositionInfoEx = 21;
+  const int FileDispositionInfo = 4, FileFullDirectoryInfo = 14, FileIdInfo = 18, FileDispositionInfoEx = 21;
   const int NtFileEaInformation = 7;
   const uint FileListDirectory = 0x1, ReadEa = 0x8, ReadAttributes = 0x80;
   const uint Delete = 0x10000, ReadControl = 0x20000, Synchronize = 0x100000;
@@ -150,6 +151,14 @@ public static class WorktreeFiles {
     uint disposition, uint flags, IntPtr template);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int kind, byte[] buffer, int length);
+  [StructLayout(LayoutKind.Sequential)]
+  struct FileInformation {
+    public uint Attributes;
+    public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+    public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+  }
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(SafeFileHandle h, out FileInformation info);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref uint flags, int length);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
@@ -285,6 +294,7 @@ public static class WorktreeFiles {
     string[] targets,
     bool noWriters,
     string removeStageId,
+    bool ordinaryTree,
     bool keepGitFile,
     string finished,
     string expectedVolumeSerial,
@@ -312,6 +322,7 @@ public static class WorktreeFiles {
           expectedEntries,
           budgetMs
         );
+        scan.OrdinaryTree = ordinaryTree;
         scan.KeepGitFile = keepGitFile;
         scan.Execute(root, removeStageId, finished, expectedVolumeSerial);
       }
@@ -703,6 +714,7 @@ public static class WorktreeFiles {
     bool DeferredInFlight;
     long LastLatencyAdjustMs;
     ulong StageId;
+    public bool OrdinaryTree;
     public bool KeepGitFile;
     long Finished;
     uint ExpectedVolumeSerial;
@@ -1025,6 +1037,16 @@ public static class WorktreeFiles {
       return String.Equals(fsName.ToString(), "NTFS", StringComparison.OrdinalIgnoreCase);
     }
 
+    // Setup receipts require NTFS. Ordinary removals need the same volume and 64-bit
+    // file index as lstat, including on shares that do not expose FILE_ID_INFO.
+    bool ReadVolume(SafeFileHandle handle, bool root, out uint volume) {
+      if (!OrdinaryTree) return TryReadNtfsVolume(handle, out volume);
+      FileInformation info;
+      bool ok = GetFileInformationByHandle(handle, out info);
+      volume = info.Volume;
+      return ok && (!root || (((ulong)info.IndexHigh << 32) | info.IndexLow) == StageId);
+    }
+
     SafeFileHandle OpenAbsolute(string path, uint access, uint share) {
       var handle = CreateFileW(path, access, share, IntPtr.Zero, OpenExisting,
         BackupSemanticsAndOpenReparse, IntPtr.Zero);
@@ -1284,8 +1306,15 @@ public static class WorktreeFiles {
     void DeleteHandle(WorkerState worker, SafeFileHandle handle, string relative) {
       worker.CurrentPath = relative;
       uint flags = DispositionDelete | PosixSemantics | IgnoreReadOnly;
-      Require(SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4),
-        "remove-entry", Marshal.GetLastWin32Error());
+      if (SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4)) return;
+      int error = Marshal.GetLastWin32Error();
+      // Older filesystems support delete-on-close on this same handle, without POSIX flags.
+      if (OrdinaryTree && (error == 1 || error == 50 || error == 87)) {
+        flags = DispositionDelete;
+        if (SetFileInformationByHandle(handle, FileDispositionInfo, ref flags, 4)) return;
+        error = Marshal.GetLastWin32Error();
+      }
+      Require(false, "remove-entry", error);
     }
 
     void CascadeCompletion(WorkerState worker, DirState start, bool decrementStart, bool markEnumDone) {
@@ -1520,12 +1549,12 @@ public static class WorktreeFiles {
         if (depth == 0) {
           uint rootVolSerial;
           Require(directory &&
-            TryReadNtfsVolume(handle, out rootVolSerial) &&
+            ReadVolume(handle, true, out rootVolSerial) &&
             rootVolSerial == ParentVolumeSerial &&
             (!HasExpectedVolumeSerial || rootVolSerial == ExpectedVolumeSerial) &&
-            GetFileInformationByHandleEx(handle, FileIdInfo, worker.Buffer, 24) &&
+            (OrdinaryTree || (GetFileInformationByHandleEx(handle, FileIdInfo, worker.Buffer, 24) &&
             BitConverter.ToUInt64(worker.Buffer, 8) == StageId &&
-            BitConverter.ToUInt64(worker.Buffer, 16) == 0,
+            BitConverter.ToUInt64(worker.Buffer, 16) == 0)),
             "stage-changed");
         }
         Require((attrs & Reparse) == 0 || tag == Symlink ||
@@ -1836,9 +1865,13 @@ public static class WorktreeFiles {
         if (StopRequested) return;
 
         string normalizedRoot = root == null ? "" : root.TrimEnd('\\', '/');
-        Require(normalizedRoot.Length >= 3 && normalizedRoot[1] == ':', "volume");
-        var drive = new DriveInfo(Path.GetPathRoot(normalizedRoot));
-        Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
+        if (OrdinaryTree) {
+          Require(StageId != 0 && HasExpectedVolumeSerial, "stage-id");
+        } else {
+          Require(normalizedRoot.Length >= 3 && normalizedRoot[1] == ':', "volume");
+          var drive = new DriveInfo(Path.GetPathRoot(normalizedRoot));
+          Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
+        }
 
         string parentDir = Path.GetDirectoryName(normalizedRoot);
         string rootName = Path.GetFileName(normalizedRoot);
@@ -1846,14 +1879,16 @@ public static class WorktreeFiles {
         Require(!String.IsNullOrEmpty(parentDir) && !String.IsNullOrEmpty(rootName), "reparse-parent");
 
         initWorker.CurrentPath = "..";
-        SafeFileHandle parentHandle = OpenAbsolute(@"\\?\" + parentDir,
+        string extended = parentDir.StartsWith(@"\\", StringComparison.Ordinal)
+          ? @"\\?\UNC\" + parentDir.Substring(2) : @"\\?\" + parentDir;
+        SafeFileHandle parentHandle = OpenAbsolute(extended,
           ReadControl | ReadAttributes | FileListDirectory, ShareReadWrite);
         DirState rootParentDir = null;
         try {
           uint parentVolSerial;
           initWorker.CurrentPath = ".";
           FallbackPath = ".";
-          Require(TryReadNtfsVolume(parentHandle, out parentVolSerial), "volume");
+          Require(ReadVolume(parentHandle, false, out parentVolSerial), "volume");
           ParentVolumeSerial = parentVolSerial;
           initWorker.CurrentPath = "..";
           FallbackPath = "..";
@@ -1977,7 +2012,7 @@ $hostWorkerCap = if ($null -eq $inputData.hostWorkerCap) { 0 } else { [int]$inpu
 $progressIntervalMs = if ($null -eq $inputData.progressIntervalMs) { 0 } else { [int]$inputData.progressIntervalMs }
 $expectedEntries = if ($null -eq $inputData.expectedEntries) { 0L } else { [long]$inputData.expectedEntries }
 $budgetMs = if ($null -eq $inputData.budgetMs) { 0L } else { [long]$inputData.budgetMs }
-[WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, [bool]$inputData.privateStage, $targets, [bool]$inputData.noWriters, $inputData.removeStageId, [bool]$inputData.keepGitFile, $inputData.finished, $inputData.expectedVolumeSerial, $maxWorkers, $inputData.hostConcurrencyNamespace, $hostWorkerCap, $progressIntervalMs, $expectedEntries, $budgetMs)
+[WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, [bool]$inputData.privateStage, $targets, [bool]$inputData.noWriters, $inputData.removeStageId, [bool]$inputData.ordinaryTree, [bool]$inputData.keepGitFile, $inputData.finished, $inputData.expectedVolumeSerial, $maxWorkers, $inputData.hostConcurrencyNamespace, $hostWorkerCap, $progressIntervalMs, $expectedEntries, $budgetMs)
 } catch {
   [Console]::Write('powershell-bootstrap')
 }
@@ -2249,7 +2284,8 @@ const runWindowsWorktreeFiles = (
 ) =>
   new Promise<void>((resolve, reject) => {
     const systemRoot = process.env.SystemRoot;
-    if (!windowsSetupHost || !systemRoot || !/^[a-z]:\\/i.test(root)) {
+    const share = options.ordinaryTree && /^\\\\(?![?.]\\)[^\\]+\\[^\\]+\\.+/.test(root);
+    if (!windowsSetupHost || !systemRoot || (!/^[a-z]:\\/i.test(root) && !share)) {
       reject(new WindowsWorktreeInspectionError("local-ntfs-required"));
       return;
     }
@@ -2355,6 +2391,7 @@ const runWindowsWorktreeFiles = (
         targets,
         noWriters: options.noWriters,
         removeStageId: removeStageId?.toString(),
+        ordinaryTree: options.ordinaryTree,
         keepGitFile: options.keepGitFile,
         finished: finishedNs === undefined ? undefined : (finishedNs / 100n).toString(),
         expectedVolumeSerial: options.expectedVolumeSerial?.toString(),

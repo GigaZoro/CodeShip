@@ -5,18 +5,81 @@ import * as NodeStream from "node:stream";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
+import { CheckpointRef } from "@t3tools/contracts/baseSchemas";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { vi } from "vite-plus/test";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as FileSystem from "effect/FileSystem";
 import { makeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
+import * as ServerConfig from "../config.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { checkoutDirectoryIdentity } from "../vcs/worktreeRemoval.ts";
 import { removeTree, temporaryTree } from "./removeTree.ts";
 
 vi.mock("node:child_process", { spy: true });
+
+it.live("finishes a turn's baseline checkpoint while both bulk deletions are running", () =>
+  Effect.gen(function* () {
+    const cwd = yield* makeFixtureDirectory();
+    const fs = yield* FileSystem.FileSystem;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const git = (args: string[]) => driver.execute({ operation: "test.baseline", cwd, args });
+    yield* git(["init", "-q"]);
+    yield* fs.writeFileString(NodePath.join(cwd, "message.txt"), "before the turn");
+    const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/baseline");
+    const children = [0, 1].map(() => ({
+      started: Promise.withResolvers<void>(),
+      child: Object.assign(new NodeEvents.EventEmitter(), {
+        stdin: new NodeStream.PassThrough(),
+        stdout: new NodeStream.PassThrough(),
+        stderr: new NodeStream.PassThrough(),
+        kill: () => true,
+      }),
+    }));
+    const launcher = vi.mocked(NodeChildProcess.spawn);
+    for (const { started, child } of children) {
+      const tree = yield* makeFixtureDirectory();
+      launcher.mockImplementationOnce(() => {
+        started.resolve();
+        return child as unknown as NodeChildProcess.ChildProcess;
+      });
+      yield* removeTree(tree).pipe(Effect.ignore, Effect.forkChild);
+      yield* Effect.promise(() => started.promise);
+    }
+    const capture = yield* driver.checkpoints
+      .captureCheckpoint({ cwd, checkpointRef })
+      .pipe(Effect.forkChild);
+    const beforeClose = yield* Fiber.await(capture).pipe(
+      Effect.timeoutOption("5 seconds"),
+      Effect.ensuring(
+        Effect.sync(() => {
+          for (const { child } of children) child.emit("close", 1, null);
+          launcher.mockRestore();
+        }),
+      ),
+    );
+    yield* Fiber.join(capture);
+    expect(Option.isSome(beforeClose)).toBe(true);
+    expect((yield* git(["show", `${checkpointRef}:message.txt`])).stdout).toBe("before the turn");
+    const objects = yield* fs.readDirectory(NodePath.join(cwd, ".git", "objects"));
+    expect(objects.some((name) => name.startsWith("tmp_objdir-t3-checkpoint-"))).toBe(false);
+  }).pipe(
+    Effect.provide(
+      VcsProcess.layer.pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "baseline-" })),
+        Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+    Effect.scoped,
+  ),
+);
 
 it.layer(NodeServices.layer)("tree removal", (it) => {
   it.effect("holds the workspace lease through cancellation until the last child pipe closes", () =>

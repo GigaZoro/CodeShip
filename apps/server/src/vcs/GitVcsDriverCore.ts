@@ -2962,7 +2962,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
       }),
       (privateObjects) =>
-        removeTree(privateObjects, { force: true }).pipe(
+        removeTree(privateObjects, { force: true, gitScratch: true }).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Could not remove a background Git fetch's object directory", cause),
           ),
@@ -8380,9 +8380,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // A merge driver, or a setting such as merge.renormalize, can drop a side and report success. So
     // the merges run in an empty repository that borrows only the objects: its own attributes win over
     // the user's and the system's, and `env` below shuts out their settings and inherited ones.
-    const scratch = yield* temporaryTree(fileSystem, {
-      prefix: "t3code-landing-",
-    });
+    const scratch = yield* temporaryTree(
+      fileSystem,
+      {
+        prefix: "t3code-landing-",
+      },
+      { gitScratch: true },
+    );
     yield* runGit(operation, scratch, [
       "init",
       "--quiet",
@@ -8570,7 +8574,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // the driver names a checkout-relative path.
       const merged = yield* Effect.scoped(
         Effect.gen(function* () {
-          const scratch = yield* temporaryTree(fileSystem, { prefix: "t3code-merge-check-" }).pipe(
+          const scratch = yield* temporaryTree(
+            fileSystem,
+            { prefix: "t3code-merge-check-" },
+            { gitScratch: true },
+          ).pipe(
             Effect.mapError(
               (cause) =>
                 new GitCommandError({
