@@ -9,6 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -845,7 +846,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       "status --porcelain",
       makeUnreadableConfigHandle(),
       1,
-      null,
+      "unreadable",
       { onHookStarted: () => Effect.void },
     ],
     [
@@ -877,7 +878,14 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       "restore",
       makeUnreadableConfigHandle(),
       1,
-      null,
+      "unreadable",
+    ],
+    [
+      "does not repeat a restore for whose trace no file can be made",
+      "restore",
+      makeUnreadableConfigHandle(),
+      1,
+      "refused",
     ],
     [
       "repeats a restore whose whole trace holds no hook",
@@ -960,7 +968,7 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       subcommand: string,
       failed: ChildProcessSpawner.ChildProcessHandle,
       attempts: number,
-      trace?: ReadonlyArray<string> | null,
+      trace?: ReadonlyArray<string> | "unreadable" | "refused",
       progress?: GitVcsDriver.ExecuteGitProgress,
     ]
   >)("%s", ([, subcommand, failed, attempts, trace, progress]) =>
@@ -968,14 +976,20 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       const cwd = yield* makeTmpDir();
       yield* initRepoWithCommit(cwd);
       const spawned = yield* Ref.make(0);
+      const fileSystem = yield* FileSystem.FileSystem;
+      const noFile = PlatformError.systemError({
+        _tag: "PermissionDenied",
+        module: "FileSystem",
+        method: "makeTempFileScoped",
+      });
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
       const spawner = ChildProcessSpawner.make((command) =>
         ChildProcess.isStandardCommand(command) && command.args.includes("t3.test")
           ? Ref.updateAndGet(spawned, (count) => count + 1).pipe(
               Effect.tap(() =>
                 Effect.sync(() => {
-                  if (trace === undefined) return;
-                  if (trace === null)
+                  if (trace === undefined || trace === "refused") return;
+                  if (trace === "unreadable")
                     return NodeFS.rmSync(`${command.options.env?.GIT_TRACE2_EVENT}`);
                   const events = trace.map((line) => {
                     const [event, sid, detail = ""] = line.split(" ");
@@ -993,6 +1007,10 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       );
       const driver = yield* makeGitVcsDriverCore().pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          ...(trace === "refused" ? { makeTempFileScoped: () => Effect.fail(noFile) } : {}),
+        }),
         Effect.provide(layerServerConfig),
       );
 
