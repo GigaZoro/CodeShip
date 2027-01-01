@@ -284,7 +284,8 @@ reaches a fixed time at its own local hour, so a fixed time's claims name its
 wall-clock time without an offset, which each copy reads in its own zone. A
 machine claims on its own copy, then on each member's through the link-only
 `t3_claim_scheduled_task_occurrence` tool, and runs only while it holds a
-quorum of the members' copies (`holdsQuorum`): more than half the votes, or
+quorum of the members' copies (`holdsQuorum` in `claimQuorum.ts`, which
+`t3 schedule machines` also counts with): more than half the votes, or
 exactly half including the tie-breaker's copy. Each member has one vote; the
 witness has two and is the tie-breaker, otherwise the first member is. Two
 groups that can't reach each other can't both hold a quorum, so the occurrence

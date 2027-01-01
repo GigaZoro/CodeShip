@@ -615,6 +615,13 @@ this setting, since an older machine counts votes without it and could run a
 time a second time. A machine that joins the order and brings in other
 machines linked to it clears the witness, so set it again once they are linked.
 
+To see what each of these tasks depends on, run `t3 schedule machines` on a
+machine that has them. It lists every machine that may run or vote on a task,
+in how many cases the task runs only while that machine is on, and any machine
+it can't run without. A case is one combination of the other machines being on
+or off. It assumes that machines that are on reach each other, changes nothing
+and asks no other machine. Use `--json` for scripting.
+
 Copies sync while T3.CodeShip on web, desktop, or mobile is connected to both
 machines. A machine that links to another also fetches newer copies from it
 every few minutes, even with no app open. Editing, pausing, or deleting a

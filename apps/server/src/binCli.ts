@@ -21,6 +21,7 @@ import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
 import { extendConnectionAttemptTimeout, keepOutboundFetchOnHttp1 } from "./outboundHttp.ts";
 import { sharedServerCommandFlags } from "./cli/config.ts";
 import { projectCommand } from "./cli/project.ts";
+import { scheduleCommand } from "./cli/schedule.ts";
 import { providerCommand } from "./cli/provider.ts";
 import { feedbackCommand } from "./cli/feedback.ts";
 import { threadCommand } from "./cli/thread.ts";
@@ -101,6 +102,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       projectCommand,
       providerCommand,
       threadCommand,
+      scheduleCommand,
       feedbackCommand,
       workflowCommand,
       upCommand,

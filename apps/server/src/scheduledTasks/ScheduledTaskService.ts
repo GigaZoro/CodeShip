@@ -39,7 +39,6 @@ import {
   DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS,
   DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS,
   defaultCatchUpMissedRun,
-  defaultScheduledTaskMachineOrder,
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
   MIN_SCHEDULED_TASK_INTERVAL_MS,
@@ -147,6 +146,7 @@ import {
 import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { type ClaimRoster, claimRoster, holdsQuorum } from "./claimQuorum.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
@@ -1077,39 +1077,10 @@ interface OneMachineWatch {
   readonly ended: boolean;
 }
 
-interface OneMachinePlan {
-  /** Every machine with a copy this one knows of: the stored order, then the rest. */
-  readonly order: ReadonlyArray<EnvironmentId>;
-  /**
-   * The stored order's machines that keep a copy, and its witness whether or not it does, alike on
-   * every machine; they hold the claims.
-   */
-  readonly members: ReadonlyArray<EnvironmentId>;
-  /** A member whose copy counts twice and breaks ties; null: none. */
-  readonly witness: EnvironmentId | null;
+interface OneMachinePlan extends ClaimRoster {
+  /** Where this machine stands in `order`; its length when the task leaves this machine out. */
   readonly rank: number;
 }
-
-/**
- * Whether the claim copies `held` are a quorum of the members: more than half the votes, or half
- * with the tie-breaker. The witness has two votes and breaks ties; without one, every member has
- * one and the first breaks ties. Two disjoint sets can't both reach it, and each copy names one
- * holder, so no two machines both hold an occurrence.
- */
-export const holdsQuorum = (
-  members: ReadonlyArray<EnvironmentId>,
-  witness: EnvironmentId | null,
-  held: ReadonlySet<EnvironmentId>,
-) => {
-  // An order an older version stored may repeat a machine; each machine votes once.
-  const unique = [...new Set(members)];
-  if (unique.length === 0) return false;
-  const counted = witness !== null && unique.includes(witness) ? witness : null;
-  const votes = (id: EnvironmentId) => (id === counted ? 2 : 1);
-  const total = unique.reduce((sum, id) => sum + votes(id), 0);
-  const count = unique.reduce((sum, id) => sum + (held.has(id) ? votes(id) : 0), 0);
-  return count * 2 > total || (count * 2 === total && held.has(counted ?? unique[0]!));
-};
 
 type NextRunTask = Pick<ScheduledTask, "enabled" | "schedule"> &
   Partial<Pick<ScheduledTask, "createdAt" | "shared">>;
@@ -5459,52 +5430,40 @@ export const layer = Layer.effect(
         ? Math.min(schedule.everyMs / 2, ONE_MACHINE_WINDOW_CAP_MS)
         : ONE_MACHINE_WINDOW_CAP_MS;
 
-    // Where this machine stands in the project's order. Every machine must count the same members,
-    // so one missing from the stored order stores it with itself and its linked machines added,
-    // in the order every machine derives alike; the change reaches the others like any order edit.
+    // Where this machine stands in the project's order. Joining an order that lacks this machine
+    // stores it, and the change reaches the other machines like any order edit.
     const oneMachinePlan = Effect.fn("ScheduledTaskService.oneMachinePlan")(function* (
       sharing: ScheduledTaskSharing,
     ) {
       const key = scheduledTaskSharedProjectKey(sharing.project);
-      const known = defaultScheduledTaskMachineOrder([
-        hereEnvironmentId,
-        ...(yield* peerCheck.linkedEnvironmentIds),
-      ]);
-      const { stored, order, witness } = yield* sql.withTransaction(
+      const linked = yield* peerCheck.linkedEnvironmentIds;
+      const roster = yield* sql.withTransaction(
         Effect.gen(function* () {
-          const storedRow = yield* readMachineOrder(key);
-          const storedOrder = storedRow?.order ?? [];
-          const storedWitness = scheduledTaskMachineOrderWitness(storedRow);
-          const order = [...storedOrder, ...known.filter((id) => !storedOrder.includes(id))];
-          if (storedOrder.includes(hereEnvironmentId)) {
-            return { stored: storedOrder, order, witness: storedWitness };
-          }
-          // Machines appended unasked have not confirmed the witness, and this path can't wait on them.
-          const witness =
-            machinesToConfirm(order, storedWitness, {
-              witness: storedWitness,
-              witnessed: storedOrder,
-            }).length > 0
-              ? null
-              : storedWitness;
-          yield* writeMachineOrder({
-            project: sharing.project,
-            order,
-            witnessEnvironmentId: witness,
-            revision: yield* stampOrderRevision(key),
+          const stored = yield* readMachineOrder(key);
+          const roster = claimRoster({
+            here: hereEnvironmentId,
+            linked,
+            stored: {
+              order: stored?.order ?? [],
+              witness: scheduledTaskMachineOrderWitness(stored),
+            },
+            excluded: sharing.excludedEnvironmentIds,
           });
-          return { stored: order, order, witness };
+          if (roster.joinedOrder !== null) {
+            yield* writeMachineOrder({
+              project: sharing.project,
+              order: roster.joinedOrder,
+              witnessEnvironmentId: roster.witness,
+              revision: yield* stampOrderRevision(key),
+            });
+          }
+          return roster;
         }),
       );
-      const excluded = new Set<string>(sharing.excludedEnvironmentIds);
-      const effective = order.filter((id) => !excluded.has(id));
-      const index = effective.indexOf(hereEnvironmentId);
+      const index = roster.order.indexOf(hereEnvironmentId);
       return {
-        order: effective,
-        // A witness the task excludes keeps no copy and never runs it, but still answers claims.
-        members: stored.filter((id) => !excluded.has(id) || id === witness),
-        witness,
-        rank: index === -1 ? effective.length : index,
+        ...roster,
+        rank: index === -1 ? roster.order.length : index,
       } satisfies OneMachinePlan;
     });
 
@@ -5869,7 +5828,7 @@ export const layer = Layer.effect(
           if (peer.holder === here) held.add(peer.environmentId);
           else others.push(peer.holder);
         }
-        if (holdsQuorum(plan.members, plan.witness, held)) return { holder: here, unchecked };
+        if (holdsQuorum(plan, held)) return { holder: here, unchecked };
         const placeOf = (id: EnvironmentId) => {
           const index = plan.order.indexOf(id);
           return index === -1 ? plan.order.length : index;

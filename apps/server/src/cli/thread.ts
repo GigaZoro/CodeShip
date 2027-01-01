@@ -1226,9 +1226,15 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   ),
 );
 
-const runWorktreeQueue = Effect.fn("cli.thread.worktreeQueue")(function* (
+/** Asks the running server that uses this data folder, signed in as the CLI. */
+export const askServer = Effect.fn("cli.thread.askServer")(function* <
+  A,
+  E extends { readonly _tag: string; readonly message: string },
+  R,
+>(
   flags: { readonly baseDir: Option.Option<string>; readonly json: boolean },
-  input: WorktreeQueueAction | WorktreeQueueQuery,
+  ask: (origin: string) => Effect.Effect<A, E, R>,
+  explain: (error: { readonly _tag: string; readonly message: string }) => string,
 ) {
   const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
     quietLogs: flags.json,
@@ -1236,9 +1242,8 @@ const runWorktreeQueue = Effect.fn("cli.thread.worktreeQueue")(function* (
   const live = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
   if (Option.isNone(live))
     return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
-  const queue = yield* Effect.promise(() => import("./worktreeQueue.ts"));
   const minimumLogLevel = flags.json ? "Error" : config.logLevel;
-  const reply = yield* queue.request(live.value.origin, input).pipe(
+  return yield* ask(live.value.origin).pipe(
     Effect.timeout("2 minutes"),
     Effect.scoped,
     Effect.provide(
@@ -1248,17 +1253,24 @@ const runWorktreeQueue = Effect.fn("cli.thread.worktreeQueue")(function* (
       ),
     ),
     Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
-    Effect.mapError(
-      (error) =>
-        new ThreadUsageError({
-          detail:
-            error._tag === "WorktreeQueueError" || error._tag === "EnvironmentAuthorizationError"
-              ? error.message
-              : "action" in input
-                ? "The server did not confirm the change. Check the worktree queue before retrying."
-                : "Could not read the worktree queue. Check that the server is running and up to date.",
-        }),
-    ),
+    Effect.mapError((error) => new ThreadUsageError({ detail: explain(error) })),
+  );
+});
+
+const runWorktreeQueue = Effect.fn("cli.thread.worktreeQueue")(function* (
+  flags: { readonly baseDir: Option.Option<string>; readonly json: boolean },
+  input: WorktreeQueueAction | WorktreeQueueQuery,
+) {
+  const queue = yield* Effect.promise(() => import("./worktreeQueue.ts"));
+  const reply = yield* askServer(
+    flags,
+    (origin) => queue.request(origin, input),
+    (error) =>
+      error._tag === "WorktreeQueueError" || error._tag === "EnvironmentAuthorizationError"
+        ? error.message
+        : "action" in input
+          ? "The server did not confirm the change. Check the worktree queue before retrying."
+          : "Could not read the worktree queue. Check that the server is running and up to date.",
   );
   if (flags.json) return yield* printJson(reply);
   if ("accepted" in reply) {

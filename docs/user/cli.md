@@ -31,6 +31,7 @@ See [Install T3.CodeShip](./install.md#command-line) for the Linux CLI installer
 | `t3 thread`   | Script threads on the host (`start`, `send`, `show`, `list`; supports `--wait`, `--json`, `--worktree`, `--provider`, `--model`, `--option`). See [Host scripts](./outside-agents.md#host-scripts-t3-thread). |
 | `t3 project`  | Manage projects on the host (e.g. `t3 project add <path> --track <folder>`).                                                                                                                                  |
 | `t3 workflow` | Start and steer durable workflows (`start`, `list`, `show`, `resume`, `cancel`, `questions`, `signal`, `withdraw`, `hooks`, `store`). See [Workflows](./workflows.md).                                        |
+| `t3 schedule` | Show which machines each one-machine scheduled task depends on (`machines [--json]`). See [Project settings](./project-settings.md).                                                                          |
 
 ## Environments, auth, themes, and policy
 
