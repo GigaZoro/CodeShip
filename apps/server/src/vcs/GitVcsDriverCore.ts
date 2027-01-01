@@ -669,7 +669,10 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   [/'refs\/[^'\n]+' exists; cannot create 'refs\//i, "ref_name_conflict"],
   // The same prefix also reports permission errors, which retrying cannot fix.
   [/could not lock config file .+: File exists/i, "config_locked"],
-  // Anchored, because a server's refusal of a push is on a line of Git's too.
+  // `[remote rejected]` is only printed for a push. The remote's explanation follows in
+  // parentheses; it is server text, so it is never quoted. It can hold a line that looks like
+  // Git's own death, so it comes before the reasons a command starts again for.
+  [/^[ \t]*![ \t]+\[remote rejected\]/im, "push_rejected_by_remote"],
   [new RegExp(`^fatal: ${CONFIG_UNREADABLE_WORDS}`, "m"), "config_unreadable"],
   // Git (seen on 2.39) lists every worktree to refuse a branch checked out twice, and dies on
   // one a parallel `worktree add` is still registering. It dies before creating anything.
@@ -694,9 +697,6 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
     /^fatal: (?:invalid reference: |not a valid object name|needed a single revision|bad revision |'.+' is not a commit and a branch '.+' cannot be created from it)/im,
     "ref_not_found",
   ],
-  // `[remote rejected]` is only printed for a push. The remote's explanation
-  // follows in parentheses; it is server text, so it is never quoted.
-  [/^[ \t]*![ \t]+\[remote rejected\]/im, "push_rejected_by_remote"],
   // A fetch into a diverged local branch prints the same `[rejected]` line, but
   // only a push goes on to report "failed to push some refs".
   [
@@ -773,12 +773,16 @@ const UNTRACED_COMMANDS: ReadonlySet<string | undefined> = new Set([
   "show-ref",
 ]);
 
-const runsUntraced = (args: ReadonlyArray<string>) => {
-  const command = gitSubcommand(args);
-  // For people it can print a diff too.
-  if (command === "status") return args.some((arg) => arg.startsWith("--porcelain"));
-  return UNTRACED_COMMANDS.has(command);
-};
+// What CodeShip asks of `git status`. A trace would end the file system monitor that it starts for
+// the next ones. Any other option still gets one: the last format wins, also in a short form such
+// as `--lon`, and a long status can print a diff.
+const UNTRACED_STATUS =
+  /^--porcelain(?:=v?[12])?(?: (?:-z|--branch|--no-renames|--no-ahead-behind|--(?:untracked-files|ignored|ignore-submodules)=[a-z]+))*$/;
+
+const runsUntraced = (args: ReadonlyArray<string>) =>
+  gitSubcommand(args) === "status"
+    ? UNTRACED_STATUS.test(args.slice(args.indexOf("status") + 1).join(" "))
+    : UNTRACED_COMMANDS.has(gitSubcommand(args));
 
 // On Windows, Git warns about the file first.
 const ONLY_CONFIG_UNREADABLE = new RegExp(
@@ -1342,20 +1346,22 @@ const UNTRACED: Trace2Monitor = { env: {}, flush: Effect.void, failure: Effect.s
 const TRACE_TAIL_READ_BYTES = 1024 * 1024;
 
 /**
- * Whether a `child_start` event is Git starting more of itself. Anything else can be the user's: a
- * hook, a filter or a file system monitor, and also a connection, which starts their ssh command or
- * credential helper.
+ * Whether a `child_start` event is Git starting a step of its own. Git gives such a step no class.
+ * Anything with one can be the user's, even as a `git` command: a hook, a filter, a pager, an alias,
+ * or a connection, which starts their ssh command or credential helper.
  */
 function startsOnlyGit({
   child_class: childClass,
   argv,
   use_shell: usesShell,
 }: Record<string, unknown>): boolean {
-  // Before any name: a configured hook, or a filter, can be a `git` command too.
-  if (typeof childClass !== "string" || childClass === "hook" || usesShell !== false) return false;
   const program: unknown = Array.isArray(argv) ? argv[0] : undefined;
+  // Without a class, but in a shell: a filter, a file system monitor or a credential helper.
+  if (usesShell !== false) return false;
   // Any other `git-*` program is an extension, such as git-lfs, or opens a connection.
-  return program === "git" || (childClass === "dashed" && program === "git-submodule");
+  return childClass === "?"
+    ? program === "git"
+    : childClass === "dashed" && program === "git-submodule";
 }
 
 /**
@@ -1471,7 +1477,7 @@ const makeTrace2File = Effect.fnUntraced(function* (
     failure: readFailure.pipe(
       Effect.catch((cause) =>
         Effect.logWarning("could not read Git's trace of a failed command", { cause }).pipe(
-          Effect.as({}),
+          Effect.as({ repeatable: false }),
         ),
       ),
     ),
