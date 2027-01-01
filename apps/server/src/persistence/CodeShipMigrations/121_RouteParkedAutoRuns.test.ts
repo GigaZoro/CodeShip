@@ -19,7 +19,7 @@ import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectionReplay from "../../orchestration-v2/testkit/ProjectionReplay.ts";
 import { runMigrations } from "../Migrations.ts";
-import routeParkedAutoRuns from "./119_RouteParkedAutoRuns.ts";
+import routeParkedAutoRuns from "./121_RouteParkedAutoRuns.ts";
 
 // Built after the earlier migrations: the stores read projection tables when they start.
 const storesLayer = ProjectionReplay.layer.pipe(
@@ -158,9 +158,9 @@ const parkedChat = (
   ];
 };
 
-it.effect("119 releases the Auto messages only the server parked, and keeps that on rebuild", () =>
+it.effect("121 releases the Auto messages only the server parked, and keeps that on rebuild", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 118 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 120 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -191,7 +191,7 @@ it.effect("119 releases the Auto messages only the server parked, and keeps that
         VALUES ('command:stop', 'thread.stop', 'thread', 'thread:stopped-after',
           '2026-12-28T00:00:01.000Z', 1, 'accepted')`;
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 121 });
 
       const names = [
         "behind-a-turn",
@@ -241,9 +241,9 @@ it.effect("119 releases the Auto messages only the server parked, and keeps that
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("119 releases readable messages beside damaged ones, which stay held", () =>
+it.effect("121 releases readable messages beside damaged ones, which stay held", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 118 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 120 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* (yield* EventSink.EventSinkV2).write({
@@ -262,7 +262,7 @@ it.effect("119 releases readable messages beside damaged ones, which stay held",
       yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${damaged}
         WHERE thread_id = 'thread:thread'`;
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 121 });
 
       assert.deepEqual(
         yield* sql`SELECT run_id AS run,
@@ -281,9 +281,9 @@ it.effect("119 releases readable messages beside damaged ones, which stay held",
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("118 and 119 together leave each parked child what it asked for, also on rebuild", () =>
+it.effect("120 and 121 together leave each parked child what it asked for, also on rebuild", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -378,7 +378,7 @@ it.effect("118 and 119 together leave each parked child what it asked for, also 
           ('command:stop-auto', 'thread.stop', 'thread', 'thread:auto-stopped',
             '2026-12-28T00:00:01.000Z', 1, 'accepted')`;
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 121 });
 
       const readRuns = Effect.forEach(
         [

@@ -30,7 +30,7 @@ export default Effect.gen(function* () {
   `;
   for (const { runId, threadId, parentThreadId } of parked) {
     const history = yield* readParkedRunHistory({ runId, threadId, parentThreadId });
-    // Migration 119 looks at every other run, and names those that stay held.
+    // Migration 121 looks at every other run, and names those that stay held.
     if (history?.asked?.for !== "named" || history.parkedAt === null) continue;
     if ((yield* readChatAutoAtParking(threadId, history.parkedAt)) !== "inherited") continue;
     yield* patchParkedRun(runId, history.sequence, {

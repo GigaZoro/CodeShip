@@ -2204,7 +2204,7 @@ const make = Effect.gen(function* () {
           : scheduled
             ? "scheduled"
             : "interactive",
-      ...autoProfileRequirements(requested, demand.runtimeMode, demand.restrictedReview),
+      ...autoProfileRequirements(requested, demand.runtimeMode, demand.reviewAssignment),
     };
     const accounts = Option.getOrUndefined(accountRouting);
     // A chat Auto already runs keeps its account while that has room, as a message sent now would.
@@ -2216,6 +2216,14 @@ const make = Effect.gen(function* () {
       accounts.routeStartedAuto !== undefined
         ? yield* accounts.routeStartedAuto({
             selection: pinnedModelSelection(thread.modelSelection),
+            planOnly: destination.planOnly,
+            ask: {
+              accepts: destination.accepts,
+              routingConstraints,
+              requiredOptions,
+              keepsOptions: true,
+            },
+            autoRunId: queued.id,
             projectId: thread.projectId,
             ...cwd,
             scheduled,

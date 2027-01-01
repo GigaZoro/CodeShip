@@ -5556,7 +5556,7 @@ export interface QueuedRouteDemand {
   readonly routingConstraints: AutoRoutingConstraints | undefined;
   readonly background: boolean;
   readonly scheduled: boolean;
-  readonly restrictedReview: boolean;
+  readonly reviewAssignment: OrchestrationV2ReviewAssignment | undefined;
   readonly projectId: ProjectId;
   readonly worktreePath: string | null;
   readonly runtimeMode: RuntimeMode;

@@ -14626,7 +14626,7 @@ it.layer(layerTest, perTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 routingConstraints: undefined,
                 background: !demand.background,
                 scheduled: !demand.scheduled,
-                restrictedReview: !demand.restrictedReview,
+                reviewAssignment: { handle: "review_limited", planOnly: true },
                 projectId: ProjectId.make("project:another"),
                 worktreePath: "/another/workspace",
                 runtimeMode: "approval-required",
@@ -23762,8 +23762,7 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
                       way.requiredOptions,
                       asksForTier(routingConstraints),
                     ).filter(
-                      (profile) =>
-                        accepts(provider, profile) && way.continues(provider, profile),
+                      (profile) => accepts(provider, profile) && way.continues(provider, profile),
                     ),
                   );
                   if (selection) return yield* autoRouteTo(provider, selection);
@@ -23777,7 +23776,7 @@ it.layer(layerProductionBrowserAccessTest, perTest)("production agent browser ac
       );
       /** Dispatches the way clients and server senders do: the account is chosen before admission. */
       const dispatchRouted = Effect.fnUntraced(function* (
-        command: OrchestrationV2Command,
+        command: DispatchCommand,
         recorder?: DispatchRecorder,
       ) {
         const threads = yield* ThreadManagementService.ThreadManagementService;

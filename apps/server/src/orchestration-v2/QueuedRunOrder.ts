@@ -158,7 +158,7 @@ export function queuedRouteDemand(
     routingConstraints: run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints,
     background: isBackgroundRun(thread, run, message),
     scheduled: message?.scheduledTaskId !== undefined,
-    restrictedReview: thread.reviewAssignment !== undefined,
+    reviewAssignment: thread.reviewAssignment,
     projectId: thread.projectId,
     worktreePath: thread.worktreePath,
     runtimeMode: thread.runtimeMode,

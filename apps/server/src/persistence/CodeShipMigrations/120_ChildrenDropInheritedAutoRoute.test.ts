@@ -20,7 +20,7 @@ import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectionReplay from "../../orchestration-v2/testkit/ProjectionReplay.ts";
 import { runMigrations } from "../Migrations.ts";
-import dropInheritedAutoRoute from "./118_ChildrenDropInheritedAutoRoute.ts";
+import dropInheritedAutoRoute from "./120_ChildrenDropInheritedAutoRoute.ts";
 
 // Built after the earlier migrations: the stores read projection tables when they start.
 const storesLayer = ProjectionReplay.layer.pipe(
@@ -178,9 +178,9 @@ const parkedChild = (
   ];
 };
 
-it.effect("118 drops a source's route owner from its children, and keeps that on rebuild", () =>
+it.effect("120 drops a source's route owner from its children, and keeps that on rebuild", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -242,7 +242,7 @@ it.effect("118 drops a source's route owner from its children, and keeps that on
             ),
       );
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 118 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 120 });
 
       const threads = [
         [rootRun, false],
@@ -284,10 +284,10 @@ it.effect("118 drops a source's route owner from its children, and keeps that on
 
 // regression: AB#14886 a pick for the child's chat hid that its message was parked by mistake
 it.effect(
-  "118 frees a named child whatever was picked for its chat since, and 119 keeps that",
+  "120 frees a named child whatever was picked for its chat since, and 121 keeps that",
   () =>
     Effect.gen(function* () {
-      yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -382,7 +382,7 @@ it.effect(
         yield* sql`UPDATE orchestration_events SET payload_json = '{'
         WHERE event_id GLOB 'event:unproven-*:before'`;
 
-        yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
+        yield* runMigrations({ toCodeShipMigrationInclusive: 121 });
 
         const read = Effect.forEach(cases, ({ name }) =>
           Effect.map(
@@ -412,9 +412,9 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("118 keeps the route owners a child had of its own in its history", () =>
+it.effect("120 keeps the route owners a child had of its own in its history", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const id = ThreadId.make("thread:mixed-owners");
@@ -434,7 +434,7 @@ it.effect("118 keeps the route owners a child had of its own in its history", ()
         ],
       });
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 118 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 120 });
 
       assert.deepEqual(
         yield* sql`SELECT json_extract(payload_json, '$.autoRouteOwnerRunId') AS owner
@@ -450,9 +450,9 @@ it.effect("118 keeps the route owners a child had of its own in its history", ()
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("118 migrates readable children beside damaged ones, which keep their holds", () =>
+it.effect("120 migrates readable children beside damaged ones, which keep their holds", () =>
   Effect.gen(function* () {
-    yield* runMigrations({ toCodeShipMigrationInclusive: 117 });
+    yield* runMigrations({ toCodeShipMigrationInclusive: 119 });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* (yield* EventSink.EventSinkV2).write({
@@ -472,7 +472,7 @@ it.effect("118 migrates readable children beside damaged ones, which keep their 
       yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = ${damaged}
         WHERE thread_id = 'thread:damaged-thread'`;
 
-      yield* runMigrations({ toCodeShipMigrationInclusive: 118 });
+      yield* runMigrations({ toCodeShipMigrationInclusive: 120 });
 
       assert.deepEqual(
         yield* sql`SELECT thread_id AS thread,

@@ -52,8 +52,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import dropInheritedAutoRoute from "../persistence/CodeShipMigrations/118_ChildrenDropInheritedAutoRoute.ts";
-import routeParkedAutoRuns from "../persistence/CodeShipMigrations/119_RouteParkedAutoRuns.ts";
+import dropInheritedAutoRoute from "../persistence/CodeShipMigrations/120_ChildrenDropInheritedAutoRoute.ts";
+import routeParkedAutoRuns from "../persistence/CodeShipMigrations/121_RouteParkedAutoRuns.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
@@ -347,7 +347,10 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
     readonly childSelection?: ModelSelection;
     readonly childAutoRoute?: AutoRouteDecision;
     /** What else the task asks for. */
-    readonly task?: Pick<DelegatedTaskRequest, "role" | "workflowParticipation">;
+    readonly task?: Pick<
+      DelegatedTaskRequest,
+      "role" | "workflowParticipation" | "reviewAssignment"
+    >;
   },
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -4811,6 +4814,32 @@ const reviewWithLapsedRoute = Effect.fn("test.repoCapWakeQueue.reviewWithLapsedR
   assert.deepEqual([(yield* child).status, (yield* child).queueNeedsAutoRoute], ["queued", true]);
   return { parentThreadId, childThreadId, record, child };
 });
+
+it.effect.each(["by itself", "by Resume"] as const)(
+  "queued research rerouted %s stays on the subscription",
+  (how) => {
+    const accounts: Parameters<typeof layerAutoRoutes>[0] = { haveRoom: true, checks: 0 };
+    return Effect.gen(function* () {
+      const { childThreadId } = yield* delegateHeld(`research ${how}`, {
+        memory: false,
+        childAutoRoute: autoDecisionFor(modelSelection),
+        task: { role: "research", reviewAssignment: { handle: "review_limited", planOnly: true } },
+      });
+      yield* (yield* RepoCapWakeQueue.make).queueChanged;
+      if (how === "by itself") yield* (yield* makeRoutes).queueChanged;
+      else {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("command:resume-research"),
+          threadId: childThreadId,
+        });
+      }
+      assert.equal(accounts.asked?.requesterThreadId, childThreadId);
+      assert.isTrue(accounts.asked?.planOnly);
+    }).pipe(Effect.provide(layerAutoRoutes(accounts, { free: 5 })));
+  },
+);
 
 // regression: AB#14894 a rerouted task forgot its role, its options and its place in the workflow
 it.effect.each(["by itself", "by Resume"] as const)(
