@@ -1,9 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeZlib from "node:zlib";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
 import * as Layer from "effect/Layer";
@@ -28,6 +26,7 @@ import {
   buildBase,
   buildCodexBase,
   buildMessages,
+  caseBase,
   codexMessages,
   failedEarly,
   executeCodex,
@@ -43,6 +42,7 @@ import {
   onWindows,
   pastedText,
   runSample,
+  sampleRequest,
   type SampleRun,
   shellOutput,
   namedPathsLine,
@@ -3910,22 +3910,21 @@ const pendingReleaseCase = () =>
 
 const releaseOwner = "11111111-1111-4111-8111-111111111111";
 
-it.each(["openai", "anthropic"] as const)(
-  "uses the scenario date in the %s shipping prompt",
-  (provider) => {
+it.effect.each([
+  ["codex", "gpt-6-luna"],
+  ["claude", "claude-sonnet-5-5"],
+] as const)("uses the scenario date in the %s shipping prompt", ([driver, model]) =>
+  Effect.gen(function* () {
     const testCase = pendingReleaseCase();
-    const folder = NodeURL.fileURLToPath(new URL(".", import.meta.url));
-    const output = NodeChildProcess.execFileSync(
-      process.execPath,
-      ["run.ts", "--provider", provider, "--case", testCase.id, "--dry-run"],
-      { cwd: folder, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
-    );
+    const flags = { model, arm: "tools", "user-instructions": "drop" } as const;
+    const base = yield* caseBase(nativeCapture(driver), flags, testCase.setup);
+    const request = JSON.stringify(sampleRequest(makeSample(testCase, base), "high"));
     const dates = Array.from(
-      output.matchAll(/(?:Today's date is |<current_date>)(\d{4}-\d{2}-\d{2})/g),
+      request.matchAll(/(?:Today's date is |<current_date>)(\d{4}-\d{2}-\d{2})/g),
       (match) => match[1],
     );
     assert.deepEqual([...new Set(dates)], ["2026-10-15"]);
-  },
+  }),
 );
 
 it.effect("settles the completed shipping case only for its owning thread", () =>
@@ -8656,11 +8655,12 @@ it("requires a different child for the independent review on replay", () => {
   );
 });
 
-const nativeRequest = (driver: "codex" | "claude") => {
-  const path = new URL(`./templates/${driver}.json.gz`, import.meta.url);
-  return JSON.parse(NodeZlib.gunzipSync(NodeFS.readFileSync(path)).toString()).request
-    .provider_native;
-};
+const nativeCapture = (driver: "codex" | "claude") =>
+  NodeZlib.gunzipSync(
+    NodeFS.readFileSync(new URL(`./templates/${driver}.json.gz`, import.meta.url)),
+  ).toString();
+const nativeRequest = (driver: "codex" | "claude") =>
+  JSON.parse(nativeCapture(driver)).request.provider_native;
 
 const nativeWorker = (
   driver: "codex" | "claude",
