@@ -4,9 +4,14 @@ import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import {
   type AutoRouteExclusion,
   ModelSelection,
-  type AutoRoutingConstraints,
+  statesAutoTier,
+  type AutoRouteConstraints,
 } from "@t3tools/contracts/modelSelection";
-import { type AutoRouteDecision, AutoRouteRefusal } from "@t3tools/contracts/orchestrationV2";
+import {
+  type AutoRouteDecision,
+  AutoRouteRefusal,
+  type OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   bindWorkflowParticipant,
   type ProviderWorkflowParticipation,
@@ -38,9 +43,9 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import {
   allowsProfile,
-  asksForTier,
   type AutoContinuationWay,
   autoDiagnosticModel,
+  autoEffortTier,
   autoFundingEvidence,
   automaticAccountEligibility,
   type AutoQuotaCandidateContext,
@@ -95,6 +100,9 @@ import {
   type WorkflowQuotaClaim,
 } from "./autoWorkflowProtection.ts";
 
+/** Options someone picked on `driver`, to apply there again. */
+export type KeptPicks = NonNullable<OrchestrationV2Run["queuePickedOptions"]>;
+
 interface DestinationOptions {
   readonly requestId?: string;
   readonly retryWorkflowAssignment?: WorkflowAssignmentRetry;
@@ -106,10 +114,15 @@ interface DestinationOptions {
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
-  /** The ways to go on with a started chat, best first, instead of `requiredOptions`. */
+  readonly keepPicks?: KeptPicks;
+  /** The ways to go on with a started chat, best first. */
   readonly continuation?: (provider: ServerProvider) => ReadonlyArray<AutoContinuationWay>;
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly routingConstraints?: AutoRouteConstraints | undefined;
 }
+
+type RouteOptions = Omit<DestinationOptions, "continuation"> & {
+  readonly way?: AutoContinuationWay;
+};
 
 const workSeries = (workClass: string, role?: DelegatedTaskRole | null) =>
   workClass === "delegated" && role ? workClass + "/" + role : workClass;
@@ -234,6 +247,7 @@ function selectionsForSeat(
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
   includeTierAlternatives = false,
+  effortTier = autoEffortTier(undefined, seat?.role),
   /** Models to find the choices of as if their funding were proven. */
   supposedlyFunded?: ReadonlySet<string>,
 ) {
@@ -282,6 +296,7 @@ function selectionsForSeat(
           funded,
           options,
           includeTierAlternatives,
+          effortTier,
         ))
           append(profile);
         continue;
@@ -300,7 +315,13 @@ function selectionsForSeat(
       if (!supportsNativeAutoOptions(model, options)) continue;
       const defaults =
         model.slug === base?.model
-          ? resolveQuotaAwareAutoProfiles(account, (slug) => slug === model.slug)[0]?.options
+          ? resolveQuotaAwareAutoProfiles(
+              account,
+              (slug) => slug === model.slug,
+              [],
+              false,
+              effortTier,
+            )[0]?.options
           : undefined;
       const merged = new Map((defaults ?? []).map((o) => [o.id, o]));
       for (const option of options) merged.set(option.id, option);
@@ -523,7 +544,7 @@ function vendorFamilyOfDriver(driver: string, modelSlug?: string | null | undefi
 }
 
 function excludedVendorFamilies(
-  constraints: AutoRoutingConstraints | undefined,
+  constraints: AutoRouteConstraints | undefined,
 ): ReadonlySet<string> {
   if (constraints?.excludeVendorFamily === undefined) return new Set();
   const values =
@@ -542,7 +563,7 @@ function excludedVendorFamilies(
 
 /** Whether `constraints` exclude the vendor family of `model` on `driver`. */
 export function excludesQuotaVendor(
-  constraints: AutoRoutingConstraints | undefined,
+  constraints: AutoRouteConstraints | undefined,
   driver: ServerProvider["driver"],
   model: string,
 ): boolean {
@@ -556,7 +577,7 @@ export function excludesQuotaVendor(
 const chooseWithVendorRules = Effect.fn("AutoQuota.chooseWithVendorRules")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions,
+  options: RouteOptions,
 ) {
   const { routingConstraints } = options;
   if (excludedVendorFamilies(routingConstraints).size > 0) {
@@ -581,12 +602,12 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
 ) {
   const { continuation, ...request } = options;
   if (continuation === undefined) return yield* chooseWithVendorRules(context, workClass, options);
-  const choose = ({ requiredOptions, continues }: AutoContinuationWay) =>
+  const choose = (way: AutoContinuationWay) =>
     chooseWithVendorRules(context, workClass, {
       ...request,
-      requiredOptions,
+      way,
       accepts: (provider, selection) =>
-        (request.accepts?.(provider, selection) ?? true) && continues(provider, selection),
+        (request.accepts?.(provider, selection) ?? true) && way.continues(provider, selection),
     });
   const [best = NO_WAY, ...others] = context.providers.flatMap(continuation);
   const first = yield* choose(best);
@@ -614,21 +635,47 @@ function fundingIssue(auth: ServerProvider["auth"], source: AutoRouteExclusion["
   return undefined;
 }
 
+/** The picks that `model` offers, under the ids it uses for them. */
+function picksOffered(
+  provider: ServerProvider,
+  slug: string,
+  picks: KeptPicks | undefined,
+): NonNullable<ModelSelection["options"]> {
+  const model = picks?.driver === provider.driver && modelsBySlug(provider.models).get(slug);
+  if (!picks || !model) return [];
+  const descriptors = model.capabilities?.optionDescriptors ?? [];
+  return (withLegacyOptionSelections(descriptors, picks.options) ?? []).filter((option) =>
+    supportsNativeAutoOptions(model, [option]),
+  );
+}
+
 /** What `seat` and the request's own rules let this destination run. */
 function requestSelections(
   context: AutoQuotaCandidateContext,
   seat: ProviderWorkflowParticipant | undefined,
-  options: DestinationOptions,
+  options: RouteOptions,
+  role: DelegatedTaskRole | undefined,
   supposedlyFunded?: ReadonlySet<string>,
 ) {
   const providers = new Map(context.providers.map((p) => [p.instanceId, p]));
   return selectionsForSeat(
     context,
     seat,
-    options.requiredOptions,
-    asksForTier(options.routingConstraints),
+    options.way ? options.way.requiredOptions : options.requiredOptions,
+    statesAutoTier(options.routingConstraints),
+    autoEffortTier(options.routingConstraints, role),
     supposedlyFunded,
-  ).filter((selection) => allowsProfile(options, providers.get(selection.instanceId)!, selection));
+  )
+    .map((selection) => {
+      const kept = picksOffered(
+        providers.get(selection.instanceId)!,
+        selection.model,
+        options.keepPicks,
+      );
+      const merged = new Map([...(selection.options ?? []), ...kept].map((o) => [o.id, o]));
+      return kept.length ? { ...selection, options: [...merged.values()] } : selection;
+    })
+    .filter((selection) => allowsProfile(options, providers.get(selection.instanceId)!, selection));
 }
 
 /** What the request could run on one account, also as if some models' funding were proven. */
@@ -725,7 +772,7 @@ function routeExclusions(
 const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions,
+  options: RouteOptions,
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
   if (!demand || "refusal" in demand)
@@ -742,6 +789,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     options.role ??
     options.linkedSeat?.participant.role ??
     demand.seat?.role ??
+    options.routingConstraints?.role ??
     (workClass === "delegated" ? "general" : undefined);
   const defaults = context.settings.delegatedTaskModelSelections;
   const applyRolePin = (member: ProviderWorkflowParticipant): ProviderWorkflowParticipant => {
@@ -783,7 +831,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       version: quotaAwareAutoModelVersion(model),
     };
   };
-  const currentSelections = requestSelections(context, seat, options);
+  const currentSelections = requestSelections(context, seat, options, role);
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
     : [{ id: "prospective" }];
@@ -1080,6 +1128,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       { ...context, providers: [provider], executableInstanceIds: new Set([instanceId]) },
       seat,
       options,
+      role,
       supposedlyFunded,
     ).filter((selection) => seatRank(entitlement, selection) !== null);
   };
@@ -1130,7 +1179,8 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     )[0];
   const winnerProvider = current.get(winner.route.selection.instanceId);
   const model = modelsBySlug(winnerProvider?.models ?? []).get(winner.route.selection.model);
-  const effortOption = model?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
+  const descriptors = model?.capabilities?.optionDescriptors;
+  const effortOption = descriptors?.find(isReasoningEffortOption);
   const selectedEffort = winner.route.selection.options?.find(
     (o) => o.id === effortOption?.id,
   )?.value;
@@ -1176,10 +1226,18 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     observedAt: binding?.window.observedAt ?? observed[0] ?? null,
     inventory: winner.route.inventory,
   };
+  // A continuation can reuse Auto's effort without pinning it for the next turn.
+  const requiredOptions = options.way
+    ? withLegacyOptionSelections(descriptors, options.requiredOptions)?.filter(({ id, value }) =>
+        decision.selection.options?.some((o) => o.id === id && o.value === value),
+      )
+    : (options.requiredOptions ??
+      (winnerProvider &&
+        picksOffered(winnerProvider, decision.selection.model, options.keepPicks)));
   return {
     kind: "selected" as const,
     decision,
-    requiredOptions: options.requiredOptions,
+    requiredOptions: requiredOptions?.length ? requiredOptions : undefined,
     exclusions,
     fundingEvidence:
       winnerProvider &&

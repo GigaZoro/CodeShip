@@ -27,7 +27,7 @@ import {
   pendingGuestMessageCount,
   type ThreadGuestShare,
 } from "@t3tools/contracts/guestShare";
-import { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import { AutoRouteConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   applyOrchestrationV2ThreadVisit,
   AUTH_REFRESH_FAILED_FAILURE_CODE,
@@ -368,7 +368,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunStopRequested?: boolean | undefined;
   readonly scheduledFallbacks?: ScheduledRunFallbacks;
   /** What the limited Auto run's task asked Auto for (`getAutoRoutingConstraints`). */
-  readonly routingConstraints?: AutoRoutingConstraints;
+  readonly routingConstraints?: AutoRouteConstraints;
   /**
    * Set when the provider holds the running attempt until the usage limit resets, instead of
    * stopping it. The thread then reads as running.
@@ -1114,7 +1114,7 @@ export interface ProjectionStoreV2Shape {
   readonly getAutoRoutingConstraints: (
     threadId: ThreadId,
     runId?: RunId,
-  ) => Effect.Effect<AutoRoutingConstraints | undefined, ProjectionStoreV2Error>;
+  ) => Effect.Effect<AutoRouteConstraints | undefined, ProjectionStoreV2Error>;
   /** The saved fallbacks of the scheduled run `runId` belongs to; undefined when it has none. */
   readonly getScheduledRunFallbacks: (
     threadId: ThreadId,
@@ -2471,7 +2471,7 @@ const decodeFallbackModelSelectionsOption = Schema.decodeUnknownOption(
 );
 
 const decodeAutoRoutingConstraintsOption = Schema.decodeUnknownOption(
-  Schema.fromJsonString(AutoRoutingConstraints),
+  Schema.fromJsonString(AutoRouteConstraints),
 );
 
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
