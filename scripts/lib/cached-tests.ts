@@ -485,27 +485,138 @@ export function installFingerprint(root = workspaceRoot) {
   return hash.update(JSON.stringify(normalized)).digest("hex");
 }
 
-// Search path entries inside the checkout, written relative to it, so two checkouts compare equal.
-// Only normalized entries qualify: `..` after a symlink can leave the checkout. A relative entry
-// resolves against a group's folder in the checkout, so one that climbs out of it is checkout-specific.
-export function checkoutSearchPath(
+// The folders every Windows reader of a search path takes as they are written: it can drop a space or
+// a quote where a name ends, and takes no path past 260 characters, the program's name included.
+const PLAIN_WINDOWS_FOLDER = /^[a-z]:(?!.* (?:\\|$))[\w \\.@+~-]{1,200}$/i;
+
+// A search path entry as the key states it: one inside the checkout is relative to it, so that two
+// checkouts compare equal, if it surely names one folder, its part above the checkout included. The
+// checkout stands beside one that leads elsewhere by where a command starts: `bin`, an empty entry
+// (Windows skips it), and on Windows `\tools`.
+function searchPathEntry(
+  entry: string,
+  isCertain: boolean,
+  root: string,
+  path: typeof NodePath.posix,
+) {
+  const isInside =
+    path.normalize(entry) === entry && `${entry}${path.sep}`.startsWith(root + path.sep);
+  if (isInside && isCertain) return { checkout: entry.slice(root.length) };
+  const standsAlone = path.sep === "\\" ? /^(?:$|[a-z]:[\\/])/i : /^\//;
+  return standsAlone.test(entry) ? entry : { root, entry };
+}
+
+// PowerShell drops the blanks around an entry, and skips one that then equals an earlier one
+// whatever its case. So none of the entries with one such spelling surely is a folder it searches.
+const entrySpelling = (entry: string) => nameKey(entry).replace(/[\s\u0085]/g, "");
+
+// A shell can read more than a folder in an entry: dash loads functions from `folder%func`, and ksh
+// runs its own built-ins for `/opt/ast/bin` and follows a `.paths` file. `/proc/self/cwd` and `/dev/fd`
+// are other folders for each process. At a longer entry a search can end, as the system takes no path
+// past 1,024 bytes on macOS, the program's name included.
+const PLAIN_FOLDER = /^(?!\/(?:opt\/ast|proc|dev)(?:\/|$))[\w /.@+-]{1,512}(?<! )$/;
+const KSH_PATHS_FILE = ".paths";
+// A key states for each folder which ones come before it, so its size grows with the square of this.
+const MAX_ORDERED_FOLDERS = 256;
+// macOS gives up at a path that leads through more links than this, and Linux at one of over 40.
+const MAX_FOLDER_LINKS = 32;
+// Enough for one change: a reading before it, the one it falls into, and two that agree after it.
+const MAX_ORDER_READINGS = 4;
+
+// PowerShell starts `tool.ps1` as `tool`, so a name counts up to its first dot, as a disk compares it.
+const programName = (key: string) => key.replace(/\..*$/s, "");
+
+const hasCode = (error: unknown, code: string) =>
+  error instanceof Error && "code" in error && error.code === code;
+
+// Where the links of an absolute folder lead, or null when that is not a plain folder at every step.
+// Each step is read once, since another process can remove or replace a link meanwhile.
+function realFolder(folder: string): string | null {
+  const names = folder.split("/");
+  let place = "/";
+  let links = 0;
+  while (names.length > 0) {
+    const step = NodePath.join(place, names.shift()!);
+    if (!PLAIN_FOLDER.test(step)) return null;
+    try {
+      const target = NodeFS.readlinkSync(step);
+      // In `link/../bin` the system climbs from where the link leads.
+      if (NodePath.normalize(target) !== target || ++links > MAX_FOLDER_LINKS) return null;
+      names.unshift(...NodePath.resolve(place, target).split("/"));
+      place = "/";
+    } catch (error) {
+      // Not a link, or nothing there.
+      if (!hasCode(error, "EINVAL") && !hasCode(error, "ENOENT")) return null;
+      place = step;
+    }
+  }
+  return place;
+}
+
+// The names a command can find in a search path folder, none in a missing one, or null when they are
+// not certain, as in a relative folder: it depends on where the command starts.
+function programNames(folder: string): ReadonlySet<string> | null {
+  if (!PLAIN_FOLDER.test(folder) || NodePath.resolve(folder) !== folder) return null;
+  const real = realFolder(folder);
+  if (real === null) return null;
+  try {
+    const files = NodeFS.readdirSync(real).map(nameKey);
+    return files.includes(KSH_PATHS_FILE) ? null : new Set(files.map(programName));
+  } catch (error) {
+    // A search for a missing program that ends at a file, or below one, reports another error.
+    return hasCode(error, "ENOENT") ? new Set() : null;
+  }
+}
+
+/**
+ * What a search path finds: each folder with the earlier ones that hold a name it holds too. Orders
+ * with one key lead every name to the same program, so they share test results: a check's shell or
+ * a restarted server lists the same folders in another order, or one of them twice. A folder whose
+ * names are not certain shares them with every other.
+ */
+export function searchPathKey(
   searchPath: string,
   root = workspaceRoot,
   path: typeof NodePath.posix = NodePath,
 ) {
-  const climbsOut = (entry: string) => entry.split(path.sep === "\\" ? /[\\/]/ : "/")[0] === "..";
-  return JSON.stringify(
-    searchPath.split(path.delimiter).map((entry) => {
-      const normalized = path.normalize(entry) === entry;
-      if (!path.isAbsolute(entry)) {
-        return entry === "" || (normalized && !climbsOut(entry)) ? entry : { root, entry };
-      }
-      const relative = path.relative(root, entry);
-      return normalized && !path.isAbsolute(relative) && !climbsOut(relative)
-        ? { checkout: relative }
-        : entry;
-    }),
-  );
+  const entries = searchPath.split(path.delimiter);
+  const folders = new Set(entries);
+  const spellings = [...Map.groupBy(folders, entrySpelling).values()];
+  const unmistakable = new Set(spellings.filter((alike) => alike.length === 1).flat());
+  const windows = path.delimiter === ";";
+  // The order as written. Hashed too: Linux starts no process with a variable of 128 KiB, and this
+  // text can outgrow PATH.
+  const exactOrder = () => {
+    const isCertain = (entry: string) =>
+      windows && PLAIN_WINDOWS_FOLDER.test(entry) && unmistakable.has(entry);
+    const exact = entries.map((entry) => searchPathEntry(entry, isCertain(entry), root, path));
+    return sha256(JSON.stringify(exact));
+  };
+  // Windows also finds programs by PATHEXT suffixes and short names, and an empty search path finds
+  // none, while one of empty entries finds those of the folder a command runs in.
+  if (windows || searchPath === "" || folders.size > MAX_ORDERED_FOLDERS) return exactOrder();
+  const readOrder = () => {
+    const ordered: Array<{ id: string; names: ReadonlySet<string> | null; earlier: string[] }> = [];
+    for (const entry of folders) {
+      const names = unmistakable.has(entry) ? programNames(entry) : null;
+      const sharing = ordered.filter((other) => !names || !other.names?.isDisjointFrom(names));
+      const earlier = sharing.map(({ id }) => id).sort();
+      const id = JSON.stringify(searchPathEntry(entry, names !== null, root, path));
+      ordered.push({ id, names, earlier });
+    }
+    const lines = ordered.map(({ id, earlier }) => JSON.stringify([id, ...earlier])).sort();
+    return sha256(lines.join("\n"));
+  };
+  // Another process can change the folders meanwhile, and an order read from both states can call
+  // folders independent that share a program in each. A change falls into at most one of two readings,
+  // so when two in a row agree, that is the order of one state.
+  let order = readOrder();
+  for (let readings = 2; readings <= MAX_ORDER_READINGS; readings += 1) {
+    const again = readOrder();
+    if (again === order) return order;
+    order = again;
+  }
+  return exactOrder();
 }
 
 export function changedTestRequestEnv(
@@ -560,7 +671,7 @@ export function changedTestRequestEnv(
     [testWorkersEnv]: String(workers),
     [checkoutEnv]: checkout,
     PATH: searchPath,
-    [searchPathEnv]: checkoutSearchPath(searchPath, workspaceRoot, path),
+    [searchPathEnv]: searchPathKey(searchPath, workspaceRoot, path),
     VITE_CACHE_PATH: cache,
     ...testGitEnv,
   };

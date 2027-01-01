@@ -135,7 +135,12 @@ checkout files, and files another process rewrites during the run are not
 inputs, so a pass still replays after a program its tests run
 changes or goes away. A test whose coverage they decide, such as one that skips cases without a
 program or a cgroup it may join, or runs a program a variable names, or that writes a report another
-step needs, needs an uncached task. A group runs its files with the options of the test script of
+step needs, needs an uncached task.
+Tests run with the PATH their check was started with, less the wrapper folder Codex adds for each chat.
+The key holds its folders, but their order only where two of them hold a program of the same name when the check starts.
+On Windows, with more than 256 different folders, and for a folder whose programs are not certain, the key always holds the order.
+A test that reads PATH as text, or runs a tool that does, needs an uncached task if the order decides its result.
+A group runs its files with the options of the test script of
 the nearest enclosing package that has one, as CI runs that package's suite. `check:changed` passes a
 test that package's config leaves out, so it refuses a script that adds anything but
 `--passWithNoTests`, `--config`, `--dir` and `--project` with literal values: a filter such as a file

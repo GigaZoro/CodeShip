@@ -3,12 +3,21 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
+import * as NodeServicesPath from "@effect/platform-node/NodePath";
+import { it as effectIt } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { CommandResolutionCache, resolveCommandPath } from "@t3tools/shared/shell";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import {
   ARGUMENT_CHARACTERS,
@@ -16,7 +25,6 @@ import {
   CHANGED_TEST_GROUP_SIZE,
   changedTestRequestEnv,
   changedTestRuntime,
-  checkoutSearchPath,
   countTestGroups,
   gitEnvironment,
   gitEnvironmentChanges,
@@ -30,6 +38,7 @@ import {
   replayableGroups,
   GROUP_TIME_MARKER,
   RETRIED_TEST_MARKER,
+  searchPathKey,
   shareTestSlots,
   TEST_FILES_MARKER,
   testGroupTask,
@@ -288,18 +297,113 @@ describe("cachedTestTasks", () => {
   );
 
   it("writes search path entries inside the checkout relative to it", () => {
-    const [one, two] = ["one", "two"].map((name) => NodePath.join(NodeOS.tmpdir(), name)) as [
-      string,
-      string,
-    ];
+    const [one, two] = [NodePath.resolve("/missing/one"), NodePath.resolve("/missing/two")];
     const searchPath = (root: string, ...entries: Array<string>) =>
-      checkoutSearchPath(entries.map((entry) => root + entry).join(NodePath.delimiter), root);
+      searchPathKey(entries.map((entry) => root + entry).join(NodePath.delimiter), root);
     const { sep } = NodePath;
     expect(searchPath(one, "", `${sep}bin`)).toBe(searchPath(two, "", `${sep}bin`));
     expect(searchPath(one, `${sep}x${sep}..${sep}bin`)).not.toBe(searchPath(one, `${sep}bin`));
-    expect(searchPath(one, "")).not.toBe(checkoutSearchPath("<checkout>", one));
-    expect(checkoutSearchPath("bin", one)).toBe(checkoutSearchPath("bin", two));
-    expect(checkoutSearchPath(`..${sep}bin`, one)).not.toBe(checkoutSearchPath(`..${sep}bin`, two));
+    expect(searchPath(one, `${sep}bin${sep}`)).not.toBe(searchPath(one, `${sep}bin`));
+    expect(searchPath(one, "")).not.toBe(searchPathKey("<checkout>", one));
+    const elsewhere = NodePath.resolve(sep, "bin");
+    expect(searchPathKey(elsewhere, one)).toBe(searchPathKey(elsewhere, two));
+    // Both `link` and the folder above may lead out of a checkout, and a longer name is a folder beside it.
+    for (const outside of [`${sep}link${sep}..${sep}bin`, `${sep}..${sep}bin`, `s${sep}bin`])
+      expect(searchPath(one, outside), outside).not.toBe(searchPath(two, outside));
+    for (const outside of ["bin", "..", `..${sep}bin`, `link${sep}..${sep}bin`])
+      expect(searchPathKey(outside, one), outside).not.toBe(searchPathKey(outside, two));
+  });
+
+  describe("on Windows", () => {
+    // A reader drops the space at the end of the last one, which leads it out of that checkout.
+    const roots = ["C:\\repo", "D:\\work\\repo", "C:\\my work\\repo", "C:\\repo "] as const;
+    const idOf = (entry: string, root: string) => searchPathKey(entry, root, NodePath.win32);
+    const drives = ["C:", "c:", "D:"];
+    const separators = ["", "\\", "/", "\\\\", "///", "\\\\\\", "\\\\host\\", "//host/"];
+    const folders = ["", "\\repo", "\\REPO", "\\repository", "repo"];
+    const below = [
+      "",
+      "\\",
+      "\\x\\bin",
+      "\\y\\bin",
+      "/x/bin",
+      "\\x\\..\\bin",
+      "\\..",
+      "\\..\\bin",
+      "\\..\\repo",
+      "\\repo",
+    ];
+    const entries = new Set(
+      [...drives, ...separators]
+        .flatMap((start) => folders.map((folder) => start + folder))
+        .concat(roots)
+        .flatMap((folder) => below.map((names) => folder + names))
+        .flatMap((entry) => ["", " ", '"'].map((first) => first + entry))
+        .flatMap((entry) => ["", "\\", " ", "\t", '"', '" '].map((last) => entry + last)),
+    );
+
+    it("tells every two search path entries apart, whatever drive a test runs on", () => {
+      for (const root of roots)
+        expect(new Set([...entries].map((entry) => idOf(entry, root))).size).toBe(entries.size);
+    });
+
+    it("shares an entry inside the checkout and one that names its drive between checkouts", () => {
+      const [one, two, spaced] = roots;
+      for (const other of [two, spaced])
+        expect(idOf(`${one}\\bin`, one)).toBe(idOf(`${other}\\bin`, other));
+      for (const entry of ["C:\\tools", "C:/tools", ""])
+        expect(idOf(entry, one), entry).toBe(idOf(entry, two));
+      // Windows takes no path past 260 characters, so a program here can be found in the shorter one only.
+      const long = `\\${"x".repeat(245)}`;
+      for (const uncertain of [long, "\\bin ", "\\my \\bin"])
+        expect(idOf(one + uncertain, one), uncertain).not.toBe(idOf(two + uncertain, two));
+      // PowerShell skips the second folder in the first checkout only.
+      for (const again of [`${one.toLowerCase()}\\bin`, `${one}\\bin `])
+        expect(idOf(`${one}\\bin;${again}`, one), again).not.toBe(
+          idOf(`${two}\\bin;${again}`, two),
+        );
+    });
+
+    effectIt.effect(
+      "shares an entry between checkouts only where a command finds the same file",
+      () =>
+        Effect.gen(function* () {
+          const found = new Map<string, Array<{ root: string; entry: string; folder: string }>>();
+          for (const root of roots)
+            for (const entry of entries) {
+              const tool = yield* resolveCommandPath("tool", {
+                cwd: `${root}\\apps`,
+                env: { PATH: entry, PATHEXT: ".EXE" },
+              });
+              const folder = tool === null ? "none" : NodePath.win32.dirname(tool);
+              const id = idOf(entry, root);
+              found.set(id, [...(found.get(id) ?? []), { root, entry, folder }]);
+            }
+          const isSamePlace = (places: ReadonlyArray<{ root: string; folder: string }>) =>
+            new Set(places.map(({ folder }) => folder)).size === 1 ||
+            (places.every(({ root, folder }) => `${folder}\\`.startsWith(`${root}\\`)) &&
+              new Set(places.map(({ root, folder }) => folder.slice(root.length))).size === 1);
+          const shared = [...found.values()].filter((places) => places.length > 1);
+          expect(shared.length).toBeGreaterThan(0);
+          expect(shared.filter((places) => !isSamePlace(places))).toEqual([]);
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(CommandResolutionCache, new Map()),
+          Effect.provide(
+            Layer.merge(
+              NodeServicesPath.layerWin32,
+              // A program is in every folder, which has no time of change, so no list of it is kept.
+              FileSystem.layerNoop({
+                stat: (file) =>
+                  Effect.succeed({
+                    type: file.endsWith(".EXE") ? "File" : "Directory",
+                    mtime: Option.none(),
+                  } as FileSystem.File.Info),
+              }),
+            ),
+          ),
+        ),
+    );
   });
 
   it("fingerprints the installed lockfile and manifest without the prune timestamp", async () => {
@@ -1127,6 +1231,588 @@ describe("cachedTestTasks", () => {
     }
   });
 
+  const requestEnv = (...entries: ReadonlyArray<string>) =>
+    changedTestRequestEnv("file", "runtime", 1, "cache", "state", "head", "install", {
+      PATH: entries.join(NodePath.delimiter),
+    });
+  const request = (...entries: ReadonlyArray<string>) => {
+    const { PATH: path, T3_CHECK_CHANGED_TEST_PATH: key } = requestEnv(...entries);
+    expect(path).toBe(entries.join(NodePath.delimiter));
+    return key;
+  };
+  const withFolders = async (
+    folders: Readonly<Record<string, ReadonlyArray<string>>>,
+    check: (root: string) => void | Promise<void>,
+  ) => {
+    // A long name, or one such as "%temp" or "/dev/shm", makes every folder in it one whose programs
+    // are not certain.
+    const own = NodeFS.realpathSync(tracedTempDir());
+    const temporary = /^[\w /.-]{1,100}$/.test(own) ? own : NodeFS.realpathSync("/tmp");
+    const root = await NodeFSP.mkdtemp(NodePath.join(temporary, "search-path-"));
+    try {
+      for (const [folder, programs] of Object.entries(folders)) {
+        await NodeFSP.mkdir(NodePath.join(root, folder), { recursive: true });
+        for (const name of programs)
+          await NodeFSP.writeFile(NodePath.join(root, folder, name), "", { mode: 0o755 });
+      }
+      await check(root);
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  };
+
+  // The programs a shell itself starts for these names, with each search path. dash ends at a file in
+  // `folder%func` that defines no function of its name, so each look-up has a subshell of its own.
+  const startedByShell = (
+    paths: ReadonlyArray<string>,
+    names: ReadonlyArray<string>,
+    cwd: string,
+  ) => {
+    const script = `while IFS= read -r PATH; do for name in ${names.join(" ")}; do (command -v "$name"); done; echo ";"; done`;
+    const shell = NodeChildProcess.spawnSync("/bin/sh", ["-c", script], {
+      cwd,
+      encoding: "utf8",
+      input: `${paths.join("\n")}\n`,
+      timeout: 30_000,
+    });
+    expect(shell.error).toBeUndefined();
+    const programs = shell.stdout.split(";\n").slice(0, -1);
+    expect(programs, shell.stderr).toHaveLength(paths.length);
+    return programs;
+  };
+
+  it.skipIf(isWindowsHost)(
+    "shares test results between the search path orders that find the same programs, and no others",
+    async () => {
+      const folders = {
+        manager: ["node", "vp"],
+        local: ["Node", "rclone", "node.sh"],
+        system: ["rclone", "python"],
+        python: ["python"],
+        "start/bin": ["vp", "rclone"],
+      };
+      const names = ["manager", "local", "system", "python", "missing", "bin"];
+      // A disk that ignores case finds `Node` as `node`. What the relative "bin" holds depends on
+      // the folder a command starts in.
+      const shared = [
+        ["manager", "local"],
+        ["local", "system"],
+        ["system", "python"],
+        ...names.filter((name) => name !== "bin").map((name) => [name, "bin"]),
+      ];
+      const ordersOf = (rest: ReadonlyArray<string>): Array<ReadonlyArray<string>> =>
+        rest.length === 0
+          ? [[]]
+          : rest.flatMap((first) =>
+              ordersOf(rest.filter((name) => name !== first)).map((order) => [first, ...order]),
+            );
+      await withFolders(folders, (root) => {
+        const checks = ordersOf(names).map((order) => {
+          const entries = order.map((name) => (name === "bin" ? name : NodePath.join(root, name)));
+          const kept = shared.map(([one, two]) => order.indexOf(one!) < order.indexOf(two!)).join();
+          return { kept, path: entries.join(NodePath.delimiter), key: request(...entries) };
+        });
+        const sharing = Map.groupBy(checks, ({ key }) => key);
+        expect(new Set(checks.map(({ kept, key }) => kept + key)).size).toBe(sharing.size);
+        expect(new Set(checks.map(({ kept }) => kept)).size).toBe(sharing.size);
+        expect(sharing.size).toBeLessThan(checks.length / 2);
+
+        const programs = startedByShell(
+          checks.map(({ path }) => path),
+          ["node", "vp", "rclone", "python", "node.sh"],
+          NodePath.join(root, "start"),
+        );
+        const found = new Set(checks.map(({ key }, at) => JSON.stringify([key, programs[at]])));
+        expect(found.size).toBe(sharing.size);
+      });
+    },
+  );
+
+  it.skipIf(isWindowsHost)("gives a search path folder of each checkout the same key", () => {
+    const [one, two] = ["/missing/one", "/missing/my work/two"];
+    expect(searchPathKey(`${one}/bin`, one)).toBe(searchPathKey(`${two}/bin`, two));
+    expect(searchPathKey(`${one}/bin`, two)).not.toBe(searchPathKey(`${two}/bin`, two));
+    // A shell reads an empty entry as the folder it starts in.
+    expect(searchPathKey("/usr:", one)).not.toBe(searchPathKey("/usr:", two));
+  });
+
+  it.skipIf(isWindowsHost)(
+    "shares a search path folder between checkouts only where a shell starts the same program",
+    () => {
+      // dash takes `folder%func` for `folder`, and only to load functions from it.
+      const roots = ["one", "two", "one%func", "data%func/three", "a b"];
+      const below = ["", "/", "/bin", "/bin%func", "/..%func", "/link", "/link/../bin", "/missing"];
+      const folders = roots.flatMap((root) => [root, `${root}/bin`]);
+      return withFolders(
+        Object.fromEntries([...folders, "other"].map((folder) => [folder, ["tool"]])),
+        async (base) => {
+          const other = NodePath.join(base, "other");
+          for (const root of ["one", "two"])
+            await NodeFSP.symlink(other, NodePath.join(base, root, "link"));
+          const checks = roots.flatMap((name) =>
+            below.map((names) => {
+              const root = NodePath.join(base, name);
+              const path = `${root}${names}:${other}`;
+              return { root, names, path, key: searchPathKey(path, root) };
+            }),
+          );
+          const programs = startedByShell(
+            checks.map(({ path }) => path),
+            ["tool"],
+            base,
+          );
+          const places = checks.map(({ root, names, key }, at) => {
+            const program = programs[at]!;
+            const inside = program.startsWith(`${root}/`) ? program.slice(root.length) : program;
+            return { root, names, key, inside };
+          });
+          const shared = [...Map.groupBy(places, ({ key }) => key).values()].filter(
+            (group) => group.length > 1,
+          );
+          // The last of these three has no link.
+          expect(shared.map((group) => group.map(({ names }) => names))).toEqual([
+            ["", "", ""],
+            ["/bin", "/bin", "/bin"],
+            ["/link", "/link"],
+            ["/missing", "/missing", "/missing"],
+          ]);
+          for (const group of shared)
+            expect(new Set(group.map(({ inside }) => inside)).size, group[0]!.names).toBe(1);
+        },
+      );
+    },
+  );
+
+  // PowerShell drops the blanks around each folder, and skips one that then equals an earlier one
+  // whatever its case. So each of these beside `one` is searched only where it comes first.
+  const readAlike = ["one ", "one\t", "one\u00a0", "one\u0085", "One", "ONE", "One "];
+
+  it.skipIf(isWindowsHost)(
+    "keeps the order of search path folders that PowerShell reads as one",
+    () =>
+      withFolders({ one: ["tool"], two: ["tool", "other"] }, async (root) => {
+        const [one, two] = [NodePath.join(root, "one"), NodePath.join(root, "two")];
+        const third = NodePath.join(root, "third");
+        for (const spelling of readAlike) {
+          const alike = NodePath.join(root, spelling);
+          expect(request(one, alike, two), spelling).not.toBe(request(alike, one, two));
+          // Without the other one, only a blank at its end leaves a folder in doubt.
+          expect(request(alike, third) === request(third, alike), spelling).toBe(
+            /\w$/.test(spelling),
+          );
+        }
+        const three = ["one", "One", "ONE"].map((name) => NodePath.join(root, name));
+        expect(request(...three)).not.toBe(request(...three.toReversed()));
+        const spaced = NodePath.join(root, "o ne");
+        expect(request(spaced, third)).toBe(request(third, spaced));
+      }),
+  );
+
+  it.skipIf(isWindowsHost)(
+    "tells checkouts apart when PowerShell reads a folder of one and another folder as one",
+    () => {
+      const [one, two] = ["/missing/one", "/missing/two"];
+      const key = (root: string, ...entries: ReadonlyArray<string>) =>
+        searchPathKey([`${root}/bin`, ...entries].join(":"), root);
+      expect(key(one, "/usr")).toBe(key(two, "/usr"));
+      for (const spelling of ["One/bin", "one/BIN", "one/bin ", "one/bin\u0085"])
+        expect(key(one, `/missing/${spelling}`), spelling).not.toBe(
+          key(two, `/missing/${spelling}`),
+        );
+      // Without its blank, the first two are the folder above each checkout.
+      for (const climbing of ["/.. ", "/..\u00a0", "/bin "])
+        expect(searchPathKey(one + climbing, one)).not.toBe(searchPathKey(two + climbing, two));
+    },
+  );
+
+  it.skipIf(isWindowsHost)("counts a search path folder that is listed again once", () => {
+    for (const again of ["/usr", "bin"])
+      expect(request("/", again, "/", again)).toBe(request("/", again));
+  });
+
+  it.skipIf(isWindowsHost)("tells an empty search path from one of empty entries", () => {
+    expect(request("")).not.toBe(request("", ""));
+  });
+
+  it.skipIf(isWindowsHost)("keeps the order of a search path with very many folders", () => {
+    const folders = Array.from({ length: 10_000 }, (_, at) => `/missing/${at}`);
+    expect(request(...folders)).not.toBe(request(...folders.toReversed()));
+    const usual = folders.slice(0, 100);
+    expect(request(...usual)).toBe(request(...usual.toReversed()));
+    const inside = (root: string, others: ReadonlyArray<string>) =>
+      searchPathKey([`${root}/bin`, ...others].join(":"), root);
+    expect(inside("/one", usual)).toBe(inside("/two", usual));
+    expect(inside("/one", folders)).not.toBe(inside("/two", folders));
+  });
+
+  it.skipIf(isWindowsHost)("starts a process with the key of any search path", () => {
+    // Each of these is written with the checkout's folder, which makes them far longer together.
+    const outside = Array.from({ length: 4_000 }, (_, at) => `../bin${at % 300}`);
+    const absolute = Array.from({ length: 8_500 }, (_, at) => `/missing/${at}`);
+    for (const entries of [outside, absolute, ["/missing"], [""], [...outside.slice(0, 200), ""]]) {
+      const started = NodeChildProcess.spawnSync(process.execPath, ["--version"], {
+        encoding: "utf8",
+        env: requestEnv(...entries),
+        timeout: 30_000,
+      });
+      expect(started.error).toBeUndefined();
+      expect(started.stdout).toBe(`${process.version}\n`);
+    }
+  });
+
+  it.skipIf(isWindowsHost)(
+    "compares program names as a disk that ignores case and joiners does",
+    () =>
+      withFolders({ one: [], two: [], ksh: ["\u200d.Paths"] }, async (root) => {
+        const [one, two] = [NodePath.join(root, "one"), NodePath.join(root, "two")];
+        const ksh = NodePath.join(root, "ksh");
+        expect(request(one, ksh)).not.toBe(request(ksh, one));
+        const keptApart = async (first: string, second: string) => {
+          const files = [NodePath.join(one, first), NodePath.join(two, second)];
+          for (const file of files) await NodeFSP.writeFile(file, "");
+          const apart = request(one, two) !== request(two, one);
+          for (const file of files) await NodeFSP.rm(file);
+          return apart;
+        };
+        expect(await keptApart("tool", "other")).toBe(false);
+        for (const [first, second] of [
+          ["tool", "Tool.ps1"],
+          ["tool", "\u200dtool.ps1"],
+          [".hidden", "\u200d.hidden"],
+          [".hidden", ".hidden.ps1"],
+          ["\u200d", "\u200d.ps1"],
+          ["straße", "STRASSE.ps1"],
+        ] as const)
+          expect(await keptApart(first, second), second).toBe(true);
+      }),
+  );
+
+  it.skipIf(isWindowsHost)(
+    "runs tests again once other search path folders share a program name",
+    () =>
+      withFolders({ early: ["one"], kept: ["two"], late: [] }, async (root) => {
+        const folders = ["early", "kept", "late"].map((name) => NodePath.join(root, name));
+        const late = (name = "") => NodePath.join(root, "late", name);
+        const keys = () => [folders, folders.toReversed()].map((order) => request(...order));
+        const apart = keys();
+        expect(apart[0]).toBe(apart[1]);
+
+        await NodeFSP.writeFile(late("three"), "");
+        expect(keys()).toEqual(apart);
+
+        await NodeFSP.writeFile(late("one"), "");
+        const withEarly = keys();
+        await NodeFSP.rename(late("one"), late("two"));
+        expect(new Set([...apart, ...withEarly, ...keys()]).size).toBe(5);
+
+        // PowerShell starts one.ps1 as `one`, and a disk may ignore case.
+        await NodeFSP.rename(late("two"), late("One.ps1"));
+        expect(keys()).toEqual(withEarly);
+
+        await NodeFSP.rm(late(), { recursive: true });
+        expect(keys()).toEqual(apart);
+      }),
+  );
+
+  it.skipIf(isWindowsHost)("follows the links of a search path folder", () =>
+    withFolders({ one: ["a"], "deep/inner/bin": ["b"], "deep/two": ["a"] }, async (root) => {
+      const links = {
+        "to-deep": `${root}/deep/`,
+        "to-inner": "to-deep/inner",
+        "to-gone": "missing",
+      };
+      for (const [name, target] of Object.entries(links))
+        await NodeFSP.symlink(target, NodePath.join(root, name));
+      for (let count = 1; count <= 33; count += 1)
+        await NodeFSP.symlink(`links-${count - 1}`, NodePath.join(root, `links-${count}`));
+      const mayMove = (name: string) => {
+        const [one, folder] = [`${root}/one`, NodePath.resolve(root, name)];
+        return request(one, folder) === request(folder, one);
+      };
+      const certain = [
+        "to-deep/inner",
+        "to-inner/bin",
+        "to-gone",
+        "to-gone/bin",
+        "/developer/bin",
+        "links-32",
+      ];
+      for (const folder of certain) expect(mayMove(folder), folder).toBe(true);
+      expect(mayMove("to-deep/two")).toBe(false);
+      // macOS gives up at a path of more links.
+      expect(mayMove("links-33")).toBe(false);
+    }),
+  );
+
+  // Runs `check` while each look at a path of the file system goes through `each`.
+  const lookingThrough = (
+    each: (path: string, look: () => unknown) => unknown,
+    check: () => string | undefined,
+  ) => {
+    const fs: typeof NodeFS = NodeModule.createRequire(import.meta.url)("node:fs");
+    const spies = (["lstatSync", "readlinkSync", "readdirSync"] as const).map((name) => {
+      const look = fs[name] as (path: string, options?: unknown) => unknown;
+      const through = (path: string, options?: unknown) => each(path, () => look(path, options));
+      return vi.spyOn(fs, name).mockImplementation(through as never);
+    });
+    NodeModule.syncBuiltinESMExports();
+    try {
+      return check();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      NodeModule.syncBuiltinESMExports();
+    }
+  };
+
+  it.skipIf(isWindowsHost)("reads a search path folder whose link changes meanwhile", () =>
+    withFolders({ one: ["a"], real: ["a"], other: ["b"], "odd;": ["b"] }, async (root) => {
+      const [one, link] = [NodePath.join(root, "one"), NodePath.join(root, "link")];
+      const real = NodePath.join(root, "real");
+      const setTo = (target: string | undefined) => {
+        NodeFS.rmSync(link, { recursive: true, force: true });
+        if (target === "a folder") NodeFS.mkdirSync(link);
+        else if (target !== undefined) NodeFS.symlinkSync(target, link);
+      };
+      // Changes the link right after the given look at it, or at the folder it leads to.
+      const keyWhileItChanges = (target: string | undefined, at: number) => {
+        let looks = 0;
+        const change = (path: string, look: () => unknown) => {
+          try {
+            return look();
+          } finally {
+            if ((path === link || path === real) && ++looks === at) setTo(target);
+          }
+        };
+        const key = lookingThrough(change, () => request(link, one));
+        expect(looks).toBeGreaterThanOrEqual(at);
+        return key;
+      };
+      const keyOf = (target: string | undefined) => {
+        setTo(target);
+        return request(link, one);
+      };
+      expect(keyOf("other")).not.toBe(keyOf(real));
+      for (const target of [undefined, "a folder", "link", "other", "odd;"]) {
+        const possible = [keyOf(real), keyOf(target)];
+        for (const at of [1, 2, 3]) {
+          setTo(real);
+          expect(possible, `${target} at ${at}`).toContain(keyWhileItChanges(target, at));
+        }
+      }
+    }),
+  );
+
+  // A key that mixes two states can call folders independent that share a program in both of them.
+  it.skipIf(isWindowsHost)("gives a search path the key of one state while that changes", () =>
+    withFolders(
+      {
+        fallback: ["tool"],
+        shared: ["tool"],
+        "old/one": ["a"],
+        "old/two": ["a"],
+        "new/one": ["b"],
+        "new/two": ["b"],
+        "folder/one": ["a"],
+        "folder/two": ["a"],
+        single: ["a"],
+      },
+      async (root) => {
+        const at = (name: string) => NodePath.join(root, name);
+        const linkTo = (target: string, name: string) => {
+          NodeFS.symlinkSync(target, at("next"));
+          NodeFS.renameSync(at("next"), at(name));
+        };
+        // Both of these lead through `current` twice, and to the same folder whichever it names.
+        linkTo("../current/oldbin", "old/tools");
+        linkTo("../shared", "old/oldbin");
+        linkTo("../current/newbin", "new/tools");
+        linkTo("../shared", "new/newbin");
+        linkTo("single", "again");
+        const program = (name: string) => () => {
+          for (const file of NodeFS.readdirSync(at("single")))
+            NodeFS.renameSync(at(`single/${file}`), at(`single/${name}`));
+        };
+        const current = [() => linkTo("old", "current"), () => linkTo("new", "current")] as const;
+        const asFolder = () => {
+          if (!NodeFS.existsSync(at("folder"))) return;
+          NodeFS.rmSync(at("place"), { force: true });
+          NodeFS.renameSync(at("folder"), at("place"));
+        };
+        const asLink = () => {
+          if (!NodeFS.existsSync(at("folder"))) NodeFS.renameSync(at("place"), at("folder"));
+          linkTo("new", "place");
+        };
+        const cases = [
+          { folders: ["current/tools", "fallback"], states: current },
+          { folders: ["current/one", "current/two"], states: current },
+          { folders: ["place/one", "place/two"], states: [asFolder, asLink] as const },
+          { folders: ["single", "again"], states: [program("a"), program("b")] as const },
+        ];
+        for (const { folders, states } of cases) {
+          const keyOf = (order: ReadonlyArray<string>) => request(...order.map(at));
+          const settled = (order: ReadonlyArray<string>) =>
+            states.map((enter) => {
+              enter();
+              return keyOf(order);
+            });
+          const reversed = folders.toReversed();
+          for (const key of settled(folders)) expect(settled(reversed)).not.toContain(key);
+          for (const order of [folders, reversed])
+            for (const [enter, leave] of [states, states.toReversed()]) {
+              const possible = settled(order);
+              let looks = 0;
+              for (let change = 1; change === 1 || looks >= change - 1; change += 1) {
+                enter!();
+                looks = 0;
+                const key = lookingThrough(
+                  (_path, look) => {
+                    try {
+                      return look();
+                    } finally {
+                      looks += 1;
+                      if (looks === change) leave!();
+                    }
+                  },
+                  () => keyOf(order),
+                );
+                expect(possible, `${order.join(":")} at look ${change}`).toContain(key);
+              }
+              expect(looks).toBeGreaterThan(2);
+            }
+        }
+      },
+    ),
+  );
+
+  it.skipIf(isWindowsHost)("keeps the place of a folder whose link it may not read", () =>
+    withFolders({ one: ["a"], real: ["b"] }, async (root) => {
+      const [one, link] = [NodePath.join(root, "one"), NodePath.join(root, "link")];
+      await NodeFSP.symlink("real", link);
+      const settled = request(link, one);
+      expect(settled).toBe(request(one, link));
+      const keyDenied = (times: number, ...order: [string, string]) => {
+        let looks = 0;
+        return lookingThrough(
+          (path, look) => {
+            const found = look();
+            if (path !== link || Array.isArray(found) || ++looks > times) return found;
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          },
+          () => request(...order),
+        );
+      };
+      expect(keyDenied(Infinity, link, one)).not.toBe(keyDenied(Infinity, one, link));
+      expect(keyDenied(1, link, one)).toBe(settled);
+    }),
+  );
+
+  it.skipIf(isWindowsHost)("keeps the order of a search path that never stops changing", () =>
+    withFolders({ one: ["a"], other: ["a"] }, async (root) => {
+      const [one, other] = [NodePath.join(root, "one"), NodePath.join(root, "other")];
+      const [a, b] = [NodePath.join(one, "a"), NodePath.join(one, "b")];
+      // Each reading ends with the other program, so `other` shares one in every second reading only.
+      const keyOf = (...order: [string, string]) =>
+        lookingThrough(
+          (path, look) => {
+            const found = look();
+            if (path === one && Array.isArray(found))
+              if (NodeFS.existsSync(a)) NodeFS.renameSync(a, b);
+              else NodeFS.renameSync(b, a);
+            return found;
+          },
+          () => request(...order),
+        );
+      expect(keyOf(one, other)).not.toBe(keyOf(other, one));
+    }),
+  );
+
+  it.skipIf(isWindowsHost)("keeps the place of a folder whose programs are not certain", () =>
+    withFolders({ one: ["a"], ksh: [".paths"], "a;b": ["b"], "deep/inner": [] }, async (root) => {
+      const [one, link] = [NodePath.join(root, "one"), NodePath.join(root, "link")];
+      const links = {
+        own: "/proc/self/cwd",
+        "to-own": "own",
+        descriptors: "/dev/fd",
+        loop: "loop",
+        climbing: "link/../inner",
+        odd: "a;b",
+      };
+      const again = "again".repeat(20);
+      const others = {
+        link: "deep/inner",
+        "deep/inner/up": "../away",
+        "deep/away": "/proc/self/cwd",
+        top: "/",
+        [again]: ".",
+      };
+      for (const [name, target] of Object.entries({ ...others, ...links }))
+        await NodeFSP.symlink(target, NodePath.join(root, name));
+      const uncertain = [
+        "",
+        "bin",
+        "~/bin",
+        `${root}/ksh`,
+        `${root}/a;b`,
+        `${root}/deep%func`,
+        "/opt/ast/bin",
+        ...Object.keys(links).flatMap((name) => [`${root}/${name}`, `${root}/${name}/bin`]),
+        `${link}/../one`,
+        `${link}/up`,
+        `${root}/top/proc/${process.pid}/task`,
+        // A missing program ends a search at a file with another error than one at a folder.
+        `${one}/a`,
+        `${one}/a/below`,
+        `${root}/deep/`,
+        `${root}/deep/../deep`,
+        // The system takes no longer path, so a search can end at this folder.
+        `/${"missing/".repeat(500)}missing`,
+        `${root}/${`${again}/`.repeat(6)}deep`,
+        "/proc",
+        "/proc/self/cwd/bin",
+        "/dev",
+        "/dev/fd",
+      ];
+      for (const entry of uncertain)
+        for (const other of [one, "other"])
+          expect(request(other, entry), entry.slice(0, 80)).not.toBe(request(entry, other));
+    }),
+  );
+
+  it.skipIf(isWindowsHost)("keeps the place of a folder it may not list", ({ skip }) =>
+    withFolders({ one: ["a"], unlisted: ["b"] }, async (root) => {
+      const [one, unlisted] = [NodePath.join(root, "one"), NodePath.join(root, "unlisted")];
+      await NodeFSP.chmod(unlisted, 0o300);
+      try {
+        const listed = await NodeFSP.readdir(unlisted).then(
+          () => true,
+          () => false,
+        );
+        skip(listed, "this account may list every folder");
+        expect(request(one, unlisted)).not.toBe(request(unlisted, one));
+      } finally {
+        await NodeFSP.chmod(unlisted, 0o700);
+      }
+    }),
+  );
+
+  it("keeps the exact order of a Windows search path", () => {
+    const [one, two] = [String.raw`C:\missing\one`, String.raw`C:\missing\two`];
+    const inside = String.raw`C:\repo\bin`;
+    const orders = [
+      [one, two],
+      [two, one],
+      [two, one, two],
+      [],
+      // A command on another drive reads the one without a drive there.
+      [inside, String.raw`\repo\bin`],
+      [String.raw`\repo\bin`, inside],
+    ];
+    const keys = orders.map((order) =>
+      searchPathKey(order.join(";"), String.raw`C:\repo`, NodePath.win32),
+    );
+    expect(new Set(keys).size).toBe(orders.length);
+  });
+
   it("normalizes every Windows PATH spelling and quoted wrapper before fingerprinting", () => {
     const tools = String.raw`C:\Windows\System32`;
     const path = String.raw`"C:\tmp\arg0\codex-arg0abc";${tools}`;
@@ -1147,7 +1833,7 @@ describe("cachedTestTasks", () => {
         NodePath.win32,
       );
       for (const key of ["PATH", ...Object.keys(source)]) expect(env[key]).toBe(tools);
-      expect(env.T3_CHECK_CHANGED_TEST_PATH).toBe(JSON.stringify([tools]));
+      expect(env.T3_CHECK_CHANGED_TEST_PATH).toBe(searchPathKey(tools, undefined, NodePath.win32));
     }
   });
 
