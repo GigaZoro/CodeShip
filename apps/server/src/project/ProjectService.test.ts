@@ -306,7 +306,7 @@ const waitForProject = Effect.fn("ProjectServiceTest.waitForProject")(function* 
   );
 });
 
-it.layer(layerTest)("ProjectService", (it) => {
+it.layer(layerTest, { buildPerTest: true })("ProjectService", (it) => {
   it.effect("creates, updates, resolves, snapshots, and soft-deletes projects", () =>
     Effect.gen(function* () {
       const service = yield* ProjectService.ProjectService;
