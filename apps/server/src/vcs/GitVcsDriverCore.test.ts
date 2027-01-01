@@ -517,8 +517,12 @@ it.effect.each([
         return makeNonRepositoryHandle();
       }),
     );
+    // The fetch limit for every command: a jump that went on past the remote call's own limit would
+    // also time out the local read after it, which waits for real I/O.
+    const remoteLimit = Duration.minutes(5);
     const driver = yield* makeGitVcsDriverCore().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(GitVcsDriver.DefaultCommandTimeout, remoteLimit),
     );
     const cwd = yield* makeTmpDir();
     const warnings: Array<unknown> = [];
@@ -541,7 +545,7 @@ it.effect.each([
       );
       if (!started) break;
       remoteCalls += 1;
-      yield* TestClock.adjust("5 minutes");
+      yield* TestClock.adjust(remoteLimit);
     }
     const outcome = yield* Fiber.join(lookup);
 
