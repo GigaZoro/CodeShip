@@ -15,6 +15,7 @@ import { isSqlError } from "effect/sql/SqlError";
 
 import { protoFields } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import { removeTree } from "../../process/removeTree.ts";
 
 const LOG_SUFFIX = "-wal";
 
@@ -188,10 +189,7 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
     for (const suffix of [".db", ".db-wal", ".db-shm", ".db-journal", ".meta"]) {
       yield* fs.remove(`${base}${suffix}`, { force: true });
     }
-    yield* fs.remove(path.join(acpDirectory, "brain", sessionId), {
-      recursive: true,
-      force: true,
-    });
+    yield* removeTree(path.join(acpDirectory, "brain", sessionId), { force: true });
     yield* fs.remove(path.join(acpDirectory, "annotations", `${sessionId}.pbtxt`), {
       force: true,
     });
@@ -303,16 +301,16 @@ export const retireAntigravityRuntimeTempDirs = Effect.fn("retireAntigravityRunt
     if (yield* fs.exists(tempDirectory)) {
       yield* fs.makeTempDirectory({ directory: parent, prefix }).pipe(
         Effect.flatMap((retired) => fs.rename(tempDirectory, path.join(retired, "runtime"))),
-        Effect.catch(() => fs.remove(tempDirectory, { recursive: true, force: true })),
+        Effect.catch(() => removeTree(tempDirectory, { force: true })),
       );
     }
     const entries = yield* fs.readDirectory(parent).pipe(Effect.orElseSucceed(() => []));
     return Effect.forEach(
       entries.filter((entry) => entry.startsWith(prefix)),
       (entry) =>
-        fs
-          .remove(path.join(parent, entry), { recursive: true, force: true })
-          .pipe(Effect.catch(() => warnRuntimeTempLeftovers)),
+        removeTree(path.join(parent, entry), { force: true }).pipe(
+          Effect.catch(() => warnRuntimeTempLeftovers),
+        ),
       { discard: true },
     );
   },

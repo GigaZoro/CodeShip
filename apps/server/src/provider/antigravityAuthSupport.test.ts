@@ -9,6 +9,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
+import * as TreeRemoval from "../process/removeTree.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -60,27 +62,29 @@ describe("Antigravity process environment", () => {
       const root = yield* fs.makeTempDirectoryScoped();
       const removed = yield* Deferred.make<void>();
       let attempts = 0;
-      const locked = FileSystem.FileSystem.of({
-        ...fs,
-        remove: (file, options) =>
-          Effect.suspend(() => {
-            if (++attempts > 2) {
-              return fs
-                .remove(file, options)
-                .pipe(Effect.tap(() => Deferred.succeed(removed, undefined)));
-            }
-            return Effect.fail(
-              PlatformError.systemError({
-                _tag: "PermissionDenied",
-                module: "FileSystem",
-                method: "remove",
-                pathOrDescriptor: file,
-              }),
-            );
-          }),
-      });
+      const remove = TreeRemoval.removeTree;
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(TreeRemoval, "removeTree").mockImplementation((file, options) =>
+            Effect.suspend(() => {
+              if (++attempts > 2)
+                return remove(file, options).pipe(
+                  Effect.tap(() => Deferred.succeed(removed, undefined)),
+                );
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: file,
+                }),
+              );
+            }),
+          ),
+        ),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
       const directory = yield* acquireAntigravityRuntimeTemp(root).pipe(
-        Effect.provideService(FileSystem.FileSystem, locked),
         Effect.provideService(HostProcess.Platform, "win32"),
         Effect.scoped,
       );

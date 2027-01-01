@@ -257,27 +257,29 @@ it.layer(NodeServices.layer)("retireAntigravityRuntimeTempDirs", (it) => {
     "deletes leftovers inline when they cannot be moved aside, such as on a full disk",
     () =>
       Effect.gen(function* () {
-        const removed: Array<string> = [];
-        const fs = FileSystem.makeNoop({
-          exists: () => Effect.succeed(true),
-          makeTempDirectory: () =>
-            Effect.fail(
-              PlatformError.systemError({
-                _tag: "Unknown",
-                module: "FileSystem",
-                method: "makeTempDirectory",
-                description: "ENOSPC",
-              }),
-            ),
-          remove: (path) => Effect.sync(() => void removed.push(path)),
-          readDirectory: () => Effect.succeed([]),
-        });
-
-        const removeRetired = yield* retireAntigravityRuntimeTempDirs(
-          "/state/antigravity-tmp/abc123",
-        ).pipe(Effect.provideService(FileSystem.FileSystem, fs));
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const parent = yield* fs.makeTempDirectoryScoped();
+        const directory = path.join(parent, "abc123");
+        yield* fs.makeDirectory(directory);
+        yield* fs.writeFileString(path.join(directory, "payload"), "stale");
+        const removeRetired = yield* retireAntigravityRuntimeTempDirs(directory).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            makeTempDirectory: () =>
+              Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "makeTempDirectory",
+                  description: "ENOSPC",
+                }),
+              ),
+          }),
+        );
+        expect(yield* fs.exists(directory)).toBe(false);
         yield* removeRetired;
-        expect(removed).toEqual(["/state/antigravity-tmp/abc123"]);
+        expect(yield* fs.readDirectory(parent)).toEqual([]);
       }),
   );
 });

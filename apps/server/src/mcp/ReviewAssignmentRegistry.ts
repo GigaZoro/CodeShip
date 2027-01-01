@@ -23,6 +23,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import { removeTree } from "../process/removeTree.ts";
 
 /** One assignment's read broker. Its pins are the only bytes a restricted reviewer can reach. */
 export interface ReviewAssignmentBroker {
@@ -203,7 +204,7 @@ const make = Effect.gen(function* () {
   };
 
   const removeWorkspace = (cwd: string) =>
-    fileSystem.remove(cwd, { recursive: true, force: true }).pipe(
+    removeTree(cwd, { force: true }).pipe(
       Effect.catchTags({
         PlatformError: (cause) =>
           Effect.logWarning("could not remove a restricted review workspace", { cause }),
@@ -400,7 +401,7 @@ const make = Effect.gen(function* () {
           base,
           NodeCrypto.createHash("sha256").update(input.threadId).digest("hex"),
         );
-        yield* fileSystem.remove(workspace, { recursive: true, force: true });
+        yield* removeTree(workspace, { force: true });
         yield* fileSystem.makeDirectory(workspace);
         // Revoked or evicted during the file work: refuse now rather than at attestation.
         if (currentBroker(input.handle) !== broker) {
