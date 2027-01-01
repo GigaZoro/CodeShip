@@ -418,6 +418,10 @@ describe("ProviderContinuationService", () => {
     ProviderContinuationRequests.ProviderContinuationRequests,
     (requests) => requests.offer(delegatedWake),
   );
+  const recheckWake = Effect.flatMap(
+    ProviderContinuationRequests.ProviderContinuationRequests,
+    (requests) => requests.offer({ ...delegatedWake, recheck: true }),
+  );
   type HoldCommand = OrchestrationV2CompletionDeliveryHold & { readonly type: string };
 
   /** A chat whose wake is refused while `refusal` is set, on a store that outlives the service. */
@@ -609,6 +613,36 @@ describe("ProviderContinuationService", () => {
           const before = (yield* Ref.get(chat.attempts)).length;
           yield* wait(6 * 60, "10 seconds");
           assert.isAtMost((yield* Ref.get(chat.attempts)).length - before, 15);
+        }),
+      );
+    }),
+  );
+
+  // regression: AB#24007 a wake that lost its retry waited for a restart
+  it.effect("rechecks a completion nobody retries, and leaves a running back-off alone", () =>
+    Effect.gen(function* () {
+      const chat = yield* makeRefusingChat(autoRefusal(NO_ACCOUNT));
+      yield* chat.onNewServer(
+        Effect.gen(function* () {
+          yield* offerWake;
+          yield* wait(6 * 60, "10 seconds");
+          const beforeRechecks = (yield* Ref.get(chat.attempts)).length;
+          for (let recheck = 0; recheck < 5; recheck += 1) {
+            yield* recheckWake;
+            yield* wait(1, "1 second");
+          }
+          assert.isAtMost((yield* Ref.get(chat.attempts)).length, beforeRechecks + 1);
+          yield* wait(6 * 60, "10 seconds");
+          const attempts = yield* Ref.get(chat.attempts);
+          assert.isTrue(longestGaps(attempts, 10).every((gap) => gap >= FOUR_MINUTES));
+        }),
+      );
+      yield* Ref.set(chat.refusal, null);
+      yield* chat.onNewServer(
+        Effect.gen(function* () {
+          yield* recheckWake;
+          yield* wait(1, "1 second");
+          assert.equal(yield* Ref.get(chat.delivered), 1);
         }),
       );
     }),

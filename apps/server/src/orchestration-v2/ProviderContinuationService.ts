@@ -196,7 +196,7 @@ export const layer = Layer.effectDiscard(
           retries,
           key,
           Effect.sleep(completionRetryDelayMs(key, refusedForMs)).pipe(
-            Effect.andThen(requests.offer(request)),
+            Effect.andThen(requests.offer({ ...request, recheck: false })),
           ),
         );
       },
@@ -330,6 +330,7 @@ export const layer = Layer.effectDiscard(
             yield* forgetRefusals(retryKey);
             return;
           }
+          if (request.recheck === true && (yield* Ref.get(refusals)).has(retryKey)) return;
           const { delivery, queuesBehindRunId } = unsent;
           if (delivery.held !== undefined) yield* resumeHold(retryKey, delivery.held);
           const commandId = yield* ids.allocate.command({

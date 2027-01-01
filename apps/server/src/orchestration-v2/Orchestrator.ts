@@ -176,6 +176,7 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Cause from "effect/Cause";
@@ -748,6 +749,12 @@ function isStoreReadFailure(
     (current !== error && (isProjectionStoreV2Error(current) || isEffectOutboxError(current)))
   );
 }
+
+/** A worker retries these under the same command id. A rejected receipt would end those retries. */
+const isRepeatedByWorker = (command: OrchestrationV2ServerCommand) =>
+  command.type === "prepared-run.fail" ||
+  command.type === "notification.delivery.accept" ||
+  command.type === "delegated_task.completion-delivery.miss";
 
 /** A continuation a recovery worker or a restart sends, which retries under the same command id. */
 const isAutomaticContinuation = (command: OrchestrationV2ServerCommand) =>
@@ -1769,6 +1776,9 @@ export function delegatedCompletionWakeDetail(
     })
     .join("\n\n");
 }
+
+/** How long a wake that lost its retry to a failed read or write can wait for the next one. */
+const COMPLETION_DELIVERY_RECHECK_INTERVAL = "5 minutes";
 
 // Startup recovery settles whatever is still missed after this window.
 const parentTaskSyncRetry = Schedule.exponential("1 second").pipe(
@@ -4021,7 +4031,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const offerDelegatedCompletionDelivery =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
-    Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId) {
+    Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      parentRunId: RunId,
+      options?: { readonly recheck: boolean },
+    ) {
       const controls = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
         runIds: [parentRunId],
       });
@@ -4070,6 +4084,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           generation: delivery.generation,
           messageId: delivery.messageId,
         },
+        ...(options?.recheck === true ? { recheck: true } : {}),
       });
     });
 
@@ -4081,6 +4096,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* offerDelegatedCompletionDelivery(threadId, runId);
       }
     });
+
+  /** The commit stands, so a failed offer is not the command's failure; the recheck makes it. */
+  const offerCommittedWakes = (threadId: ThreadId) =>
+    offerDelegatedCompletionDeliveries(threadId).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to offer a thread's open wakes", { threadId, cause }),
+      ),
+    );
 
   const offerChildTaskDeliveries =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -4099,11 +4122,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     });
 
-  /** Ends a wake in the commit that settles it and reserves the next one for pending siblings. */
+  /** What ends a wake and reserves the next one for pending siblings; commit it as one. */
   const endDelegatedCompletionDelivery = Effect.fn("Orchestrator.endDelegatedCompletionDelivery")(
     function* (input: {
-      readonly command: OrchestrationV2ServerCommand;
-      readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
       readonly projection: Pick<OrchestrationV2ThreadProjection, "thread" | "subagents">;
       readonly parentRun: OrchestrationV2Run;
       readonly cohort: OrchestrationV2DelegatedCompletionCohort;
@@ -4134,32 +4155,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               generation: cohort.nextGeneration,
               taskIds: pendingTaskIds,
             });
-      const emitEvent = emit(input.events, input.command);
       const acceptedIds = new Set(delivery.taskIds);
       const pendingIds = new Set(pendingTaskIds);
-      for (const task of projection.subagents) {
-        const state = pendingIds.has(task.id)
-          ? "claimed"
-          : acceptedIds.has(task.id) && task.completionDelivery?.state === "claimed"
-            ? "delivered"
-            : undefined;
-        if (state === undefined) continue;
-        yield* emitEvent({
-          type: "subagent.updated",
-          threadId,
-          runId: parentRun.id,
-          nodeId: task.id,
-          driver: task.driver,
-          providerInstanceId: task.providerInstanceId,
-          occurredAt: now,
-          payload: {
-            ...task,
-            completionDelivery: { state, observedByRunId: null },
-            updatedAt: now,
-          },
-        });
-      }
-      yield* emitEvent(
+      return [
+        ...projection.subagents.flatMap((task) => {
+          const state = pendingIds.has(task.id)
+            ? ("claimed" as const)
+            : acceptedIds.has(task.id) && task.completionDelivery?.state === "claimed"
+              ? ("delivered" as const)
+              : undefined;
+          if (state === undefined) return [];
+          return [
+            {
+              type: "subagent.updated" as const,
+              threadId,
+              runId: parentRun.id,
+              nodeId: task.id,
+              driver: task.driver,
+              providerInstanceId: task.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                ...task,
+                completionDelivery: { state, observedByRunId: null },
+                updatedAt: now,
+              },
+            },
+          ];
+        }),
         delegatedCompletionUpdated(
           parentRun,
           {
@@ -4169,7 +4191,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           now,
         ),
-      );
+      ];
     },
   );
 
@@ -4202,7 +4224,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return undefined;
     }
-    yield* endDelegatedCompletionDelivery({ ...input, parentRun, cohort, delivery });
+    const emitEvent = emit(input.events, input.command);
+    const { now } = input;
+    for (const event of yield* endDelegatedCompletionDelivery({
+      projection,
+      parentRun,
+      cohort,
+      delivery,
+      now,
+    })) {
+      yield* emitEvent(event);
+    }
     return parentRun.id;
   });
 
@@ -7164,9 +7196,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { thread, subagents } = yield* loadProjectionForCommand(command, ["subagents"], {
         subagentRunIds: [parentRun.id],
       });
-      yield* endDelegatedCompletionDelivery({
-        command,
-        events,
+      for (const event of yield* endDelegatedCompletionDelivery({
         projection: {
           thread,
           subagents: subagents.map((row) => (row.id === task.id ? updatedTask : row)),
@@ -7175,7 +7205,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cohort,
         delivery,
         now,
-      });
+      })) {
+        yield* emitEvent(event);
+      }
     } else {
       yield* emitEvent(
         delegatedCompletionUpdated(
@@ -25231,10 +25263,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   // A wake's offer runs after its commit and can fail there. A repeated or replayed request
-  // offers again (idempotently), so a retry delivers the result without a restart.
+  // offers again (idempotently), so a retry delivers the result before the recheck does.
   const reofferRepeatedWake = (command: OrchestrationV2ServerCommand) =>
     command.type === "delegated_task.wake-policy" && command.completionWake === "always"
-      ? mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId))
+      ? offerCommittedWakes(command.parentThreadId)
       : Effect.void;
 
   /** `sideChatIds` are the live side chats a delete, archive, or unarchive cascades to, read under their locks. */
@@ -25386,9 +25418,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ) {
             return yield* cause;
           }
-          // Both workers retry under the same command id. A rejected receipt would end those retries.
           if (
-            command.type === "prepared-run.fail" &&
+            isRepeatedByWorker(command) &&
             isStoreReadFailure(cause) &&
             !isThreadNotFound(cause)
           ) {
@@ -25716,9 +25747,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       wakeThreadIds.add(command.parentThreadId);
     }
-    yield* Effect.forEach(wakeThreadIds, offerDelegatedCompletionDeliveries, {
-      discard: true,
-    }).pipe(mapDispatchError(command));
+    yield* Effect.forEach(wakeThreadIds, offerCommittedWakes, { discard: true });
 
     yield* admitDispatchedQueue(command, committed.storedEvents);
 
@@ -26349,38 +26378,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
-  const recoverDelegatedTasks = Effect.gen(function* () {
-    yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(
-      Effect.tap((threadIds) =>
-        Effect.annotateCurrentSpan("recovery.subagentResultThreads", threadIds.length),
-      ),
-      Effect.flatMap((threadIds) =>
-        Effect.forEach(
-          threadIds,
-          (threadId) =>
-            Effect.gen(function* () {
-              const thread = yield* projectionStore.getThreadShell(threadId);
-              const parentThreadId = thread?.lineage.parentThreadId;
-              if (parentThreadId === undefined || parentThreadId === null) return;
-              yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
-            }).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Failed to recover terminal app-owned subagent", {
-                  childThreadId: threadId,
-                  cause,
-                }),
-              ),
-            ),
-          { concurrency: 8, discard: true },
-        ),
-      ),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to inspect app-owned subagents during recovery", {
-          cause,
-        }),
-      ),
-    );
-    yield* projectionStore.getRecoveryThreadIds("delegated-completions").pipe(
+  /** Brings every open wake to its next step from stored state alone: ends it or offers it. */
+  const settleOpenWakes = (options: { readonly recheck: boolean }) =>
+    projectionStore.getRecoveryThreadIds("delegated-completions").pipe(
       Effect.tap((threadIds) =>
         Effect.annotateCurrentSpan("recovery.delegatedCompletionThreads", threadIds.length),
       ),
@@ -26416,12 +26416,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ? projection
                       : yield* projectionStore.getThreadRecords(threadId, ["runs"]);
                   for (const run of refreshed.runs) {
+                    const cohort = run.delegatedCompletion;
+                    const delivery = cohort?.delivery;
+                    if (cohort === undefined || delivery == null) continue;
+                    // Older servers left a wake open once its last result was read.
                     if (
-                      run.delegatedCompletion?.delivery !== null &&
-                      run.delegatedCompletion !== undefined
+                      cohort.disposition === "open" &&
+                      delivery.taskIds.length === 0 &&
+                      !refreshed.runs.some((wake) => wake.userMessageId === delivery.messageId)
                     ) {
-                      yield* offerDelegatedCompletionDelivery(threadId, run.id);
+                      const { thread, subagents } = yield* projectionStore.getThreadRecords(
+                        threadId,
+                        ["subagents"],
+                        { subagentRunIds: [run.id] },
+                      );
+                      yield* writeSystemEvents(
+                        yield* endDelegatedCompletionDelivery({
+                          projection: { thread, subagents },
+                          parentRun: run,
+                          cohort,
+                          delivery,
+                          now: yield* DateTime.now,
+                        }),
+                      );
                     }
+                    yield* offerDelegatedCompletionDelivery(threadId, run.id, options);
                   }
                 }),
               )
@@ -26442,6 +26461,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       ),
     );
+
+  const firstWakeRecovery = yield* Deferred.make<void>();
+
+  const recoverDelegatedTasks = Effect.gen(function* () {
+    yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(
+      Effect.tap((threadIds) =>
+        Effect.annotateCurrentSpan("recovery.subagentResultThreads", threadIds.length),
+      ),
+      Effect.flatMap((threadIds) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            Effect.gen(function* () {
+              const thread = yield* projectionStore.getThreadShell(threadId);
+              const parentThreadId = thread?.lineage.parentThreadId;
+              if (parentThreadId === undefined || parentThreadId === null) return;
+              yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to recover terminal app-owned subagent", {
+                  childThreadId: threadId,
+                  cause,
+                }),
+              ),
+            ),
+          { concurrency: 8, discard: true },
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to inspect app-owned subagents during recovery", {
+          cause,
+        }),
+      ),
+    );
+    yield* settleOpenWakes({ recheck: false });
     const wakeBudget = yield* Ref.make(UNDECIDED_WAIT_RESULT_WAKES_PER_PASS);
     yield* projectionStore.getRecoveryThreadIds("undecided-wait-results").pipe(
       Effect.flatMap((threadIds) =>
@@ -26481,7 +26535,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.logWarning("Failed to inspect unread steers during recovery", { cause }),
       ),
     );
+    yield* Deferred.succeed(firstWakeRecovery, undefined);
   });
+
+  // An offer, a follow-up or a stored miss can fail for good while its wake stays open.
+  // Startup decides when wakes may go out at all, so the recheck waits for its recovery.
+  yield* Deferred.await(firstWakeRecovery).pipe(
+    Effect.andThen(
+      settleOpenWakes({ recheck: true }).pipe(
+        Effect.delay(COMPLETION_DELIVERY_RECHECK_INTERVAL),
+        Effect.forever,
+      ),
+    ),
+    Effect.forkScoped,
+  );
 
   yield* watchDrainingRef(updateDrain).pipe(
     Stream.zipWithPrevious,
