@@ -56,14 +56,17 @@ const isUnsupportedSync = (error: PlatformError.PlatformError) => {
   return code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS";
 };
 
-const isUnsupportedLink = (error: PlatformError.PlatformError) => {
+// A volume without hard links, such as exFAT, answers EPERM on Linux and EISDIR on Windows.
+const isUnsupportedLink = (platform: NodeJS.Platform) => (error: PlatformError.PlatformError) => {
   const code = (error.reason.cause as NodeJS.ErrnoException | undefined)?.code;
   return (
     code === "EINVAL" ||
     code === "ENOTSUP" ||
     code === "EOPNOTSUPP" ||
     code === "ENOSYS" ||
-    code === "EXDEV"
+    code === "EXDEV" ||
+    (platform === "linux" && code === "EPERM") ||
+    (platform === "win32" && code === "EISDIR")
   );
 };
 
@@ -71,6 +74,7 @@ const isUnsupportedLink = (error: PlatformError.PlatformError) => {
 // normalization-insensitive volumes serialize; over-serializing distinct spellings is harmless.
 const foldLockPath = (value: string) => value.normalize("NFD").toUpperCase().toLowerCase();
 
+// Runs inside the caller's span, once per checked rewrite.
 const canonicalLockKey = Effect.fnUntraced(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
@@ -307,7 +311,7 @@ export function writeFileStringAtomically(input: AtomicReplacement | AtomicRewri
         const commitFile =
           seen !== undefined && seen.contents === undefined
             ? fs.link(tempPath, targetPath).pipe(
-                Effect.catchIf(isUnsupportedLink, () => fs.rename(tempPath, targetPath)),
+                Effect.catchIf(isUnsupportedLink(platform), () => fs.rename(tempPath, targetPath)),
                 Effect.catchReason("PlatformError", "AlreadyExists", () =>
                   Effect.fail(refused("changed")),
                 ),
@@ -317,13 +321,15 @@ export function writeFileStringAtomically(input: AtomicReplacement | AtomicRewri
           committed = true;
           input.onCommitted?.({ stat: Option.getOrUndefined(writtenStat) });
         });
-        // `tempPath` lives in `targetDirectory`, so a swapped folder fails `rename` with ENOENT;
-        // `link` makes brand-new creation atomic (EEXIST), and `withTargetLock` serializes
-        // in-process rewrites. Portable POSIX `rename(2)` / Windows MoveFileExW cannot CAS an
-        // external single-file swap or external symlink retargeting without breaking atomicity.
+        // The OS finishes a started rename or link, so an interrupt waits for its answer and the note.
+        const commit = Effect.uninterruptible(commitFile.pipe(Effect.andThen(markCommitted)));
+        // `tempPath` lives in `targetDirectory`, so a swapped folder fails `rename` with ENOENT. `link`
+        // refuses a file another program made since the read (EEXIST), except on volumes without hard
+        // links. Neither `rename(2)` nor Windows MoveFileExW can compare and swap an external file swap
+        // or symlink retargeting; `withTargetLock` serializes rewrites in this process only.
         const replace =
           seen === undefined || lockKey === undefined
-            ? commitFile.pipe(Effect.andThen(markCommitted))
+            ? commit
             : withTargetLock(
                 lockKey,
                 readFileToRewrite(input.filePath).pipe(
@@ -331,8 +337,7 @@ export function writeFileStringAtomically(input: AtomicReplacement | AtomicRewri
                     (now) => now.targetPath === seen.targetPath && now.contents === seen.contents,
                     () => refused("changed"),
                   ),
-                  Effect.andThen(commitFile),
-                  Effect.andThen(markCommitted),
+                  Effect.andThen(commit),
                 ),
               );
         if (platform !== "win32") {

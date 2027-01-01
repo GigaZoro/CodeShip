@@ -14,6 +14,7 @@ import {
   sleepOutsideStarts,
   windowsStartTurns,
 } from "@t3tools/shared/processStartTurns";
+import { systemErrorTag } from "@t3tools/shared/systemErrorTag";
 import {
   WindowsJobHost,
   attachWindowsJob,
@@ -555,16 +556,6 @@ interface ResolvedAdditionalFd {
   readonly config: ChildProcess.AdditionalFdConfig;
 }
 
-const systemErrorTags: Partial<Record<string, PlatformError.SystemErrorTag>> = {
-  ENOENT: "NotFound",
-  EACCES: "PermissionDenied",
-  EEXIST: "AlreadyExists",
-  EISDIR: "BadResource",
-  ENOTDIR: "BadResource",
-  ELOOP: "BadResource",
-  EBUSY: "Busy",
-};
-
 // The same errors NodeChildProcessSpawner reports, so callers classify both spawners alike.
 const toPlatformError = (
   method: string,
@@ -572,7 +563,7 @@ const toPlatformError = (
   command: ChildProcess.StandardCommand,
 ): PlatformError.PlatformError =>
   PlatformError.systemError({
-    _tag: systemErrorTags[error.code ?? ""] ?? "Unknown",
+    _tag: systemErrorTag(error.code),
     module: "ChildProcess",
     method,
     pathOrDescriptor: error.path ?? `${command.command} ${command.args.join(" ")}`,
